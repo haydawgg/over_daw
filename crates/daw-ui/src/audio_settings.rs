@@ -11,8 +11,13 @@ impl DawApp {
             return;
         }
         let mut open = self.show_audio_settings;
+        // Opens under its toolbar button (top right), clear of the menu, transport, and
+        // inspector; it can still be dragged anywhere.
+        let content = ctx.content_rect();
         egui::Window::new("Audio & MIDI Settings")
             .open(&mut open)
+            .pivot(egui::Align2::RIGHT_TOP)
+            .default_pos(egui::pos2(content.right() - 12.0, content.top() + 40.0))
             .collapsible(false)
             .default_width(390.0)
             .show(ctx, |ui| {

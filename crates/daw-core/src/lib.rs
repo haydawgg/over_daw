@@ -25,6 +25,7 @@ pub use midi::{
 };
 pub use model::{
     AdsrParams, AudioClip, ClapPluginConfig, Clip, FilterParams, MAX_TRACKS, MasterDelayParams,
+    TRACK_COLOR_COUNT,
     MidiNote, Project, SynthPatch, Track, TransportState, Waveform,
 };
 pub use time::{

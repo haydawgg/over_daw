@@ -30,6 +30,10 @@ pub struct PianoRollOutput {
     pub audition_events: Vec<(u64, bool, u8, u8)>,
     /// Short confirmation for the status bar (e.g. "Copied 4 notes").
     pub status: Option<String>,
+    /// Song tick to move the playhead to (ruler click or drag).
+    pub seek_tick: Option<u64>,
+    /// `project.transport.loop_region` was redrawn on the ruler (Shift+drag).
+    pub loop_changed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -89,6 +93,8 @@ pub struct PianoRollView {
     handled_vel_press_as_drag: bool,
     pending_click_audition: Option<(u64, u8, f64)>,
     drag: PianoDrag,
+    /// Shift+drag on the ruler: the loop's anchor as a song tick.
+    ruler_loop_anchor: Option<u64>,
     /// Absolute `(x, y)` scroll offsets to apply next frame (pointer-anchored zoom).
     pending_scroll: (Option<f32>, Option<f32>),
     /// Grid viewport and scroll offset from the previous frame, for zoom anchoring.
@@ -112,6 +118,7 @@ impl Default for PianoRollView {
             handled_vel_press_as_drag: false,
             pending_click_audition: None,
             drag: PianoDrag::None,
+            ruler_loop_anchor: None,
             pending_scroll: (None, None),
             last_viewport: None,
         }
@@ -164,6 +171,7 @@ impl PianoRollView {
         playhead_tick: u64,
     ) -> PianoRollOutput {
         let mut out = PianoRollOutput::default();
+        let pane_top = ui.cursor().top();
         let sig = project.transport.time_signature;
         let ticks_per_beat = sig.ticks_per_beat().max(1);
         let ticks_per_bar = sig.ticks_per_bar().max(1);
@@ -308,7 +316,7 @@ impl PianoRollView {
             }
             ui.add_space(10.0);
             let hint = ui.add(Button::new("Help").with_icon(Icon::Help).small().kind(Kind::Ghost)).on_hover_text(
-                "Click empty grid: add a note (or clear the selection)\n\
+                "Click empty grid: add a note · Shift-click: clear selection\n\
                  Drag empty grid: box-select · Shift adds\n\
                  Alt+drag: draw a note with its length\n\
                  Drag a note's right edge: resize every selected note\n\
@@ -448,8 +456,12 @@ impl PianoRollView {
         let gutter_width = 52.0_f32;
         let avail_h = ui.available_height();
         let velocity_height = (avail_h * 0.18).clamp(20.0, 64.0);
-        let (ruler, _) =
-            ui.allocate_exact_size(egui::vec2(ui.available_width(), 20.0), egui::Sense::hover());
+        let (ruler, ruler_resp) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), 20.0),
+            egui::Sense::click_and_drag(),
+        );
+        let ruler_resp = ruler_resp
+            .on_hover_text("Click or drag to move the playhead · Shift+drag to draw a loop");
         let grid_viewport_h = (ui.available_height() - velocity_height - 9.0).max(48.0);
 
         let editing_view = ui.input(|input| {
@@ -564,6 +576,22 @@ impl PianoRollView {
                 self.last_viewport = Some((grid_viewport_rect, scroll_offset));
             });
         });
+        let loop_preview = self.handle_ruler(
+            ui,
+            &ruler_resp,
+            project,
+            grid_viewport_rect,
+            scroll_offset.x,
+            px_per_tick,
+            clip_start_tick,
+            display_ticks,
+            snap_step,
+            &mut out,
+        );
+        let region = project.transport.loop_region;
+        let loop_band = loop_preview.or_else(|| {
+            (region.enabled && region.is_valid()).then_some((region.start_tick, region.end_tick))
+        });
         paint_piano_ruler(
             ui,
             ruler,
@@ -571,6 +599,12 @@ impl PianoRollView {
             scroll_offset.x,
             px_per_tick,
             ticks_per_bar,
+            loop_band.map(|(start, end)| {
+                (
+                    start as f32 - clip_start_tick as f32,
+                    end as f32 - clip_start_tick as f32,
+                )
+            }),
         );
 
         // Reset `handled_press_as_drag` AFTER `handle_grid_interactions` ran for this frame.
@@ -671,6 +705,7 @@ impl PianoRollView {
                 | PianoDrag::EditingVelocity
         );
 
+        theme::pane_focus_frame(ui, pane_top, *editor_focus == EditorFocus::PianoRoll);
         out
     }
 
@@ -1314,10 +1349,13 @@ impl PianoRollView {
                     self.selected_notes.clear();
                     self.selected_notes.push(note.id);
                 }
-            } else if shift || !self.selected_notes.is_empty() {
-                // Clicking empty space with notes selected only deselects them.
+            } else if shift {
+                // Shift-click on empty grid deselects without drawing.
                 self.selected_notes.clear();
             } else {
+                // A plain click on empty grid always draws (one click per note); the new
+                // note replaces the selection. Drag on empty grid to box-select instead.
+                self.selected_notes.clear();
                 let raw_tick = x_to_tick(grid_rect.left(), pos.x, px_per_tick);
                 if raw_tick >= clip_len {
                     return;
@@ -1474,6 +1512,66 @@ impl PianoRollView {
         }
     }
 
+    /// Ruler input: click or drag moves the playhead; Shift+drag draws a new loop.
+    /// Returns the in-progress loop (song ticks) to preview. It never takes editor
+    /// focus, so note shortcuts keep working after a seek.
+    #[allow(clippy::too_many_arguments)]
+    fn handle_ruler(
+        &mut self,
+        ui: &egui::Ui,
+        resp: &egui::Response,
+        project: &mut Project,
+        viewport: egui::Rect,
+        scroll_x: f32,
+        px_per_tick: f32,
+        clip_start_tick: u64,
+        display_ticks: u64,
+        snap_step: u64,
+        out: &mut PianoRollOutput,
+    ) -> Option<(u64, u64)> {
+        let song_tick = |x: f32| {
+            let local = ((x - viewport.left() + scroll_x).max(0.0) / px_per_tick).round() as u64;
+            clip_start_tick + local.min(display_ticks)
+        };
+        if resp.hovered() || resp.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if resp.drag_started() && ui.input(|i| i.modifiers.shift) {
+            self.ruler_loop_anchor = ui
+                .input(|i| i.pointer.press_origin())
+                .map(|pos| snap_tick(song_tick(pos.x), snap_step));
+        }
+        if let Some(anchor) = self.ruler_loop_anchor {
+            let pos = ui.input(|i| i.pointer.interact_pos())?;
+            let tick = snap_tick(song_tick(pos.x), snap_step);
+            let min_len = snap_step.max(1);
+            let (start, mut end) = (anchor.min(tick), anchor.max(tick));
+            if end - start < min_len {
+                end = start + min_len;
+            }
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+            if resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down()) {
+                self.ruler_loop_anchor = None;
+                let region = &mut project.transport.loop_region;
+                if (region.start_tick, region.end_tick, region.enabled) != (start, end, true) {
+                    region.start_tick = start;
+                    region.end_tick = end;
+                    region.enabled = true;
+                    out.loop_changed = true;
+                    out.discrete_edited = true;
+                }
+                return None;
+            }
+            return Some((start, end));
+        }
+        if (resp.clicked() || resp.dragged())
+            && let Some(pos) = resp.interact_pointer_pos()
+        {
+            out.seek_tick = Some(song_tick(pos.x));
+        }
+        None
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn paint_grid(
         &mut self,
@@ -1515,11 +1613,11 @@ impl PianoRollView {
             );
             let is_black = matches!(pitch % 12, 1 | 3 | 6 | 8 | 10);
             let row_color = if is_black {
-                egui::Color32::from_rgb(20, 24, 31)
+                egui::Color32::from_rgb(14, 17, 23)
             } else if pitch % 12 == 0 {
-                egui::Color32::from_rgb(29, 34, 44)
+                egui::Color32::from_rgb(24, 29, 38)
             } else {
-                egui::Color32::from_rgb(25, 30, 38)
+                egui::Color32::from_rgb(20, 24, 31)
             };
             painter.rect_filled(row_rect, 0.0, row_color);
             painter.line_segment(
@@ -1553,7 +1651,7 @@ impl PianoRollView {
         while tick <= vis_end_tick {
             let x = grid_rect.left() + (tick as f32) * px_per_tick;
             let (width, color) = if tick.is_multiple_of(ticks_per_bar) {
-                (1.5, egui::Color32::from_rgb(106, 121, 145))
+                (1.0, egui::Color32::from_rgb(84, 96, 118))
             } else if tick.is_multiple_of(ticks_per_beat) {
                 (1.0, egui::Color32::from_rgb(52, 60, 74))
             } else {
@@ -1591,7 +1689,10 @@ impl PianoRollView {
             }
         }
 
-        // Paint visible MIDI notes.
+        // Paint visible MIDI notes, tinted with the track's color.
+        let note_accent = project
+            .track(track_id)
+            .map_or(theme::role::ACCENT_HOVER, crate::track_accent_color);
         if let Some(clip) = project.clip(track_id, clip_id) {
             for note in &clip.notes {
                 if note.pitch < vis_min_pitch || note.pitch > vis_max_pitch {
@@ -1643,13 +1744,11 @@ impl PianoRollView {
                 let fill = if out_of_bounds {
                     egui::Color32::from_rgb(76, 82, 92)
                 } else if selected {
-                    egui::Color32::from_rgb(122, 224, 255)
+                    note_accent.lerp_to_gamma(egui::Color32::WHITE, 0.55)
                 } else {
-                    egui::Color32::from_rgb(
-                        (62.0 * vel_factor) as u8,
-                        (168.0 * vel_factor) as u8,
-                        (236.0 * vel_factor) as u8,
-                    )
+                    let [r, g, b, _] = note_accent.to_array();
+                    let scale = |c: u8| (f32::from(c) * vel_factor) as u8;
+                    egui::Color32::from_rgb(scale(r), scale(g), scale(b))
                 };
 
                 if nr.height() < 5.0 {
@@ -1895,6 +1994,9 @@ impl PianoRollView {
             self.handled_vel_press_as_drag = false;
         }
 
+        let accent = project
+            .track(track_id)
+            .map_or(theme::role::ACCENT_HOVER, crate::track_accent_color);
         if let Some(clip) = project.clip(track_id, clip_id) {
             for note in &clip.notes {
                 let x = origin_x + (note.start_tick as f32) * px_per_tick;
@@ -1908,9 +2010,9 @@ impl PianoRollView {
                 let color = if out_of_bounds {
                     egui::Color32::from_rgb(80, 86, 96)
                 } else if selected {
-                    egui::Color32::from_rgb(132, 232, 255)
+                    accent.lerp_to_gamma(egui::Color32::WHITE, 0.55)
                 } else {
-                    egui::Color32::from_rgb(84, 186, 238)
+                    accent
                 };
 
                 vp.line_segment(
@@ -1950,6 +2052,8 @@ fn paint_piano_ruler(
     scroll_x: f32,
     px_per_tick: f32,
     ticks_per_bar: u64,
+    // Loop range in clip-local ticks (may start before the clip).
+    loop_band: Option<(f32, f32)>,
 ) {
     if !viewport.is_positive() {
         return;
@@ -1960,6 +2064,22 @@ fn paint_piano_ruler(
     );
     let painter = ui.painter_at(ruler);
     painter.rect_filled(ruler, 3.0, egui::Color32::from_rgb(30, 38, 50));
+    if let Some((start, end)) = loop_band {
+        let x0 = ruler.left() + start * px_per_tick - scroll_x;
+        let x1 = ruler.left() + end * px_per_tick - scroll_x;
+        painter.rect_filled(
+            egui::Rect::from_x_y_ranges(x0..=x1, ruler.y_range()),
+            0.0,
+            egui::Color32::from_rgba_unmultiplied(250, 194, 72, 42),
+        );
+        painter.line_segment(
+            [egui::pos2(x0, ruler.top() + 1.0), egui::pos2(x1, ruler.top() + 1.0)],
+            egui::Stroke::new(3.0, egui::Color32::from_rgb(250, 194, 72)),
+        );
+        for x in [x0, x1] {
+            painter.vline(x, ruler.y_range(), egui::Stroke::new(2.0, egui::Color32::GOLD));
+        }
+    }
     let left_tick = (scroll_x / px_per_tick) as u64;
     let right_tick = ((scroll_x + ruler.width()) / px_per_tick).ceil() as u64;
     let label_step = (36.0 / (ticks_per_bar as f32 * px_per_tick))
@@ -2255,7 +2375,7 @@ mod tests {
     }
 
     #[test]
-    fn drag_on_empty_grid_box_selects_and_click_only_deselects() {
+    fn drag_on_empty_grid_box_selects_and_click_draws_without_extra_deselect_click() {
         let mut editor = Editor::new();
         let (track, clip) = (editor.track, editor.clip);
         let _a = editor.project.add_note(track, clip, 60, 100, 0, 240).unwrap();
@@ -2279,10 +2399,14 @@ mod tests {
         assert!(!out.sequence_dirty, "box selection must not edit notes");
         assert_eq!(editor.project.tracks[0].clips[0].notes.len(), 2);
 
-        // A plain click on empty grid with a selection only clears it.
-        editor.click(egui::pos2(150.0, 100.0));
-        assert!(editor.view.selected_notes.is_empty());
-        assert_eq!(editor.project.tracks[0].clips[0].notes.len(), 2);
+        // A plain click on empty grid with a selection draws straight away, and the
+        // new note becomes the only selected one.
+        let out = editor.click(egui::pos2(150.0, 100.0));
+        assert!(out.sequence_dirty, "the click must draw a note");
+        let notes = &editor.project.tracks[0].clips[0].notes;
+        assert_eq!(notes.len(), 3);
+        let drawn = notes.iter().find(|n| n.id != b && n.id != _a).unwrap().id;
+        assert_eq!(editor.view.selected_notes, vec![drawn]);
     }
 
     #[test]

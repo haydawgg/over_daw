@@ -131,7 +131,11 @@ struct DawApp {
     saved_project: Option<Project>,
     is_dirty: bool,
     last_window_title: String,
-    status_banner: Option<(String, bool, f64)>,
+    /// Latest info message and when it was set; fades after a few seconds.
+    status_info: Option<(String, f64)>,
+    /// Unread errors, newest last. They stay until dismissed, so a later info message
+    /// can't hide one.
+    status_errors: Vec<String>,
     engine_track_ids: Vec<u64>,
 
     selected_track_id: Option<u64>,
@@ -169,6 +173,8 @@ struct DawApp {
 
     latest_telemetry: Option<TelemetrySnapshot>,
     meter_peak_left: f32,
+    /// Master output went over 0 dBFS; shown on the transport meter until clicked.
+    master_clipped: bool,
     meter_peak_right: f32,
     retired_garbage_count: u64,
 
@@ -176,6 +182,12 @@ struct DawApp {
     clap_scan_rx: Option<mpsc::Receiver<Vec<DiscoveredClapPlugin>>>,
     clap_editor_slot: Option<(u64, ClapPluginRole)>,
     clap_param_filter: String,
+    /// A CLAP editor parameter slider is held; one drag is one undo step.
+    clap_param_gesture: bool,
+    /// `(instance_id, fetched_at, params)` for the open CLAP editor. Listing parameters
+    /// crosses the plugin ABI and allocates per parameter, so it is refreshed a few times
+    /// a second instead of every frame.
+    clap_param_cache: Option<(u64, f64, Vec<daw_engine::ClapParamInfo>)>,
     clap_instances: HashMap<u64, LoadedClapPlugin>,
     mounted_claps: HashMap<(u64, ClapPluginRole), MountedClapRecord>,
     clap_restarting: HashMap<u64, ClapSlot>,
@@ -254,7 +266,8 @@ impl DawApp {
             current_project_path: None,
             is_dirty: false,
             last_window_title: "OverDAW — Untitled".to_owned(),
-            status_banner: None,
+            status_info: None,
+            status_errors: Vec::new(),
             engine_track_ids,
             selected_track_id,
             selected_clip,
@@ -286,12 +299,15 @@ impl DawApp {
             computer_keyboard_enabled: false,
             latest_telemetry: None,
             meter_peak_left: 0.0,
+            master_clipped: false,
             meter_peak_right: 0.0,
             retired_garbage_count: 0,
             discovered_claps: Vec::new(),
             clap_scan_rx: None,
             clap_editor_slot: None,
             clap_param_filter: String::new(),
+            clap_param_gesture: false,
+            clap_param_cache: None,
             clap_instances: HashMap::new(),
             mounted_claps: HashMap::new(),
             clap_restarting: HashMap::new(),
@@ -953,7 +969,16 @@ impl DawApp {
     }
 
     fn set_status(&mut self, msg: impl Into<String>, is_error: bool, ui_time: f64) {
-        self.status_banner = Some((msg.into(), is_error, ui_time));
+        const MAX_ERRORS: usize = 5;
+        let msg = msg.into();
+        if is_error {
+            self.status_errors.retain(|existing| *existing != msg);
+            self.status_errors.push(msg);
+            let overflow = self.status_errors.len().saturating_sub(MAX_ERRORS);
+            self.status_errors.drain(..overflow);
+        } else {
+            self.status_info = Some((msg, ui_time));
+        }
     }
 
     fn update_dirty_state(&mut self) {
@@ -964,6 +989,8 @@ impl DawApp {
     }
 
     fn perform_undo(&mut self, ui_time: f64) {
+        // Capture plugin state changed since the last snapshot, so redo can restore it.
+        self.snapshot_clap_states_into_project();
         if let Some(prev) = self.history.undo(&self.project) {
             self.gesture_in_progress = false;
             self.release_all_live_inputs();
@@ -1335,15 +1362,30 @@ impl DawApp {
             ClapPluginRole::Instrument => "Instrument",
             ClapPluginRole::Effect => "Insert Effect",
         };
-        let mut params = self
-            .clap_instances
-            .get_mut(&instance_id)
-            .map(|loaded| loaded.list_params())
-            .unwrap_or_default();
+        const PARAM_REFRESH_SECS: f64 = 0.25;
+        let stale = self.clap_param_cache.as_ref().is_none_or(|(id, fetched, _)| {
+            // Mid-drag, a fresh read could return the value before the audio thread
+            // applied the edit and make the slider jump back.
+            *id != instance_id
+                || (!self.clap_param_gesture && ui_time - fetched >= PARAM_REFRESH_SECS)
+        });
+        if stale {
+            let fresh = self
+                .clap_instances
+                .get_mut(&instance_id)
+                .map(|loaded| loaded.list_params())
+                .unwrap_or_default();
+            self.clap_param_cache = Some((instance_id, ui_time, fresh));
+        }
+        let (fetched_at, mut params) = self
+            .clap_param_cache
+            .take()
+            .map_or((ui_time, Vec::new()), |(_, fetched, params)| (fetched, params));
 
         let mut open = true;
         let mut bypass_changed = false;
         let mut edited_params: Vec<(u32, f64)> = Vec::new();
+        let mut param_held = false;
 
         egui::Window::new(format!("{plugin_name} ({track_name} · {role_label})"))
             .id(egui::Id::NULL.with("clap_plugin_editor_window"))
@@ -1412,9 +1454,12 @@ impl DawApp {
                                         if p.is_stepped {
                                             slider = slider.step_by(1.0);
                                         }
-                                        ui.add_enabled(!p.is_readonly, slider).changed()
+                                        let resp = ui.add_enabled(!p.is_readonly, slider);
+                                        param_held |= resp.is_pointer_button_down_on();
+                                        resp.changed()
                                     };
                                     if changed {
+                                        p.value = val;
                                         edited_params.push((p.id, val));
                                     }
                                     ui.label(egui::RichText::new(&p.display).small().monospace());
@@ -1424,14 +1469,34 @@ impl DawApp {
                 }
             });
 
-        if !open {
+        if open {
+            self.clap_param_cache = Some((instance_id, fetched_at, params));
+        } else {
             self.clap_editor_slot = None;
         }
+        // This window draws after the frame's undo bookkeeping, so it records its own steps.
         if bypass_changed {
+            let mut before = self.project.clone();
+            if let Some(track) = before.track_mut(track_id) {
+                let slot = match role {
+                    ClapPluginRole::Instrument => &mut track.clap_instrument,
+                    ClapPluginRole::Effect => &mut track.clap_effect,
+                };
+                if let Some(cfg) = slot {
+                    cfg.bypassed = !cfg.bypassed;
+                }
+            }
+            self.history.record_snapshot(&before);
             self.sync_clap_plugins_to_engine(Some(ui_time));
             self.update_dirty_state();
         }
         if !edited_params.is_empty() {
+            if !self.clap_param_gesture {
+                // The project still holds the pre-edit state; refresh it from the plugin
+                // first so undo returns to exactly what was heard.
+                self.snapshot_clap_states_into_project();
+                self.history.record_snapshot(&self.project);
+            }
             if let Some(ch) = &mut self.channels {
                 for (param_id, value) in edited_params {
                     let _ = ch.clap_cmd_tx.push(ClapTrackCommand::SetParam {
@@ -1445,6 +1510,7 @@ impl DawApp {
             self.snapshot_clap_states_into_project();
             self.update_dirty_state();
         }
+        self.clap_param_gesture = param_held;
     }
 
     fn sync_clap_plugins_to_engine(&mut self, ui_time: Option<f64>) {
@@ -1582,6 +1648,7 @@ impl DawApp {
         let decay = (-dt_secs / 0.12).exp();
         self.meter_peak_left = (self.meter_peak_left * decay).max(snap.peak_left);
         self.meter_peak_right = (self.meter_peak_right * decay).max(snap.peak_right);
+        self.master_clipped |= snap.peak_left.max(snap.peak_right) >= 1.0;
 
         self.mixer.update_track_meters(&snap, dt_secs);
         self.transport
@@ -1723,71 +1790,6 @@ impl DawApp {
         }
     }
 
-    fn draw_peak_meter(&self, ui: &mut egui::Ui) {
-        ui.vertical(|ui| {
-            ui.horizontal(|ui| {
-                ui.label(theme::heading("Output"));
-                let peak = self.meter_peak_left.max(self.meter_peak_right);
-                let db = if peak > 1e-5 {
-                    20.0 * peak.log10()
-                } else {
-                    -96.0
-                };
-                ui.label(
-                    egui::RichText::new(format!("{db:>5.1} dBFS"))
-                        .monospace()
-                        .color(egui::Color32::from_rgb(175, 190, 210)),
-                );
-            });
-
-            let bar_size = egui::vec2(ui.available_width().max(120.0), 30.0);
-            let (rect, _) = ui.allocate_exact_size(bar_size, egui::Sense::hover());
-            let painter = ui.painter_at(rect);
-
-            painter.rect_filled(rect, 4.0, egui::Color32::from_rgb(20, 24, 30));
-
-            let channels = [("L", self.meter_peak_left), ("R", self.meter_peak_right)];
-            let row_h = (rect.height() - 6.0) / 2.0;
-
-            for (idx, (label, amp)) in channels.iter().enumerate() {
-                let y0 = rect.top() + 2.0 + (idx as f32) * (row_h + 2.0);
-                let bar_rect = egui::Rect::from_min_size(
-                    egui::pos2(rect.left() + 20.0, y0),
-                    egui::vec2((rect.width() - 24.0).max(10.0), row_h),
-                );
-                painter.text(
-                    egui::pos2(rect.left() + 6.0, bar_rect.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    *label,
-                    egui::FontId::monospace(11.0),
-                    egui::Color32::from_rgb(155, 168, 185),
-                );
-                painter.rect_filled(bar_rect, 2.0, egui::Color32::from_rgb(32, 37, 46));
-
-                let db = if *amp > 1e-5 {
-                    20.0 * amp.log10()
-                } else {
-                    -60.0
-                };
-                let norm = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
-                if norm > 0.0 {
-                    let fill_rect = egui::Rect::from_min_size(
-                        bar_rect.min,
-                        egui::vec2(bar_rect.width() * norm, bar_rect.height()),
-                    );
-                    let color = if *amp >= 0.97 {
-                        egui::Color32::from_rgb(235, 78, 78)
-                    } else if *amp >= 0.7 {
-                        egui::Color32::from_rgb(245, 188, 66)
-                    } else {
-                        egui::Color32::from_rgb(88, 212, 130)
-                    };
-                    painter.rect_filled(fill_rect, 2.0, color);
-                }
-            }
-        });
-    }
-
     fn draw_track_inspector(
         &mut self,
         ui: &mut egui::Ui,
@@ -1801,12 +1803,13 @@ impl DawApp {
                 let mut pending_cmds = Vec::new();
                 let mut synth_gesture = false;
                 let mut synth_discrete = false;
+                let mut arm_request: Option<(u64, bool)> = None;
 
                 if let Some(track) = self.active_track_mut() {
                     let tid = track.id;
                     ui.horizontal(|ui| {
                         let (dot, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-                        ui.painter().circle_filled(dot.center(), 4.5, track_accent_color(tid));
+                        ui.painter().circle_filled(dot.center(), 4.5, track_accent_color(track));
                         let rename_resp = ui.add(
                             egui::TextEdit::singleline(&mut track.name)
                                 .id_salt(("inspector_track_name", tid))
@@ -1838,7 +1841,7 @@ impl DawApp {
                             )
                             .clicked()
                         {
-                            track.armed = !track.armed;
+                            arm_request = Some((tid, !track.armed));
                             synth_discrete = true;
                         }
                         if ui
@@ -1972,30 +1975,12 @@ impl DawApp {
                 } else {
                     ui.label("No tracks available.");
                 }
+                if let Some((track_id, armed)) = arm_request {
+                    set_track_armed(&mut self.project, track_id, armed);
+                }
 
-                ui.separator();
-                let mixer_visible = self.bottom_tab == BottomTab::Mixer;
-                egui::CollapsingHeader::new(theme::heading("Master"))
-                    .id_salt(("inspector_master", mixer_visible))
-                    .default_open(!mixer_visible)
-                    .show(ui, |ui| {
-                        let mut position = mixer::gain_to_fader(self.project.master_volume);
-                        let mv_resp = theme::labeled(ui, "Volume", |ui| {
-                            ui.spacing_mut().slider_width = (ui.available_width() - 82.0).max(48.0);
-                            let response = mixer::volume_slider(ui, &mut position, false);
-                            if response.double_clicked() || response.changed() {
-                                self.project.master_volume = if response.double_clicked() {
-                                    1.0
-                                } else {
-                                    mixer::fader_to_gain(position)
-                                };
-                                pending_cmds.push(Command::SetMasterVolume(self.project.master_volume));
-                            }
-                            theme::readout(ui, &mixer::format_db(self.project.master_volume), 72.0);
-                            response
-                        });
-                        track_slider_undo(&mv_resp, &mut synth_gesture, &mut synth_discrete);
-                    });
+                // Master volume and output live in the transport bar (every view) and
+                // the mixer; the inspector stays scoped to the selected track.
 
                 for cmd in pending_cmds {
                     self.send_command(cmd);
@@ -2007,13 +1992,6 @@ impl DawApp {
 
                 *gesture_active |= synth_gesture;
                 *discrete_edited |= synth_discrete;
-
-                ui.separator();
-                if mixer_visible {
-                    ui.collapsing("Output meter", |ui| self.draw_peak_meter(ui));
-                } else {
-                    self.draw_peak_meter(ui);
-                }
             });
     }
 
@@ -2021,7 +1999,8 @@ impl DawApp {
         let Some((active_tid, monitor_input)) = self.live_input_target() else {
             return;
         };
-        let start_midi = ((i16::from(self.base_octave) + 1) * 12).clamp(24, 84) as u8;
+        // Same octave the QWERTY keys play; 25 keys from C8 still end below MIDI 127.
+        let start_midi = ((i16::from(self.base_octave) + 1) * 12).clamp(0, 127 - 24) as u8;
         let num_semitones = 25_u8;
         let end_midi = start_midi + num_semitones - 1;
 
@@ -2187,11 +2166,12 @@ impl eframe::App for DawApp {
                 self.last_midi_activity_time = Some(ui_time);
             }
         }
-        if let Some((_, is_error, set_time)) = &self.status_banner
-            && !is_error
-            && (ui_time - set_time) > 5.0
+        if self
+            .status_info
+            .as_ref()
+            .is_some_and(|(_, set_time)| ui_time - set_time > 5.0)
         {
-            self.status_banner = None;
+            self.status_info = None;
         }
 
         let file_label = self
@@ -2390,12 +2370,25 @@ impl eframe::App for DawApp {
                         );
                     });
                     if self.is_dirty {
-                        ui.label(
-                            egui::RichText::new("●  Edited")
-                                .size(11.0)
-                                .color(theme::role::SOLO),
-                        )
-                        .on_hover_text("Unsaved changes");
+                        let save_hint = format!(
+                            "Unsaved changes. Click to save ({}).",
+                            shortcut(&ctx, egui::Key::S)
+                        );
+                        if ui
+                            .add(
+                                egui::Label::new(
+                                    egui::RichText::new("●  Edited")
+                                        .size(11.0)
+                                        .color(theme::role::SOLO),
+                                )
+                                .sense(egui::Sense::click()),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(save_hint)
+                            .clicked()
+                        {
+                            self.save_project_or_pick(false, ui_time);
+                        }
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2409,22 +2402,24 @@ impl eframe::App for DawApp {
                                     "Audio Offline"
                                 })
                                 .small()
+                                .toggled(self.show_audio_settings, role::ACCENT, OnStyle::Tint)
                                 .tooltip("Audio output and MIDI input settings"),
                             )
                             .clicked()
                         {
-                            self.show_audio_settings = true;
+                            self.show_audio_settings = !self.show_audio_settings;
                         }
                         theme::status_dot(ui, if online { role::ONLINE } else { role::DANGER });
                         if ui
                             .add(
                                 Button::new("Export WAV…")
                                     .small()
+                                    .toggled(self.files.export.open, role::ACCENT, OnStyle::Tint)
                                     .tooltip("Render the song to a WAV file"),
                             )
                             .clicked()
                         {
-                            self.files.export.open = true;
+                            self.files.export.open = !self.files.export.open;
                         }
                         ui.add_space(6.0);
                         let (rect, _) =
@@ -2482,6 +2477,12 @@ impl eframe::App for DawApp {
                         metronome_gain: &mut self.metronome_gain,
                         count_in_flash,
                     },
+                    transport::TransportMasterUi {
+                        volume: &mut self.project.master_volume,
+                        peak_left: self.meter_peak_left,
+                        peak_right: self.meter_peak_right,
+                        clipped: &mut self.master_clipped,
+                    },
                     cmd_tx,
                 );
                 if transport_out.open_audio_settings {
@@ -2530,44 +2531,67 @@ impl eframe::App for DawApp {
                 use theme::{Button, Icon, palette, role};
                 ui.horizontal_centered(|ui| {
                     let mut dismiss = false;
-                    if let Some((msg, is_err, _)) = &self.status_banner {
-                        if *is_err {
-                            let (rect, _) = ui
-                                .allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
-                            theme::paint_icon(
-                                ui.painter(),
-                                Icon::Alert,
-                                rect.center(),
-                                12.0,
-                                role::SOLO,
-                            );
-                        }
-                        let color = if *is_err {
-                            egui::Color32::from_rgb(255, 170, 170)
-                        } else {
-                            palette::TEXT_MUTED
-                        };
+                    let mut dismiss_all = false;
+                    if let Some(msg) = self.status_errors.last() {
+                        let (rect, _) =
+                            ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                        theme::paint_icon(ui.painter(), Icon::Alert, rect.center(), 12.0, role::SOLO);
+                        let count = self.status_errors.len();
+                        let all = self.status_errors.join("
+");
                         ui.scope(|ui| {
-                            ui.set_max_width(ui.available_width() * 0.58);
+                            ui.set_max_width(ui.available_width() * 0.45);
                             ui.add(
-                                egui::Label::new(egui::RichText::new(msg).size(12.0).color(color))
-                                    .truncate(),
+                                egui::Label::new(
+                                    egui::RichText::new(msg)
+                                        .size(12.0)
+                                        .color(egui::Color32::from_rgb(255, 170, 170)),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(&all);
+                        });
+                        if count > 1 {
+                            ui.label(
+                                egui::RichText::new(format!("+{} more", count - 1))
+                                    .size(11.0)
+                                    .color(palette::TEXT_FAINT),
+                            )
+                            .on_hover_text(&all);
+                        }
+                        dismiss = ui
+                            .add(
+                                Button::icon(Icon::Close)
+                                    .small()
+                                    .kind(theme::Kind::Ghost)
+                                    .tooltip(if count > 1 {
+                                        "Dismiss this error (Shift-click: dismiss all)"
+                                    } else {
+                                        "Dismiss"
+                                    }),
+                            )
+                            .clicked();
+                        dismiss_all = dismiss && ui.input(|i| i.modifiers.shift);
+                    }
+                    if let Some((msg, _)) = &self.status_info {
+                        if !self.status_errors.is_empty() {
+                            ui.add_space(8.0);
+                        }
+                        ui.scope(|ui| {
+                            ui.set_max_width(ui.available_width() * 0.5);
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(msg).size(12.0).color(palette::TEXT_MUTED),
+                                )
+                                .truncate(),
                             )
                             .on_hover_text(msg);
                         });
-                        if *is_err {
-                            dismiss = ui
-                                .add(
-                                    Button::icon(Icon::Close)
-                                        .small()
-                                        .kind(theme::Kind::Ghost)
-                                        .tooltip("Dismiss"),
-                                )
-                                .clicked();
-                        }
                     }
-                    if dismiss {
-                        self.status_banner = None;
+                    if dismiss_all {
+                        self.status_errors.clear();
+                    } else if dismiss {
+                        self.status_errors.pop();
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let detail = self.audio_host.as_ref().map_or_else(
@@ -2782,6 +2806,9 @@ impl eframe::App for DawApp {
                         timeline_status = Some(message);
                     }
                     if t_out.loop_changed {
+                        self.send_command(Command::SetLoopEnabled(
+                            self.project.transport.loop_region.enabled,
+                        ));
                         self.send_command(Command::SetLoopRange {
                             start_tick: self.project.transport.loop_region.start_tick,
                             end_tick: self.project.transport.loop_region.end_tick,
@@ -3083,6 +3110,20 @@ impl eframe::App for DawApp {
                         if let Some(message) = p_out.status {
                             self.set_status(message, false, ui_time);
                         }
+                        if let Some(tick) = p_out.seek_tick {
+                            let cmd_tx = self.channels.as_mut().map(|c| &mut c.cmd_tx);
+                            self.transport
+                                .issue_seek_tick(tick, &mut self.project.transport, cmd_tx);
+                        }
+                        if p_out.loop_changed {
+                            self.send_command(Command::SetLoopEnabled(
+                                self.project.transport.loop_region.enabled,
+                            ));
+                            self.send_command(Command::SetLoopRange {
+                                start_tick: self.project.transport.loop_region.start_tick,
+                                end_tick: self.project.transport.loop_region.end_tick,
+                            });
+                        }
 
                         if timeline_dirty || p_out.sequence_dirty {
                             self.sync_sequence_to_engine();
@@ -3155,18 +3196,44 @@ impl eframe::App for DawApp {
     }
 }
 
-pub(crate) fn track_accent_color(track_id: u64) -> egui::Color32 {
-    const PALETTE: [egui::Color32; 8] = [
-        egui::Color32::from_rgb(76, 178, 232),
-        egui::Color32::from_rgb(102, 210, 152),
-        egui::Color32::from_rgb(242, 168, 76),
-        egui::Color32::from_rgb(196, 132, 238),
-        egui::Color32::from_rgb(238, 112, 136),
-        egui::Color32::from_rgb(92, 212, 206),
-        egui::Color32::from_rgb(228, 204, 88),
-        egui::Color32::from_rgb(138, 162, 246),
+/// Arms or disarms a track. Recording and live input go to a single track, so arming
+/// one disarms the rest: what is lit red is exactly what records.
+pub(crate) fn set_track_armed(project: &mut Project, track_id: u64, armed: bool) {
+    for track in &mut project.tracks {
+        if track.id == track_id {
+            track.armed = armed;
+        } else if armed {
+            track.armed = false;
+        }
+    }
+}
+
+/// Keeps at most one armed track (projects saved by older builds could arm several).
+pub(crate) fn normalize_armed_tracks(project: &mut Project) {
+    let mut seen = false;
+    for track in &mut project.tracks {
+        if track.armed {
+            track.armed = !seen;
+            seen = true;
+        }
+    }
+}
+
+/// Track identity color from the track's stored palette slot. The hues stay clear of the
+/// role colors that sit beside them on track headers (record red, solo amber, loop gold,
+/// monitor teal, mute magenta), so a track color never reads as a button state.
+pub(crate) fn track_accent_color(track: &daw_core::Track) -> egui::Color32 {
+    const PALETTE: [egui::Color32; daw_core::TRACK_COLOR_COUNT as usize] = [
+        egui::Color32::from_rgb(76, 178, 232),  // sky
+        egui::Color32::from_rgb(232, 128, 156), // rose
+        egui::Color32::from_rgb(92, 198, 124),  // emerald
+        egui::Color32::from_rgb(164, 134, 240), // violet
+        egui::Color32::from_rgb(174, 206, 92),  // lime
+        egui::Color32::from_rgb(118, 144, 244), // periwinkle
+        egui::Color32::from_rgb(148, 186, 140), // sage
+        egui::Color32::from_rgb(150, 166, 192), // steel
     ];
-    PALETTE[(track_id.saturating_sub(1) as usize) % PALETTE.len()]
+    PALETTE[usize::from(track.color.unwrap_or(0)) % PALETTE.len()]
 }
 
 /// Maps a [`monotonic_ns`] timestamp to the song tick heard at that moment, or `None`

@@ -295,7 +295,14 @@ pub struct Track {
     pub clap_instrument: Option<ClapPluginConfig>,
     #[serde(default)]
     pub clap_effect: Option<ClapPluginConfig>,
+    /// Slot in the UI's track color palette (`0..TRACK_COLOR_COUNT`). Stored so a track
+    /// keeps its color when others are added, removed, or reordered.
+    #[serde(default)]
+    pub color: Option<u8>,
 }
+
+/// Number of track colors in the UI palette.
+pub const TRACK_COLOR_COUNT: u8 = 8;
 
 const fn default_true() -> bool {
     true
@@ -392,7 +399,18 @@ impl Project {
                 audio_clips: Vec::new(),
                 clap_instrument: None,
                 clap_effect: None,
+                color: Some(0),
             });
+        }
+        // Older projects have no stored colors: hand out palette slots in track order.
+        for i in 0..self.tracks.len() {
+            if self.tracks[i]
+                .color
+                .is_none_or(|color| color >= TRACK_COLOR_COUNT)
+            {
+                self.tracks[i].color = None;
+                self.tracks[i].color = Some(self.next_track_color());
+            }
         }
 
         self.transport.playing = false;
@@ -615,6 +633,7 @@ impl Project {
             audio_clips: Vec::new(),
             clap_instrument: None,
             clap_effect: None,
+            color: Some(0),
         };
 
         Self {
@@ -661,6 +680,7 @@ impl Project {
     /// Appends a new instrument track and returns its unique ID.
     pub fn add_track(&mut self, name: impl Into<String>) -> u64 {
         let id = self.allocate_id();
+        let color = self.next_track_color();
         self.tracks.push(Track {
             id,
             name: name.into(),
@@ -676,8 +696,23 @@ impl Project {
             audio_clips: Vec::new(),
             clap_instrument: None,
             clap_effect: None,
+            color: Some(color),
         });
         id
+    }
+
+    /// The least-used palette slot (lowest first), so new tracks step through the palette
+    /// and fill gaps left by deleted tracks.
+    pub fn next_track_color(&self) -> u8 {
+        let mut used = [0_usize; TRACK_COLOR_COUNT as usize];
+        for track in &self.tracks {
+            if let Some(color) = track.color.filter(|&c| c < TRACK_COLOR_COUNT) {
+                used[usize::from(color)] += 1;
+            }
+        }
+        (0..TRACK_COLOR_COUNT)
+            .min_by_key(|&c| used[usize::from(c)])
+            .unwrap_or(0)
     }
 
     /// Renames `track_id` to a non-empty trimmed name. Returns `true` if changed.
@@ -1134,6 +1169,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn new_tracks_step_through_colors_and_fill_gaps() {
+        let mut project = Project::demo_4bar();
+        let ids: Vec<u64> = (0..3).map(|i| project.add_track(format!("T{i}"))).collect();
+        let colors = |p: &Project| p.tracks.iter().map(|t| t.color).collect::<Vec<_>>();
+        // Clip IDs share the allocator, but colors still step one slot per track.
+        assert_eq!(colors(&project), [Some(0), Some(1), Some(2), Some(3)]);
+        assert!(project.delete_track(ids[0]));
+        assert_eq!(project.add_track("Refill"), ids[2] + 1);
+        assert_eq!(project.tracks.last().unwrap().color, Some(1));
+    }
+
+    #[test]
+    fn sanitize_assigns_colors_to_older_projects() {
+        let mut project = Project::demo_4bar();
+        project.add_track("Second");
+        for track in &mut project.tracks {
+            track.color = None;
+        }
+        project.tracks[1].color = Some(200);
+        let project = project.sanitized();
+        assert_eq!(project.tracks[0].color, Some(0));
+        assert_eq!(project.tracks[1].color, Some(1));
+    }
+
+    #[test]
     fn project_serializes_and_compiles_demo_sequence() {
         let project = Project::demo_4bar();
         let json = serde_json::to_string(&project).expect("serialize project");
@@ -1228,6 +1288,7 @@ mod tests {
             audio_clips: Vec::new(),
             clap_instrument: None,
             clap_effect: None,
+            color: Some(0),
         }];
 
         let seq = project.compile_sequence();

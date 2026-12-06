@@ -94,6 +94,9 @@ pub(crate) struct Recovery {
     path: PathBuf,
     previous: Option<PathBuf>,
     next_save: f64,
+    /// Background serialize-and-write of the latest snapshot, so a large project never
+    /// stalls the UI thread. At most one runs at a time.
+    writer: Option<std::thread::JoinHandle<std::io::Result<()>>>,
 }
 
 impl Recovery {
@@ -121,6 +124,7 @@ impl Recovery {
             path,
             previous,
             next_save: 0.0,
+            writer: None,
         })
     }
 }
@@ -172,6 +176,7 @@ impl DawApp {
         self.history.clear();
         self.gesture_in_progress = false;
         self.project = project;
+        crate::normalize_armed_tracks(&mut self.project);
         let _ = self.piano_roll.close_clip();
         self.current_project_path = path;
         self.saved_project = (!dirty).then(|| self.project.clone());
@@ -262,10 +267,22 @@ impl DawApp {
     }
 
     fn poll_recovery(&mut self, ui_time: f64) {
+        self.write_recovery(ui_time, false);
+    }
+
+    /// Starts a recovery snapshot when one is due. The plugin state is captured here (it
+    /// needs the UI thread); serializing and writing happen on a worker thread. `wait`
+    /// blocks until the file is written.
+    fn write_recovery(&mut self, ui_time: f64, wait: bool) {
+        self.reap_recovery_writer(false, ui_time);
         let Some(recovery) = self.files.recovery.as_mut() else {
             return;
         };
-        if !self.is_dirty || recovery.previous.is_some() || ui_time < recovery.next_save {
+        if recovery.writer.is_some()
+            || !self.is_dirty
+            || recovery.previous.is_some()
+            || ui_time < recovery.next_save
+        {
             return;
         }
         recovery.next_save = ui_time + 10.0;
@@ -275,19 +292,53 @@ impl DawApp {
             origin: self.current_project_path.clone(),
             project: self.project.clone(),
         };
-        let result = (|| -> std::io::Result<()> {
-            if let Some(dir) = path.parent() {
-                std::fs::create_dir_all(dir)?;
+        let spawned = std::thread::Builder::new()
+            .name("overdaw-recovery".into())
+            .spawn(move || {
+                if let Some(dir) = path.parent() {
+                    std::fs::create_dir_all(dir)?;
+                }
+                write_atomically(&path, &serde_json::to_vec(&backup)?, true)
+            });
+        match spawned {
+            Ok(handle) => {
+                if let Some(recovery) = self.files.recovery.as_mut() {
+                    recovery.writer = Some(handle);
+                }
+                if wait {
+                    self.reap_recovery_writer(true, ui_time);
+                }
             }
-            write_atomically(&path, &serde_json::to_vec(&backup)?, true)
-        })();
+            Err(err) => {
+                self.set_status(format!("Recovery snapshot failed: {err}"), true, ui_time);
+            }
+        }
+    }
+
+    /// Collects a finished recovery write (or waits for it when `block`), reporting errors.
+    fn reap_recovery_writer(&mut self, block: bool, ui_time: f64) {
+        let Some(handle) = self
+            .files
+            .recovery
+            .as_mut()
+            .and_then(|recovery| recovery.writer.take_if(|h| block || h.is_finished()))
+        else {
+            return;
+        };
+        let result = handle
+            .join()
+            .unwrap_or_else(|_| Err(std::io::Error::other("recovery writer panicked")));
         if let Err(err) = result {
             self.set_status(format!("Recovery snapshot failed: {err}"), true, ui_time);
         }
     }
 
-    fn clear_recovery(&self) {
-        if let Some(recovery) = &self.files.recovery {
+    fn clear_recovery(&mut self) {
+        if let Some(recovery) = &mut self.files.recovery {
+            // Let an in-flight write land first, or it would re-create the file.
+            if let Some(handle) = recovery.writer.take() {
+                let _ = handle.join();
+            }
             let _ = std::fs::remove_file(&recovery.path);
         }
     }
@@ -435,7 +486,8 @@ impl DawApp {
                             true,
                             ui_time,
                         );
-                        self.poll_recovery(ui_time);
+                        // Written synchronously: the old file is only removed once this exists.
+                        self.write_recovery(ui_time, true);
                         if self
                             .files
                             .recovery

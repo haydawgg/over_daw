@@ -20,6 +20,15 @@ pub struct TransportRecordUi<'a> {
     pub count_in_flash: f32,
 }
 
+/// Master output shown at the right end of the transport row, visible in every view.
+pub struct TransportMasterUi<'a> {
+    pub volume: &'a mut f32,
+    pub peak_left: f32,
+    pub peak_right: f32,
+    /// Latched when the output went over 0 dBFS; cleared by clicking the meter.
+    pub clipped: &'a mut bool,
+}
+
 /// Action and undo-tracking signals returned by [`TransportBar::ui`].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct TransportOutput {
@@ -180,6 +189,7 @@ impl TransportBar {
         total_display_bars: u32,
         viewport: Option<(u64, u64)>,
         record: TransportRecordUi<'_>,
+        master: TransportMasterUi<'_>,
         mut cmd_tx: Option<&mut EngineCommands>,
     ) -> TransportOutput {
         let mut out = TransportOutput::default();
@@ -469,30 +479,39 @@ impl TransportBar {
                 out.discrete_edited = true;
             }
 
-            let mut start_bar =
-                ((transport.loop_region.start_tick / ticks_per_bar) as u32 + 1).clamp(1, max_bars);
-            let mut end_bar = (transport.loop_region.end_tick.div_ceil(ticks_per_bar) as u32)
-                .clamp(start_bar, max_bars);
+            // From/To read and edit as "bar" or "bar.beat" (To is the last beat included),
+            // so a beat-level loop set on the ruler shows exactly and can be typed.
+            let ticks_per_beat = sig.ticks_per_beat().max(1);
+            let beats_per_bar = (ticks_per_bar / ticks_per_beat).max(1);
+            let max_beats = u64::from(max_bars) * beats_per_bar;
+            let region = transport.loop_region;
+            let mut start_beat = (region.start_tick / ticks_per_beat).min(max_beats - 1);
+            let mut end_beat = region
+                .end_tick
+                .div_ceil(ticks_per_beat)
+                .clamp(start_beat + 1, max_beats);
 
-            let mut loop_range_changed = false;
             theme::caption(ui, "From");
             let start_resp = ui
                 .add(
-                    egui::DragValue::new(&mut start_bar)
-                        .range(1..=max_bars)
-                        .speed(0.1),
+                    egui::DragValue::new(&mut start_beat)
+                        .range(0..=max_beats - 1)
+                        .speed(0.2)
+                        .custom_formatter(|v, _| format_loop_start(v as u64, beats_per_bar))
+                        .custom_parser(|text| parse_loop_start(text, beats_per_bar)),
                 )
-                .on_hover_text("Loop start bar");
-            loop_range_changed |= start_resp.changed();
+                .on_hover_text("Loop start: bar or bar.beat (2 or 2.3)");
             theme::caption(ui, "To");
             let end_resp = ui
                 .add(
-                    egui::DragValue::new(&mut end_bar)
-                        .range(1..=max_bars)
-                        .speed(0.1),
+                    egui::DragValue::new(&mut end_beat)
+                        .range(1..=max_beats)
+                        .speed(0.2)
+                        .custom_formatter(|v, _| format_loop_end(v as u64, beats_per_bar))
+                        .custom_parser(|text| parse_loop_end(text, beats_per_bar)),
                 )
-                .on_hover_text("Loop end bar");
-            loop_range_changed |= end_resp.changed();
+                .on_hover_text("Loop end, inclusive: bar or bar.beat (4 = through bar 4)");
+            let loop_range_changed = start_resp.changed() || end_resp.changed();
 
             if start_resp.dragged()
                 || start_resp.is_pointer_button_down_on()
@@ -505,11 +524,24 @@ impl TransportBar {
             }
 
             if loop_range_changed {
-                if end_bar < start_bar {
-                    end_bar = start_bar;
+                // Only the edited end moves, so the other keeps any sub-beat position.
+                let mut start_tick = if start_resp.changed() {
+                    start_beat * ticks_per_beat
+                } else {
+                    region.start_tick
+                };
+                let mut end_tick = if end_resp.changed() {
+                    end_beat * ticks_per_beat
+                } else {
+                    region.end_tick
+                };
+                if end_tick <= start_tick {
+                    if start_resp.changed() {
+                        end_tick = start_tick + ticks_per_beat;
+                    } else {
+                        start_tick = end_tick.saturating_sub(ticks_per_beat);
+                    }
                 }
-                let start_tick = u64::from(start_bar - 1) * ticks_per_bar;
-                let end_tick = u64::from(end_bar) * ticks_per_bar;
                 transport.loop_region.start_tick = start_tick;
                 transport.loop_region.end_tick = end_tick;
                 if let Some(tx) = cmd_tx.as_deref_mut() {
@@ -519,6 +551,37 @@ impl TransportBar {
                     });
                 }
             }
+
+            // Master output, pinned to the right of the row. When the window is too narrow
+            // for it, it moves to its own line instead of painting over the loop controls.
+            const MASTER_WIDTH: f32 = 400.0;
+            // (`available_width` ignores the row's used space in a wrapping layout.)
+            if ui.max_rect().right() - ui.cursor().left() < MASTER_WIDTH {
+                ui.end_row();
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                draw_master_meter(ui, master.peak_left, master.peak_right, master.clipped);
+                theme::readout(ui, &crate::mixer::format_db(*master.volume), 66.0);
+                ui.spacing_mut().slider_width = 96.0;
+                let mut position = crate::mixer::gain_to_fader(*master.volume);
+                let response = crate::mixer::volume_slider(ui, &mut position, false);
+                if response.double_clicked() || response.changed() {
+                    *master.volume = if response.double_clicked() {
+                        1.0
+                    } else {
+                        crate::mixer::fader_to_gain(position)
+                    };
+                    if let Some(tx) = cmd_tx.as_deref_mut() {
+                        tx.send(Command::SetMasterVolume(*master.volume));
+                    }
+                }
+                if response.dragged() || response.is_pointer_button_down_on() {
+                    out.gesture_active = true;
+                } else if response.double_clicked() || response.changed() {
+                    out.discrete_edited = true;
+                }
+                theme::caption(ui, "Master");
+            });
         });
 
         // Interactive bar progress & click-to-seek strip.
@@ -648,7 +711,7 @@ impl TransportBar {
         let lane_height = (rect.height() - 17.0) / tracks.len().max(1) as f32;
         for (index, track) in tracks.iter().enumerate() {
             let y = rect.top() + 16.0 + index as f32 * lane_height;
-            let color = crate::track_accent_color(track.id);
+            let color = crate::track_accent_color(track);
             let intervals = track
                 .clips
                 .iter()
@@ -716,6 +779,102 @@ impl TransportBar {
     }
 }
 
+
+/// Compact horizontal L/R output meter with a latched clip light (click to clear).
+fn draw_master_meter(ui: &mut egui::Ui, peak_left: f32, peak_right: f32, clipped: &mut bool) {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(132.0, 22.0), egui::Sense::click());
+    if response.clicked() {
+        *clipped = false;
+    }
+    let response = response.on_hover_text(if *clipped {
+        "Master output clipped (went over 0 dBFS). Click to clear."
+    } else {
+        "Master output level, -60 to 0 dBFS"
+    });
+    let painter = ui.painter_at(rect);
+    painter.rect(
+        rect,
+        4.0,
+        palette::BG0,
+        egui::Stroke::new(1.0, palette::BORDER),
+        egui::StrokeKind::Inside,
+    );
+    let led = egui::Rect::from_min_max(
+        egui::pos2(rect.right() - 16.0, rect.top() + 4.0),
+        egui::pos2(rect.right() - 4.0, rect.bottom() - 4.0),
+    );
+    painter.rect_filled(
+        led,
+        2.0,
+        if *clipped {
+            role::DANGER
+        } else {
+            palette::BG3
+        },
+    );
+    let bars = egui::Rect::from_min_max(
+        egui::pos2(rect.left() + 4.0, rect.top() + 4.0),
+        egui::pos2(led.left() - 4.0, rect.bottom() - 4.0),
+    );
+    let row_h = (bars.height() - 2.0) / 2.0;
+    for (index, amp) in [peak_left, peak_right].into_iter().enumerate() {
+        let row = egui::Rect::from_min_size(
+            egui::pos2(bars.left(), bars.top() + index as f32 * (row_h + 2.0)),
+            egui::vec2(bars.width(), row_h),
+        );
+        crate::mixer::paint_zoned_level(&painter, row, amp, false);
+    }
+    if response.hovered() && *clipped {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+}
+
+/// "2" for a bar line, "2.3" for beat 3 of bar 2 (`beat` is 0-based).
+fn format_loop_start(beat: u64, beats_per_bar: u64) -> String {
+    let (bar, beat_in_bar) = (beat / beats_per_bar + 1, beat % beats_per_bar + 1);
+    if beat_in_bar == 1 {
+        bar.to_string()
+    } else {
+        format!("{bar}.{beat_in_bar}")
+    }
+}
+
+/// Inclusive end: "4" through the end of bar 4, "3.2" through beat 2 of bar 3.
+/// `end_beat` is the exclusive end in 0-based beats.
+fn format_loop_end(end_beat: u64, beats_per_bar: u64) -> String {
+    if end_beat.is_multiple_of(beats_per_bar) {
+        (end_beat / beats_per_bar).to_string()
+    } else {
+        let last = end_beat.saturating_sub(1);
+        format!("{}.{}", last / beats_per_bar + 1, last % beats_per_bar + 1)
+    }
+}
+
+/// Parses "bar" or "bar.beat" into `(bar, Some(beat))`, both 1-based and in range.
+fn parse_bar_beat(text: &str, beats_per_bar: u64) -> Option<(u64, Option<u64>)> {
+    let mut parts = text.trim().splitn(2, ['.', ':']);
+    let bar: u64 = parts.next()?.trim().parse().ok()?;
+    let beat = match parts.next() {
+        Some(beat) if !beat.trim().is_empty() => Some(beat.trim().parse::<u64>().ok()?),
+        _ => None,
+    };
+    (bar >= 1 && beat.is_none_or(|b| (1..=beats_per_bar).contains(&b))).then_some((bar, beat))
+}
+
+fn parse_loop_start(text: &str, beats_per_bar: u64) -> Option<f64> {
+    let (bar, beat) = parse_bar_beat(text, beats_per_bar)?;
+    Some(((bar - 1) * beats_per_bar + beat.unwrap_or(1) - 1) as f64)
+}
+
+fn parse_loop_end(text: &str, beats_per_bar: u64) -> Option<f64> {
+    let (bar, beat) = parse_bar_beat(text, beats_per_bar)?;
+    Some(match beat {
+        None => bar * beats_per_bar,
+        Some(beat) => (bar - 1) * beats_per_bar + beat,
+    } as f64)
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -733,6 +892,8 @@ mod tests {
             let mut count_in_bars = 2;
             let mut metronome_enabled = false;
             let mut metronome_gain = 0.5;
+            let mut master_volume = 1.0;
+            let mut master_clipped = false;
             let mut output = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
@@ -755,6 +916,12 @@ mod tests {
                             metronome_enabled: &mut metronome_enabled,
                             metronome_gain: &mut metronome_gain,
                             count_in_flash: 1.0,
+                        },
+                        TransportMasterUi {
+                            volume: &mut master_volume,
+                            peak_left: 0.0,
+                            peak_right: 0.0,
+                            clipped: &mut master_clipped,
                         },
                         Some(&mut commands),
                     );
@@ -794,5 +961,26 @@ mod tests {
         let taps = [0.0, 3.0, 3.5, 4.0, 4.5, 5.0];
         assert_eq!(tap_tempo(&taps), Some(120.0));
         assert_eq!(tap_tempo(&[0.0, 10.0]), Some(MIN_BPM));
+    }
+}
+
+#[cfg(test)]
+mod loop_field_tests {
+    use super::*;
+
+    #[test]
+    fn loop_fields_round_trip_bars_and_beats() {
+        assert_eq!(format_loop_start(0, 4), "1");
+        assert_eq!(format_loop_start(6, 4), "2.3");
+        assert_eq!(format_loop_end(16, 4), "4");
+        assert_eq!(format_loop_end(10, 4), "3.2");
+        for beat in 0..32 {
+            assert_eq!(parse_loop_start(&format_loop_start(beat, 4), 4), Some(beat as f64));
+            let end = beat + 1;
+            assert_eq!(parse_loop_end(&format_loop_end(end, 4), 4), Some(end as f64));
+        }
+        assert_eq!(parse_loop_start("2:3", 4), Some(6.0));
+        assert_eq!(parse_loop_start("0", 4), None);
+        assert_eq!(parse_loop_end("3.5", 4), None);
     }
 }

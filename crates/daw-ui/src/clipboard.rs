@@ -131,6 +131,10 @@ pub(crate) struct EditShortcuts {
     pub paste: Option<ClipboardItem>,
     pub duplicate: bool,
     pub select_all: bool,
+    /// Ctrl+L: loop playback over the selection.
+    pub loop_selection: bool,
+    /// Ctrl+E: split at the playhead.
+    pub split: bool,
 }
 
 pub(crate) fn edit_shortcuts(ui: &egui::Ui) -> EditShortcuts {
@@ -151,6 +155,8 @@ pub(crate) fn edit_shortcuts(ui: &egui::Ui) -> EditShortcuts {
                 } if modifiers.command_only() => match key {
                     egui::Key::D => out.duplicate = true,
                     egui::Key::A => out.select_all = true,
+                    egui::Key::L => out.loop_selection = true,
+                    egui::Key::E => out.split = true,
                     _ => {}
                 },
                 _ => {}

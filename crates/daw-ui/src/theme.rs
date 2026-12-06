@@ -87,7 +87,8 @@ pub fn install(ctx: &egui::Context) {
     ctx.style_mut_of(egui::Theme::Dark, apply_style);
 }
 
-/// Bundle the same three weights on every platform, retaining egui's glyph fallbacks.
+/// Bundle the same fonts on every platform (Inter in three weights, JetBrains Mono NL for
+/// numbers), retaining egui's glyph fallbacks.
 fn install_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     let fallback = fonts.families[&FontFamily::Proportional].clone();
@@ -115,6 +116,20 @@ fn install_fonts(ctx: &egui::Context) {
         faces.insert(0, name.into());
         fonts.families.insert(family, faces);
     }
+    // Numbers (timecode, dB, BPM, values) use a true fixed-width face so they don't
+    // jitter as they change. JetBrains Mono's no-ligature cut sits better beside Inter
+    // than egui's default Hack; Hack and the rest stay behind it as glyph fallbacks.
+    fonts.font_data.insert(
+        "JetBrains Mono NL".into(),
+        Arc::new(FontData::from_static(include_bytes!(
+            "../assets/jetbrains-mono/JetBrainsMonoNL-Regular.ttf"
+        ))),
+    );
+    fonts
+        .families
+        .entry(FontFamily::Monospace)
+        .or_default()
+        .insert(0, "JetBrains Mono NL".into());
     ctx.set_fonts(fonts);
 }
 
@@ -171,8 +186,10 @@ fn apply_style(style: &mut egui::Style) {
     };
     v.widgets.noninteractive = widget(BG2, BG1, BORDER, TEXT_MUTED, 0.0);
     // `bg_fill` paints slider rails and checkbox wells: a recessed dark track that reads
-    // on every surface. Buttons use `weak_bg_fill`.
-    v.widgets.inactive = widget(BG3, BG0, BORDER, TEXT, 0.0);
+    // on every surface. `weak_bg_fill` paints egui's own framed widgets, which here are
+    // editable values (DragValue, slider value boxes, combo boxes): recessed like the
+    // read-only readouts, so they don't pass for the raised `theme::Button`s beside them.
+    v.widgets.inactive = widget(BG0, BG0, BORDER, TEXT, 0.0);
     v.widgets.hovered = widget(BG4, BG0, BORDER_STRONG, Color32::WHITE, 0.0);
     // Pressed: darker and one point smaller, so it reads as pushed in.
     v.widgets.active = widget(BG2, BG2, role::ACCENT, Color32::WHITE, -1.0);
@@ -872,11 +889,18 @@ pub fn labeled(ui: &mut Ui, text: &str, add: impl FnOnce(&mut Ui) -> Response) -
 
 /// Highlight the editor that owns note or clip shortcuts.
 pub fn editor_heading(ui: &mut Ui, text: &str, active: bool) -> Response {
-    let response = ui.add(
-        egui::Label::new(heading(text))
-            .truncate()
-            .sense(Sense::click()),
-    );
+    let text = heading(text).color(if active {
+        palette::TEXT
+    } else {
+        palette::TEXT_MUTED
+    });
+    let response = ui
+        .add(egui::Label::new(text).truncate().sense(Sense::click()))
+        .on_hover_text(if active {
+            "This editor has the keyboard (shortcuts apply here)"
+        } else {
+            "Click to send shortcuts to this editor"
+        });
     if response.clicked() {
         response.surrender_focus();
     }
@@ -888,6 +912,21 @@ pub fn editor_heading(ui: &mut Ui, text: &str, active: bool) -> Response {
         );
     }
     response
+}
+
+/// Outlines the editor pane that owns note or clip shortcuts, so it's obvious where
+/// Delete, Ctrl+C, and the arrow keys will act. Call last, over the pane's content.
+/// `top` is where the pane started in `ui` (its cursor before drawing).
+pub fn pane_focus_frame(ui: &Ui, top: f32, active: bool) {
+    if active {
+        let used = ui.min_rect();
+        ui.painter().rect_stroke(
+            egui::Rect::from_min_max(egui::pos2(used.left(), top), used.max),
+            CornerRadius::same(4),
+            Stroke::new(1.5, role::ACCENT_HOVER.gamma_multiply(0.6)),
+            StrokeKind::Inside,
+        );
+    }
 }
 
 /// Section heading in semibold.

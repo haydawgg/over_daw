@@ -41,6 +41,10 @@ enum TimelineDrag {
     LoopEdge {
         start: bool,
     },
+    /// Shift+drag on the ruler: draws a new loop from `anchor` (snapped tick).
+    LoopNew {
+        anchor: u64,
+    },
     Moving {
         track_id: u64,
         clip: SelectedClip,
@@ -67,6 +71,8 @@ pub struct TimelineView {
     pub(crate) selection: Vec<ClipRef>,
     /// Inline track rename: `(track_id, draft name, focus already requested)`.
     renaming: Option<(u64, String, bool)>,
+    /// Inline clip rename: `(track_id, clip, draft name, focus already requested)`.
+    clip_renaming: Option<(u64, SelectedClip, String, bool)>,
     pub(crate) file_drop_target: Option<(u64, u64)>,
     pub(crate) viewport_ticks: Option<(u64, u64)>,
     pub(crate) follow_playhead: bool,
@@ -87,6 +93,7 @@ impl Default for TimelineView {
             menu_lane: None,
             selection: Vec::new(),
             renaming: None,
+            clip_renaming: None,
             file_drop_target: None,
             viewport_ticks: None,
             follow_playhead: false,
@@ -112,6 +119,9 @@ impl TimelineView {
         recording_preview: Option<(u64, u64, u64)>,
     ) -> TimelineOutput {
         let mut out = TimelineOutput::default();
+        let pane_top = ui.cursor().top();
+        // Screen rect of the header of the clip being renamed, found while painting.
+        let mut rename_rect: Option<egui::Rect> = None;
         let sig = project.transport.time_signature;
         let ticks_per_beat = sig.ticks_per_beat().max(1);
         let ticks_per_bar = sig.ticks_per_bar().max(1);
@@ -136,16 +146,24 @@ impl TimelineView {
             ui.add_space(6.0);
 
             let can_add_track = project.tracks.len() < MAX_TRACKS;
+            // Ctrl+T works from any pane; the piano keys ignore Ctrl chords.
+            let add_track_shortcut = can_add_track
+                && crate::editor_shortcuts_allowed(ui.ctx())
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::T));
             if ui
                 .add_enabled(
                     can_add_track,
                     Button::new("Track")
                         .with_icon(Icon::Plus)
                         .small()
-                        .tooltip("Add a track"),
+                        .tooltip(format!(
+                            "Add a track ({})",
+                            clipboard::shortcut_text(ui.ctx(), egui::Key::T)
+                        )),
                 )
                 .on_disabled_hover_text("Maximum 16 tracks reached")
                 .clicked()
+                || add_track_shortcut
             {
                 let idx = project.tracks.len() + 1;
                 let tid = project.add_track(format!("Track {idx}"));
@@ -361,7 +379,9 @@ impl TimelineView {
                 egui::Sense::click_and_drag(),
             );
             ruler_viewport_rect = r_rect;
-            ruler_resp_opt = Some(r_resp);
+            ruler_resp_opt = Some(r_resp.on_hover_text(
+                "Click or drag to move the playhead · drag a loop edge to resize the loop ·                  Shift+drag to draw a new loop",
+            ));
         });
 
         // 2. Vertically scrollable Track Gutter + Horizontally scrollable Track Lanes.
@@ -398,9 +418,12 @@ impl TimelineView {
                             let track_name = project.tracks[idx].name.clone();
                             let muted = project.tracks[idx].muted;
                             let solo = project.tracks[idx].solo;
+                            // Silent because another track is soloed (not muted itself).
+                            let solo_silenced =
+                                !solo && !muted && project.tracks.iter().any(|t| t.solo);
                             let armed = project.tracks[idx].armed;
                             let monitor = project.tracks[idx].monitor_input;
-                            let accent = crate::track_accent_color(track_id);
+                            let accent = crate::track_accent_color(&project.tracks[idx]);
                             let is_selected = *selected_track_id == Some(track_id);
 
                             let (row_rect, row_resp) = ui.allocate_exact_size(
@@ -436,7 +459,10 @@ impl TimelineView {
                                 self.renaming = Some((track_id, track_name.clone(), false));
                             }
                             row_resp.context_menu(|ui| {
-                                if ui.button("Rename Track").clicked() {
+                                if ui
+                                    .add(egui::Button::new("Rename Track").shortcut_text("F2"))
+                                    .clicked()
+                                {
                                     self.renaming = Some((track_id, track_name.clone(), false));
                                     ui.close();
                                 }
@@ -521,12 +547,21 @@ impl TimelineView {
                                         egui::Label::new(
                                             egui::RichText::new(&track_name)
                                                 .strong()
-                                                .color(egui::Color32::from_rgb(224, 232, 242)),
+                                                .color(if muted || solo_silenced {
+                                                    theme::palette::TEXT_FAINT
+                                                } else {
+                                                    egui::Color32::from_rgb(224, 232, 242)
+                                                }),
                                         )
                                         .selectable(false)
                                         .truncate(),
                                     )
-                                    .on_hover_text("Double-click to rename · right-click for track options");
+                                    .on_hover_text(if solo_silenced {
+                                        "Silent: another track is soloed
+Double-click or press F2 to rename · right-click for track options"
+                                    } else {
+                                        "Double-click or press F2 to rename · right-click for track options"
+                                    });
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
@@ -566,18 +601,11 @@ impl TimelineView {
                                             armed,
                                             role::RECORD,
                                             OnStyle::Solid,
-                                            "Record arm (Shift-click to arm several)",
+                                            "Record arm: MIDI recording and live input go to this track",
                                         ))
                                         .clicked()
                                     {
-                                        let next_armed = !armed;
-                                        let shift = ui.input(|i| i.modifiers.shift);
-                                        if next_armed && !shift {
-                                            for t in &mut project.tracks {
-                                                t.armed = false;
-                                            }
-                                        }
-                                        project.tracks[idx].armed = next_armed;
+                                        crate::set_track_armed(project, track_id, !armed);
                                         out.discrete_edited = true;
                                     }
                                     if ui
@@ -634,7 +662,10 @@ impl TimelineView {
                             for track_idx in 0..project.tracks.len() {
                                 let track_id = project.tracks[track_idx].id;
                                 let is_track_selected = *selected_track_id == Some(track_id);
-                                let track_muted = project.tracks[track_idx].muted;
+                                // Muted, or silent because another track is soloed.
+                                let track_muted = project.tracks[track_idx].muted
+                                    || (!project.tracks[track_idx].solo
+                                        && project.tracks.iter().any(|t| t.solo));
 
                                 let (lane_rect, lane_resp) = ui.allocate_exact_size(
                                     egui::vec2(canvas_width, lane_height),
@@ -722,7 +753,19 @@ impl TimelineView {
                                         pos,
                                     ) {
                                         *selected_clip = Some(hit);
-                                        out.open_clip_editor = true;
+                                        // Double-click the name strip to rename; the body opens
+                                        // the editor.
+                                        let on_header = hit.bounds(project, track_id).is_some_and(
+                                            |(start, len)| {
+                                                let r = clip_rect(lane_rect, start, len, px_per_tick);
+                                                pos.y <= r.top() + CLIP_HEADER_HEIGHT
+                                            },
+                                        );
+                                        if on_header {
+                                            self.start_clip_rename(project, track_id, hit);
+                                        } else {
+                                            out.open_clip_editor = true;
+                                        }
                                     } else {
                                         let raw_tick = ((pos.x - lane_rect.left()).max(0.0)
                                             / px_per_tick)
@@ -849,10 +892,11 @@ impl TimelineView {
 
                                 // Paint lane background & bar/beat lines.
                                 let lp = ui.painter_at(lane_rect);
+                                // Lanes sit below the panel surface so clips, not chrome, stand out.
                                 let lane_bg = if is_track_selected {
-                                    egui::Color32::from_rgb(30, 36, 46)
+                                    egui::Color32::from_rgb(24, 29, 38)
                                 } else {
-                                    egui::Color32::from_rgb(22, 26, 34)
+                                    LANE_BG
                                 };
                                 lp.rect_filled(lane_rect, 0.0, lane_bg);
 
@@ -888,7 +932,7 @@ impl TimelineView {
                                     egui::Stroke::new(1.0, egui::Color32::from_rgb(40, 46, 58)),
                                 );
 
-                                let track_accent = crate::track_accent_color(track_id);
+                                let track_accent = crate::track_accent_color(&project.tracks[track_idx]);
                                 // Paint MIDI clips in this track.
                                 for clip in &project.tracks[track_idx].clips {
                                     let cr = clip_rect(
@@ -949,7 +993,7 @@ impl TimelineView {
                                         egui::StrokeKind::Inside,
                                     );
 
-                                    let header_h = 15.0;
+                                    let header_h = CLIP_HEADER_HEIGHT;
                                     let header_rect = egui::Rect::from_min_max(
                                         cr.min,
                                         egui::pos2(
@@ -959,9 +1003,14 @@ impl TimelineView {
                                     );
                                     lp.rect_filled(
                                         header_rect,
-                                        3.0,
+                                        CLIP_HEADER_RADIUS,
                                         egui::Color32::from_rgba_unmultiplied(0, 0, 0, 56),
                                     );
+                                    if self.clip_renaming.as_ref().is_some_and(|r| {
+                                        (r.0, r.1) == (track_id, SelectedClip::Midi(clip.id))
+                                    }) {
+                                        rename_rect = Some(header_rect.intersect(lp.clip_rect()));
+                                    }
                                     lp.with_clip_rect(header_rect).text(
                                         egui::pos2(cr.left() + 6.0, cr.top() + 2.0),
                                         egui::Align2::LEFT_TOP,
@@ -1084,7 +1133,7 @@ impl TimelineView {
                                         egui::StrokeKind::Inside,
                                     );
 
-                                    let header_h = 15.0;
+                                    let header_h = CLIP_HEADER_HEIGHT;
                                     let header_rect = egui::Rect::from_min_max(
                                         cr.min,
                                         egui::pos2(
@@ -1094,9 +1143,14 @@ impl TimelineView {
                                     );
                                     lp.rect_filled(
                                         header_rect,
-                                        3.0,
+                                        CLIP_HEADER_RADIUS,
                                         egui::Color32::from_rgba_unmultiplied(0, 0, 0, 56),
                                     );
+                                    if self.clip_renaming.as_ref().is_some_and(|r| {
+                                        (r.0, r.1) == (track_id, SelectedClip::Audio(ac.id))
+                                    }) {
+                                        rename_rect = Some(header_rect.intersect(lp.clip_rect()));
+                                    }
                                     let title_label = if missing {
                                         format!("AUD · {} (missing)", ac.name)
                                     } else {
@@ -1218,7 +1272,21 @@ impl TimelineView {
                                     clip,
                                     grab_offset_ticks,
                                 } => {
-                                    if let Some((target, rect, pos)) = drop_lane
+                                    // Off the lanes (above, below, or over the headers) the
+                                    // clip follows the nearest lane rather than cancelling.
+                                    let move_lane = drop_lane.or_else(|| {
+                                        let pos = pointer?;
+                                        lane_rects
+                                            .iter()
+                                            .min_by(|a, b| {
+                                                let d = |r: &egui::Rect| {
+                                                    (pos.y.clamp(r.top(), r.bottom()) - pos.y).abs()
+                                                };
+                                                d(&a.2).total_cmp(&d(&b.2))
+                                            })
+                                            .map(|&(track, rect, _)| (track, rect, pos))
+                                    });
+                                    if let Some((target, rect, pos)) = move_lane
                                         && let Some((old_start, length)) =
                                             clip.bounds(project, track_id)
                                     {
@@ -1431,7 +1499,18 @@ impl TimelineView {
             if ruler_resp.hovered() || ruler_resp.dragged() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
-            if ruler_resp.drag_started() {
+            let ruler_tick_at = |x: f32| {
+                snap_tick(((x - ruler_origin_x).max(0.0) / px_per_tick) as u64, snap_step)
+                    .min(canvas_ticks)
+            };
+            if ruler_resp.drag_started() && ui.input(|i| i.modifiers.shift) {
+                if let Some(pos) = ui.input(|input| input.pointer.press_origin()) {
+                    self.drag = TimelineDrag::LoopNew {
+                        anchor: ruler_tick_at(pos.x),
+                    };
+                }
+                *editor_focus = EditorFocus::Timeline;
+            } else if ruler_resp.drag_started() {
                 self.drag = ui
                     .input(|input| input.pointer.press_origin())
                     .and_then(|pos| {
@@ -1455,6 +1534,7 @@ impl TimelineView {
                     .unwrap_or(TimelineDrag::ScrubbingRuler);
                 *editor_focus = EditorFocus::Timeline;
             }
+            let mut loop_edge_preview_x: Option<f32> = None;
             if let TimelineDrag::LoopEdge { start } = self.drag
                 && let Some(pos) = ui.input(|input| input.pointer.interact_pos())
             {
@@ -1482,12 +1562,36 @@ impl TimelineView {
                         out.discrete_edited = true;
                     }
                 } else {
-                    let x = ruler_origin_x + next as f32 * px_per_tick;
-                    ui.painter_at(ruler_viewport_rect).vline(
-                        x,
-                        ruler_viewport_rect.y_range(),
-                        egui::Stroke::new(2.0, egui::Color32::GOLD),
-                    );
+                    // Painted after the ruler background below, or it would be covered.
+                    loop_edge_preview_x = Some(ruler_origin_x + next as f32 * px_per_tick);
+                }
+            }
+            let mut loop_new_preview: Option<(f32, f32)> = None;
+            if let TimelineDrag::LoopNew { anchor } = self.drag
+                && let Some(pos) = ui.input(|input| input.pointer.interact_pos())
+            {
+                let tick = ruler_tick_at(pos.x);
+                let min_len = snap_step.max(1);
+                let (mut start, mut end) = (anchor.min(tick), anchor.max(tick));
+                if end - start < min_len {
+                    end = (start + min_len).min(canvas_ticks.max(min_len));
+                    start = end.saturating_sub(min_len);
+                }
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                if release {
+                    let region = &mut project.transport.loop_region;
+                    if (region.start_tick, region.end_tick, region.enabled) != (start, end, true) {
+                        region.start_tick = start;
+                        region.end_tick = end;
+                        region.enabled = true;
+                        out.loop_changed = true;
+                        out.discrete_edited = true;
+                    }
+                } else {
+                    loop_new_preview = Some((
+                        ruler_origin_x + start as f32 * px_per_tick,
+                        ruler_origin_x + end as f32 * px_per_tick,
+                    ));
                 }
             }
             if (ruler_resp.clicked()
@@ -1548,6 +1652,21 @@ impl TimelineView {
                         egui::Stroke::new(2.0, egui::Color32::GOLD),
                     );
                 }
+            }
+
+            if let Some((x0, x1)) = loop_new_preview {
+                let band = egui::Rect::from_x_y_ranges(x0..=x1, ruler_viewport_rect.y_range());
+                rp.rect_filled(band, 0.0, egui::Color32::from_rgba_unmultiplied(250, 194, 72, 60));
+                for x in [x0, x1] {
+                    rp.vline(x, ruler_viewport_rect.y_range(), egui::Stroke::new(2.0, egui::Color32::GOLD));
+                }
+            }
+            if let Some(x) = loop_edge_preview_x {
+                rp.vline(
+                    x,
+                    ruler_viewport_rect.y_range(),
+                    egui::Stroke::new(2.0, egui::Color32::GOLD),
+                );
             }
 
             for beat in visible_beats(
@@ -1626,6 +1745,19 @@ impl TimelineView {
                 actions.push(ClipAction::Delete);
             } else if has_selection && edit.duplicate {
                 actions.push(ClipAction::Duplicate);
+            } else if has_selection && edit.loop_selection {
+                actions.push(ClipAction::LoopSelection);
+            } else if self.selection.len() == 1 && edit.split {
+                actions.push(ClipAction::Split);
+            } else if crate::key_pressed_once(ui, egui::Key::F2) {
+                // F2 renames the one selected clip, otherwise the selected track.
+                if self.selection.len() == 1 {
+                    actions.push(ClipAction::Rename);
+                } else if let Some(track) =
+                    selected_track_id.and_then(|id| project.tracks.iter().find(|t| t.id == id))
+                {
+                    self.renaming = Some((track.id, track.name.clone(), false));
+                }
             }
             if let (Some(item), Some(track)) = (edit.paste, *selected_track_id) {
                 actions.push(ClipAction::Paste {
@@ -1665,7 +1797,82 @@ impl TimelineView {
             self.drag = TimelineDrag::None;
         }
 
+        self.show_clip_rename(ui, project, rename_rect, &mut out);
+        theme::pane_focus_frame(ui, pane_top, *editor_focus == EditorFocus::Timeline);
         out
+    }
+
+    fn start_clip_rename(&mut self, project: &Project, track: u64, clip: SelectedClip) {
+        let name = match clip {
+            SelectedClip::Midi(id) => project.clip(track, id).map(|c| c.name.clone()),
+            SelectedClip::Audio(id) => project.audio_clip(track, id).map(|c| c.name.clone()),
+        };
+        if let Some(name) = name {
+            self.clip_renaming = Some((track, clip, name, false));
+        }
+    }
+
+    /// Inline name field over the renamed clip's header. Enter or clicking away keeps
+    /// the name; Escape cancels. Scrolled out of view, the rename is dropped.
+    fn show_clip_rename(
+        &mut self,
+        ui: &egui::Ui,
+        project: &mut Project,
+        rect: Option<egui::Rect>,
+        out: &mut TimelineOutput,
+    ) {
+        let Some((track, clip, draft, focused)) = self.clip_renaming.as_mut() else {
+            return;
+        };
+        let Some(rect) = rect.filter(|r| r.width() > 24.0) else {
+            // A rename started by a menu or F2 runs after painting, so the header isn't
+            // known until next frame. Drop it only once it has actually been shown.
+            if *focused {
+                self.clip_renaming = None;
+            } else {
+                ui.ctx().request_repaint();
+            }
+            return;
+        };
+        let (track, clip) = (*track, *clip);
+        let width = rect.width().max(140.0);
+        let response = egui::Area::new(egui::Id::unique("timeline_clip_rename"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(rect.left_top() - egui::vec2(1.0, 3.0))
+            .show(ui.ctx(), |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(draft)
+                        .desired_width(width)
+                        .font(egui::TextStyle::Small)
+                        .hint_text("Clip name"),
+                )
+            })
+            .inner;
+        let cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        if !*focused {
+            response.request_focus();
+            *focused = true;
+            return;
+        }
+        if !(response.lost_focus() || !response.has_focus() || cancel) {
+            return;
+        }
+        let name = draft.trim().to_owned();
+        self.clip_renaming = None;
+        if cancel || name.is_empty() {
+            return;
+        }
+        let slot = match clip {
+            SelectedClip::Midi(id) => project.clip_mut(track, id).map(|c| &mut c.name),
+            SelectedClip::Audio(id) => project.audio_clip_mut(track, id).map(|c| &mut c.name),
+        };
+        if let Some(slot) = slot
+            && *slot != name
+        {
+            out.status = Some(format!("Renamed clip “{slot}” to “{name}”"));
+            *slot = name;
+            out.discrete_edited = true;
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1886,6 +2093,15 @@ impl TimelineView {
         let group = self.selection.clone();
         match action {
             ClipAction::Edit => out.open_clip_editor = true,
+            ClipAction::Rename => {
+                let target = match self.selection.as_slice() {
+                    [only] => Some(*only),
+                    _ => selected_track.zip(*selected_clip),
+                };
+                if let Some((track, clip)) = target {
+                    self.start_clip_rename(project, track, clip);
+                }
+            }
             ClipAction::Copy | ClipAction::Cut => {
                 let Some(item) = ClipboardItem::from_clips(project, &group) else {
                     out.status = Some("Select clips to copy".to_owned());
@@ -1926,6 +2142,21 @@ impl TimelineView {
                 ));
                 self.select_edited(ui, project, pasted, selected_track, selected_clip, out);
             }
+            ClipAction::LoopSelection => {
+                if let Some((start, end)) = clipboard::group_span(project, &group) {
+                    let region = &mut project.transport.loop_region;
+                    region.start_tick = start;
+                    region.end_tick = end.max(start + 1);
+                    region.enabled = true;
+                    out.loop_changed = true;
+                    out.discrete_edited = true;
+                    out.status = Some(format!(
+                        "Looping {} to {}",
+                        daw_core::tick_to_musical_position(start, sig),
+                        daw_core::tick_to_musical_position(end, sig)
+                    ));
+                }
+            }
             ClipAction::Duplicate => {
                 let copies = clipboard::duplicate_clips(project, &group);
                 out.status = Some(format!(
@@ -1941,6 +2172,8 @@ impl TimelineView {
                     mark_clip_edit(out, clip);
                     *selected_clip = Some(right);
                     self.selection = vec![(track, right)];
+                } else {
+                    out.status = Some("Move the playhead inside the clip to split it".to_owned());
                 }
             }
             ClipAction::Locate(path) => out.relink_path = Some(path),
@@ -1988,6 +2221,7 @@ impl TimelineView {
 /// An arrangement edit requested from a menu or shortcut, applied to the selection.
 enum ClipAction {
     Edit,
+    Rename,
     Copy,
     Cut,
     Paste {
@@ -1996,6 +2230,7 @@ enum ClipAction {
         item: ClipboardItem,
     },
     Duplicate,
+    LoopSelection,
     Split,
     Delete,
     Locate(std::path::PathBuf),
@@ -2098,9 +2333,23 @@ fn lerp_color(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
 }
 
 /// Clip body tinted with its track's accent color.
+/// Height of a clip's name strip (double-click it to rename).
+const CLIP_HEADER_HEIGHT: f32 = 15.0;
+
+/// Clip headers round only the top corners, matching the clip body's 4 px radius.
+const CLIP_HEADER_RADIUS: egui::CornerRadius = egui::CornerRadius {
+    nw: 4,
+    ne: 4,
+    sw: 0,
+    se: 0,
+};
+
+/// Unselected lane background (recessed below `palette::BG1`).
+const LANE_BG: egui::Color32 = egui::Color32::from_rgb(15, 18, 25);
+
+/// Clip bodies stay dark so their note previews and labels carry the contrast.
 fn clip_fill(accent: egui::Color32, selected: bool) -> egui::Color32 {
-    let lane = egui::Color32::from_rgb(22, 26, 34);
-    lerp_color(lane, accent, if selected { 0.62 } else { 0.42 })
+    lerp_color(LANE_BG, accent, if selected { 0.46 } else { 0.30 })
 }
 
 fn clip_outline(accent: egui::Color32, selected: bool) -> egui::Color32 {
@@ -2293,6 +2542,14 @@ fn clip_menu(
     {
         action = Some(ClipAction::Edit);
     }
+    if group_len <= 1
+        && ui
+            .add(egui::Button::new("Rename Clip").shortcut_text("F2"))
+            .on_hover_text("Or double-click the clip's name")
+            .clicked()
+    {
+        action = Some(ClipAction::Rename);
+    }
     ui.separator();
     if ui
         .add(egui::Button::new(label("Copy")).shortcut_text(shortcut(egui::Key::C)))
@@ -2321,12 +2578,22 @@ fn clip_menu(
     {
         action = Some(ClipAction::Duplicate);
     }
+    if ui
+        .add(egui::Button::new(label("Loop")).shortcut_text(shortcut(egui::Key::L)))
+        .on_hover_text("Loop playback over the selected clips")
+        .clicked()
+    {
+        action = Some(ClipAction::LoopSelection);
+    }
     let can_split = group_len <= 1
         && clip.bounds(project, track).is_some_and(|(start, length)| {
             playhead > start && playhead < start.saturating_add(length)
         });
     if ui
-        .add_enabled(can_split, egui::Button::new("Split at Playhead"))
+        .add_enabled(
+            can_split,
+            egui::Button::new("Split at Playhead").shortcut_text(shortcut(egui::Key::E)),
+        )
         .clicked()
     {
         action = Some(ClipAction::Split);
@@ -2448,6 +2715,155 @@ mod tests {
             vec![key_del(true)],
         );
         assert_eq!(project.tracks[0].clips.len(), 2);
+    }
+
+    #[test]
+    fn ctrl_l_loops_the_selection_and_ctrl_t_adds_a_track() {
+        let ctx = egui::Context::default();
+        let mut view = TimelineView::default();
+        let mut project = crate::empty_project();
+        let t1 = project.tracks[0].id;
+        let clip = SelectedClip::Midi(project.add_clip(t1, "A", 1_920, 3_840).unwrap());
+        project.transport.loop_region.enabled = false;
+        view.selection = vec![(t1, clip)];
+        let mut selected_track = Some(t1);
+        let mut selected_clip = Some(clip);
+        let mut focus = EditorFocus::Timeline;
+        let ctrl = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        };
+        for events in [vec![], vec![ctrl(egui::Key::L)]] {
+            let (out, _) = run_timeline_frame(
+                &ctx,
+                &mut view,
+                &mut project,
+                &mut selected_track,
+                &mut selected_clip,
+                &mut focus,
+                events,
+            );
+            if out.loop_changed {
+                assert!(out.discrete_edited);
+            }
+        }
+        let region = project.transport.loop_region;
+        assert!(region.enabled);
+        assert_eq!((region.start_tick, region.end_tick), (1_920, 5_760));
+
+        run_timeline_frame(
+            &ctx,
+            &mut view,
+            &mut project,
+            &mut selected_track,
+            &mut selected_clip,
+            &mut focus,
+            vec![ctrl(egui::Key::T)],
+        );
+        assert_eq!(project.tracks.len(), 2);
+        assert_eq!(selected_track, Some(project.tracks[1].id));
+
+        // Ctrl+E with the playhead (tick 0) outside the clip explains instead of failing silently.
+        view.selection = vec![(t1, clip)];
+        selected_track = Some(t1);
+        selected_clip = Some(clip);
+        let (out, _) = run_timeline_frame(
+            &ctx,
+            &mut view,
+            &mut project,
+            &mut selected_track,
+            &mut selected_clip,
+            &mut focus,
+            vec![ctrl(egui::Key::E)],
+        );
+        assert!(out.status.is_some_and(|s| s.contains("playhead")));
+        assert_eq!(project.tracks[0].clips.len(), 1);
+    }
+
+    #[test]
+    fn clip_rename_commits_on_enter_and_cancels_on_escape() {
+        let ctx = egui::Context::default();
+        let mut view = TimelineView::default();
+        let mut project = crate::empty_project();
+        let t1 = project.tracks[0].id;
+        let id = project.add_clip(t1, "A", 0, 3_840).unwrap();
+        let clip = SelectedClip::Midi(id);
+        let mut selected_track = Some(t1);
+        let mut selected_clip = Some(clip);
+        let mut focus = EditorFocus::Timeline;
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let tap = |k| {
+            let mut release = key(k);
+            if let egui::Event::Key { pressed, .. } = &mut release {
+                *pressed = false;
+            }
+            vec![key(k), release]
+        };
+        // F2 with one clip selected opens the clip's name field.
+        view.selection = vec![(t1, clip)];
+        run_timeline_frame(
+            &ctx,
+            &mut view,
+            &mut project,
+            &mut selected_track,
+            &mut selected_clip,
+            &mut focus,
+            tap(egui::Key::F2),
+        );
+        assert!(view.clip_renaming.as_ref().is_some_and(|r| (r.0, r.1) == (t1, clip)));
+        view.clip_renaming = None;
+        // With no clip selected, F2 renames the track instead.
+        view.selection.clear();
+        selected_clip = None;
+        run_timeline_frame(
+            &ctx,
+            &mut view,
+            &mut project,
+            &mut selected_track,
+            &mut selected_clip,
+            &mut focus,
+            tap(egui::Key::F2),
+        );
+        assert!(view.renaming.as_ref().is_some_and(|r| r.0 == t1));
+        view.renaming = None;
+        selected_clip = Some(clip);
+
+        let mut rename = |view: &mut TimelineView, project: &mut Project, draft: &str, end| {
+            view.start_clip_rename(project, t1, clip);
+            let mut last = TimelineOutput::default();
+            for step in 0..3 {
+                if step == 2 {
+                    view.clip_renaming.as_mut().unwrap().2 = draft.to_owned();
+                }
+                let events = if step == 2 { tap(end) } else { vec![] };
+                (last, _) = run_timeline_frame(
+                    &ctx,
+                    view,
+                    project,
+                    &mut selected_track,
+                    &mut selected_clip,
+                    &mut focus,
+                    events,
+                );
+            }
+            assert!(view.clip_renaming.is_none());
+            last
+        };
+        let out = rename(&mut view, &mut project, "  Verse ", egui::Key::Enter);
+        assert!(out.discrete_edited);
+        assert_eq!(project.clip(t1, id).unwrap().name, "Verse");
+        let out = rename(&mut view, &mut project, "Chorus", egui::Key::Escape);
+        assert!(!out.discrete_edited);
+        assert_eq!(project.clip(t1, id).unwrap().name, "Verse");
     }
 
     #[test]
@@ -2674,6 +3090,51 @@ mod tests {
         click(&mut view, &mut selected_track, &mut selected_clip, egui::pos2(lane_x(0), row_y(0)), egui::Modifiers::COMMAND);
         assert_eq!(view.selection, vec![(t2, b)]);
         assert_eq!((selected_track, selected_clip), (Some(t2), Some(b)));
+    }
+
+    #[test]
+    fn clip_drag_released_below_the_lanes_lands_on_the_nearest_lane() {
+        let ctx = egui::Context::default();
+        let mut view = TimelineView::default();
+        let mut project = crate::empty_project();
+        let t1 = project.tracks[0].id;
+        let t2 = project.add_track("Bass");
+        let clip = project.add_clip(t1, "A", 0, 1_920).unwrap();
+        let mut selected_track = Some(t1);
+        let mut selected_clip = None;
+        let mut focus = EditorFocus::Timeline;
+        let lane_x = |tick: u64| 190.0 + tick as f32 * (48.0 / 960.0) + 20.0;
+        let row_y = |row: usize| 85.0 + row as f32 * TRACK_ROW_HEIGHT;
+        let start = egui::pos2(lane_x(0), row_y(0));
+        // Well below the last lane, where the move used to be refused and dropped.
+        let below = egui::pos2(lane_x(0), row_y(1) + TRACK_ROW_HEIGHT * 1.5);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for events in [
+            vec![egui::Event::PointerMoved(start)],
+            vec![button(start, true)],
+            vec![egui::Event::PointerMoved(start + egui::vec2(0.0, 12.0))],
+            vec![egui::Event::PointerMoved(egui::pos2(start.x, row_y(1)))],
+            vec![egui::Event::PointerMoved(below)],
+            vec![button(below, false)],
+        ] {
+            run_timeline_frame(
+                &ctx,
+                &mut view,
+                &mut project,
+                &mut selected_track,
+                &mut selected_clip,
+                &mut focus,
+                events,
+            );
+        }
+        assert!(project.clip(t1, clip).is_none(), "the clip should have left track 1");
+        assert_eq!(project.tracks[1].clips.len(), 1);
+        assert_eq!(project.tracks[1].id, t2);
     }
 
     #[test]
