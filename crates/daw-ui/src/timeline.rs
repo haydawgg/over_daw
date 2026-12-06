@@ -4,6 +4,7 @@
 //! track gutter (Mute/Solo/Delete/+ Track), MIDI & audio clip blocks with previews,
 //! and click/drag/resize/delete interactions.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use daw_core::{Command, GridDivision, MAX_TRACKS, PPQ, Project, snap_tick, snap_tick_floor};
@@ -73,6 +74,8 @@ pub struct TimelineView {
     renaming: Option<(u64, String, bool)>,
     /// Inline clip rename: `(track_id, clip, draft name, focus already requested)`.
     clip_renaming: Option<(u64, SelectedClip, String, bool)>,
+    /// Current peak level per track id (linear), drawn as a meter on each header.
+    pub track_levels: HashMap<u64, f32>,
     pub(crate) file_drop_target: Option<(u64, u64)>,
     pub(crate) viewport_ticks: Option<(u64, u64)>,
     pub(crate) follow_playhead: bool,
@@ -94,6 +97,7 @@ impl Default for TimelineView {
             selection: Vec::new(),
             renaming: None,
             clip_renaming: None,
+            track_levels: HashMap::new(),
             file_drop_target: None,
             viewport_ticks: None,
             follow_playhead: false,
@@ -165,23 +169,7 @@ impl TimelineView {
                 .clicked()
                 || add_track_shortcut
             {
-                let idx = project.tracks.len() + 1;
-                let tid = project.add_track(format!("Track {idx}"));
-                if let Some(t) = project.track(tid) {
-                    out.commands.push(Command::UpsertTrack {
-                        track_id: t.id,
-                        patch: t.patch,
-                        volume: t.volume,
-                        pan: t.pan,
-                        muted: t.muted,
-                        solo: t.solo,
-                        filter: t.filter,
-                    });
-                }
-                *selected_track_id = Some(tid);
-                *selected_clip = None;
-                *editor_focus = EditorFocus::Timeline;
-                out.discrete_edited = true;
+                add_track(project, &mut out, selected_track_id, selected_clip, editor_focus);
             }
 
             if ui
@@ -508,10 +496,20 @@ impl TimelineView {
                                 ),
                                 egui::StrokeKind::Inside,
                             );
+                            let level = self.track_levels.get(&track_id).copied().unwrap_or(0.0);
+                            crate::mixer::paint_zoned_level(
+                                ui.painter(),
+                                egui::Rect::from_min_max(
+                                    egui::pos2(row_rect.right() - 8.0, row_rect.top() + 6.0),
+                                    egui::pos2(row_rect.right() - 5.0, row_rect.bottom() - 6.0),
+                                ),
+                                level,
+                                true,
+                            );
 
                             let inner_rect = egui::Rect::from_min_max(
                                 egui::pos2(row_rect.left() + 8.0, row_rect.top() + 4.0),
-                                egui::pos2(row_rect.right() - 4.0, row_rect.bottom() - 4.0),
+                                egui::pos2(row_rect.right() - 12.0, row_rect.bottom() - 4.0),
                             );
                             let mut child =
                                 ui.new_child(egui::UiBuilder::new().max_rect(inner_rect));
@@ -646,6 +644,56 @@ Double-click or press F2 to rename · right-click for track options"
                                     }
                                 });
                             });
+                        }
+
+                        if project.tracks.len() < MAX_TRACKS {
+                            ui.add_space(4.0);
+                            let (rect, resp) = ui.allocate_exact_size(
+                                egui::vec2(gutter_width, 26.0),
+                                egui::Sense::click(),
+                            );
+                            let resp = resp.on_hover_text(format!(
+                                "Add a track ({})",
+                                clipboard::shortcut_text(ui.ctx(), egui::Key::T)
+                            ));
+                            let hovered = resp.hovered();
+                            let painter = ui.painter();
+                            if hovered {
+                                painter.rect_filled(rect, 2.0, egui::Color32::from_rgb(28, 33, 42));
+                            }
+                            painter.rect_stroke(
+                                rect,
+                                2.0,
+                                egui::Stroke::new(
+                                    1.0,
+                                    if hovered {
+                                        role::ACCENT.gamma_multiply(0.7)
+                                    } else {
+                                        egui::Color32::from_rgb(40, 46, 58)
+                                    },
+                                ),
+                                egui::StrokeKind::Inside,
+                            );
+                            painter.text(
+                                rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                "+  Add Track",
+                                egui::FontId::proportional(12.0),
+                                if hovered {
+                                    theme::palette::TEXT
+                                } else {
+                                    theme::palette::TEXT_MUTED
+                                },
+                            );
+                            if resp.clicked() {
+                                add_track(
+                                    project,
+                                    &mut out,
+                                    selected_track_id,
+                                    selected_clip,
+                                    editor_focus,
+                                );
+                            }
                         }
                     });
 
@@ -2333,6 +2381,34 @@ fn lerp_color(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
 }
 
 /// Clip body tinted with its track's accent color.
+/// Appends a track named after its position, registers it with the engine, and
+/// selects it.
+fn add_track(
+    project: &mut Project,
+    out: &mut TimelineOutput,
+    selected_track_id: &mut Option<u64>,
+    selected_clip: &mut Option<SelectedClip>,
+    editor_focus: &mut EditorFocus,
+) {
+    let idx = project.tracks.len() + 1;
+    let tid = project.add_track(format!("Track {idx}"));
+    if let Some(t) = project.track(tid) {
+        out.commands.push(Command::UpsertTrack {
+            track_id: t.id,
+            patch: t.patch,
+            volume: t.volume,
+            pan: t.pan,
+            muted: t.muted,
+            solo: t.solo,
+            filter: t.filter,
+        });
+    }
+    *selected_track_id = Some(tid);
+    *selected_clip = None;
+    *editor_focus = EditorFocus::Timeline;
+    out.discrete_edited = true;
+}
+
 /// Height of a clip's name strip (double-click it to rename).
 const CLIP_HEADER_HEIGHT: f32 = 15.0;
 

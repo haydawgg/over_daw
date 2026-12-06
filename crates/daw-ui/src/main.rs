@@ -2779,6 +2779,12 @@ impl eframe::App for DawApp {
                 .frame(egui::Frame::NONE)
                 .show(ui, |ui| {
                     let rec_preview = self.recording_preview();
+                    self.timeline.track_levels = self
+                        .project
+                        .tracks
+                        .iter()
+                        .map(|t| (t.id, self.mixer.track_level(t.id)))
+                        .collect();
                     let mut t_out = self.timeline.ui(
                         ui,
                         &mut self.project,

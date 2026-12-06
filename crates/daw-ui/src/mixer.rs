@@ -97,6 +97,13 @@ fn track_continuous_undo(
 
 impl MixerView {
     /// Updates decayed per-track and master stereo peak meters, peak hold, and clip latches.
+    /// The track's current meter level (linear peak of both channels).
+    pub fn track_level(&self, track_id: u64) -> f32 {
+        self.track_meters
+            .get(&track_id)
+            .map_or(0.0, |m| m.peak_l.max(m.peak_r))
+    }
+
     pub fn update_track_meters(&mut self, telemetry: &TelemetrySnapshot, dt_secs: f32) {
         for meter in self.track_meters.values_mut() {
             meter.decay(dt_secs);
