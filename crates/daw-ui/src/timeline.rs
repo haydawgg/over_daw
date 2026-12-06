@@ -11,7 +11,10 @@ use daw_engine::AudioBufferCache;
 use eframe::egui;
 
 use crate::clipboard::{self, ClipRef, ClipboardItem};
+use crate::theme::{self, Button, Icon, Kind, OnStyle, role};
 use crate::{EditorFocus, SelectedClip};
+
+pub(crate) const TRACK_ROW_HEIGHT: f32 = 56.0;
 
 /// Result returned from [`TimelineView::ui`] so the host can dispatch audio updates cleanly.
 #[derive(Debug, Default)]
@@ -127,12 +130,20 @@ impl TimelineView {
         // Toolbar row.
         let view_width = ui.available_width();
         ui.horizontal_wrapped(|ui| {
-            ui.strong("Arrangement");
-            ui.separator();
+            if theme::editor_heading(ui, "Arrangement", *editor_focus == EditorFocus::Timeline).clicked() {
+                *editor_focus = EditorFocus::Timeline;
+            }
+            ui.add_space(6.0);
 
             let can_add_track = project.tracks.len() < MAX_TRACKS;
             if ui
-                .add_enabled(can_add_track, egui::Button::new("+ Track"))
+                .add_enabled(
+                    can_add_track,
+                    Button::new("Track")
+                        .with_icon(Icon::Plus)
+                        .small()
+                        .tooltip("Add a track"),
+                )
                 .on_disabled_hover_text("Maximum 16 tracks reached")
                 .clicked()
             {
@@ -156,9 +167,11 @@ impl TimelineView {
             }
 
             if ui
-                .add_enabled(selected_track_id.is_some(), egui::Button::new("+ Clip"))
-                .on_hover_text(
-                    "Create a 2-bar MIDI clip on the selected track (or double-click lane)",
+                .add_enabled(
+                    selected_track_id.is_some(),
+                    Button::new("Clip").with_icon(Icon::Plus).small().tooltip(
+                        "Create a 2-bar MIDI clip at the playhead (or double-click a lane)",
+                    ),
                 )
                 .clicked()
                 && let Some(tid) = *selected_track_id
@@ -177,41 +190,97 @@ impl TimelineView {
             }
 
             if ui
-                .add_enabled(selected_track_id.is_some(), egui::Button::new("+ Audio..."))
-                .on_hover_text("Import a WAV, FLAC, MP3, or OGG audio clip onto the selected track")
+                .add_enabled(
+                    selected_track_id.is_some(),
+                    Button::new("Audio…")
+                        .with_icon(Icon::Plus)
+                        .small()
+                        .tooltip("Import a WAV, FLAC, MP3, or OGG file onto the selected track"),
+                )
                 .clicked()
             {
                 *editor_focus = EditorFocus::Timeline;
                 out.open_audio_import_modal = true;
             }
 
-            ui.separator();
-            egui::ComboBox::from_label("Snap")
-                .selected_text(self.snap.label())
-                .width(44.0)
+            ui.add_space(10.0);
+            theme::caption(ui, "Snap");
+            egui::ComboBox::from_id_salt("arrangement_snap")
+                .selected_text(match self.snap {
+                    GridDivision::Bar => "Bar",
+                    GridDivision::Beat => "Beat",
+                    _ => "Off",
+                })
+                .width(56.0)
                 .show_ui(ui, |ui| {
-                    for div in [GridDivision::Bar, GridDivision::Beat, GridDivision::Off] {
-                        ui.selectable_value(&mut self.snap, div, div.label());
+                    for (div, label) in [
+                        (GridDivision::Bar, "Bar"),
+                        (GridDivision::Beat, "Beat"),
+                        (GridDivision::Off, "Off"),
+                    ] {
+                        ui.selectable_value(&mut self.snap, div, label);
                     }
                 });
-            ui.menu_button("Zoom", |ui| {
-                ui.add(
-                    egui::Slider::new(&mut self.pixels_per_beat, 0.01..=160.0)
-                        .logarithmic(true)
-                        .text("Time"),
-                );
-                if ui.button("Fit Arrangement").clicked() {
-                    let beats = total_display_bars.max(1) as f32 * f32::from(sig.numerator.max(1));
-                    let gutter = (view_width * 0.22).clamp(128.0, 190.0);
-                    self.pixels_per_beat = ((view_width - gutter - 6.0) / beats).clamp(0.01, 160.0);
-                    self.pending_scroll_tick = Some(0);
-                    ui.close();
-                }
-            });
-            ui.checkbox(&mut self.follow_playhead, "Follow");
+            ui.add_space(10.0);
+            theme::caption(ui, "Zoom");
+            if ui
+                .add(
+                    Button::icon(Icon::Minus)
+                        .small()
+                        .kind(Kind::Ghost)
+                        .tooltip("Zoom out (Ctrl+scroll)"),
+                )
+                .clicked()
+            {
+                self.pixels_per_beat = (self.pixels_per_beat / 1.25).clamp(0.01, 160.0);
+            }
+            if ui
+                .add(
+                    Button::icon(Icon::Plus)
+                        .small()
+                        .kind(Kind::Ghost)
+                        .tooltip("Zoom in (Ctrl+scroll)"),
+                )
+                .clicked()
+            {
+                self.pixels_per_beat = (self.pixels_per_beat * 1.25).clamp(0.01, 160.0);
+            }
+            if ui
+                .add(
+                    Button::icon(Icon::Fit)
+                        .small()
+                        .kind(Kind::Ghost)
+                        .tooltip("Fit the whole song"),
+                )
+                .clicked()
+            {
+                let beats = total_display_bars.max(1) as f32 * f32::from(sig.numerator.max(1));
+                let gutter = (view_width * 0.22).clamp(144.0, 190.0);
+                self.pixels_per_beat = ((view_width - gutter - 6.0) / beats).clamp(0.01, 160.0);
+                self.pending_scroll_tick = Some(0);
+            }
+            if ui
+                .add(
+                    Button::new("Follow")
+                        .small()
+                        .toggled(self.follow_playhead, role::ACCENT, OnStyle::Tint)
+                        .tooltip("Scroll to keep the playhead in view while playing"),
+                )
+                .clicked()
+            {
+                self.follow_playhead = !self.follow_playhead;
+            }
+            ui.add_space(10.0);
             let group_len = self.selection.len();
-            ui.menu_button("Clip", |ui| {
-                let action = if let (Some(track), Some(clip)) = (*selected_track_id, *selected_clip) {
+            let label = if group_len > 1 {
+                format!("Clip actions ({group_len})")
+            } else {
+                "Clip actions".to_owned()
+            };
+            theme::menu_button(ui, Button::new(label).small(), |ui| {
+                ui.set_min_width(230.0);
+                let action = if let (Some(track), Some(clip)) = (*selected_track_id, *selected_clip)
+                {
                     clip_menu(
                         ui,
                         project,
@@ -250,8 +319,8 @@ impl TimelineView {
         ui.add_space(4.0);
 
         let ruler_height = 24.0_f32;
-        let lane_height = 52.0_f32;
-        let gutter_width = (ui.available_width() * 0.22).clamp(128.0, 190.0);
+        let lane_height = TRACK_ROW_HEIGHT;
+        let gutter_width = (ui.available_width() * 0.22).clamp(144.0, 190.0);
 
         let canvas_bars = total_display_bars.saturating_add(2).max(8);
         let canvas_ticks = u64::from(canvas_bars) * ticks_per_bar;
@@ -322,6 +391,7 @@ impl TimelineView {
                     // Left Track Gutter.
                     ui.vertical(|ui| {
                         ui.set_width(gutter_width);
+                        ui.spacing_mut().item_spacing.y = 0.0;
 
                         for idx in 0..project.tracks.len() {
                             let track_id = project.tracks[idx].id;
@@ -463,16 +533,13 @@ impl TimelineView {
                                             if !row_hovered {
                                                 return;
                                             }
-                                            let del_btn = egui::Button::new(
-                                                egui::RichText::new("×")
-                                                    .small()
-                                                    .strong()
-                                                    .color(egui::Color32::from_rgb(235, 160, 160)),
-                                            )
-                                            .fill(egui::Color32::from_rgb(56, 38, 42));
+                                            let del_btn = Button::icon(Icon::Close)
+                                                .size(theme::Size::Small)
+                                                .min_width(20.0)
+                                                .kind(Kind::Danger)
+                                                .tooltip("Delete track");
                                             if ui
                                                 .add_enabled(track_count > 1, del_btn)
-                                                .on_hover_text("Delete Track")
                                                 .on_disabled_hover_text(
                                                     "Cannot delete the last track",
                                                 )
@@ -485,22 +552,22 @@ impl TimelineView {
                                     );
                                 });
                                 ui.horizontal(|ui| {
-                                    let r_btn = egui::Button::new(
-                                        egui::RichText::new("R").small().strong().color(if armed {
-                                            egui::Color32::WHITE
-                                        } else {
-                                            egui::Color32::LIGHT_GRAY
-                                        }),
-                                    )
-                                    .fill(if armed {
-                                        egui::Color32::from_rgb(210, 56, 56)
-                                    } else {
-                                        TOGGLE_OFF_FILL
-                                    })
-                                    .stroke(toggle_stroke(armed));
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    let toggle = |text: &str, on: bool, color, style, tip: &str| {
+                                        Button::new(text)
+                                            .min_width(26.0)
+                                            .toggled(on, color, style)
+                                            .accessible_label(tip)
+                                            .tooltip(tip)
+                                    };
                                     if ui
-                                        .add_sized([22.0, 19.0], r_btn)
-                                        .on_hover_text("Arm Track for MIDI Recording")
+                                        .add(toggle(
+                                            "R",
+                                            armed,
+                                            role::RECORD,
+                                            OnStyle::Solid,
+                                            "Record arm (Shift-click to arm several)",
+                                        ))
                                         .clicked()
                                     {
                                         let next_armed = !armed;
@@ -513,47 +580,22 @@ impl TimelineView {
                                         project.tracks[idx].armed = next_armed;
                                         out.discrete_edited = true;
                                     }
-
-                                    let mon_btn = egui::Button::new(
-                                        egui::RichText::new("In").small().strong().color(
-                                            if monitor {
-                                                egui::Color32::from_rgb(20, 24, 28)
-                                            } else {
-                                                egui::Color32::LIGHT_GRAY
-                                            },
-                                        ),
-                                    )
-                                    .fill(if monitor {
-                                        egui::Color32::from_rgb(96, 206, 178)
-                                    } else {
-                                        TOGGLE_OFF_FILL
-                                    })
-                                    .stroke(toggle_stroke(monitor));
                                     if ui
-                                        .add_sized([24.0, 19.0], mon_btn)
-                                        .on_hover_text("Input Monitoring (audition live MIDI)")
+                                        .add(toggle(
+                                            "In",
+                                            monitor,
+                                            role::MONITOR,
+                                            OnStyle::Tint,
+                                            "Input monitoring: hear live MIDI through this track",
+                                        ))
                                         .clicked()
                                     {
                                         project.tracks[idx].monitor_input = !monitor;
                                         out.discrete_edited = true;
                                     }
-
-                                    let m_btn = egui::Button::new(
-                                        egui::RichText::new("M").small().strong().color(if muted {
-                                            egui::Color32::from_rgb(20, 22, 26)
-                                        } else {
-                                            egui::Color32::LIGHT_GRAY
-                                        }),
-                                    )
-                                    .fill(if muted {
-                                        egui::Color32::from_rgb(235, 110, 90)
-                                    } else {
-                                        TOGGLE_OFF_FILL
-                                    })
-                                    .stroke(toggle_stroke(muted));
+                                    ui.add_space(4.0);
                                     if ui
-                                        .add_sized([22.0, 19.0], m_btn)
-                                        .on_hover_text("Mute Track")
+                                        .add(toggle("M", muted, role::MUTE, OnStyle::Solid, "Mute"))
                                         .clicked()
                                     {
                                         project.tracks[idx].muted = !muted;
@@ -563,23 +605,8 @@ impl TimelineView {
                                         });
                                         out.discrete_edited = true;
                                     }
-
-                                    let s_btn = egui::Button::new(
-                                        egui::RichText::new("S").small().strong().color(if solo {
-                                            egui::Color32::from_rgb(20, 22, 26)
-                                        } else {
-                                            egui::Color32::LIGHT_GRAY
-                                        }),
-                                    )
-                                    .fill(if solo {
-                                        egui::Color32::from_rgb(250, 198, 76)
-                                    } else {
-                                        TOGGLE_OFF_FILL
-                                    })
-                                    .stroke(toggle_stroke(solo));
                                     if ui
-                                        .add_sized([22.0, 19.0], s_btn)
-                                        .on_hover_text("Solo Track")
+                                        .add(toggle("S", solo, role::SOLO, OnStyle::Solid, "Solo"))
                                         .clicked()
                                     {
                                         project.tracks[idx].solo = !solo;
@@ -939,7 +966,7 @@ impl TimelineView {
                                         egui::pos2(cr.left() + 6.0, cr.top() + 2.0),
                                         egui::Align2::LEFT_TOP,
                                         format!("MIDI · {}", clip.name),
-                                        egui::FontId::proportional(10.5),
+                                        egui::FontId::proportional(11.0),
                                         egui::Color32::WHITE,
                                     );
 
@@ -1079,7 +1106,7 @@ impl TimelineView {
                                         egui::pos2(cr.left() + 6.0, cr.top() + 2.0),
                                         egui::Align2::LEFT_TOP,
                                         title_label,
-                                        egui::FontId::proportional(10.5),
+                                        egui::FontId::proportional(11.0),
                                         egui::Color32::WHITE,
                                     );
 
@@ -1560,7 +1587,7 @@ impl TimelineView {
                         egui::pos2(x + 4.0, ruler_viewport_rect.top() + 4.0),
                         egui::Align2::LEFT_TOP,
                         format!("{bar_num}"),
-                        egui::FontId::monospace(10.5),
+                        egui::FontId::monospace(11.0),
                         egui::Color32::from_rgb(192, 204, 220),
                     );
                 }
@@ -2061,17 +2088,6 @@ pub fn draw_waveform_peaks(
             [egui::pos2(x, y_top), egui::pos2(x, y_bot.max(y_top + 1.0))],
             egui::Stroke::new(1.5, color),
         );
-    }
-}
-
-/// Fill for an inactive R / In / M / S toggle: distinct from the track row behind it.
-const TOGGLE_OFF_FILL: egui::Color32 = egui::Color32::from_rgb(62, 70, 86);
-
-fn toggle_stroke(on: bool) -> egui::Stroke {
-    if on {
-        egui::Stroke::NONE
-    } else {
-        egui::Stroke::new(1.0, egui::Color32::from_rgb(96, 108, 130))
     }
 }
 
@@ -2649,7 +2665,7 @@ mod tests {
         click(&mut view, &mut selected_track, &mut selected_clip, egui::pos2(0.0, 0.0), egui::Modifiers::NONE);
         // Lane rects: find where the clips are drawn from the view's layout.
         let lane_x = |tick: u64| 190.0 + tick as f32 * (48.0 / 960.0) + 20.0;
-        let row_y = |row: usize| 85.0 + row as f32 * 52.0;
+        let row_y = |row: usize| 85.0 + row as f32 * TRACK_ROW_HEIGHT;
         click(&mut view, &mut selected_track, &mut selected_clip, egui::pos2(lane_x(0), row_y(0)), egui::Modifiers::NONE);
         assert_eq!(view.selection, vec![(t1, a)]);
         click(&mut view, &mut selected_track, &mut selected_clip, egui::pos2(lane_x(1_920), row_y(1)), egui::Modifiers::COMMAND);
@@ -2805,5 +2821,48 @@ mod tests {
         assert!(out.sequence_dirty && out.discrete_edited);
         assert_eq!(selected_track, Some(t2));
         assert!(project.clip(t2, c1).is_some());
+    }
+
+    #[test]
+    fn track_headers_align_with_their_clip_lanes() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        ctx.enable_accesskit();
+        let mut project = crate::empty_project();
+        for index in 0..3 {
+            let track = project.add_track(format!("Track {index} check"));
+            project
+                .add_clip(track, format!("Clip {index} check"), 0, 1_920)
+                .unwrap();
+        }
+        let (_, frame) = run_timeline_frame(
+            &ctx,
+            &mut TimelineView::default(),
+            &mut project,
+            &mut None,
+            &mut None,
+            &mut EditorFocus::Timeline,
+            vec![],
+        );
+        let nodes = frame.platform_output.accesskit_update.unwrap().nodes;
+        let row_center = |label: &str| {
+            let bounds = nodes
+                .iter()
+                .find_map(|(_, node)| {
+                    (node.role() == egui::Role::Button && node.label() == Some(label))
+                        .then(|| node.bounds())
+                        .flatten()
+                })
+                .unwrap_or_else(|| panic!("Missing bounds for {label}"));
+            (bounds.y0 + bounds.y1) * 0.5
+        };
+        for index in 0..3 {
+            let header = row_center(&format!("Track {index} check"));
+            let clip = row_center(&format!("Clip {index} check"));
+            assert!(
+                (header - clip).abs() < 0.5,
+                "Track {index}: header={header}, clip={clip}"
+            );
+        }
     }
 }

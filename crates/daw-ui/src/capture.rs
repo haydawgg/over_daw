@@ -3,6 +3,7 @@
 //! `OVERDAW_CAPTURE=out.ppm` opens a maximized, non-activated window, renders a few frames,
 //! writes the window's own framebuffer to `out.ppm`, and exits. It never touches other
 //! windows. `OVERDAW_CAPTURE_SCENARIO` picks the starting state (see [`Scenario`]).
+//! `OVERDAW_CAPTURE_SCALE` overrides pixels per UI point for display-scale checks.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -21,6 +22,8 @@ pub(crate) enum Scenario {
     Tracks,
     /// The demo in the Mixer tab.
     Mixer,
+    /// The demo with the keyboard, Export WAV, and Audio & MIDI panels open.
+    Panels,
 }
 
 pub(crate) struct Capture {
@@ -38,6 +41,7 @@ impl Capture {
             Ok("empty") => Scenario::Empty,
             Ok("tracks") => Scenario::Tracks,
             Ok("mixer") => Scenario::Mixer,
+            Ok("panels") => Scenario::Panels,
             _ => Scenario::Demo,
         };
         Some(Self {
@@ -53,6 +57,14 @@ impl Capture {
     /// the process once the image is written.
     pub(crate) fn tick(&mut self, ctx: &egui::Context) {
         ctx.request_repaint();
+        if self.frames == 0
+            && let Some(scale) = std::env::var("OVERDAW_CAPTURE_SCALE")
+                .ok()
+                .and_then(|value| value.parse::<f32>().ok())
+                .filter(|scale| (0.75..=3.0).contains(scale))
+        {
+            ctx.set_pixels_per_point(scale);
+        }
         self.frames += 1;
         if self.done.load(Ordering::Acquire) {
             std::process::exit(0);

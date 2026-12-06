@@ -172,6 +172,7 @@ impl DawApp {
         self.history.clear();
         self.gesture_in_progress = false;
         self.project = project;
+        let _ = self.piano_roll.close_clip();
         self.current_project_path = path;
         self.saved_project = (!dirty).then(|| self.project.clone());
         self.is_dirty = dirty;
@@ -350,16 +351,27 @@ impl DawApp {
         }
         let mut choice = None;
         let modal = egui::Modal::new(egui::Id::unique("save_project_first")).show(ctx, |ui| {
-            ui.heading("Save changes?");
-            ui.label("This project has unsaved edits.");
+            ui.set_width(360.0);
+            ui.label(crate::theme::heading("Save changes before closing this project?").size(16.0));
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new("Your edits will be lost if you don't save them.")
+                    .color(crate::theme::palette::TEXT_MUTED),
+            );
             if let Some(error) = &self.files.action_error {
                 ui.colored_label(ui.visuals().error_fg_color, error);
             }
-            ui.horizontal(|ui| {
-                for button in ["Save", "Discard Changes", "Cancel"] {
-                    if ui.button(button).clicked() {
-                        choice = Some(button);
-                    }
+            ui.add_space(12.0);
+            crate::theme::footer(ui, |ui| {
+                use crate::theme::Button;
+                if ui.add(Button::primary("Save").min_width(84.0)).clicked() {
+                    choice = Some("Save");
+                }
+                if ui.add(Button::danger("Don't Save")).clicked() {
+                    choice = Some("Discard Changes");
+                }
+                if ui.add(Button::new("Cancel")).clicked() {
+                    choice = Some("Cancel");
                 }
             });
         });
@@ -387,13 +399,22 @@ impl DawApp {
         };
         let mut restore = None;
         egui::Modal::new(egui::Id::unique("restore_project")).show(ctx, |ui| {
-            ui.heading("Recover an unsaved session?");
-            ui.label("OverDAW found a recovery snapshot.");
-            ui.horizontal(|ui| {
-                if ui.button("Recover Project").clicked() {
+            ui.set_width(380.0);
+            ui.label(crate::theme::heading("Recover your last session?").size(16.0));
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(
+                    "OverDAW closed before your latest edits were saved. A recovery copy is available.",
+                )
+                .color(crate::theme::palette::TEXT_MUTED),
+            );
+            ui.add_space(12.0);
+            crate::theme::footer(ui, |ui| {
+                use crate::theme::Button;
+                if ui.add(Button::primary("Recover").min_width(84.0)).clicked() {
                     restore = Some(true);
                 }
-                if ui.button("Discard Snapshot").clicked() {
+                if ui.add(Button::danger("Discard")).clicked() {
                     restore = Some(false);
                 }
             });
@@ -567,56 +588,73 @@ impl DawApp {
                 let mut settings_changed = false;
                 ui.add_enabled_ui(!running, |ui| {
                     ui.horizontal(|ui| {
-                        if ui.button("Choose Destination…").clicked() {
+                        let choose = if export.destination.is_some() {
+                            crate::theme::Button::new("Change destination…")
+                        } else {
+                            crate::theme::Button::primary("Choose destination…")
+                        };
+                        if ui.add(choose).clicked() {
                             self.files.picker = Some(FilePicker::ExportWav);
                         }
-                        let name = export
-                            .destination
-                            .as_ref()
-                            .and_then(|path| path.file_name())
-                            .and_then(|name| name.to_str())
-                            .unwrap_or("No destination selected");
-                        ui.add(egui::Label::new(name).truncate()).on_hover_text(
-                            export
-                                .destination
-                                .as_deref()
-                                .map_or_else(String::new, |path| path.display().to_string()),
+                    });
+                    if let Some(path) = &export.destination {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(path.display().to_string()).size(12.0),
+                            )
+                            .wrap(),
                         );
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Sample rate");
-                        for rate in [44_100, 48_000, 96_000] {
-                            settings_changed |= ui
-                                .selectable_value(
-                                    &mut export.config.sample_rate,
-                                    rate,
-                                    format!("{rate} Hz"),
-                                )
-                                .changed();
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Format");
-                        for format in [WavFormat::Pcm16, WavFormat::Float32] {
-                            settings_changed |= ui
-                                .selectable_value(&mut export.config.format, format, format.label())
-                                .changed();
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Range");
-                        for range in [ExportRange::FullSong, ExportRange::LoopRegion] {
-                            settings_changed |= ui
-                                .selectable_value(&mut export.config.range, range, range.label())
-                                .changed();
-                        }
-                    });
-                    settings_changed |= ui
-                        .add(
-                            egui::Slider::new(&mut export.config.tail_secs, 0.0..=10.0)
-                                .text("Tail (s)"),
+                    }
+
+                    let mut row =
+                        |ui: &mut egui::Ui,
+                         label: &str,
+                         add: &mut dyn FnMut(&mut egui::Ui) -> bool| {
+                            ui.horizontal(|ui| {
+                                crate::theme::caption_fixed(ui, label);
+                                settings_changed |= add(ui);
+                            });
+                        };
+                    row(ui, "Sample rate", &mut |ui| {
+                        crate::theme::segmented(
+                            ui,
+                            "export_rate",
+                            &mut export.config.sample_rate,
+                            &[(44_100, "44.1 kHz"), (48_000, "48 kHz"), (96_000, "96 kHz")],
+                            crate::theme::Size::Small,
                         )
-                        .changed();
+                    });
+                    row(ui, "Format", &mut |ui| {
+                        crate::theme::segmented(
+                            ui,
+                            "export_format",
+                            &mut export.config.format,
+                            &[
+                                (WavFormat::Pcm16, WavFormat::Pcm16.label()),
+                                (WavFormat::Float32, WavFormat::Float32.label()),
+                            ],
+                            crate::theme::Size::Small,
+                        )
+                    });
+                    row(ui, "Range", &mut |ui| {
+                        crate::theme::segmented(
+                            ui,
+                            "export_range",
+                            &mut export.config.range,
+                            &[
+                                (ExportRange::FullSong, ExportRange::FullSong.label()),
+                                (ExportRange::LoopRegion, ExportRange::LoopRegion.label()),
+                            ],
+                            crate::theme::Size::Small,
+                        )
+                    });
+                    settings_changed |= crate::theme::labeled(ui, "Tail", |ui| {
+                        ui.add(
+                            egui::Slider::new(&mut export.config.tail_secs, 0.0..=10.0)
+                                .suffix(" s"),
+                        )
+                    })
+                    .changed();
                     let (start_tick, end_tick) = export.config.range.bounds(&self.project);
                     let transport = &self.project.transport;
                     let rate = export.config.sample_rate;
@@ -628,15 +666,21 @@ impl DawApp {
                         tick_to_musical_position(end_tick, transport.time_signature),
                         frames as f64 / f64::from(rate) + f64::from(export.config.tail_secs)
                     ));
-                    if ui
-                        .add_enabled(
-                            export.destination.is_some(),
-                            egui::Button::new("Export WAV"),
-                        )
-                        .clicked()
-                    {
-                        start = Some(false);
-                    }
+                    ui.add_space(8.0);
+                    crate::theme::footer(ui, |ui| {
+                        if ui
+                            .add_enabled(
+                                export.destination.is_some(),
+                                crate::theme::Button::primary("Export")
+                                    .large()
+                                    .min_width(110.0),
+                            )
+                            .on_disabled_hover_text("Choose a destination file first")
+                            .clicked()
+                        {
+                            start = Some(false);
+                        }
+                    });
                 });
                 if settings_changed {
                     export.state = ExportState::Idle;
@@ -651,7 +695,9 @@ impl DawApp {
                         ui.label(format!("Exported {:.2} s", summary.duration_secs));
                         if let Some(path) = &export.destination {
                             ui.label(path.display().to_string());
-                            show_folder = ui.button("Open Folder").clicked();
+                            show_folder = ui
+                                .add(crate::theme::Button::new("Show in Folder").small())
+                                .clicked();
                         }
                     }
                     ExportState::Finished(Err(ExportError::MissingMedia(paths))) => {
@@ -664,7 +710,10 @@ impl DawApp {
                             .show(ui, |ui| {
                                 for path in paths {
                                     ui.horizontal_wrapped(|ui| {
-                                        if ui.button("Locate File…").clicked() {
+                                        if ui
+                                            .add(crate::theme::Button::new("Locate File…").small())
+                                            .clicked()
+                                        {
                                             self.files.picker =
                                                 Some(FilePicker::RelinkAudio(PathBuf::from(path)));
                                         }
@@ -672,7 +721,13 @@ impl DawApp {
                                     });
                                 }
                             });
-                        if ui.button("Export With Missing Audio Silenced").clicked() {
+                        if ui
+                            .add(
+                                crate::theme::Button::new("Export Anyway (Missing Audio Silent)")
+                                    .small(),
+                            )
+                            .clicked()
+                        {
                             start = Some(true);
                         }
                     }
@@ -724,7 +779,10 @@ impl DawApp {
                     .show(ui, |ui| {
                         for path in paths {
                             ui.horizontal_wrapped(|ui| {
-                                if ui.button("Locate File…").clicked() {
+                                if ui
+                                    .add(crate::theme::Button::new("Locate File…").small())
+                                    .clicked()
+                                {
                                     self.files.picker = Some(FilePicker::RelinkAudio(path.clone()));
                                 }
                                 ui.label(media_name(&path))
@@ -851,6 +909,52 @@ fn check_destination(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn export_dialog_enables_export_after_a_destination_is_chosen() {
+        let mut app = DawApp::new();
+        app.files.export.open = true;
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        ctx.enable_accesskit();
+        let draw = |app: &mut DawApp| {
+            let mut frame = ctx.run_ui(egui::RawInput::default(), |_| app.draw_export_dialog(&ctx));
+            frame.textures_delta.clear();
+            frame.platform_output.accesskit_update.unwrap().nodes
+        };
+        // Allow the window's first sizing pass to finish.
+        draw(&mut app);
+        let nodes = draw(&mut app);
+        assert!(
+            nodes
+                .iter()
+                .any(|(_, n)| n.label() == Some("Choose destination…"))
+        );
+        assert!(
+            nodes
+                .iter()
+                .any(|(_, n)| n.label() == Some("Export") && n.is_disabled())
+        );
+        let destination = std::env::temp_dir().join("Mixes").join("Demo.wav");
+        app.files.export.destination = Some(destination.clone());
+        let nodes = draw(&mut app);
+        assert!(
+            nodes
+                .iter()
+                .any(|(_, n)| n.label() == Some("Export") && !n.is_disabled())
+        );
+        assert!(
+            nodes
+                .iter()
+                .any(|(_, n)| n.label() == Some("Change destination…"))
+        );
+        let full_path = destination.to_string_lossy();
+        assert!(
+            nodes
+                .iter()
+                .any(|(_, n)| n.label() == Some(&*full_path) || n.value() == Some(&*full_path))
+        );
+    }
 
     #[test]
     fn dirty_project_is_preserved_until_the_pending_action_is_saved() {

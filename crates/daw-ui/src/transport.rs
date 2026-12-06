@@ -2,6 +2,7 @@
 //! and live bar/beat/tick playhead readout bound directly to `Project::transport`.
 
 use crate::engine_commands::EngineCommands;
+use crate::theme::{self, Button, Icon, OnStyle, Size, palette, role};
 use daw_core::{
     Command, MAX_BPM, MIN_BPM, TelemetrySnapshot, TimeSignature, TransportState,
     tick_to_musical_position,
@@ -11,16 +12,17 @@ use eframe::egui;
 /// Recording display & control options passed into [`TransportBar::ui`].
 pub struct TransportRecordUi<'a> {
     pub recording: bool,
-    pub count_in_label: Option<&'a str>,
+    pub count_in_beats_left: Option<u32>,
     pub count_in_bars: &'a mut u8,
     pub metronome_enabled: &'a mut bool,
     pub metronome_gain: &'a mut f32,
+    /// 0..=1 flash at each count-in beat (1 right on the beat).
+    pub count_in_flash: f32,
 }
 
 /// Action and undo-tracking signals returned by [`TransportBar::ui`].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct TransportOutput {
-    pub panic_requested: bool,
     pub gesture_active: bool,
     pub discrete_edited: bool,
     pub overview_tick: Option<u64>,
@@ -174,6 +176,7 @@ impl TransportBar {
         &mut self,
         ui: &mut egui::Ui,
         transport: &mut TransportState,
+        tracks: &[daw_core::Track],
         total_display_bars: u32,
         viewport: Option<(u64, u64)>,
         record: TransportRecordUi<'_>,
@@ -183,209 +186,239 @@ impl TransportBar {
         let sig = transport.time_signature;
         let ticks_per_bar = sig.ticks_per_bar().max(1);
         let max_bars = total_display_bars.max(4);
-        let recording = record.recording || record.count_in_label.is_some();
+        let recording = record.recording || record.count_in_beats_left.is_some();
 
         ui.horizontal_wrapped(|ui| {
-            let play_label = match self.requested_playing {
-                Some(true) => "Starting…",
-                Some(false) => "Pausing…",
-                None if transport.playing => "Pause",
-                None => "Play",
-            };
-            let play_btn = egui::Button::new(egui::RichText::new(play_label).strong().color(
-                if transport.playing {
-                    egui::Color32::from_rgb(20, 24, 28)
-                } else {
-                    egui::Color32::WHITE
-                },
-            ))
-            .fill(if transport.playing {
-                egui::Color32::from_rgb(94, 214, 134)
-            } else {
-                egui::Color32::from_rgb(56, 70, 86)
-            });
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let audio_ready = cmd_tx.is_some();
 
+            // Play ↔ Pause: one fixed-size icon button whose glyph morphs.
+            let playing_target = self.requested_playing.unwrap_or(transport.playing);
+            let morph = ui.ctx().animate_bool_with_time(
+                egui::Id::NULL.with("transport_play_morph"),
+                playing_target,
+                0.14,
+            );
+            let play = Button::icon(Icon::Play)
+                .large()
+                .min_width(60.0)
+                .morph(morph)
+                .toggled(transport.playing, role::PLAY, OnStyle::Solid)
+                .tooltip(if playing_target {
+                    "Pause (Space)"
+                } else {
+                    "Play (Space)"
+                });
             if ui
-                .add_enabled(
-                    cmd_tx.is_some() && !recording,
-                    play_btn.min_size(egui::vec2(68.0, 28.0)),
-                )
-                .on_disabled_hover_text("Select an audio output in Audio & MIDI Settings")
+                .add_enabled(audio_ready && !recording, play)
+                .on_disabled_hover_text(if audio_ready {
+                    "Stop recording first"
+                } else {
+                    "Choose an audio output in Audio & MIDI to enable playback"
+                })
                 .clicked()
             {
                 self.toggle_play(transport, cmd_tx.as_deref_mut());
             }
 
-            if cmd_tx.is_none()
+            if ui
+                .add(
+                    Button::icon(Icon::Stop)
+                        .large()
+                        .min_width(60.0)
+                        .tooltip("Stop and return to the start"),
+                )
+                .clicked()
+            {
+                out.stopped = true;
+            }
+
+            // Record: red when armed for capture, pulsing while recording, flashing on
+            // each count-in beat with the beats left shown beside the dot.
+            let counting = record.count_in_beats_left;
+            let rec_text = counting.map_or_else(String::new, |beats| beats.to_string());
+            let active = recording;
+            let glow = if record.recording {
+                0.35 + 0.65 * theme::pulse(ui.ctx(), 1.0)
+            } else if counting.is_some() {
+                ui.ctx().request_repaint();
+                record.count_in_flash
+            } else {
+                0.0
+            };
+            let rec = Button::new(rec_text)
+                .with_icon(Icon::Record)
+                .large()
+                .min_width(60.0)
+                .toggled(active, role::RECORD, OnStyle::Solid)
+                .glow(glow)
+                .accessible_label(match counting {
+                    Some(beats) => format!("Cancel count-in, {beats} beats left"),
+                    None if record.recording => "Stop recording".to_owned(),
+                    None => "Record MIDI".to_owned(),
+                })
+                .tooltip(if record.recording {
+                    "Stop recording"
+                } else if counting.is_some() {
+                    "Counting in — click to cancel"
+                } else {
+                    "Record MIDI onto the armed track"
+                });
+            let options = ui
+                .allocate_ui_with_layout(
+                    egui::vec2(93.0, Size::Large.height()),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 1.0;
+                        let rec_resp = ui
+                            .add_enabled(audio_ready, rec)
+                            .on_disabled_hover_text("Choose an audio output before recording");
+                        if rec_resp.clicked() {
+                            out.record_toggled = true;
+                        }
+                        if !active && audio_ready {
+                            // Idle record dot stays red so the button reads as "record".
+                            theme::paint_icon(
+                                ui.painter(),
+                                Icon::Record,
+                                rec_resp.rect.center(),
+                                14.0,
+                                role::RECORD,
+                            );
+                        }
+
+                        ui.add(
+                            Button::icon(Icon::ChevronDown)
+                                .large()
+                                .min_width(26.0)
+                                .tooltip("Recording options: count-in and metronome level"),
+                        )
+                    },
+                )
+                .inner;
+            egui::Popup::menu(&options)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .show(|ui| {
+                    ui.set_min_width(220.0);
+                    ui.label(theme::heading("Count-in"));
+                    let mut bars = *record.count_in_bars;
+                    if theme::segmented(
+                        ui,
+                        "count_in",
+                        &mut bars,
+                        &[(0, "Off"), (1, "1 bar"), (2, "2 bars")],
+                        Size::Small,
+                    ) {
+                        *record.count_in_bars = bars;
+                    }
+                    ui.add_space(6.0);
+                    ui.label(theme::heading("Metronome level"));
+                    let mut percent = *record.metronome_gain * 100.0;
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut percent, 0.0..=100.0)
+                                .suffix("%")
+                                .fixed_decimals(0),
+                        )
+                        .changed()
+                    {
+                        *record.metronome_gain = percent / 100.0;
+                        out.metronome_changed = true;
+                    }
+                });
+
+            let click_on = *record.metronome_enabled;
+            let click_resp = ui.add(
+                Button::icon(Icon::Metronome)
+                    .large()
+                    .min_width(40.0)
+                    .toggled(click_on, role::METRONOME, OnStyle::Solid)
+                    .tooltip("Metronome (the count-in always clicks)"),
+            );
+            if click_resp.clicked() {
+                *record.metronome_enabled = !click_on;
+                out.metronome_changed = true;
+            }
+
+            if !audio_ready
                 && ui
-                    .add_sized([124.0, 28.0], egui::Button::new("Set Up Audio…"))
+                    .add(Button::primary("Set Up Audio…").large())
                     .on_hover_text("Choose an audio output device to enable playback")
                     .clicked()
             {
                 out.open_audio_settings = true;
             }
 
-            if ui
-                .add_sized([54.0, 28.0], egui::Button::new("Stop"))
-                .clicked()
-            {
-                out.stopped = true;
-            }
+            ui.add_space(8.0);
 
-            let rec_label = record.count_in_label.unwrap_or(if record.recording {
-                "● Stop Rec"
-            } else {
-                "● Rec"
-            });
-            let rec_fill = if record.recording {
-                egui::Color32::from_rgb(220, 56, 56)
-            } else if record.count_in_label.is_some() {
-                egui::Color32::from_rgb(224, 156, 48)
-            } else {
-                egui::Color32::from_rgb(76, 42, 46)
-            };
-            let rec_btn = egui::Button::new(
-                egui::RichText::new(rec_label)
-                    .strong()
-                    .color(egui::Color32::WHITE),
-            )
-            .fill(rec_fill);
-            if ui
-                .add_enabled(cmd_tx.is_some(), rec_btn.min_size(egui::vec2(64.0, 28.0)))
-                .on_hover_text("Record MIDI onto the armed track")
-                .on_disabled_hover_text("Select an audio output before recording")
-                .clicked()
-            {
-                out.record_toggled = true;
-            }
-
-            let count_in_text = match *record.count_in_bars {
-                0 => "No Count-in",
-                1 => "1 Bar Count-in",
-                _ => "2 Bar Count-in",
-            };
-            egui::ComboBox::from_id_salt("transport_count_in")
-                .selected_text(count_in_text)
-                .width(96.0)
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(record.count_in_bars, 0, "No Count-in");
-                    ui.selectable_value(record.count_in_bars, 1, "1 Bar Count-in");
-                    ui.selectable_value(record.count_in_bars, 2, "2 Bar Count-in");
-                });
-
-            let click_on = *record.metronome_enabled;
-            let click_btn = egui::Button::new(egui::RichText::new("Click").color(if click_on {
-                egui::Color32::from_rgb(20, 24, 28)
-            } else {
-                egui::Color32::LIGHT_GRAY
-            }))
-            .fill(if click_on {
-                egui::Color32::from_rgb(250, 194, 72)
-            } else {
-                egui::Color32::from_rgb(48, 54, 64)
-            });
-            let click_resp = ui
-                .add(click_btn.min_size(egui::vec2(52.0, 28.0)))
-                .on_hover_text(
-                    "Metronome during playback and recording (count-in always clicks).\nRight-click for level.",
-                );
-            if click_resp.clicked() {
-                *record.metronome_enabled = !*record.metronome_enabled;
-                out.metronome_changed = true;
-            }
-            click_resp.context_menu(|ui| {
-                let mut percent = *record.metronome_gain * 100.0;
-                if ui
-                    .add(
-                        egui::Slider::new(&mut percent, 0.0..=100.0)
-                            .suffix("%")
-                            .fixed_decimals(0)
-                            .text("Click level"),
-                    )
-                    .changed()
-                {
-                    *record.metronome_gain = percent / 100.0;
-                    out.metronome_changed = true;
-                }
-            });
-
-            if ui
-                .add_sized([54.0, 28.0], egui::Button::new("Panic"))
-                .on_hover_text("Release all active voices (Esc)")
-                .clicked()
-            {
-                out.panic_requested = true;
-            }
-
-            ui.separator();
-
-            // Live Bar:Beat:Tick readout derived directly from `self.playhead_tick`.
+            // Position readout.
             let pos = tick_to_musical_position(self.playhead_tick, sig);
             egui::Frame::new()
-                .fill(egui::Color32::from_rgb(22, 26, 33))
-                .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(55, 65, 81)))
-                .corner_radius(4.0)
-                .inner_margin(egui::Margin::symmetric(10, 4))
+                .fill(palette::BG0)
+                .stroke(egui::Stroke::new(1.0, palette::BORDER))
+                .corner_radius(8.0)
+                .inner_margin(egui::Margin::symmetric(12, 4))
                 .show(ui, |ui| {
                     ui.label(
                         egui::RichText::new(format!("{pos}"))
                             .monospace()
-                            .size(16.0)
-                            .strong()
+                            .size(17.0)
                             .color(egui::Color32::from_rgb(132, 226, 255)),
-                    );
+                    )
+                    .on_hover_text("Bar : beat : tick");
                 });
 
-            ui.separator();
+            ui.add_space(8.0);
 
-            // Tempo: drag or type, or tap.
-            let bpm_resp = ui
-                .add(
-                    egui::DragValue::new(&mut transport.bpm)
-                        .range(MIN_BPM..=MAX_BPM)
-                        .speed(0.2)
-                        .fixed_decimals(1)
-                        .suffix(" BPM"),
-                )
-                .on_hover_text("Drag or click to type a tempo");
-            if bpm_resp.changed()
-                && let Some(tx) = cmd_tx.as_deref_mut()
-            {
-                tx.send(Command::SetBpm(transport.bpm));
-            }
-            if bpm_resp.dragged() {
-                out.gesture_active = true;
-            } else if bpm_resp.changed() {
-                out.discrete_edited = true;
-            }
-            let now = ui.input(|i| i.time);
-            if ui
-                .add(egui::Button::new("Tap").min_size(egui::vec2(36.0, 26.0)))
-                .on_hover_text("Tap in time (2+ taps) to set the tempo")
-                .clicked()
-            {
-                if self.taps.last().is_some_and(|&last| now - last > 2.0) {
-                    self.taps.clear();
+            // Tempo: drag or type, tap, and meter.
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                theme::caption(ui, "Tempo");
+                let bpm_resp = ui
+                    .add(
+                        egui::DragValue::new(&mut transport.bpm)
+                            .range(MIN_BPM..=MAX_BPM)
+                            .speed(0.2)
+                            .fixed_decimals(1)
+                            .suffix(" BPM"),
+                    )
+                    .on_hover_text("Drag or click to type a tempo");
+                if bpm_resp.changed()
+                    && let Some(tx) = cmd_tx.as_deref_mut()
+                {
+                    tx.send(Command::SetBpm(transport.bpm));
                 }
-                self.taps.push(now);
-                if self.taps.len() > 8 {
-                    self.taps.remove(0);
-                }
-                if let Some(bpm) = tap_tempo(&self.taps) {
-                    transport.bpm = (bpm * 10.0).round() / 10.0;
-                    if let Some(tx) = cmd_tx.as_deref_mut() {
-                        tx.send(Command::SetBpm(transport.bpm));
-                    }
+                if bpm_resp.dragged() {
+                    out.gesture_active = true;
+                } else if bpm_resp.changed() {
                     out.discrete_edited = true;
                 }
-            }
-
-            // Time signature.
+                let now = ui.input(|i| i.time);
+                if ui
+                    .add(Button::new("Tap").tooltip("Tap in time (2+ taps) to set the tempo"))
+                    .clicked()
+                {
+                    if self.taps.last().is_some_and(|&last| now - last > 2.0) {
+                        self.taps.clear();
+                    }
+                    self.taps.push(now);
+                    if self.taps.len() > 8 {
+                        self.taps.remove(0);
+                    }
+                    if let Some(bpm) = tap_tempo(&self.taps) {
+                        transport.bpm = (bpm * 10.0).round() / 10.0;
+                        if let Some(tx) = cmd_tx.as_deref_mut() {
+                            tx.send(Command::SetBpm(transport.bpm));
+                        }
+                        out.discrete_edited = true;
+                    }
+                }
+            });
             let current = transport.time_signature;
             let mut chosen = None;
             egui::ComboBox::from_id_salt("transport_time_signature")
                 .selected_text(format!("{}/{}", current.numerator, current.denominator))
-                .width(52.0)
+                .width(56.0)
                 .show_ui(ui, |ui| {
                     for (numerator, denominator) in TIME_SIGNATURES {
                         let signature = TimeSignature {
@@ -393,7 +426,10 @@ impl TransportBar {
                             denominator,
                         };
                         if ui
-                            .selectable_label(signature == current, format!("{numerator}/{denominator}"))
+                            .selectable_label(
+                                signature == current,
+                                format!("{numerator}/{denominator}"),
+                            )
                             .clicked()
                             && signature != current
                         {
@@ -411,27 +447,22 @@ impl TransportBar {
                 out.discrete_edited = true;
             }
 
-            ui.separator();
+            ui.add_space(8.0);
 
-            // Loop toggle and dynamic bar range selector.
-            let loop_btn = egui::Button::new(egui::RichText::new("Loop").color(
-                if transport.loop_region.enabled {
-                    egui::Color32::from_rgb(20, 24, 28)
-                } else {
-                    egui::Color32::LIGHT_GRAY
-                },
-            ))
-            .fill(if transport.loop_region.enabled {
-                egui::Color32::from_rgb(250, 194, 72)
-            } else {
-                egui::Color32::from_rgb(48, 54, 64)
-            });
-
+            // Loop toggle and its bar range.
+            let loop_on = transport.loop_region.enabled;
             if ui
-                .add_enabled(!recording, loop_btn.min_size(egui::vec2(58.0, 26.0)))
+                .add_enabled(
+                    !recording,
+                    Button::new("Loop")
+                        .with_icon(Icon::Loop)
+                        .large()
+                        .toggled(loop_on, role::LOOP, OnStyle::Solid)
+                        .tooltip("Loop playback between the bars on the right"),
+                )
                 .clicked()
             {
-                transport.loop_region.enabled = !transport.loop_region.enabled;
+                transport.loop_region.enabled = !loop_on;
                 if let Some(tx) = cmd_tx.as_deref_mut() {
                     tx.send(Command::SetLoopEnabled(transport.loop_region.enabled));
                 }
@@ -444,19 +475,23 @@ impl TransportBar {
                 .clamp(start_bar, max_bars);
 
             let mut loop_range_changed = false;
-            ui.label("Bars");
-            let start_resp = ui.add(
-                egui::DragValue::new(&mut start_bar)
-                    .range(1..=max_bars)
-                    .speed(0.1),
-            );
+            theme::caption(ui, "From");
+            let start_resp = ui
+                .add(
+                    egui::DragValue::new(&mut start_bar)
+                        .range(1..=max_bars)
+                        .speed(0.1),
+                )
+                .on_hover_text("Loop start bar");
             loop_range_changed |= start_resp.changed();
-            ui.label("..");
-            let end_resp = ui.add(
-                egui::DragValue::new(&mut end_bar)
-                    .range(1..=max_bars)
-                    .speed(0.1),
-            );
+            theme::caption(ui, "To");
+            let end_resp = ui
+                .add(
+                    egui::DragValue::new(&mut end_bar)
+                        .range(1..=max_bars)
+                        .speed(0.1),
+                )
+                .on_hover_text("Loop end bar");
             loop_range_changed |= end_resp.changed();
 
             if start_resp.dragged()
@@ -491,6 +526,7 @@ impl TransportBar {
         out.overview_tick = self.draw_bar_progress(
             ui,
             transport,
+            tracks,
             max_bars,
             viewport,
             if recording || out.stopped {
@@ -506,6 +542,7 @@ impl TransportBar {
         &mut self,
         ui: &mut egui::Ui,
         transport: &mut TransportState,
+        tracks: &[daw_core::Track],
         total_display_bars: u32,
         viewport: Option<(u64, u64)>,
         cmd_tx: Option<&mut EngineCommands>,
@@ -513,8 +550,9 @@ impl TransportBar {
         let sig = transport.time_signature;
         let ticks_per_bar = sig.ticks_per_bar().max(1);
         let total_ticks = u64::from(total_display_bars.max(4)) * ticks_per_bar;
-        let desired_size = egui::vec2(ui.available_width().max(120.0), 18.0);
+        let desired_size = egui::vec2(ui.available_width().max(120.0), 36.0);
         let (rect, resp) = ui.allocate_exact_size(desired_size, egui::Sense::click_and_drag());
+        let resp = resp.on_hover_text("Click to seek · drag to scroll the arrangement");
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Song overview"));
         let mut navigate_to = None;
 
@@ -598,12 +636,41 @@ impl TransportBar {
             if is_bar && beat < total_beats && (beat / beats_per_bar).is_multiple_of(bar_step) {
                 let bar_num = beat / beats_per_bar + 1;
                 painter.text(
-                    egui::pos2(x + 4.0, rect.center().y),
+                    egui::pos2(x + 4.0, rect.top() + 8.0),
                     egui::Align2::LEFT_CENTER,
                     format!("Bar {bar_num}"),
-                    egui::FontId::proportional(10.0),
+                    egui::FontId::monospace(11.0),
                     egui::Color32::from_rgb(170, 182, 198),
                 );
+            }
+        }
+
+        let lane_height = (rect.height() - 17.0) / tracks.len().max(1) as f32;
+        for (index, track) in tracks.iter().enumerate() {
+            let y = rect.top() + 16.0 + index as f32 * lane_height;
+            let color = crate::track_accent_color(track.id);
+            let intervals = track
+                .clips
+                .iter()
+                .map(|clip| (clip.start_tick, clip.length_ticks))
+                .chain(
+                    track
+                        .audio_clips
+                        .iter()
+                        .map(|clip| (clip.start_tick, clip.length_ticks)),
+                );
+            for (start, length) in intervals {
+                let x = |tick: u64| {
+                    rect.left() + rect.width() * (tick.min(total_ticks) as f32 / total_f)
+                };
+                let region = egui::Rect::from_min_max(
+                    egui::pos2(x(start), y),
+                    egui::pos2(
+                        x(start.saturating_add(length)).max(x(start) + 1.0),
+                        y + (lane_height - 1.0).clamp(1.0, 5.0),
+                    ),
+                );
+                painter.rect_filled(region, 1.0, color);
             }
         }
 
@@ -652,6 +719,72 @@ impl TransportBar {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn record_and_options_stay_put_during_count_in_at_minimum_width() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        ctx.enable_accesskit();
+        let mut bar = TransportBar::default();
+        let mut transport = TransportState::default();
+        let (producer, _consumer) = rtrb::RingBuffer::new(8);
+        let mut commands = EngineCommands::new(producer);
+        let mut draw = |count_in_beats_left, recording| {
+            let mut count_in_bars = 2;
+            let mut metronome_enabled = false;
+            let mut metronome_gain = 0.5;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 480.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    bar.ui(
+                        ui,
+                        &mut transport,
+                        &[],
+                        8,
+                        None,
+                        TransportRecordUi {
+                            recording,
+                            count_in_beats_left,
+                            count_in_bars: &mut count_in_bars,
+                            metronome_enabled: &mut metronome_enabled,
+                            metronome_gain: &mut metronome_gain,
+                            count_in_flash: 1.0,
+                        },
+                        Some(&mut commands),
+                    );
+                },
+            );
+            output.textures_delta.clear();
+            let nodes = output.platform_output.accesskit_update.unwrap().nodes;
+            let bounds = |prefix: &str| {
+                nodes
+                    .iter()
+                    .find_map(|(_, node)| {
+                        node.label().filter(|label| label.starts_with(prefix))?;
+                        node.bounds()
+                    })
+                    .unwrap()
+            };
+            let record = if recording {
+                "Stop recording"
+            } else if count_in_beats_left.is_some() {
+                "Cancel count-in"
+            } else {
+                "Record MIDI"
+            };
+            (bounds(record), bounds("Recording options"))
+        };
+        let idle = draw(None, false);
+        assert_eq!(draw(Some(24), false), idle);
+        assert_eq!(draw(Some(1), false), idle);
+        assert_eq!(draw(None, true), idle);
+    }
 
     #[test]
     fn tap_tempo_averages_recent_intervals() {

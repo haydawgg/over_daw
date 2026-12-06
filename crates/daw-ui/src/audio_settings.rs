@@ -16,37 +16,44 @@ impl DawApp {
             .collapsible(false)
             .default_width(390.0)
             .show(ctx, |ui| {
-                ui.strong("Audio output");
+                ui.label(crate::theme::heading("Audio output"));
                 if self.available_hosts.len() > 1 {
                     let mut picked = self.selected_host_id;
-                    egui::ComboBox::from_label("Backend")
-                        .selected_text(picked.map_or("System default", |id| id.name()))
-                        .show_ui(ui, |ui| {
-                            for host in &self.available_hosts {
-                                ui.selectable_value(&mut picked, Some(host.id), host.name);
-                            }
-                        });
+                    ui.horizontal(|ui| {
+                        crate::theme::caption_fixed(ui, "Backend");
+                        egui::ComboBox::from_id_salt("Backend")
+                            .width(260.0)
+                            .selected_text(picked.map_or("System default", |id| id.name()))
+                            .show_ui(ui, |ui| {
+                                for host in &self.available_hosts {
+                                    ui.selectable_value(&mut picked, Some(host.id), host.name);
+                                }
+                            });
+                    });
                     if picked != self.selected_host_id {
                         self.start_audio_device(picked, None);
                     }
                 }
 
                 let mut picked_device = self.selected_device.clone();
-                egui::ComboBox::from_label("Output device")
-                    .selected_text(picked_device.as_deref().unwrap_or("System default"))
-                    .width(270.0)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut picked_device, None, "System default");
-                        for device in &self.available_devices {
-                            ui.selectable_value(&mut picked_device, Some(device.name.clone()), &device.name);
-                        }
-                    });
+                ui.horizontal(|ui| {
+                    crate::theme::caption_fixed(ui, "Output");
+                    egui::ComboBox::from_id_salt("Output device")
+                        .width(260.0)
+                        .selected_text(picked_device.as_deref().unwrap_or("System default"))
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut picked_device, None, "System default");
+                            for device in &self.available_devices {
+                                ui.selectable_value(&mut picked_device, Some(device.name.clone()), &device.name);
+                            }
+                        });
+                });
                 if picked_device != self.selected_device {
                     self.start_audio_device(self.selected_host_id, picked_device.as_deref());
                 }
 
                 ui.horizontal(|ui| {
-                    if ui.button("Refresh Devices").clicked() {
+                    if ui.add(crate::theme::Button::new("Refresh").small().tooltip("Look for new audio and MIDI devices")).clicked() {
                         self.available_hosts = list_available_hosts();
                         self.available_devices = list_output_devices(self.selected_host_id).unwrap_or_default();
                         match list_midi_input_ports() {
@@ -54,11 +61,11 @@ impl DawApp {
                             Err(err) => self.midi_error = Some(err.to_string()),
                         }
                     }
-                    if ui.button("Reconnect Output").clicked() {
+                    if ui.add(crate::theme::Button::new("Reconnect").small().tooltip("Restart the audio output")).clicked() {
                         let device = self.selected_device.clone();
                         self.start_audio_device(self.selected_host_id, device.as_deref());
                     }
-                    if ui.button("Release All Notes").clicked() {
+                    if ui.add(crate::theme::Button::new("Release All Notes").small().tooltip("Silence stuck notes (Esc)")).clicked() {
                         self.panic_all_notes();
                     }
                 });
@@ -70,16 +77,20 @@ impl DawApp {
                 }
 
                 ui.separator();
-                ui.strong("MIDI input");
+                ui.label(crate::theme::heading("MIDI input"));
                 let mut picked_midi = self.selected_midi_port.clone();
-                egui::ComboBox::from_label("Input port")
-                    .selected_text(picked_midi.as_deref().unwrap_or("None"))
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut picked_midi, None, "None");
-                        for port in &self.available_midi_ports {
-                            ui.selectable_value(&mut picked_midi, Some(port.clone()), port);
-                        }
-                    });
+                ui.horizontal(|ui| {
+                    crate::theme::caption_fixed(ui, "Port");
+                    egui::ComboBox::from_id_salt("Input port")
+                        .width(260.0)
+                        .selected_text(picked_midi.as_deref().unwrap_or("None"))
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut picked_midi, None, "None");
+                            for port in &self.available_midi_ports {
+                                ui.selectable_value(&mut picked_midi, Some(port.clone()), port);
+                            }
+                        });
+                });
                 if picked_midi != self.selected_midi_port {
                     self.panic_all_notes();
                     self.selected_midi_port = picked_midi;

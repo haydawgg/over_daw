@@ -13,6 +13,7 @@ use eframe::egui;
 
 use crate::EditorFocus;
 use crate::clipboard::{self, ClipboardItem};
+use crate::theme::{self, Button, Icon, Kind, OnStyle, role};
 
 const MIN_PITCH: u8 = 0;
 const MAX_PITCH: u8 = 127;
@@ -79,6 +80,8 @@ pub struct PianoRollView {
     last_duration_ticks: u64,
     selected_notes: Vec<u64>,
     active_clip_key: Option<(u64, u64)>,
+    /// Last fitted viewport height, cleared when the user takes control of the view.
+    fitted_height: Option<f32>,
     pending_center_scroll: Option<f32>,
     show_note_editor: bool,
     show_raw_values: bool,
@@ -101,6 +104,7 @@ impl Default for PianoRollView {
             last_duration_ticks: 240,
             selected_notes: Vec::new(),
             active_clip_key: None,
+            fitted_height: None,
             pending_center_scroll: None,
             show_note_editor: false,
             show_raw_values: false,
@@ -115,6 +119,13 @@ impl Default for PianoRollView {
 }
 
 impl PianoRollView {
+    /// Forget the open clip while preserving editor preferences for the next clip.
+    pub(crate) fn close_clip(&mut self) -> Option<(u64, u8)> {
+        self.active_clip_key = None;
+        self.selected_notes.clear();
+        self.cancel_active_drag()
+    }
+
     /// Cancels any active drag or pending click audition and returns the held `(track_id, pitch)`.
     pub fn cancel_active_drag(&mut self) -> Option<(u64, u8)> {
         self.handled_press_as_drag = false;
@@ -192,25 +203,15 @@ impl PianoRollView {
 
         // Detect clip change to clear selection and center vertical scroll near notes or C4.
         let clip_key = selected_track_id.zip(selected_clip_id);
-        if clip_key != self.active_clip_key {
+        let clip_changed = clip_key != self.active_clip_key;
+        if clip_changed {
             if let Some((tid, pitch)) = self.cancel_active_drag() {
                 out.audition_events.push((tid, false, pitch, 0));
             }
             self.active_clip_key = clip_key;
             self.selected_notes.clear();
-            if let Some((tid, cid)) = clip_key
-                && let Some(clip) = project.clip(tid, cid)
-            {
-                let avg_pitch = if clip.notes.is_empty() {
-                    60.0
-                } else {
-                    let sum: u64 = clip.notes.iter().map(|n| u64::from(n.pitch)).sum();
-                    (sum as f32) / (clip.notes.len() as f32)
-                };
-                let target_row =
-                    (f32::from(MAX_PITCH) - avg_pitch).clamp(0.0, (NUM_PITCHES - 1) as f32);
-                self.pending_center_scroll = Some(target_row * self.row_height);
-            }
+            self.pending_center_scroll = None;
+            self.pending_scroll = (None, None);
         }
 
         let Some((track_id, clip_id)) = clip_key else {
@@ -245,13 +246,29 @@ impl PianoRollView {
         };
 
         ui.horizontal_wrapped(|ui| {
-            ui.add(egui::Label::new(egui::RichText::new(&clip_name).strong()).truncate())
-                .on_hover_text(format!("{track_name} / {clip_name}"));
-            ui.separator();
-            ui.toggle_value(&mut self.show_note_editor, "Note Editor");
-            egui::ComboBox::from_label("Snap")
+            if theme::editor_heading(ui, &clip_name, *editor_focus == EditorFocus::PianoRoll)
+                .on_hover_text(format!("{track_name} / {clip_name}"))
+                .clicked()
+            {
+                *editor_focus = EditorFocus::PianoRoll;
+            }
+            ui.add_space(6.0);
+            if ui
+                .add(
+                    Button::new("Note Editor")
+                        .small()
+                        .toggled(self.show_note_editor, role::ACCENT, OnStyle::Tint)
+                        .tooltip("Edit the selected note's pitch, position, length, and velocity as numbers"),
+                )
+                .clicked()
+            {
+                self.show_note_editor = !self.show_note_editor;
+            }
+            ui.add_space(10.0);
+            theme::caption(ui, "Snap");
+            egui::ComboBox::from_id_salt("piano_roll_snap")
                 .selected_text(self.snap.label())
-                .width(52.0)
+                .width(56.0)
                 .show_ui(ui, |ui| {
                     for div in [
                         GridDivision::Beat,
@@ -268,16 +285,29 @@ impl PianoRollView {
                         }
                     }
                 });
-            ui.menu_button("Zoom", |ui| {
-                ui.add(egui::Slider::new(&mut self.pixels_per_beat, 32.0..=240.0).text("Time"));
-                ui.add(egui::Slider::new(&mut self.row_height, 10.0..=26.0).text("Pitch rows"));
-                if ui.button("Reset Zoom").clicked() {
-                    self.pixels_per_beat = 88.0;
-                    self.row_height = 15.0;
-                    ui.close();
-                }
-            });
-            let hint = ui.weak("ⓘ").on_hover_text(
+            ui.add_space(10.0);
+            theme::caption(ui, "Zoom");
+            if ui
+                .add(Button::icon(Icon::Minus).small().kind(Kind::Ghost).tooltip("Zoom out (Ctrl+scroll; add Shift for pitch)"))
+                .clicked()
+            {
+                self.pixels_per_beat = (self.pixels_per_beat / 1.25).clamp(32.0, 240.0);
+            }
+            if ui
+                .add(Button::icon(Icon::Plus).small().kind(Kind::Ghost).tooltip("Zoom in (Ctrl+scroll; add Shift for pitch)"))
+                .clicked()
+            {
+                self.pixels_per_beat = (self.pixels_per_beat * 1.25).clamp(32.0, 240.0);
+            }
+            if ui
+                .add(Button::icon(Icon::Fit).small().kind(Kind::Ghost).tooltip("Reset zoom"))
+                .clicked()
+            {
+                self.pixels_per_beat = 88.0;
+                self.row_height = 15.0;
+            }
+            ui.add_space(10.0);
+            let hint = ui.add(Button::new("Help").with_icon(Icon::Help).small().kind(Kind::Ghost)).on_hover_text(
                 "Click empty grid: add a note (or clear the selection)\n\
                  Drag empty grid: box-select · Shift adds\n\
                  Alt+drag: draw a note with its length\n\
@@ -285,10 +315,9 @@ impl PianoRollView {
                  Q quantize · Ctrl+A/C/X/V/D · Delete\n\
                  Ctrl+wheel: zoom time · Ctrl+Shift+wheel: zoom pitch",
             );
-            hint.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::Role::Label, true, "Piano roll mouse and key help")
-            });
-            ui.menu_button("Notes", |ui| {
+            let _ = hint;
+            theme::menu_button(ui, Button::new("Notes").small(), |ui| {
+                ui.set_min_width(240.0);
                 let has_selection = !self.selected_notes.is_empty();
                 if has_selection {
                     ui.weak(format!(
@@ -414,7 +443,7 @@ impl PianoRollView {
             .max(ticks_per_bar)
             .saturating_add(ticks_per_beat);
         let canvas_width = ((display_ticks as f32) * px_per_tick).max(400.0);
-        let canvas_height = (NUM_PITCHES as f32) * self.row_height;
+
 
         let gutter_width = 52.0_f32;
         let avail_h = ui.available_height();
@@ -423,6 +452,44 @@ impl PianoRollView {
             ui.allocate_exact_size(egui::vec2(ui.available_width(), 20.0), egui::Sense::hover());
         let grid_viewport_h = (ui.available_height() - velocity_height - 9.0).max(48.0);
 
+        let editing_view = ui.input(|input| {
+            let over_editor = input
+                .pointer
+                .hover_pos()
+                .is_some_and(|p| ui.max_rect().contains(p));
+            over_editor
+                && (input.pointer.any_pressed()
+                    || input
+                        .events
+                        .iter()
+                        .any(|e| matches!(e, egui::Event::MouseWheel { .. })))
+                || *editor_focus == EditorFocus::PianoRoll
+                    && input
+                        .events
+                        .iter()
+                        .any(|e| matches!(e, egui::Event::Key { pressed: true, .. }))
+        });
+        if !clip_changed && editing_view {
+            self.fitted_height = None;
+        }
+        let resize_before_edit = self
+            .fitted_height
+            .is_some_and(|height| (height - grid_viewport_h).abs() > 0.5);
+        if (clip_changed || resize_before_edit)
+            && let Some(clip) = project.clip(track_id, clip_id)
+        {
+            self.fitted_height = Some(grid_viewport_h);
+            let mut pitches = clip.notes.iter().map(|note| note.pitch);
+            let first = pitches.next().unwrap_or(60);
+            let (low, high) = pitches.fold((first, first), |(lo, hi), p| (lo.min(p), hi.max(p)));
+            let padded_rows = f32::from(high - low) + 3.0;
+            self.row_height = 15.0_f32.min(grid_viewport_h / padded_rows);
+            let mid_row = f32::from(MAX_PITCH) - (f32::from(low) + f32::from(high)) * 0.5 + 0.5;
+            self.pending_center_scroll = Some(mid_row * self.row_height);
+        }
+        let canvas_height = NUM_PITCHES as f32 * self.row_height;
+
+        let mut note_has_focus = false;
         let mut gutter_rect = egui::Rect::NOTHING;
         let mut gutter_resp_opt = None;
         let mut scroll_offset = egui::Vec2::ZERO;
@@ -474,7 +541,7 @@ impl PianoRollView {
                         &mut out,
                     );
 
-                    self.paint_grid(
+                    note_has_focus = self.paint_grid(
                         ui,
                         project,
                         track_id,
@@ -487,6 +554,9 @@ impl PianoRollView {
                         playhead_tick,
                         sig,
                     );
+                    if note_has_focus {
+                        *editor_focus = EditorFocus::PianoRoll;
+                    }
                 });
 
                 scroll_offset = scroll_out.state.clamped_offset();
@@ -565,7 +635,7 @@ impl PianoRollView {
         // Editing shortcuts when the piano roll has exclusive keyboard focus.
         if *editor_focus == EditorFocus::PianoRoll
             && crate::editor_shortcuts_allowed(ui.ctx())
-            && !ui.ctx().egui_wants_keyboard_input()
+            && (note_has_focus || !ui.ctx().egui_wants_keyboard_input())
         {
             let edit = clipboard::edit_shortcuts(ui);
             let delete = crate::key_pressed_once(ui, egui::Key::Delete)
@@ -760,11 +830,13 @@ impl PianoRollView {
                         edit = Some(value);
                     }
                 }
-                if ui.button("Delete Note").clicked() {
+                if ui.add(Button::danger("Delete Note").small()).clicked() {
                     remove = Some(note.id);
                 }
             }
-            add = ui.button("Add Note").clicked();
+            add = ui
+                .add(Button::new("Add Note").with_icon(Icon::Plus).small())
+                .clicked();
         });
         if let Some(value) = edit {
             self.selected_notes.clear();
@@ -1416,12 +1488,13 @@ impl PianoRollView {
         display_ticks: u64,
         playhead_tick: u64,
         sig: daw_core::TimeSignature,
-    ) {
+    ) -> bool {
         let vis = ui.clip_rect().intersect(grid_rect);
         if !vis.is_positive() {
-            return;
+            return false;
         }
 
+        let mut note_has_focus = false;
         let painter = ui.painter_at(grid_rect);
         let snap_step = self.snap.ticks(sig);
         let ticks_per_beat = sig.ticks_per_beat().max(1);
@@ -1539,6 +1612,7 @@ impl PianoRollView {
                         input.has_accesskit_action_request(id, egui::accesskit::Action::Click)
                     })
                 {
+                    note_has_focus = true;
                     if !self.selected_notes.contains(&note.id) {
                         self.selected_notes.clear();
                         self.selected_notes.push(note.id);
@@ -1578,6 +1652,10 @@ impl PianoRollView {
                     )
                 };
 
+                if nr.height() < 5.0 {
+                    painter.rect_filled(nr, 0.0, fill);
+                    continue;
+                }
                 painter.rect_filled(nr, 2.5, fill);
                 painter.rect_stroke(
                     nr,
@@ -1635,6 +1713,7 @@ impl PianoRollView {
                 );
             }
         }
+        note_has_focus
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1717,20 +1796,17 @@ impl PianoRollView {
                 egui::Stroke::new(0.6, egui::Color32::from_rgb(66, 74, 88)),
             );
 
-            if pitch % 12 == 0 {
-                let oct = (pitch / 12) as i8 - 1;
-                gp.text(
-                    egui::pos2(key_rect.right() - 5.0, key_rect.center().y),
-                    egui::Align2::RIGHT_CENTER,
-                    format!("C{oct}"),
-                    egui::FontId::monospace(10.0),
-                    if is_active || !is_black {
-                        egui::Color32::from_rgb(28, 34, 44)
-                    } else {
-                        egui::Color32::WHITE
-                    },
-                );
+        }
+        // Keep octave labels readable even when several pitch rows fit under one label.
+        for pitch in (MIN_PITCH..=MAX_PITCH).step_by(12) {
+            let y = pitch_to_y(grid_top, pitch, self.row_height) + self.row_height * 0.5;
+            if y < gutter_rect.top() || y > gutter_rect.bottom() || self.row_height * 12.0 < 13.0 {
+                continue;
             }
+            let center = egui::pos2(gutter_rect.right() - 15.0, y);
+            gp.rect_filled(egui::Rect::from_center_size(center, egui::vec2(27.0, 13.0)), 2.0, theme::palette::BG2);
+            gp.text(center, egui::Align2::CENTER_CENTER, format!("C{}", pitch as i8 / 12 - 1),
+                egui::FontId::monospace(11.0), theme::palette::TEXT);
         }
     }
 
@@ -1956,7 +2032,7 @@ fn pitch_to_y(grid_top: f32, pitch: u8, row_height: f32) -> f32 {
 }
 
 fn y_to_pitch(grid_top: f32, y: f32, row_height: f32) -> u8 {
-    let row = ((y - grid_top) / row_height.max(1.0))
+    let row = ((y - grid_top) / row_height.max(f32::EPSILON))
         .floor()
         .clamp(0.0, (NUM_PITCHES - 1) as f32) as u8;
     MAX_PITCH - row
@@ -1977,7 +2053,7 @@ fn note_rect(
     let y0 = pitch_to_y(grid_rect.top(), note.pitch, row_height);
     egui::Rect::from_min_max(
         egui::pos2(x0, y0 + 1.0),
-        egui::pos2(x0 + w, y0 + row_height - 1.0),
+        egui::pos2(x0 + w, y0 + (row_height - 1.0).max(row_height * 0.8)),
     )
 }
 
@@ -2033,12 +2109,20 @@ mod tests {
         }
 
         fn frame(&mut self, events: Vec<egui::Event>) -> (PianoRollOutput, egui::FullOutput) {
+            self.frame_at_height(events, 460.0)
+        }
+
+        fn frame_at_height(
+            &mut self,
+            events: Vec<egui::Event>,
+            height: f32,
+        ) -> (PianoRollOutput, egui::FullOutput) {
             let mut response = Default::default();
             let mut frame = self.ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
-                        egui::vec2(850.0, 460.0),
+                        egui::vec2(850.0, height),
                     )),
                     focused: true,
                     events,
@@ -2075,6 +2159,32 @@ mod tests {
     }
 
     #[test]
+    fn opening_or_resizing_a_clip_frames_both_extreme_notes() {
+        let mut editor = Editor::new();
+        for pitch in [24, 96] {
+            editor
+                .project
+                .add_note(editor.track, editor.clip, pitch, 100, 0, 240)
+                .unwrap();
+        }
+        for height in [460.0, 320.0] {
+            editor.frame_at_height(vec![], height);
+            let (viewport, offset) = editor.view.last_viewport.unwrap();
+            let row = editor.view.row_height;
+            let top = pitch_to_y(0.0, 96, row) - offset.y;
+            let bottom = pitch_to_y(0.0, 24, row) + row - offset.y;
+            assert!(
+                top >= row - 1.0 && bottom <= viewport.height() - row + 1.0,
+                "visible height {}, note bounds {top}..{bottom}, row {row}",
+                viewport.height()
+            );
+        }
+        let (viewport, _) = editor.view.last_viewport.unwrap();
+        editor.click(viewport.center());
+        assert!(editor.view.fitted_height.is_none());
+    }
+
+    #[test]
     fn click_inside_clip_marks_edit_and_click_outside_creates_no_note() {
         let mut editor = Editor::new();
         editor.frame(vec![]);
@@ -2085,6 +2195,29 @@ mod tests {
         let response = editor.click(egui::pos2(435.0, 160.0));
         assert!(!response.sequence_dirty && !response.discrete_edited);
         assert_eq!(editor.project.tracks[0].clips[0].notes.len(), 1);
+    }
+
+    #[test]
+    fn delete_after_clicking_a_note_preserves_its_clip_and_other_notes() {
+        let mut editor = Editor::new();
+        let (track, clip) = (editor.track, editor.clip);
+        editor.project.add_note(track, clip, 60, 100, 0, 240).unwrap();
+        let keep = editor.project.add_note(track, clip, 67, 100, 960, 240).unwrap();
+        let (_, frame) = editor.frame(vec![]);
+        let nodes = frame.platform_output.accesskit_update.unwrap().nodes;
+        let bounds = nodes.iter().find_map(|(_, n)| {
+            n.label().filter(|label| label.starts_with("C4 at tick 0,"))?;
+            n.bounds()
+        }).unwrap();
+        editor.click(egui::pos2(((bounds.x0 + bounds.x1) * 0.5) as f32,
+            ((bounds.y0 + bounds.y1) * 0.5) as f32));
+        editor.frame(vec![egui::Event::Key {
+            key: egui::Key::Delete, physical_key: None, pressed: true, repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        let notes = &editor.project.clip(track, clip).unwrap().notes;
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].id, keep);
     }
 
     #[test]

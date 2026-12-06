@@ -7,6 +7,8 @@ use std::collections::HashMap;
 use daw_core::{Command, Project, TelemetrySnapshot};
 use eframe::egui;
 
+use crate::theme::{self, Button, OnStyle, palette, role};
+
 const PEAK_HOLD_SECS: f32 = 1.2;
 const CLIP_THRESHOLD: f32 = 0.999;
 
@@ -131,10 +133,27 @@ impl MixerView {
 
         if compact || any_clipped {
             ui.horizontal(|ui| {
-                if compact {
-                    ui.toggle_value(&mut self.show_fx_in_compact, "FX Details");
+                if compact
+                    && ui
+                        .add(
+                            Button::new("Effects")
+                                .small()
+                                .toggled(self.show_fx_in_compact, role::ACCENT, OnStyle::Tint)
+                                .tooltip("Show filter and delay controls on each strip"),
+                        )
+                        .clicked()
+                {
+                    self.show_fx_in_compact = !self.show_fx_in_compact;
                 }
-                if any_clipped && ui.button("Clear Clip Indicators").clicked() {
+                if any_clipped
+                    && ui
+                        .add(
+                            Button::new("Clear Clip Lights")
+                                .small()
+                                .tooltip("Reset the red CLIP indicators"),
+                        )
+                        .clicked()
+                {
                     self.master_meter.clipped = false;
                     for meter in self.track_meters.values_mut() {
                         meter.clipped = false;
@@ -149,6 +168,8 @@ impl MixerView {
         let fader_overhead = if show_fx { 205.0 } else { 142.0 };
         let fader_h = (strip_h - fader_overhead).clamp(64.0, 560.0);
 
+        // Faders: no trailing fill (a filled rail reads like a level meter).
+        ui.visuals_mut().slider_trailing_fill = false;
         ui.horizontal_top(|ui| {
             let tracks_avail_w = (ui.available_width() - master_strip_w - 16.0).max(150.0);
 
@@ -167,11 +188,7 @@ impl MixerView {
                                     let meter = self.track_meters.entry(track.id).or_default();
 
                                     egui::Frame::new()
-                                        .fill(if selected {
-                                            egui::Color32::from_rgb(33, 40, 52)
-                                        } else {
-                                            egui::Color32::from_rgb(24, 28, 36)
-                                        })
+                                        .fill(if selected { palette::BG3 } else { palette::BG2 })
                                         .stroke(egui::Stroke::new(
                                             1.0,
                                             if selected {
@@ -198,21 +215,21 @@ impl MixerView {
                                                 ui.painter().rect_filled(bar_rect, 2.0, accent);
                                                 ui.add_space(3.0);
 
-                                                // Track selector header.
-                                                let header = egui::Button::new(
-                                                    egui::RichText::new(&track.name)
-                                                        .strong()
-                                                        .color(if selected {
-                                                            egui::Color32::from_rgb(132, 226, 255)
-                                                        } else {
-                                                            egui::Color32::from_rgb(218, 226, 238)
-                                                        }),
-                                                )
-                                                .fill(egui::Color32::from_rgb(38, 44, 56));
-                                                if ui
-                                                    .add_sized([strip_w - 6.0, 22.0], header)
-                                                    .clicked()
-                                                {
+                                                // Track name: a title that selects the track when clicked.
+                                                let title = ui
+                                                    .add(
+                                                        egui::Label::new(
+                                                            theme::heading(&track.name).color(if selected {
+                                                                palette::TEXT
+                                                            } else {
+                                                                palette::TEXT_MUTED
+                                                            }),
+                                                        )
+                                                        .truncate()
+                                                        .sense(egui::Sense::click()),
+                                                    )
+                                                    .on_hover_text("Select this track");
+                                                if title.clicked() {
                                                     *selected_track_id = Some(track.id);
                                                 }
 
@@ -265,22 +282,14 @@ impl MixerView {
                                                 // Mute / Solo row.
                                                 let btn_w = ((strip_w - 14.0) * 0.5).max(46.0);
                                                 ui.horizontal(|ui| {
-                                                    let m_btn = egui::Button::new(
-                                                        egui::RichText::new("M")
-                                                            .small()
-                                                            .strong()
-                                                            .color(if track.muted {
-                                                                egui::Color32::from_rgb(20, 22, 26)
-                                                            } else {
-                                                                egui::Color32::LIGHT_GRAY
-                                                            }),
-                                                    )
-                                                    .fill(if track.muted {
-                                                        egui::Color32::from_rgb(235, 110, 90)
-                                                    } else {
-                                                        egui::Color32::from_rgb(46, 52, 64)
-                                                    });
-                                                    if ui.add_sized([btn_w, 22.0], m_btn).clicked()
+                                                    if ui
+                                                        .add(
+                                                            Button::new("M")
+                                                                .min_width(btn_w)
+                                                                .toggled(track.muted, role::MUTE, OnStyle::Solid)
+                                                                .tooltip("Mute"),
+                                                        )
+                                                        .clicked()
                                                     {
                                                         track.muted = !track.muted;
                                                         out.commands.push(Command::SetTrackMute {
@@ -289,23 +298,14 @@ impl MixerView {
                                                         });
                                                         out.discrete_edited = true;
                                                     }
-
-                                                    let s_btn = egui::Button::new(
-                                                        egui::RichText::new("S")
-                                                            .small()
-                                                            .strong()
-                                                            .color(if track.solo {
-                                                                egui::Color32::from_rgb(20, 22, 26)
-                                                            } else {
-                                                                egui::Color32::LIGHT_GRAY
-                                                            }),
-                                                    )
-                                                    .fill(if track.solo {
-                                                        egui::Color32::from_rgb(250, 198, 76)
-                                                    } else {
-                                                        egui::Color32::from_rgb(46, 52, 64)
-                                                    });
-                                                    if ui.add_sized([btn_w, 22.0], s_btn).clicked()
+                                                    if ui
+                                                        .add(
+                                                            Button::new("S")
+                                                                .min_width(btn_w)
+                                                                .toggled(track.solo, role::SOLO, OnStyle::Solid)
+                                                                .tooltip("Solo"),
+                                                        )
+                                                        .clicked()
                                                     {
                                                         track.solo = !track.solo;
                                                         out.commands.push(Command::SetTrackSolo {
@@ -323,15 +323,11 @@ impl MixerView {
                                                     ui.add_space(6.0);
                                                     ui.style_mut().spacing.slider_width = fader_h;
                                                     let mut position = gain_to_fader(track.volume);
-                                                    let vol_resp = ui.add(
-                                                        egui::Slider::new(&mut position, 0.0..=1.0)
-                                                            .vertical()
-                                                            .show_value(false),
-                                                    );
+                                                    let vol_resp = volume_slider(ui, &mut position, true);
                                                     if vol_resp.changed() {
                                                         track.volume = fader_to_gain(position);
                                                     }
-                                                    paint_unity_mark(ui, vol_resp.rect);
+                                                    paint_fader(ui, vol_resp.rect, position);
                                                     if vol_resp.double_clicked() {
                                                         track.volume = 1.0;
                                                         out.commands.push(
@@ -354,7 +350,7 @@ impl MixerView {
                                                         &mut out.discrete_edited,
                                                     );
 
-                                                    ui.add_space(18.0);
+                                                    ui.add_space(34.0);
                                                     draw_vertical_stereo_meter(
                                                         ui,
                                                         meter,
@@ -382,9 +378,17 @@ impl MixerView {
                                                 if show_fx {
                                                     ui.separator();
                                                     let mut filter_changed = false;
-                                                    let lpf_toggle = ui
-                                                        .checkbox(&mut track.filter.enabled, "LPF");
-                                                    if lpf_toggle.changed() {
+                                                    if ui
+                                                        .add(
+                                                            Button::new("Low-pass")
+                                                                .small()
+                                                                .min_width(strip_w - 6.0)
+                                                                .toggled(track.filter.enabled, role::ACCENT, OnStyle::Tint)
+                                                                .tooltip("Low-pass filter on this track"),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        track.filter.enabled = !track.filter.enabled;
                                                         filter_changed = true;
                                                         out.discrete_edited = true;
                                                     }
@@ -440,7 +444,7 @@ impl MixerView {
 
             // Pinned Master Bus Strip (right).
             egui::Frame::new()
-                .fill(egui::Color32::from_rgb(26, 31, 40))
+                .fill(palette::BG2)
                 .stroke(egui::Stroke::new(
                     1.0,
                     egui::Color32::from_rgb(76, 118, 162),
@@ -458,7 +462,7 @@ impl MixerView {
                             .max_height((strip_h - 24.0).max(170.0))
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                ui.strong("Master Bus");
+                                ui.label(theme::heading("Master"));
                                 let pk = self.master_meter.peak_l.max(self.master_meter.peak_r);
                                 ui.label(
                                     egui::RichText::new(format!("{} dBFS", format_peak_db(pk)))
@@ -476,15 +480,11 @@ impl MixerView {
                                     ui.add_space(12.0);
                                     ui.style_mut().spacing.slider_width = fader_h;
                                     let mut position = gain_to_fader(project.master_volume);
-                                    let mv_resp = ui.add(
-                                        egui::Slider::new(&mut position, 0.0..=1.0)
-                                            .vertical()
-                                            .show_value(false),
-                                    );
+                                    let mv_resp = volume_slider(ui, &mut position, true);
                                     if mv_resp.changed() {
                                         project.master_volume = fader_to_gain(position);
                                     }
-                                    paint_unity_mark(ui, mv_resp.rect);
+                                    paint_fader(ui, mv_resp.rect, position);
                                     if mv_resp.double_clicked() {
                                         project.master_volume = 1.0;
                                         out.commands.push(Command::SetMasterVolume(1.0));
@@ -498,7 +498,7 @@ impl MixerView {
                                         &mut out.discrete_edited,
                                     );
 
-                                    ui.add_space(20.0);
+                                    ui.add_space(34.0);
                                     draw_vertical_stereo_meter(
                                         ui,
                                         &mut self.master_meter,
@@ -525,11 +525,17 @@ impl MixerView {
 
                                     // Master Stereo Delay.
                                     let mut delay_changed = false;
-                                    let delay_toggle = ui.checkbox(
-                                        &mut project.master_delay.enabled,
-                                        "Master Delay",
-                                    );
-                                    if delay_toggle.changed() {
+                                    if ui
+                                        .add(
+                                            Button::new("Delay")
+                                                .small()
+                                                .min_width(master_strip_w - 30.0)
+                                                .toggled(project.master_delay.enabled, role::ACCENT, OnStyle::Tint)
+                                                .tooltip("Stereo delay on the master bus"),
+                                        )
+                                        .clicked()
+                                    {
+                                        project.master_delay.enabled = !project.master_delay.enabled;
                                         delay_changed = true;
                                         out.discrete_edited = true;
                                     }
@@ -589,24 +595,51 @@ impl MixerView {
     }
 }
 
-/// Paints a 0 dB unity tick mark where `gain = 1.0` sits on the dB-tapered fader.
-fn paint_unity_mark(ui: &egui::Ui, fader_rect: egui::Rect) {
-    let unity_frac = gain_to_fader(1.0);
-    let y = fader_rect.bottom() - fader_rect.height() * unity_frac;
+/// Volume controls accept both dragging and a double click to reset to unity.
+pub(crate) fn volume_slider(
+    ui: &mut egui::Ui,
+    position: &mut f32,
+    vertical: bool,
+) -> egui::Response {
+    let slider = egui::Slider::new(position, 0.0..=1.0).show_value(false);
+    let response = ui.add(if vertical { slider.vertical() } else { slider });
+    let clicks = response.interact(egui::Sense::click());
+    response
+        .union(clicks)
+        .on_hover_text("Double-click to reset to 0 dB")
+}
+
+/// Decorate the native slider so pointer, keyboard and accessibility behavior stay in sync.
+fn paint_fader(ui: &egui::Ui, rect: egui::Rect, position: f32) {
+    let radius = rect.width() / 2.5;
+    let end_inset = match ui.visuals().handle_shape {
+        egui::style::HandleShape::Rect { aspect_ratio } => radius * aspect_ratio,
+        egui::style::HandleShape::Circle => radius,
+    };
+    let travel = rect.y_range().shrink(end_inset).flipped();
+    let x = rect.center().x;
+    let unity = egui::lerp(travel, gain_to_fader(1.0));
     let painter = ui.painter();
     painter.line_segment(
-        [
-            egui::pos2(fader_rect.right() + 1.0, y),
-            egui::pos2(fader_rect.right() + 4.0, y),
-        ],
-        egui::Stroke::new(1.5, egui::Color32::from_rgb(176, 198, 224)),
+        [egui::pos2(x - 11.0, unity), egui::pos2(x + 12.0, unity)],
+        egui::Stroke::new(1.0, palette::TEXT_MUTED),
     );
     painter.text(
-        egui::pos2(fader_rect.right() + 7.0, y),
+        egui::pos2(x + 14.0, unity),
         egui::Align2::LEFT_CENTER,
         "0 dB",
-        egui::FontId::monospace(9.0),
-        egui::Color32::from_rgb(150, 170, 196),
+        egui::FontId::monospace(11.0),
+        palette::TEXT_MUTED,
+    );
+    let y = egui::lerp(travel, position);
+    let cap = egui::Rect::from_center_size(egui::pos2(x, y), egui::vec2(22.0, end_inset * 2.0));
+    painter.rect_filled(cap, 2.0, palette::TEXT_MUTED);
+    painter.line_segment(
+        [
+            egui::pos2(cap.left() + 2.0, y),
+            egui::pos2(cap.right() - 2.0, y),
+        ],
+        egui::Stroke::new(1.5, palette::BG0),
     );
 }
 
@@ -625,7 +658,7 @@ fn draw_vertical_stereo_meter(ui: &mut egui::Ui, meter: &mut StereoMeterState, s
     painter.rect_filled(rect, 3.0, egui::Color32::from_rgb(16, 20, 26));
 
     // Top persistent clipping indicator bar.
-    let clip_h = 8.0_f32;
+    let clip_h = 15.0_f32;
     let clip_rect = egui::Rect::from_min_max(
         egui::pos2(rect.left() + 2.0, rect.top() + 2.0),
         egui::pos2(rect.right() - 2.0, rect.top() + 2.0 + clip_h),
@@ -644,7 +677,7 @@ fn draw_vertical_stereo_meter(ui: &mut egui::Ui, meter: &mut StereoMeterState, s
             clip_rect.center(),
             egui::Align2::CENTER_CENTER,
             "CLIP",
-            egui::FontId::monospace(7.5),
+            egui::FontId::monospace(11.0),
             egui::Color32::WHITE,
         );
     }
@@ -716,7 +749,7 @@ const MAX_DB: f32 = 3.5;
 /// Lowest finite level; anything at or below it is silence ("-inf").
 const MIN_DB: f32 = -60.0;
 /// Width reserved to the right of a meter for its dB scale.
-const METER_SCALE_W: f32 = 20.0;
+const METER_SCALE_W: f32 = 28.0;
 
 fn gain_to_db(gain: f32) -> f32 {
     if gain <= db_to_gain(MIN_DB + 0.05) {
@@ -736,14 +769,24 @@ fn db_to_gain(db: f32) -> f32 {
 
 /// Fader taper: position `0..=1` to dB on a square curve, so the top of the throw (where
 /// mixing happens) gets most of the travel. 0 dB sits at ~77%, -6 dB at ~61%, -20 dB at ~39%.
-fn fader_to_gain(position: f32) -> f32 {
+pub(crate) fn fader_to_gain(position: f32) -> f32 {
     let from_top = 1.0 - position.clamp(0.0, 1.0);
     db_to_gain(MAX_DB - (MAX_DB - MIN_DB) * from_top * from_top)
 }
 
-fn gain_to_fader(gain: f32) -> f32 {
+pub(crate) fn gain_to_fader(gain: f32) -> f32 {
     let db = gain_to_db(gain);
     1.0 - ((MAX_DB - db) / (MAX_DB - MIN_DB)).max(0.0).sqrt()
+}
+
+/// "-3.2 dB" / "-inf dB".
+pub(crate) fn format_db(gain: f32) -> String {
+    let db = gain_to_db(gain);
+    if db <= MIN_DB {
+        "-inf dB".to_owned()
+    } else {
+        format!("{db:+.1} dB")
+    }
 }
 
 fn db_drag_value(db: &mut f32) -> egui::DragValue<'_> {
@@ -793,18 +836,23 @@ fn parse_pan(text: &str) -> Option<f64> {
 /// dB labels beside a meter column using the meter's `-60..0 dB` mapping.
 fn paint_meter_scale(ui: &egui::Ui, column: egui::Rect, x: f32) {
     let painter = ui.painter();
+    let mut last_label_y = f32::NEG_INFINITY;
     for db in [0.0_f32, -6.0, -12.0, -24.0, -48.0] {
         let y = column.bottom() - column.height() * ((db + 60.0) / 60.0);
         painter.line_segment(
             [egui::pos2(x + 1.0, y), egui::pos2(x + 4.0, y)],
             egui::Stroke::new(1.0, egui::Color32::from_rgb(110, 124, 146)),
         );
+        if y - last_label_y < 13.0 {
+            continue;
+        }
+        last_label_y = y;
         painter.text(
             egui::pos2(x + 5.0, y),
             egui::Align2::LEFT_CENTER,
-            format!("{}", db.abs() as i32),
-            egui::FontId::monospace(8.5),
-            egui::Color32::from_rgb(130, 144, 166),
+            format!("{}", db as i32),
+            egui::FontId::monospace(11.0),
+            palette::TEXT_MUTED,
         );
     }
 }
@@ -845,6 +893,70 @@ mod tests {
         // Half the travel is no longer near-silence: the midpoint is about -12 dB.
         let mid = gain_to_db(fader_to_gain(0.5));
         assert!((-14.0..-10.0).contains(&mid), "{mid}");
+    }
+
+    #[test]
+    fn double_click_track_fader_sets_unity_and_sends_volume() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        ctx.enable_accesskit();
+        let mut project = crate::empty_project();
+        let track_id = project.tracks[0].id;
+        let mut selected = Some(track_id);
+        let mut mixer = MixerView::default();
+        let mut frame = |events| {
+            let mut changes = MixerOutput::default();
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(960.0, 680.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    changes = mixer.ui(ui, &mut project, &mut selected, 0.0, 0.0, false);
+                },
+            );
+            output.textures_delta.clear();
+            (output, changes)
+        };
+        let nodes = frame(vec![])
+            .0
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes;
+        let bounds = nodes
+            .iter()
+            .filter(|(_, node)| node.role() == egui::Role::Slider)
+            .filter_map(|(_, node)| node.bounds())
+            .filter(|r| r.height() > r.width())
+            .min_by(|a, b| a.x0.total_cmp(&b.x0))
+            .unwrap();
+        let pos = egui::pos2(
+            ((bounds.x0 + bounds.x1) / 2.0) as f32,
+            ((bounds.y0 + bounds.y1) / 2.0) as f32,
+        );
+        frame(vec![egui::Event::PointerMoved(pos)]);
+        let click = |pressed| {
+            vec![egui::Event::PointerButton {
+                pos,
+                pressed,
+                button: egui::PointerButton::Primary,
+                modifiers: egui::Modifiers::NONE,
+            }]
+        };
+        frame(click(true));
+        frame(click(false));
+        frame(click(true));
+        let (_, result) = frame(click(false));
+        assert!(
+            result.commands.iter().any(|cmd| matches!(cmd,
+            Command::SetTrackVolume { track_id: id, volume } if *id == track_id && *volume == 1.0))
+        );
+        assert_eq!(project.tracks[0].volume, 1.0);
     }
 
     #[test]
