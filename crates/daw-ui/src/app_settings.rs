@@ -19,12 +19,26 @@ pub(crate) fn data_dir() -> Option<PathBuf> {
     Some(root?.join("OverDAW"))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+/// Most recent projects kept in File > Open Recent.
+pub(crate) const MAX_RECENT_PROJECTS: usize = 8;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct AppSettings {
     pub metronome_enabled: bool,
     pub metronome_gain: f32,
     pub count_in_bars: u8,
+    /// The first-run tip strip was closed.
+    pub tips_dismissed: bool,
+    /// Interface zoom (Ctrl+= / Ctrl+− / Ctrl+0).
+    pub ui_zoom: f32,
+    /// Recently opened or saved projects, newest first.
+    pub recent_projects: Vec<PathBuf>,
+    /// Window layout restored on the next launch.
+    pub inspector_open: bool,
+    pub inspector_width: f32,
+    pub keyboard_open: bool,
+    pub mixer_tab: bool,
 }
 
 impl Default for AppSettings {
@@ -33,6 +47,13 @@ impl Default for AppSettings {
             metronome_enabled: false,
             metronome_gain: 0.5,
             count_in_bars: 1,
+            tips_dismissed: false,
+            ui_zoom: 1.0,
+            recent_projects: Vec::new(),
+            inspector_open: true,
+            inspector_width: 300.0,
+            keyboard_open: false,
+            mixer_tab: false,
         }
     }
 }
@@ -58,6 +79,19 @@ impl AppSettings {
             Self::default().metronome_gain
         };
         settings.count_in_bars = settings.count_in_bars.min(2);
+        let defaults = Self::default();
+        settings.ui_zoom = if settings.ui_zoom.is_finite() {
+            settings.ui_zoom.clamp(0.5, 2.5)
+        } else {
+            defaults.ui_zoom
+        };
+        settings.inspector_width = if settings.inspector_width.is_finite() {
+            settings.inspector_width.clamp(240.0, 420.0)
+        } else {
+            defaults.inspector_width
+        };
+        settings.recent_projects.dedup();
+        settings.recent_projects.truncate(MAX_RECENT_PROJECTS);
         Some(settings)
     }
 
@@ -90,14 +124,28 @@ mod tests {
             metronome_enabled: true,
             metronome_gain: 0.8,
             count_in_bars: 2,
+            tips_dismissed: true,
+            ui_zoom: 1.25,
+            recent_projects: vec![PathBuf::from("song.json")],
+            inspector_open: false,
+            inspector_width: 360.0,
+            keyboard_open: true,
+            mixer_tab: true,
         };
         saved.save_to(&path).unwrap();
         assert_eq!(AppSettings::load_from(&path), Some(saved));
 
-        std::fs::write(&path, r#"{"metronome_gain": 7.0, "count_in_bars": 9}"#).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"metronome_gain": 7.0, "count_in_bars": 9, "ui_zoom": 9.0, "inspector_width": 10.0}"#,
+        )
+        .unwrap();
         let loaded = AppSettings::load_from(&path).unwrap();
         assert_eq!(loaded.metronome_gain, 1.0);
         assert_eq!(loaded.count_in_bars, 2);
+        assert_eq!(loaded.ui_zoom, 2.5);
+        assert_eq!(loaded.inspector_width, 240.0);
+        assert!(loaded.inspector_open);
         assert!(!loaded.metronome_enabled);
         let _ = std::fs::remove_dir_all(dir);
     }

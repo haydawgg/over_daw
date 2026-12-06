@@ -6,7 +6,7 @@
 
 use std::collections::VecDeque;
 
-use crate::model::Project;
+use crate::model::{Project, Track};
 
 const DEFAULT_HISTORY_CAPACITY: usize = 100;
 
@@ -113,11 +113,170 @@ impl UndoHistory {
         Some(restore_preserving_transport(&next, current))
     }
 
+    /// Labels for the stored undo steps, oldest first: what each step changed on the way
+    /// to the next stored state (the last one leads to `current`).
+    #[must_use]
+    pub fn undo_labels(&self, current: &Project) -> Vec<String> {
+        let len = self.undo_stack.len();
+        (0..len)
+            .map(|i| {
+                let after = if i + 1 < len { &self.undo_stack[i + 1] } else { current };
+                describe_change(&self.undo_stack[i], after)
+            })
+            .collect()
+    }
+
+    /// Labels for the stored redo steps, next redo first.
+    #[must_use]
+    pub fn redo_labels(&self, current: &Project) -> Vec<String> {
+        let len = self.redo_stack.len();
+        (0..len)
+            .rev()
+            .map(|i| {
+                let before = if i + 1 < len { &self.redo_stack[i + 1] } else { current };
+                describe_change(before, &self.redo_stack[i])
+            })
+            .collect()
+    }
+
     fn push_normalized(&mut self, snapshot: Project) {
         if self.undo_stack.len() >= self.capacity {
             self.undo_stack.pop_front();
         }
         self.undo_stack.push_back(snapshot);
+    }
+}
+
+/// Short description of what changed from `before` to `after`, for undo history labels.
+#[must_use]
+pub fn describe_change(before: &Project, after: &Project) -> String {
+    if let Some(label) = count_change(before.tracks.len(), after.tracks.len(), "Track") {
+        return label;
+    }
+    let track_ids = |p: &Project| p.tracks.iter().map(|t| t.id).collect::<Vec<_>>();
+    if track_ids(before) != track_ids(after) {
+        return "Reorder Tracks".to_owned();
+    }
+    if before.markers != after.markers {
+        return count_change(before.markers.len(), after.markers.len(), "Marker")
+            .unwrap_or_else(|| "Edit Marker".to_owned());
+    }
+    let (bt, at) = (&before.transport, &after.transport);
+    let project_label = if bt.bpm != at.bpm {
+        Some("Change Tempo")
+    } else if bt.time_signature != at.time_signature {
+        Some("Change Time Signature")
+    } else if bt.loop_region != at.loop_region {
+        Some("Change Loop")
+    } else if before.master_volume != after.master_volume {
+        Some("Master Volume")
+    } else if before.master_delay != after.master_delay {
+        Some("Master Delay")
+    } else {
+        None
+    };
+    let mut changes: Vec<String> = before
+        .tracks
+        .iter()
+        .zip(&after.tracks)
+        .filter(|(b, a)| b != a)
+        .map(|(b, a)| describe_track_change(b, a))
+        .collect();
+    if let Some(label) = project_label {
+        return label.to_owned();
+    }
+    changes.dedup();
+    match changes.len() {
+        0 => "Edit Project".to_owned(),
+        1 => changes.remove(0),
+        _ => "Edit Several Tracks".to_owned(),
+    }
+}
+
+fn count_change(before: usize, after: usize, noun: &str) -> Option<String> {
+    match after.cmp(&before) {
+        std::cmp::Ordering::Greater => Some(format!("Add {noun}")),
+        std::cmp::Ordering::Less => Some(format!("Delete {noun}")),
+        std::cmp::Ordering::Equal => None,
+    }
+}
+
+fn describe_track_change(b: &Track, a: &Track) -> String {
+    let name = &a.name;
+    if b.name != a.name {
+        return "Rename Track".to_owned();
+    }
+    let clip_count = |t: &Track| t.clips.len() + t.audio_clips.len();
+    if let Some(label) = count_change(clip_count(b), clip_count(a), "Clip") {
+        return label;
+    }
+    for clip in &a.clips {
+        let Some(old) = b.clips.iter().find(|c| c.id == clip.id) else {
+            continue;
+        };
+        if old == clip {
+            continue;
+        }
+        if let Some(label) = count_change(old.notes.len(), clip.notes.len(), "Notes") {
+            return label;
+        }
+        return if old.notes != clip.notes {
+            "Edit Notes"
+        } else if old.name != clip.name {
+            "Rename Clip"
+        } else if old.start_tick != clip.start_tick {
+            "Move Clip"
+        } else {
+            "Resize Clip"
+        }
+        .to_owned();
+    }
+    for clip in &a.audio_clips {
+        let Some(old) = b.audio_clips.iter().find(|c| c.id == clip.id) else {
+            continue;
+        };
+        if old == clip {
+            continue;
+        }
+        return if old.name != clip.name {
+            "Rename Clip"
+        } else if old.start_tick != clip.start_tick {
+            "Move Clip"
+        } else if (old.fade_in_ticks, old.fade_out_ticks) != (clip.fade_in_ticks, clip.fade_out_ticks)
+            && old.length_ticks == clip.length_ticks
+        {
+            "Edit Fades"
+        } else if (old.gain - clip.gain).abs() > f32::EPSILON
+            && old.length_ticks == clip.length_ticks
+        {
+            "Clip Gain"
+        } else {
+            "Resize Clip"
+        }
+        .to_owned();
+    }
+    if b.volume_automation != a.volume_automation {
+        format!("Volume Automation: {name}")
+    } else if b.pan_automation != a.pan_automation {
+        format!("Pan Automation: {name}")
+    } else if b.volume != a.volume {
+        format!("Volume: {name}")
+    } else if b.pan != a.pan {
+        format!("Pan: {name}")
+    } else if b.muted != a.muted {
+        format!("{}: {name}", if a.muted { "Mute" } else { "Unmute" })
+    } else if b.solo != a.solo {
+        format!("{}: {name}", if a.solo { "Solo" } else { "Unsolo" })
+    } else if b.patch != a.patch {
+        format!("Synth: {name}")
+    } else if b.filter != a.filter {
+        format!("Filter: {name}")
+    } else if b.clap_instrument != a.clap_instrument || b.clap_effect != a.clap_effect {
+        format!("Plug-in: {name}")
+    } else if b.color != a.color {
+        "Track Color".to_owned()
+    } else {
+        format!("Edit {name}")
     }
 }
 
@@ -180,6 +339,67 @@ mod tests {
         current.master_volume = 0.5;
         history.record_snapshot(&before3);
         assert!(!history.can_redo());
+    }
+
+    #[test]
+    fn history_labels_describe_each_step_in_order() {
+        let mut history = UndoHistory::default();
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let clip = project.tracks[0].clips[0].id;
+
+        let before = project.clone();
+        project.add_note(track, clip, 72, 100, 0, 240).unwrap();
+        history.record_snapshot(&before);
+
+        let before = project.clone();
+        project.transport.bpm = 132.0;
+        history.record_snapshot(&before);
+
+        let before = project.clone();
+        project.tracks[0].volume = 0.3;
+        history.record_snapshot(&before);
+
+        let name = project.tracks[0].name.clone();
+        assert_eq!(
+            history.undo_labels(&project),
+            vec!["Add Notes".to_owned(), "Change Tempo".to_owned(), format!("Volume: {name}")]
+        );
+        let project = history.undo(&project).unwrap();
+        let project = history.undo(&project).unwrap();
+        assert_eq!(history.undo_labels(&project), vec!["Add Notes".to_owned()]);
+        assert_eq!(
+            history.redo_labels(&project),
+            vec!["Change Tempo".to_owned(), format!("Volume: {name}")]
+        );
+
+        let mut after = project.clone();
+        after.add_marker(960);
+        assert_eq!(describe_change(&project, &after), "Add Marker");
+        let mut two = project.clone();
+        let mut copy = two.tracks[0].clone();
+        copy.id = 9_999;
+        two.tracks.push(copy);
+        assert_eq!(describe_change(&project, &two), "Add Track");
+        let mut after = two.clone();
+        after.tracks.swap(0, 1);
+        assert_eq!(describe_change(&two, &after), "Reorder Tracks");
+
+        let mut auto_vol = project.clone();
+        auto_vol.tracks[0].volume_automation.enabled = true;
+        assert_eq!(describe_change(&project, &auto_vol), format!("Volume Automation: {name}"));
+        let mut auto_pan = project.clone();
+        auto_pan.tracks[0].pan_automation.enabled = true;
+        assert_eq!(describe_change(&project, &auto_pan), format!("Pan Automation: {name}"));
+
+        let mut with_audio = project.clone();
+        let ac_id = with_audio.add_audio_clip(track, "Loop", "loop.wav", 0, 1_920).unwrap();
+        let mut gained = with_audio.clone();
+        gained.set_audio_clip_gain(track, ac_id, 0.5);
+        assert_eq!(describe_change(&with_audio, &gained), "Clip Gain");
+        let mut faded = with_audio.clone();
+        faded.audio_clip_mut(track, ac_id).unwrap().fade_in_ticks = 240;
+        assert_eq!(describe_change(&with_audio, &faded), "Edit Fades");
     }
 
     #[test]

@@ -15,15 +15,15 @@ pub mod time;
 
 pub use command::{
     AudioClipSchedule, Command, DecodedAudio, Garbage, LiveMidiEvent, NoteEvent, NoteEventKind,
-    PreparedAudioClips, PreparedSequence, ScheduledAudioClip, SequenceData, SequenceNoteIndex,
+    PreparedAudioClips, PreparedSequence, ScheduledAudioClip, SequenceData, SequenceNoteIndex, TrackAutomation,
     SharedTelemetry, TelemetrySnapshot, TrackPeakSnapshot, monotonic_ns,
 };
-pub use history::UndoHistory;
+pub use history::{UndoHistory, describe_change};
 pub use midi::{
     ImportedMidi, ImportedMidiTrack, MidiFileError, export_project_to_midi_bytes,
     export_project_to_midi_file, import_midi_bytes, import_midi_file,
 };
-pub use model::{
+pub use model::{Marker, AutomationLane, AutomationPoint, automation_curve, automation_value, 
     AdsrParams, AudioClip, ClapPluginConfig, Clip, FilterParams, MAX_TRACKS, MasterDelayParams,
     TRACK_COLOR_COUNT,
     MidiNote, Project, SynthPatch, Track, TransportState, Waveform,

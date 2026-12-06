@@ -152,6 +152,7 @@ impl DawApp {
             ProjectAction::Open(path) => match Project::load_from_file(&path) {
                 Ok(mut project) => {
                     resolve_project_paths(&mut project, &path);
+                    self.remember_recent_project(&path);
                     self.replace_project(project, Some(path.clone()), false, ui_time);
                     self.set_status(format!("Opened {}", path.display()), false, ui_time);
                 }
@@ -178,6 +179,7 @@ impl DawApp {
         self.project = project;
         crate::normalize_armed_tracks(&mut self.project);
         let _ = self.piano_roll.close_clip();
+        self.timeline.reset_project_state();
         self.current_project_path = path;
         self.saved_project = (!dirty).then(|| self.project.clone());
         self.is_dirty = dirty;
@@ -209,6 +211,7 @@ impl DawApp {
             .and_then(|()| self.project.save_to_file_with_overwrite(&path, overwrite))
         {
             Ok(()) => {
+                self.remember_recent_project(&path);
                 self.current_project_path = Some(path.clone());
                 self.saved_project = Some(self.project.clone());
                 self.is_dirty = false;

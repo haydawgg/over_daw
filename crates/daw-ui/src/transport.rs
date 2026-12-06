@@ -4,7 +4,7 @@
 use crate::engine_commands::EngineCommands;
 use crate::theme::{self, Button, Icon, OnStyle, Size, palette, role};
 use daw_core::{
-    Command, MAX_BPM, MIN_BPM, TelemetrySnapshot, TimeSignature, TransportState,
+    Command, MAX_BPM, MIN_BPM, PPQ, TelemetrySnapshot, TimeSignature, TransportState,
     tick_to_musical_position,
 };
 use eframe::egui;
@@ -51,6 +51,12 @@ pub struct TransportBar {
     last_seek_tick: Option<u64>,
     /// Recent tap-tempo presses (`ui` time, seconds).
     taps: Vec<f64>,
+    /// Show the position as minutes:seconds instead of bar:beat:tick.
+    show_clock: bool,
+    /// Marker positions to draw on the overview (set by the app each frame).
+    pub marker_ticks: Vec<u64>,
+    /// Overview drag: ticks between the visible window's left edge and the pointer.
+    overview_grab: Option<u64>,
 }
 
 impl Default for TransportBar {
@@ -63,6 +69,9 @@ impl Default for TransportBar {
             requested_playing: None,
             last_seek_tick: None,
             taps: Vec::new(),
+            show_clock: false,
+            marker_ticks: Vec::new(),
+            overview_grab: None,
         }
     }
 }
@@ -362,20 +371,37 @@ impl TransportBar {
             ui.add_space(8.0);
 
             // Position readout.
-            let pos = tick_to_musical_position(self.playhead_tick, sig);
+            let readout = if self.show_clock {
+                format_clock(self.playhead_tick, transport.bpm)
+            } else {
+                tick_to_musical_position(self.playhead_tick, sig).to_string()
+            };
             egui::Frame::new()
                 .fill(palette::BG0)
                 .stroke(egui::Stroke::new(1.0, palette::BORDER))
                 .corner_radius(8.0)
                 .inner_margin(egui::Margin::symmetric(12, 4))
                 .show(ui, |ui| {
-                    ui.label(
-                        egui::RichText::new(format!("{pos}"))
-                            .monospace()
-                            .size(17.0)
-                            .color(egui::Color32::from_rgb(132, 226, 255)),
-                    )
-                    .on_hover_text("Bar : beat : tick");
+                    let clicked = ui
+                        .add(
+                            egui::Label::new(
+                                egui::RichText::new(readout)
+                                    .monospace()
+                                    .size(17.0)
+                                    .color(egui::Color32::from_rgb(132, 226, 255)),
+                            )
+                            .sense(egui::Sense::click()),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(if self.show_clock {
+                            "Minutes : seconds · click for bar : beat : tick"
+                        } else {
+                            "Bar : beat : tick · click for minutes : seconds"
+                        })
+                        .clicked();
+                    if clicked {
+                        self.show_clock = !self.show_clock;
+                    }
                 });
 
             ui.add_space(8.0);
@@ -615,7 +641,7 @@ impl TransportBar {
         let total_ticks = u64::from(total_display_bars.max(4)) * ticks_per_bar;
         let desired_size = egui::vec2(ui.available_width().max(120.0), 36.0);
         let (rect, resp) = ui.allocate_exact_size(desired_size, egui::Sense::click_and_drag());
-        let resp = resp.on_hover_text("Click to seek · drag to scroll the arrangement");
+        let resp = resp.on_hover_text("Click to seek · drag the highlighted window to scroll the arrangement");
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Song overview"));
         let mut navigate_to = None;
 
@@ -629,9 +655,19 @@ impl TransportBar {
         {
             let frac = ((pointer_pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
             let seek_tick = (f64::from(frac) * (total_ticks as f64)).round() as u64;
-            if resp.clicked() || resp.drag_started() || self.last_seek_tick != Some(seek_tick) {
-                self.last_seek_tick = Some(seek_tick);
-                navigate_to = Some(seek_tick);
+            // Grab the visible window where it was pressed (or by its middle when the press
+            // lands outside it) so dragging pans smoothly instead of jumping.
+            if resp.drag_started() {
+                self.overview_grab = Some(match viewport {
+                    Some((start, end)) if (start..=end).contains(&seek_tick) => seek_tick - start,
+                    Some((start, end)) => (end - start) / 2,
+                    None => 0,
+                });
+            }
+            let target = seek_tick.saturating_sub(self.overview_grab.unwrap_or(0));
+            if resp.clicked() || resp.drag_started() || self.last_seek_tick != Some(target) {
+                self.last_seek_tick = Some(target);
+                navigate_to = Some(target);
                 // A plain click seeks. Dragging the overview pans the arranger.
                 if resp.clicked() {
                     self.issue_seek_tick(seek_tick, transport, cmd_tx);
@@ -639,6 +675,7 @@ impl TransportBar {
             }
         } else if !resp.dragged() {
             self.last_seek_tick = None;
+            self.overview_grab = None;
         }
 
         let painter = ui.painter_at(rect);
@@ -755,6 +792,7 @@ impl TransportBar {
                 egui::pos2(x(end).max(x(start) + 1.0).min(rect.right()), rect.bottom()),
             );
             if visible.is_positive() {
+                painter.rect_filled(visible, 2.0, egui::Color32::from_white_alpha(10));
                 painter.rect_stroke(
                     visible,
                     2.0,
@@ -762,6 +800,14 @@ impl TransportBar {
                     egui::StrokeKind::Inside,
                 );
             }
+        }
+        for &tick in &self.marker_ticks {
+            let x = rect.left() + rect.width() * (tick.min(total_ticks) as f32 / total_f);
+            painter.vline(
+                x,
+                rect.y_range(),
+                egui::Stroke::new(1.0, egui::Color32::from_rgb(255, 150, 110).gamma_multiply(0.8)),
+            );
         }
         let needle_color = if past_end {
             egui::Color32::from_rgb(250, 194, 72)
@@ -783,6 +829,9 @@ impl TransportBar {
 /// Compact horizontal L/R output meter with a latched clip light (click to clear).
 fn draw_master_meter(ui: &mut egui::Ui, peak_left: f32, peak_right: f32, clipped: &mut bool) {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(132.0, 22.0), egui::Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Meter, true, "Master level meter (click to clear the clip light)")
+    });
     if response.clicked() {
         *clipped = false;
     }
@@ -830,6 +879,12 @@ fn draw_master_meter(ui: &mut egui::Ui, peak_left: f32, peak_right: f32, clipped
 }
 
 /// "2" for a bar line, "2.3" for beat 3 of bar 2 (`beat` is 0-based).
+/// Playhead as `mm:ss.mmm` at the project tempo.
+fn format_clock(tick: u64, bpm: f64) -> String {
+    let millis = (tick as f64 / PPQ as f64 * 60_000.0 / bpm.max(1.0)).round() as u64;
+    format!("{:02}:{:02}.{:03}", millis / 60_000, millis / 1000 % 60, millis % 1000)
+}
+
 fn format_loop_start(beat: u64, beats_per_bar: u64) -> String {
     let (bar, beat_in_bar) = (beat / beats_per_bar + 1, beat % beats_per_bar + 1);
     if beat_in_bar == 1 {
@@ -967,6 +1022,16 @@ mod tests {
 #[cfg(test)]
 mod loop_field_tests {
     use super::*;
+
+    #[test]
+    fn clock_readout_uses_the_tempo() {
+        let ppq = PPQ as u64;
+        assert_eq!(format_clock(0, 120.0), "00:00.000");
+        // At 120 BPM a beat lasts half a second.
+        assert_eq!(format_clock(ppq / 4, 120.0), "00:00.125");
+        assert_eq!(format_clock(ppq * 130, 120.0), "01:05.000");
+        assert_eq!(format_clock(ppq * 3, 90.0), "00:02.000");
+    }
 
     #[test]
     fn loop_fields_round_trip_bars_and_beats() {

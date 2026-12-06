@@ -38,8 +38,8 @@ pub mod palette {
     pub const TEXT: Color32 = Color32::from_rgb(228, 233, 241);
     /// Secondary text and labels (≥ 7:1 on BG1).
     pub const TEXT_MUTED: Color32 = Color32::from_rgb(160, 170, 188);
-    /// Hints and disabled text (≥ 4.5:1 on BG1).
-    pub const TEXT_FAINT: Color32 = Color32::from_rgb(124, 134, 152);
+    /// Hints and disabled text (≥ 4.5:1 on BG0 through BG3).
+    pub const TEXT_FAINT: Color32 = Color32::from_rgb(136, 146, 164);
     /// Text on light fills (amber, gold, teal).
     pub const TEXT_ON_LIGHT: Color32 = Color32::from_rgb(16, 19, 25);
 }
@@ -680,6 +680,18 @@ pub fn segmented<T: PartialEq + Copy>(
     options: &[(T, &str)],
     size: Size,
 ) -> bool {
+    segmented_with_tips(ui, id_salt, value, options, &[], size)
+}
+
+/// [`segmented`] with a hover tooltip per option (`tips[i]` for `options[i]`).
+pub fn segmented_with_tips<T: PartialEq + Copy>(
+    ui: &mut Ui,
+    id_salt: &str,
+    value: &mut T,
+    options: &[(T, &str)],
+    tips: &[&str],
+    size: Size,
+) -> bool {
     let font = FontId::new(size.font(), semibold());
     let galleys: Vec<_> = options
         .iter()
@@ -710,7 +722,10 @@ pub fn segmented<T: PartialEq + Copy>(
             vec2(seg_w[index], rect.height() - 4.0),
         );
         x += seg_w[index];
-        let response = ui.interact(seg, base_id.with(index), Sense::click());
+        let mut response = ui.interact(seg, base_id.with(index), Sense::click());
+        if let Some(tip) = tips.get(index).filter(|tip| !tip.is_empty()) {
+            response = response.on_hover_text(*tip);
+        }
         let selected = *value == *option;
         response.widget_info(|| {
             egui::WidgetInfo::selected(egui::Role::RadioButton, ui.is_enabled(), selected, *label)
@@ -878,6 +893,90 @@ pub fn caption_fixed(ui: &mut Ui, text: &str) {
 }
 
 /// A row with a fixed-width caption on the left and the control filling the rest.
+/// How a parameter's value is shown and typed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Unit {
+    /// `0..=1` shown as a percentage.
+    Percent,
+    /// Seconds, shown as ms below one second.
+    Seconds,
+    /// Hertz, shown as kHz from 1000.
+    Hertz,
+}
+
+/// Width of every parameter value box, so rows line up.
+pub const VALUE_WIDTH: f32 = 64.0;
+
+pub fn format_unit(value: f64, unit: Unit) -> String {
+    match unit {
+        Unit::Percent => format!("{:.0} %", value * 100.0),
+        Unit::Seconds if value < 0.01 => format!("{:.1} ms", value * 1000.0),
+        Unit::Seconds if value < 1.0 => format!("{:.0} ms", value * 1000.0),
+        Unit::Seconds => format!("{value:.2} s"),
+        Unit::Hertz if value < 1000.0 => format!("{value:.0} Hz"),
+        Unit::Hertz => format!("{:.1} kHz", value / 1000.0),
+    }
+}
+
+/// Reads a typed value: "65" or "65 %"; "8 ms", "1.2 s", or a bare number (ms above 5,
+/// otherwise seconds); "800", "800 Hz", "8k", or "8 kHz".
+pub fn parse_unit(text: &str, unit: Unit) -> Option<f64> {
+    let text = text.trim().to_ascii_lowercase();
+    let number = |t: &str| t.trim().parse::<f64>().ok();
+    match unit {
+        Unit::Percent => number(text.trim_end_matches('%')).map(|v| v / 100.0),
+        Unit::Seconds => {
+            if let Some(ms) = text.strip_suffix("ms") {
+                number(ms).map(|v| v / 1000.0)
+            } else if let Some(s) = text.strip_suffix('s') {
+                number(s)
+            } else {
+                number(&text).map(|v| if v > 5.0 { v / 1000.0 } else { v })
+            }
+        }
+        Unit::Hertz => {
+            let text = text.trim_end_matches("hz").trim();
+            match text.strip_suffix('k') {
+                Some(khz) => number(khz).map(|v| v * 1000.0),
+                None => number(text),
+            }
+        }
+    }
+}
+
+/// A parameter row: caption, slider, and a fixed-width value box that shows units and
+/// accepts typed values. Returns the union of slider and value box responses.
+pub fn param(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    unit: Unit,
+    logarithmic: bool,
+) -> Response {
+    ui.horizontal(|ui| {
+        caption_fixed(ui, label);
+        let gap = ui.spacing().item_spacing.x;
+        ui.spacing_mut().slider_width = (ui.available_width() - VALUE_WIDTH - 2.0 * gap).max(48.0);
+        let (lo, hi) = (*range.start(), *range.end());
+        let slider = ui.add(
+            egui::Slider::new(value, range.clone())
+                .logarithmic(logarithmic)
+                .show_value(false),
+        );
+        let field = ui.add_sized(
+            [VALUE_WIDTH, ui.spacing().interact_size.y],
+            egui::DragValue::new(value)
+                .range(range)
+                .speed(f64::from(hi - lo) / 300.0)
+                .custom_formatter(move |v, _| format_unit(v, unit))
+                .custom_parser(move |t| parse_unit(t, unit)),
+        );
+        slider.union(field)
+    })
+    .inner
+}
+
 pub fn labeled(ui: &mut Ui, text: &str, add: impl FnOnce(&mut Ui) -> Response) -> Response {
     ui.horizontal(|ui| {
         caption_fixed(ui, text);
@@ -1117,6 +1216,42 @@ pub fn pulse(ctx: &egui::Context, hz: f64) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_colors_meet_wcag_aa_on_the_surfaces_they_sit_on() {
+        use palette::*;
+        for bg in [BG0, BG1, BG2, BG3] {
+            assert!(contrast(TEXT_FAINT, bg) >= 4.5, "faint on {bg:?}: {}", contrast(TEXT_FAINT, bg));
+        }
+        for bg in [BG0, BG1, BG2, BG3, BG4] {
+            assert!(contrast(TEXT_MUTED, bg) >= 4.5, "muted on {bg:?}");
+            assert!(contrast(TEXT, bg) >= 7.0, "text on {bg:?}");
+        }
+    }
+
+    #[test]
+    fn parameter_units_format_and_parse() {
+        assert_eq!(format_unit(0.65, Unit::Percent), "65 %");
+        assert_eq!(format_unit(0.008, Unit::Seconds), "8.0 ms");
+        assert_eq!(format_unit(0.16, Unit::Seconds), "160 ms");
+        assert_eq!(format_unit(1.25, Unit::Seconds), "1.25 s");
+        assert_eq!(format_unit(800.0, Unit::Hertz), "800 Hz");
+        assert_eq!(format_unit(8000.0, Unit::Hertz), "8.0 kHz");
+        assert_eq!(parse_unit("65 %", Unit::Percent), Some(0.65));
+        assert_eq!(parse_unit("8 ms", Unit::Seconds), Some(0.008));
+        assert_eq!(parse_unit("1.2 s", Unit::Seconds), Some(1.2));
+        assert_eq!(parse_unit("250", Unit::Seconds), Some(0.25));
+        assert_eq!(parse_unit("1.5", Unit::Seconds), Some(1.5));
+        assert_eq!(parse_unit("8k", Unit::Hertz), Some(8000.0));
+        assert_eq!(parse_unit("2.5 kHz", Unit::Hertz), Some(2500.0));
+        assert_eq!(parse_unit("440 Hz", Unit::Hertz), Some(440.0));
+        assert_eq!(parse_unit("loud", Unit::Percent), None);
+        // Every formatted value reads back.
+        for (v, unit) in [(0.42, Unit::Percent), (0.3, Unit::Seconds), (12_000.0, Unit::Hertz)] {
+            let back = parse_unit(&format_unit(v, unit), unit).unwrap();
+            assert!((back - v).abs() / v < 0.01, "{unit:?} {v} -> {back}");
+        }
+    }
 
     fn contrast(a: Color32, b: Color32) -> f32 {
         let (a, b) = (luminance(a), luminance(b));

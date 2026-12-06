@@ -5,7 +5,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::command::{NoteEvent, NoteEventKind, SequenceData};
+use crate::command::{NoteEvent, NoteEventKind, SequenceData, TrackAutomation};
 use crate::midi::ImportedMidi;
 use crate::time::{DEFAULT_BPM, LoopRegion, PPQ, TimeSignature, clamp_bpm};
 
@@ -244,6 +244,22 @@ pub struct AudioClip {
     pub offset_secs: f64,
     #[serde(default = "default_audio_clip_gain")]
     pub gain: f32,
+    /// Fade-in length from the clip start, in ticks.
+    #[serde(default)]
+    pub fade_in_ticks: u64,
+    /// Fade-out length before the clip end, in ticks.
+    #[serde(default)]
+    pub fade_out_ticks: u64,
+}
+
+impl AudioClip {
+    /// Keeps both fades inside the clip without overlapping.
+    pub fn clamp_fades(&mut self) {
+        self.fade_in_ticks = self.fade_in_ticks.min(self.length_ticks);
+        self.fade_out_ticks = self
+            .fade_out_ticks
+            .min(self.length_ticks.saturating_sub(self.fade_in_ticks));
+    }
 }
 
 /// Serializable reference and saved binary state for a CLAP plugin mounted on a track.
@@ -299,6 +315,99 @@ pub struct Track {
     /// keeps its color when others are added, removed, or reordered.
     #[serde(default)]
     pub color: Option<u8>,
+    /// Fader automation (linear gain, `0.0..=1.5`).
+    #[serde(default)]
+    pub volume_automation: AutomationLane,
+    /// Pan automation (`-1.0..=1.0`).
+    #[serde(default)]
+    pub pan_automation: AutomationLane,
+}
+
+/// One automation breakpoint: a parameter value at a song tick. `curve` bends the segment
+/// that starts here (0 is a straight line; positive starts slowly, negative starts fast).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct AutomationPoint {
+    pub tick: u64,
+    pub value: f32,
+    #[serde(default)]
+    pub curve: f32,
+}
+
+/// Breakpoint automation for one track parameter. While `enabled` (Read) and holding at
+/// least one point, the parameter follows the lane; otherwise the fader or knob rules.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AutomationLane {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub points: Vec<AutomationPoint>,
+}
+
+impl AutomationLane {
+    /// The lane drives its parameter.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.enabled && !self.points.is_empty()
+    }
+
+    /// The lane's value at `tick`, or `None` without points.
+    #[must_use]
+    pub fn value_at(&self, tick: u64) -> Option<f32> {
+        automation_value(&self.points, tick)
+    }
+
+    /// Adds a point (replacing one at the same tick), keeps points sorted, and returns its index.
+    pub fn insert_point(&mut self, tick: u64, value: f32) -> usize {
+        match self.points.binary_search_by_key(&tick, |p| p.tick) {
+            Ok(index) => {
+                self.points[index].value = value;
+                index
+            }
+            Err(index) => {
+                self.points.insert(index, AutomationPoint { tick, value, curve: 0.0 });
+                index
+            }
+        }
+    }
+
+    /// Sorts points, drops duplicates and non-finite values, and clamps values to `range`.
+    pub fn sanitize(&mut self, range: std::ops::RangeInclusive<f32>) {
+        self.points.retain(|p| p.value.is_finite());
+        for point in &mut self.points {
+            point.value = point.value.clamp(*range.start(), *range.end());
+            point.curve = if point.curve.is_finite() { point.curve.clamp(-1.0, 1.0) } else { 0.0 };
+        }
+        self.points.sort_by_key(|p| p.tick);
+        self.points.dedup_by_key(|p| p.tick);
+    }
+}
+
+/// Interpolates breakpoint automation at `tick`: flat before the first and after the last
+/// point, and along each segment's curve in between.
+#[must_use]
+pub fn automation_value(points: &[AutomationPoint], tick: u64) -> Option<f32> {
+    let first = points.first()?;
+    if tick <= first.tick {
+        return Some(first.value);
+    }
+    let index = points.partition_point(|p| p.tick <= tick);
+    let a = points[index - 1];
+    let Some(b) = points.get(index) else {
+        return Some(a.value);
+    };
+    let span = b.tick.saturating_sub(a.tick).max(1) as f32;
+    let t = ((tick - a.tick) as f32 / span).clamp(0.0, 1.0);
+    Some(a.value + (b.value - a.value) * automation_curve(t, a.curve))
+}
+
+/// Shapes a segment position `t` (`0..=1`) by `curve` (`-1..=1`).
+#[must_use]
+pub fn automation_curve(t: f32, curve: f32) -> f32 {
+    if curve.abs() < 1e-3 {
+        t
+    } else {
+        t.powf(2.0_f32.powf(curve * 2.5))
+    }
 }
 
 /// Number of track colors in the UI palette.
@@ -342,6 +451,17 @@ pub struct Project {
     pub master_volume: f32,
     #[serde(default)]
     pub master_delay: MasterDelayParams,
+    /// Named positions on the timeline, kept sorted by tick.
+    #[serde(default)]
+    pub markers: Vec<Marker>,
+}
+
+/// A named position on the timeline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Marker {
+    pub id: u64,
+    pub tick: u64,
+    pub name: String,
 }
 
 const fn default_next_id() -> u64 {
@@ -375,7 +495,59 @@ impl Project {
                 max_id = max_id.max(audio_clip.id);
             }
         }
+        for marker in &self.markers {
+            max_id = max_id.max(marker.id);
+        }
         self.next_id = self.next_id.max(max_id.saturating_add(1)).max(1);
+    }
+
+    /// Adds a marker named "Marker N" at `tick` and returns its id.
+    pub fn add_marker(&mut self, tick: u64) -> u64 {
+        let id = self.allocate_id();
+        let name = format!("Marker {}", self.markers.len() + 1);
+        self.markers.push(Marker { id, tick, name });
+        self.markers.sort_by_key(|m| m.tick);
+        id
+    }
+
+    /// Moves a marker to `tick`. Returns `true` if it moved.
+    pub fn move_marker(&mut self, id: u64, tick: u64) -> bool {
+        let Some(marker) = self.markers.iter_mut().find(|m| m.id == id) else {
+            return false;
+        };
+        if marker.tick == tick {
+            return false;
+        }
+        marker.tick = tick;
+        self.markers.sort_by_key(|m| m.tick);
+        true
+    }
+
+    /// Renames a marker (trimmed; empty names are refused). Returns `true` if changed.
+    pub fn rename_marker(&mut self, id: u64, name: &str) -> bool {
+        let name = name.trim();
+        match self.markers.iter_mut().find(|m| m.id == id) {
+            Some(marker) if !name.is_empty() && marker.name != name => {
+                marker.name = name.to_owned();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn delete_marker(&mut self, id: u64) -> bool {
+        let before = self.markers.len();
+        self.markers.retain(|m| m.id != id);
+        self.markers.len() != before
+    }
+
+    /// The nearest marker strictly after (`forward`) or before `tick`.
+    pub fn adjacent_marker(&self, tick: u64, forward: bool) -> Option<&Marker> {
+        if forward {
+            self.markers.iter().find(|m| m.tick > tick)
+        } else {
+            self.markers.iter().rev().find(|m| m.tick < tick)
+        }
     }
 
     /// Sanitizes deserialized or imported project values into safe finite ranges, guarantees
@@ -400,6 +572,8 @@ impl Project {
                 clap_instrument: None,
                 clap_effect: None,
                 color: Some(0),
+                volume_automation: AutomationLane::default(),
+                pan_automation: AutomationLane::default(),
             });
         }
         // Older projects have no stored colors: hand out palette slots in track order.
@@ -455,6 +629,8 @@ impl Project {
             } else {
                 0.8
             };
+            track.volume_automation.sanitize(0.0..=1.5);
+            track.pan_automation.sanitize(-1.0..=1.0);
             track.pan = if track.pan.is_finite() {
                 track.pan.clamp(-1.0, 1.0)
             } else {
@@ -482,6 +658,7 @@ impl Project {
                 audio_clip.length_ticks = audio_clip.length_ticks.max(1);
                 audio_clip.offset_secs = sanitize_offset_secs(audio_clip.offset_secs);
                 audio_clip.gain = sanitize_audio_clip_gain(audio_clip.gain);
+                audio_clip.clamp_fades();
             }
             if track
                 .clap_instrument
@@ -634,6 +811,8 @@ impl Project {
             clap_instrument: None,
             clap_effect: None,
             color: Some(0),
+            volume_automation: AutomationLane::default(),
+            pan_automation: AutomationLane::default(),
         };
 
         Self {
@@ -649,6 +828,7 @@ impl Project {
             next_id,
             master_volume: default_master_volume(),
             master_delay: MasterDelayParams::default(),
+            markers: Vec::new(),
         }
     }
 
@@ -697,6 +877,8 @@ impl Project {
             clap_instrument: None,
             clap_effect: None,
             color: Some(color),
+            volume_automation: AutomationLane::default(),
+            pan_automation: AutomationLane::default(),
         });
         id
     }
@@ -730,6 +912,46 @@ impl Project {
         }
         track.name = trimmed.to_owned();
         true
+    }
+
+    /// Moves `track_id` to position `index` (clamped to the last slot). Returns `true` if
+    /// the order changed.
+    pub fn move_track(&mut self, track_id: u64, index: usize) -> bool {
+        let Some(from) = self.tracks.iter().position(|t| t.id == track_id) else {
+            return false;
+        };
+        let to = index.min(self.tracks.len() - 1);
+        if from == to {
+            return false;
+        }
+        let track = self.tracks.remove(from);
+        self.tracks.insert(to, track);
+        true
+    }
+
+    /// Copies `track_id` (settings, plug-ins, clips, and notes, all with fresh ids) into a
+    /// new, unarmed track right after it. `None` at the track limit or for an unknown id.
+    pub fn duplicate_track(&mut self, track_id: u64) -> Option<u64> {
+        if self.tracks.len() >= MAX_TRACKS {
+            return None;
+        }
+        let pos = self.tracks.iter().position(|t| t.id == track_id)?;
+        let mut copy = self.tracks[pos].clone();
+        copy.id = self.allocate_id();
+        copy.name = format!("{} copy", copy.name);
+        copy.armed = false;
+        for clip in &mut copy.clips {
+            clip.id = self.allocate_id();
+            for note in &mut clip.notes {
+                note.id = self.allocate_id();
+            }
+        }
+        for clip in &mut copy.audio_clips {
+            clip.id = self.allocate_id();
+        }
+        let id = copy.id;
+        self.tracks.insert(pos + 1, copy);
+        Some(id)
     }
 
     /// Deletes `track_id`, refusing if `self.tracks.len() <= 1`. Returns `true` if removed.
@@ -876,6 +1098,8 @@ impl Project {
             length_ticks: length_ticks.max(1),
             offset_secs: 0.0,
             gain: default_audio_clip_gain(),
+            fade_in_ticks: 0,
+            fade_out_ticks: 0,
         });
         Some(clip_id)
     }
@@ -902,6 +1126,7 @@ impl Project {
             return false;
         }
         clip.length_ticks = clamped;
+        clip.clamp_fades();
         true
     }
 
@@ -1151,7 +1376,22 @@ impl Project {
             )
         });
 
-        SequenceData { events }
+        let automation = self
+            .tracks
+            .iter()
+            .filter_map(|track| {
+                let lane = |lane: &AutomationLane| {
+                    if lane.is_active() { lane.points.clone() } else { Vec::new() }
+                };
+                let (volume, pan) = (lane(&track.volume_automation), lane(&track.pan_automation));
+                (!volume.is_empty() || !pan.is_empty()).then_some(TrackAutomation {
+                    track_id: track.id,
+                    volume,
+                    pan,
+                })
+            })
+            .collect();
+        SequenceData { events, automation }
     }
 }
 
@@ -1167,6 +1407,97 @@ fn repair_unique_id(id: &mut u64, seen_ids: &mut HashSet<u64>, next_fresh: &mut 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automation_interpolates_with_curves_and_compiles_only_read_lanes() {
+        let point = |tick, value, curve| AutomationPoint { tick, value, curve };
+        let points = [point(960, 0.2, 0.0), point(1_920, 1.0, 0.6), point(2_880, 0.0, 0.0)];
+        assert_eq!(automation_value(&[], 100), None);
+        assert_eq!(automation_value(&points, 0), Some(0.2));
+        assert_eq!(automation_value(&points, 5_000), Some(0.0));
+        let mid = automation_value(&points, 1_440).unwrap();
+        assert!((mid - 0.6).abs() < 1e-4, "straight segment midpoint {mid}");
+        // A positive curve starts slowly: below the straight-line midpoint.
+        let bent = automation_value(&points, 2_400).unwrap();
+        assert!(bent > 0.5 && bent < 1.0, "falling segment, slow start {bent}");
+
+        let mut lane = AutomationLane::default();
+        assert_eq!(lane.insert_point(500, 0.5), 0);
+        assert_eq!(lane.insert_point(100, 0.1), 0);
+        assert_eq!(lane.insert_point(500, 0.9), 1);
+        assert_eq!(lane.points.len(), 2);
+        lane.points.push(point(50, f32::NAN, 0.0));
+        lane.points.push(point(60, 9.0, 5.0));
+        lane.sanitize(0.0..=1.5);
+        assert_eq!(
+            lane.points,
+            vec![point(60, 1.5, 1.0), point(100, 0.1, 0.0), point(500, 0.9, 0.0)]
+        );
+
+        let mut project = Project::demo_4bar();
+        project.tracks[0].volume_automation = lane.clone();
+        assert!(project.compile_sequence().automation.is_empty(), "lanes start Off");
+        project.tracks[0].volume_automation.enabled = true;
+        let compiled = project.compile_sequence();
+        assert_eq!(compiled.automation.len(), 1);
+        assert_eq!(compiled.automation[0].volume, lane.points);
+        assert!(compiled.automation[0].pan.is_empty());
+    }
+
+    #[test]
+    fn markers_stay_sorted_and_navigate() {
+        let mut project = Project::default();
+        let b = project.add_marker(3_840);
+        let a = project.add_marker(0);
+        assert_eq!(project.markers.iter().map(|m| m.id).collect::<Vec<_>>(), vec![a, b]);
+        assert_eq!(project.markers[1].name, "Marker 1");
+        assert!(project.rename_marker(a, "  Intro "));
+        assert!(!project.rename_marker(a, "   "));
+        assert_eq!(project.markers[0].name, "Intro");
+        assert!(project.move_marker(a, 7_680));
+        assert_eq!(project.markers.last().unwrap().id, a);
+        assert_eq!(project.adjacent_marker(0, true).map(|m| m.id), Some(b));
+        assert_eq!(project.adjacent_marker(7_680, false).map(|m| m.id), Some(b));
+        assert_eq!(project.adjacent_marker(7_680, true), None);
+        project.next_id = 1;
+        project.ensure_valid_next_id();
+        assert!(project.next_id > a.max(b));
+        assert!(project.delete_marker(b));
+        assert_eq!(project.markers.len(), 1);
+    }
+
+    #[test]
+    fn tracks_move_and_duplicate_with_fresh_ids() {
+        let mut project = Project::default();
+        let a = project.tracks[0].id;
+        let b = project.add_track("B");
+        let c = project.add_track("C");
+        let order = |p: &Project| p.tracks.iter().map(|t| t.id).collect::<Vec<_>>();
+        assert!(project.move_track(c, 0));
+        assert_eq!(order(&project), vec![c, a, b]);
+        assert!(project.move_track(c, 99));
+        assert_eq!(order(&project), vec![a, b, c]);
+        assert!(!project.move_track(c, 2));
+
+        let clip = project.add_clip(b, "Hook", 0, 1_920).unwrap();
+        project.add_note(b, clip, 60, 100, 0, 480).unwrap();
+        project.track_mut(b).unwrap().armed = true;
+        let copy = project.duplicate_track(b).unwrap();
+        assert_eq!(order(&project), vec![a, b, copy, c]);
+        let original = project.track(b).unwrap().clone();
+        let dup = project.track(copy).unwrap();
+        assert_eq!(dup.name, "B copy");
+        assert!(!dup.armed);
+        assert_eq!(dup.clips.len(), 1);
+        assert_ne!(dup.clips[0].id, original.clips[0].id);
+        assert_ne!(dup.clips[0].notes[0].id, original.clips[0].notes[0].id);
+        assert_eq!(dup.clips[0].notes[0].pitch, 60);
+        assert_eq!(dup.color, original.color);
+        while project.tracks.len() < MAX_TRACKS {
+            project.add_track("filler");
+        }
+        assert_eq!(project.duplicate_track(a), None);
+    }
 
     #[test]
     fn new_tracks_step_through_colors_and_fill_gaps() {
@@ -1289,6 +1620,8 @@ mod tests {
             clap_instrument: None,
             clap_effect: None,
             color: Some(0),
+            volume_automation: AutomationLane::default(),
+            pan_automation: AutomationLane::default(),
         }];
 
         let seq = project.compile_sequence();

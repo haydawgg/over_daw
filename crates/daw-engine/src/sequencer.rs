@@ -279,6 +279,12 @@ impl Sequencer {
         sample_to_tick_floor(self.playhead_sample, self.bpm, self.sample_rate)
     }
 
+    /// Active track automation from the current sequence.
+    #[must_use]
+    pub fn automation(&self) -> &[daw_core::TrackAutomation] {
+        &self.sequence.automation
+    }
+
     /// Returns the nearest playhead tick.
     #[must_use]
     pub fn playhead_tick(&self) -> u64 {
@@ -594,6 +600,7 @@ mod tests {
                     velocity: 0,
                 },
             ],
+            ..Default::default()
         };
 
         let loop_region = LoopRegion {
@@ -647,6 +654,7 @@ mod tests {
                     velocity: 0,
                 },
             ],
+            ..Default::default()
         };
 
         let loop_region = LoopRegion::bars(0, 1, TimeSignature::FOUR_FOUR, true);
@@ -691,6 +699,7 @@ mod tests {
                     velocity: 0,
                 },
             ],
+            ..Default::default()
         };
 
         let loop_region = LoopRegion::bars(0, 1, TimeSignature::FOUR_FOUR, true);
@@ -781,6 +790,7 @@ mod tests {
                     velocity: 0,
                 },
             ],
+            ..Default::default()
         };
 
         let loop_region = LoopRegion::bars(0, 1, TimeSignature::FOUR_FOUR, true);
@@ -844,6 +854,7 @@ mod tests {
                     velocity: 0,
                 },
             ],
+            ..Default::default()
         };
 
         let loop_region = LoopRegion::bars(0, 1, TimeSignature::FOUR_FOUR, true);
@@ -881,6 +892,7 @@ mod tests {
                     velocity: 0,
                 },
             ],
+            ..Default::default()
         });
         let _old = sequencer.swap_sequence(edited, &mut sink);
 
@@ -943,6 +955,7 @@ mod tests {
                     velocity: 0,
                 },
             ],
+            ..Default::default()
         };
 
         let loop_region = LoopRegion::bars(0, 1, TimeSignature::FOUR_FOUR, true);
@@ -1012,6 +1025,7 @@ mod tests {
                     velocity: 0,
                 },
             ],
+            ..Default::default()
         });
 
         let _old = sequencer.swap_sequence(edited, &mut sink);

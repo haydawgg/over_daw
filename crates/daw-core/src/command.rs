@@ -10,7 +10,9 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 
 use crate::intervals::Intervals;
-use crate::model::{AdsrParams, FilterParams, MAX_TRACKS, MasterDelayParams, SynthPatch, Waveform};
+use crate::model::{
+    AdsrParams, AutomationPoint, FilterParams, MAX_TRACKS, MasterDelayParams, SynthPatch, Waveform,
+};
 use crate::time::{DEFAULT_BPM, TimeSignature};
 
 /// Nanoseconds on a process-wide monotonic clock shared by the UI, MIDI, and audio threads.
@@ -53,9 +55,20 @@ pub struct NoteEvent {
 }
 
 /// Immutable sequence snapshot allocated on the UI thread and swapped into the engine.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SequenceData {
     pub events: Vec<NoteEvent>,
+    /// Volume / pan automation for tracks whose lanes are in Read.
+    #[serde(default)]
+    pub automation: Vec<TrackAutomation>,
+}
+
+/// One track's active automation (an empty list leaves that parameter on its fader).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TrackAutomation {
+    pub track_id: u64,
+    pub volume: Vec<AutomationPoint>,
+    pub pan: Vec<AutomationPoint>,
 }
 
 #[derive(Debug, Clone)]
@@ -149,6 +162,9 @@ pub struct ScheduledAudioClip {
     pub end_tick: u64,
     pub offset_secs: f64,
     pub gain: f32,
+    /// Fade lengths in ticks (equal-power curve).
+    pub fade_in_ticks: u64,
+    pub fade_out_ticks: u64,
     pub buffer: Arc<DecodedAudio>,
 }
 
@@ -364,6 +380,11 @@ pub struct TelemetrySnapshot {
     pub published_at_ns: u64,
     /// Frames in the most recently rendered audio callback (approximate output delay).
     pub block_frames: u32,
+    /// Highest audio-callback load since the previous UI read: render time divided by the
+    /// time the buffer lasts (`1.0` means the engine only just kept up).
+    pub dsp_load: f32,
+    /// Callbacks that took longer to render than their buffer lasts (likely audible dropouts).
+    pub overruns: u64,
 }
 
 impl TelemetrySnapshot {
@@ -422,6 +443,8 @@ pub struct SharedTelemetry {
     count_in_beats_left: AtomicU32,
     published_at_ns: AtomicU64,
     block_frames: AtomicU32,
+    dsp_load_bits: AtomicU32,
+    overruns: AtomicU64,
 }
 
 impl Default for SharedTelemetry {
@@ -451,6 +474,19 @@ impl SharedTelemetry {
             count_in_beats_left: AtomicU32::new(0),
             published_at_ns: AtomicU64::new(0),
             block_frames: AtomicU32::new(0),
+            dsp_load_bits: AtomicU32::new(0),
+            overruns: AtomicU64::new(0),
+        }
+    }
+
+    /// Records one audio callback's load (render time / buffer duration).
+    pub fn record_dsp_load(&self, load: f32) {
+        if !load.is_finite() {
+            return;
+        }
+        atomic_max_f32(&self.dsp_load_bits, load.max(0.0));
+        if load > 1.0 {
+            self.overruns.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -555,6 +591,8 @@ impl SharedTelemetry {
             count_in_beats_left: self.count_in_beats_left.load(Ordering::Relaxed),
             published_at_ns: self.published_at_ns.load(Ordering::Relaxed),
             block_frames: self.block_frames.load(Ordering::Relaxed),
+            dsp_load: f32::from_bits(self.dsp_load_bits.swap(0, Ordering::AcqRel)),
+            overruns: self.overruns.load(Ordering::Relaxed),
         }
     }
 }
@@ -596,6 +634,21 @@ pub enum Garbage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dsp_load_keeps_the_peak_until_read_and_counts_overruns() {
+        let telemetry = SharedTelemetry::default();
+        telemetry.record_dsp_load(0.4);
+        telemetry.record_dsp_load(1.3);
+        telemetry.record_dsp_load(0.2);
+        telemetry.record_dsp_load(f32::NAN);
+        let snap = telemetry.read_and_reset_peaks();
+        assert!((snap.dsp_load - 1.3).abs() < 1e-6);
+        assert_eq!(snap.overruns, 1);
+        let snap = telemetry.read_and_reset_peaks();
+        assert_eq!(snap.dsp_load, 0.0);
+        assert_eq!(snap.overruns, 1);
+    }
 
     #[test]
     fn shared_telemetry_tracks_max_peaks_and_resets_atomically() {

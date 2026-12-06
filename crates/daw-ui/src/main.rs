@@ -65,6 +65,12 @@ pub enum SelectedClip {
     Audio(u64),
 }
 
+/// What was picked in File > Open Recent.
+enum RecentChoice {
+    Open(PathBuf),
+    Clear,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum BottomTab {
     #[default]
@@ -116,6 +122,7 @@ fn main() -> eframe::Result {
                 app.capture = Some(capture);
             } else {
                 app.files.recovery = Recovery::discover();
+                app.restore_layout(&cc.egui_ctx);
             }
             Ok(Box::new(app))
         }),
@@ -130,6 +137,18 @@ struct DawApp {
     current_project_path: Option<PathBuf>,
     saved_project: Option<Project>,
     is_dirty: bool,
+    /// Keyboard Shortcuts window (F1).
+    show_shortcuts: bool,
+    /// Settings as last written to disk; layout changes are saved when they differ.
+    persisted_settings: app_settings::AppSettings,
+    /// Layout autosave is on (off in screenshot mode so captures never touch settings).
+    layout_restored: bool,
+    ui_zoom: f32,
+    inspector_width: f32,
+    recent_projects: Vec<PathBuf>,
+    /// The tip strip was closed (persisted in app settings).
+    tips_dismissed: bool,
+    tip_index: usize,
     last_window_title: String,
     /// Latest info message and when it was set; fades after a few seconds.
     status_info: Option<(String, f64)>,
@@ -172,6 +191,13 @@ struct DawApp {
     computer_keyboard_enabled: bool,
 
     latest_telemetry: Option<TelemetrySnapshot>,
+    /// Audio-callback load shown in the status bar (peak-hold with a slow fall).
+    dsp_load: f32,
+    /// Engine overrun count most recently read, and the count the user last cleared to.
+    seen_overruns: u64,
+    overrun_baseline: u64,
+    /// Seconds left to flash the overload warning after a new overrun.
+    overrun_flash: f32,
     meter_peak_left: f32,
     /// Master output went over 0 dBFS; shown on the transport meter until clicked.
     master_clipped: bool,
@@ -265,6 +291,14 @@ impl DawApp {
             gesture_in_progress: false,
             current_project_path: None,
             is_dirty: false,
+            show_shortcuts: false,
+            tips_dismissed: settings.tips_dismissed,
+            tip_index: 0,
+            layout_restored: false,
+            ui_zoom: 1.0,
+            inspector_width: settings.inspector_width,
+            recent_projects: settings.recent_projects.clone(),
+            persisted_settings: settings.clone(),
             last_window_title: "OverDAW — Untitled".to_owned(),
             status_info: None,
             status_errors: Vec::new(),
@@ -298,6 +332,10 @@ impl DawApp {
             show_keyboard_panel: false,
             computer_keyboard_enabled: false,
             latest_telemetry: None,
+            dsp_load: 0.0,
+            seen_overruns: 0,
+            overrun_baseline: 0,
+            overrun_flash: 0.0,
             meter_peak_left: 0.0,
             master_clipped: false,
             meter_peak_right: 0.0,
@@ -504,15 +542,52 @@ impl DawApp {
         }
     }
 
-    fn save_settings(&mut self) {
-        let settings = app_settings::AppSettings {
+    fn current_settings(&self) -> app_settings::AppSettings {
+        app_settings::AppSettings {
             metronome_enabled: self.metronome_enabled,
             metronome_gain: self.metronome_gain,
             count_in_bars: self.count_in_bars,
-        };
-        if let Err(err) = settings.save() {
+            tips_dismissed: self.tips_dismissed,
+            ui_zoom: self.ui_zoom,
+            recent_projects: self.recent_projects.clone(),
+            inspector_open: self.show_synth_panel,
+            inspector_width: self.inspector_width,
+            keyboard_open: self.show_keyboard_panel,
+            mixer_tab: self.bottom_tab == BottomTab::Mixer,
+        }
+    }
+
+    fn save_settings(&mut self) {
+        let settings = self.current_settings();
+        let result = settings.save();
+        // Remember what was attempted so a failing disk doesn't retry every frame.
+        self.persisted_settings = settings;
+        if let Err(err) = result {
             self.set_status(format!("Could not save settings: {err}"), true, self.last_ui_time);
         }
+    }
+
+    /// Re-applies the saved zoom, panels, and tab, and turns on layout autosave.
+    fn restore_layout(&mut self, ctx: &egui::Context) {
+        let saved = self.persisted_settings.clone();
+        ctx.set_zoom_factor(saved.ui_zoom);
+        self.ui_zoom = saved.ui_zoom;
+        self.show_synth_panel = saved.inspector_open;
+        self.show_keyboard_panel = saved.keyboard_open;
+        self.inspector_width = saved.inspector_width;
+        if saved.mixer_tab {
+            self.bottom_tab = BottomTab::Mixer;
+            self.editor_focus = EditorFocus::Mixer;
+        }
+        self.layout_restored = true;
+    }
+
+    /// Puts `path` at the top of File > Open Recent.
+    pub(crate) fn remember_recent_project(&mut self, path: &std::path::Path) {
+        let path = path.to_path_buf();
+        self.recent_projects.retain(|p| *p != path);
+        self.recent_projects.insert(0, path);
+        self.recent_projects.truncate(app_settings::MAX_RECENT_PROJECTS);
     }
 
     fn recording_preview(&self) -> Option<(u64, u64, u64)> {
@@ -811,6 +886,10 @@ impl DawApp {
         self.clap_error = None;
         self.audio_error = None;
         self.latest_telemetry = None;
+        self.dsp_load = 0.0;
+        self.seen_overruns = 0;
+        self.overrun_baseline = 0;
+        self.overrun_flash = 0.0;
         let EngineChannels {
             cmd_tx,
             midi_tx,
@@ -887,6 +966,24 @@ impl DawApp {
     fn sync_sequence_to_engine(&mut self) {
         let seq = daw_core::PreparedSequence::new(self.project.compile_sequence());
         self.send_command(Command::SwapPreparedSequence(seq));
+    }
+
+    /// Copies a track (clips, notes, plug-ins) below itself and selects the copy.
+    fn duplicate_track(&mut self, id: u64, ui_time: f64) {
+        let name = self.project.track(id).map(|t| t.name.clone()).unwrap_or_default();
+        match self.project.duplicate_track(id) {
+            Some(copy) => {
+                self.sync_project_to_engine(false, None);
+                self.selected_track_id = Some(copy);
+                self.selected_clip = first_selected_clip(&self.project, Some(copy));
+                self.set_status(format!("Duplicated “{name}”"), false, ui_time);
+            }
+            None => self.set_status(
+                format!("Can't duplicate: the project already has {} tracks", daw_core::MAX_TRACKS),
+                true,
+                ui_time,
+            ),
+        }
     }
 
     fn sync_project_to_engine(&mut self, stop_and_rewind: bool, ui_time: Option<f64>) {
@@ -992,24 +1089,162 @@ impl DawApp {
         // Capture plugin state changed since the last snapshot, so redo can restore it.
         self.snapshot_clap_states_into_project();
         if let Some(prev) = self.history.undo(&self.project) {
+            let label = daw_core::describe_change(&prev, &self.project);
             self.gesture_in_progress = false;
             self.release_all_live_inputs();
             self.project = prev;
             self.update_dirty_state();
             self.sync_project_to_engine(false, Some(ui_time));
-            self.set_status("Undid edit", false, ui_time);
+            self.set_status(format!("Undid: {label}"), false, ui_time);
         }
     }
 
     fn perform_redo(&mut self, ui_time: f64) {
         if let Some(next) = self.history.redo(&self.project) {
+            let label = daw_core::describe_change(&self.project, &next);
             self.gesture_in_progress = false;
             self.release_all_live_inputs();
             self.project = next;
             self.update_dirty_state();
             self.sync_project_to_engine(false, Some(ui_time));
-            self.set_status("Redid edit", false, ui_time);
+            self.set_status(format!("Redid: {label}"), false, ui_time);
         }
+    }
+
+    /// Undoes (`steps < 0`) or redoes (`steps > 0`) several edits at once (Edit > History).
+    fn jump_history(&mut self, steps: isize, ui_time: f64) {
+        if steps < 0 {
+            self.snapshot_clap_states_into_project();
+        }
+        let mut moved = 0;
+        for _ in 0..steps.unsigned_abs() {
+            let next = if steps < 0 {
+                self.history.undo(&self.project)
+            } else {
+                self.history.redo(&self.project)
+            };
+            let Some(next) = next else {
+                break;
+            };
+            if moved == 0 {
+                self.gesture_in_progress = false;
+                self.release_all_live_inputs();
+            }
+            self.project = next;
+            moved += 1;
+        }
+        if moved > 0 {
+            self.update_dirty_state();
+            self.sync_project_to_engine(false, Some(ui_time));
+            let verb = if steps < 0 { "Undid" } else { "Redid" };
+            let noun = if moved == 1 { "edit" } else { "edits" };
+            self.set_status(format!("{verb} {moved} {noun}"), false, ui_time);
+        }
+    }
+
+    /// Status-bar summary of what is selected in the focused editor.
+    fn selection_summary(&self) -> Option<String> {
+        let notes = match self.editor_focus {
+            EditorFocus::PianoRoll => self.piano_roll.selection_summary(&self.project),
+            EditorFocus::Mixer => return None,
+            EditorFocus::Timeline => None,
+        };
+        notes.or_else(|| {
+                let selection = &self.timeline.selection;
+                let (start, end) = clipboard::group_span(&self.project, selection)?;
+                let bar = self.project.transport.time_signature.ticks_per_bar().max(1) as f64;
+                let bars = (end - start) as f64 / bar;
+                let count = selection.len();
+                let noun = if count == 1 { "clip" } else { "clips" };
+                let length = if (bars - bars.round()).abs() < 0.01 {
+                    let whole = bars.round() as u64;
+                    format!("{whole} {}", if whole == 1 { "bar" } else { "bars" })
+                } else {
+                    format!("{bars:.2} bars")
+                };
+                Some(format!("{count} {noun} · {length}"))
+        })
+    }
+
+    /// File > Open Recent: newest first; missing files are shown but can't be opened.
+    fn recent_projects_menu(&self, ui: &mut egui::Ui) -> Option<RecentChoice> {
+        ui.set_min_width(260.0);
+        let mut choice = None;
+        for path in &self.recent_projects {
+            let name = path
+                .file_stem()
+                .map_or_else(|| path.display().to_string(), |stem| stem.to_string_lossy().into_owned());
+            let exists = path.exists();
+            let response = ui
+                .add_enabled(exists, egui::Button::new(name))
+                .on_hover_text(path.display().to_string())
+                .on_disabled_hover_text(format!("Missing: {}", path.display()));
+            if response.clicked() {
+                choice = Some(RecentChoice::Open(path.clone()));
+            }
+        }
+        ui.separator();
+        if ui.button("Clear Recent Projects").clicked() {
+            choice = Some(RecentChoice::Clear);
+        }
+        choice
+    }
+
+    /// Edit > History: every stored step, newest at the top. Returns how far to move
+    /// (negative undoes, positive redoes) when an entry is clicked.
+    fn history_menu(&self, ui: &mut egui::Ui) -> Option<isize> {
+        const SHOWN: usize = 40;
+        ui.set_min_width(260.0);
+        let undo = self.history.undo_labels(&self.project);
+        let redo = self.history.redo_labels(&self.project);
+        if undo.is_empty() && redo.is_empty() {
+            ui.label(egui::RichText::new("No edits yet").color(theme::palette::TEXT_FAINT));
+            return None;
+        }
+        let mut jump = None;
+        egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+            // Undone steps (redo), furthest first, dimmed.
+            for (index, label) in redo.iter().enumerate().take(SHOWN).rev() {
+                let text = egui::RichText::new(label).color(theme::palette::TEXT_FAINT).italics();
+                if ui
+                    .add(egui::Button::selectable(false, text))
+                    .on_hover_text("Redo up to this edit")
+                    .clicked()
+                {
+                    jump = Some(index as isize + 1);
+                }
+            }
+            // Done steps, newest first; the newest is the current state.
+            for (age, label) in undo.iter().rev().enumerate().take(SHOWN) {
+                let current = age == 0;
+                let response = ui.add(egui::Button::selectable(current, label.as_str()));
+                let response = if current {
+                    response.on_hover_text("Current state")
+                } else {
+                    response.on_hover_text("Go back to just after this edit")
+                };
+                if response.clicked() && !current {
+                    jump = Some(-(age as isize));
+                }
+            }
+            if undo.len() > SHOWN {
+                ui.label(
+                    egui::RichText::new(format!("{} older edits", undo.len() - SHOWN))
+                        .size(11.0)
+                        .color(theme::palette::TEXT_FAINT),
+                );
+            }
+            ui.separator();
+            if ui
+                .add(egui::Button::selectable(undo.is_empty(), "Start of history"))
+                .on_hover_text("Undo every stored edit")
+                .clicked()
+                && !undo.is_empty()
+            {
+                jump = Some(-(undo.len() as isize));
+            }
+        });
+        jump
     }
 
     fn drain_clap_garbage(&mut self) {
@@ -1339,6 +1574,171 @@ impl DawApp {
         changed
     }
 
+    /// A slim, dismissible strip of tips for new users.
+    fn draw_tip_strip(&mut self, ui: &mut egui::Ui) {
+        if self.tips_dismissed {
+            return;
+        }
+        let tip = TIPS[self.tip_index % TIPS.len()];
+        egui::Frame::new()
+            .fill(theme::palette::BG2)
+            .stroke(egui::Stroke::new(1.0, theme::role::ACCENT.gamma_multiply(0.35)))
+            .corner_radius(6.0)
+            .inner_margin(egui::Margin::symmetric(10, 4))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Tip")
+                            .size(11.0)
+                            .strong()
+                            .color(theme::role::ACCENT),
+                    );
+                    ui.label(egui::RichText::new(tip).size(12.0).color(theme::palette::TEXT));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(theme::Button::icon(theme::Icon::Close).small().kind(theme::Kind::Ghost).tooltip("Hide tips (Help ▸ Show Tips brings them back)"))
+                            .clicked()
+                        {
+                            self.tips_dismissed = true;
+                            self.save_settings();
+                        }
+                        if ui.add(theme::Button::new("All shortcuts (F1)").small().kind(theme::Kind::Ghost)).clicked() {
+                            self.show_shortcuts = true;
+                        }
+                        if ui
+                            .add(theme::Button::new(format!("Next tip ({}/{})", self.tip_index % TIPS.len() + 1, TIPS.len())).small().kind(theme::Kind::Ghost))
+                            .clicked()
+                        {
+                            self.tip_index = (self.tip_index + 1) % TIPS.len();
+                        }
+                    });
+                });
+            });
+        ui.add_space(4.0);
+    }
+
+    /// Every shortcut, grouped by where it applies (Help ▸ Keyboard Shortcuts, F1).
+    fn draw_shortcuts_window(&mut self, ctx: &egui::Context) {
+        if !self.show_shortcuts {
+            return;
+        }
+        let key = |k| clipboard::shortcut_text(ctx, k);
+        let combo = |mods, k| ctx.format_shortcut(&egui::KeyboardShortcut::new(mods, k));
+        let groups: [(&str, Vec<(String, &str)>); 5] = [
+            (
+                "General",
+                vec![
+                    ("Space".into(), "Play / stop"),
+                    (key(egui::Key::Z), "Undo"),
+                    (combo(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::Z), "Redo"),
+                    (key(egui::Key::Y), "Redo"),
+                    (key(egui::Key::S), "Save"),
+                    ("Esc".into(), "Release all notes"),
+                    (
+                        format!(
+                            "{} / {}",
+                            ctx.format_shortcut(&egui::gui_zoom::kb_shortcuts::ZOOM_IN_SECONDARY),
+                            ctx.format_shortcut(&egui::gui_zoom::kb_shortcuts::ZOOM_OUT)
+                        ),
+                        "Interface bigger / smaller",
+                    ),
+                    ("F1".into(), "This list"),
+                ],
+            ),
+            (
+                "Arrangement",
+                vec![
+                    (key(egui::Key::T), "Add track"),
+                    (duplicate_track_shortcut(ctx), "Duplicate track"),
+                    ("F2".into(), "Rename clip or track"),
+                    (key(egui::Key::D), "Duplicate clips"),
+                    (key(egui::Key::L), "Loop the selection"),
+                    (key(egui::Key::E), "Split at the playhead"),
+                    ("← / →".into(), "Previous / next clip"),
+                    ("↑ / ↓".into(), "Previous / next track"),
+                    ("Alt+← / →".into(), "Nudge clips"),
+                    ("M".into(), "Add marker at playhead"),
+                    (
+                        format!("{} / {}", key(egui::Key::ArrowLeft), key(egui::Key::ArrowRight)),
+                        "Previous / next marker",
+                    ),
+                    ("Enter".into(), "Open the clip editor"),
+                ],
+            ),
+            (
+                "Editing (both editors)",
+                vec![
+                    (key(egui::Key::A), "Select all"),
+                    (key(egui::Key::C), "Copy"),
+                    (key(egui::Key::X), "Cut"),
+                    (key(egui::Key::V), "Paste at the playhead"),
+                    ("Delete".into(), "Delete the selection"),
+                    ("Q".into(), "Quantize notes"),
+                    ("1 / 2 / 3".into(), "Edit / Draw / Erase tool (piano roll)"),
+                ],
+            ),
+            (
+                "Mouse",
+                vec![
+                    ("Double-click lane".into(), "New MIDI clip"),
+                    ("Shift+drag ruler".into(), "Draw a loop"),
+                    ("Alt+drag grid".into(), "Draw a note with its length"),
+                    ("Shift+drag velocity".into(), "Draw a velocity ramp"),
+                    ("Alt+drag automation".into(), "Bend an automation segment"),
+                    ("Alt-click S".into(), "Solo only this track"),
+                    ("Alt-click M".into(), "Unmute every track"),
+                    ("Double-click fader".into(), "Reset to 0 dB / center"),
+                    ("Ctrl+wheel".into(), "Zoom time"),
+                    ("Ctrl+Shift+wheel".into(), "Zoom pitch (piano roll)"),
+                ],
+            ),
+            (
+                "Computer keyboard",
+                vec![
+                    ("A W S E D…".into(), "Play notes (Computer Keys on)"),
+                    ("Z / X".into(), "Octave down / up"),
+                ],
+            ),
+        ];
+        let mut open = true;
+        egui::Window::new("Keyboard Shortcuts")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.columns(3, |cols| {
+                    for (index, (title, rows)) in groups.iter().enumerate() {
+                        let ui = &mut cols[[0, 1, 1, 2, 2][index]];
+                        ui.label(theme::heading(*title));
+                        egui::Grid::new(("shortcuts", index))
+                            .num_columns(2)
+                            .spacing(egui::vec2(12.0, 5.0))
+                            .show(ui, |ui| {
+                                for (keys, action) in rows {
+                                    ui.label(
+                                        egui::RichText::new(keys)
+                                            .monospace()
+                                            .size(12.0)
+                                            .color(theme::palette::TEXT),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(*action)
+                                            .size(12.0)
+                                            .color(theme::palette::TEXT_MUTED),
+                                    );
+                                    ui.end_row();
+                                }
+                            });
+                        ui.add_space(10.0);
+                    }
+                });
+            });
+        if !open || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.show_shortcuts = false;
+        }
+    }
+
     fn draw_clap_editor_window(&mut self, ctx: &egui::Context, ui_time: f64) {
         let Some((track_id, role)) = self.clap_editor_slot else {
             return;
@@ -1651,6 +2051,12 @@ impl DawApp {
         self.master_clipped |= snap.peak_left.max(snap.peak_right) >= 1.0;
 
         self.mixer.update_track_meters(&snap, dt_secs);
+        self.dsp_load = (self.dsp_load * (-dt_secs / 0.8).exp()).max(snap.dsp_load);
+        self.overrun_flash = (self.overrun_flash - dt_secs).max(0.0);
+        if snap.overruns > self.seen_overruns {
+            self.overrun_flash = 3.0;
+        }
+        self.seen_overruns = snap.overruns;
         self.transport
             .sync_from_telemetry(&snap, &mut self.project.transport);
         self.latest_telemetry = Some(snap);
@@ -1808,8 +2214,23 @@ impl DawApp {
                 if let Some(track) = self.active_track_mut() {
                     let tid = track.id;
                     ui.horizontal(|ui| {
-                        let (dot, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-                        ui.painter().circle_filled(dot.center(), 4.5, track_accent_color(track));
+                        let (dot, dot_resp) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::click());
+                        let dot_resp = dot_resp.on_hover_text("Track color: click to change");
+                        dot_resp.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::Role::Button, true, "Track color")
+                        });
+                        ui.painter().circle_filled(
+                            dot.center(),
+                            if dot_resp.hovered() { 6.0 } else { 5.0 },
+                            track_accent_color(track),
+                        );
+                        egui::Popup::menu(&dot_resp).show(|ui| {
+                            if let Some(color) = color_swatches(ui, track.color) {
+                                track.color = Some(color);
+                                synth_discrete = true;
+                                ui.close();
+                            }
+                        });
                         let rename_resp = ui.add(
                             egui::TextEdit::singleline(&mut track.name)
                                 .id_salt(("inspector_track_name", tid))
@@ -1859,6 +2280,113 @@ impl DawApp {
                     });
                     ui.add_space(4.0);
 
+                    // Volume and pan, the same as the mixer strip, without leaving Arrange.
+                    let vol_auto = track.volume_automation.is_active();
+                    ui.horizontal(|ui| {
+                        theme::caption_fixed(ui, if vol_auto { "Vol (Auto)" } else { "Volume" });
+                        let value_w = 64.0;
+                        ui.spacing_mut().slider_width =
+                            (ui.available_width() - value_w - 2.0 * ui.spacing().item_spacing.x).max(48.0);
+                        let mut position = mixer::gain_to_fader(track.volume);
+                        let slider = ui
+                            .add(egui::Slider::new(&mut position, 0.0..=1.0).show_value(false))
+                            .on_hover_text(if vol_auto {
+                                "Volume is automated (Read) — switch the track's Volume lane to Off to control it here"
+                            } else {
+                                "Track volume · double-click for 0 dB"
+                            });
+                        let mut changed = false;
+                        if slider.double_clicked() {
+                            track.volume = 1.0;
+                            changed = true;
+                        } else if slider.changed() {
+                            track.volume = mixer::fader_to_gain(position);
+                            changed = true;
+                        }
+                        track_slider_undo(&slider, &mut synth_gesture, &mut synth_discrete);
+                        let mut db = mixer::gain_to_db(track.volume);
+                        let value = ui
+                            .add_sized(
+                                [value_w, ui.spacing().interact_size.y],
+                                mixer::db_drag_value(&mut db),
+                            )
+                            .on_hover_text(if vol_auto {
+                                "Volume is automated (Read) — drag or type a fallback dB level"
+                            } else {
+                                "Drag or type a level in dB (\"-inf\" for silence)"
+                            });
+                        if vol_auto {
+                            ui.painter().rect_stroke(
+                                value.rect,
+                                2.0,
+                                egui::Stroke::new(1.0, egui::Color32::from_rgb(255, 196, 96)),
+                                egui::StrokeKind::Outside,
+                            );
+                        }
+                        if value.changed() {
+                            track.volume = mixer::db_to_gain(db);
+                            changed = true;
+                        }
+                        track_slider_undo(&value, &mut synth_gesture, &mut synth_discrete);
+                        if changed {
+                            pending_cmds.push(Command::SetTrackVolume {
+                                track_id: tid,
+                                volume: track.volume,
+                            });
+                        }
+                    });
+                    let pan_auto = track.pan_automation.is_active();
+                    ui.horizontal(|ui| {
+                        theme::caption_fixed(ui, if pan_auto { "Pan (Auto)" } else { "Pan" });
+                        let value_w = 64.0;
+                        ui.spacing_mut().slider_width =
+                            (ui.available_width() - value_w - 2.0 * ui.spacing().item_spacing.x).max(48.0);
+                        let slider = ui
+                            .add(egui::Slider::new(&mut track.pan, -1.0..=1.0).show_value(false))
+                            .on_hover_text(if pan_auto {
+                                "Pan is automated (Read) — switch the track's Pan lane to Off to control it here"
+                            } else {
+                                "Track pan · double-click to center"
+                            });
+                        let mut changed = slider.changed();
+                        if slider.double_clicked() {
+                            track.pan = 0.0;
+                            changed = true;
+                        }
+                        track_slider_undo(&slider, &mut synth_gesture, &mut synth_discrete);
+                        let mut percent = track.pan * 100.0;
+                        let value = ui
+                            .add_sized(
+                                [value_w, ui.spacing().interact_size.y],
+                                mixer::pan_drag_value(&mut percent),
+                            )
+                            .on_hover_text(if pan_auto {
+                                "Pan is automated (Read) — drag or type L40, C, R25 for the fallback value"
+                            } else {
+                                "Drag or type: L40, C, R25"
+                            });
+                        if pan_auto {
+                            ui.painter().rect_stroke(
+                                value.rect,
+                                2.0,
+                                egui::Stroke::new(1.0, egui::Color32::from_rgb(120, 214, 255)),
+                                egui::StrokeKind::Outside,
+                            );
+                        }
+                        if value.changed() {
+                            track.pan = (percent / 100.0).clamp(-1.0, 1.0);
+                            changed = true;
+                        }
+                        track_slider_undo(&value, &mut synth_gesture, &mut synth_discrete);
+                        if changed {
+                            pending_cmds.push(Command::SetTrackPan {
+                                track_id: tid,
+                                pan: track.pan,
+                            });
+                        }
+                    });
+                    ui.add_space(6.0);
+
                     let clap_instrument = track
                         .clap_instrument
                         .as_ref()
@@ -1897,7 +2425,7 @@ impl DawApp {
                         }
                     });
 
-                    let gain_resp = theme::labeled(ui, "Level", |ui| ui.add(egui::Slider::new(&mut track.patch.gain, 0.0..=1.0)));
+                    let gain_resp = theme::param(ui, "Level", &mut track.patch.gain, 0.0..=1.0, theme::Unit::Percent, false);
                     if gain_resp.changed() {
                         pending_cmds.push(Command::SetTrackGain {
                             track_id: tid,
@@ -1908,22 +2436,19 @@ impl DawApp {
 
                     ui.add_space(4.0);
                     let mut adsr_dirty = false;
-                    let atk_resp = theme::labeled(ui, "Attack", |ui| ui.add(egui::Slider::new(&mut track.patch.adsr.attack_secs, 0.002..=1.0)
-                            .logarithmic(true)));
+                    let atk_resp = theme::param(ui, "Attack", &mut track.patch.adsr.attack_secs, 0.002..=1.0, theme::Unit::Seconds, true);
                     adsr_dirty |= atk_resp.changed();
                     track_slider_undo(&atk_resp, &mut synth_gesture, &mut synth_discrete);
 
-                    let dec_resp = theme::labeled(ui, "Decay", |ui| ui.add(egui::Slider::new(&mut track.patch.adsr.decay_secs, 0.005..=2.0)
-                            .logarithmic(true)));
+                    let dec_resp = theme::param(ui, "Decay", &mut track.patch.adsr.decay_secs, 0.005..=2.0, theme::Unit::Seconds, true);
                     adsr_dirty |= dec_resp.changed();
                     track_slider_undo(&dec_resp, &mut synth_gesture, &mut synth_discrete);
 
-                    let sus_resp = theme::labeled(ui, "Sustain", |ui| ui.add(egui::Slider::new(&mut track.patch.adsr.sustain_level, 0.0..=1.0)));
+                    let sus_resp = theme::param(ui, "Sustain", &mut track.patch.adsr.sustain_level, 0.0..=1.0, theme::Unit::Percent, false);
                     adsr_dirty |= sus_resp.changed();
                     track_slider_undo(&sus_resp, &mut synth_gesture, &mut synth_discrete);
 
-                    let rel_resp = theme::labeled(ui, "Release", |ui| ui.add(egui::Slider::new(&mut track.patch.adsr.release_secs, 0.005..=2.5)
-                            .logarithmic(true)));
+                    let rel_resp = theme::param(ui, "Release", &mut track.patch.adsr.release_secs, 0.005..=2.5, theme::Unit::Seconds, true);
                     adsr_dirty |= rel_resp.changed();
                     track_slider_undo(&rel_resp, &mut synth_gesture, &mut synth_discrete);
 
@@ -1956,13 +2481,17 @@ impl DawApp {
                             }
                         });
                     });
-                    let cutoff_resp = theme::labeled(ui, "Cutoff", |ui| ui.add_enabled(track.filter.enabled, egui::Slider::new(&mut track.filter.cutoff_hz, 40.0..=18_000.0)
-                            .logarithmic(true)
-                            .fixed_decimals(0)));
+                    if !track.filter.enabled {
+                        ui.label(
+                            egui::RichText::new("Bypassed. Settings are kept and apply when you turn it on.")
+                                .size(11.0)
+                                .color(theme::palette::TEXT_FAINT),
+                        );
+                    }
+                    let cutoff_resp = theme::param(ui, "Cutoff", &mut track.filter.cutoff_hz, 40.0..=18_000.0, theme::Unit::Hertz, true);
                     filter_dirty |= cutoff_resp.changed();
                     track_slider_undo(&cutoff_resp, &mut synth_gesture, &mut synth_discrete);
-                    let res_resp = theme::labeled(ui, "Resonance", |ui| ui.add_enabled(track.filter.enabled, egui::Slider::new(&mut track.filter.resonance, 0.0..=0.9)
-                            .fixed_decimals(2)));
+                    let res_resp = theme::param(ui, "Resonance", &mut track.filter.resonance, 0.0..=0.9, theme::Unit::Percent, false);
                     filter_dirty |= res_resp.changed();
                     track_slider_undo(&res_resp, &mut synth_gesture, &mut synth_discrete);
 
@@ -2014,6 +2543,7 @@ impl DawApp {
         let available = ui.available_size();
         let kb_size = egui::vec2(available.x.max(240.0), available.y.clamp(48.0, 138.0));
         let (rect, response) = ui.allocate_exact_size(kb_size, egui::Sense::click_and_drag());
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Group, true, "Piano keyboard"));
         let painter = ui.painter_at(rect);
 
         let white_w = rect.width() / (white_notes.len() as f32);
@@ -2173,6 +2703,13 @@ impl eframe::App for DawApp {
         {
             self.status_info = None;
         }
+        self.ui_zoom = ctx.zoom_factor();
+        if self.layout_restored
+            && !ctx.input(|i| i.pointer.any_down())
+            && self.current_settings() != self.persisted_settings
+        {
+            self.save_settings();
+        }
 
         let file_label = self
             .current_project_path
@@ -2272,6 +2809,23 @@ impl eframe::App for DawApp {
                             ui.close();
                             self.files.picker = Some(FilePicker::OpenProject);
                         }
+                        let recent = ui.add_enabled_ui(!self.recent_projects.is_empty(), |ui| {
+                            ui.menu_button("Open Recent", |ui| self.recent_projects_menu(ui))
+                                .inner
+                                .flatten()
+                        });
+                        match recent.inner {
+                            Some(RecentChoice::Open(path)) => {
+                                ui.close();
+                                self.request_project_action(ProjectAction::Open(path), ui_time);
+                                skip_frame_undo = true;
+                            }
+                            Some(RecentChoice::Clear) => {
+                                ui.close();
+                                self.recent_projects.clear();
+                            }
+                            None => {}
+                        }
                         if item(ui, "Open Demo", None) {
                             ui.close();
                             self.request_project_action(ProjectAction::Demo, ui_time);
@@ -2338,12 +2892,70 @@ impl eframe::App for DawApp {
                             self.perform_redo(ui_time);
                             skip_frame_undo = true;
                         }
+                        let history_jump = ui
+                            .menu_button("History", |ui| self.history_menu(ui))
+                            .inner
+                            .flatten();
+                        if let Some(steps) = history_jump {
+                            ui.close();
+                            self.jump_history(steps, ui_time);
+                            skip_frame_undo = true;
+                        }
                         ui.separator();
                         if item(ui, "Release All Notes", Some("Esc".to_owned())) {
                             ui.close();
                             self.panic_all_notes();
                         }
                     });
+                    ui.menu_button("View", |ui| {
+                        ui.set_min_width(240.0);
+                        let ctx = ui.ctx().clone();
+                        let zoom = ctx.zoom_factor();
+                        ui.label(
+                            egui::RichText::new(format!("Interface size: {:.0}%", zoom * 100.0))
+                                .size(11.0)
+                                .color(theme::palette::TEXT_FAINT),
+                        );
+                        if item(ui, "Zoom In", Some(ctx.format_shortcut(&egui::gui_zoom::kb_shortcuts::ZOOM_IN_SECONDARY))) {
+                            egui::gui_zoom::zoom_in(&ctx);
+                        }
+                        if item(ui, "Zoom Out", Some(ctx.format_shortcut(&egui::gui_zoom::kb_shortcuts::ZOOM_OUT))) {
+                            egui::gui_zoom::zoom_out(&ctx);
+                        }
+                        if ui
+                            .add_enabled(
+                                (zoom - 1.0).abs() > 0.001,
+                                egui::Button::new("Actual Size").shortcut_text(
+                                    ctx.format_shortcut(&egui::gui_zoom::kb_shortcuts::ZOOM_RESET),
+                                ),
+                            )
+                            .clicked()
+                        {
+                            ctx.set_zoom_factor(1.0);
+                        }
+                        ui.separator();
+                        ui.checkbox(&mut self.show_synth_panel, "Track Inspector");
+                        ui.checkbox(&mut self.show_keyboard_panel, "Keyboard Panel");
+                        let mut tips = !self.tips_dismissed;
+                        if ui.checkbox(&mut tips, "Tips Strip").changed() {
+                            self.tips_dismissed = !tips;
+                        }
+                    });
+                    ui.menu_button("Help", |ui| {
+                        ui.set_min_width(220.0);
+                        if item(ui, "Keyboard Shortcuts", Some("F1".to_owned())) {
+                            ui.close();
+                            self.show_shortcuts = true;
+                        }
+                        if item(ui, "Show Tips", None) {
+                            ui.close();
+                            self.tips_dismissed = false;
+                            self.save_settings();
+                        }
+                    });
+                    if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F1)) {
+                        self.show_shortcuts = !self.show_shortcuts;
+                    }
 
                     let file_name = self
                         .current_project_path
@@ -2463,6 +3075,10 @@ impl eframe::App for DawApp {
                 let count_in_before = self.count_in_bars;
                 let count_in_flash = self.count_in_flash(ui_time);
                 let cmd_tx = self.channels.as_mut().map(|c| &mut c.cmd_tx);
+                self.transport.marker_ticks.clear();
+                self.transport
+                    .marker_ticks
+                    .extend(self.project.markers.iter().map(|m| m.tick));
                 let transport_out = self.transport.ui(
                     ui,
                     &mut self.project.transport,
@@ -2625,6 +3241,21 @@ impl eframe::App for DawApp {
                         if self.media_loader.is_loading() {
                             ui.spinner().on_hover_text("Loading audio");
                         }
+                        if self.audio_host.is_some() {
+                            ui.add_space(10.0);
+                            let overloads = self.seen_overruns.saturating_sub(self.overrun_baseline);
+                            if dsp_meter(ui, self.dsp_load, overloads, self.overrun_flash > 0.0).clicked() {
+                                self.overrun_baseline = self.seen_overruns;
+                            }
+                        }
+                        if let Some(summary) = self.selection_summary() {
+                            ui.add_space(14.0);
+                            ui.label(
+                                egui::RichText::new(summary)
+                                    .size(11.5)
+                                    .color(palette::TEXT_MUTED),
+                            );
+                        }
                     });
                 });
             });
@@ -2647,10 +3278,10 @@ impl eframe::App for DawApp {
             self.show_compact_inspector = open;
         } else if !compact {
             let mut open = self.show_synth_panel;
-            egui::Panel::left("synth_panel")
-                .default_size(216.0)
-                .min_size(184.0)
-                .max_size(340.0)
+            let shown = egui::Panel::left("synth_panel")
+                .default_size(self.inspector_width)
+                .min_size(240.0)
+                .max_size(420.0)
                 .frame(
                     egui::Frame::side_top_panel(ui.style())
                         .inner_margin(egui::Margin::symmetric(10, 8)),
@@ -2663,6 +3294,16 @@ impl eframe::App for DawApp {
                         &mut frame_discrete_edited,
                     );
                 });
+            // Remember the width the user drags to (not the open/close animation).
+            if open
+                && self.show_synth_panel
+                && let Some(shown) = shown
+            {
+                let width = shown.response.rect.width().round();
+                if (240.0..=420.0).contains(&width) {
+                    self.inspector_width = width;
+                }
+            }
             self.show_synth_panel = open;
         }
 
@@ -2739,6 +3380,7 @@ impl eframe::App for DawApp {
 
         // 4. Central Panel: Top ~32% Arrangement + Bottom ~68% tabbed Piano Roll | Mixer.
         egui::CentralPanel::default().show(ui, |ui| {
+            self.draw_tip_strip(ui);
             let previous_tab = self.bottom_tab;
             theme::tabs(
                 ui,
@@ -2758,7 +3400,7 @@ impl eframe::App for DawApp {
             // always leaving at least 260 pt for the clip editor below.
             let timeline_h = if compact { (avail_h * 0.41).clamp(92.0, 180.0) }
                 else {
-                    (104.0 + rows * timeline::TRACK_ROW_HEIGHT)
+                    (104.0 + rows * self.timeline.row_height())
                         .max(avail_h * 0.28)
                         .min((avail_h - 260.0).max(92.0))
                 };
@@ -2769,6 +3411,7 @@ impl eframe::App for DawApp {
             let mut timeline_seek = None;
             let mut timeline_cmds = Vec::new();
             let mut deleted_track_id = None;
+            let mut duplicated_track_id = None;
             let mut timeline_status = None;
 
             if self.bottom_tab == BottomTab::PianoRoll { egui::Panel::top(if compact { "compact_arrangement" } else { "arrangement_split" })
@@ -2802,6 +3445,7 @@ impl eframe::App for DawApp {
                     timeline_seek = t_out.seek_tick;
                     timeline_cmds = t_out.commands;
                     deleted_track_id = t_out.deleted_track_id;
+                    duplicated_track_id = t_out.duplicate_track_id;
                     if t_out.open_clip_editor {
                         self.editor_focus = EditorFocus::PianoRoll;
                     }
@@ -2843,6 +3487,10 @@ impl eframe::App for DawApp {
                 self.send_command(cmd);
             }
 
+            if let Some(id) = duplicated_track_id {
+                self.duplicate_track(id, ui_time);
+                frame_discrete_edited = true;
+            }
             if let Some(del_tid) = deleted_track_id
                 && self.project.delete_track(del_tid)
             {
@@ -2873,6 +3521,7 @@ impl eframe::App for DawApp {
                 self.send_command(Command::RemoveTrack { track_id: del_tid });
                 self.sync_clap_plugins_to_engine(Some(ui_time));
                 self.engine_track_ids.retain(|&id| id != del_tid);
+                self.timeline.clear_track_ui_state(del_tid);
                 self.sync_selection_bounds();
                 timeline_dirty = true;
                 audio_clips_dirty = true;
@@ -3157,6 +3806,17 @@ impl eframe::App for DawApp {
                     for cmd in m_out.commands {
                         self.send_command(cmd);
                     }
+                    if let Some(id) = m_out.duplicate_track_id {
+                        self.duplicate_track(id, ui_time);
+                        frame_discrete_edited = true;
+                    }
+                    if m_out.show_inspector {
+                        if compact {
+                            self.show_compact_inspector = true;
+                        } else {
+                            self.show_synth_panel = true;
+                        }
+                    }
                     frame_gesture_active |= m_out.gesture_active;
                     frame_discrete_edited |= m_out.discrete_edited;
                 }
@@ -3166,34 +3826,22 @@ impl eframe::App for DawApp {
         self.sync_selection_bounds();
 
         if !skip_frame_undo {
-            if self.gesture_in_progress && !frame_gesture_active {
-                if self.history.end_gesture(&self.project) {
-                    self.update_dirty_state();
-                }
-                self.gesture_in_progress = false;
-            }
-            if frame_gesture_active {
-                if let Some(before) = &frame_before {
-                    self.history.begin_gesture(before);
-                }
-                self.gesture_in_progress = true;
-            } else if frame_discrete_edited {
-                match &frame_before {
-                    Some(before) if projects_differ_ignoring_runtime(before, &self.project) => {
-                        self.history.record_snapshot(before);
-                        self.update_dirty_state();
-                    }
-                    Some(_) => {}
-                    None => {
-                        debug_assert!(false, "an edit happened in a frame with no input");
-                        self.update_dirty_state();
-                    }
-                }
+            let ended_gesture = commit_frame_undo(
+                &mut self.history,
+                &mut self.gesture_in_progress,
+                &self.project,
+                frame_before.as_ref(),
+                frame_gesture_active,
+                frame_discrete_edited,
+            );
+            if ended_gesture {
+                self.update_dirty_state();
             }
         }
 
         self.draw_audio_settings(&ctx, ui_time);
         self.draw_clap_editor_window(&ctx, ui_time);
+        self.draw_shortcuts_window(&ctx);
         if let Some(capture) = &mut self.capture {
             capture.tick(&ctx);
         }
@@ -3228,18 +3876,161 @@ pub(crate) fn normalize_armed_tracks(project: &mut Project) {
 /// Track identity color from the track's stored palette slot. The hues stay clear of the
 /// role colors that sit beside them on track headers (record red, solo amber, loop gold,
 /// monitor teal, mute magenta), so a track color never reads as a button state.
+const TRACK_PALETTE: [(egui::Color32, &str); daw_core::TRACK_COLOR_COUNT as usize] = [
+    (egui::Color32::from_rgb(76, 178, 232), "Sky"),
+    (egui::Color32::from_rgb(232, 128, 156), "Rose"),
+    (egui::Color32::from_rgb(92, 198, 124), "Emerald"),
+    (egui::Color32::from_rgb(164, 134, 240), "Violet"),
+    (egui::Color32::from_rgb(174, 206, 92), "Lime"),
+    (egui::Color32::from_rgb(118, 144, 244), "Periwinkle"),
+    (egui::Color32::from_rgb(148, 186, 140), "Sage"),
+    (egui::Color32::from_rgb(150, 166, 192), "Steel"),
+];
+
+/// Status-bar audio engine load: a small bar with the percentage, plus an overload count.
+/// Clicking clears the count.
+fn dsp_meter(ui: &mut egui::Ui, load: f32, overloads: u64, flash: bool) -> egui::Response {
+    use theme::{palette, role};
+    let width = if overloads > 0 { 116.0 } else { 84.0 };
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 16.0), egui::Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::Role::Button,
+            true,
+            format!("Audio engine load {:.0} percent, {overloads} overloads", load * 100.0),
+        )
+    });
+    let painter = ui.painter();
+    let y = rect.center().y;
+    painter.text(
+        egui::pos2(rect.left(), y),
+        egui::Align2::LEFT_CENTER,
+        "DSP",
+        egui::FontId::proportional(10.5),
+        palette::TEXT_FAINT,
+    );
+    let bar = egui::Rect::from_min_size(egui::pos2(rect.left() + 26.0, y - 3.0), egui::vec2(28.0, 6.0));
+    painter.rect_filled(bar, 2.0, palette::BG3);
+    let color = if load >= 0.9 {
+        role::DANGER
+    } else if load >= 0.7 {
+        role::SOLO
+    } else {
+        role::ONLINE
+    };
+    painter.rect_filled(
+        egui::Rect::from_min_size(bar.min, egui::vec2(bar.width() * load.clamp(0.0, 1.0), bar.height())),
+        2.0,
+        color,
+    );
+    painter.text(
+        egui::pos2(bar.right() + 5.0, y),
+        egui::Align2::LEFT_CENTER,
+        format!("{:.0}%", (load * 100.0).min(999.0)),
+        egui::FontId::monospace(10.5),
+        palette::TEXT_MUTED,
+    );
+    if overloads > 0 {
+        let warn = if flash { role::DANGER } else { role::SOLO };
+        let at = egui::pos2(rect.right() - 30.0, y);
+        theme::paint_icon(painter, theme::Icon::Alert, at, 11.0, warn);
+        painter.text(
+            egui::pos2(at.x + 8.0, y),
+            egui::Align2::LEFT_CENTER,
+            overloads.min(999).to_string(),
+            egui::FontId::monospace(10.5),
+            warn,
+        );
+    }
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response.on_hover_text(format!(
+        "Audio engine load: {:.0}% of each buffer's time (recent peak).\n\
+         Above 100% the buffer is late and you may hear a click or dropout.\n\
+         Overloads since cleared: {overloads}. Click to clear.",
+        load * 100.0
+    ))
+}
+
 pub(crate) fn track_accent_color(track: &daw_core::Track) -> egui::Color32 {
-    const PALETTE: [egui::Color32; daw_core::TRACK_COLOR_COUNT as usize] = [
-        egui::Color32::from_rgb(76, 178, 232),  // sky
-        egui::Color32::from_rgb(232, 128, 156), // rose
-        egui::Color32::from_rgb(92, 198, 124),  // emerald
-        egui::Color32::from_rgb(164, 134, 240), // violet
-        egui::Color32::from_rgb(174, 206, 92),  // lime
-        egui::Color32::from_rgb(118, 144, 244), // periwinkle
-        egui::Color32::from_rgb(148, 186, 140), // sage
-        egui::Color32::from_rgb(150, 166, 192), // steel
-    ];
-    PALETTE[usize::from(track.color.unwrap_or(0)) % PALETTE.len()]
+    TRACK_PALETTE[usize::from(track.color.unwrap_or(0)) % TRACK_PALETTE.len()].0
+}
+
+/// A row of track-colour swatches; returns the palette index that was clicked.
+pub(crate) fn color_swatches(ui: &mut egui::Ui, current: Option<u8>) -> Option<u8> {
+    let mut picked = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        for (index, (color, name)) in TRACK_PALETTE.iter().enumerate() {
+            let (rect, resp) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
+            let resp = resp.on_hover_text(*name);
+            let chosen = usize::from(current.unwrap_or(u8::MAX)) == index;
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, chosen, *name));
+            let painter = ui.painter();
+            painter.rect_filled(rect.shrink(if resp.hovered() { 0.0 } else { 1.5 }), 4.0, *color);
+            if current == Some(index as u8) {
+                painter.rect_stroke(
+                    rect.expand(1.5),
+                    5.0,
+                    egui::Stroke::new(2.0, theme::palette::TEXT),
+                    egui::StrokeKind::Outside,
+                );
+            }
+            if resp.clicked() {
+                picked = Some(index as u8);
+            }
+        }
+    });
+    picked
+}
+
+/// Mute button: toggles `track_id`; with Alt, unmutes every track.
+pub(crate) fn click_mute(project: &mut Project, track_id: u64, alt: bool) -> Vec<Command> {
+    let mut cmds = Vec::new();
+    for t in &mut project.tracks {
+        let muted = if alt {
+            false
+        } else if t.id == track_id {
+            !t.muted
+        } else {
+            continue;
+        };
+        if t.muted != muted {
+            t.muted = muted;
+            cmds.push(Command::SetTrackMute { track_id: t.id, muted });
+        }
+    }
+    cmds
+}
+
+/// Solo button: toggles `track_id`; with Alt, solos only this track (or clears every
+/// solo when it already was the only one).
+pub(crate) fn click_solo(project: &mut Project, track_id: u64, alt: bool) -> Vec<Command> {
+    let only_this = project.tracks.iter().all(|t| t.solo == (t.id == track_id));
+    let mut cmds = Vec::new();
+    for t in &mut project.tracks {
+        let solo = if alt {
+            t.id == track_id && !only_this
+        } else if t.id == track_id {
+            !t.solo
+        } else {
+            continue;
+        };
+        if t.solo != solo {
+            t.solo = solo;
+            cmds.push(Command::SetTrackSolo { track_id: t.id, solo });
+        }
+    }
+    cmds
+}
+
+/// "Ctrl+Shift+D" in the platform's style.
+pub(crate) fn duplicate_track_shortcut(ctx: &egui::Context) -> String {
+    ctx.format_shortcut(&egui::KeyboardShortcut::new(
+        egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+        egui::Key::D,
+    ))
 }
 
 /// Maps a [`monotonic_ns`] timestamp to the song tick heard at that moment, or `None`
@@ -3319,6 +4110,33 @@ fn blank_project() -> Project {
     p
 }
 
+/// Appends a track named after its position and returns its id with the engine command
+/// that registers it.
+pub(crate) fn append_track(project: &mut Project) -> (u64, Command) {
+    let idx = project.tracks.len() + 1;
+    let id = project.add_track(format!("Track {idx}"));
+    let t = project.track(id).expect("track was just added");
+    let cmd = Command::UpsertTrack {
+        track_id: t.id,
+        patch: t.patch,
+        volume: t.volume,
+        pan: t.pan,
+        muted: t.muted,
+        solo: t.solo,
+        filter: t.filter,
+    };
+    (id, cmd)
+}
+
+/// Display name of a CLAP plug-in (its name, else its id).
+pub(crate) fn plugin_label(cfg: &daw_core::ClapPluginConfig) -> &str {
+    if cfg.plugin_name.is_empty() {
+        &cfg.plugin_id
+    } else {
+        &cfg.plugin_name
+    }
+}
+
 fn track_slider_undo(resp: &egui::Response, gesture_active: &mut bool, discrete_edited: &mut bool) {
     if resp.drag_started() || resp.dragged() || resp.is_pointer_button_down_on() {
         *gesture_active = true;
@@ -3327,12 +4145,51 @@ fn track_slider_undo(resp: &egui::Response, gesture_active: &mut bool, discrete_
     }
 }
 
+/// Applies one frame's continuous/discrete undo signals and returns whether dirty state may
+/// have changed. A release frame that ends an active gesture must not also record a fallback
+/// `discrete_edited` snapshot on top of `end_gesture`.
+fn commit_frame_undo(
+    history: &mut UndoHistory,
+    gesture_in_progress: &mut bool,
+    project: &Project,
+    frame_before: Option<&Project>,
+    frame_gesture_active: bool,
+    frame_discrete_edited: bool,
+) -> bool {
+    let mut dirty_changed = false;
+    let ended_gesture = *gesture_in_progress && !frame_gesture_active;
+    if ended_gesture {
+        dirty_changed |= history.end_gesture(project);
+        *gesture_in_progress = false;
+    }
+    if frame_gesture_active {
+        if let Some(before) = frame_before {
+            history.begin_gesture(before);
+        }
+        *gesture_in_progress = true;
+    } else if frame_discrete_edited && !ended_gesture {
+        match frame_before {
+            Some(before) if projects_differ_ignoring_runtime(before, project) => {
+                history.record_snapshot(before);
+                dirty_changed = true;
+            }
+            Some(_) => {}
+            None => {
+                debug_assert!(false, "an edit happened in a frame with no input");
+                dirty_changed = true;
+            }
+        }
+    }
+    dirty_changed
+}
+
 fn projects_differ_ignoring_runtime(a: &Project, b: &Project) -> bool {
     a.name != b.name
         || a.tracks != b.tracks
         || a.next_id != b.next_id
         || a.master_volume != b.master_volume
         || a.master_delay != b.master_delay
+        || a.markers != b.markers
         || a.transport.bpm != b.transport.bpm
         || a.transport.loop_region != b.transport.loop_region
         || a.transport.time_signature != b.transport.time_signature
@@ -3373,6 +4230,18 @@ fn project_total_bars(project: &Project) -> u32 {
 const fn is_black_key(midi: u8) -> bool {
     matches!(midi % 12, 1 | 3 | 6 | 8 | 10)
 }
+
+/// First-run tips, shown one at a time above the editors.
+const TIPS: &[&str] = &[
+    "Double-click an empty lane to add a MIDI clip, or drop audio files onto a track.",
+    "Press Space to play or stop. Shift+drag on either ruler draws a loop.",
+    "Double-click a clip's name strip, or press F2, to rename it.",
+    "Alt-click S to solo just one track. Alt-click M unmutes everything.",
+    "Right-click a track for color, duplicate, and move. Drag a header to reorder.",
+    "Type into any value: 8 ms, 2.5 kHz, -6 dB, or L30 all work.",
+    "Turn on Computer Keys to play notes with A W S E D…; Z and X change octave.",
+    "Click the position readout to switch between bars and minutes:seconds.",
+];
 
 const QWERTY_PIANO_KEYS: &[(egui::Key, u8)] = &[
     (egui::Key::A, 0),
@@ -3420,6 +4289,31 @@ const fn qwerty_hint_for_offset(offset: u8) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alt_click_solo_isolates_and_alt_click_mute_clears() {
+        let mut project = empty_project();
+        let a = project.tracks[0].id;
+        let b = project.add_track("B");
+        let c = project.add_track("C");
+        let solos = |p: &Project| p.tracks.iter().map(|t| t.solo).collect::<Vec<_>>();
+        click_solo(&mut project, a, false);
+        click_solo(&mut project, c, false);
+        assert_eq!(solos(&project), vec![true, false, true]);
+        // Alt: only B is soloed, one command per changed track.
+        assert_eq!(click_solo(&mut project, b, true).len(), 3);
+        assert_eq!(solos(&project), vec![false, true, false]);
+        // Alt again on the only soloed track clears solo.
+        click_solo(&mut project, b, true);
+        assert_eq!(solos(&project), vec![false, false, false]);
+
+        click_mute(&mut project, a, false);
+        click_mute(&mut project, b, false);
+        assert!(project.tracks[0].muted && project.tracks[1].muted);
+        let cmds = click_mute(&mut project, c, true);
+        assert_eq!(cmds.len(), 2);
+        assert!(project.tracks.iter().all(|t| !t.muted));
+    }
 
     #[test]
     fn hover_only_frames_skip_the_undo_snapshot() {
@@ -3472,5 +4366,36 @@ mod tests {
         assert!(heard_tick(&t, 990_000_000).unwrap() < tick);
         t.playing = false;
         assert_eq!(heard_tick(&t, 1_250_000_000), None);
+    }
+
+    #[test]
+    fn end_gesture_with_release_frame_edit_records_single_undo_step() {
+        let mut history = UndoHistory::default();
+        let mut project = Project::demo_4bar();
+        let mut gesture_in_progress = false;
+
+        // Drag start/move frames hold gesture active.
+        let start = project.clone();
+        project.tracks[0].volume = 0.5;
+        commit_frame_undo(&mut history, &mut gesture_in_progress, &project, Some(&start), true, false);
+        assert!(gesture_in_progress);
+        assert_eq!(history.undo_len(), 0);
+
+        // Release frame mutates final value AND emits discrete_edited=true fallback.
+        let before_release = project.clone();
+        project.tracks[0].volume = 0.25;
+        let dirty = commit_frame_undo(
+            &mut history,
+            &mut gesture_in_progress,
+            &project,
+            Some(&before_release),
+            false,
+            true,
+        );
+        assert!(dirty);
+        assert!(!gesture_in_progress);
+        assert_eq!(history.undo_len(), 1);
+        let undone = history.undo(&project).unwrap();
+        assert_eq!(undone.tracks[0].volume, 0.8);
     }
 }

@@ -83,7 +83,13 @@ impl SelectedClip {
                 right.start_tick = tick;
                 right.length_ticks = length - cut;
                 right.offset_secs += tick_seconds(cut, project);
-                project.audio_clip_mut(track, id)?.length_ticks = cut;
+                // Each half keeps only the fade at its outer edge.
+                right.fade_in_ticks = 0;
+                right.clamp_fades();
+                let left = project.audio_clip_mut(track, id)?;
+                left.length_ticks = cut;
+                left.fade_out_ticks = 0;
+                left.clamp_fades();
                 let selected = Self::Audio(right.id);
                 project.track_mut(track)?.audio_clips.push(right);
                 Some(selected)
@@ -146,6 +152,7 @@ impl SelectedClip {
                 };
                 clip.start_tick = next;
                 clip.length_ticks = new_len;
+                clip.clamp_fades();
             }
         }
         true

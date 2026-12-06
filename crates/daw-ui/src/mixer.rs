@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use daw_core::{Command, Project, TelemetrySnapshot};
+use daw_core::{Command, MAX_TRACKS, Project, TelemetrySnapshot};
 use eframe::egui;
 
 use crate::theme::{self, Button, OnStyle, palette, role};
@@ -18,6 +18,10 @@ pub struct MixerOutput {
     pub commands: Vec<Command>,
     pub gesture_active: bool,
     pub discrete_edited: bool,
+    /// A plug-in slot was clicked: show the inspector, where plug-ins are chosen.
+    pub show_inspector: bool,
+    /// Track to copy below itself.
+    pub duplicate_track_id: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -81,6 +85,8 @@ pub struct MixerView {
     /// `show_fx`. A guess drifts whenever a control or font changes and clips the
     /// strip's bottom controls, so it is measured from the last frame instead.
     strip_overhead: [Option<f32>; 2],
+    /// Inline strip rename: `(track_id, draft, focus already requested)`.
+    renaming: Option<(u64, String, bool)>,
 }
 
 fn track_continuous_undo(
@@ -185,6 +191,11 @@ impl MixerView {
         // Arming touches every track, so it is applied after the strip loop.
         let mut arm_request: Option<(u64, bool)> = None;
         let any_solo = project.tracks.iter().any(|t| t.solo);
+        let track_count = project.tracks.len();
+        // Like arming, these touch other tracks and run after the strip loop.
+        let mut mute_request: Option<(u64, bool)> = None;
+        let mut solo_request: Option<(u64, bool)> = None;
+        let mut move_request: Option<(u64, usize)> = None;
 
         // Faders: no trailing fill (a filled rail reads like a level meter).
         ui.visuals_mut().slider_trailing_fill = false;
@@ -200,7 +211,7 @@ impl MixerView {
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             ui.horizontal_top(|ui| {
-                                for track in &mut project.tracks {
+                                for (strip_index, track) in project.tracks.iter_mut().enumerate() {
                                     let selected = *selected_track_id == Some(track.id);
                                     let accent = crate::track_accent_color(track);
                                     let meter = self.track_meters.entry(track.id).or_default();
@@ -253,22 +264,119 @@ impl MixerView {
                                                         .truncate()
                                                         .sense(egui::Sense::click()),
                                                     )
-                                                    .on_hover_text("Select this track");
+                                                    .on_hover_text("Click to select · double-click to rename");
                                                 if title.clicked() {
                                                     *selected_track_id = Some(track.id);
+                                                }
+                                                if title.double_clicked() {
+                                                    self.renaming = Some((track.id, track.name.clone(), false));
+                                                }
+                                                title.context_menu(|ui| {
+                                                    if ui.button("Rename").clicked() {
+                                                        self.renaming = Some((track.id, track.name.clone(), false));
+                                                        ui.close();
+                                                    }
+                                                    if ui
+                                                        .add_enabled(
+                                                            track_count < MAX_TRACKS,
+                                                            egui::Button::new("Duplicate Track")
+                                                                .shortcut_text(crate::duplicate_track_shortcut(ui.ctx())),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        out.duplicate_track_id = Some(track.id);
+                                                        ui.close();
+                                                    }
+                                                    if ui.add_enabled(strip_index > 0, egui::Button::new("Move Left")).clicked() {
+                                                        move_request = Some((track.id, strip_index - 1));
+                                                        ui.close();
+                                                    }
+                                                    if ui
+                                                        .add_enabled(strip_index + 1 < track_count, egui::Button::new("Move Right"))
+                                                        .clicked()
+                                                    {
+                                                        move_request = Some((track.id, strip_index + 1));
+                                                        ui.close();
+                                                    }
+                                                    ui.separator();
+                                                    if let Some(color) = crate::color_swatches(ui, track.color) {
+                                                        track.color = Some(color);
+                                                        out.discrete_edited = true;
+                                                        ui.close();
+                                                    }
+                                                });
+                                                if let Some((id, draft, focused)) = self.renaming.as_mut()
+                                                    && *id == track.id
+                                                {
+                                                    let rect = egui::Rect::from_min_size(
+                                                        title.rect.min,
+                                                        egui::vec2(strip_w - 4.0, title.rect.height()),
+                                                    );
+                                                    let edit = ui.put(
+                                                        rect,
+                                                        egui::TextEdit::singleline(draft).hint_text("Track name"),
+                                                    );
+                                                    let cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                                                    if !*focused {
+                                                        edit.request_focus();
+                                                        *focused = true;
+                                                    } else if edit.lost_focus() || !edit.has_focus() || cancel {
+                                                        let name = draft.trim().to_owned();
+                                                        if !cancel && !name.is_empty() && name != track.name {
+                                                            track.name = name;
+                                                            out.discrete_edited = true;
+                                                        }
+                                                        self.renaming = None;
+                                                    }
+                                                }
+
+                                                // Plug-in slots: what plays this track and what processes it.
+                                                // Plug-ins are chosen in the inspector, so a click opens it.
+                                                let instrument = track
+                                                    .clap_instrument
+                                                    .as_ref()
+                                                    .map_or("Built-in Synth", crate::plugin_label);
+                                                let effect = track.clap_effect.as_ref().map(crate::plugin_label);
+                                                ui.add_space(2.0);
+                                                for (caption, name, empty) in [
+                                                    ("INST", instrument, false),
+                                                    ("FX", effect.unwrap_or("Empty"), effect.is_none()),
+                                                ] {
+                                                    if plugin_slot(ui, strip_w - 4.0, caption, name, empty)
+                                                        .on_hover_text(format!(
+                                                            "{name}. Choose plug-ins in the Inspector."
+                                                        ))
+                                                        .clicked()
+                                                    {
+                                                        *selected_track_id = Some(track.id);
+                                                        out.show_inspector = true;
+                                                    }
                                                 }
 
                                                 ui.add_space(3.0);
 
                                                 // Pan slider (double-click resets to Center).
+                                                let pan_auto = track.pan_automation.is_active();
+                                                let pan_tip = if pan_auto {
+                                                    "Pan is automated (Read) — switch the track's Pan lane to Off to control it here"
+                                                } else {
+                                                    "Track pan · double-click to center"
+                                                };
+                                                let pan_val_tip = if pan_auto {
+                                                    "Pan is automated (Read) — drag or type L40, C, R25 for the fallback value"
+                                                } else {
+                                                    "Drag or type: L40, C, R25"
+                                                };
                                                 ui.horizontal(|ui| {
-                                                    let pan_resp = ui.add(
-                                                        egui::Slider::new(
-                                                            &mut track.pan,
-                                                            -1.0..=1.0,
+                                                    let pan_resp = ui
+                                                        .add(
+                                                            egui::Slider::new(
+                                                                &mut track.pan,
+                                                                -1.0..=1.0,
+                                                            )
+                                                            .show_value(false),
                                                         )
-                                                        .show_value(false),
-                                                    );
+                                                        .on_hover_text(pan_tip);
                                                     if pan_resp.double_clicked() {
                                                         track.pan = 0.0;
                                                         out.commands.push(Command::SetTrackPan {
@@ -289,7 +397,15 @@ impl MixerView {
                                                     let mut percent = track.pan * 100.0;
                                                     let pan_value = ui
                                                         .add(pan_drag_value(&mut percent))
-                                                        .on_hover_text("Drag or type: L40, C, R25");
+                                                        .on_hover_text(pan_val_tip);
+                                                    if pan_auto {
+                                                        ui.painter().rect_stroke(
+                                                            pan_value.rect,
+                                                            2.0,
+                                                            egui::Stroke::new(1.0, egui::Color32::from_rgb(120, 214, 255)),
+                                                            egui::StrokeKind::Outside,
+                                                        );
+                                                    }
                                                     if pan_value.changed() {
                                                         track.pan = (percent / 100.0).clamp(-1.0, 1.0);
                                                         out.commands.push(Command::SetTrackPan {
@@ -338,47 +454,43 @@ impl MixerView {
                                                             Button::new("M")
                                                                 .min_width(btn_w)
                                                                 .toggled(track.muted, role::MUTE, OnStyle::Solid)
-                                                                .tooltip("Mute"),
+                                                                .tooltip("Mute · Alt-click: unmute all"),
                                                         )
                                                         .clicked()
                                                     {
-                                                        track.muted = !track.muted;
-                                                        out.commands.push(Command::SetTrackMute {
-                                                            track_id: track.id,
-                                                            muted: track.muted,
-                                                        });
-                                                        out.discrete_edited = true;
+                                                        mute_request = Some((track.id, ui.input(|i| i.modifiers.alt)));
                                                     }
                                                     if ui
                                                         .add(
                                                             Button::new("S")
                                                                 .min_width(btn_w)
                                                                 .toggled(track.solo, role::SOLO, OnStyle::Solid)
-                                                                .tooltip("Solo"),
+                                                                .tooltip("Solo · Alt-click: solo only this track"),
                                                         )
                                                         .clicked()
                                                     {
-                                                        track.solo = !track.solo;
-                                                        out.commands.push(Command::SetTrackSolo {
-                                                            track_id: track.id,
-                                                            solo: track.solo,
-                                                        });
-                                                        out.discrete_edited = true;
+                                                        solo_request = Some((track.id, ui.input(|i| i.modifiers.alt)));
                                                     }
                                                 });
 
                                                 ui.add_space(4.0);
 
                                                 // Volume fader with 0 dB unity mark + Vertical stereo meter with peak hold & clip latch.
+                                                let vol_auto = track.volume_automation.is_active();
                                                 ui.horizontal(|ui| {
                                                     ui.add_space(6.0);
                                                     ui.style_mut().spacing.slider_width = fader_h;
                                                     let mut position = gain_to_fader(track.volume);
-                                                    let vol_resp = volume_slider(ui, &mut position, true);
+                                                    let mut vol_resp = volume_slider(ui, &mut position, true);
+                                                    if vol_auto {
+                                                        vol_resp = vol_resp.on_hover_text(
+                                                            "Volume is automated (Read) — switch the track's Volume lane to Off to control it here",
+                                                        );
+                                                    }
                                                     if vol_resp.changed() {
                                                         track.volume = fader_to_gain(position);
                                                     }
-                                                    paint_fader(ui, vol_resp.rect, position);
+                                                    paint_fader(ui, vol_resp.rect, position, vol_auto);
                                                     if vol_resp.double_clicked() {
                                                         track.volume = 1.0;
                                                         out.commands.push(
@@ -410,9 +522,22 @@ impl MixerView {
                                                 });
 
                                                 let mut db = gain_to_db(track.volume);
+                                                let db_tip = if vol_auto {
+                                                    "Volume is automated (Read) — drag or type a fallback dB level"
+                                                } else {
+                                                    "Drag or type a level in dB (\"-inf\" for silence)"
+                                                };
                                                 let db_value = ui
                                                     .add(db_drag_value(&mut db))
-                                                    .on_hover_text("Drag or type a level in dB (\"-inf\" for silence)");
+                                                    .on_hover_text(db_tip);
+                                                if vol_auto {
+                                                    ui.painter().rect_stroke(
+                                                        db_value.rect,
+                                                        2.0,
+                                                        egui::Stroke::new(1.0, egui::Color32::from_rgb(255, 196, 96)),
+                                                        egui::StrokeKind::Outside,
+                                                    );
+                                                }
                                                 if db_value.changed() {
                                                     track.volume = db_to_gain(db);
                                                     out.commands.push(Command::SetTrackVolume {
@@ -443,15 +568,14 @@ impl MixerView {
                                                         filter_changed = true;
                                                         out.discrete_edited = true;
                                                     }
-                                                    let cutoff_resp = ui.add_enabled(
-                                                        track.filter.enabled,
+                                                    let cutoff_resp = ui.add(
                                                         egui::Slider::new(
                                                             &mut track.filter.cutoff_hz,
                                                             40.0..=18_000.0,
                                                         )
                                                         .logarithmic(true)
-                                                        .fixed_decimals(0)
-                                                        .text("Hz"),
+                                                        .custom_formatter(|v, _| theme::format_unit(v, theme::Unit::Hertz))
+                                                        .custom_parser(|t| theme::parse_unit(t, theme::Unit::Hertz)),
                                                     );
                                                     filter_changed |= cutoff_resp.changed();
                                                     track_continuous_undo(
@@ -459,13 +583,13 @@ impl MixerView {
                                                         &mut out.gesture_active,
                                                         &mut out.discrete_edited,
                                                     );
-                                                    let res_resp = ui.add_enabled(
-                                                        track.filter.enabled,
+                                                    let res_resp = ui.add(
                                                         egui::Slider::new(
                                                             &mut track.filter.resonance,
                                                             0.0..=0.9,
                                                         )
-                                                        .fixed_decimals(2)
+                                                        .custom_formatter(|v, _| theme::format_unit(v, theme::Unit::Percent))
+                                                        .custom_parser(|t| theme::parse_unit(t, theme::Unit::Percent))
                                                         .text("Res"),
                                                     );
                                                     filter_changed |= res_resp.changed();
@@ -503,6 +627,59 @@ impl MixerView {
                                         *selected_track_id = Some(track.id);
                                     }
                                 }
+
+                                if project.tracks.len() < MAX_TRACKS {
+                                    let (rect, resp) = ui.allocate_exact_size(
+                                        egui::vec2(96.0, (strip_h - 18.0).max(190.0) + 12.0),
+                                        egui::Sense::click(),
+                                    );
+                                    resp.widget_info(|| {
+                                        egui::WidgetInfo::labeled(egui::Role::Button, true, "Add Track")
+                                    });
+                                    let resp = resp.on_hover_text(format!(
+                                        "Add a track ({})",
+                                        crate::clipboard::shortcut_text(ui.ctx(), egui::Key::T)
+                                    ));
+                                    let hovered = resp.hovered();
+                                    let painter = ui.painter();
+                                    if hovered {
+                                        painter.rect_filled(rect, 4.0, palette::BG2);
+                                    }
+                                    painter.rect_stroke(
+                                        rect,
+                                        4.0,
+                                        egui::Stroke::new(
+                                            1.0,
+                                            if hovered {
+                                                role::ACCENT.gamma_multiply(0.7)
+                                            } else {
+                                                egui::Color32::from_rgb(40, 46, 58)
+                                            },
+                                        ),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    let ink = if hovered { palette::TEXT } else { palette::TEXT_MUTED };
+                                    painter.text(
+                                        rect.center() - egui::vec2(0.0, 12.0),
+                                        egui::Align2::CENTER_CENTER,
+                                        "+",
+                                        egui::FontId::proportional(22.0),
+                                        ink,
+                                    );
+                                    painter.text(
+                                        rect.center() + egui::vec2(0.0, 10.0),
+                                        egui::Align2::CENTER_CENTER,
+                                        "Add Track",
+                                        egui::FontId::proportional(13.0),
+                                        ink,
+                                    );
+                                    if resp.clicked() {
+                                        let (id, cmd) = crate::append_track(project);
+                                        out.commands.push(cmd);
+                                        *selected_track_id = Some(id);
+                                        out.discrete_edited = true;
+                                    }
+                                }
                             });
                         });
                 },
@@ -510,6 +687,19 @@ impl MixerView {
 
             if let Some((track_id, armed)) = arm_request {
                 crate::set_track_armed(project, track_id, armed);
+            }
+            if let Some((track_id, alt)) = mute_request {
+                out.commands.extend(crate::click_mute(project, track_id, alt));
+                out.discrete_edited = true;
+            }
+            if let Some((track_id, alt)) = solo_request {
+                out.commands.extend(crate::click_solo(project, track_id, alt));
+                out.discrete_edited = true;
+            }
+            if let Some((track_id, to)) = move_request
+                && project.move_track(track_id, to)
+            {
+                out.discrete_edited = true;
             }
             if let Some(overhead) = measured_overhead {
                 let slot = &mut self.strip_overhead[usize::from(show_fx)];
@@ -563,7 +753,7 @@ impl MixerView {
                                     if mv_resp.changed() {
                                         project.master_volume = fader_to_gain(position);
                                     }
-                                    paint_fader(ui, mv_resp.rect, position);
+                                    paint_fader(ui, mv_resp.rect, position, false);
                                     if mv_resp.double_clicked() {
                                         project.master_volume = 1.0;
                                         out.commands.push(Command::SetMasterVolume(1.0));
@@ -618,14 +808,13 @@ impl MixerView {
                                         delay_changed = true;
                                         out.discrete_edited = true;
                                     }
-                                    let time_resp = ui.add_enabled(
-                                        project.master_delay.enabled,
+                                    let time_resp = ui.add(
                                         egui::Slider::new(
                                             &mut project.master_delay.time_ms,
                                             10.0..=1_500.0,
                                         )
-                                        .fixed_decimals(0)
-                                        .text("ms"),
+                                        .custom_formatter(|v, _| theme::format_unit(v / 1000.0, theme::Unit::Seconds))
+                                        .custom_parser(|t| theme::parse_unit(t, theme::Unit::Seconds).map(|s| s * 1000.0)),
                                     );
                                     delay_changed |= time_resp.changed();
                                     track_continuous_undo(
@@ -633,13 +822,13 @@ impl MixerView {
                                         &mut out.gesture_active,
                                         &mut out.discrete_edited,
                                     );
-                                    let fb_resp = ui.add_enabled(
-                                        project.master_delay.enabled,
+                                    let fb_resp = ui.add(
                                         egui::Slider::new(
                                             &mut project.master_delay.feedback,
                                             0.0..=0.9,
                                         )
-                                        .fixed_decimals(2)
+                                        .custom_formatter(|v, _| theme::format_unit(v, theme::Unit::Percent))
+                                        .custom_parser(|t| theme::parse_unit(t, theme::Unit::Percent))
                                         .text("Fb"),
                                     );
                                     delay_changed |= fb_resp.changed();
@@ -648,10 +837,10 @@ impl MixerView {
                                         &mut out.gesture_active,
                                         &mut out.discrete_edited,
                                     );
-                                    let mix_resp = ui.add_enabled(
-                                        project.master_delay.enabled,
+                                    let mix_resp = ui.add(
                                         egui::Slider::new(&mut project.master_delay.mix, 0.0..=1.0)
-                                            .fixed_decimals(2)
+                                            .custom_formatter(|v, _| theme::format_unit(v, theme::Unit::Percent))
+                                            .custom_parser(|t| theme::parse_unit(t, theme::Unit::Percent))
                                             .text("Mix"),
                                     );
                                     delay_changed |= mix_resp.changed();
@@ -689,7 +878,7 @@ pub(crate) fn volume_slider(
 }
 
 /// Decorate the native slider so pointer, keyboard and accessibility behavior stay in sync.
-fn paint_fader(ui: &egui::Ui, rect: egui::Rect, position: f32) {
+fn paint_fader(ui: &egui::Ui, rect: egui::Rect, position: f32, automated: bool) {
     let radius = rect.width() / 2.5;
     let end_inset = match ui.visuals().handle_shape {
         egui::style::HandleShape::Rect { aspect_ratio } => radius * aspect_ratio,
@@ -713,6 +902,14 @@ fn paint_fader(ui: &egui::Ui, rect: egui::Rect, position: f32) {
     let y = egui::lerp(travel, position);
     let cap = egui::Rect::from_center_size(egui::pos2(x, y), egui::vec2(22.0, end_inset * 2.0));
     painter.rect_filled(cap, 2.0, palette::TEXT_MUTED);
+    if automated {
+        painter.rect_stroke(
+            cap,
+            2.0,
+            egui::Stroke::new(1.5, egui::Color32::from_rgb(255, 196, 96)),
+            egui::StrokeKind::Outside,
+        );
+    }
     painter.line_segment(
         [
             egui::pos2(cap.left() + 2.0, y),
@@ -725,6 +922,9 @@ fn paint_fader(ui: &egui::Ui, rect: egui::Rect, position: f32) {
 fn draw_vertical_stereo_meter(ui: &mut egui::Ui, meter: &mut StereoMeterState, size: egui::Vec2) {
     let (full, resp) =
         ui.allocate_exact_size(size + egui::vec2(METER_SCALE_W, 0.0), egui::Sense::click());
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Meter, true, "Level meter (click to clear the clip light)")
+    });
     let rect = egui::Rect::from_min_size(full.min, size);
     if resp.clicked() && meter.clipped {
         meter.clipped = false;
@@ -815,7 +1015,7 @@ const MIN_DB: f32 = -60.0;
 /// Width reserved to the right of a meter for its dB scale.
 const METER_SCALE_W: f32 = 28.0;
 
-fn gain_to_db(gain: f32) -> f32 {
+pub(crate) fn gain_to_db(gain: f32) -> f32 {
     if gain <= db_to_gain(MIN_DB + 0.05) {
         MIN_DB
     } else {
@@ -823,7 +1023,7 @@ fn gain_to_db(gain: f32) -> f32 {
     }
 }
 
-fn db_to_gain(db: f32) -> f32 {
+pub(crate) fn db_to_gain(db: f32) -> f32 {
     if db <= MIN_DB {
         0.0
     } else {
@@ -853,7 +1053,7 @@ pub(crate) fn format_db(gain: f32) -> String {
     }
 }
 
-fn db_drag_value(db: &mut f32) -> egui::DragValue<'_> {
+pub(crate) fn db_drag_value(db: &mut f32) -> egui::DragValue<'_> {
     egui::DragValue::new(db)
         .range(MIN_DB..=MAX_DB)
         .speed(0.1)
@@ -876,7 +1076,7 @@ fn parse_db(text: &str) -> Option<f64> {
 }
 
 /// Pan as a percentage (`-100..=100`) shown as L / C / R.
-fn pan_drag_value(percent: &mut f32) -> egui::DragValue<'_> {
+pub(crate) fn pan_drag_value(percent: &mut f32) -> egui::DragValue<'_> {
     egui::DragValue::new(percent)
         .range(-100.0..=100.0)
         .speed(0.5)
@@ -923,7 +1123,7 @@ fn paint_meter_scale(ui: &egui::Ui, column: egui::Rect, meter_left: f32, x: f32)
     }
 }
 
-fn format_pan(pan: f32) -> String {
+pub(crate) fn format_pan(pan: f32) -> String {
     let pct = (pan.clamp(-1.0, 1.0) * 100.0).round() as i32;
     if pct.abs() <= 1 {
         "C".to_owned()
@@ -954,6 +1154,35 @@ const METER_ZONES: [(f32, egui::Color32); 3] = [
 /// Paints a level meter whose fill keeps fixed green / amber / red zones (below -12 dB,
 /// -12 to -3 dB, above -3 dB), so headroom reads at a glance. Unlit zones show faintly.
 /// `vertical` meters fill bottom-up, horizontal ones left to right.
+/// A compact plug-in slot on a strip: a small caption and the plug-in's name.
+fn plugin_slot(ui: &mut egui::Ui, width: f32, caption: &str, name: &str, empty: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 18.0), egui::Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{caption}: {name}")));
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        3.0,
+        if resp.hovered() { palette::BG3 } else { palette::BG0 },
+        egui::Stroke::new(1.0, egui::Color32::from_rgb(44, 50, 62)),
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        egui::pos2(rect.left() + 5.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        caption,
+        egui::FontId::proportional(9.0),
+        palette::TEXT_FAINT,
+    );
+    painter.with_clip_rect(rect.shrink2(egui::vec2(4.0, 0.0))).text(
+        egui::pos2(rect.left() + 34.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        name,
+        egui::FontId::proportional(11.0),
+        if empty { palette::TEXT_FAINT } else { palette::TEXT_MUTED },
+    );
+    resp
+}
+
 pub(crate) fn paint_zoned_level(
     painter: &egui::Painter,
     rect: egui::Rect,

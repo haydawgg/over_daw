@@ -386,6 +386,8 @@ impl AudioBufferCache {
                         end_tick: ac.start_tick.saturating_add(ac.length_ticks),
                         offset_secs: ac.offset_secs,
                         gain: ac.gain,
+                        fade_in_ticks: ac.fade_in_ticks,
+                        fade_out_ticks: ac.fade_out_ticks,
                         buffer: Arc::clone(buffer),
                     });
                     continue;
@@ -410,6 +412,8 @@ impl AudioBufferCache {
                             end_tick: ac.start_tick.saturating_add(ac.length_ticks),
                             offset_secs: ac.offset_secs,
                             gain: ac.gain,
+                            fade_in_ticks: ac.fade_in_ticks,
+                            fade_out_ticks: ac.fade_out_ticks,
                             buffer,
                         });
                     }

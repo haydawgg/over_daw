@@ -23,6 +23,8 @@ use crate::synth::{NoteSource, Synth};
 
 /// Maximum frames processed per internal DSP sub-block (pre-allocated scratch size).
 pub const MAX_BLOCK_FRAMES: usize = 8192;
+/// Render chunk while automation is active (about 5 ms at 48 kHz).
+const AUTOMATION_BLOCK_FRAMES: usize = 256;
 
 const RING_CAPACITY: usize = 512;
 const GARBAGE_OVERFLOW_SLOTS: usize = 16;
@@ -47,6 +49,9 @@ struct TrackChannel {
     track_compensation: CompensationDelay,
     volume: f32,
     pan: f32,
+    /// Automation overrides for `volume` / `pan` (set per render chunk).
+    auto_volume: Option<f32>,
+    auto_pan: Option<f32>,
     muted: bool,
     solo: bool,
     current_gain_l: f32,
@@ -77,6 +82,8 @@ impl TrackChannel {
             track_compensation: CompensationDelay::new(MAX_PLUGIN_LATENCY * 2),
             volume: 0.8,
             pan: 0.0,
+            auto_volume: None,
+            auto_pan: None,
             muted: false,
             solo: false,
             current_gain_l: 0.0,
@@ -102,6 +109,8 @@ impl TrackChannel {
         }
         self.volume = sanitize_volume(params.volume);
         self.pan = sanitize_pan(params.pan);
+        self.auto_volume = None;
+        self.auto_pan = None;
         self.muted = params.muted;
         self.solo = params.solo;
         let (gl, gr) = self.target_gains(any_solo);
@@ -117,7 +126,7 @@ impl TrackChannel {
         } else {
             0.0
         };
-        let pan_norm = (self.pan + 1.0) * 0.5;
+        let pan_norm = (self.auto_pan.unwrap_or(self.pan) + 1.0) * 0.5;
         let angle = pan_norm * FRAC_PI_2;
         let mut pan_l = angle.cos();
         let mut pan_r = angle.sin();
@@ -127,7 +136,7 @@ impl TrackChannel {
         if pan_r < 1e-6 {
             pan_r = 0.0;
         }
-        let g = self.volume * gate;
+        let g = self.auto_volume.unwrap_or(self.volume) * gate;
         (g * pan_l, g * pan_r)
     }
 }
@@ -222,6 +231,20 @@ impl TrackMixer {
         let any_solo = self.any_solo() || params.solo;
         if let Some(empty) = self.channels.iter_mut().find(|c| !c.in_use) {
             empty.activate(params, any_solo, immediate);
+        }
+    }
+
+    /// Points every channel at its automation value for `tick` (or back at its fader).
+    fn apply_automation(&mut self, lanes: &[daw_core::TrackAutomation], tick: u64) {
+        for slot in &mut self.channels {
+            slot.auto_volume = None;
+            slot.auto_pan = None;
+        }
+        for lane in lanes {
+            if let Some(slot) = self.find_slot_mut(lane.track_id) {
+                slot.auto_volume = daw_core::automation_value(&lane.volume, tick).map(sanitize_volume);
+                slot.auto_pan = daw_core::automation_value(&lane.pan, tick).map(sanitize_pan);
+            }
         }
     }
 
@@ -527,6 +550,9 @@ impl AudioEngine {
                 filter: track.filter,
             });
         }
+        // Start on the automated values so the first block doesn't fade from the faders.
+        let tick = engine.sequencer.playhead_tick();
+        engine.mixer.apply_automation(engine.sequencer.automation(), tick);
         engine.mixer.snap_all_gains();
 
         engine.publish_telemetry(0.0, 0.0);
@@ -629,6 +655,7 @@ impl AudioEngine {
         channels: usize,
         mut convert: impl FnMut(f32) -> T,
     ) {
+        let started_ns = monotonic_ns();
         self.flush_garbage_overflow();
         self.drain_commands();
         self.drain_clap_commands();
@@ -651,8 +678,16 @@ impl AudioEngine {
         let mut frame_offset = 0_usize;
         let mut remaining = total_frames;
 
+        // Automation is evaluated per chunk, so keep chunks short while any lane is active.
+        let chunk_limit = if self.sequencer.automation().is_empty() {
+            MAX_BLOCK_FRAMES
+        } else {
+            AUTOMATION_BLOCK_FRAMES
+        };
         while remaining > 0 {
-            let chunk_frames = remaining.min(MAX_BLOCK_FRAMES);
+            let chunk_frames = remaining.min(chunk_limit);
+            let tick = self.sequencer.playhead_tick();
+            self.mixer.apply_automation(self.sequencer.automation(), tick);
             self.scratch_left[..chunk_frames].fill(0.0);
             self.scratch_right[..chunk_frames].fill(0.0);
             self.mixer.metronome.begin_block(chunk_frames);
@@ -722,6 +757,9 @@ impl AudioEngine {
         }
 
         self.last_block_frames = u32::try_from(total_frames).unwrap_or(u32::MAX);
+        let budget_ns = total_frames as f64 * 1e9 / f64::from(self.sample_rate.max(1));
+        let used_ns = monotonic_ns().saturating_sub(started_ns) as f64;
+        self.telemetry.record_dsp_load((used_ns / budget_ns) as f32);
         self.publish_telemetry(peak_left, peak_right);
     }
 
@@ -1112,6 +1150,11 @@ fn compute_gain_smooth_coeff(sample_rate: u32) -> f32 {
     1.0 - (-1.0 / tau_samples).exp()
 }
 
+/// Equal-power fade gain for position `x` in `0..=1` across the fade.
+fn fade_curve(x: f32) -> f32 {
+    (x.clamp(0.0, 1.0) * std::f32::consts::FRAC_PI_2).sin()
+}
+
 fn render_track_audio_clips(
     schedule: &AudioClips,
     track_id: u64,
@@ -1159,6 +1202,8 @@ fn render_track_audio_clips(
         let ratio = buf_sr_f / f64::from(eng_sr);
         let offset_samples = clip.offset_secs.max(0.0) * buf_sr_f;
         let gain = clip.gain;
+        let fade_in = tick_to_sample(clip.fade_in_ticks, ctx.bpm, eng_sr).min(clip_len);
+        let fade_out = tick_to_sample(clip.fade_out_ticks, ctx.bpm, eng_sr).min(clip_len);
 
         let start_idx = (overlap_start - sub_start) as usize;
         let count = (overlap_end - overlap_start) as usize;
@@ -1213,6 +1258,13 @@ fn render_track_audio_clips(
                 }
             }
 
+            // User fades: equal-power curves from the clip edges.
+            if fade_in > 0 && from_start < fade_in {
+                env *= fade_curve(from_start as f32 / fade_in as f32);
+            }
+            if fade_out > 0 && before_end <= fade_out {
+                env *= fade_curve(before_end.saturating_sub(1) as f32 / fade_out as f32);
+            }
             let amp = gain * env.clamp(0.0, 1.0);
             out_l[i] += interp_l * amp;
             out_r[i] += interp_r * amp;
@@ -1548,6 +1600,39 @@ mod tests {
     }
 
     #[test]
+    fn volume_and_pan_automation_override_the_faders_while_in_read() {
+        use daw_core::{AutomationLane, AutomationPoint};
+        let render = |project: &Project| {
+            let (mut engine, mut channels) = AudioEngine::from_project(48_000, project);
+            channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+            let mut buffer = vec![0.0_f32; 2_048 * 2];
+            engine.render_interleaved_f32(&mut buffer, 2);
+            let peak = |offset: usize| buffer.iter().skip(offset).step_by(2).fold(0.0_f32, |a, &x| a.max(x.abs()));
+            (peak(0), peak(1))
+        };
+        let point = |value| AutomationPoint { tick: 0, value, curve: 0.0 };
+        let project = Project::demo_4bar();
+        let (left, right) = render(&project);
+        assert!(left > 0.01 && right > 0.01, "the demo plays: {left} {right}");
+
+        // Volume automated to silence.
+        let mut muted = project.clone();
+        muted.tracks[0].volume_automation = AutomationLane { enabled: true, points: vec![point(0.0)] };
+        let (left, right) = render(&muted);
+        assert!(left < 1e-4 && right < 1e-4, "automation silences the track: {left} {right}");
+
+        // The same lane switched Off leaves the fader in charge.
+        muted.tracks[0].volume_automation.enabled = false;
+        assert!(render(&muted).0 > 0.01);
+
+        // Pan automated hard left empties the right channel.
+        let mut panned = project.clone();
+        panned.tracks[0].pan_automation = AutomationLane { enabled: true, points: vec![point(-1.0)] };
+        let (left, right) = render(&panned);
+        assert!(left > 0.01 && right < 1e-4, "hard left: {left} {right}");
+    }
+
+    #[test]
     fn from_project_prevents_block0_solo_bleed_and_filter_transient() {
         // 1. Solo bleed check: Track 1 has a note at tick 0, Track 2 is soloed.
         // Block 0 must emit zero sound from Track 1 immediately at startup.
@@ -1763,6 +1848,50 @@ mod tests {
     }
 
     #[test]
+    fn audio_clip_fades_ramp_from_silence_with_an_equal_power_curve() {
+        use daw_core::{DecodedAudio, ScheduledAudioClip};
+        // Constant 0.5 DC source, 1 s at 48 kHz; clip is 1 s long @ 120 BPM (1_920 ticks).
+        let decoded = Arc::new(DecodedAudio {
+            sample_rate: 48_000,
+            left: vec![0.5; 48_000],
+            right: vec![0.5; 48_000],
+            peaks: vec![(0.0, 0.5); 8],
+        });
+        let schedule = AudioClips::Legacy(Box::new(AudioClipSchedule {
+            clips: vec![ScheduledAudioClip {
+                track_id: 7,
+                clip_id: 1,
+                start_tick: 0,
+                end_tick: 1_920,
+                offset_secs: 0.0,
+                gain: 1.0,
+                fade_in_ticks: 480,  // 0.25 s
+                fade_out_ticks: 480, // 0.25 s
+                buffer: decoded,
+            }],
+        }));
+        let frames = 48_000;
+        let (mut l, mut r) = (vec![0.0_f32; frames], vec![0.0_f32; frames]);
+        let ctx = AudioRenderContext {
+            start_sample: 0,
+            playing: true,
+            loop_start_sample: None,
+            loop_end_sample: None,
+            bpm: 120.0,
+            sample_rate: 48_000,
+        };
+        render_track_audio_clips(&schedule, 7, &mut l, &mut r, frames, ctx);
+        // Silent at the start, half-way up the curve is sin(pi/4) ~ 0.707, full in the middle.
+        assert!(l[0].abs() < 1e-3);
+        assert!((l[6_000] - 0.5 * fade_curve(0.5)).abs() < 0.01, "{}", l[6_000]);
+        assert!((l[24_000] - 0.5).abs() < 1e-3);
+        // The fade-out mirrors the fade-in and ends silent.
+        assert!((l[frames - 6_000] - l[6_000]).abs() < 0.01);
+        assert!(l[frames - 1].abs() < 1e-3);
+        assert_eq!(l, r);
+    }
+
+    #[test]
     fn audio_clip_pitch_resampling_and_swap_are_allocation_free() {
         use core::f32::consts::TAU;
         use daw_core::{DecodedAudio, LoopRegion, ScheduledAudioClip};
@@ -1800,6 +1929,8 @@ mod tests {
                 end_tick: 1_920, // 1.0 s @ 120 BPM
                 offset_secs: 0.0,
                 gain: 1.0,
+                fade_in_ticks: 0,
+                fade_out_ticks: 0,
                 buffer: Arc::clone(&decoded),
             }],
         };
@@ -1811,6 +1942,8 @@ mod tests {
                 end_tick: 3_840,
                 offset_secs: 0.0,
                 gain: 0.9,
+                fade_in_ticks: 0,
+                fade_out_ticks: 0,
                 buffer: Arc::clone(&decoded),
             }],
         });
@@ -2103,6 +2236,8 @@ mod tests {
                     end_tick: 960,
                     offset_secs: 0.0,
                     gain: 1.0,
+                    fade_in_ticks: 0,
+                    fade_out_ticks: 0,
                     buffer: Arc::clone(&buffer),
                 })
                 .collect(),
