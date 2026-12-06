@@ -2,7 +2,10 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use daw_core::file_io::{paths_refer_to_same_file, write_atomically};
-use daw_core::{Project, export_project_to_midi_bytes, import_midi_file};
+use daw_core::{
+    Project, export_project_to_midi_bytes, import_midi_file, tick_to_musical_position,
+    tick_to_sample,
+};
 use daw_engine::{
     AudioBufferCache, ExportConfig, ExportError, ExportOptions, ExportRange, ExportSummary,
     WavFormat, export_project_to_wav_with_options,
@@ -10,7 +13,7 @@ use daw_engine::{
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 
-use crate::{DawApp, blank_project, first_selected_clip};
+use crate::{DawApp, empty_project, first_selected_clip};
 
 const AUDIO_EXTENSIONS: &[&str] = &["wav", "flac", "mp3", "ogg"];
 
@@ -28,6 +31,7 @@ pub(crate) enum FilePicker {
 #[derive(Debug)]
 pub(crate) enum ProjectAction {
     New,
+    Demo,
     Open(PathBuf),
     Close,
 }
@@ -39,8 +43,22 @@ pub(crate) struct FileWorkflow {
     pub closing: bool,
     pub export: ExportDialog,
     pub recovery: Option<Recovery>,
+    pub show_missing_media: bool,
     last_directory: Option<PathBuf>,
     action_error: Option<String>,
+}
+
+impl FileWorkflow {
+    pub fn blocks_editor_keys(&self) -> bool {
+        self.pending_action.is_some()
+            || self.picker.is_some()
+            || self.export.open
+            || self.show_missing_media
+            || self
+                .recovery
+                .as_ref()
+                .is_some_and(|recovery| recovery.previous.is_some())
+    }
 }
 
 #[derive(Default)]
@@ -131,8 +149,12 @@ impl DawApp {
     fn apply_project_action(&mut self, action: ProjectAction, ui_time: f64) {
         match action {
             ProjectAction::New => {
-                self.replace_project(blank_project(), None, false, ui_time);
+                self.replace_project(empty_project(), None, false, ui_time);
                 self.set_status("Created new project", false, ui_time);
+            }
+            ProjectAction::Demo => {
+                self.replace_project(Project::demo_4bar(), None, false, ui_time);
+                self.set_status("Opened the OverDAW demo", false, ui_time);
             }
             ProjectAction::Open(path) => match Project::load_from_file(&path) {
                 Ok(mut project) => {
@@ -165,6 +187,12 @@ impl DawApp {
         self.saved_project = (!dirty).then(|| self.project.clone());
         self.is_dirty = dirty;
         self.audio_cache = AudioBufferCache::default();
+        self.record_session = None;
+        self.clap_editor_slot = None;
+        self.files.show_missing_media = false;
+        if !self.files.export.is_running() {
+            self.files.export = ExportDialog::default();
+        }
         self.media_loader.reset();
         self.selected_track_id = self.project.tracks.first().map(|track| track.id);
         self.selected_clip = first_selected_clip(&self.project, self.selected_track_id);
@@ -288,9 +316,17 @@ impl DawApp {
             self.request_project_action(ProjectAction::Open(path.clone()), ui_time);
             return;
         }
+        if paths.is_empty() {
+            return;
+        }
+        let target = self.timeline.file_drop_target;
         for path in paths {
             if extension_is(&path, AUDIO_EXTENSIONS) {
-                self.import_audio(path, ui_time);
+                if let Some((track, tick)) = target {
+                    self.import_audio_at(path, track, tick);
+                } else {
+                    self.import_audio(path, ui_time);
+                }
             } else if extension_is(&path, &["mid", "midi"]) {
                 self.import_midi(&path, ui_time);
             } else {
@@ -310,6 +346,7 @@ impl DawApp {
         ui_time: f64,
     ) {
         self.draw_export_dialog(ctx);
+        self.draw_missing_media(ctx);
         self.draw_project_guard(ctx, ui_time);
         self.draw_recovery_dialog(ctx, ui_time);
         self.run_file_picker(frame, ui_time);
@@ -530,6 +567,7 @@ impl DawApp {
         }
         let mut open = export.open;
         let mut start = None;
+        let mut show_folder = false;
         let running = export.is_running();
         egui::Window::new("Export WAV")
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
@@ -549,7 +587,12 @@ impl DawApp {
                             .and_then(|path| path.file_name())
                             .and_then(|name| name.to_str())
                             .unwrap_or("No destination selected");
-                        ui.label(name);
+                        ui.add(egui::Label::new(name).truncate()).on_hover_text(
+                            export
+                                .destination
+                                .as_deref()
+                                .map_or_else(String::new, |path| path.display().to_string()),
+                        );
                     });
                     ui.horizontal(|ui| {
                         ui.label("Sample rate");
@@ -573,7 +616,7 @@ impl DawApp {
                     });
                     ui.horizontal(|ui| {
                         ui.label("Range");
-                        for range in [ExportRange::LoopRegion, ExportRange::FullSong] {
+                        for range in [ExportRange::FullSong, ExportRange::LoopRegion] {
                             settings_changed |= ui
                                 .selectable_value(&mut export.config.range, range, range.label())
                                 .changed();
@@ -585,6 +628,17 @@ impl DawApp {
                                 .text("Tail (s)"),
                         )
                         .changed();
+                    let (start_tick, end_tick) = export.config.range.bounds(&self.project);
+                    let transport = &self.project.transport;
+                    let rate = export.config.sample_rate;
+                    let frames = tick_to_sample(end_tick, transport.bpm, rate)
+                        .saturating_sub(tick_to_sample(start_tick, transport.bpm, rate));
+                    ui.label(format!(
+                        "{} to {} · {:.2} s including tail",
+                        tick_to_musical_position(start_tick, transport.time_signature),
+                        tick_to_musical_position(end_tick, transport.time_signature),
+                        frames as f64 / f64::from(rate) + f64::from(export.config.tail_secs)
+                    ));
                     if ui
                         .add_enabled(
                             export.destination.is_some(),
@@ -606,17 +660,27 @@ impl DawApp {
                     }
                     ExportState::Finished(Ok(summary)) => {
                         ui.label(format!("Exported {:.2} s", summary.duration_secs));
+                        if let Some(path) = &export.destination {
+                            ui.label(path.display().to_string());
+                            show_folder = ui.button("Open Folder").clicked();
+                        }
                     }
                     ExportState::Finished(Err(ExportError::MissingMedia(paths))) => {
                         ui.colored_label(
                             ui.visuals().error_fg_color,
-                            "Locate missing audio in the clip inspector",
+                            "Some source audio is missing",
                         );
                         egui::ScrollArea::vertical()
                             .max_height(160.0)
                             .show(ui, |ui| {
                                 for path in paths {
-                                    ui.label(path);
+                                    ui.horizontal_wrapped(|ui| {
+                                        if ui.button("Locate File…").clicked() {
+                                            self.files.picker =
+                                                Some(FilePicker::RelinkAudio(PathBuf::from(path)));
+                                        }
+                                        ui.label(media_name(Path::new(path))).on_hover_text(path);
+                                    });
                                 }
                             });
                         if ui.button("Export With Missing Audio Silenced").clicked() {
@@ -629,9 +693,57 @@ impl DawApp {
                 }
             });
         export.open = open;
+        if show_folder
+            && let Some(folder) = export.destination.as_deref().and_then(Path::parent)
+            && let Err(err) = open_folder(folder)
+        {
+            self.set_status(
+                format!("Could not open export folder: {err}"),
+                true,
+                ctx.input(|input| input.time),
+            );
+        }
         if let Some(allow_missing_media) = start {
             self.start_wav_export(allow_missing_media, ctx.clone());
         }
+    }
+
+    fn draw_missing_media(&mut self, ctx: &egui::Context) {
+        if !self.files.show_missing_media {
+            return;
+        }
+        let mut paths = self
+            .project
+            .tracks
+            .iter()
+            .flat_map(|track| &track.audio_clips)
+            .map(|clip| PathBuf::from(&clip.file_path))
+            .filter(|path| self.audio_cache.cached_failure(path).is_some())
+            .collect::<Vec<_>>();
+        paths.sort_unstable();
+        paths.dedup();
+        egui::Window::new("Missing Media")
+            .open(&mut self.files.show_missing_media)
+            .default_width(400.0)
+            .collapsible(false)
+            .show(ctx, |ui| {
+                if paths.is_empty() {
+                    ui.label("No missing media found.");
+                }
+                egui::ScrollArea::vertical()
+                    .max_height(300.0)
+                    .show(ui, |ui| {
+                        for path in paths {
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.button("Locate File…").clicked() {
+                                    self.files.picker = Some(FilePicker::RelinkAudio(path.clone()));
+                                }
+                                ui.label(media_name(&path))
+                                    .on_hover_text(path.display().to_string());
+                            });
+                        }
+                    });
+            });
     }
 
     fn start_wav_export(&mut self, allow_missing_media: bool, ctx: egui::Context) {
@@ -657,6 +769,26 @@ impl DawApp {
             ctx.request_repaint();
         });
     }
+}
+
+pub(crate) fn media_name(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn open_folder(path: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "windows")]
+    let command = "explorer.exe";
+    #[cfg(target_os = "macos")]
+    let command = "open";
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let command = "xdg-open";
+    std::process::Command::new(command)
+        .arg(path)
+        .spawn()
+        .map(|_| ())
 }
 
 fn extension_is(path: &Path, extensions: &[&str]) -> bool {

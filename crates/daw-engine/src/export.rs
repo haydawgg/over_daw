@@ -36,8 +36,8 @@ impl WavFormat {
 /// Song span rendered during offline WAV export.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ExportRange {
-    #[default]
     LoopRegion,
+    #[default]
     FullSong,
 }
 
@@ -48,6 +48,37 @@ impl ExportRange {
         match self {
             Self::LoopRegion => "Loop Region",
             Self::FullSong => "Full Song",
+        }
+    }
+
+    /// Returns the exact musical bounds used for rendering, excluding the tail.
+    pub fn bounds(self, project: &Project) -> (u64, u64) {
+        match self {
+            Self::LoopRegion => {
+                let region = project.transport.loop_region;
+                (region.start_tick, region.end_tick)
+            }
+            Self::FullSong => {
+                let end = project
+                    .tracks
+                    .iter()
+                    .flat_map(|track| {
+                        track
+                            .clips
+                            .iter()
+                            .map(|clip| clip.start_tick.saturating_add(clip.length_ticks))
+                            .chain(
+                                track
+                                    .audio_clips
+                                    .iter()
+                                    .map(|clip| clip.start_tick.saturating_add(clip.length_ticks)),
+                            )
+                    })
+                    .max()
+                    .filter(|&tick| tick > 0)
+                    .unwrap_or(project.transport.loop_region.end_tick);
+                (0, end)
+            }
         }
     }
 }
@@ -66,7 +97,7 @@ impl Default for ExportConfig {
         Self {
             sample_rate: 48_000,
             format: WavFormat::Pcm16,
-            range: ExportRange::LoopRegion,
+            range: ExportRange::default(),
             tail_secs: 1.5,
         }
     }
@@ -185,35 +216,7 @@ pub fn export_project_to_wav_with_options(
     let sample_rate = config.sample_rate.clamp(8_000, 192_000);
     let bpm = project.transport.bpm;
 
-    let (start_tick, end_tick) = match config.range {
-        ExportRange::LoopRegion => {
-            let lr = project.transport.loop_region;
-            (lr.start_tick, lr.end_tick)
-        }
-        ExportRange::FullSong => {
-            let max_midi_end = project
-                .tracks
-                .iter()
-                .flat_map(|t| t.clips.iter())
-                .map(|c| c.start_tick.saturating_add(c.length_ticks))
-                .max()
-                .unwrap_or(0);
-            let max_audio_end = project
-                .tracks
-                .iter()
-                .flat_map(|t| t.audio_clips.iter())
-                .map(|c| c.start_tick.saturating_add(c.length_ticks))
-                .max()
-                .unwrap_or(0);
-            let max_clip_end = max_midi_end.max(max_audio_end);
-            let end = if max_clip_end > 0 {
-                max_clip_end
-            } else {
-                project.transport.loop_region.end_tick
-            };
-            (0, end)
-        }
-    };
+    let (start_tick, end_tick) = config.range.bounds(project);
 
     if end_tick <= start_tick {
         return Err(ExportError::EmptyRange);
@@ -771,6 +774,37 @@ mod tests {
         assert!(samples.iter().any(|&s| s.abs() > 0.1));
 
         let _ = std::fs::remove_file(&src_path);
+        let _ = std::fs::remove_file(&export_path);
+    }
+
+    #[test]
+    fn default_export_renders_full_nine_bar_song_when_loop_is_off() {
+        let mut project = Project::demo_4bar();
+        let t1 = project.tracks[0].id;
+        let bar = project.transport.time_signature.ticks_per_bar();
+        project.transport.loop_region.enabled = false;
+        project.transport.loop_region.start_tick = 0;
+        project.transport.loop_region.end_tick = 4 * bar;
+        let outro = project.add_clip(t1, "Outro", 8 * bar, bar).unwrap();
+        project.add_note(t1, outro, 67, 110, 0, bar / 2).unwrap();
+
+        let cfg = ExportConfig::default();
+        assert_eq!(cfg.range, ExportRange::FullSong);
+        assert_eq!(cfg.range.bounds(&project), (0, 9 * bar));
+
+        let export_path = std::env::temp_dir().join("overdaw_test_9bar_default_export.wav");
+        let summary = export_project_to_wav(
+            &project,
+            &export_path,
+            ExportConfig {
+                tail_secs: 0.25,
+                ..cfg
+            },
+        )
+        .unwrap();
+        // 9 bars @ 120 BPM (2.0 s per bar) = 18.0 s + 0.25 s tail = 18.25 s.
+        let expected_frames = (18.25 * f64::from(cfg.sample_rate)).round() as u64;
+        assert_eq!(summary.frames_written, expected_frames);
         let _ = std::fs::remove_file(&export_path);
     }
 }

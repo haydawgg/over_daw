@@ -120,6 +120,10 @@ impl DawApp {
                 .snap
                 .ticks(self.project.transport.time_signature),
         );
+        self.import_audio_at(path, track_id, tick);
+    }
+
+    pub(crate) fn import_audio_at(&mut self, path: PathBuf, track_id: u64, tick: u64) {
         self.media_loader
             .request(path, MediaUse::Import { track_id, tick });
     }

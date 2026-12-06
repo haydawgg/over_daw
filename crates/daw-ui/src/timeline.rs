@@ -23,29 +23,27 @@ pub struct TimelineOutput {
     pub deleted_track_id: Option<u64>,
     pub gesture_active: bool,
     pub discrete_edited: bool,
+    pub open_clip_editor: bool,
+    pub relink_path: Option<std::path::PathBuf>,
+    pub loop_changed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TimelineDrag {
     None,
     ScrubbingRuler,
-    MovingClip {
+    LoopEdge {
+        start: bool,
+    },
+    Moving {
         track_id: u64,
-        clip_id: u64,
+        clip: SelectedClip,
         grab_offset_ticks: i64,
     },
-    ResizingClip {
+    Trimming {
         track_id: u64,
-        clip_id: u64,
-    },
-    MovingAudioClip {
-        track_id: u64,
-        clip_id: u64,
-        grab_offset_ticks: i64,
-    },
-    ResizingAudioClip {
-        track_id: u64,
-        clip_id: u64,
+        clip: SelectedClip,
+        start: bool,
     },
 }
 
@@ -56,6 +54,10 @@ pub struct TimelineView {
     drag: TimelineDrag,
     last_ruler_seek: Option<u64>,
     menu_clip: Option<(u64, SelectedClip)>,
+    pub(crate) file_drop_target: Option<(u64, u64)>,
+    pub(crate) viewport_ticks: Option<(u64, u64)>,
+    pub(crate) follow_playhead: bool,
+    pending_scroll_tick: Option<u64>,
 }
 
 impl Default for TimelineView {
@@ -66,6 +68,10 @@ impl Default for TimelineView {
             drag: TimelineDrag::None,
             last_ruler_seek: None,
             menu_clip: None,
+            file_drop_target: None,
+            viewport_ticks: None,
+            follow_playhead: false,
+            pending_scroll_tick: None,
         }
     }
 }
@@ -83,6 +89,7 @@ impl TimelineView {
         editor_focus: &mut EditorFocus,
         playhead_tick: u64,
         total_display_bars: u32,
+        recording_preview: Option<(u64, u64, u64)>,
     ) -> TimelineOutput {
         let mut out = TimelineOutput::default();
         let sig = project.transport.time_signature;
@@ -90,10 +97,12 @@ impl TimelineView {
         let ticks_per_bar = sig.ticks_per_bar().max(1);
         let snap_step = self.snap.ticks(sig);
 
-        if !ui.input(|i| i.pointer.primary_down()) {
+        let release = ui.input(|input| input.pointer.primary_released());
+        if !release && !ui.input(|i| i.pointer.primary_down()) {
             self.drag = TimelineDrag::None;
             self.last_ruler_seek = None;
         }
+        self.file_drop_target = None;
 
         // Toolbar row.
         let view_width = ui.available_width();
@@ -167,15 +176,33 @@ impl TimelineView {
                 });
             ui.menu_button("Zoom", |ui| {
                 ui.add(
-                    egui::Slider::new(&mut self.pixels_per_beat, 0.5..=160.0)
+                    egui::Slider::new(&mut self.pixels_per_beat, 0.01..=160.0)
                         .logarithmic(true)
                         .text("Time"),
                 );
                 if ui.button("Fit Arrangement").clicked() {
                     let beats = total_display_bars.max(1) as f32 * f32::from(sig.numerator.max(1));
                     let gutter = (view_width * 0.22).clamp(128.0, 190.0);
-                    self.pixels_per_beat = ((view_width - gutter - 6.0) / beats).clamp(0.5, 160.0);
+                    self.pixels_per_beat = ((view_width - gutter - 6.0) / beats).clamp(0.01, 160.0);
+                    self.pending_scroll_tick = Some(0);
                     ui.close();
+                }
+            });
+            ui.checkbox(&mut self.follow_playhead, "Follow");
+            ui.menu_button("Clip", |ui| {
+                if let (Some(track), Some(clip)) = (*selected_track_id, *selected_clip) {
+                    clip_menu(
+                        ui,
+                        project,
+                        audio_cache,
+                        track,
+                        clip,
+                        playhead_tick,
+                        selected_clip,
+                        &mut out,
+                    );
+                } else {
+                    ui.label("Select a clip to edit it.");
                 }
             });
         });
@@ -230,6 +257,21 @@ impl TimelineView {
 
         // 2. Vertically scrollable Track Gutter + Horizontally scrollable Track Lanes.
         let mut h_scroll_x = 0.0_f32;
+        let mut clip_has_focus = false;
+        let mut lane_rects = Vec::with_capacity(project.tracks.len());
+        let mut horizontal_scroll = egui::ScrollArea::horizontal()
+            .id_salt("timeline_horizontal_scroll")
+            .auto_shrink([false, false]);
+        if let Some(tick) = self.pending_scroll_tick.take().or_else(|| {
+            let (start, end) = self.viewport_ticks?;
+            (self.follow_playhead
+                && project.transport.playing
+                && (playhead_tick < start || playhead_tick >= end))
+                .then_some(playhead_tick)
+        }) {
+            horizontal_scroll =
+                horizontal_scroll.horizontal_scroll_offset(tick as f32 * px_per_tick);
+        }
         egui::ScrollArea::vertical()
             .id_salt("timeline_vertical_scroll")
             .auto_shrink([false, false])
@@ -245,6 +287,9 @@ impl TimelineView {
                             let track_name = project.tracks[idx].name.clone();
                             let muted = project.tracks[idx].muted;
                             let solo = project.tracks[idx].solo;
+                            let armed = project.tracks[idx].armed;
+                            let monitor = project.tracks[idx].monitor_input;
+                            let accent = crate::track_accent_color(track_id);
                             let is_selected = *selected_track_id == Some(track_id);
 
                             let (row_rect, row_resp) = ui.allocate_exact_size(
@@ -282,13 +327,21 @@ impl TimelineView {
                                 egui::Color32::from_rgb(28, 33, 42)
                             };
                             ui.painter().rect_filled(row_rect, 2.0, bg);
+                            ui.painter().rect_filled(
+                                egui::Rect::from_min_max(
+                                    row_rect.min,
+                                    egui::pos2(row_rect.left() + 4.0, row_rect.bottom()),
+                                ),
+                                1.0,
+                                accent,
+                            );
                             ui.painter().rect_stroke(
                                 row_rect,
                                 2.0,
                                 egui::Stroke::new(
                                     1.0,
                                     if is_selected {
-                                        egui::Color32::from_rgb(90, 150, 210)
+                                        accent
                                     } else {
                                         egui::Color32::from_rgb(44, 50, 62)
                                     },
@@ -297,627 +350,806 @@ impl TimelineView {
                             );
 
                             let track_count = project.tracks.len();
-                            let mut child = ui.new_child(
-                                egui::UiBuilder::new()
-                                    .max_rect(row_rect.shrink2(egui::vec2(8.0, 6.0))),
+                            let inner_rect = egui::Rect::from_min_max(
+                                egui::pos2(row_rect.left() + 8.0, row_rect.top() + 4.0),
+                                egui::pos2(row_rect.right() - 4.0, row_rect.bottom() - 4.0),
                             );
-                            child.horizontal(|ui| {
-                                ui.vertical(|ui| {
-                                    ui.set_width((gutter_width - 86.0).max(42.0));
+                            let mut child =
+                                ui.new_child(egui::UiBuilder::new().max_rect(inner_rect));
+                            child.vertical(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(3.0, 2.0);
+                                ui.horizontal(|ui| {
                                     ui.add(
                                         egui::Label::new(
-                                            egui::RichText::new(track_name)
+                                            egui::RichText::new(&track_name)
                                                 .strong()
                                                 .color(egui::Color32::from_rgb(224, 232, 242)),
                                         )
                                         .truncate(),
                                     );
-                                    let clip_cnt = project.tracks[idx].clips.len()
-                                        + project.tracks[idx].audio_clips.len();
-                                    ui.label(
-                                        egui::RichText::new(format!("{clip_cnt} clip(s)"))
-                                            .small()
-                                            .color(egui::Color32::from_rgb(138, 150, 168)),
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            let del_btn = egui::Button::new(
+                                                egui::RichText::new("×")
+                                                    .small()
+                                                    .strong()
+                                                    .color(egui::Color32::from_rgb(235, 160, 160)),
+                                            )
+                                            .fill(egui::Color32::from_rgb(56, 38, 42));
+                                            if ui
+                                                .add_enabled(track_count > 1, del_btn)
+                                                .on_hover_text("Delete Track")
+                                                .on_disabled_hover_text(
+                                                    "Cannot delete the last track",
+                                                )
+                                                .clicked()
+                                            {
+                                                *editor_focus = EditorFocus::Timeline;
+                                                out.deleted_track_id = Some(track_id);
+                                            }
+                                        },
                                     );
                                 });
-
-                                let m_btn = egui::Button::new(
-                                    egui::RichText::new("M").small().strong().color(if muted {
-                                        egui::Color32::from_rgb(20, 22, 26)
+                                ui.horizontal(|ui| {
+                                    let r_btn = egui::Button::new(
+                                        egui::RichText::new("R").small().strong().color(if armed {
+                                            egui::Color32::WHITE
+                                        } else {
+                                            egui::Color32::LIGHT_GRAY
+                                        }),
+                                    )
+                                    .fill(if armed {
+                                        egui::Color32::from_rgb(210, 56, 56)
                                     } else {
-                                        egui::Color32::LIGHT_GRAY
-                                    }),
-                                )
-                                .fill(if muted {
-                                    egui::Color32::from_rgb(235, 110, 90)
-                                } else {
-                                    egui::Color32::from_rgb(46, 52, 64)
-                                });
-                                if ui
-                                    .add_sized([20.0, 22.0], m_btn)
-                                    .on_hover_text("Mute Track")
-                                    .clicked()
-                                {
-                                    project.tracks[idx].muted = !muted;
-                                    out.commands.push(Command::SetTrackMute {
-                                        track_id,
-                                        muted: project.tracks[idx].muted,
+                                        egui::Color32::from_rgb(46, 52, 64)
                                     });
-                                    out.discrete_edited = true;
-                                }
+                                    if ui
+                                        .add_sized([20.0, 18.0], r_btn)
+                                        .on_hover_text("Arm Track for MIDI Recording")
+                                        .clicked()
+                                    {
+                                        let next_armed = !armed;
+                                        let shift = ui.input(|i| i.modifiers.shift);
+                                        if next_armed && !shift {
+                                            for t in &mut project.tracks {
+                                                t.armed = false;
+                                            }
+                                        }
+                                        project.tracks[idx].armed = next_armed;
+                                        out.discrete_edited = true;
+                                    }
 
-                                let s_btn = egui::Button::new(
-                                    egui::RichText::new("S").small().strong().color(if solo {
-                                        egui::Color32::from_rgb(20, 22, 26)
+                                    let mon_btn = egui::Button::new(
+                                        egui::RichText::new("In").small().strong().color(
+                                            if monitor {
+                                                egui::Color32::from_rgb(20, 24, 28)
+                                            } else {
+                                                egui::Color32::LIGHT_GRAY
+                                            },
+                                        ),
+                                    )
+                                    .fill(if monitor {
+                                        egui::Color32::from_rgb(96, 206, 178)
                                     } else {
-                                        egui::Color32::LIGHT_GRAY
-                                    }),
-                                )
-                                .fill(if solo {
-                                    egui::Color32::from_rgb(250, 198, 76)
-                                } else {
-                                    egui::Color32::from_rgb(46, 52, 64)
-                                });
-                                if ui
-                                    .add_sized([20.0, 22.0], s_btn)
-                                    .on_hover_text("Solo Track")
-                                    .clicked()
-                                {
-                                    project.tracks[idx].solo = !solo;
-                                    out.commands.push(Command::SetTrackSolo {
-                                        track_id,
-                                        solo: project.tracks[idx].solo,
+                                        egui::Color32::from_rgb(46, 52, 64)
                                     });
-                                    out.discrete_edited = true;
-                                }
+                                    if ui
+                                        .add_sized([22.0, 18.0], mon_btn)
+                                        .on_hover_text("Input Monitoring (audition live MIDI)")
+                                        .clicked()
+                                    {
+                                        project.tracks[idx].monitor_input = !monitor;
+                                        out.discrete_edited = true;
+                                    }
 
-                                let del_btn = egui::Button::new(
-                                    egui::RichText::new("×")
-                                        .small()
-                                        .strong()
-                                        .color(egui::Color32::from_rgb(235, 160, 160)),
-                                )
-                                .fill(egui::Color32::from_rgb(56, 38, 42));
-                                if ui
-                                    .add_enabled(track_count > 1, del_btn)
-                                    .on_hover_text("Delete Track")
-                                    .on_disabled_hover_text("Cannot delete the last track")
-                                    .clicked()
-                                {
-                                    *editor_focus = EditorFocus::Timeline;
-                                    out.deleted_track_id = Some(track_id);
-                                }
+                                    let m_btn = egui::Button::new(
+                                        egui::RichText::new("M").small().strong().color(if muted {
+                                            egui::Color32::from_rgb(20, 22, 26)
+                                        } else {
+                                            egui::Color32::LIGHT_GRAY
+                                        }),
+                                    )
+                                    .fill(if muted {
+                                        egui::Color32::from_rgb(235, 110, 90)
+                                    } else {
+                                        egui::Color32::from_rgb(46, 52, 64)
+                                    });
+                                    if ui
+                                        .add_sized([20.0, 18.0], m_btn)
+                                        .on_hover_text("Mute Track")
+                                        .clicked()
+                                    {
+                                        project.tracks[idx].muted = !muted;
+                                        out.commands.push(Command::SetTrackMute {
+                                            track_id,
+                                            muted: project.tracks[idx].muted,
+                                        });
+                                        out.discrete_edited = true;
+                                    }
+
+                                    let s_btn = egui::Button::new(
+                                        egui::RichText::new("S").small().strong().color(if solo {
+                                            egui::Color32::from_rgb(20, 22, 26)
+                                        } else {
+                                            egui::Color32::LIGHT_GRAY
+                                        }),
+                                    )
+                                    .fill(if solo {
+                                        egui::Color32::from_rgb(250, 198, 76)
+                                    } else {
+                                        egui::Color32::from_rgb(46, 52, 64)
+                                    });
+                                    if ui
+                                        .add_sized([20.0, 18.0], s_btn)
+                                        .on_hover_text("Solo Track")
+                                        .clicked()
+                                    {
+                                        project.tracks[idx].solo = !solo;
+                                        out.commands.push(Command::SetTrackSolo {
+                                            track_id,
+                                            solo: project.tracks[idx].solo,
+                                        });
+                                        out.discrete_edited = true;
+                                    }
+                                });
                             });
                         }
                     });
 
                     // Right Horizontally Scrollable Track Lanes.
-                    let h_out = egui::ScrollArea::horizontal()
-                        .id_salt("timeline_horizontal_scroll")
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 0.0;
+                    let h_out = horizontal_scroll.show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
 
-                                let mut lanes_top = None;
-                                let mut lanes_bottom = 0.0_f32;
-                                let mut lanes_left = 0.0_f32;
-                                let mut lanes_right = 0.0_f32;
+                            let mut lanes_top = None;
+                            let mut lanes_bottom = 0.0_f32;
+                            let mut lanes_left = 0.0_f32;
+                            let mut lanes_right = 0.0_f32;
 
-                                for track_idx in 0..project.tracks.len() {
-                                    let track_id = project.tracks[track_idx].id;
-                                    let is_track_selected = *selected_track_id == Some(track_id);
-                                    let track_muted = project.tracks[track_idx].muted;
+                            for track_idx in 0..project.tracks.len() {
+                                let track_id = project.tracks[track_idx].id;
+                                let is_track_selected = *selected_track_id == Some(track_id);
+                                let track_muted = project.tracks[track_idx].muted;
 
-                                    let (lane_rect, lane_resp) = ui.allocate_exact_size(
-                                        egui::vec2(canvas_width, lane_height),
-                                        egui::Sense::click_and_drag(),
-                                    );
-                                    if lanes_top.is_none() {
-                                        lanes_top = Some(lane_rect.top());
-                                        lanes_left = lane_rect.left();
-                                        lanes_right = lane_rect.right();
-                                    }
-                                    lanes_bottom = lane_rect.bottom();
+                                let (lane_rect, lane_resp) = ui.allocate_exact_size(
+                                    egui::vec2(canvas_width, lane_height),
+                                    egui::Sense::click_and_drag(),
+                                );
+                                if lanes_top.is_none() {
+                                    lanes_top = Some(lane_rect.top());
+                                    lanes_left = lane_rect.left();
+                                    lanes_right = lane_rect.right();
+                                }
+                                lanes_bottom = lane_rect.bottom();
+                                lane_rects.push((
+                                    track_id,
+                                    lane_rect,
+                                    lane_rect.intersect(ui.clip_rect()),
+                                ));
 
-                                    // Hover cursor over MIDI & audio clip bodies / resize edges.
-                                    let hovered_clip = lane_resp.hover_pos().and_then(|pos| {
-                                        find_any_clip_hit(
-                                            &project.tracks[track_idx],
-                                            lane_rect,
-                                            px_per_tick,
-                                            pos,
-                                        )
+                                // Hover cursor over MIDI & audio clip bodies / resize edges.
+                                let hovered_clip = lane_resp.hover_pos().and_then(|pos| {
+                                    find_any_clip_hit(
+                                        &project.tracks[track_idx],
+                                        lane_rect,
+                                        px_per_tick,
+                                        pos,
+                                    )
+                                });
+                                if let Some((_, _, edge)) = hovered_clip {
+                                    ui.ctx().set_cursor_icon(if edge.is_some() {
+                                        egui::CursorIcon::ResizeHorizontal
+                                    } else {
+                                        egui::CursorIcon::Grab
                                     });
-                                    if let Some((_, _, is_resize)) = hovered_clip {
-                                        ui.ctx().set_cursor_icon(if is_resize {
-                                            egui::CursorIcon::ResizeHorizontal
-                                        } else {
-                                            egui::CursorIcon::Grab
-                                        });
-                                    }
+                                }
 
-                                    // Clip click / double-click / drag / right-click.
-                                    if lane_resp.drag_started()
-                                        && let Some(pos) = ui
-                                            .input(|i| i.pointer.press_origin())
-                                            .or_else(|| lane_resp.interact_pointer_pos())
-                                    {
-                                        *editor_focus = EditorFocus::Timeline;
-                                        *selected_track_id = Some(track_id);
-                                        if let Some((hit, cstart, is_resize)) = find_any_clip_hit(
-                                            &project.tracks[track_idx],
-                                            lane_rect,
-                                            px_per_tick,
-                                            pos,
-                                        ) {
-                                            *selected_clip = Some(hit);
-                                            let pointer_tick = ((pos.x - lane_rect.left()).max(0.0)
-                                                / px_per_tick)
-                                                .round()
-                                                as i64;
-                                            self.drag = match (hit, is_resize) {
-                                                (SelectedClip::Midi(cid), true) => {
-                                                    TimelineDrag::ResizingClip {
-                                                        track_id,
-                                                        clip_id: cid,
-                                                    }
-                                                }
-                                                (SelectedClip::Midi(cid), false) => {
-                                                    TimelineDrag::MovingClip {
-                                                        track_id,
-                                                        clip_id: cid,
-                                                        grab_offset_ticks: pointer_tick
-                                                            - cstart as i64,
-                                                    }
-                                                }
-                                                (SelectedClip::Audio(cid), true) => {
-                                                    TimelineDrag::ResizingAudioClip {
-                                                        track_id,
-                                                        clip_id: cid,
-                                                    }
-                                                }
-                                                (SelectedClip::Audio(cid), false) => {
-                                                    TimelineDrag::MovingAudioClip {
-                                                        track_id,
-                                                        clip_id: cid,
-                                                        grab_offset_ticks: pointer_tick
-                                                            - cstart as i64,
-                                                    }
-                                                }
-                                            };
-                                        }
-                                    } else if lane_resp.dragged()
-                                        && let Some(pos) = lane_resp.interact_pointer_pos()
-                                    {
-                                        let pointer_tick = ((pos.x - lane_rect.left()).max(0.0)
+                                // Clip click / double-click / drag / right-click.
+                                if lane_resp.drag_started()
+                                    && let Some(pos) = ui
+                                        .input(|i| i.pointer.press_origin())
+                                        .or_else(|| lane_resp.interact_pointer_pos())
+                                {
+                                    *editor_focus = EditorFocus::Timeline;
+                                    *selected_track_id = Some(track_id);
+                                    if let Some((hit, cstart, is_resize)) = find_any_clip_hit(
+                                        &project.tracks[track_idx],
+                                        lane_rect,
+                                        px_per_tick,
+                                        pos,
+                                    ) {
+                                        *selected_clip = Some(hit);
+                                        let pointer_tick =
+                                            pointer_tick(pos, lane_rect, px_per_tick);
+                                        self.drag = match is_resize {
+                                            Some(start) => TimelineDrag::Trimming {
+                                                track_id,
+                                                clip: hit,
+                                                start,
+                                            },
+                                            None => TimelineDrag::Moving {
+                                                track_id,
+                                                clip: hit,
+                                                grab_offset_ticks: pointer_tick as i64
+                                                    - cstart as i64,
+                                            },
+                                        };
+                                    }
+                                } else if lane_resp.double_clicked()
+                                    && let Some(pos) = lane_resp.interact_pointer_pos()
+                                {
+                                    *editor_focus = EditorFocus::Timeline;
+                                    *selected_track_id = Some(track_id);
+                                    if let Some((hit, _, _)) = find_any_clip_hit(
+                                        &project.tracks[track_idx],
+                                        lane_rect,
+                                        px_per_tick,
+                                        pos,
+                                    ) {
+                                        *selected_clip = Some(hit);
+                                        out.open_clip_editor = true;
+                                    } else {
+                                        let raw_tick = ((pos.x - lane_rect.left()).max(0.0)
                                             / px_per_tick)
                                             .round()
-                                            as i64;
-                                        match self.drag {
-                                            TimelineDrag::MovingClip {
-                                                track_id: tid,
-                                                clip_id: cid,
-                                                grab_offset_ticks,
-                                            } if tid == track_id => {
-                                                ui.ctx()
-                                                    .set_cursor_icon(egui::CursorIcon::Grabbing);
-                                                let raw = (pointer_tick - grab_offset_ticks).max(0)
-                                                    as u64;
-                                                let snapped = snap_tick(raw, snap_step);
-                                                if project.move_clip(tid, cid, snapped) {
-                                                    out.sequence_dirty = true;
-                                                }
-                                            }
-                                            TimelineDrag::ResizingClip {
-                                                track_id: tid,
-                                                clip_id: cid,
-                                            } if tid == track_id => {
-                                                ui.ctx().set_cursor_icon(
-                                                    egui::CursorIcon::ResizeHorizontal,
-                                                );
-                                                if let Some(cstart) =
-                                                    project.clip(tid, cid).map(|c| c.start_tick)
-                                                {
-                                                    let raw_len = (pointer_tick.max(0) as u64)
-                                                        .saturating_sub(cstart);
-                                                    let min_len = ticks_per_beat;
-                                                    let snapped =
-                                                        snap_tick(raw_len, snap_step).max(min_len);
-                                                    if project.resize_clip(tid, cid, snapped) {
-                                                        out.sequence_dirty = true;
-                                                    }
-                                                }
-                                            }
-                                            TimelineDrag::MovingAudioClip {
-                                                track_id: tid,
-                                                clip_id: cid,
-                                                grab_offset_ticks,
-                                            } if tid == track_id => {
-                                                ui.ctx()
-                                                    .set_cursor_icon(egui::CursorIcon::Grabbing);
-                                                let raw = (pointer_tick - grab_offset_ticks).max(0)
-                                                    as u64;
-                                                let snapped = snap_tick(raw, snap_step);
-                                                if project.move_audio_clip(tid, cid, snapped) {
-                                                    out.audio_clips_dirty = true;
-                                                }
-                                            }
-                                            TimelineDrag::ResizingAudioClip {
-                                                track_id: tid,
-                                                clip_id: cid,
-                                            } if tid == track_id => {
-                                                ui.ctx().set_cursor_icon(
-                                                    egui::CursorIcon::ResizeHorizontal,
-                                                );
-                                                if let Some(cstart) = project
-                                                    .audio_clip(tid, cid)
-                                                    .map(|c| c.start_tick)
-                                                {
-                                                    let raw_len = (pointer_tick.max(0) as u64)
-                                                        .saturating_sub(cstart);
-                                                    let min_len = ticks_per_beat;
-                                                    let snapped =
-                                                        snap_tick(raw_len, snap_step).max(min_len);
-                                                    if project.resize_audio_clip(tid, cid, snapped)
-                                                    {
-                                                        out.audio_clips_dirty = true;
-                                                    }
-                                                }
-                                            }
-                                            _ => {}
-                                        }
-                                    } else if lane_resp.double_clicked()
-                                        && let Some(pos) = lane_resp.interact_pointer_pos()
-                                    {
-                                        *editor_focus = EditorFocus::Timeline;
-                                        *selected_track_id = Some(track_id);
-                                        if let Some((hit, _, _)) = find_any_clip_hit(
-                                            &project.tracks[track_idx],
-                                            lane_rect,
-                                            px_per_tick,
-                                            pos,
+                                            as u64;
+                                        let start_tick = snap_tick_floor(raw_tick, snap_step);
+                                        let clip_num = project.tracks[track_idx].clips.len() + 1;
+                                        if let Some(cid) = project.add_clip(
+                                            track_id,
+                                            format!("Clip {clip_num}"),
+                                            start_tick,
+                                            2 * ticks_per_bar,
                                         ) {
-                                            *selected_clip = Some(hit);
-                                        } else {
-                                            let raw_tick = ((pos.x - lane_rect.left()).max(0.0)
-                                                / px_per_tick)
-                                                .round()
-                                                as u64;
-                                            let start_tick = snap_tick_floor(raw_tick, snap_step);
-                                            let clip_num =
-                                                project.tracks[track_idx].clips.len() + 1;
-                                            if let Some(cid) = project.add_clip(
-                                                track_id,
-                                                format!("Clip {clip_num}"),
-                                                start_tick,
-                                                2 * ticks_per_bar,
-                                            ) {
-                                                *selected_clip = Some(SelectedClip::Midi(cid));
-                                                out.sequence_dirty = true;
-                                                out.discrete_edited = true;
-                                            }
+                                            *selected_clip = Some(SelectedClip::Midi(cid));
+                                            out.sequence_dirty = true;
+                                            out.discrete_edited = true;
+                                            out.open_clip_editor = true;
                                         }
-                                    } else if lane_resp.clicked()
-                                        && let Some(pos) = lane_resp.interact_pointer_pos()
-                                    {
-                                        *editor_focus = EditorFocus::Timeline;
+                                    }
+                                } else if lane_resp.clicked()
+                                    && let Some(pos) = lane_resp.interact_pointer_pos()
+                                {
+                                    *editor_focus = EditorFocus::Timeline;
+                                    *selected_track_id = Some(track_id);
+                                    *selected_clip = find_any_clip_hit(
+                                        &project.tracks[track_idx],
+                                        lane_rect,
+                                        px_per_tick,
+                                        pos,
+                                    )
+                                    .map(|(hit, _, _)| hit);
+                                } else if lane_resp.secondary_clicked()
+                                    && let Some(pos) = lane_resp.interact_pointer_pos()
+                                {
+                                    *editor_focus = EditorFocus::Timeline;
+                                    self.menu_clip = find_any_clip_hit(
+                                        &project.tracks[track_idx],
+                                        lane_rect,
+                                        px_per_tick,
+                                        pos,
+                                    )
+                                    .map(|(hit, _, _)| (track_id, hit));
+                                    if let Some((_, clip)) = self.menu_clip {
                                         *selected_track_id = Some(track_id);
-                                        *selected_clip = find_any_clip_hit(
-                                            &project.tracks[track_idx],
-                                            lane_rect,
-                                            px_per_tick,
-                                            pos,
-                                        )
-                                        .map(|(hit, _, _)| hit);
-                                    } else if lane_resp.secondary_clicked()
-                                        && let Some(pos) = lane_resp.interact_pointer_pos()
-                                    {
-                                        *editor_focus = EditorFocus::Timeline;
-                                        self.menu_clip = find_any_clip_hit(
-                                            &project.tracks[track_idx],
-                                            lane_rect,
-                                            px_per_tick,
-                                            pos,
-                                        )
-                                        .map(|(hit, _, _)| (track_id, hit));
-                                        if let Some((_, clip)) = self.menu_clip {
-                                            *selected_track_id = Some(track_id);
-                                            *selected_clip = Some(clip);
-                                        }
+                                        *selected_clip = Some(clip);
                                     }
+                                }
 
-                                    if let Some((owner, clip)) = self.menu_clip
-                                        && owner == track_id
-                                    {
-                                        lane_resp.context_menu(|ui| {
-                                            if ui.button("Delete Clip").clicked() {
-                                                match clip {
-                                                    SelectedClip::Midi(id) => {
-                                                        out.sequence_dirty |=
-                                                            project.delete_clip(track_id, id);
-                                                    }
-                                                    SelectedClip::Audio(id) => {
-                                                        out.audio_clips_dirty |=
-                                                            project.delete_audio_clip(track_id, id);
-                                                    }
-                                                }
-                                                *selected_clip = None;
-                                                out.discrete_edited = true;
-                                                ui.close();
-                                            }
-                                        });
-                                    }
-
-                                    // Paint lane background & bar/beat lines.
-                                    let lp = ui.painter_at(lane_rect);
-                                    let lane_bg = if is_track_selected {
-                                        egui::Color32::from_rgb(30, 36, 46)
-                                    } else {
-                                        egui::Color32::from_rgb(22, 26, 34)
-                                    };
-                                    lp.rect_filled(lane_rect, 0.0, lane_bg);
-
-                                    for beat in visible_beats(
-                                        lane_rect.left(),
-                                        lp.clip_rect(),
-                                        self.pixels_per_beat,
-                                        canvas_beats,
-                                        beat_stride,
-                                    ) {
-                                        let x =
-                                            lane_rect.left() + (beat as f32) * self.pixels_per_beat;
-                                        let is_bar = beat.is_multiple_of(beats_per_bar);
-                                        lp.line_segment(
-                                            [
-                                                egui::pos2(x, lane_rect.top()),
-                                                egui::pos2(x, lane_rect.bottom()),
-                                            ],
-                                            egui::Stroke::new(
-                                                1.0,
-                                                if is_bar {
-                                                    egui::Color32::from_rgb(48, 56, 70)
-                                                } else {
-                                                    egui::Color32::from_rgb(31, 36, 46)
-                                                },
-                                            ),
+                                if let Some((owner, clip)) = self.menu_clip
+                                    && owner == track_id
+                                {
+                                    lane_resp.context_menu(|ui| {
+                                        clip_menu(
+                                            ui,
+                                            project,
+                                            audio_cache,
+                                            track_id,
+                                            clip,
+                                            playhead_tick,
+                                            selected_clip,
+                                            &mut out,
                                         );
-                                    }
+                                        ui.separator();
+                                        if ui.button("Delete Clip").clicked() {
+                                            match clip {
+                                                SelectedClip::Midi(id) => {
+                                                    out.sequence_dirty |=
+                                                        project.delete_clip(track_id, id);
+                                                }
+                                                SelectedClip::Audio(id) => {
+                                                    out.audio_clips_dirty |=
+                                                        project.delete_audio_clip(track_id, id);
+                                                }
+                                            }
+                                            *selected_clip = None;
+                                            out.discrete_edited = true;
+                                            ui.close();
+                                        }
+                                    });
+                                }
+
+                                // Paint lane background & bar/beat lines.
+                                let lp = ui.painter_at(lane_rect);
+                                let lane_bg = if is_track_selected {
+                                    egui::Color32::from_rgb(30, 36, 46)
+                                } else {
+                                    egui::Color32::from_rgb(22, 26, 34)
+                                };
+                                lp.rect_filled(lane_rect, 0.0, lane_bg);
+
+                                for beat in visible_beats(
+                                    lane_rect.left(),
+                                    lp.clip_rect(),
+                                    self.pixels_per_beat,
+                                    canvas_beats,
+                                    beat_stride,
+                                ) {
+                                    let x = lane_rect.left() + (beat as f32) * self.pixels_per_beat;
+                                    let is_bar = beat.is_multiple_of(beats_per_bar);
                                     lp.line_segment(
                                         [
-                                            egui::pos2(lane_rect.left(), lane_rect.bottom()),
-                                            egui::pos2(lane_rect.right(), lane_rect.bottom()),
+                                            egui::pos2(x, lane_rect.top()),
+                                            egui::pos2(x, lane_rect.bottom()),
                                         ],
-                                        egui::Stroke::new(1.0, egui::Color32::from_rgb(40, 46, 58)),
+                                        egui::Stroke::new(
+                                            1.0,
+                                            if is_bar {
+                                                egui::Color32::from_rgb(48, 56, 70)
+                                            } else {
+                                                egui::Color32::from_rgb(31, 36, 46)
+                                            },
+                                        ),
+                                    );
+                                }
+                                lp.line_segment(
+                                    [
+                                        egui::pos2(lane_rect.left(), lane_rect.bottom()),
+                                        egui::pos2(lane_rect.right(), lane_rect.bottom()),
+                                    ],
+                                    egui::Stroke::new(1.0, egui::Color32::from_rgb(40, 46, 58)),
+                                );
+
+                                let track_accent = crate::track_accent_color(track_id);
+                                // Paint MIDI clips in this track.
+                                for clip in &project.tracks[track_idx].clips {
+                                    let cr = clip_rect(
+                                        lane_rect,
+                                        clip.start_tick,
+                                        clip.length_ticks,
+                                        px_per_tick,
+                                    );
+                                    let (selected, focused) = register_clip(
+                                        ui,
+                                        cr,
+                                        track_id,
+                                        SelectedClip::Midi(clip.id),
+                                        &clip.name,
+                                        selected_track_id,
+                                        selected_clip,
+                                        editor_focus,
+                                        &mut clip_has_focus,
+                                    );
+                                    let fill = if track_muted {
+                                        egui::Color32::from_rgb(66, 72, 82)
+                                    } else if selected {
+                                        egui::Color32::from_rgb(54, 114, 168)
+                                    } else {
+                                        egui::Color32::from_rgb(42, 84, 124)
+                                    };
+                                    lp.rect_filled(cr, 4.0, fill);
+                                    // Track identity left accent bar.
+                                    lp.rect_filled(
+                                        egui::Rect::from_min_max(
+                                            cr.min,
+                                            egui::pos2(
+                                                (cr.left() + 3.0).min(cr.right()),
+                                                cr.bottom(),
+                                            ),
+                                        ),
+                                        1.0,
+                                        track_accent,
+                                    );
+                                    lp.rect_stroke(
+                                        cr,
+                                        4.0,
+                                        egui::Stroke::new(
+                                            if focused {
+                                                2.5
+                                            } else if selected {
+                                                2.0
+                                            } else {
+                                                1.0
+                                            },
+                                            if focused {
+                                                egui::Color32::from_rgb(255, 224, 102)
+                                            } else if selected {
+                                                egui::Color32::from_rgb(132, 226, 255)
+                                            } else {
+                                                egui::Color32::from_rgb(80, 140, 196)
+                                            },
+                                        ),
+                                        egui::StrokeKind::Inside,
                                     );
 
-                                    // Paint MIDI clips in this track.
-                                    for clip in &project.tracks[track_idx].clips {
-                                        let cr = clip_rect(
-                                            lane_rect,
-                                            clip.start_tick,
-                                            clip.length_ticks,
-                                            px_per_tick,
-                                        );
-                                        let selected =
-                                            *selected_clip == Some(SelectedClip::Midi(clip.id));
-                                        let fill = if track_muted {
-                                            egui::Color32::from_rgb(66, 72, 82)
-                                        } else if selected {
-                                            egui::Color32::from_rgb(54, 114, 168)
-                                        } else {
-                                            egui::Color32::from_rgb(42, 84, 124)
-                                        };
-                                        lp.rect_filled(cr, 4.0, fill);
-                                        lp.rect_stroke(
-                                            cr,
-                                            4.0,
-                                            egui::Stroke::new(
-                                                if selected { 2.0 } else { 1.0 },
-                                                if selected {
-                                                    egui::Color32::from_rgb(132, 226, 255)
-                                                } else {
-                                                    egui::Color32::from_rgb(80, 140, 196)
-                                                },
-                                            ),
-                                            egui::StrokeKind::Inside,
-                                        );
+                                    let header_h = 15.0;
+                                    let header_rect = egui::Rect::from_min_max(
+                                        cr.min,
+                                        egui::pos2(
+                                            cr.right(),
+                                            (cr.top() + header_h).min(cr.bottom()),
+                                        ),
+                                    );
+                                    lp.rect_filled(
+                                        header_rect,
+                                        3.0,
+                                        egui::Color32::from_rgba_unmultiplied(0, 0, 0, 56),
+                                    );
+                                    lp.with_clip_rect(header_rect).text(
+                                        egui::pos2(cr.left() + 6.0, cr.top() + 2.0),
+                                        egui::Align2::LEFT_TOP,
+                                        format!("MIDI · {}", clip.name),
+                                        egui::FontId::proportional(10.5),
+                                        egui::Color32::WHITE,
+                                    );
 
-                                        let header_h = 15.0;
-                                        let header_rect = egui::Rect::from_min_max(
-                                            cr.min,
-                                            egui::pos2(
-                                                cr.right(),
-                                                (cr.top() + header_h).min(cr.bottom()),
-                                            ),
-                                        );
-                                        lp.rect_filled(
-                                            header_rect,
-                                            3.0,
-                                            egui::Color32::from_rgba_unmultiplied(0, 0, 0, 56),
-                                        );
-                                        lp.with_clip_rect(header_rect).text(
-                                            egui::pos2(cr.left() + 5.0, cr.top() + 2.0),
-                                            egui::Align2::LEFT_TOP,
-                                            &clip.name,
-                                            egui::FontId::proportional(10.5),
-                                            egui::Color32::WHITE,
-                                        );
-
-                                        let preview_rect = egui::Rect::from_min_max(
-                                            egui::pos2(cr.left() + 2.0, cr.top() + header_h + 2.0),
-                                            egui::pos2(cr.right() - 2.0, cr.bottom() - 3.0),
-                                        );
-                                        if preview_rect.height() > 4.0 && !clip.notes.is_empty() {
-                                            let (min_p, max_p) = clip
-                                                .notes
-                                                .iter()
-                                                .fold((127_u8, 0_u8), |(lo, hi), n| {
-                                                    (lo.min(n.pitch), hi.max(n.pitch))
-                                                });
-                                            let span =
-                                                f32::from((max_p.saturating_sub(min_p)).max(12));
-                                            let clip_len_f = clip.length_ticks.max(1) as f32;
-                                            let pp = lp.with_clip_rect(preview_rect);
-                                            for n in &clip.notes {
-                                                if n.start_tick >= clip.length_ticks {
-                                                    continue;
-                                                }
-                                                let end_t = (n.start_tick + n.duration_ticks)
-                                                    .min(clip.length_ticks);
-                                                let x0 = preview_rect.left()
-                                                    + preview_rect.width()
-                                                        * (n.start_tick as f32 / clip_len_f);
-                                                let x1 = (preview_rect.left()
-                                                    + preview_rect.width()
-                                                        * (end_t as f32 / clip_len_f))
-                                                    .max(x0 + 2.0);
-                                                let norm_y =
-                                                    1.0 - (f32::from(n.pitch - min_p) / span);
-                                                let y = preview_rect.top()
-                                                    + norm_y * (preview_rect.height() - 2.0);
-                                                pp.line_segment(
-                                                    [egui::pos2(x0, y), egui::pos2(x1, y)],
-                                                    egui::Stroke::new(
-                                                        2.0,
-                                                        egui::Color32::from_rgb(190, 238, 255),
-                                                    ),
-                                                );
+                                    let preview_rect = egui::Rect::from_min_max(
+                                        egui::pos2(cr.left() + 2.0, cr.top() + header_h + 2.0),
+                                        egui::pos2(cr.right() - 2.0, cr.bottom() - 3.0),
+                                    );
+                                    if preview_rect.height() > 4.0 && !clip.notes.is_empty() {
+                                        let (min_p, max_p) = clip
+                                            .notes
+                                            .iter()
+                                            .fold((127_u8, 0_u8), |(lo, hi), n| {
+                                                (lo.min(n.pitch), hi.max(n.pitch))
+                                            });
+                                        let span = f32::from((max_p.saturating_sub(min_p)).max(12));
+                                        let clip_len_f = clip.length_ticks.max(1) as f32;
+                                        let pp = lp.with_clip_rect(preview_rect);
+                                        for n in &clip.notes {
+                                            if n.start_tick >= clip.length_ticks {
+                                                continue;
                                             }
-                                        }
-                                        if selected
-                                            || hovered_clip.is_some_and(|(hit, _, _)| {
-                                                hit == SelectedClip::Midi(clip.id)
-                                            })
-                                        {
-                                            paint_clip_trim_handle(&lp, cr);
-                                        }
-                                    }
-
-                                    // Paint Audio clips in this track (with downsampled peak waveforms).
-                                    for ac in &project.tracks[track_idx].audio_clips {
-                                        let cr = clip_rect(
-                                            lane_rect,
-                                            ac.start_tick,
-                                            ac.length_ticks,
-                                            px_per_tick,
-                                        );
-                                        let selected =
-                                            *selected_clip == Some(SelectedClip::Audio(ac.id));
-                                        let decoded =
-                                            audio_cache.get_cached(Path::new(&ac.file_path));
-                                        let missing = decoded.is_none();
-
-                                        let fill = if missing {
-                                            egui::Color32::from_rgb(94, 44, 52)
-                                        } else if track_muted {
-                                            egui::Color32::from_rgb(66, 72, 82)
-                                        } else if selected {
-                                            egui::Color32::from_rgb(38, 124, 118)
-                                        } else {
-                                            egui::Color32::from_rgb(28, 92, 90)
-                                        };
-                                        lp.rect_filled(cr, 4.0, fill);
-                                        lp.rect_stroke(
-                                            cr,
-                                            4.0,
-                                            egui::Stroke::new(
-                                                if selected { 2.0 } else { 1.0 },
-                                                if selected {
-                                                    egui::Color32::from_rgb(138, 250, 224)
-                                                } else if missing {
-                                                    egui::Color32::from_rgb(220, 108, 108)
-                                                } else {
-                                                    egui::Color32::from_rgb(68, 174, 164)
-                                                },
-                                            ),
-                                            egui::StrokeKind::Inside,
-                                        );
-
-                                        let header_h = 15.0;
-                                        let header_rect = egui::Rect::from_min_max(
-                                            cr.min,
-                                            egui::pos2(
-                                                cr.right(),
-                                                (cr.top() + header_h).min(cr.bottom()),
-                                            ),
-                                        );
-                                        lp.rect_filled(
-                                            header_rect,
-                                            3.0,
-                                            egui::Color32::from_rgba_unmultiplied(0, 0, 0, 56),
-                                        );
-                                        let title_label = if missing {
-                                            format!("{} (missing)", ac.name)
-                                        } else {
-                                            ac.name.clone()
-                                        };
-                                        lp.with_clip_rect(header_rect).text(
-                                            egui::pos2(cr.left() + 5.0, cr.top() + 2.0),
-                                            egui::Align2::LEFT_TOP,
-                                            title_label,
-                                            egui::FontId::proportional(10.5),
-                                            egui::Color32::WHITE,
-                                        );
-
-                                        let preview_rect = egui::Rect::from_min_max(
-                                            egui::pos2(cr.left() + 2.0, cr.top() + header_h + 2.0),
-                                            egui::pos2(cr.right() - 2.0, cr.bottom() - 3.0),
-                                        );
-                                        if let Some(buf) = decoded
-                                            && preview_rect.height() > 4.0
-                                            && !buf.peaks.is_empty()
-                                        {
-                                            let full_secs = buf.duration_secs().max(1e-6);
-                                            let clip_secs = (ac.length_ticks as f64
-                                                / f64::from(PPQ))
-                                                * (60.0 / project.transport.bpm.max(1.0));
-                                            let start_frac =
-                                                (ac.offset_secs / full_secs).clamp(0.0, 1.0);
-                                            let span_frac = (clip_secs / full_secs).max(0.0);
-                                            draw_waveform_peaks(
-                                                &lp.with_clip_rect(preview_rect),
-                                                preview_rect,
-                                                &buf.peaks,
-                                                start_frac,
-                                                span_frac,
-                                                ac.gain,
-                                                egui::Color32::from_rgb(176, 248, 232),
+                                            let end_t = (n.start_tick + n.duration_ticks)
+                                                .min(clip.length_ticks);
+                                            let x0 = preview_rect.left()
+                                                + preview_rect.width()
+                                                    * (n.start_tick as f32 / clip_len_f);
+                                            let x1 = (preview_rect.left()
+                                                + preview_rect.width()
+                                                    * (end_t as f32 / clip_len_f))
+                                                .max(x0 + 2.0);
+                                            let norm_y = 1.0 - (f32::from(n.pitch - min_p) / span);
+                                            let y = preview_rect.top()
+                                                + norm_y * (preview_rect.height() - 2.0);
+                                            pp.line_segment(
+                                                [egui::pos2(x0, y), egui::pos2(x1, y)],
+                                                egui::Stroke::new(
+                                                    2.0,
+                                                    egui::Color32::from_rgb(190, 238, 255),
+                                                ),
                                             );
                                         }
-                                        if selected
-                                            || hovered_clip.is_some_and(|(hit, _, _)| {
-                                                hit == SelectedClip::Audio(ac.id)
-                                            })
-                                        {
-                                            paint_clip_trim_handle(&lp, cr);
-                                        }
+                                    }
+                                    if selected
+                                        || hovered_clip.is_some_and(|(hit, _, _)| {
+                                            hit == SelectedClip::Midi(clip.id)
+                                        })
+                                    {
+                                        paint_clip_trim_handle(&lp, cr);
                                     }
                                 }
 
-                                // Vertical playhead line across all track lanes.
-                                if let Some(top_y) = lanes_top {
-                                    let playhead_x =
-                                        lanes_left + (playhead_tick as f32) * px_per_tick;
-                                    if playhead_x >= lanes_left && playhead_x <= lanes_right {
-                                        let overlay = ui.painter_at(egui::Rect::from_min_max(
-                                            egui::pos2(lanes_left, top_y),
-                                            egui::pos2(lanes_right, lanes_bottom),
-                                        ));
-                                        overlay.line_segment(
-                                            [
-                                                egui::pos2(playhead_x, top_y),
-                                                egui::pos2(playhead_x, lanes_bottom),
-                                            ],
-                                            egui::Stroke::new(
-                                                1.8,
-                                                egui::Color32::from_rgb(110, 232, 255),
+                                // Paint Audio clips in this track (with downsampled peak waveforms).
+                                for ac in &project.tracks[track_idx].audio_clips {
+                                    let cr = clip_rect(
+                                        lane_rect,
+                                        ac.start_tick,
+                                        ac.length_ticks,
+                                        px_per_tick,
+                                    );
+                                    let (selected, focused) = register_clip(
+                                        ui,
+                                        cr,
+                                        track_id,
+                                        SelectedClip::Audio(ac.id),
+                                        &ac.name,
+                                        selected_track_id,
+                                        selected_clip,
+                                        editor_focus,
+                                        &mut clip_has_focus,
+                                    );
+                                    let decoded = audio_cache.get_cached(Path::new(&ac.file_path));
+                                    let missing = decoded.is_none();
+
+                                    let fill = if missing {
+                                        egui::Color32::from_rgb(94, 44, 52)
+                                    } else if track_muted {
+                                        egui::Color32::from_rgb(66, 72, 82)
+                                    } else if selected {
+                                        egui::Color32::from_rgb(38, 124, 118)
+                                    } else {
+                                        egui::Color32::from_rgb(28, 92, 90)
+                                    };
+                                    lp.rect_filled(cr, 4.0, fill);
+                                    lp.rect_filled(
+                                        egui::Rect::from_min_max(
+                                            cr.min,
+                                            egui::pos2(
+                                                (cr.left() + 3.0).min(cr.right()),
+                                                cr.bottom(),
                                             ),
+                                        ),
+                                        1.0,
+                                        track_accent,
+                                    );
+                                    lp.rect_stroke(
+                                        cr,
+                                        4.0,
+                                        egui::Stroke::new(
+                                            if focused {
+                                                2.5
+                                            } else if selected {
+                                                2.0
+                                            } else {
+                                                1.0
+                                            },
+                                            if focused {
+                                                egui::Color32::from_rgb(255, 224, 102)
+                                            } else if selected {
+                                                egui::Color32::from_rgb(138, 250, 224)
+                                            } else if missing {
+                                                egui::Color32::from_rgb(220, 108, 108)
+                                            } else {
+                                                egui::Color32::from_rgb(68, 174, 164)
+                                            },
+                                        ),
+                                        egui::StrokeKind::Inside,
+                                    );
+
+                                    let header_h = 15.0;
+                                    let header_rect = egui::Rect::from_min_max(
+                                        cr.min,
+                                        egui::pos2(
+                                            cr.right(),
+                                            (cr.top() + header_h).min(cr.bottom()),
+                                        ),
+                                    );
+                                    lp.rect_filled(
+                                        header_rect,
+                                        3.0,
+                                        egui::Color32::from_rgba_unmultiplied(0, 0, 0, 56),
+                                    );
+                                    let title_label = if missing {
+                                        format!("AUD · {} (missing)", ac.name)
+                                    } else {
+                                        format!("AUD · {}", ac.name)
+                                    };
+                                    lp.with_clip_rect(header_rect).text(
+                                        egui::pos2(cr.left() + 6.0, cr.top() + 2.0),
+                                        egui::Align2::LEFT_TOP,
+                                        title_label,
+                                        egui::FontId::proportional(10.5),
+                                        egui::Color32::WHITE,
+                                    );
+
+                                    let preview_rect = egui::Rect::from_min_max(
+                                        egui::pos2(cr.left() + 2.0, cr.top() + header_h + 2.0),
+                                        egui::pos2(cr.right() - 2.0, cr.bottom() - 3.0),
+                                    );
+                                    if let Some(buf) = decoded
+                                        && preview_rect.height() > 4.0
+                                        && !buf.peaks.is_empty()
+                                    {
+                                        let full_secs = buf.duration_secs().max(1e-6);
+                                        let clip_secs = (ac.length_ticks as f64 / f64::from(PPQ))
+                                            * (60.0 / project.transport.bpm.max(1.0));
+                                        let start_frac =
+                                            (ac.offset_secs / full_secs).clamp(0.0, 1.0);
+                                        let span_frac = (clip_secs / full_secs).max(0.0);
+                                        draw_waveform_peaks(
+                                            &lp.with_clip_rect(preview_rect),
+                                            preview_rect,
+                                            &buf.peaks,
+                                            start_frac,
+                                            span_frac,
+                                            ac.gain,
+                                            egui::Color32::from_rgb(176, 248, 232),
                                         );
                                     }
+                                    if selected
+                                        || hovered_clip.is_some_and(|(hit, _, _)| {
+                                            hit == SelectedClip::Audio(ac.id)
+                                        })
+                                    {
+                                        paint_clip_trim_handle(&lp, cr);
+                                    }
                                 }
+                                // Live recording preview block on armed track.
+                                if let Some((rec_track, rec_start, rec_end)) = recording_preview
+                                    && rec_track == track_id
+                                {
+                                    let rec_len =
+                                        rec_end.saturating_sub(rec_start).max(ticks_per_beat);
+                                    let rec_rect =
+                                        clip_rect(lane_rect, rec_start, rec_len, px_per_tick);
+                                    lp.rect_filled(
+                                        rec_rect,
+                                        4.0,
+                                        egui::Color32::from_rgba_unmultiplied(210, 48, 56, 150),
+                                    );
+                                    lp.rect_stroke(
+                                        rec_rect,
+                                        4.0,
+                                        egui::Stroke::new(
+                                            2.0,
+                                            egui::Color32::from_rgb(255, 118, 118),
+                                        ),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    lp.with_clip_rect(rec_rect).text(
+                                        egui::pos2(rec_rect.left() + 6.0, rec_rect.top() + 3.0),
+                                        egui::Align2::LEFT_TOP,
+                                        "● Recording MIDI…",
+                                        egui::FontId::proportional(11.0),
+                                        egui::Color32::WHITE,
+                                    );
+                                }
+                            }
+
+                            let pointer = ui.input(|input| {
+                                input
+                                    .pointer
+                                    .interact_pos()
+                                    .or_else(|| input.pointer.latest_pos())
                             });
+                            let drop_lane = pointer.and_then(|pos| {
+                                lane_rects
+                                    .iter()
+                                    .find(|(_, _, visible)| visible.contains(pos))
+                                    .map(|&(track, rect, _)| (track, rect, pos))
+                            });
+                            if let Some((track, rect, pos)) = drop_lane {
+                                let tick = snap_tick_floor(
+                                    pointer_tick(pos, rect, px_per_tick),
+                                    snap_step,
+                                );
+                                self.file_drop_target = Some((track, tick));
+                                if ui.input(|input| !input.raw.hovered_files.is_empty()) {
+                                    let x = rect.left() + tick as f32 * px_per_tick;
+                                    ui.painter().vline(
+                                        x,
+                                        rect.y_range(),
+                                        egui::Stroke::new(2.0, egui::Color32::LIGHT_GREEN),
+                                    );
+                                    ui.painter().text(
+                                        egui::pos2(x + 5.0, rect.center().y),
+                                        egui::Align2::LEFT_CENTER,
+                                        format!(
+                                            "Drop on {} · {}",
+                                            project.track(track).unwrap().name,
+                                            daw_core::tick_to_musical_position(tick, sig)
+                                        ),
+                                        egui::FontId::proportional(12.0),
+                                        egui::Color32::LIGHT_GREEN,
+                                    );
+                                }
+                            }
+                            match self.drag {
+                                TimelineDrag::Moving {
+                                    track_id,
+                                    clip,
+                                    grab_offset_ticks,
+                                } => {
+                                    if let Some((target, rect, pos)) = drop_lane
+                                        && let Some((_, length)) = clip.bounds(project, track_id)
+                                    {
+                                        let relative = (pointer_tick(pos, rect, px_per_tick) as i64
+                                            - grab_offset_ticks)
+                                            .max(0)
+                                            as u64;
+                                        let tick = snap_tick(relative, snap_step);
+                                        paint_placement(
+                                            ui,
+                                            clip_rect(rect, tick, length, px_per_tick),
+                                            &format!(
+                                                "{} · {}",
+                                                project.track(target).unwrap().name,
+                                                daw_core::tick_to_musical_position(tick, sig)
+                                            ),
+                                        );
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                                        if release && clip.move_to(project, track_id, target, tick)
+                                        {
+                                            *selected_track_id = Some(target);
+                                            *selected_clip = Some(clip);
+                                            mark_clip_edit(&mut out, clip);
+                                        }
+                                    } else {
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
+                                    }
+                                }
+                                TimelineDrag::Trimming {
+                                    track_id,
+                                    clip,
+                                    start,
+                                } => {
+                                    if let Some(pos) = pointer
+                                        && let Some((_, rect, _)) =
+                                            lane_rects.iter().find(|(id, _, _)| *id == track_id)
+                                        && let Some((old_start, length)) =
+                                            clip.bounds(project, track_id)
+                                    {
+                                        let tick = snap_tick(
+                                            pointer_tick(pos, *rect, px_per_tick),
+                                            snap_step,
+                                        );
+                                        let end = old_start.saturating_add(length);
+                                        let min_len = snap_step.max(60);
+                                        let (next_start, next_length) = if start {
+                                            let next = clip
+                                                .trim_start_tick(project, track_id, tick)
+                                                .unwrap_or(old_start);
+                                            (next, end.saturating_sub(next).max(1))
+                                        } else {
+                                            (old_start, tick.saturating_sub(old_start).max(min_len))
+                                        };
+                                        paint_placement(
+                                            ui,
+                                            clip_rect(*rect, next_start, next_length, px_per_tick),
+                                            &format!("{} ticks", next_length),
+                                        );
+                                        ui.ctx()
+                                            .set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                                        if release {
+                                            let changed =
+                                                if start {
+                                                    clip.trim_start(project, track_id, next_start)
+                                                } else {
+                                                    match clip {
+                                                        SelectedClip::Midi(id) => project
+                                                            .resize_clip(track_id, id, next_length),
+                                                        SelectedClip::Audio(id) => project
+                                                            .resize_audio_clip(
+                                                                track_id,
+                                                                id,
+                                                                next_length,
+                                                            ),
+                                                    }
+                                                };
+                                            if changed {
+                                                mark_clip_edit(&mut out, clip);
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+
+                            // Vertical playhead line across all track lanes.
+                            if let Some(top_y) = lanes_top {
+                                let playhead_x = lanes_left + (playhead_tick as f32) * px_per_tick;
+                                if playhead_x >= lanes_left && playhead_x <= lanes_right {
+                                    let overlay = ui.painter_at(egui::Rect::from_min_max(
+                                        egui::pos2(lanes_left, top_y),
+                                        egui::pos2(lanes_right, lanes_bottom),
+                                    ));
+                                    overlay.line_segment(
+                                        [
+                                            egui::pos2(playhead_x, top_y),
+                                            egui::pos2(playhead_x, lanes_bottom),
+                                        ],
+                                        egui::Stroke::new(
+                                            1.8,
+                                            egui::Color32::from_rgb(110, 232, 255),
+                                        ),
+                                    );
+                                }
+                            }
                         });
+                    });
                     h_scroll_x = h_out.state.clamped_offset().x;
                 });
             });
@@ -925,12 +1157,92 @@ impl TimelineView {
         // 3. Paint & handle interaction on the pinned Bar/Beat Ruler synced to `h_scroll_x`.
         if let Some(ruler_resp) = ruler_resp_opt {
             let ruler_origin_x = ruler_viewport_rect.left() - h_scroll_x;
+            let first_tick = (h_scroll_x / px_per_tick).round() as u64;
+            self.viewport_ticks = Some((
+                first_tick,
+                first_tick
+                    .saturating_add((ruler_viewport_rect.width() / px_per_tick).ceil() as u64),
+            ));
+            ruler_resp.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::Role::Button,
+                    true,
+                    format!(
+                        "Arrangement ruler · {}",
+                        daw_core::tick_to_musical_position(playhead_tick, sig)
+                    ),
+                )
+            });
+            if ruler_resp.has_focus() && crate::editor_shortcuts_allowed(ui.ctx()) {
+                let interval = snap_step.max(ticks_per_beat);
+                if crate::key_pressed_once(ui, egui::Key::ArrowLeft) {
+                    out.seek_tick = Some(playhead_tick.saturating_sub(interval));
+                }
+                if crate::key_pressed_once(ui, egui::Key::ArrowRight) {
+                    out.seek_tick = Some(playhead_tick.saturating_add(interval).min(canvas_ticks));
+                }
+            }
             if ruler_resp.hovered() || ruler_resp.dragged() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
             if ruler_resp.drag_started() {
-                self.drag = TimelineDrag::ScrubbingRuler;
+                self.drag = ui
+                    .input(|input| input.pointer.press_origin())
+                    .and_then(|pos| {
+                        let region = project.transport.loop_region;
+                        if !region.enabled {
+                            return None;
+                        }
+                        [region.start_tick, region.end_tick]
+                            .into_iter()
+                            .enumerate()
+                            .map(|(index, tick)| {
+                                (
+                                    index,
+                                    (ruler_origin_x + tick as f32 * px_per_tick - pos.x).abs(),
+                                )
+                            })
+                            .min_by(|a, b| a.1.total_cmp(&b.1))
+                            .filter(|&(_, distance)| distance <= 7.0)
+                            .map(|(index, _)| TimelineDrag::LoopEdge { start: index == 0 })
+                    })
+                    .unwrap_or(TimelineDrag::ScrubbingRuler);
                 *editor_focus = EditorFocus::Timeline;
+            }
+            if let TimelineDrag::LoopEdge { start } = self.drag
+                && let Some(pos) = ui.input(|input| input.pointer.interact_pos())
+            {
+                let tick = snap_tick(
+                    ((pos.x - ruler_origin_x).max(0.0) / px_per_tick) as u64,
+                    snap_step,
+                )
+                .min(canvas_ticks);
+                let region = &mut project.transport.loop_region;
+                let next = if start {
+                    tick.min(region.end_tick.saturating_sub(1))
+                } else {
+                    tick.max(region.start_tick.saturating_add(1))
+                };
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                if release {
+                    let endpoint = if start {
+                        &mut region.start_tick
+                    } else {
+                        &mut region.end_tick
+                    };
+                    if *endpoint != next {
+                        *endpoint = next;
+                        out.loop_changed = true;
+                        out.discrete_edited = true;
+                    }
+                } else {
+                    let x = ruler_origin_x + next as f32 * px_per_tick;
+                    ui.painter_at(ruler_viewport_rect).vline(
+                        x,
+                        ruler_viewport_rect.y_range(),
+                        egui::Stroke::new(2.0, egui::Color32::GOLD),
+                    );
+                }
             }
             if (ruler_resp.clicked()
                 || (ruler_resp.dragged() && self.drag == TimelineDrag::ScrubbingRuler))
@@ -954,6 +1266,14 @@ impl TimelineView {
                 0.0,
                 egui::Color32::from_rgb(24, 28, 36),
             );
+            if ruler_resp.has_focus() {
+                rp.rect_stroke(
+                    ruler_viewport_rect,
+                    2.0,
+                    egui::Stroke::new(2.0, egui::Color32::from_rgb(255, 224, 102)),
+                    egui::StrokeKind::Inside,
+                );
+            }
 
             let loop_region = project.transport.loop_region;
             if loop_region.enabled && loop_region.is_valid() {
@@ -975,6 +1295,13 @@ impl TimelineView {
                     ],
                     egui::Stroke::new(3.0, egui::Color32::from_rgb(250, 194, 72)),
                 );
+                for x in [lx0, lx1] {
+                    rp.vline(
+                        x,
+                        ruler_viewport_rect.y_range(),
+                        egui::Stroke::new(2.0, egui::Color32::GOLD),
+                    );
+                }
             }
 
             for beat in visible_beats(
@@ -1035,9 +1362,12 @@ impl TimelineView {
         }
 
         // Delete selected MIDI or audio clip on Delete/Backspace when timeline has exclusive focus.
-        if *editor_focus == EditorFocus::Timeline
-            && !ui.ctx().egui_wants_keyboard_input()
-            && ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace))
+        let owns_shortcuts = *editor_focus == EditorFocus::Timeline
+            && crate::editor_shortcuts_allowed(ui.ctx())
+            && (clip_has_focus || !ui.ctx().egui_wants_keyboard_input());
+        if owns_shortcuts
+            && (crate::key_pressed_once(ui, egui::Key::Delete)
+                || crate::key_pressed_once(ui, egui::Key::Backspace))
             && let (Some(tid), Some(sel)) = (*selected_track_id, *selected_clip)
         {
             let deleted = match sel {
@@ -1059,20 +1389,144 @@ impl TimelineView {
                 }
             };
             if deleted {
-                *selected_clip = first_clip_on_track(project, tid);
+                *selected_clip = None;
                 out.discrete_edited = true;
             }
         }
+        if owns_shortcuts {
+            if selected_clip.is_some() && crate::key_pressed_once(ui, egui::Key::Enter) {
+                out.open_clip_editor = true;
+            }
+            self.navigate_clips(
+                ui,
+                project,
+                selected_track_id,
+                selected_clip,
+                playhead_tick,
+                snap_step.max(1),
+                &mut out,
+            );
+        }
 
-        out.gesture_active = matches!(
-            self.drag,
-            TimelineDrag::MovingClip { .. }
-                | TimelineDrag::ResizingClip { .. }
-                | TimelineDrag::MovingAudioClip { .. }
-                | TimelineDrag::ResizingAudioClip { .. }
-        );
+        if release {
+            self.drag = TimelineDrag::None;
+        }
 
         out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn navigate_clips(
+        &mut self,
+        ui: &egui::Ui,
+        project: &mut Project,
+        selected_track: &mut Option<u64>,
+        selected_clip: &mut Option<SelectedClip>,
+        playhead: u64,
+        step: u64,
+        out: &mut TimelineOutput,
+    ) {
+        let Some(key) = [
+            egui::Key::ArrowLeft,
+            egui::Key::ArrowRight,
+            egui::Key::ArrowUp,
+            egui::Key::ArrowDown,
+        ]
+        .into_iter()
+        .find(|&key| crate::key_pressed_once(ui, key)) else {
+            return;
+        };
+        let Some(track) = *selected_track else {
+            return;
+        };
+        let index = project
+            .tracks
+            .iter()
+            .position(|row| row.id == track)
+            .unwrap_or_default();
+        let target = match key {
+            egui::Key::ArrowUp => index.saturating_sub(1),
+            egui::Key::ArrowDown => (index + 1).min(project.tracks.len() - 1),
+            _ => index,
+        };
+        let target_id = project.tracks[target].id;
+        let current = selected_clip
+            .and_then(|clip| clip.bounds(project, track))
+            .map_or(playhead, |(tick, _)| tick);
+        let alt_down = ui.input(|input| {
+            input.modifiers.alt
+                || input.events.iter().any(|event| {
+                    matches!(
+                        event,
+                        egui::Event::Key {
+                            key: event_key,
+                            pressed: true,
+                            repeat: false,
+                            modifiers,
+                            ..
+                        } if *event_key == key && modifiers.alt
+                    )
+                })
+        });
+        if alt_down {
+            if let Some(clip) = *selected_clip {
+                let tick = match key {
+                    egui::Key::ArrowLeft => current.saturating_sub(step),
+                    egui::Key::ArrowRight => current.saturating_add(step),
+                    _ => current,
+                };
+                if clip.move_to(project, track, target_id, tick) {
+                    mark_clip_edit(out, clip);
+                    *selected_track = Some(target_id);
+                    self.pending_scroll_tick = Some(tick);
+                }
+            }
+            return;
+        }
+        let row = &project.tracks[target];
+        let mut clips = row
+            .clips
+            .iter()
+            .map(|clip| (clip.start_tick, SelectedClip::Midi(clip.id)))
+            .chain(
+                row.audio_clips
+                    .iter()
+                    .map(|clip| (clip.start_tick, SelectedClip::Audio(clip.id))),
+            )
+            .collect::<Vec<_>>();
+        clips.sort_by_key(|&(tick, _)| tick);
+        let next = match key {
+            egui::Key::ArrowLeft | egui::Key::ArrowRight => {
+                let index = clips
+                    .iter()
+                    .position(|&(_, clip)| Some(clip) == *selected_clip);
+                match (key, index) {
+                    (egui::Key::ArrowLeft, Some(index)) => clips.get(index.saturating_sub(1)),
+                    (egui::Key::ArrowRight, Some(index)) => {
+                        clips.get(index + 1).or_else(|| clips.last())
+                    }
+                    _ => clips.first(),
+                }
+            }
+            _ => clips
+                .iter()
+                .min_by_key(|&&(tick, _)| tick.abs_diff(current)),
+        };
+        *selected_track = Some(target_id);
+        *selected_clip = next.map(|&(_, clip)| clip);
+        if let Some(&(tick, clip)) = next {
+            if self
+                .viewport_ticks
+                .is_none_or(|(start, end)| tick < start || tick >= end)
+            {
+                self.pending_scroll_tick = Some(tick);
+            }
+            ui.memory_mut(|memory| memory.request_focus(clip_widget_id(clip)));
+        }
+    }
+
+    pub(crate) fn scroll_to(&mut self, tick: u64) {
+        self.pending_scroll_tick = Some(tick);
     }
 }
 
@@ -1179,35 +1633,315 @@ fn find_any_clip_hit(
     lane_rect: egui::Rect,
     px_per_tick: f32,
     pos: egui::Pos2,
-) -> Option<(SelectedClip, u64, bool)> {
+) -> Option<(SelectedClip, u64, Option<bool>)> {
     // Match visual z-order: Audio clips draw above MIDI clips.
     for ac in track.audio_clips.iter().rev() {
         let cr = clip_rect(lane_rect, ac.start_tick, ac.length_ticks, px_per_tick);
         if cr.contains(pos) {
-            let is_resize = clip_trim_rect(cr).contains(pos);
+            let is_resize = clip_trim_edge(cr, pos);
             return Some((SelectedClip::Audio(ac.id), ac.start_tick, is_resize));
         }
     }
     for clip in track.clips.iter().rev() {
         let cr = clip_rect(lane_rect, clip.start_tick, clip.length_ticks, px_per_tick);
         if cr.contains(pos) {
-            let is_resize = clip_trim_rect(cr).contains(pos);
+            let is_resize = clip_trim_edge(cr, pos);
             return Some((SelectedClip::Midi(clip.id), clip.start_tick, is_resize));
         }
     }
     None
 }
 
-fn clip_trim_rect(clip: egui::Rect) -> egui::Rect {
-    let width = (clip.width() * 0.35).clamp(4.0, 8.0);
-    egui::Rect::from_min_max(egui::pos2(clip.right() - width, clip.top()), clip.max)
+fn clip_trim_edge(clip: egui::Rect, pos: egui::Pos2) -> Option<bool> {
+    let width = (clip.width() * 0.22).clamp(2.0, 8.0);
+    if pos.x < clip.left() + width {
+        Some(true)
+    } else if pos.x >= clip.right() - width {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 fn paint_clip_trim_handle(painter: &egui::Painter, clip: egui::Rect) {
-    let handle = clip_trim_rect(clip);
-    let grip = egui::Rect::from_center_size(
-        egui::pos2(handle.center().x, handle.bottom() - 9.0),
-        egui::vec2(2.0, 9.0),
+    let inset = (clip.width() * 0.11).clamp(1.0, 4.0);
+    for x in [clip.left() + inset, clip.right() - inset] {
+        let grip =
+            egui::Rect::from_center_size(egui::pos2(x, clip.bottom() - 9.0), egui::vec2(2.0, 9.0));
+        painter.rect_filled(grip, 1.0, egui::Color32::from_white_alpha(190));
+    }
+}
+
+fn pointer_tick(pos: egui::Pos2, lane: egui::Rect, pixels_per_tick: f32) -> u64 {
+    ((pos.x - lane.left()).max(0.0) / pixels_per_tick).round() as u64
+}
+
+fn paint_placement(ui: &egui::Ui, rect: egui::Rect, label: &str) {
+    let painter = ui.painter_at(rect.intersect(ui.clip_rect()));
+    painter.rect_filled(
+        rect,
+        4.0,
+        egui::Color32::from_rgba_unmultiplied(90, 180, 214, 95),
     );
-    painter.rect_filled(grip, 1.0, egui::Color32::from_white_alpha(190));
+    painter.rect_stroke(
+        rect,
+        4.0,
+        egui::Stroke::new(1.0, egui::Color32::LIGHT_BLUE),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().text(
+        rect.min + egui::vec2(5.0, 4.0),
+        egui::Align2::LEFT_TOP,
+        label,
+        egui::FontId::proportional(11.0),
+        egui::Color32::WHITE,
+    );
+}
+
+fn mark_clip_edit(out: &mut TimelineOutput, clip: SelectedClip) {
+    match clip {
+        SelectedClip::Midi(_) => out.sequence_dirty = true,
+        SelectedClip::Audio(_) => out.audio_clips_dirty = true,
+    }
+    out.discrete_edited = true;
+}
+
+fn clip_widget_id(clip: SelectedClip) -> egui::Id {
+    egui::Id::NULL.with(("arrangement clip", clip))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn register_clip(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    track: u64,
+    clip: SelectedClip,
+    name: &str,
+    selected_track: &mut Option<u64>,
+    selected_clip: &mut Option<SelectedClip>,
+    editor_focus: &mut EditorFocus,
+    clip_has_focus: &mut bool,
+) -> (bool, bool) {
+    let mut focused = false;
+    let visible = rect.intersect(ui.clip_rect());
+    if visible.is_positive() {
+        let id = clip_widget_id(clip);
+        let response = ui.interact(visible, id, egui::Sense::focusable_noninteractive());
+        if response.gained_focus()
+            || ui.input(|input| {
+                input.has_accesskit_action_request(id, egui::accesskit::Action::Click)
+            })
+        {
+            *selected_track = Some(track);
+            *selected_clip = Some(clip);
+            *editor_focus = EditorFocus::Timeline;
+        }
+        focused = response.has_focus();
+        *clip_has_focus |= focused;
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(egui::Role::Button, true, *selected_clip == Some(clip), name)
+        });
+        ui.ctx()
+            .accesskit_node_builder(id, |node| node.add_action(egui::accesskit::Action::Click));
+    }
+    (*selected_clip == Some(clip), focused)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn clip_menu(
+    ui: &mut egui::Ui,
+    project: &mut Project,
+    cache: &AudioBufferCache,
+    track: u64,
+    clip: SelectedClip,
+    playhead: u64,
+    selection: &mut Option<SelectedClip>,
+    out: &mut TimelineOutput,
+) {
+    if ui.button("Edit Clip").clicked() {
+        out.open_clip_editor = true;
+        ui.close();
+    }
+    let can_split = clip
+        .bounds(project, track)
+        .is_some_and(|(start, length)| playhead > start && playhead < start.saturating_add(length));
+    let replacement = if ui.button("Duplicate Clip").clicked() {
+        clip.duplicate(project, track)
+    } else if ui
+        .add_enabled(can_split, egui::Button::new("Split at Playhead"))
+        .clicked()
+    {
+        clip.split(project, track, playhead)
+    } else {
+        None
+    };
+    if let Some(next) = replacement {
+        *selection = Some(next);
+        mark_clip_edit(out, clip);
+        ui.close();
+    }
+    if let SelectedClip::Audio(id) = clip
+        && let Some(audio) = project.audio_clip(track, id)
+        && cache.cached_failure(Path::new(&audio.file_path)).is_some()
+        && ui.button("Locate File…").clicked()
+    {
+        out.relink_path = Some(audio.file_path.clone().into());
+        ui.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run_timeline_frame(
+        ctx: &egui::Context,
+        view: &mut TimelineView,
+        project: &mut Project,
+        selected_track: &mut Option<u64>,
+        selected_clip: &mut Option<SelectedClip>,
+        focus: &mut EditorFocus,
+        events: Vec<egui::Event>,
+    ) -> (TimelineOutput, egui::FullOutput) {
+        let cache = AudioBufferCache::default();
+        let mut out = TimelineOutput::default();
+        let mut frame = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(960.0, 320.0),
+                )),
+                focused: true,
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                out = view.ui(
+                    ui,
+                    project,
+                    &cache,
+                    selected_track,
+                    selected_clip,
+                    focus,
+                    0,
+                    8,
+                    None,
+                );
+            },
+        );
+        frame.textures_delta.clear();
+        (out, frame)
+    }
+
+    #[test]
+    fn held_delete_repeat_removes_only_one_clip() {
+        let ctx = egui::Context::default();
+        let mut view = TimelineView::default();
+        let mut project = crate::empty_project();
+        let t1 = project.tracks[0].id;
+        let c1 = project.add_clip(t1, "A", 0, 1_920).unwrap();
+        let _c2 = project.add_clip(t1, "B", 1_920, 1_920).unwrap();
+        let _c3 = project.add_clip(t1, "C", 3_840, 1_920).unwrap();
+        let mut selected_track = Some(t1);
+        let mut selected_clip = Some(SelectedClip::Midi(c1));
+        let mut focus = EditorFocus::Timeline;
+
+        run_timeline_frame(
+            &ctx,
+            &mut view,
+            &mut project,
+            &mut selected_track,
+            &mut selected_clip,
+            &mut focus,
+            vec![],
+        );
+
+        let key_del = |repeat| egui::Event::Key {
+            key: egui::Key::Delete,
+            physical_key: None,
+            pressed: true,
+            repeat,
+            modifiers: egui::Modifiers::NONE,
+        };
+        // Initial Delete press removes only clip A and clears selection.
+        run_timeline_frame(
+            &ctx,
+            &mut view,
+            &mut project,
+            &mut selected_track,
+            &mut selected_clip,
+            &mut focus,
+            vec![key_del(false)],
+        );
+        assert_eq!(project.tracks[0].clips.len(), 2);
+        assert_eq!(selected_clip, None);
+
+        // Key-repeat events while held must not delete additional clips.
+        run_timeline_frame(
+            &ctx,
+            &mut view,
+            &mut project,
+            &mut selected_track,
+            &mut selected_clip,
+            &mut focus,
+            vec![key_del(true)],
+        );
+        assert_eq!(project.tracks[0].clips.len(), 2);
+    }
+
+    #[test]
+    fn timeline_exposes_clips_and_ruler_in_accesskit_and_moves_via_keyboard() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut view = TimelineView::default();
+        let mut project = crate::empty_project();
+        let t1 = project.tracks[0].id;
+        let t2 = project.add_track("Bass");
+        let c1 = project.add_clip(t1, "Hook", 0, 1_920).unwrap();
+        let mut selected_track = Some(t1);
+        let mut selected_clip = Some(SelectedClip::Midi(c1));
+        let mut focus = EditorFocus::Timeline;
+
+        let (_, frame) = run_timeline_frame(
+            &ctx,
+            &mut view,
+            &mut project,
+            &mut selected_track,
+            &mut selected_clip,
+            &mut focus,
+            vec![],
+        );
+        let update = frame.platform_output.accesskit_update.unwrap();
+        let names: Vec<_> = update
+            .nodes
+            .iter()
+            .filter_map(|(_, node)| node.label())
+            .collect();
+        assert!(names.contains(&"Hook"));
+        assert!(
+            names
+                .iter()
+                .any(|label| label.starts_with("Arrangement ruler"))
+        );
+
+        // Alt+ArrowDown moves the selected clip onto Track 2.
+        let (out, _) = run_timeline_frame(
+            &ctx,
+            &mut view,
+            &mut project,
+            &mut selected_track,
+            &mut selected_clip,
+            &mut focus,
+            vec![egui::Event::Key {
+                key: egui::Key::ArrowDown,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::ALT,
+            }],
+        );
+        assert!(out.sequence_dirty && out.discrete_edited);
+        assert_eq!(selected_track, Some(t2));
+        assert!(project.clip(t2, c1).is_some());
+    }
 }

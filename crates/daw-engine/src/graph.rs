@@ -727,9 +727,13 @@ impl AudioEngine {
                         self.mixer
                             .note_off(prev_track, pitch, NoteSource::Live, None);
                     }
-                    self.midi_held_track[idx] = armed_id;
-                    self.mixer
-                        .note_on(armed_id, pitch, velocity, NoteSource::Live, None);
+                    if armed_id != 0 {
+                        self.midi_held_track[idx] = armed_id;
+                        self.mixer
+                            .note_on(armed_id, pitch, velocity, NoteSource::Live, None);
+                    } else {
+                        self.midi_held_track[idx] = 0;
+                    }
                 }
                 LiveMidiEvent::NoteOff { pitch } => {
                     let pitch = pitch.min(127);
@@ -948,6 +952,16 @@ impl AudioEngine {
                     if before != after {
                         self.refresh_instrument_notes(track_id, after);
                     }
+                }
+                ClapTrackCommand::SetParam {
+                    track_id,
+                    role,
+                    param_id,
+                    value,
+                } => {
+                    self.mixer
+                        .clap_rack
+                        .queue_param_value(track_id, role, param_id, value);
                 }
             }
         }

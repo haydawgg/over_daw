@@ -21,17 +21,18 @@ use clack_extensions::note_ports::{
     NotePortRescanFlags, PluginNotePorts,
 };
 use clack_extensions::params::{
-    HostParams, HostParamsImplMainThread, HostParamsImplShared, ParamClearFlags, ParamRescanFlags,
-    PluginParams,
+    HostParams, HostParamsImplMainThread, HostParamsImplShared, ParamClearFlags, ParamInfoBuffer,
+    ParamInfoFlags, ParamRescanFlags, PluginParams,
 };
 use clack_extensions::state::{HostState, HostStateImpl, PluginState};
 use clack_extensions::tail::{HostTail, HostTailImpl, PluginTail};
 use clack_host::events::event_types::{
-    MidiEvent, NoteChokeEvent, NoteOffEvent, NoteOnEvent, TransportEvent, TransportFlags,
+    MidiEvent, NoteChokeEvent, NoteOffEvent, NoteOnEvent, ParamValueEvent, TransportEvent,
+    TransportFlags,
 };
 use clack_host::events::{EventFlags, EventHeader, Match, Pckn};
 use clack_host::prelude::*;
-use clack_host::utils::{BeatTime, SecondsTime};
+use clack_host::utils::{BeatTime, ClapId, SecondsTime};
 use daw_core::{MAX_TRACKS, PPQ, TimeSignature};
 
 use crate::sequencer::AudioRenderContext;
@@ -94,6 +95,21 @@ impl fmt::Display for ClapHostError {
 }
 
 impl std::error::Error for ClapHostError {}
+
+/// Metadata and current value for a single CLAP plugin parameter.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClapParamInfo {
+    pub id: u32,
+    pub name: String,
+    pub module: String,
+    pub min_value: f64,
+    pub max_value: f64,
+    pub default_value: f64,
+    pub value: f64,
+    pub display: String,
+    pub is_stepped: bool,
+    pub is_readonly: bool,
+}
 
 /// Metadata discovered for a single CLAP plugin entry on disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -709,6 +725,66 @@ impl LoadedClapPlugin {
         params_ext.count(&handle)
     }
 
+    /// Lists all exposed CLAP parameters and their current values/formatted labels.
+    #[must_use]
+    pub fn list_params(&mut self) -> Vec<ClapParamInfo> {
+        let Some(params_ext) = self
+            .instance
+            .access_shared_handler(|h| h.params.get().copied().flatten())
+        else {
+            return Vec::new();
+        };
+        let handle = self.instance.plugin_handle();
+        let count = params_ext.count(&handle);
+        let mut out = Vec::with_capacity(count as usize);
+        let mut info_buf = ParamInfoBuffer::new();
+        let mut text_buf = [0_u8; 128];
+        for idx in 0..count {
+            let Some(info) = params_ext.get_info(&handle, idx, &mut info_buf) else {
+                continue;
+            };
+            if info.flags.contains(ParamInfoFlags::IS_HIDDEN) {
+                continue;
+            }
+            let value = params_ext
+                .get_value(&handle, info.id)
+                .unwrap_or(info.default_value);
+            let display = params_ext
+                .value_to_text(&handle, info.id, value, &mut text_buf)
+                .ok()
+                .map(|text| String::from_utf8_lossy(text).into_owned())
+                .unwrap_or_else(|| format!("{value:.3}"));
+            out.push(ClapParamInfo {
+                id: info.id.get(),
+                name: String::from_utf8_lossy(info.name).into_owned(),
+                module: String::from_utf8_lossy(info.module).into_owned(),
+                min_value: info.min_value,
+                max_value: info.max_value,
+                default_value: info.default_value,
+                value,
+                display,
+                is_stepped: info.flags.contains(ParamInfoFlags::IS_STEPPED),
+                is_readonly: info.flags.contains(ParamInfoFlags::IS_READONLY),
+            });
+        }
+        out
+    }
+
+    /// Formats a parameter value using the plugin's `params.value_to_text` if available.
+    #[must_use]
+    pub fn format_param_value(&mut self, param_id: u32, value: f64) -> Option<String> {
+        let params_ext = self
+            .instance
+            .access_shared_handler(|h| h.params.get().copied().flatten())?;
+        let clap_id = ClapId::new(param_id);
+        let handle = self.instance.plugin_handle();
+        let mut text_buf = [0_u8; 128];
+        params_ext
+            .value_to_text(&handle, clap_id, value, &mut text_buf)
+            .ok()
+            .map(|text| String::from_utf8_lossy(text).into_owned())
+    }
+
     /// Safely stops and deactivates a returned [`ClapAudioNode`] associated with this instance.
     pub fn deactivate_node(&mut self, node: Box<ClapAudioNode>) {
         let stopped = node.into_stopped();
@@ -892,6 +968,16 @@ impl ClapAudioNode {
 
     pub const fn set_bypassed(&mut self, bypassed: bool) {
         self.bypassed = bypassed;
+    }
+
+    /// Queues a real-time allocation-free parameter value change for the next `process_block`.
+    pub fn queue_param_value(&mut self, param_id: u32, value: f64) {
+        if (self.input_events.len() as usize) >= CLAP_EVENT_CAPACITY {
+            return;
+        }
+        let clap_id = ClapId::new(param_id);
+        let ev = ParamValueEvent::new(0, clap_id, Pckn::match_all(), value);
+        self.input_events.push(&ev);
     }
 
     /// Queues a real-time allocation-free note-on event for the next `process_block` call.
@@ -1287,6 +1373,13 @@ pub enum ClapTrackCommand {
         role: ClapPluginRole,
         bypassed: bool,
     },
+    /// Queue a real-time parameter value edit on a mounted track CLAP plugin.
+    SetParam {
+        track_id: u64,
+        role: ClapPluginRole,
+        param_id: u32,
+        value: f64,
+    },
 }
 
 impl fmt::Debug for ClapTrackCommand {
@@ -1311,6 +1404,18 @@ impl fmt::Debug for ClapTrackCommand {
                 .field("track_id", track_id)
                 .field("role", role)
                 .field("bypassed", bypassed)
+                .finish(),
+            Self::SetParam {
+                track_id,
+                role,
+                param_id,
+                value,
+            } => f
+                .debug_struct("SetParam")
+                .field("track_id", track_id)
+                .field("role", role)
+                .field("param_id", param_id)
+                .field("value", value)
                 .finish(),
         }
     }
@@ -1457,6 +1562,25 @@ impl ClapPluginRack {
                     node.reset();
                 }
                 node.set_bypassed(bypassed);
+            }
+        }
+    }
+
+    /// Queues a real-time parameter value change on `(track_id, role)` (zero allocation).
+    pub fn queue_param_value(
+        &mut self,
+        track_id: u64,
+        role: ClapPluginRole,
+        param_id: u32,
+        value: f64,
+    ) {
+        if let Some(slot) = self.find_slot_mut(track_id) {
+            let node = match role {
+                ClapPluginRole::Instrument => &mut slot.instrument,
+                ClapPluginRole::Effect => &mut slot.effect,
+            };
+            if let Some(node) = node {
+                node.queue_param_value(param_id, value);
             }
         }
     }

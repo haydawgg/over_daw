@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use daw_core::LiveMidiEvent;
 use midir::{ConnectErrorKind, Ignore, InitError, MidiInput, MidiInputConnection};
-use rtrb::Producer;
+use rtrb::{Consumer, Producer, RingBuffer};
 
 const CLIENT_NAME: &str = "OverDAW MIDI Input";
 const PORT_CONN_NAME: &str = "overdaw-midi-in";
@@ -100,14 +100,27 @@ pub fn list_midi_input_ports() -> Result<Vec<String>, MidiInputError> {
 struct MidiCallbackState {
     tx: Option<Producer<LiveMidiEvent>>,
     handoff: Arc<Mutex<Option<Producer<LiveMidiEvent>>>>,
+    record_tx: Option<Producer<LiveMidiEvent>>,
+    record_handoff: Arc<Mutex<Option<Producer<LiveMidiEvent>>>>,
     activity_count: Arc<AtomicU64>,
 }
 
 impl MidiCallbackState {
-    fn into_producer(mut self) -> Option<Producer<LiveMidiEvent>> {
-        self.tx
+    fn into_producers(
+        mut self,
+    ) -> (
+        Option<Producer<LiveMidiEvent>>,
+        Option<Producer<LiveMidiEvent>>,
+    ) {
+        let tx = self
+            .tx
             .take()
-            .or_else(|| self.handoff.lock().ok().and_then(|mut g| g.take()))
+            .or_else(|| self.handoff.lock().ok().and_then(|mut g| g.take()));
+        let record_tx = self
+            .record_tx
+            .take()
+            .or_else(|| self.record_handoff.lock().ok().and_then(|mut g| g.take()));
+        (tx, record_tx)
     }
 }
 
@@ -115,6 +128,8 @@ impl MidiCallbackState {
 pub struct MidiInputHost {
     connection: Option<MidiInputConnection<MidiCallbackState>>,
     producer: Option<Producer<LiveMidiEvent>>,
+    record_producer: Option<Producer<LiveMidiEvent>>,
+    record_consumer: Consumer<LiveMidiEvent>,
     connected_port_name: Option<String>,
     activity_count: Arc<AtomicU64>,
 }
@@ -123,11 +138,21 @@ impl MidiInputHost {
     /// Creates a disconnected host attached to the engine's `midi_tx` ring-buffer producer.
     #[must_use]
     pub fn new(midi_tx: Producer<LiveMidiEvent>) -> Self {
+        let (record_producer, record_consumer) = RingBuffer::new(1024);
         Self {
             connection: None,
             producer: Some(midi_tx),
+            record_producer: Some(record_producer),
+            record_consumer,
             connected_port_name: None,
             activity_count: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Drains any hardware MIDI events captured since the last poll for UI recording/monitoring.
+    pub fn drain_recorded_events(&mut self, out: &mut Vec<LiveMidiEvent>) {
+        while let Ok(ev) = self.record_consumer.pop() {
+            out.push(ev);
         }
     }
 
@@ -185,12 +210,15 @@ impl MidiInputHost {
             return Err(MidiInputError::PortNotFound(port_name.to_owned()));
         };
 
-        // Keep a handoff slot so if `midir::MidiInput::connect` drops callback data on
-        // error, `self.producer` is recovered cleanly instead of losing the SPSC endpoint.
+        // Keep handoff slots so if `midir::MidiInput::connect` drops callback data on
+        // error, `self.producer` and `self.record_producer` are recovered cleanly.
         let handoff = Arc::new(Mutex::new(Some(producer)));
+        let record_handoff = Arc::new(Mutex::new(self.record_producer.take()));
         let callback_state = MidiCallbackState {
             tx: None,
             handoff: Arc::clone(&handoff),
+            record_tx: None,
+            record_handoff: Arc::clone(&record_handoff),
             activity_count: Arc::clone(&self.activity_count),
         };
 
@@ -203,11 +231,20 @@ impl MidiInputHost {
                 {
                     state.tx = guard.take();
                 }
-                if let Some(ev) = parse_midi_bytes(bytes)
-                    && let Some(tx) = state.tx.as_mut()
-                    && tx.push(ev).is_ok()
+                if state.record_tx.is_none()
+                    && let Ok(mut guard) = state.record_handoff.try_lock()
                 {
-                    state.activity_count.fetch_add(1, Ordering::Relaxed);
+                    state.record_tx = guard.take();
+                }
+                if let Some(ev) = parse_midi_bytes(bytes) {
+                    if let Some(rec) = state.record_tx.as_mut() {
+                        let _ = rec.push(ev);
+                    }
+                    if let Some(tx) = state.tx.as_mut()
+                        && tx.push(ev).is_ok()
+                    {
+                        state.activity_count.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
             },
             callback_state,
@@ -219,6 +256,7 @@ impl MidiInputHost {
             }
             Err(err) => {
                 self.producer = handoff.lock().ok().and_then(|mut g| g.take());
+                self.record_producer = record_handoff.lock().ok().and_then(|mut g| g.take());
                 let msg = match err.kind() {
                     ConnectErrorKind::InvalidPort => "invalid or disconnected port".to_owned(),
                     ConnectErrorKind::Other(reason) => reason.to_owned(),
@@ -228,12 +266,16 @@ impl MidiInputHost {
         }
     }
 
-    /// Closes the active MIDI connection (if any) and retains the SPSC `Producer`.
+    /// Closes the active MIDI connection (if any) and retains the SPSC `Producer`s.
     pub fn disconnect(&mut self) {
         if let Some(conn) = self.connection.take() {
             let (_midi_in, state) = conn.close();
+            let (tx, record_tx) = state.into_producers();
             if self.producer.is_none() {
-                self.producer = state.into_producer();
+                self.producer = tx;
+            }
+            if self.record_producer.is_none() {
+                self.record_producer = record_tx;
             }
         }
         self.connected_port_name = None;

@@ -14,8 +14,8 @@ pub mod synth;
 
 pub use audio_file::{AudioBufferCache, AudioDecodeError, decode_audio_bytes, decode_audio_file};
 pub use clap_host::{
-    ClapAudioNode, ClapHostError, ClapPluginRack, DiscoveredClapPlugin, OverDawClapHost,
-    default_clap_search_paths, scan_clap_plugins,
+    ClapAudioNode, ClapHostError, ClapParamInfo, ClapPluginRack, DiscoveredClapPlugin,
+    OverDawClapHost, default_clap_search_paths, scan_clap_plugins,
 };
 pub use export::{
     ExportConfig, ExportError, ExportOptions, ExportRange, ExportSummary, WavFormat,

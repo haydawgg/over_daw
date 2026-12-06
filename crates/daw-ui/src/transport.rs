@@ -7,12 +7,23 @@ use daw_core::{
 };
 use eframe::egui;
 
+/// Recording display & control options passed into [`TransportBar::ui`].
+pub struct TransportRecordUi<'a> {
+    pub recording: bool,
+    pub count_in_label: Option<&'a str>,
+    pub count_in_bars: &'a mut u8,
+}
+
 /// Action and undo-tracking signals returned by [`TransportBar::ui`].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct TransportOutput {
     pub panic_requested: bool,
     pub gesture_active: bool,
     pub discrete_edited: bool,
+    pub overview_tick: Option<u64>,
+    pub stopped: bool,
+    pub record_toggled: bool,
+    pub open_audio_settings: bool,
 }
 
 /// Transient UI state for the DAW transport bar (canonical settings live in `TransportState`).
@@ -127,17 +138,21 @@ impl TransportBar {
     }
 
     /// Renders transport controls and live playhead readout bound directly to `transport`.
+    #[allow(clippy::too_many_arguments)]
     pub fn ui(
         &mut self,
         ui: &mut egui::Ui,
         transport: &mut TransportState,
         total_display_bars: u32,
+        viewport: Option<(u64, u64)>,
+        record: TransportRecordUi<'_>,
         mut cmd_tx: Option<&mut EngineCommands>,
     ) -> TransportOutput {
         let mut out = TransportOutput::default();
         let sig = transport.time_signature;
         let ticks_per_bar = sig.ticks_per_bar().max(1);
         let max_bars = total_display_bars.max(4);
+        let recording = record.recording || record.count_in_label.is_some();
 
         ui.horizontal_wrapped(|ui| {
             let play_label = match self.requested_playing {
@@ -160,22 +175,75 @@ impl TransportBar {
             });
 
             if ui
-                .add_enabled(cmd_tx.is_some(), play_btn.min_size(egui::vec2(74.0, 28.0)))
+                .add_enabled(
+                    cmd_tx.is_some() && !recording,
+                    play_btn.min_size(egui::vec2(68.0, 28.0)),
+                )
                 .on_disabled_hover_text("Select an audio output in Audio & MIDI Settings")
                 .clicked()
             {
                 self.toggle_play(transport, cmd_tx.as_deref_mut());
             }
 
-            if ui
-                .add_sized([60.0, 28.0], egui::Button::new("Stop"))
-                .clicked()
+            if cmd_tx.is_none()
+                && ui
+                    .add_sized([124.0, 28.0], egui::Button::new("Set Up Audio…"))
+                    .on_hover_text("Choose an audio output device to enable playback")
+                    .clicked()
             {
-                self.stop_and_rewind(transport, cmd_tx.as_deref_mut());
+                out.open_audio_settings = true;
             }
 
             if ui
-                .add_sized([60.0, 28.0], egui::Button::new("Panic"))
+                .add_sized([54.0, 28.0], egui::Button::new("Stop"))
+                .clicked()
+            {
+                out.stopped = true;
+            }
+
+            let rec_label = record.count_in_label.unwrap_or(if record.recording {
+                "● Stop Rec"
+            } else {
+                "● Rec"
+            });
+            let rec_fill = if record.recording {
+                egui::Color32::from_rgb(220, 56, 56)
+            } else if record.count_in_label.is_some() {
+                egui::Color32::from_rgb(224, 156, 48)
+            } else {
+                egui::Color32::from_rgb(76, 42, 46)
+            };
+            let rec_btn = egui::Button::new(
+                egui::RichText::new(rec_label)
+                    .strong()
+                    .color(egui::Color32::WHITE),
+            )
+            .fill(rec_fill);
+            if ui
+                .add_enabled(cmd_tx.is_some(), rec_btn.min_size(egui::vec2(64.0, 28.0)))
+                .on_hover_text("Record MIDI onto the armed track")
+                .on_disabled_hover_text("Select an audio output before recording")
+                .clicked()
+            {
+                out.record_toggled = true;
+            }
+
+            let count_in_text = match *record.count_in_bars {
+                0 => "No Count-in",
+                1 => "1 Bar Count-in",
+                _ => "2 Bar Count-in",
+            };
+            egui::ComboBox::from_id_salt("transport_count_in")
+                .selected_text(count_in_text)
+                .width(96.0)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(record.count_in_bars, 0, "No Count-in");
+                    ui.selectable_value(record.count_in_bars, 1, "1 Bar Count-in");
+                    ui.selectable_value(record.count_in_bars, 2, "2 Bar Count-in");
+                });
+
+            if ui
+                .add_sized([54.0, 28.0], egui::Button::new("Panic"))
                 .on_hover_text("Release all active voices (Esc)")
                 .clicked()
             {
@@ -238,7 +306,10 @@ impl TransportBar {
                 egui::Color32::from_rgb(48, 54, 64)
             });
 
-            if ui.add_sized([58.0, 26.0], loop_btn).clicked() {
+            if ui
+                .add_enabled(!recording, loop_btn.min_size(egui::vec2(58.0, 26.0)))
+                .clicked()
+            {
                 transport.loop_region.enabled = !transport.loop_region.enabled;
                 if let Some(tx) = cmd_tx.as_deref_mut() {
                     tx.send(Command::SetLoopEnabled(transport.loop_region.enabled));
@@ -296,7 +367,17 @@ impl TransportBar {
 
         // Interactive bar progress & click-to-seek strip.
         ui.add_space(4.0);
-        self.draw_bar_progress(ui, transport, max_bars, cmd_tx);
+        out.overview_tick = self.draw_bar_progress(
+            ui,
+            transport,
+            max_bars,
+            viewport,
+            if recording || out.stopped {
+                None
+            } else {
+                cmd_tx
+            },
+        );
         out
     }
 
@@ -305,13 +386,16 @@ impl TransportBar {
         ui: &mut egui::Ui,
         transport: &mut TransportState,
         total_display_bars: u32,
+        viewport: Option<(u64, u64)>,
         cmd_tx: Option<&mut EngineCommands>,
-    ) {
+    ) -> Option<u64> {
         let sig = transport.time_signature;
         let ticks_per_bar = sig.ticks_per_bar().max(1);
         let total_ticks = u64::from(total_display_bars.max(4)) * ticks_per_bar;
         let desired_size = egui::vec2(ui.available_width().max(120.0), 18.0);
         let (rect, resp) = ui.allocate_exact_size(desired_size, egui::Sense::click_and_drag());
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Song overview"));
+        let mut navigate_to = None;
 
         if resp.hovered() || resp.dragged() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -319,12 +403,17 @@ impl TransportBar {
 
         if (resp.clicked() || resp.dragged())
             && let Some(pointer_pos) = resp.interact_pointer_pos()
+            && crate::editor_shortcuts_allowed(ui.ctx())
         {
             let frac = ((pointer_pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
             let seek_tick = (f64::from(frac) * (total_ticks as f64)).round() as u64;
             if resp.clicked() || resp.drag_started() || self.last_seek_tick != Some(seek_tick) {
                 self.last_seek_tick = Some(seek_tick);
-                self.issue_seek_tick(seek_tick, transport, cmd_tx);
+                navigate_to = Some(seek_tick);
+                // A plain click seeks. Dragging the overview pans the arranger.
+                if resp.clicked() {
+                    self.issue_seek_tick(seek_tick, transport, cmd_tx);
+                }
             }
         } else if !resp.dragged() {
             self.last_seek_tick = None;
@@ -407,6 +496,22 @@ impl TransportBar {
             )
         };
         let playhead_x = rect.left() + rect.width() * ((needle_tick as f32) / total_f);
+        if let Some((start, end)) = viewport {
+            let x =
+                |tick: u64| rect.left() + rect.width() * (tick.min(total_ticks) as f32 / total_f);
+            let visible = egui::Rect::from_min_max(
+                egui::pos2(x(start), rect.top()),
+                egui::pos2(x(end).max(x(start) + 1.0).min(rect.right()), rect.bottom()),
+            );
+            if visible.is_positive() {
+                painter.rect_stroke(
+                    visible,
+                    2.0,
+                    egui::Stroke::new(1.0, egui::Color32::from_rgb(136, 178, 205)),
+                    egui::StrokeKind::Inside,
+                );
+            }
+        }
         let needle_color = if past_end {
             egui::Color32::from_rgb(250, 194, 72)
         } else {
@@ -419,5 +524,6 @@ impl TransportBar {
             ],
             egui::Stroke::new(2.0, needle_color),
         );
+        navigate_to
     }
 }

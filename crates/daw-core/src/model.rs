@@ -281,6 +281,10 @@ pub struct Track {
     pub pan: f32,
     pub muted: bool,
     pub solo: bool,
+    #[serde(default)]
+    pub armed: bool,
+    #[serde(default = "default_true")]
+    pub monitor_input: bool,
     pub patch: SynthPatch,
     #[serde(default)]
     pub filter: FilterParams,
@@ -291,6 +295,10 @@ pub struct Track {
     pub clap_instrument: Option<ClapPluginConfig>,
     #[serde(default)]
     pub clap_effect: Option<ClapPluginConfig>,
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 /// Transport state persisted with the project and mirrored in the UI.
@@ -376,6 +384,8 @@ impl Project {
                 pan: 0.0,
                 muted: false,
                 solo: false,
+                armed: true,
+                monitor_input: true,
                 patch: SynthPatch::default(),
                 filter: FilterParams::default(),
                 clips: Vec::new(),
@@ -597,6 +607,8 @@ impl Project {
             pan: 0.0,
             muted: false,
             solo: false,
+            armed: true,
+            monitor_input: true,
             patch: SynthPatch::default(),
             filter: FilterParams::default(),
             clips: vec![clip],
@@ -656,6 +668,8 @@ impl Project {
             pan: 0.0,
             muted: false,
             solo: false,
+            armed: false,
+            monitor_input: true,
             patch: SynthPatch::default(),
             filter: FilterParams::default(),
             clips: Vec::new(),
@@ -1002,6 +1016,35 @@ impl Project {
         changed
     }
 
+    /// Transposes only the notes whose IDs appear in `note_ids` by `semitones` (clamped to `0..=127`).
+    pub fn transpose_notes(
+        &mut self,
+        track_id: u64,
+        clip_id: u64,
+        note_ids: &[u64],
+        semitones: i8,
+    ) -> bool {
+        if semitones == 0 || note_ids.is_empty() {
+            return false;
+        }
+        let Some(clip) = self.clip_mut(track_id, clip_id) else {
+            return false;
+        };
+        let shift = i16::from(semitones);
+        let mut changed = false;
+        for note in &mut clip.notes {
+            if !note_ids.contains(&note.id) {
+                continue;
+            }
+            let next_pitch = (i16::from(note.pitch) + shift).clamp(0, 127) as u8;
+            if next_pitch != note.pitch {
+                note.pitch = next_pitch;
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// Removes all notes inside `(track_id, clip_id)`. Returns `true` if the clip was non-empty.
     pub fn clear_clip(&mut self, track_id: u64, clip_id: u64) -> bool {
         let Some(clip) = self.clip_mut(track_id, clip_id) else {
@@ -1177,6 +1220,8 @@ mod tests {
             pan: 0.0,
             muted: false,
             solo: false,
+            armed: false,
+            monitor_input: true,
             patch: SynthPatch::default(),
             filter: FilterParams::default(),
             clips: vec![clip_ok, clip_empty],
@@ -1477,5 +1522,34 @@ mod tests {
             vec![1, 2, 3, 4]
         );
         assert!(parsed.tracks[0].clap_effect.is_none());
+    }
+
+    #[test]
+    fn transpose_notes_affects_only_selected_notes_and_clamps() {
+        let mut project = Project::demo_4bar();
+        let t1 = project.tracks[0].id;
+        let c1 = project.add_clip(t1, "Chord", 0, 3_840).unwrap();
+        let n1 = project.add_note(t1, c1, 60, 100, 0, 480).unwrap();
+        let n2 = project.add_note(t1, c1, 64, 100, 0, 480).unwrap();
+        let n3 = project.add_note(t1, c1, 127, 100, 0, 480).unwrap();
+
+        assert!(project.transpose_notes(t1, c1, &[n1, n3], 2));
+        let clip = project.clip(t1, c1).unwrap();
+        assert_eq!(clip.notes.iter().find(|n| n.id == n1).unwrap().pitch, 62);
+        assert_eq!(clip.notes.iter().find(|n| n.id == n2).unwrap().pitch, 64);
+        assert_eq!(clip.notes.iter().find(|n| n.id == n3).unwrap().pitch, 127);
+    }
+
+    #[test]
+    fn track_armed_and_monitor_input_deserialize_backward_compatibly() {
+        let project = Project::demo_4bar();
+        let mut value: serde_json::Value =
+            serde_json::from_str(&project.to_json_pretty().unwrap()).unwrap();
+        let obj = value["tracks"][0].as_object_mut().unwrap();
+        obj.remove("armed");
+        obj.remove("monitor_input");
+        let loaded = Project::from_json(&value.to_string()).unwrap();
+        assert!(!loaded.tracks[0].armed);
+        assert!(loaded.tracks[0].monitor_input);
     }
 }

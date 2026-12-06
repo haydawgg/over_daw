@@ -6,7 +6,9 @@
 
 use std::time::Duration;
 
-use daw_core::{GridDivision, MidiNote, Project, snap_tick, snap_tick_floor};
+use daw_core::{
+    GridDivision, MidiNote, Project, snap_tick, snap_tick_floor, tick_to_musical_position,
+};
 use eframe::egui;
 
 use crate::EditorFocus;
@@ -67,6 +69,7 @@ pub struct PianoRollView {
     active_clip_key: Option<(u64, u64)>,
     pending_center_scroll: Option<f32>,
     show_note_editor: bool,
+    show_raw_values: bool,
     handled_press_as_drag: bool,
     handled_vel_press_as_drag: bool,
     pending_click_audition: Option<(u64, u8, f64)>,
@@ -84,6 +87,7 @@ impl Default for PianoRollView {
             active_clip_key: None,
             pending_center_scroll: None,
             show_note_editor: false,
+            show_raw_values: false,
             handled_press_as_drag: false,
             handled_vel_press_as_drag: false,
             pending_click_audition: None,
@@ -250,9 +254,48 @@ impl PianoRollView {
                 }
             });
             ui.menu_button("Notes", |ui| {
+                let has_selection = !self.selected_notes.is_empty();
+                if has_selection {
+                    ui.weak(format!(
+                        "Selection ({} selected)",
+                        self.selected_notes.len()
+                    ));
+                    for (label, semitones) in [
+                        ("Transpose Selected Down 1 Semitone", -1),
+                        ("Transpose Selected Up 1 Semitone", 1),
+                    ] {
+                        if ui.button(label).clicked() {
+                            *editor_focus = EditorFocus::PianoRoll;
+                            out.sequence_dirty |= project.transpose_notes(
+                                track_id,
+                                clip_id,
+                                &self.selected_notes,
+                                semitones,
+                            );
+                            out.discrete_edited |= out.sequence_dirty;
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    ui.weak("Whole Clip");
+                }
                 for (label, semitones) in [
-                    ("Transpose Down 1 Semitone", -1),
-                    ("Transpose Up 1 Semitone", 1),
+                    (
+                        if has_selection {
+                            "Transpose Whole Clip Down 1 Semitone"
+                        } else {
+                            "Transpose Clip Down 1 Semitone"
+                        },
+                        -1,
+                    ),
+                    (
+                        if has_selection {
+                            "Transpose Whole Clip Up 1 Semitone"
+                        } else {
+                            "Transpose Clip Up 1 Semitone"
+                        },
+                        1,
+                    ),
                 ] {
                     if ui.button(label).clicked() {
                         *editor_focus = EditorFocus::PianoRoll;
@@ -263,10 +306,7 @@ impl PianoRollView {
                 }
                 ui.separator();
                 if ui
-                    .add_enabled(
-                        !self.selected_notes.is_empty(),
-                        egui::Button::new("Delete Selected"),
-                    )
+                    .add_enabled(has_selection, egui::Button::new("Delete Selected"))
                     .clicked()
                 {
                     *editor_focus = EditorFocus::PianoRoll;
@@ -442,8 +482,10 @@ impl PianoRollView {
 
         // Delete selected notes on Delete / Backspace when piano roll has exclusive focus.
         if *editor_focus == EditorFocus::PianoRoll
+            && crate::editor_shortcuts_allowed(ui.ctx())
             && !ui.ctx().egui_wants_keyboard_input()
-            && ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace))
+            && (crate::key_pressed_once(ui, egui::Key::Delete)
+                || crate::key_pressed_once(ui, egui::Key::Backspace))
             && !self.selected_notes.is_empty()
             && project.delete_notes(track_id, clip_id, &self.selected_notes) > 0
         {
@@ -471,6 +513,9 @@ impl PianoRollView {
         clip_id: u64,
         out: &mut PianoRollOutput,
     ) {
+        let sig = project.transport.time_signature;
+        let ticks_per_beat = sig.ticks_per_beat().max(1);
+        let ticks_per_bar = sig.ticks_per_bar().max(1);
         let Some(clip) = project.clip(track_id, clip_id) else {
             return;
         };
@@ -484,19 +529,29 @@ impl PianoRollView {
         let mut remove = None;
         let mut add = false;
         ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut self.show_raw_values, "Raw ticks/MIDI");
             if !clip.notes.is_empty() {
-                let change = egui::ComboBox::from_label("Note").width(142.0).show_index(
+                let change = egui::ComboBox::from_label("Note").width(156.0).show_index(
                     ui,
                     &mut index,
                     clip.notes.len(),
                     |index| {
                         let note = &clip.notes[index];
-                        format!(
-                            "{} · {} · tick {}",
-                            index + 1,
-                            pitch_name(note.pitch),
-                            note.start_tick + 1
-                        )
+                        if self.show_raw_values {
+                            format!(
+                                "{} · MIDI {} · tick {}",
+                                index + 1,
+                                note.pitch,
+                                note.start_tick
+                            )
+                        } else {
+                            format!(
+                                "{} · {} · {}",
+                                index + 1,
+                                pitch_name(note.pitch),
+                                tick_to_musical_position(note.start_tick, sig)
+                            )
+                        }
                     },
                 );
                 let note = clip.notes[index];
@@ -506,29 +561,99 @@ impl PianoRollView {
                     self.pending_center_scroll = Some(pitch_to_y(0.0, note.pitch, self.row_height));
                 }
                 let mut value = note;
-                let pitch = ui.label("Pitch");
-                let pitch = ui
-                    .add(egui::DragValue::new(&mut value.pitch).range(0..=127))
-                    .labelled_by(pitch.id);
-                let start = ui.label("Start (ticks)");
-                let start = ui
-                    .add(
-                        egui::DragValue::new(&mut value.start_tick)
-                            .range(0..=length.saturating_sub(1)),
-                    )
-                    .labelled_by(start.id);
-                let duration = ui.label("Length (ticks)");
-                let duration = ui
-                    .add(
-                        egui::DragValue::new(&mut value.duration_ticks)
-                            .range(1..=length.saturating_sub(value.start_tick).max(1)),
-                    )
-                    .labelled_by(duration.id);
+                let mut responses = Vec::with_capacity(6);
+                if self.show_raw_values {
+                    let pitch = ui.label("Pitch (MIDI)");
+                    responses.push(
+                        ui.add(egui::DragValue::new(&mut value.pitch).range(0..=127))
+                            .labelled_by(pitch.id),
+                    );
+                    let start = ui.label("Start (ticks)");
+                    responses.push(
+                        ui.add(
+                            egui::DragValue::new(&mut value.start_tick)
+                                .range(0..=length.saturating_sub(1)),
+                        )
+                        .labelled_by(start.id),
+                    );
+                    let duration = ui.label("Length (ticks)");
+                    responses.push(
+                        ui.add(
+                            egui::DragValue::new(&mut value.duration_ticks)
+                                .range(1..=length.saturating_sub(value.start_tick).max(1)),
+                        )
+                        .labelled_by(duration.id),
+                    );
+                } else {
+                    let pitch = ui.label("Pitch");
+                    responses.push(
+                        ui.add(
+                            egui::DragValue::new(&mut value.pitch)
+                                .range(0..=127)
+                                .custom_formatter(|v, _| {
+                                    pitch_name(v.round().clamp(0.0, 127.0) as u8)
+                                })
+                                .custom_parser(|text| parse_pitch_name(text).map(f64::from)),
+                        )
+                        .labelled_by(pitch.id),
+                    );
+                    let pos = tick_to_musical_position(value.start_tick, sig);
+                    let max_bars = ((length.saturating_sub(1)) / ticks_per_bar) as u32 + 1;
+                    let mut bar = pos.bar;
+                    let mut beat = pos.beat;
+                    let mut sub = pos.tick;
+                    let bar_lbl = ui.label("Bar");
+                    let bar_resp = ui
+                        .add(egui::DragValue::new(&mut bar).range(1..=max_bars))
+                        .labelled_by(bar_lbl.id);
+                    let beat_lbl = ui.label("Beat");
+                    let beat_resp = ui
+                        .add(
+                            egui::DragValue::new(&mut beat)
+                                .range(1..=u32::from(sig.numerator.max(1))),
+                        )
+                        .labelled_by(beat_lbl.id);
+                    let sub_lbl = ui.label("Tick");
+                    let sub_resp = ui
+                        .add(
+                            egui::DragValue::new(&mut sub)
+                                .range(0..=(ticks_per_beat.saturating_sub(1) as u32)),
+                        )
+                        .labelled_by(sub_lbl.id);
+                    if bar_resp.changed() || beat_resp.changed() || sub_resp.changed() {
+                        let new_tick = u64::from(bar.saturating_sub(1)) * ticks_per_bar
+                            + u64::from(beat.saturating_sub(1)) * ticks_per_beat
+                            + u64::from(sub);
+                        value.start_tick = new_tick.min(length.saturating_sub(1));
+                    }
+                    responses.push(bar_resp);
+                    responses.push(beat_resp);
+                    responses.push(sub_resp);
+
+                    let max_dur = length.saturating_sub(value.start_tick).max(1);
+                    let mut beats = value.duration_ticks as f64 / ticks_per_beat as f64;
+                    let max_beats = max_dur as f64 / ticks_per_beat as f64;
+                    let len_lbl = ui.label("Length (beats)");
+                    let len_resp = ui
+                        .add(
+                            egui::DragValue::new(&mut beats)
+                                .range((1.0 / ticks_per_beat as f64)..=max_beats)
+                                .speed(0.05)
+                                .fixed_decimals(2),
+                        )
+                        .labelled_by(len_lbl.id);
+                    if len_resp.changed() {
+                        value.duration_ticks =
+                            ((beats * ticks_per_beat as f64).round() as u64).clamp(1, max_dur);
+                    }
+                    responses.push(len_resp);
+                }
                 let velocity = ui.label("Velocity");
-                let velocity = ui
-                    .add(egui::DragValue::new(&mut value.velocity).range(1..=127))
-                    .labelled_by(velocity.id);
-                for response in [pitch, start, duration, velocity] {
+                responses.push(
+                    ui.add(egui::DragValue::new(&mut value.velocity).range(1..=127))
+                        .labelled_by(velocity.id),
+                );
+                for response in responses {
                     out.gesture_active |=
                         response.dragged() || response.is_pointer_button_down_on();
                     if response.changed() {
@@ -1399,6 +1524,37 @@ fn pitch_name(pitch: u8) -> String {
     )
 }
 
+fn parse_pitch_name(input: &str) -> Option<u8> {
+    let trimmed = input.trim();
+    if let Ok(midi) = trimmed.parse::<u8>() {
+        return (midi <= 127).then_some(midi);
+    }
+    let mut chars = trimmed.chars();
+    let letter = chars.next()?.to_ascii_uppercase();
+    let base: i16 = match letter {
+        'C' => 0,
+        'D' => 2,
+        'E' => 4,
+        'F' => 5,
+        'G' => 7,
+        'A' => 9,
+        'B' => 11,
+        _ => return None,
+    };
+    let rest = chars.as_str();
+    let (accidental, octave_str) =
+        if let Some(r) = rest.strip_prefix('#').or_else(|| rest.strip_prefix('♯')) {
+            (1_i16, r)
+        } else if let Some(r) = rest.strip_prefix('b').or_else(|| rest.strip_prefix('♭')) {
+            (-1_i16, r)
+        } else {
+            (0_i16, rest)
+        };
+    let octave: i16 = octave_str.trim().parse().ok()?;
+    let midi = (octave + 1) * 12 + base + accidental;
+    (0..=127).contains(&midi).then_some(midi as u8)
+}
+
 fn pitch_to_y(grid_top: f32, pitch: u8, row_height: f32) -> f32 {
     let clamped = pitch.clamp(MIN_PITCH, MAX_PITCH);
     grid_top + f32::from(MAX_PITCH - clamped) * row_height
@@ -1557,5 +1713,15 @@ mod tests {
                 .iter()
                 .any(|label| label.contains("length 240, velocity 100"))
         );
+    }
+
+    #[test]
+    fn pitch_name_parser_handles_musical_names_and_midi_numbers() {
+        assert_eq!(parse_pitch_name("C4"), Some(60));
+        assert_eq!(parse_pitch_name("F#3"), Some(54));
+        assert_eq!(parse_pitch_name("Bb2"), Some(46));
+        assert_eq!(parse_pitch_name("60"), Some(60));
+        assert_eq!(parse_pitch_name("128"), None);
+        assert_eq!(parse_pitch_name("H4"), None);
     }
 }
