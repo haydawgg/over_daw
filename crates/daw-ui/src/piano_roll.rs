@@ -12,6 +12,7 @@ use daw_core::{
 use eframe::egui;
 
 use crate::EditorFocus;
+use crate::clipboard::{self, ClipboardItem};
 
 const MIN_PITCH: u8 = 0;
 const MAX_PITCH: u8 = 127;
@@ -26,6 +27,8 @@ pub struct PianoRollOutput {
     pub discrete_edited: bool,
     /// Live audition events `(track_id, is_note_on, pitch, velocity)` emitted for the synth.
     pub audition_events: Vec<(u64, bool, u8, u8)>,
+    /// Short confirmation for the status bar (e.g. "Copied 4 notes").
+    pub status: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -53,10 +56,19 @@ enum PianoDrag {
         last_delta_pitch: i16,
         auditioned_pitch: u8,
     },
+    /// Resizes every selected note by the grabbed note's length change.
     Resizing {
         note_id: u64,
+        /// `(note_id, start_tick, original duration)` for each selected note.
+        initial: Vec<(u64, u64, u64)>,
     },
     EditingVelocity,
+    /// Rubber-band selection; positions are relative to the grid's top-left corner.
+    Marquee {
+        origin: egui::Vec2,
+        current: egui::Vec2,
+        base: Vec<u64>,
+    },
 }
 
 /// Interactive Piano Roll editor state.
@@ -74,6 +86,10 @@ pub struct PianoRollView {
     handled_vel_press_as_drag: bool,
     pending_click_audition: Option<(u64, u8, f64)>,
     drag: PianoDrag,
+    /// Absolute `(x, y)` scroll offsets to apply next frame (pointer-anchored zoom).
+    pending_scroll: (Option<f32>, Option<f32>),
+    /// Grid viewport and scroll offset from the previous frame, for zoom anchoring.
+    last_viewport: Option<(egui::Rect, egui::Vec2)>,
 }
 
 impl Default for PianoRollView {
@@ -92,6 +108,8 @@ impl Default for PianoRollView {
             handled_vel_press_as_drag: false,
             pending_click_audition: None,
             drag: PianoDrag::None,
+            pending_scroll: (None, None),
+            last_viewport: None,
         }
     }
 }
@@ -111,7 +129,10 @@ impl PianoRollView {
                 auditioned_pitch: pitch,
                 ..
             } => Some((track_id, pitch)),
-            PianoDrag::None | PianoDrag::Resizing { .. } | PianoDrag::EditingVelocity => None,
+            PianoDrag::None
+            | PianoDrag::Resizing { .. }
+            | PianoDrag::EditingVelocity
+            | PianoDrag::Marquee { .. } => None,
         };
         let click_audition = self
             .pending_click_audition
@@ -162,7 +183,10 @@ impl PianoRollView {
                 } => {
                     out.audition_events.push((track_id, false, pitch, 0));
                 }
-                PianoDrag::None | PianoDrag::Resizing { .. } | PianoDrag::EditingVelocity => {}
+                PianoDrag::None
+                | PianoDrag::Resizing { .. }
+                | PianoDrag::EditingVelocity
+                | PianoDrag::Marquee { .. } => {}
             }
         }
 
@@ -253,6 +277,17 @@ impl PianoRollView {
                     ui.close();
                 }
             });
+            let hint = ui.weak("ⓘ").on_hover_text(
+                "Click empty grid: add a note (or clear the selection)\n\
+                 Drag empty grid: box-select · Shift adds\n\
+                 Alt+drag: draw a note with its length\n\
+                 Drag a note's right edge: resize every selected note\n\
+                 Q quantize · Ctrl+A/C/X/V/D · Delete\n\
+                 Ctrl+wheel: zoom time · Ctrl+Shift+wheel: zoom pitch",
+            );
+            hint.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::Label, true, "Piano roll mouse and key help")
+            });
             ui.menu_button("Notes", |ui| {
                 let has_selection = !self.selected_notes.is_empty();
                 if has_selection {
@@ -305,16 +340,52 @@ impl PianoRollView {
                     }
                 }
                 ui.separator();
-                if ui
-                    .add_enabled(has_selection, egui::Button::new("Delete Selected"))
-                    .clicked()
-                {
-                    *editor_focus = EditorFocus::PianoRoll;
-                    out.sequence_dirty |=
-                        project.delete_notes(track_id, clip_id, &self.selected_notes) > 0;
-                    out.discrete_edited |= out.sequence_dirty;
-                    self.selected_notes.clear();
-                    ui.close();
+                let ctx = ui.ctx().clone();
+                let shortcut = |key| clipboard::shortcut_text(&ctx, key);
+                let pasteable = clipboard::in_app(&ctx)
+                    .filter(|item| matches!(item, ClipboardItem::Notes(_)));
+                let entries = [
+                    ("Select All", shortcut(egui::Key::A), has_notes),
+                    ("Copy", shortcut(egui::Key::C), has_selection),
+                    ("Cut", shortcut(egui::Key::X), has_selection),
+                    ("Paste", shortcut(egui::Key::V), pasteable.is_some()),
+                    ("Duplicate", shortcut(egui::Key::D), has_selection),
+                    (
+                        if has_selection { "Quantize Selected" } else { "Quantize Clip" },
+                        "Q".to_owned(),
+                        has_notes,
+                    ),
+                    ("Delete Selected", "Del".to_owned(), has_selection),
+                ];
+                for (label, keys, enabled) in entries {
+                    if ui
+                        .add_enabled(enabled, egui::Button::new(label).shortcut_text(keys))
+                        .clicked()
+                    {
+                        *editor_focus = EditorFocus::PianoRoll;
+                        let action = match label {
+                            "Select All" => NoteAction::SelectAll,
+                            "Copy" => NoteAction::Copy,
+                            "Cut" => NoteAction::Cut,
+                            "Duplicate" => NoteAction::Duplicate,
+                            "Quantize Selected" | "Quantize Clip" => NoteAction::Quantize,
+                            "Delete Selected" => NoteAction::Delete,
+                            _ => match pasteable.clone() {
+                                Some(item) => NoteAction::Paste(item),
+                                None => continue,
+                            },
+                        };
+                        let paste_at = paste_anchor(
+                            playhead_tick,
+                            clip_start_tick,
+                            clip_length_ticks,
+                            snap_step,
+                        );
+                        self.apply_note_action(
+                            &ctx, project, track_id, clip_id, action, paste_at, snap_step, &mut out,
+                        );
+                        ui.close();
+                    }
                 }
                 if ui
                     .add_enabled(has_notes, egui::Button::new("Clear Clip"))
@@ -333,6 +404,9 @@ impl PianoRollView {
             self.draw_note_editor(ui, project, track_id, clip_id, &mut out);
         }
         ui.add_space(4.0);
+
+        self.apply_wheel_zoom(ui, ticks_per_beat);
+        self.apply_edge_autoscroll(ui);
 
         // 2. Grid Dimensions & Layout.
         let px_per_tick = self.pixels_per_beat / (ticks_per_beat as f32);
@@ -372,6 +446,13 @@ impl PianoRollView {
                     scroll_area = scroll_area
                         .vertical_scroll_offset((target_y - grid_viewport_h * 0.5).max(0.0));
                 }
+                let (scroll_x, scroll_y) = std::mem::take(&mut self.pending_scroll);
+                if let Some(x) = scroll_x {
+                    scroll_area = scroll_area.horizontal_scroll_offset(x.max(0.0));
+                }
+                if let Some(y) = scroll_y {
+                    scroll_area = scroll_area.vertical_scroll_offset(y.max(0.0));
+                }
 
                 let scroll_out = scroll_area.show(ui, |ui| {
                     let (grid_rect, grid_resp) = ui.allocate_exact_size(
@@ -410,6 +491,7 @@ impl PianoRollView {
 
                 scroll_offset = scroll_out.state.clamped_offset();
                 grid_viewport_rect = scroll_out.inner_rect;
+                self.last_viewport = Some((grid_viewport_rect, scroll_offset));
             });
         });
         paint_piano_ruler(
@@ -480,18 +562,35 @@ impl PianoRollView {
             );
         });
 
-        // Delete selected notes on Delete / Backspace when piano roll has exclusive focus.
+        // Editing shortcuts when the piano roll has exclusive keyboard focus.
         if *editor_focus == EditorFocus::PianoRoll
             && crate::editor_shortcuts_allowed(ui.ctx())
             && !ui.ctx().egui_wants_keyboard_input()
-            && (crate::key_pressed_once(ui, egui::Key::Delete)
-                || crate::key_pressed_once(ui, egui::Key::Backspace))
-            && !self.selected_notes.is_empty()
-            && project.delete_notes(track_id, clip_id, &self.selected_notes) > 0
         {
-            self.selected_notes.clear();
-            out.sequence_dirty = true;
-            out.discrete_edited = true;
+            let edit = clipboard::edit_shortcuts(ui);
+            let delete = crate::key_pressed_once(ui, egui::Key::Delete)
+                || crate::key_pressed_once(ui, egui::Key::Backspace);
+            let action = if edit.select_all {
+                Some(NoteAction::SelectAll)
+            } else if edit.cut {
+                Some(NoteAction::Cut)
+            } else if edit.copy {
+                Some(NoteAction::Copy)
+            } else if delete {
+                Some(NoteAction::Delete)
+            } else if edit.duplicate {
+                Some(NoteAction::Duplicate)
+            } else if crate::key_pressed_once(ui, egui::Key::Q)
+                && ui.input(|i| i.modifiers.is_none())
+            {
+                Some(NoteAction::Quantize)
+            } else {
+                edit.paste.map(NoteAction::Paste)
+            };
+            if let Some(action) = action {
+                let paste_at = paste_anchor(playhead_tick, clip_start_tick, clip_length_ticks, snap_step);
+                self.apply_note_action(ui.ctx(), project, track_id, clip_id, action, paste_at, snap_step, &mut out);
+            }
         }
 
         out.gesture_active |= matches!(
@@ -706,6 +805,214 @@ impl PianoRollView {
         }
     }
 
+    /// Ctrl+wheel zooms time and Ctrl+Shift+wheel zooms pitch rows, keeping the
+    /// point under the mouse fixed.
+    fn apply_wheel_zoom(&mut self, ui: &egui::Ui, ticks_per_beat: u64) {
+        let Some((viewport, offset)) = self.last_viewport else {
+            return;
+        };
+        let (zoom, pointer, shift) = ui.input(|i| (i.zoom_delta(), i.pointer.hover_pos(), i.modifiers.shift));
+        let Some(pointer) = pointer.filter(|p| viewport.contains(*p)) else {
+            return;
+        };
+        if (zoom - 1.0).abs() < 1e-4 {
+            return;
+        }
+        let local = pointer - viewport.min;
+        if shift {
+            let row = (offset.y + local.y) / self.row_height;
+            self.row_height = (self.row_height * zoom).clamp(10.0, 26.0);
+            self.pending_scroll.1 = Some(row * self.row_height - local.y);
+        } else {
+            let tick = (offset.x + local.x) / (self.pixels_per_beat / ticks_per_beat as f32);
+            self.pixels_per_beat = (self.pixels_per_beat * zoom).clamp(32.0, 240.0);
+            let px_per_tick = self.pixels_per_beat / ticks_per_beat as f32;
+            self.pending_scroll.0 = Some(tick * px_per_tick - local.x);
+        }
+    }
+
+    /// Scrolls the grid while a selection box or note drag is held near its edges.
+    fn apply_edge_autoscroll(&mut self, ui: &egui::Ui) {
+        let dragging = matches!(
+            self.drag,
+            PianoDrag::Marquee { .. }
+                | PianoDrag::Moving { .. }
+                | PianoDrag::Creating { .. }
+                | PianoDrag::Resizing { .. }
+        );
+        let Some((viewport, offset)) = self.last_viewport.filter(|_| dragging) else {
+            return;
+        };
+        let Some(pointer) = ui.input(|i| i.pointer.interact_pos()) else {
+            return;
+        };
+        let dt = ui.input(|i| i.stable_dt).clamp(0.0, 0.05);
+        const EDGE: f32 = 28.0;
+        const SPEED: f32 = 900.0; // points per second at (and beyond) the edge
+        let push = |pos: f32, low: f32, high: f32| -> f32 {
+            if pos < low + EDGE {
+                -((low + EDGE - pos) / EDGE).min(2.0)
+            } else if pos > high - EDGE {
+                ((pos - (high - EDGE)) / EDGE).min(2.0)
+            } else {
+                0.0
+            }
+        };
+        let dx = push(pointer.x, viewport.left(), viewport.right()) * SPEED * dt;
+        let dy = push(pointer.y, viewport.top(), viewport.bottom()) * SPEED * dt;
+        if dx != 0.0 {
+            self.pending_scroll.0 = Some((offset.x + dx).max(0.0));
+        }
+        if dy != 0.0 {
+            self.pending_scroll.1 = Some((offset.y + dy).max(0.0));
+        }
+        if dx != 0.0 || dy != 0.0 {
+            ui.ctx().request_repaint();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_note_action(
+        &mut self,
+        ctx: &egui::Context,
+        project: &mut Project,
+        track_id: u64,
+        clip_id: u64,
+        action: NoteAction,
+        paste_at: u64,
+        snap_step: u64,
+        out: &mut PianoRollOutput,
+    ) {
+        match action {
+            NoteAction::SelectAll => {
+                self.selected_notes = project
+                    .clip(track_id, clip_id)
+                    .map(|clip| clip.notes.iter().map(|note| note.id).collect())
+                    .unwrap_or_default();
+            }
+            NoteAction::Copy | NoteAction::Cut => {
+                if let Some(item) =
+                    ClipboardItem::from_notes(project, track_id, clip_id, &self.selected_notes)
+                {
+                    let count = clipboard::count_label(self.selected_notes.len(), "note");
+                    clipboard::store(ctx, item);
+                    if matches!(action, NoteAction::Cut) {
+                        self.delete_selected(project, track_id, clip_id, out);
+                        out.status = Some(format!("Cut {count}"));
+                    } else {
+                        out.status = Some(format!("Copied {count}"));
+                    }
+                } else {
+                    out.status = Some("Select notes to copy".to_owned());
+                }
+            }
+            NoteAction::Delete => self.delete_selected(project, track_id, clip_id, out),
+            NoteAction::Quantize => {
+                // With snap off, quantize to 1/16 so the command still does something useful.
+                let step = if snap_step > 1 {
+                    snap_step
+                } else {
+                    GridDivision::Sixteenth.ticks(project.transport.time_signature)
+                };
+                let Some(clip) = project.clip(track_id, clip_id) else {
+                    return;
+                };
+                let length = clip.length_ticks;
+                let targets: Vec<(u64, u64, u8)> = clip
+                    .notes
+                    .iter()
+                    .filter(|n| self.selected_notes.is_empty() || self.selected_notes.contains(&n.id))
+                    .map(|n| (n.id, n.start_tick, n.pitch))
+                    .collect();
+                let mut moved = 0;
+                for (id, start, pitch) in &targets {
+                    let snapped = snap_tick(*start, step).min(length.saturating_sub(1));
+                    if project.move_note(track_id, clip_id, *id, snapped, *pitch) {
+                        moved += 1;
+                    }
+                }
+                let scope = if self.selected_notes.is_empty() { "clip" } else { "selection" };
+                out.status = Some(if moved == 0 {
+                    format!("Notes in the {scope} are already on the grid")
+                } else {
+                    format!("Quantized {} in the {scope}", clipboard::count_label(moved, "note"))
+                });
+                if moved > 0 {
+                    out.sequence_dirty = true;
+                    out.discrete_edited = true;
+                }
+            }
+            NoteAction::Duplicate => {
+                let Some(clip) = project.clip(track_id, clip_id) else {
+                    return;
+                };
+                let picked = clip
+                    .notes
+                    .iter()
+                    .filter(|note| self.selected_notes.contains(&note.id));
+                let (start, end) = picked.fold((u64::MAX, 0), |(lo, hi), note| {
+                    (lo.min(note.start_tick), hi.max(note.end_tick()))
+                });
+                if start == u64::MAX {
+                    return;
+                }
+                let step = snap_step.max(1);
+                let offset = (end - start).div_ceil(step) * step;
+                if let Some(ClipboardItem::Notes(notes)) =
+                    ClipboardItem::from_notes(project, track_id, clip_id, &self.selected_notes)
+                {
+                    self.place_notes(project, track_id, clip_id, start + offset, &notes, "Duplicated", out);
+                }
+            }
+            NoteAction::Paste(ClipboardItem::Notes(notes)) => {
+                self.place_notes(project, track_id, clip_id, paste_at, &notes, "Pasted", out);
+            }
+            NoteAction::Paste(_) => {
+                out.status = Some("The clipboard holds a clip; paste it in the arrangement".to_owned());
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn place_notes(
+        &mut self,
+        project: &mut Project,
+        track_id: u64,
+        clip_id: u64,
+        tick: u64,
+        notes: &[MidiNote],
+        verb: &str,
+        out: &mut PianoRollOutput,
+    ) {
+        let pasted = clipboard::paste_notes(project, track_id, clip_id, tick, notes);
+        if pasted.ids.is_empty() {
+            return;
+        }
+        let mut message = format!("{verb} {}", clipboard::count_label(pasted.ids.len(), "note"));
+        if let Some(length) = pasted.extended_to {
+            let bars = length / project.transport.time_signature.ticks_per_bar().max(1);
+            message.push_str(&format!(" · clip extended to {}", clipboard::count_label(bars as usize, "bar")));
+        }
+        self.selected_notes = pasted.ids;
+        out.status = Some(message);
+        out.sequence_dirty = true;
+        out.discrete_edited = true;
+    }
+
+    fn delete_selected(
+        &mut self,
+        project: &mut Project,
+        track_id: u64,
+        clip_id: u64,
+        out: &mut PianoRollOutput,
+    ) {
+        if project.delete_notes(track_id, clip_id, &self.selected_notes) > 0 {
+            out.sequence_dirty = true;
+            out.discrete_edited = true;
+        }
+        self.selected_notes.clear();
+    }
+
     fn flush_pending_click_audition(&mut self, out: &mut PianoRollOutput) {
         if let Some((tid, pitch, _)) = self.pending_click_audition.take() {
             out.audition_events.push((tid, false, pitch, 0));
@@ -810,7 +1117,20 @@ impl PianoRollView {
                 }
 
                 if is_resize && self.selected_notes.contains(&note.id) {
-                    self.drag = PianoDrag::Resizing { note_id: note.id };
+                    let initial = project
+                        .clip(track_id, clip_id)
+                        .map(|c| {
+                            c.notes
+                                .iter()
+                                .filter(|n| self.selected_notes.contains(&n.id))
+                                .map(|n| (n.id, n.start_tick, n.duration_ticks))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    self.drag = PianoDrag::Resizing {
+                        note_id: note.id,
+                        initial,
+                    };
                 } else if self.selected_notes.contains(&note.id) {
                     let initial_positions: Vec<(u64, u64, u8)> = project
                         .clip(track_id, clip_id)
@@ -854,10 +1174,22 @@ impl PianoRollView {
                         };
                     }
                 }
-            } else if shift {
-                self.selected_notes.clear();
+            } else if !ui.input(|i| i.modifiers.alt) {
+                // Drag on empty space draws a selection box (Shift adds to the selection).
+                let base = if shift {
+                    self.selected_notes.clone()
+                } else {
+                    self.selected_notes.clear();
+                    Vec::new()
+                };
+                let origin = pos - grid_rect.min;
+                self.drag = PianoDrag::Marquee {
+                    origin,
+                    current: origin,
+                    base,
+                };
             } else {
-                // Click-and-drag on empty space creates a new snapped MIDI note.
+                // Alt+drag on empty space draws a new snapped MIDI note with its length.
                 self.selected_notes.clear();
                 let raw_tick = x_to_tick(grid_rect.left(), pos.x, px_per_tick);
                 if raw_tick >= clip_len {
@@ -910,10 +1242,10 @@ impl PianoRollView {
                     self.selected_notes.clear();
                     self.selected_notes.push(note.id);
                 }
-            } else if shift {
+            } else if shift || !self.selected_notes.is_empty() {
+                // Clicking empty space with notes selected only deselects them.
                 self.selected_notes.clear();
             } else {
-                self.selected_notes.clear();
                 let raw_tick = x_to_tick(grid_rect.left(), pos.x, px_per_tick);
                 if raw_tick >= clip_len {
                     return;
@@ -961,21 +1293,24 @@ impl PianoRollView {
                         out.sequence_dirty = true;
                     }
                 }
-                PianoDrag::Resizing { note_id } => {
+                PianoDrag::Resizing { note_id, initial } => {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-                    if let Some(note_start) = project
-                        .clip(track_id, clip_id)
-                        .and_then(|c| c.notes.iter().find(|n| n.id == *note_id))
-                        .map(|n| n.start_tick)
+                    if let Some(&(_, note_start, original)) =
+                        initial.iter().find(|(id, _, _)| id == note_id)
                     {
                         let raw_dur = pointer_tick.saturating_sub(note_start);
                         let new_dur = snap_tick(raw_dur, snap_step)
                             .max(min_note_len)
                             .min(clip_len.saturating_sub(note_start).max(1));
-                        if project.resize_note(track_id, clip_id, *note_id, new_dur) {
-                            self.last_duration_ticks = new_dur;
-                            out.sequence_dirty = true;
+                        let delta = new_dur as i64 - original as i64;
+                        for &(id, start, duration) in initial.iter() {
+                            let resized = (duration as i64 + delta).max(min_note_len as i64) as u64;
+                            let resized = resized.min(clip_len.saturating_sub(start).max(1));
+                            if project.resize_note(track_id, clip_id, id, resized) {
+                                out.sequence_dirty = true;
+                            }
                         }
+                        self.last_duration_ticks = new_dur;
                     }
                 }
                 PianoDrag::Moving {
@@ -1038,6 +1373,28 @@ impl PianoRollView {
                             }
                         }
                     }
+                }
+                PianoDrag::Marquee {
+                    origin,
+                    current,
+                    base,
+                } => {
+                    *current = pos - grid_rect.min;
+                    let band = egui::Rect::from_two_pos(
+                        grid_rect.min + *origin,
+                        grid_rect.min + *current,
+                    );
+                    let mut selection = base.clone();
+                    if let Some(clip) = project.clip(track_id, clip_id) {
+                        for note in &clip.notes {
+                            let hit = note_rect(note, grid_rect, px_per_tick, self.row_height)
+                                .intersects(band);
+                            if hit && !selection.contains(&note.id) {
+                                selection.push(note.id);
+                            }
+                        }
+                    }
+                    self.selected_notes = selection;
                 }
                 PianoDrag::None | PianoDrag::AuditioningKey { .. } | PianoDrag::EditingVelocity => {
                 }
@@ -1246,6 +1603,24 @@ impl PianoRollView {
                     );
                 }
             }
+        }
+
+        if let PianoDrag::Marquee {
+            origin, current, ..
+        } = &self.drag
+        {
+            let band = egui::Rect::from_two_pos(grid_rect.min + *origin, grid_rect.min + *current);
+            painter.rect_filled(
+                band,
+                1.0,
+                egui::Color32::from_rgba_unmultiplied(122, 224, 255, 28),
+            );
+            painter.rect_stroke(
+                band,
+                1.0,
+                egui::Stroke::new(1.0, egui::Color32::from_rgb(122, 224, 255)),
+                egui::StrokeKind::Inside,
+            );
         }
 
         // Live playhead needle when inside clip range.
@@ -1472,6 +1847,26 @@ impl PianoRollView {
     }
 }
 
+/// A note-editing command from the keyboard or the Notes menu.
+enum NoteAction {
+    SelectAll,
+    Copy,
+    Cut,
+    Delete,
+    Duplicate,
+    /// Snap note starts to the grid (selected notes, or the whole clip when none are selected).
+    Quantize,
+    Paste(ClipboardItem),
+}
+
+/// Clip-local paste position: the snapped playhead when it is inside the clip, else the clip start.
+fn paste_anchor(playhead: u64, clip_start: u64, clip_length: u64, snap_step: u64) -> u64 {
+    playhead
+        .checked_sub(clip_start)
+        .filter(|&local| local < clip_length)
+        .map_or(0, |local| snap_tick_floor(local, snap_step))
+}
+
 fn paint_piano_ruler(
     ui: &egui::Ui,
     ruler: egui::Rect,
@@ -1686,6 +2081,7 @@ mod tests {
         let response = editor.click(egui::pos2(112.0, 160.0));
         assert!(response.sequence_dirty && response.discrete_edited);
         assert_eq!(editor.project.tracks[0].clips[0].notes.len(), 1);
+        editor.view.selected_notes.clear();
         let response = editor.click(egui::pos2(435.0, 160.0));
         assert!(!response.sequence_dirty && !response.discrete_edited);
         assert_eq!(editor.project.tracks[0].clips[0].notes.len(), 1);
@@ -1713,6 +2109,174 @@ mod tests {
                 .iter()
                 .any(|label| label.contains("length 240, velocity 100"))
         );
+    }
+
+    fn key(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        }
+    }
+
+    #[test]
+    fn drag_on_empty_grid_box_selects_and_click_only_deselects() {
+        let mut editor = Editor::new();
+        let (track, clip) = (editor.track, editor.clip);
+        let _a = editor.project.add_note(track, clip, 60, 100, 0, 240).unwrap();
+        let b = editor.project.add_note(track, clip, 60, 100, 2_880, 240).unwrap();
+        editor.frame(vec![]);
+
+        let start = egui::pos2(150.0, 100.0);
+        let end = egui::pos2(400.0, 330.0);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        editor.frame(vec![egui::Event::PointerMoved(start)]);
+        editor.frame(vec![button(start, true)]);
+        editor.frame(vec![egui::Event::PointerMoved(egui::pos2(250.0, 200.0))]);
+        editor.frame(vec![egui::Event::PointerMoved(end)]);
+        let (out, _) = editor.frame(vec![button(end, false)]);
+        assert_eq!(editor.view.selected_notes, vec![b]);
+        assert!(!out.sequence_dirty, "box selection must not edit notes");
+        assert_eq!(editor.project.tracks[0].clips[0].notes.len(), 2);
+
+        // A plain click on empty grid with a selection only clears it.
+        editor.click(egui::pos2(150.0, 100.0));
+        assert!(editor.view.selected_notes.is_empty());
+        assert_eq!(editor.project.tracks[0].clips[0].notes.len(), 2);
+    }
+
+    #[test]
+    fn select_all_copy_paste_and_duplicate_shortcuts() {
+        let mut editor = Editor::new();
+        let (track, clip) = (editor.track, editor.clip);
+        editor.project.add_note(track, clip, 60, 100, 0, 240).unwrap();
+        editor.project.add_note(track, clip, 64, 100, 2_880, 240).unwrap();
+        editor.frame(vec![]);
+
+        editor.frame(vec![key(egui::Key::A)]);
+        assert_eq!(editor.view.selected_notes.len(), 2);
+
+        let (out, frame) = editor.frame(vec![egui::Event::Copy]);
+        assert_eq!(out.status.as_deref(), Some("Copied 2 notes"));
+        let copied = clipboard::copied_text(&frame).expect("copy writes the system clipboard");
+
+        // Text copied in another app pastes nothing.
+        let (out, _) = editor.frame(vec![egui::Event::Paste("not ours".to_owned())]);
+        assert!(!out.sequence_dirty);
+        assert_eq!(editor.project.tracks[0].clips[0].notes.len(), 2);
+
+        // Our clipboard text pastes at the clip start (playhead 0).
+        let (out, _) = editor.frame(vec![egui::Event::Paste(copied)]);
+        assert!(out.sequence_dirty && out.discrete_edited);
+        assert_eq!(out.status.as_deref(), Some("Pasted 2 notes"));
+        assert_eq!(editor.project.tracks[0].clips[0].notes.len(), 4);
+        assert_eq!(editor.view.selected_notes.len(), 2);
+
+        // Duplicate shifts by the selection length (3120 ticks, already on the 1/16 grid).
+        // The copy at 6000 runs past the 3840-tick clip, so the clip grows to 2 bars.
+        let (out, _) = editor.frame(vec![key(egui::Key::D)]);
+        let clip = &editor.project.tracks[0].clips[0];
+        assert_eq!(clip.notes.len(), 6);
+        assert_eq!(clip.length_ticks, 7_680);
+        assert!(clip.notes.iter().any(|n| n.start_tick == 3_120 && n.pitch == 60));
+        assert!(clip.notes.iter().any(|n| n.start_tick == 6_000 && n.pitch == 64));
+        assert_eq!(
+            out.status.as_deref(),
+            Some("Duplicated 2 notes · clip extended to 2 bars")
+        );
+
+        editor.frame(vec![egui::Event::Cut]);
+        assert_eq!(editor.project.tracks[0].clips[0].notes.len(), 4);
+    }
+
+    #[test]
+    fn ctrl_wheel_zooms_time_around_the_pointer() {
+        let mut editor = Editor::new();
+        editor.frame(vec![]);
+        let pointer = egui::pos2(300.0, 200.0);
+        editor.frame(vec![egui::Event::PointerMoved(pointer)]);
+        let before = editor.view.pixels_per_beat;
+        editor.frame(vec![egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, 3.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::COMMAND,
+        }]);
+        for _ in 0..30 {
+            editor.frame(vec![]);
+        }
+        assert!(editor.view.pixels_per_beat > before * 1.2, "{}", editor.view.pixels_per_beat);
+        assert_eq!(editor.view.row_height, 15.0, "plain Ctrl+wheel must not change row height");
+    }
+
+    #[test]
+    fn quantize_snaps_selected_note_starts_and_resize_moves_all_selected() {
+        let mut editor = Editor::new();
+        let (track, clip) = (editor.track, editor.clip);
+        let a = editor.project.add_note(track, clip, 60, 100, 250, 240).unwrap();
+        let b = editor.project.add_note(track, clip, 64, 100, 1_000, 480).unwrap();
+        editor.frame(vec![]);
+
+        // Q with nothing selected quantizes the whole clip to the 1/16 grid (240 ticks).
+        let (out, _) = editor.frame(vec![egui::Event::Key {
+            key: egui::Key::Q,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert!(out.sequence_dirty && out.discrete_edited);
+        let starts: Vec<_> = editor.project.tracks[0].clips[0]
+            .notes
+            .iter()
+            .map(|n| n.start_tick)
+            .collect();
+        assert_eq!(starts, vec![240, 960]);
+
+        // A resize drag applies the grabbed note's length change to every selected note.
+        editor.view.selected_notes = vec![a, b];
+        editor.view.drag = PianoDrag::Resizing {
+            note_id: a,
+            initial: vec![(a, 240, 240), (b, 960, 480)],
+        };
+        let px_per_tick = editor.view.pixels_per_beat / 960.0;
+        let (grid_left, top) = editor
+            .view
+            .last_viewport
+            .map(|(rect, offset)| (rect.left() - offset.x, rect.top() + 40.0))
+            .unwrap();
+        // Drag the end of note A from 480 to 960 (+480 ticks).
+        let to = egui::pos2(grid_left + 960.0 * px_per_tick, top);
+        let from = egui::pos2(grid_left + 470.0 * px_per_tick, top);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        editor.frame(vec![egui::Event::PointerMoved(from), button(from, true)]);
+        editor.view.drag = PianoDrag::Resizing {
+            note_id: a,
+            initial: vec![(a, 240, 240), (b, 960, 480)],
+        };
+        editor.frame(vec![egui::Event::PointerMoved(egui::pos2(from.x + 20.0, top))]);
+        editor.view.drag = PianoDrag::Resizing {
+            note_id: a,
+            initial: vec![(a, 240, 240), (b, 960, 480)],
+        };
+        editor.frame(vec![egui::Event::PointerMoved(to)]);
+        let notes = &editor.project.tracks[0].clips[0].notes;
+        let dur = |id| notes.iter().find(|n| n.id == id).unwrap().duration_ticks;
+        assert_eq!(dur(a), 720);
+        assert_eq!(dur(b), 960);
     }
 
     #[test]

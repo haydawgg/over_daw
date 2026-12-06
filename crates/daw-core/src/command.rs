@@ -3,13 +3,25 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
 use crate::intervals::Intervals;
 use crate::model::{AdsrParams, FilterParams, MAX_TRACKS, MasterDelayParams, SynthPatch, Waveform};
 use crate::time::{DEFAULT_BPM, TimeSignature};
+
+/// Nanoseconds on a process-wide monotonic clock shared by the UI, MIDI, and audio threads.
+///
+/// Used to place timestamped MIDI input on the engine timeline. Call once from the UI
+/// thread at startup so the real-time thread never initializes the epoch.
+#[must_use]
+pub fn monotonic_ns() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    u64::try_from(EPOCH.get_or_init(Instant::now).elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
 
 /// Sequencer event type. `NoteOff` sorts before `NoteOn` at identical ticks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -221,6 +233,18 @@ pub enum Command {
         tick: u64,
         generation: u64,
     },
+    /// Enable the playback metronome click and set its linear level (`0.0..=1.0`).
+    SetMetronome {
+        enabled: bool,
+        gain: f32,
+    },
+    /// Play `beats` metronome clicks while stopped, then start playback on the exact
+    /// frame the count-in ends (`0` starts playback immediately).
+    StartCountIn {
+        beats: u32,
+    },
+    /// Abort a pending count-in without starting playback.
+    CancelCountIn,
     /// Update tempo in BPM.
     SetBpm(f64),
     SetTimeSignature(TimeSignature),
@@ -334,6 +358,12 @@ pub struct TelemetrySnapshot {
     pub applied_seek_generation: u64,
     /// Post-fader stereo peaks per track slot (`track_id == 0` when unused).
     pub track_peaks: [TrackPeakSnapshot; MAX_TRACKS],
+    /// Metronome count-in beats still to play (`0` when no count-in is running).
+    pub count_in_beats_left: u32,
+    /// [`monotonic_ns`] when `playhead_sample` was published.
+    pub published_at_ns: u64,
+    /// Frames in the most recently rendered audio callback (approximate output delay).
+    pub block_frames: u32,
 }
 
 impl TelemetrySnapshot {
@@ -389,6 +419,9 @@ pub struct SharedTelemetry {
     leaked_garbage_count: AtomicU64,
     applied_seek_generation: AtomicU64,
     track_peaks: [AtomicTrackPeak; MAX_TRACKS],
+    count_in_beats_left: AtomicU32,
+    published_at_ns: AtomicU64,
+    block_frames: AtomicU32,
 }
 
 impl Default for SharedTelemetry {
@@ -415,6 +448,9 @@ impl SharedTelemetry {
             leaked_garbage_count: AtomicU64::new(0),
             applied_seek_generation: AtomicU64::new(0),
             track_peaks: std::array::from_fn(|_| AtomicTrackPeak::new()),
+            count_in_beats_left: AtomicU32::new(0),
+            published_at_ns: AtomicU64::new(0),
+            block_frames: AtomicU32::new(0),
         }
     }
 
@@ -470,6 +506,14 @@ impl SharedTelemetry {
             .store(sample_position, Ordering::Release);
     }
 
+    /// Publishes timing details used for count-in display and timestamped MIDI recording.
+    pub fn publish_timing(&self, count_in_beats_left: u32, published_at_ns: u64, block_frames: u32) {
+        self.count_in_beats_left
+            .store(count_in_beats_left, Ordering::Relaxed);
+        self.published_at_ns.store(published_at_ns, Ordering::Relaxed);
+        self.block_frames.store(block_frames, Ordering::Relaxed);
+    }
+
     /// Increments the atomic leak counter when overflow fallback cannot retain a retired item.
     pub fn record_leaked_garbage(&self) {
         self.leaked_garbage_count.fetch_add(1, Ordering::Relaxed);
@@ -508,6 +552,9 @@ impl SharedTelemetry {
             leaked_garbage_count: self.leaked_garbage_count.load(Ordering::Relaxed),
             applied_seek_generation: self.applied_seek_generation.load(Ordering::Relaxed),
             track_peaks,
+            count_in_beats_left: self.count_in_beats_left.load(Ordering::Relaxed),
+            published_at_ns: self.published_at_ns.load(Ordering::Relaxed),
+            block_frames: self.block_frames.load(Ordering::Relaxed),
         }
     }
 }

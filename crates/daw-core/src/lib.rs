@@ -16,7 +16,7 @@ pub mod time;
 pub use command::{
     AudioClipSchedule, Command, DecodedAudio, Garbage, LiveMidiEvent, NoteEvent, NoteEventKind,
     PreparedAudioClips, PreparedSequence, ScheduledAudioClip, SequenceData, SequenceNoteIndex,
-    SharedTelemetry, TelemetrySnapshot, TrackPeakSnapshot,
+    SharedTelemetry, TelemetrySnapshot, TrackPeakSnapshot, monotonic_ns,
 };
 pub use history::UndoHistory;
 pub use midi::{

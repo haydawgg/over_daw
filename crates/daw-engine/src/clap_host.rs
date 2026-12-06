@@ -14,6 +14,7 @@ use clack_extensions::audio_ports::{
     AudioPortFlags, AudioPortInfoBuffer, AudioPortRescanFlags, HostAudioPorts, HostAudioPortsImpl,
     PluginAudioPorts,
 };
+use clack_extensions::gui::{GuiApiType, GuiConfiguration, GuiSize, HostGui, HostGuiImpl, PluginGui};
 use clack_extensions::latency::{HostLatency, HostLatencyImpl, PluginLatency};
 use clack_extensions::log::{HostLog, HostLogImpl, LogSeverity};
 use clack_extensions::note_ports::{
@@ -66,6 +67,7 @@ pub enum ClapHostError {
     LatencyTooHigh(u32),
     State(String),
     TrackCapacityReached,
+    Editor(String),
 }
 
 impl fmt::Display for ClapHostError {
@@ -90,6 +92,7 @@ impl fmt::Display for ClapHostError {
             ),
             Self::State(msg) => write!(f, "CLAP state error: {msg}"),
             Self::TrackCapacityReached => write!(f, "CLAP plugin rack track capacity reached"),
+            Self::Editor(msg) => write!(f, "CLAP plug-in editor: {msg}"),
         }
     }
 }
@@ -331,6 +334,11 @@ pub struct OverDawSharedHandler {
     state: OnceLock<Option<PluginState>>,
     latency: OnceLock<Option<PluginLatency>>,
     tail: OnceLock<Option<PluginTail>>,
+    gui: OnceLock<Option<PluginGui>>,
+    /// The plug-in reported its floating editor window was closed (by the user or itself).
+    gui_closed: AtomicBool,
+    gui_show_requested: AtomicBool,
+    gui_hide_requested: AtomicBool,
 }
 
 impl OverDawSharedHandler {
@@ -367,6 +375,7 @@ impl<'a> SharedHandler<'a> for OverDawSharedHandler {
         let _ = self.state.set(instance.get_extension());
         let _ = self.latency.set(instance.get_extension());
         let _ = self.tail.set(instance.get_extension());
+        let _ = self.gui.set(instance.get_extension());
     }
 
     fn request_restart(&self) {
@@ -389,6 +398,29 @@ impl HostLogImpl for OverDawSharedHandler {
             self.log_warning_or_error_count
                 .fetch_add(1, Ordering::Relaxed);
         }
+    }
+}
+
+impl HostGuiImpl for OverDawSharedHandler {
+    fn resize_hints_changed(&self) {}
+
+    fn request_resize(&self, _new_size: GuiSize) -> Result<(), HostError> {
+        // Floating editors own their window and resize it themselves.
+        Ok(())
+    }
+
+    fn request_show(&self) -> Result<(), HostError> {
+        self.gui_show_requested.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    fn request_hide(&self) -> Result<(), HostError> {
+        self.gui_hide_requested.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    fn closed(&self, _was_destroyed: bool) {
+        self.gui_closed.store(true, Ordering::Release);
     }
 }
 
@@ -515,7 +547,8 @@ impl HostHandlers for OverDawClapHost {
             .register::<HostParams>()
             .register::<HostState>()
             .register::<HostLatency>()
-            .register::<HostTail>();
+            .register::<HostTail>()
+            .register::<HostGui>();
     }
 }
 
@@ -527,6 +560,15 @@ pub struct LoadedClapPlugin {
     pub plugin_name: String,
     pub role: ClapPluginRole,
     pub instance: PluginInstance<OverDawClapHost>,
+    /// Whether the plug-in's own floating editor window currently exists.
+    gui_open: bool,
+}
+
+impl Drop for LoadedClapPlugin {
+    fn drop(&mut self) {
+        // The GUI must be destroyed before the plug-in instance goes away.
+        self.close_editor();
+    }
 }
 
 impl fmt::Debug for LoadedClapPlugin {
@@ -640,6 +682,7 @@ impl LoadedClapPlugin {
             plugin_name: resolved_name,
             role,
             instance,
+            gui_open: false,
         };
         Ok((loaded, Box::new(node)))
     }
@@ -710,6 +753,99 @@ impl LoadedClapPlugin {
         )?;
         self.instance_id = node.instance_id();
         Ok(Box::new(node))
+    }
+
+    fn floating_gui(&mut self) -> Option<(PluginGui, GuiConfiguration<'static>)> {
+        let gui = self
+            .instance
+            .access_shared_handler(|h| h.gui.get().copied().flatten())?;
+        let configuration = GuiConfiguration {
+            api_type: GuiApiType::default_for_current_platform()?,
+            is_floating: true,
+        };
+        let handle = self.instance.plugin_handle();
+        gui.is_api_supported(&handle, configuration)
+            .then_some((gui, configuration))
+    }
+
+    /// Whether the plug-in can open its own floating editor window.
+    #[must_use]
+    pub fn has_editor(&mut self) -> bool {
+        self.floating_gui().is_some()
+    }
+
+    /// Whether the plug-in's own editor window is open.
+    #[must_use]
+    pub const fn editor_open(&self) -> bool {
+        self.gui_open
+    }
+
+    /// Opens (or re-shows) the plug-in's own floating editor window titled `title`.
+    pub fn open_editor(&mut self, title: &str) -> Result<(), ClapHostError> {
+        let unsupported =
+            || ClapHostError::Editor("this plug-in has no floating editor window".to_owned());
+        let (gui, configuration) = self.floating_gui().ok_or_else(unsupported)?;
+        if !self.gui_open {
+            self.instance
+                .access_shared_handler(|h| h.gui_closed.store(false, Ordering::Release));
+        }
+        let handle = self.instance.plugin_handle();
+        if !self.gui_open {
+            gui.create(&handle, configuration)
+                .map_err(|err| ClapHostError::Editor(format!("could not create it: {err}")))?;
+            self.gui_open = true;
+            if let Ok(title) = std::ffi::CString::new(title.replace('\0', "")) {
+                gui.suggest_title(&handle, &title);
+            }
+        }
+        gui.show(&handle)
+            .map_err(|err| ClapHostError::Editor(format!("could not show it: {err}")))
+    }
+
+    /// Hides and destroys the plug-in's editor window if it is open.
+    pub fn close_editor(&mut self) {
+        if !self.gui_open {
+            return;
+        }
+        self.gui_open = false;
+        if let Some(gui) = self
+            .instance
+            .access_shared_handler(|h| h.gui.get().copied().flatten())
+        {
+            let handle = self.instance.plugin_handle();
+            let _ = gui.hide(&handle);
+            gui.destroy(&handle);
+        }
+    }
+
+    /// Handles show/hide/close requests from the plug-in's editor. Call on the main thread.
+    pub fn poll_editor(&mut self) {
+        if !self.gui_open {
+            return;
+        }
+        let (closed, show, hide) = self.instance.access_shared_handler(|h| {
+            (
+                h.gui_closed.swap(false, Ordering::AcqRel),
+                h.gui_show_requested.swap(false, Ordering::AcqRel),
+                h.gui_hide_requested.swap(false, Ordering::AcqRel),
+            )
+        });
+        let Some(gui) = self
+            .instance
+            .access_shared_handler(|h| h.gui.get().copied().flatten())
+        else {
+            return;
+        };
+        let handle = self.instance.plugin_handle();
+        if closed {
+            // The user closed the floating window: release the editor's resources.
+            gui.destroy(&handle);
+            self.gui_open = false;
+        } else if hide {
+            let _ = gui.hide(&handle);
+        } else if show {
+            let _ = gui.show(&handle);
+        }
     }
 
     /// Returns the number of exposed CLAP parameters if the `params` extension is implemented.
@@ -1804,7 +1940,8 @@ pub(crate) mod tests {
             builder
                 .register::<PluginAudioPorts>()
                 .register::<PluginNotePorts>()
-                .register::<PluginState>();
+                .register::<PluginState>()
+                .register::<PluginGui>();
         }
     }
 
@@ -1858,6 +1995,57 @@ pub(crate) mod tests {
             let mut buf = [0_u8; 4];
             input.read_exact(&mut buf)?;
             self.gain.set(f32::from_le_bytes(buf));
+            Ok(())
+        }
+    }
+
+    thread_local! {
+        /// Editor calls the test synth received, in order (per test thread).
+        static GUI_LOG: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn gui_log(entry: impl Into<String>) {
+        GUI_LOG.with(|log| log.borrow_mut().push(entry.into()));
+    }
+
+    impl clack_extensions::gui::PluginGuiImpl for TestSynthMainThread {
+        fn is_api_supported(&self, configuration: GuiConfiguration) -> bool {
+            configuration.is_floating
+        }
+        fn get_preferred_api(&self) -> Option<GuiConfiguration<'_>> {
+            None
+        }
+        fn create(&self, configuration: GuiConfiguration) -> Result<(), PluginError> {
+            gui_log(format!("create floating={}", configuration.is_floating));
+            Ok(())
+        }
+        fn destroy(&self) {
+            gui_log("destroy");
+        }
+        fn set_scale(&self, _scale: f64) -> Result<(), PluginError> {
+            Ok(())
+        }
+        fn get_size(&self) -> Option<GuiSize> {
+            Some(GuiSize { width: 320, height: 200 })
+        }
+        fn set_size(&self, _size: GuiSize) -> Result<(), PluginError> {
+            Ok(())
+        }
+        fn set_parent(&self, _window: clack_extensions::gui::Window) -> Result<(), PluginError> {
+            Err(PluginError::Message("the test editor only floats"))
+        }
+        fn set_transient(&self, _window: clack_extensions::gui::Window) -> Result<(), PluginError> {
+            Ok(())
+        }
+        fn suggest_title(&self, title: &str) {
+            gui_log(format!("title {title}"));
+        }
+        fn show(&self) -> Result<(), PluginError> {
+            gui_log("show");
+            Ok(())
+        }
+        fn hide(&self) -> Result<(), PluginError> {
+            gui_log("hide");
             Ok(())
         }
     }
@@ -2151,6 +2339,59 @@ pub(crate) mod tests {
         assert_eq!(event.loop_end_beats, BeatTime::from_float(6.0));
         assert_eq!(event.bar_start, BeatTime::from_float(3.0));
         assert_eq!(event.bar_number, 1);
+    }
+
+    #[test]
+    fn plugin_editor_window_opens_closes_and_is_destroyed_with_the_plugin() {
+        GUI_LOG.with(|log| log.borrow_mut().clear());
+        let take_log = || GUI_LOG.with(|log| std::mem::take(&mut *log.borrow_mut()));
+        let (synth_entry, fx_entry) = load_test_entries();
+        let load = |entry: &PluginEntry, path: &str, id: &str| {
+            LoadedClapPlugin::load_from_entry(
+                entry,
+                path,
+                id,
+                "",
+                ClapPluginRole::Instrument,
+                48_000,
+                256,
+                None,
+            )
+            .unwrap()
+        };
+
+        // A plug-in without the GUI extension reports no editor.
+        let (mut fx, _fx_node) = load(&fx_entry, "/virtual/fx.clap", "org.overdaw.test.halfgain");
+        assert!(!fx.has_editor());
+        assert!(matches!(fx.open_editor("FX"), Err(ClapHostError::Editor(_))));
+
+        let (mut synth, _node) = load(&synth_entry, "/virtual/synth.clap", "org.overdaw.test.synth");
+        assert!(synth.has_editor());
+        synth.open_editor("Test Synth — Lead (Instrument)").unwrap();
+        assert!(synth.editor_open());
+        assert_eq!(
+            take_log(),
+            ["create floating=true", "title Test Synth — Lead (Instrument)", "show"]
+        );
+        // Opening again just re-shows it.
+        synth.open_editor("ignored").unwrap();
+        assert_eq!(take_log(), ["show"]);
+
+        // The user closes the floating window: the host destroys the editor.
+        synth.instance.access_shared_handler(|h| h.closed(false));
+        synth.poll_editor();
+        assert!(!synth.editor_open());
+        assert_eq!(take_log(), ["destroy"]);
+
+        // Closing from OverDAW hides then destroys; dropping the plug-in cleans up too.
+        synth.open_editor("again").unwrap();
+        take_log();
+        synth.close_editor();
+        assert_eq!(take_log(), ["hide", "destroy"]);
+        synth.open_editor("again").unwrap();
+        take_log();
+        drop(synth);
+        assert_eq!(take_log(), ["hide", "destroy"]);
     }
 
     #[test]

@@ -98,18 +98,7 @@ pub(crate) struct Recovery {
 
 impl Recovery {
     pub fn discover() -> Option<Self> {
-        #[cfg(target_os = "windows")]
-        let root = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
-        #[cfg(target_os = "macos")]
-        let root = std::env::var_os("HOME")
-            .map(|home| PathBuf::from(home).join("Library/Application Support"));
-        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-        let root = std::env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share"))
-            });
-        let dir = root?.join("OverDAW").join("Recovery");
+        let dir = crate::app_settings::data_dir()?.join("Recovery");
         let previous = std::fs::read_dir(&dir)
             .ok()
             .into_iter()

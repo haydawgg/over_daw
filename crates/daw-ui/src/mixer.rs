@@ -147,7 +147,7 @@ impl MixerView {
         let master_strip_w = if compact { 156.0_f32 } else { 184.0_f32 };
         let strip_h = ui.available_height().max(210.0);
         let fader_overhead = if show_fx { 205.0 } else { 142.0 };
-        let fader_h = (strip_h - fader_overhead).clamp(64.0, 170.0);
+        let fader_h = (strip_h - fader_overhead).clamp(64.0, 560.0);
 
         ui.horizontal_top(|ui| {
             let tracks_avail_w = (ui.available_width() - master_strip_w - 16.0).max(150.0);
@@ -244,13 +244,21 @@ impl MixerView {
                                                         &mut out.gesture_active,
                                                         &mut out.discrete_edited,
                                                     );
-                                                    ui.label(
-                                                        egui::RichText::new(format_pan(track.pan))
-                                                            .small()
-                                                            .monospace()
-                                                            .color(egui::Color32::from_rgb(
-                                                                168, 180, 198,
-                                                            )),
+                                                    let mut percent = track.pan * 100.0;
+                                                    let pan_value = ui
+                                                        .add(pan_drag_value(&mut percent))
+                                                        .on_hover_text("Drag or type: L40, C, R25");
+                                                    if pan_value.changed() {
+                                                        track.pan = (percent / 100.0).clamp(-1.0, 1.0);
+                                                        out.commands.push(Command::SetTrackPan {
+                                                            track_id: track.id,
+                                                            pan: track.pan,
+                                                        });
+                                                    }
+                                                    track_continuous_undo(
+                                                        &pan_value,
+                                                        &mut out.gesture_active,
+                                                        &mut out.discrete_edited,
                                                     );
                                                 });
 
@@ -314,14 +322,15 @@ impl MixerView {
                                                 ui.horizontal(|ui| {
                                                     ui.add_space(6.0);
                                                     ui.style_mut().spacing.slider_width = fader_h;
+                                                    let mut position = gain_to_fader(track.volume);
                                                     let vol_resp = ui.add(
-                                                        egui::Slider::new(
-                                                            &mut track.volume,
-                                                            0.0..=1.25,
-                                                        )
-                                                        .vertical()
-                                                        .show_value(false),
+                                                        egui::Slider::new(&mut position, 0.0..=1.0)
+                                                            .vertical()
+                                                            .show_value(false),
                                                     );
+                                                    if vol_resp.changed() {
+                                                        track.volume = fader_to_gain(position);
+                                                    }
                                                     paint_unity_mark(ui, vol_resp.rect);
                                                     if vol_resp.double_clicked() {
                                                         track.volume = 1.0;
@@ -353,13 +362,21 @@ impl MixerView {
                                                     );
                                                 });
 
-                                                ui.label(
-                                                    egui::RichText::new(format_gain_db(
-                                                        track.volume,
-                                                    ))
-                                                    .small()
-                                                    .monospace()
-                                                    .color(egui::Color32::from_rgb(168, 180, 198)),
+                                                let mut db = gain_to_db(track.volume);
+                                                let db_value = ui
+                                                    .add(db_drag_value(&mut db))
+                                                    .on_hover_text("Drag or type a level in dB (\"-inf\" for silence)");
+                                                if db_value.changed() {
+                                                    track.volume = db_to_gain(db);
+                                                    out.commands.push(Command::SetTrackVolume {
+                                                        track_id: track.id,
+                                                        volume: track.volume,
+                                                    });
+                                                }
+                                                track_continuous_undo(
+                                                    &db_value,
+                                                    &mut out.gesture_active,
+                                                    &mut out.discrete_edited,
                                                 );
 
                                                 if show_fx {
@@ -458,11 +475,15 @@ impl MixerView {
                                 ui.horizontal(|ui| {
                                     ui.add_space(12.0);
                                     ui.style_mut().spacing.slider_width = fader_h;
+                                    let mut position = gain_to_fader(project.master_volume);
                                     let mv_resp = ui.add(
-                                        egui::Slider::new(&mut project.master_volume, 0.0..=1.25)
+                                        egui::Slider::new(&mut position, 0.0..=1.0)
                                             .vertical()
                                             .show_value(false),
                                     );
+                                    if mv_resp.changed() {
+                                        project.master_volume = fader_to_gain(position);
+                                    }
                                     paint_unity_mark(ui, mv_resp.rect);
                                     if mv_resp.double_clicked() {
                                         project.master_volume = 1.0;
@@ -485,11 +506,18 @@ impl MixerView {
                                     );
                                 });
 
-                                ui.label(
-                                    egui::RichText::new(format_gain_db(project.master_volume))
-                                        .small()
-                                        .monospace()
-                                        .color(egui::Color32::from_rgb(175, 190, 210)),
+                                let mut db = gain_to_db(project.master_volume);
+                                let db_value = ui
+                                    .add(db_drag_value(&mut db))
+                                    .on_hover_text("Drag or type a level in dB (\"-inf\" for silence)");
+                                if db_value.changed() {
+                                    project.master_volume = db_to_gain(db);
+                                    out.commands.push(Command::SetMasterVolume(project.master_volume));
+                                }
+                                track_continuous_undo(
+                                    &db_value,
+                                    &mut out.gesture_active,
+                                    &mut out.discrete_edited,
                                 );
 
                                 if show_fx {
@@ -561,29 +589,31 @@ impl MixerView {
     }
 }
 
-/// Paints a 0 dB unity tick mark at `gain = 1.0` (`80%` height of the `0.0..=1.25` fader range).
+/// Paints a 0 dB unity tick mark where `gain = 1.0` sits on the dB-tapered fader.
 fn paint_unity_mark(ui: &egui::Ui, fader_rect: egui::Rect) {
-    let unity_frac = 1.0_f32 / 1.25_f32;
+    let unity_frac = gain_to_fader(1.0);
     let y = fader_rect.bottom() - fader_rect.height() * unity_frac;
     let painter = ui.painter();
     painter.line_segment(
         [
             egui::pos2(fader_rect.right() + 1.0, y),
-            egui::pos2(fader_rect.right() + 6.0, y),
+            egui::pos2(fader_rect.right() + 4.0, y),
         ],
         egui::Stroke::new(1.5, egui::Color32::from_rgb(176, 198, 224)),
     );
     painter.text(
         egui::pos2(fader_rect.right() + 7.0, y),
         egui::Align2::LEFT_CENTER,
-        "0",
+        "0 dB",
         egui::FontId::monospace(9.0),
         egui::Color32::from_rgb(150, 170, 196),
     );
 }
 
 fn draw_vertical_stereo_meter(ui: &mut egui::Ui, meter: &mut StereoMeterState, size: egui::Vec2) {
-    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let (full, resp) =
+        ui.allocate_exact_size(size + egui::vec2(METER_SCALE_W, 0.0), egui::Sense::click());
+    let rect = egui::Rect::from_min_size(full.min, size);
     if resp.clicked() && meter.clipped {
         meter.clipped = false;
     }
@@ -656,6 +686,10 @@ fn draw_vertical_stereo_meter(ui: &mut egui::Ui, meter: &mut StereoMeterState, s
             painter.rect_filled(fill_rect, 1.5, color);
         }
 
+        if idx == 1 {
+            paint_meter_scale(ui, col_rect, rect.right());
+        }
+
         // Peak-hold horizontal tick.
         let hold_norm = amp_to_norm(hold);
         if hold_norm > 0.01 {
@@ -677,6 +711,104 @@ fn draw_vertical_stereo_meter(ui: &mut egui::Ui, meter: &mut StereoMeterState, s
     }
 }
 
+/// Highest fader / typed level. Kept under the engine's 1.5x (~+3.5 dB) volume clamp.
+const MAX_DB: f32 = 3.5;
+/// Lowest finite level; anything at or below it is silence ("-inf").
+const MIN_DB: f32 = -60.0;
+/// Width reserved to the right of a meter for its dB scale.
+const METER_SCALE_W: f32 = 20.0;
+
+fn gain_to_db(gain: f32) -> f32 {
+    if gain <= db_to_gain(MIN_DB + 0.05) {
+        MIN_DB
+    } else {
+        (20.0 * gain.log10()).clamp(MIN_DB, MAX_DB)
+    }
+}
+
+fn db_to_gain(db: f32) -> f32 {
+    if db <= MIN_DB {
+        0.0
+    } else {
+        10_f32.powf(db.min(MAX_DB) / 20.0)
+    }
+}
+
+/// Fader taper: position `0..=1` to dB on a square curve, so the top of the throw (where
+/// mixing happens) gets most of the travel. 0 dB sits at ~77%, -6 dB at ~61%, -20 dB at ~39%.
+fn fader_to_gain(position: f32) -> f32 {
+    let from_top = 1.0 - position.clamp(0.0, 1.0);
+    db_to_gain(MAX_DB - (MAX_DB - MIN_DB) * from_top * from_top)
+}
+
+fn gain_to_fader(gain: f32) -> f32 {
+    let db = gain_to_db(gain);
+    1.0 - ((MAX_DB - db) / (MAX_DB - MIN_DB)).max(0.0).sqrt()
+}
+
+fn db_drag_value(db: &mut f32) -> egui::DragValue<'_> {
+    egui::DragValue::new(db)
+        .range(MIN_DB..=MAX_DB)
+        .speed(0.1)
+        .custom_formatter(|value, _| {
+            if value <= f64::from(MIN_DB) {
+                "-inf dB".to_owned()
+            } else {
+                format!("{value:+.1} dB")
+            }
+        })
+        .custom_parser(parse_db)
+}
+
+fn parse_db(text: &str) -> Option<f64> {
+    let text = text.trim().trim_end_matches("dB").trim_end_matches("db").trim();
+    if text.eq_ignore_ascii_case("-inf") || text.eq_ignore_ascii_case("inf") {
+        return Some(f64::from(MIN_DB));
+    }
+    text.parse::<f64>().ok()
+}
+
+/// Pan as a percentage (`-100..=100`) shown as L / C / R.
+fn pan_drag_value(percent: &mut f32) -> egui::DragValue<'_> {
+    egui::DragValue::new(percent)
+        .range(-100.0..=100.0)
+        .speed(0.5)
+        .custom_formatter(|value, _| format_pan(value as f32 / 100.0))
+        .custom_parser(parse_pan)
+}
+
+fn parse_pan(text: &str) -> Option<f64> {
+    let text = text.trim().to_ascii_uppercase();
+    if text == "C" || text.is_empty() {
+        return Some(0.0);
+    }
+    let (sign, digits) = match text.chars().next()? {
+        'L' => (-1.0, &text[1..]),
+        'R' => (1.0, &text[1..]),
+        _ => (1.0, text.as_str()),
+    };
+    digits.trim().parse::<f64>().ok().map(|v| sign * v)
+}
+
+/// dB labels beside a meter column using the meter's `-60..0 dB` mapping.
+fn paint_meter_scale(ui: &egui::Ui, column: egui::Rect, x: f32) {
+    let painter = ui.painter();
+    for db in [0.0_f32, -6.0, -12.0, -24.0, -48.0] {
+        let y = column.bottom() - column.height() * ((db + 60.0) / 60.0);
+        painter.line_segment(
+            [egui::pos2(x + 1.0, y), egui::pos2(x + 4.0, y)],
+            egui::Stroke::new(1.0, egui::Color32::from_rgb(110, 124, 146)),
+        );
+        painter.text(
+            egui::pos2(x + 5.0, y),
+            egui::Align2::LEFT_CENTER,
+            format!("{}", db.abs() as i32),
+            egui::FontId::monospace(8.5),
+            egui::Color32::from_rgb(130, 144, 166),
+        );
+    }
+}
+
 fn format_pan(pan: f32) -> String {
     let pct = (pan.clamp(-1.0, 1.0) * 100.0).round() as i32;
     if pct.abs() <= 1 {
@@ -688,18 +820,44 @@ fn format_pan(pan: f32) -> String {
     }
 }
 
-fn format_gain_db(gain: f32) -> String {
-    if gain <= 1e-4 {
-        "-inf dB".to_owned()
-    } else {
-        format!("{:+.1} dB", 20.0 * gain.log10())
-    }
-}
-
 fn format_peak_db(amp: f32) -> String {
     if amp <= 1e-5 {
         "-96.0".to_owned()
     } else {
         format!("{:>5.1}", 20.0 * amp.log10())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fader_taper_round_trips_and_puts_unity_high_on_the_throw() {
+        for gain in [0.05_f32, 0.25, 0.5, 1.0, 1.4] {
+            let back = fader_to_gain(gain_to_fader(gain));
+            assert!((back - gain).abs() < 1e-3, "{gain} -> {back}");
+        }
+        let unity = gain_to_fader(1.0);
+        assert!((0.74..0.8).contains(&unity), "{unity}");
+        assert_eq!(fader_to_gain(0.0), 0.0);
+        assert!((gain_to_db(fader_to_gain(1.0)) - MAX_DB).abs() < 1e-3);
+        // Half the travel is no longer near-silence: the midpoint is about -12 dB.
+        let mid = gain_to_db(fader_to_gain(0.5));
+        assert!((-14.0..-10.0).contains(&mid), "{mid}");
+    }
+
+    #[test]
+    fn typed_levels_and_pan_parse() {
+        assert_eq!(parse_db("-6 dB"), Some(-6.0));
+        assert_eq!(parse_db("+1.5"), Some(1.5));
+        assert_eq!(parse_db("-inf"), Some(f64::from(MIN_DB)));
+        assert_eq!(db_to_gain(MIN_DB), 0.0);
+        assert_eq!(gain_to_db(0.0), MIN_DB);
+        assert_eq!(parse_pan("L40"), Some(-40.0));
+        assert_eq!(parse_pan("r 25"), Some(25.0));
+        assert_eq!(parse_pan("C"), Some(0.0));
+        assert_eq!(parse_pan("-10"), Some(-10.0));
+        assert_eq!(parse_pan("x"), None);
     }
 }

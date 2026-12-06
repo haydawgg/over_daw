@@ -8,6 +8,7 @@ pub mod export;
 pub mod fx;
 pub mod graph;
 pub mod host;
+pub mod metronome;
 pub mod midi_in;
 pub mod sequencer;
 pub mod synth;
@@ -27,6 +28,8 @@ pub use host::{
     AudioHost, AudioHostError, AudioHostInfo, HostId, OutputDeviceInfo, list_available_hosts,
     list_output_devices,
 };
-pub use midi_in::{MidiInputError, MidiInputHost, list_midi_input_ports, parse_midi_bytes};
+pub use midi_in::{
+    MidiInputError, MidiInputHost, TimedMidiEvent, list_midi_input_ports, parse_midi_bytes,
+};
 pub use sequencer::{AudioRenderContext, NoteSink, Sequencer};
 pub use synth::{MAX_VOICES, NoteSource, Synth};

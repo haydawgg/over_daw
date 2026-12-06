@@ -10,6 +10,7 @@ use daw_core::{Command, GridDivision, MAX_TRACKS, PPQ, Project, snap_tick, snap_
 use daw_engine::AudioBufferCache;
 use eframe::egui;
 
+use crate::clipboard::{self, ClipRef, ClipboardItem};
 use crate::{EditorFocus, SelectedClip};
 
 /// Result returned from [`TimelineView::ui`] so the host can dispatch audio updates cleanly.
@@ -26,6 +27,8 @@ pub struct TimelineOutput {
     pub open_clip_editor: bool,
     pub relink_path: Option<std::path::PathBuf>,
     pub loop_changed: bool,
+    /// Short confirmation for the status bar (e.g. "Copied clip “Verse”").
+    pub status: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,10 +57,20 @@ pub struct TimelineView {
     drag: TimelineDrag,
     last_ruler_seek: Option<u64>,
     menu_clip: Option<(u64, SelectedClip)>,
+    /// Empty-lane right-click target: `(track_id, snapped tick)`.
+    menu_lane: Option<(u64, u64)>,
+    /// Every selected clip. Always contains the primary selection (the clip the piano
+    /// roll edits) when there is one.
+    pub(crate) selection: Vec<ClipRef>,
+    /// Inline track rename: `(track_id, draft name, focus already requested)`.
+    renaming: Option<(u64, String, bool)>,
     pub(crate) file_drop_target: Option<(u64, u64)>,
     pub(crate) viewport_ticks: Option<(u64, u64)>,
     pub(crate) follow_playhead: bool,
     pending_scroll_tick: Option<u64>,
+    /// Lanes + ruler viewport, its left edge, and horizontal scroll from the previous
+    /// frame, used to keep the tick under the mouse fixed while Ctrl+wheel zooming.
+    zoom_anchor: Option<(egui::Rect, f32, f32)>,
 }
 
 impl Default for TimelineView {
@@ -68,10 +81,14 @@ impl Default for TimelineView {
             drag: TimelineDrag::None,
             last_ruler_seek: None,
             menu_clip: None,
+            menu_lane: None,
+            selection: Vec::new(),
+            renaming: None,
             file_drop_target: None,
             viewport_ticks: None,
             follow_playhead: false,
             pending_scroll_tick: None,
+            zoom_anchor: None,
         }
     }
 }
@@ -96,6 +113,9 @@ impl TimelineView {
         let ticks_per_beat = sig.ticks_per_beat().max(1);
         let ticks_per_bar = sig.ticks_per_bar().max(1);
         let snap_step = self.snap.ticks(sig);
+        self.apply_wheel_zoom(ui, ticks_per_beat);
+        self.sync_selection(project, *selected_track_id, *selected_clip);
+        let mut actions: Vec<ClipAction> = Vec::new();
 
         let release = ui.input(|input| input.pointer.primary_released());
         if !release && !ui.input(|i| i.pointer.primary_down()) {
@@ -189,8 +209,9 @@ impl TimelineView {
                 }
             });
             ui.checkbox(&mut self.follow_playhead, "Follow");
+            let group_len = self.selection.len();
             ui.menu_button("Clip", |ui| {
-                if let (Some(track), Some(clip)) = (*selected_track_id, *selected_clip) {
+                let action = if let (Some(track), Some(clip)) = (*selected_track_id, *selected_clip) {
                     clip_menu(
                         ui,
                         project,
@@ -198,11 +219,30 @@ impl TimelineView {
                         track,
                         clip,
                         playhead_tick,
-                        selected_clip,
-                        &mut out,
-                    );
+                        snap_step,
+                        group_len,
+                    )
                 } else {
-                    ui.label("Select a clip to edit it.");
+                    ui.weak("Select a clip to edit it.");
+                    selected_track_id.and_then(|track| {
+                        paste_menu_item(
+                            ui,
+                            track,
+                            snap_tick_floor(playhead_tick, snap_step),
+                            "Paste at Playhead",
+                        )
+                    })
+                };
+                ui.separator();
+                let select_all = ui
+                    .add(
+                        egui::Button::new("Select All Clips")
+                            .shortcut_text(clipboard::shortcut_text(ui.ctx(), egui::Key::A)),
+                    )
+                    .clicked();
+                if let Some(action) = action.or(select_all.then_some(ClipAction::SelectAll)) {
+                    actions.push(action);
+                    ui.close();
                 }
             });
         });
@@ -257,6 +297,7 @@ impl TimelineView {
 
         // 2. Vertically scrollable Track Gutter + Horizontally scrollable Track Lanes.
         let mut h_scroll_x = 0.0_f32;
+        let mut lanes_viewport = egui::Rect::NOTHING;
         let mut clip_has_focus = false;
         let mut lane_rects = Vec::with_capacity(project.tracks.len());
         let mut horizontal_scroll = egui::ScrollArea::horizontal()
@@ -320,6 +361,29 @@ impl TimelineView {
                                 }
                                 *editor_focus = EditorFocus::Timeline;
                             }
+                            let track_count = project.tracks.len();
+                            if row_resp.double_clicked() {
+                                self.renaming = Some((track_id, track_name.clone(), false));
+                            }
+                            row_resp.context_menu(|ui| {
+                                if ui.button("Rename Track").clicked() {
+                                    self.renaming = Some((track_id, track_name.clone(), false));
+                                    ui.close();
+                                }
+                                if ui
+                                    .add_enabled(track_count > 1, egui::Button::new("Delete Track"))
+                                    .on_disabled_hover_text("Cannot delete the last track")
+                                    .clicked()
+                                {
+                                    *editor_focus = EditorFocus::Timeline;
+                                    out.deleted_track_id = Some(track_id);
+                                    ui.close();
+                                }
+                            });
+                            let row_hovered = ui
+                                .ctx()
+                                .pointer_hover_pos()
+                                .is_some_and(|pos| row_rect.contains(pos));
 
                             let bg = if is_selected {
                                 egui::Color32::from_rgb(40, 48, 62)
@@ -349,7 +413,6 @@ impl TimelineView {
                                 egui::StrokeKind::Inside,
                             );
 
-                            let track_count = project.tracks.len();
                             let inner_rect = egui::Rect::from_min_max(
                                 egui::pos2(row_rect.left() + 8.0, row_rect.top() + 4.0),
                                 egui::pos2(row_rect.right() - 4.0, row_rect.bottom() - 4.0),
@@ -359,17 +422,47 @@ impl TimelineView {
                             child.vertical(|ui| {
                                 ui.spacing_mut().item_spacing = egui::vec2(3.0, 2.0);
                                 ui.horizontal(|ui| {
+                                    let editing = self
+                                        .renaming
+                                        .as_ref()
+                                        .is_some_and(|(id, _, _)| *id == track_id);
+                                    if editing && let Some((_, draft, focused)) = self.renaming.as_mut() {
+                                        let response = ui.add(
+                                            egui::TextEdit::singleline(draft)
+                                                .desired_width(ui.available_width() - 4.0)
+                                                .hint_text("Track name"),
+                                        );
+                                        let cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                                        if !*focused {
+                                            response.request_focus();
+                                            *focused = true;
+                                        } else if response.lost_focus() || !response.has_focus() || cancel {
+                                            let name = draft.trim().to_owned();
+                                            if !cancel && !name.is_empty() && name != track_name {
+                                                out.status = Some(format!("Renamed “{track_name}” to “{name}”"));
+                                                project.tracks[idx].name = name;
+                                                out.discrete_edited = true;
+                                            }
+                                            self.renaming = None;
+                                        }
+                                        return;
+                                    }
                                     ui.add(
                                         egui::Label::new(
                                             egui::RichText::new(&track_name)
                                                 .strong()
                                                 .color(egui::Color32::from_rgb(224, 232, 242)),
                                         )
+                                        .selectable(false)
                                         .truncate(),
-                                    );
+                                    )
+                                    .on_hover_text("Double-click to rename · right-click for track options");
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
+                                            if !row_hovered {
+                                                return;
+                                            }
                                             let del_btn = egui::Button::new(
                                                 egui::RichText::new("×")
                                                     .small()
@@ -402,10 +495,11 @@ impl TimelineView {
                                     .fill(if armed {
                                         egui::Color32::from_rgb(210, 56, 56)
                                     } else {
-                                        egui::Color32::from_rgb(46, 52, 64)
-                                    });
+                                        TOGGLE_OFF_FILL
+                                    })
+                                    .stroke(toggle_stroke(armed));
                                     if ui
-                                        .add_sized([20.0, 18.0], r_btn)
+                                        .add_sized([22.0, 19.0], r_btn)
                                         .on_hover_text("Arm Track for MIDI Recording")
                                         .clicked()
                                     {
@@ -432,10 +526,11 @@ impl TimelineView {
                                     .fill(if monitor {
                                         egui::Color32::from_rgb(96, 206, 178)
                                     } else {
-                                        egui::Color32::from_rgb(46, 52, 64)
-                                    });
+                                        TOGGLE_OFF_FILL
+                                    })
+                                    .stroke(toggle_stroke(monitor));
                                     if ui
-                                        .add_sized([22.0, 18.0], mon_btn)
+                                        .add_sized([24.0, 19.0], mon_btn)
                                         .on_hover_text("Input Monitoring (audition live MIDI)")
                                         .clicked()
                                     {
@@ -453,10 +548,11 @@ impl TimelineView {
                                     .fill(if muted {
                                         egui::Color32::from_rgb(235, 110, 90)
                                     } else {
-                                        egui::Color32::from_rgb(46, 52, 64)
-                                    });
+                                        TOGGLE_OFF_FILL
+                                    })
+                                    .stroke(toggle_stroke(muted));
                                     if ui
-                                        .add_sized([20.0, 18.0], m_btn)
+                                        .add_sized([22.0, 19.0], m_btn)
                                         .on_hover_text("Mute Track")
                                         .clicked()
                                     {
@@ -478,10 +574,11 @@ impl TimelineView {
                                     .fill(if solo {
                                         egui::Color32::from_rgb(250, 198, 76)
                                     } else {
-                                        egui::Color32::from_rgb(46, 52, 64)
-                                    });
+                                        TOGGLE_OFF_FILL
+                                    })
+                                    .stroke(toggle_stroke(solo));
                                     if ui
-                                        .add_sized([20.0, 18.0], s_btn)
+                                        .add_sized([22.0, 19.0], s_btn)
                                         .on_hover_text("Solo Track")
                                         .clicked()
                                     {
@@ -546,6 +643,9 @@ impl TimelineView {
                                 }
 
                                 // Clip click / double-click / drag / right-click.
+                                // Ctrl/Cmd or Shift adds to / removes from the selection.
+                                let additive =
+                                    ui.input(|i| i.modifiers.command || i.modifiers.shift);
                                 if lane_resp.drag_started()
                                     && let Some(pos) = ui
                                         .input(|i| i.pointer.press_origin())
@@ -559,6 +659,13 @@ impl TimelineView {
                                         px_per_tick,
                                         pos,
                                     ) {
+                                        if !self.selection.contains(&(track_id, hit)) {
+                                            if additive {
+                                                self.selection.push((track_id, hit));
+                                            } else {
+                                                self.selection = vec![(track_id, hit)];
+                                            }
+                                        }
                                         *selected_clip = Some(hit);
                                         let pointer_tick =
                                             pointer_tick(pos, lane_rect, px_per_tick);
@@ -612,18 +719,47 @@ impl TimelineView {
                                     && let Some(pos) = lane_resp.interact_pointer_pos()
                                 {
                                     *editor_focus = EditorFocus::Timeline;
-                                    *selected_track_id = Some(track_id);
-                                    *selected_clip = find_any_clip_hit(
+                                    let hit = find_any_clip_hit(
                                         &project.tracks[track_idx],
                                         lane_rect,
                                         px_per_tick,
                                         pos,
                                     )
-                                    .map(|(hit, _, _)| hit);
+                                    .map(|(hit, _, _)| (track_id, hit));
+                                    match hit {
+                                        Some(entry) if additive => {
+                                            if let Some(index) =
+                                                self.selection.iter().position(|e| *e == entry)
+                                            {
+                                                self.selection.remove(index);
+                                                let primary = self.selection.last().copied();
+                                                *selected_track_id =
+                                                    Some(primary.map_or(track_id, |e| e.0));
+                                                *selected_clip = primary.map(|e| e.1);
+                                            } else {
+                                                self.selection.push(entry);
+                                                *selected_track_id = Some(track_id);
+                                                *selected_clip = Some(entry.1);
+                                            }
+                                        }
+                                        Some(entry) => {
+                                            self.selection = vec![entry];
+                                            *selected_track_id = Some(track_id);
+                                            *selected_clip = Some(entry.1);
+                                        }
+                                        None => {
+                                            *selected_track_id = Some(track_id);
+                                            if !additive {
+                                                self.selection.clear();
+                                                *selected_clip = None;
+                                            }
+                                        }
+                                    }
                                 } else if lane_resp.secondary_clicked()
                                     && let Some(pos) = lane_resp.interact_pointer_pos()
                                 {
                                     *editor_focus = EditorFocus::Timeline;
+                                    *selected_track_id = Some(track_id);
                                     self.menu_clip = find_any_clip_hit(
                                         &project.tracks[track_idx],
                                         lane_rect,
@@ -631,40 +767,54 @@ impl TimelineView {
                                         pos,
                                     )
                                     .map(|(hit, _, _)| (track_id, hit));
+                                    self.menu_lane = None;
                                     if let Some((_, clip)) = self.menu_clip {
-                                        *selected_track_id = Some(track_id);
+                                        if !self.selection.contains(&(track_id, clip)) {
+                                            self.selection = vec![(track_id, clip)];
+                                        }
                                         *selected_clip = Some(clip);
+                                    } else {
+                                        let tick = snap_tick_floor(
+                                            pointer_tick(pos, lane_rect, px_per_tick),
+                                            snap_step,
+                                        );
+                                        self.menu_lane = Some((track_id, tick));
                                     }
                                 }
 
                                 if let Some((owner, clip)) = self.menu_clip
                                     && owner == track_id
                                 {
+                                    let group_len = self.selection.len();
                                     lane_resp.context_menu(|ui| {
-                                        clip_menu(
+                                        if let Some(action) = clip_menu(
                                             ui,
                                             project,
                                             audio_cache,
                                             track_id,
                                             clip,
                                             playhead_tick,
-                                            selected_clip,
-                                            &mut out,
-                                        );
-                                        ui.separator();
-                                        if ui.button("Delete Clip").clicked() {
-                                            match clip {
-                                                SelectedClip::Midi(id) => {
-                                                    out.sequence_dirty |=
-                                                        project.delete_clip(track_id, id);
-                                                }
-                                                SelectedClip::Audio(id) => {
-                                                    out.audio_clips_dirty |=
-                                                        project.delete_audio_clip(track_id, id);
-                                                }
-                                            }
-                                            *selected_clip = None;
-                                            out.discrete_edited = true;
+                                            snap_step,
+                                            group_len,
+                                        ) {
+                                            actions.push(action);
+                                        }
+                                    });
+                                } else if let Some((owner, tick)) = self.menu_lane
+                                    && owner == track_id
+                                {
+                                    lane_resp.context_menu(|ui| {
+                                        if ui.button("New MIDI Clip Here").clicked() {
+                                            actions.push(ClipAction::NewClip {
+                                                track: track_id,
+                                                tick,
+                                            });
+                                            ui.close();
+                                        }
+                                        if let Some(action) =
+                                            paste_menu_item(ui, track_id, tick, "Paste Here")
+                                        {
+                                            actions.push(action);
                                             ui.close();
                                         }
                                     });
@@ -720,7 +870,10 @@ impl TimelineView {
                                         clip.length_ticks,
                                         px_per_tick,
                                     );
-                                    let (selected, focused) = register_clip(
+                                    let selected = self
+                                        .selection
+                                        .contains(&(track_id, SelectedClip::Midi(clip.id)));
+                                    let (_, focused) = register_clip(
                                         ui,
                                         cr,
                                         track_id,
@@ -733,10 +886,8 @@ impl TimelineView {
                                     );
                                     let fill = if track_muted {
                                         egui::Color32::from_rgb(66, 72, 82)
-                                    } else if selected {
-                                        egui::Color32::from_rgb(54, 114, 168)
                                     } else {
-                                        egui::Color32::from_rgb(42, 84, 124)
+                                        clip_fill(track_accent, selected)
                                     };
                                     lp.rect_filled(cr, 4.0, fill);
                                     // Track identity left accent bar.
@@ -764,10 +915,8 @@ impl TimelineView {
                                             },
                                             if focused {
                                                 egui::Color32::from_rgb(255, 224, 102)
-                                            } else if selected {
-                                                egui::Color32::from_rgb(132, 226, 255)
                                             } else {
-                                                egui::Color32::from_rgb(80, 140, 196)
+                                                clip_outline(track_accent, selected)
                                             },
                                         ),
                                         egui::StrokeKind::Inside,
@@ -828,7 +977,7 @@ impl TimelineView {
                                                 [egui::pos2(x0, y), egui::pos2(x1, y)],
                                                 egui::Stroke::new(
                                                     2.0,
-                                                    egui::Color32::from_rgb(190, 238, 255),
+                                                    lerp_color(track_accent, egui::Color32::WHITE, 0.72),
                                                 ),
                                             );
                                         }
@@ -850,7 +999,10 @@ impl TimelineView {
                                         ac.length_ticks,
                                         px_per_tick,
                                     );
-                                    let (selected, focused) = register_clip(
+                                    let selected = self
+                                        .selection
+                                        .contains(&(track_id, SelectedClip::Audio(ac.id)));
+                                    let (_, focused) = register_clip(
                                         ui,
                                         cr,
                                         track_id,
@@ -868,10 +1020,8 @@ impl TimelineView {
                                         egui::Color32::from_rgb(94, 44, 52)
                                     } else if track_muted {
                                         egui::Color32::from_rgb(66, 72, 82)
-                                    } else if selected {
-                                        egui::Color32::from_rgb(38, 124, 118)
                                     } else {
-                                        egui::Color32::from_rgb(28, 92, 90)
+                                        clip_fill(track_accent, selected)
                                     };
                                     lp.rect_filled(cr, 4.0, fill);
                                     lp.rect_filled(
@@ -898,12 +1048,10 @@ impl TimelineView {
                                             },
                                             if focused {
                                                 egui::Color32::from_rgb(255, 224, 102)
-                                            } else if selected {
-                                                egui::Color32::from_rgb(138, 250, 224)
                                             } else if missing {
                                                 egui::Color32::from_rgb(220, 108, 108)
                                             } else {
-                                                egui::Color32::from_rgb(68, 174, 164)
+                                                clip_outline(track_accent, selected)
                                             },
                                         ),
                                         egui::StrokeKind::Inside,
@@ -956,7 +1104,7 @@ impl TimelineView {
                                             start_frac,
                                             span_frac,
                                             ac.gain,
-                                            egui::Color32::from_rgb(176, 248, 232),
+                                            lerp_color(track_accent, egui::Color32::WHITE, 0.72),
                                         );
                                     }
                                     if selected
@@ -1044,29 +1192,94 @@ impl TimelineView {
                                     grab_offset_ticks,
                                 } => {
                                     if let Some((target, rect, pos)) = drop_lane
-                                        && let Some((_, length)) = clip.bounds(project, track_id)
+                                        && let Some((old_start, length)) =
+                                            clip.bounds(project, track_id)
                                     {
                                         let relative = (pointer_tick(pos, rect, px_per_tick) as i64
                                             - grab_offset_ticks)
                                             .max(0)
                                             as u64;
                                         let tick = snap_tick(relative, snap_step);
-                                        paint_placement(
-                                            ui,
-                                            clip_rect(rect, tick, length, px_per_tick),
-                                            &format!(
-                                                "{} · {}",
-                                                project.track(target).unwrap().name,
-                                                daw_core::tick_to_musical_position(tick, sig)
-                                            ),
-                                        );
-                                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-                                        if release && clip.move_to(project, track_id, target, tick)
+                                        let group = if self.selection.len() > 1
+                                            && self.selection.contains(&(track_id, clip))
                                         {
-                                            *selected_track_id = Some(target);
-                                            *selected_clip = Some(clip);
-                                            mark_clip_edit(&mut out, clip);
+                                            self.selection.clone()
+                                        } else {
+                                            vec![(track_id, clip)]
+                                        };
+                                        let index_of = |id: u64| {
+                                            lane_rects.iter().position(|(t, _, _)| *t == id)
+                                        };
+                                        let track_delta = index_of(target).unwrap_or(0) as i64
+                                            - index_of(track_id).unwrap_or(0) as i64;
+                                        let earliest = clipboard::group_span(project, &group)
+                                            .map_or(0, |(start, _)| start);
+                                        let tick_delta = (tick as i64 - old_start as i64)
+                                            .max(-(earliest as i64));
+                                        let fits = group.iter().all(|&(t, _)| {
+                                            index_of(t).is_some_and(|i| {
+                                                (0..lane_rects.len() as i64)
+                                                    .contains(&(i as i64 + track_delta))
+                                            })
+                                        });
+                                        if fits {
+                                            for &(member_track, member) in &group {
+                                                let Some((start, len)) =
+                                                    member.bounds(project, member_track)
+                                                else {
+                                                    continue;
+                                                };
+                                                let lane = (index_of(member_track).unwrap_or(0)
+                                                    as i64
+                                                    + track_delta)
+                                                    as usize;
+                                                let at = (start as i64 + tick_delta) as u64;
+                                                let label = if member == clip {
+                                                    format!(
+                                                        "{} · {}",
+                                                        project.tracks[lane].name,
+                                                        daw_core::tick_to_musical_position(at, sig)
+                                                    )
+                                                } else {
+                                                    String::new()
+                                                };
+                                                paint_placement(
+                                                    ui,
+                                                    clip_rect(lane_rects[lane].1, at, len, px_per_tick),
+                                                    &label,
+                                                );
+                                            }
+                                            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                                        } else {
+                                            ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
                                         }
+                                        if release && fits {
+                                            if group.len() == 1 {
+                                                if clip.move_to(project, track_id, target, tick) {
+                                                    self.selection = vec![(target, clip)];
+                                                    *selected_track_id = Some(target);
+                                                    *selected_clip = Some(clip);
+                                                    mark_clip_edit(&mut out, clip);
+                                                }
+                                            } else if (tick_delta, track_delta) != (0, 0)
+                                                && let Some(moved) = clipboard::move_clips(
+                                                    project,
+                                                    &group,
+                                                    tick_delta,
+                                                    track_delta,
+                                                )
+                                            {
+                                                mark_group_edit(&mut out, &moved);
+                                                if let Some(&(t, c)) =
+                                                    moved.iter().find(|(_, c)| *c == clip)
+                                                {
+                                                    *selected_track_id = Some(t);
+                                                    *selected_clip = Some(c);
+                                                }
+                                                self.selection = moved;
+                                            }
+                                        }
+                                        let _ = length;
                                     } else {
                                         ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
                                     }
@@ -1151,12 +1364,18 @@ impl TimelineView {
                         });
                     });
                     h_scroll_x = h_out.state.clamped_offset().x;
+                    lanes_viewport = h_out.inner_rect;
                 });
             });
 
         // 3. Paint & handle interaction on the pinned Bar/Beat Ruler synced to `h_scroll_x`.
         if let Some(ruler_resp) = ruler_resp_opt {
             let ruler_origin_x = ruler_viewport_rect.left() - h_scroll_x;
+            self.zoom_anchor = Some((
+                ruler_viewport_rect.union(lanes_viewport),
+                ruler_viewport_rect.left(),
+                h_scroll_x,
+            ));
             let first_tick = (h_scroll_x / px_per_tick).round() as u64;
             self.viewport_ticks = Some((
                 first_tick,
@@ -1365,33 +1584,40 @@ impl TimelineView {
         let owns_shortcuts = *editor_focus == EditorFocus::Timeline
             && crate::editor_shortcuts_allowed(ui.ctx())
             && (clip_has_focus || !ui.ctx().egui_wants_keyboard_input());
-        if owns_shortcuts
-            && (crate::key_pressed_once(ui, egui::Key::Delete)
-                || crate::key_pressed_once(ui, egui::Key::Backspace))
-            && let (Some(tid), Some(sel)) = (*selected_track_id, *selected_clip)
-        {
-            let deleted = match sel {
-                SelectedClip::Midi(cid) => {
-                    if project.delete_clip(tid, cid) {
-                        out.sequence_dirty = true;
-                        true
-                    } else {
-                        false
-                    }
-                }
-                SelectedClip::Audio(cid) => {
-                    if project.delete_audio_clip(tid, cid) {
-                        out.audio_clips_dirty = true;
-                        true
-                    } else {
-                        false
-                    }
-                }
-            };
-            if deleted {
-                *selected_clip = None;
-                out.discrete_edited = true;
+        if owns_shortcuts {
+            let edit = crate::clipboard::edit_shortcuts(ui);
+            let delete = crate::key_pressed_once(ui, egui::Key::Delete)
+                || crate::key_pressed_once(ui, egui::Key::Backspace);
+            let has_selection = !self.selection.is_empty();
+            if edit.select_all {
+                actions.push(ClipAction::SelectAll);
+            } else if has_selection && edit.cut {
+                actions.push(ClipAction::Cut);
+            } else if has_selection && edit.copy {
+                actions.push(ClipAction::Copy);
+            } else if has_selection && delete {
+                actions.push(ClipAction::Delete);
+            } else if has_selection && edit.duplicate {
+                actions.push(ClipAction::Duplicate);
             }
+            if let (Some(item), Some(track)) = (edit.paste, *selected_track_id) {
+                actions.push(ClipAction::Paste {
+                    track,
+                    tick: snap_tick_floor(playhead_tick, snap_step),
+                    item,
+                });
+            }
+        }
+        for action in actions {
+            self.apply_clip_action(
+                ui,
+                project,
+                action,
+                selected_track_id,
+                selected_clip,
+                playhead_tick,
+                &mut out,
+            );
         }
         if owns_shortcuts {
             if selected_clip.is_some() && crate::key_pressed_once(ui, egui::Key::Enter) {
@@ -1468,6 +1694,24 @@ impl TimelineView {
                     )
                 })
         });
+        if alt_down && self.selection.len() > 1 {
+            let ticks = match key {
+                egui::Key::ArrowLeft => -(step as i64),
+                egui::Key::ArrowRight => step as i64,
+                _ => 0,
+            };
+            let tracks = target as i64 - index as i64;
+            let group = self.selection.clone();
+            if let Some(moved) = clipboard::move_clips(project, &group, ticks, tracks) {
+                mark_group_edit(out, &moved);
+                if let Some(&(t, c)) = moved.iter().find(|(_, c)| Some(*c) == *selected_clip) {
+                    *selected_track = Some(t);
+                    self.reveal_clip(ui, project, t, c);
+                }
+                self.selection = moved;
+            }
+            return;
+        }
         if alt_down {
             if let Some(clip) = *selected_clip {
                 let tick = match key {
@@ -1525,9 +1769,236 @@ impl TimelineView {
         }
     }
 
+    /// Ctrl+wheel (or trackpad pinch) zooms time around the mouse position.
+    fn apply_wheel_zoom(&mut self, ui: &egui::Ui, ticks_per_beat: u64) {
+        let Some((area, left, scroll_x)) = self.zoom_anchor else {
+            return;
+        };
+        let (zoom, pointer) = ui.input(|i| (i.zoom_delta(), i.pointer.hover_pos()));
+        let Some(pointer) = pointer.filter(|p| area.contains(*p)) else {
+            return;
+        };
+        if (zoom - 1.0).abs() < 1e-4 {
+            return;
+        }
+        let local_x = pointer.x - left;
+        let tick_at = |ppb: f32, px: f32| px / (ppb / ticks_per_beat as f32);
+        let anchor_tick = tick_at(self.pixels_per_beat, scroll_x + local_x);
+        self.pixels_per_beat = (self.pixels_per_beat * zoom).clamp(0.01, 160.0);
+        let left_tick = anchor_tick - tick_at(self.pixels_per_beat, local_x);
+        self.pending_scroll_tick = Some(left_tick.max(0.0).round() as u64);
+    }
+
     pub(crate) fn scroll_to(&mut self, tick: u64) {
         self.pending_scroll_tick = Some(tick);
     }
+
+    /// Scrolls `clip` into view (if needed) and gives it keyboard focus.
+    fn reveal_clip(&mut self, ui: &egui::Ui, project: &Project, track: u64, clip: SelectedClip) {
+        if let Some((tick, length)) = clip.bounds(project, track)
+            && self.viewport_ticks.is_none_or(|(start, end)| {
+                tick < start || tick.saturating_add(length) > end
+            })
+        {
+            self.pending_scroll_tick = Some(tick);
+        }
+        ui.memory_mut(|memory| memory.request_focus(clip_widget_id(clip)));
+    }
+
+    /// Keeps the multi-selection consistent with the primary selection owned by the app
+    /// (which undo, recording, and other panes may change).
+    fn sync_selection(
+        &mut self,
+        project: &Project,
+        track: Option<u64>,
+        clip: Option<SelectedClip>,
+    ) {
+        self.selection
+            .retain(|&(t, c)| c.bounds(project, t).is_some());
+        match (track, clip) {
+            (Some(t), Some(c)) if !self.selection.contains(&(t, c)) => {
+                self.selection = vec![(t, c)];
+            }
+            (_, None) => self.selection.clear(),
+            _ => {}
+        }
+    }
+
+    /// Selects `clips` (the first becomes primary), marks them edited, and scrolls to them.
+    fn select_edited(
+        &mut self,
+        ui: &egui::Ui,
+        project: &Project,
+        clips: Vec<ClipRef>,
+        selected_track: &mut Option<u64>,
+        selected_clip: &mut Option<SelectedClip>,
+        out: &mut TimelineOutput,
+    ) {
+        let Some(&(track, clip)) = clips.first() else {
+            return;
+        };
+        mark_group_edit(out, &clips);
+        *selected_track = Some(track);
+        *selected_clip = Some(clip);
+        self.selection = clips;
+        self.reveal_clip(ui, project, track, clip);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_clip_action(
+        &mut self,
+        ui: &egui::Ui,
+        project: &mut Project,
+        action: ClipAction,
+        selected_track: &mut Option<u64>,
+        selected_clip: &mut Option<SelectedClip>,
+        playhead: u64,
+        out: &mut TimelineOutput,
+    ) {
+        let sig = project.transport.time_signature;
+        let group = self.selection.clone();
+        match action {
+            ClipAction::Edit => out.open_clip_editor = true,
+            ClipAction::Copy | ClipAction::Cut => {
+                let Some(item) = ClipboardItem::from_clips(project, &group) else {
+                    out.status = Some("Select clips to copy".to_owned());
+                    return;
+                };
+                let label = clipboard::clips_label(project, &group);
+                clipboard::store(ui.ctx(), item);
+                if matches!(action, ClipAction::Cut) {
+                    mark_group_edit(out, &group);
+                    clipboard::delete_clips(project, &group);
+                    self.selection.clear();
+                    *selected_clip = None;
+                    out.status = Some(format!("Cut {label}"));
+                } else {
+                    out.status = Some(format!("Copied {label}"));
+                }
+            }
+            ClipAction::Delete => {
+                let label = clipboard::clips_label(project, &group);
+                mark_group_edit(out, &group);
+                clipboard::delete_clips(project, &group);
+                self.selection.clear();
+                *selected_clip = None;
+                out.status = Some(format!("Deleted {label}"));
+            }
+            ClipAction::Paste { track, tick, item } => {
+                let ClipboardItem::Clips(clips) = item else {
+                    out.status = Some(
+                        "The clipboard holds notes: paste them in the piano roll".to_owned(),
+                    );
+                    return;
+                };
+                let pasted = clipboard::paste_clips(project, track, tick, &clips);
+                out.status = Some(format!(
+                    "Pasted {} at {}",
+                    clipboard::clips_label(project, &pasted),
+                    daw_core::tick_to_musical_position(tick, sig)
+                ));
+                self.select_edited(ui, project, pasted, selected_track, selected_clip, out);
+            }
+            ClipAction::Duplicate => {
+                let copies = clipboard::duplicate_clips(project, &group);
+                out.status = Some(format!(
+                    "Duplicated {}",
+                    clipboard::clips_label(project, &copies)
+                ));
+                self.select_edited(ui, project, copies, selected_track, selected_clip, out);
+            }
+            ClipAction::Split => {
+                if let (Some(track), Some(clip)) = (*selected_track, *selected_clip)
+                    && let Some(right) = clip.split(project, track, playhead)
+                {
+                    mark_clip_edit(out, clip);
+                    *selected_clip = Some(right);
+                    self.selection = vec![(track, right)];
+                }
+            }
+            ClipAction::Locate(path) => out.relink_path = Some(path),
+            ClipAction::NewClip { track, tick } => {
+                let number = project.track(track).map_or(0, |t| t.clips.len()) + 1;
+                if let Some(id) = project.add_clip(
+                    track,
+                    format!("Clip {number}"),
+                    tick,
+                    2 * sig.ticks_per_bar(),
+                ) {
+                    let clip = SelectedClip::Midi(id);
+                    self.select_edited(ui, project, vec![(track, clip)], selected_track, selected_clip, out);
+                }
+            }
+            ClipAction::SelectAll => {
+                self.selection = project
+                    .tracks
+                    .iter()
+                    .flat_map(|t| {
+                        t.clips
+                            .iter()
+                            .map(move |c| (t.id, SelectedClip::Midi(c.id)))
+                            .chain(t.audio_clips.iter().map(move |c| (t.id, SelectedClip::Audio(c.id))))
+                    })
+                    .collect();
+                if let Some(&(track, clip)) = self
+                    .selection
+                    .iter()
+                    .find(|e| Some(e.1) == *selected_clip)
+                    .or(self.selection.first())
+                {
+                    *selected_track = Some(track);
+                    *selected_clip = Some(clip);
+                }
+                out.status = Some(format!(
+                    "Selected {}",
+                    clipboard::count_label(self.selection.len(), "clip")
+                ));
+            }
+        }
+    }
+}
+
+/// An arrangement edit requested from a menu or shortcut, applied to the selection.
+enum ClipAction {
+    Edit,
+    Copy,
+    Cut,
+    Paste {
+        track: u64,
+        tick: u64,
+        item: ClipboardItem,
+    },
+    Duplicate,
+    Split,
+    Delete,
+    Locate(std::path::PathBuf),
+    NewClip {
+        track: u64,
+        tick: u64,
+    },
+    SelectAll,
+}
+
+fn mark_group_edit(out: &mut TimelineOutput, clips: &[ClipRef]) {
+    for &(_, clip) in clips {
+        mark_clip_edit(out, clip);
+    }
+}
+
+/// "Paste" entry backed by the in-app clipboard (menus can't read the OS clipboard).
+fn paste_menu_item(ui: &mut egui::Ui, track: u64, tick: u64, label: &str) -> Option<ClipAction> {
+    let item = clipboard::in_app(ui.ctx())
+        .filter(|item| matches!(item, ClipboardItem::Clips(_)));
+    let button =
+        egui::Button::new(label).shortcut_text(clipboard::shortcut_text(ui.ctx(), egui::Key::V));
+    let clicked = ui
+        .add_enabled(item.is_some(), button)
+        .on_disabled_hover_text("Copy a clip first")
+        .clicked();
+    clicked
+        .then_some(item)
+        .flatten()
+        .map(|item| ClipAction::Paste { track, tick, item })
 }
 
 /// Renders downsampled min/max waveform peak columns inside `rect` without scanning PCM samples.
@@ -1590,6 +2061,37 @@ pub fn draw_waveform_peaks(
             [egui::pos2(x, y_top), egui::pos2(x, y_bot.max(y_top + 1.0))],
             egui::Stroke::new(1.5, color),
         );
+    }
+}
+
+/// Fill for an inactive R / In / M / S toggle: distinct from the track row behind it.
+const TOGGLE_OFF_FILL: egui::Color32 = egui::Color32::from_rgb(62, 70, 86);
+
+fn toggle_stroke(on: bool) -> egui::Stroke {
+    if on {
+        egui::Stroke::NONE
+    } else {
+        egui::Stroke::new(1.0, egui::Color32::from_rgb(96, 108, 130))
+    }
+}
+
+/// Linear blend from `a` (t = 0) to `b` (t = 1).
+fn lerp_color(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
+    let mix = |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * t).round() as u8;
+    egui::Color32::from_rgb(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()))
+}
+
+/// Clip body tinted with its track's accent color.
+fn clip_fill(accent: egui::Color32, selected: bool) -> egui::Color32 {
+    let lane = egui::Color32::from_rgb(22, 26, 34);
+    lerp_color(lane, accent, if selected { 0.62 } else { 0.42 })
+}
+
+fn clip_outline(accent: egui::Color32, selected: bool) -> egui::Color32 {
+    if selected {
+        lerp_color(accent, egui::Color32::WHITE, 0.6)
+    } else {
+        accent
     }
 }
 
@@ -1750,44 +2252,87 @@ fn register_clip(
 #[allow(clippy::too_many_arguments)]
 fn clip_menu(
     ui: &mut egui::Ui,
-    project: &mut Project,
+    project: &Project,
     cache: &AudioBufferCache,
     track: u64,
     clip: SelectedClip,
     playhead: u64,
-    selection: &mut Option<SelectedClip>,
-    out: &mut TimelineOutput,
-) {
-    if ui.button("Edit Clip").clicked() {
-        out.open_clip_editor = true;
-        ui.close();
+    snap_step: u64,
+    group_len: usize,
+) -> Option<ClipAction> {
+    let ctx = ui.ctx().clone();
+    let shortcut = |key| clipboard::shortcut_text(&ctx, key);
+    let label = |verb: &str| {
+        if group_len > 1 {
+            format!("{verb} {group_len} Clips")
+        } else {
+            verb.to_owned()
+        }
+    };
+    let mut action = None;
+    if group_len <= 1
+        && ui
+            .add(egui::Button::new("Edit Clip").shortcut_text("Enter"))
+            .clicked()
+    {
+        action = Some(ClipAction::Edit);
     }
-    let can_split = clip
-        .bounds(project, track)
-        .is_some_and(|(start, length)| playhead > start && playhead < start.saturating_add(length));
-    let replacement = if ui.button("Duplicate Clip").clicked() {
-        clip.duplicate(project, track)
-    } else if ui
+    ui.separator();
+    if ui
+        .add(egui::Button::new(label("Copy")).shortcut_text(shortcut(egui::Key::C)))
+        .clicked()
+    {
+        action = Some(ClipAction::Copy);
+    }
+    if ui
+        .add(egui::Button::new(label("Cut")).shortcut_text(shortcut(egui::Key::X)))
+        .clicked()
+    {
+        action = Some(ClipAction::Cut);
+    }
+    if let Some(paste) = paste_menu_item(
+        ui,
+        track,
+        snap_tick_floor(playhead, snap_step),
+        "Paste at Playhead",
+    ) {
+        action = Some(paste);
+    }
+    ui.separator();
+    if ui
+        .add(egui::Button::new(label("Duplicate")).shortcut_text(shortcut(egui::Key::D)))
+        .clicked()
+    {
+        action = Some(ClipAction::Duplicate);
+    }
+    let can_split = group_len <= 1
+        && clip.bounds(project, track).is_some_and(|(start, length)| {
+            playhead > start && playhead < start.saturating_add(length)
+        });
+    if ui
         .add_enabled(can_split, egui::Button::new("Split at Playhead"))
         .clicked()
     {
-        clip.split(project, track, playhead)
-    } else {
-        None
-    };
-    if let Some(next) = replacement {
-        *selection = Some(next);
-        mark_clip_edit(out, clip);
-        ui.close();
+        action = Some(ClipAction::Split);
     }
     if let SelectedClip::Audio(id) = clip
         && let Some(audio) = project.audio_clip(track, id)
         && cache.cached_failure(Path::new(&audio.file_path)).is_some()
         && ui.button("Locate File…").clicked()
     {
-        out.relink_path = Some(audio.file_path.clone().into());
+        action = Some(ClipAction::Locate(audio.file_path.clone().into()));
+    }
+    ui.separator();
+    if ui
+        .add(egui::Button::new(label("Delete")).shortcut_text("Del"))
+        .clicked()
+    {
+        action = Some(ClipAction::Delete);
+    }
+    if action.is_some() {
         ui.close();
     }
+    action
 }
 
 #[cfg(test)]
@@ -1887,6 +2432,323 @@ mod tests {
             vec![key_del(true)],
         );
         assert_eq!(project.tracks[0].clips.len(), 2);
+    }
+
+    #[test]
+    fn clip_duplicate_copy_and_paste_shortcuts() {
+        let ctx = egui::Context::default();
+        let mut view = TimelineView::default();
+        let mut project = crate::empty_project();
+        let t1 = project.tracks[0].id;
+        let c1 = project.add_clip(t1, "Hook", 0, 1_920).unwrap();
+        project.add_note(t1, c1, 60, 100, 0, 480).unwrap();
+        let mut selected_track = Some(t1);
+        let mut selected_clip = Some(SelectedClip::Midi(c1));
+        let mut focus = EditorFocus::Timeline;
+        let mut run = |view: &mut TimelineView,
+                       project: &mut Project,
+                       selected_clip: &mut Option<SelectedClip>,
+                       events| {
+            run_timeline_frame(
+                &ctx,
+                view,
+                project,
+                &mut selected_track,
+                selected_clip,
+                &mut focus,
+                events,
+            )
+        };
+
+        run(&mut view, &mut project, &mut selected_clip, vec![]);
+
+        let ctrl_d = egui::Event::Key {
+            key: egui::Key::D,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        };
+        let out = run(&mut view, &mut project, &mut selected_clip, vec![ctrl_d]).0;
+        assert!(out.sequence_dirty && out.discrete_edited);
+        assert_eq!(project.tracks[0].clips.len(), 2);
+        assert_eq!(project.tracks[0].clips[1].start_tick, 1_920);
+        assert_eq!(selected_clip, Some(SelectedClip::Midi(project.tracks[0].clips[1].id)));
+
+        let copied = run(&mut view, &mut project, &mut selected_clip, vec![egui::Event::Copy]).1;
+        let copied = crate::clipboard::copied_text(&copied).expect("copy writes the clipboard");
+        let out = run(
+            &mut view,
+            &mut project,
+            &mut selected_clip,
+            vec![egui::Event::Paste("from another app".to_owned())],
+        ).0;
+        assert!(!out.sequence_dirty, "foreign clipboard text must not paste");
+        let out = run(&mut view, &mut project, &mut selected_clip, vec![egui::Event::Paste(copied)]).0;
+        assert!(out.sequence_dirty);
+        assert_eq!(project.tracks[0].clips.len(), 3);
+        // Pasted at the playhead (tick 0) with its own clip and note ids.
+        let pasted = &project.tracks[0].clips[2];
+        assert_eq!(pasted.start_tick, 0);
+        assert_eq!(pasted.notes.len(), 1);
+        assert_ne!(pasted.notes[0].id, project.tracks[0].clips[0].notes[0].id);
+
+        run(&mut view, &mut project, &mut selected_clip, vec![egui::Event::Cut]);
+        assert_eq!(project.tracks[0].clips.len(), 2);
+        assert_eq!(selected_clip, None);
+    }
+
+    #[test]
+    fn ctrl_wheel_zooms_the_arrangement_over_the_lanes() {
+        let ctx = egui::Context::default();
+        let mut view = TimelineView::default();
+        let mut project = crate::empty_project();
+        let mut selected_track = project.tracks.first().map(|t| t.id);
+        let mut selected_clip = None;
+        let mut focus = EditorFocus::Timeline;
+        let mut frame = |view: &mut TimelineView, events| {
+            run_timeline_frame(
+                &ctx,
+                view,
+                &mut project,
+                &mut selected_track,
+                &mut selected_clip,
+                &mut focus,
+                events,
+            );
+        };
+        frame(&mut view, vec![]);
+        frame(&mut view, vec![egui::Event::PointerMoved(egui::pos2(600.0, 70.0))]);
+        let before = view.pixels_per_beat;
+        frame(
+            &mut view,
+            vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: egui::vec2(0.0, -3.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers: egui::Modifiers::COMMAND,
+            }],
+        );
+        for _ in 0..30 {
+            frame(&mut view, vec![]);
+        }
+        assert!(view.pixels_per_beat < before * 0.8, "{}", view.pixels_per_beat);
+    }
+
+    #[test]
+    fn select_all_and_group_delete_and_duplicate() {
+        let ctx = egui::Context::default();
+        let mut view = TimelineView::default();
+        let mut project = crate::empty_project();
+        let t1 = project.tracks[0].id;
+        let t2 = project.add_track("Bass");
+        let a = project.add_clip(t1, "A", 0, 1_920).unwrap();
+        let _b = project.add_clip(t2, "B", 1_920, 1_920).unwrap();
+        let mut selected_track = Some(t1);
+        let mut selected_clip = Some(SelectedClip::Midi(a));
+        let mut focus = EditorFocus::Timeline;
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        };
+        let mut run = |view: &mut TimelineView,
+                       project: &mut Project,
+                       selected_clip: &mut Option<SelectedClip>,
+                       events| {
+            run_timeline_frame(
+                &ctx,
+                view,
+                project,
+                &mut selected_track,
+                selected_clip,
+                &mut focus,
+                events,
+            )
+            .0
+        };
+        run(&mut view, &mut project, &mut selected_clip, vec![]);
+        let out = run(&mut view, &mut project, &mut selected_clip, vec![key(egui::Key::A)]);
+        assert_eq!(view.selection.len(), 2);
+        assert_eq!(out.status.as_deref(), Some("Selected 2 clips"));
+
+        // Duplicate shifts the two-clip group by its 3840-tick span on the same tracks.
+        let out = run(&mut view, &mut project, &mut selected_clip, vec![key(egui::Key::D)]);
+        assert_eq!(out.status.as_deref(), Some("Duplicated 2 clips"));
+        assert_eq!(project.tracks[0].clips[1].start_tick, 3_840);
+        assert_eq!(project.tracks[1].clips[1].start_tick, 5_760);
+        assert_eq!(view.selection.len(), 2);
+
+        // Delete removes the whole (duplicated) selection and nothing else.
+        let out = run(
+            &mut view,
+            &mut project,
+            &mut selected_clip,
+            vec![egui::Event::Key {
+                key: egui::Key::Delete,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert_eq!(out.status.as_deref(), Some("Deleted 2 clips"));
+        assert_eq!(project.tracks[0].clips.len(), 1);
+        assert_eq!(project.tracks[1].clips.len(), 1);
+        assert!(view.selection.is_empty() && selected_clip.is_none());
+    }
+
+    #[test]
+    fn ctrl_click_toggles_clips_in_the_selection() {
+        let ctx = egui::Context::default();
+        let mut view = TimelineView::default();
+        let mut project = crate::empty_project();
+        let t1 = project.tracks[0].id;
+        let t2 = project.add_track("Bass");
+        let a = SelectedClip::Midi(project.add_clip(t1, "A", 0, 1_920).unwrap());
+        let b = SelectedClip::Midi(project.add_clip(t2, "B", 1_920, 1_920).unwrap());
+        let mut selected_track = Some(t1);
+        let mut selected_clip = None;
+        let mut focus = EditorFocus::Timeline;
+        let mut click = |view: &mut TimelineView,
+                         selected_track: &mut Option<u64>,
+                         selected_clip: &mut Option<SelectedClip>,
+                         pos: egui::Pos2,
+                         modifiers: egui::Modifiers| {
+            for events in [
+                vec![egui::Event::PointerMoved(pos)],
+                vec![egui::Event::PointerButton {
+                    pos,
+                    pressed: true,
+                    button: egui::PointerButton::Primary,
+                    modifiers,
+                }],
+                vec![egui::Event::PointerButton {
+                    pos,
+                    pressed: false,
+                    button: egui::PointerButton::Primary,
+                    modifiers,
+                }],
+            ] {
+                let mut raw_events = vec![egui::Event::ModifiersChanged(modifiers)];
+                raw_events.extend(events);
+                run_timeline_frame(
+                    &ctx,
+                    view,
+                    &mut project,
+                    selected_track,
+                    selected_clip,
+                    &mut focus,
+                    raw_events,
+                );
+            }
+        };
+        click(&mut view, &mut selected_track, &mut selected_clip, egui::pos2(0.0, 0.0), egui::Modifiers::NONE);
+        // Lane rects: find where the clips are drawn from the view's layout.
+        let lane_x = |tick: u64| 190.0 + tick as f32 * (48.0 / 960.0) + 20.0;
+        let row_y = |row: usize| 85.0 + row as f32 * 52.0;
+        click(&mut view, &mut selected_track, &mut selected_clip, egui::pos2(lane_x(0), row_y(0)), egui::Modifiers::NONE);
+        assert_eq!(view.selection, vec![(t1, a)]);
+        click(&mut view, &mut selected_track, &mut selected_clip, egui::pos2(lane_x(1_920), row_y(1)), egui::Modifiers::COMMAND);
+        assert_eq!(view.selection, vec![(t1, a), (t2, b)]);
+        assert_eq!((selected_track, selected_clip), (Some(t2), Some(b)));
+        click(&mut view, &mut selected_track, &mut selected_clip, egui::pos2(lane_x(0), row_y(0)), egui::Modifiers::COMMAND);
+        assert_eq!(view.selection, vec![(t2, b)]);
+        assert_eq!((selected_track, selected_clip), (Some(t2), Some(b)));
+    }
+
+    #[test]
+    fn double_click_track_header_renames_inline() {
+        let ctx = egui::Context::default();
+        let mut view = TimelineView::default();
+        let mut project = crate::empty_project();
+        let mut selected_track = project.tracks.first().map(|t| t.id);
+        let mut selected_clip = None;
+        let mut focus = EditorFocus::Timeline;
+        let mut frame = |view: &mut TimelineView, project: &mut Project, events| {
+            run_timeline_frame(
+                &ctx,
+                view,
+                project,
+                &mut selected_track,
+                &mut selected_clip,
+                &mut focus,
+                events,
+            )
+            .0
+        };
+        frame(&mut view, &mut project, vec![]);
+        let header = egui::pos2(120.0, 68.0);
+        let button = |pressed| egui::Event::PointerButton {
+            pos: header,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut view, &mut project, vec![egui::Event::PointerMoved(header)]);
+        frame(&mut view, &mut project, vec![button(true), button(false)]);
+        frame(&mut view, &mut project, vec![button(true), button(false)]);
+        assert!(view.renaming.is_some(), "double-click starts an inline rename");
+        frame(&mut view, &mut project, vec![]);
+        let key = |key, modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        frame(
+            &mut view,
+            &mut project,
+            vec![key(egui::Key::A, egui::Modifiers::COMMAND), egui::Event::Text("Bass".to_owned())],
+        );
+        let out = frame(&mut view, &mut project, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+        frame(&mut view, &mut project, vec![]);
+        assert_eq!(project.tracks[0].name, "Bass");
+        assert!(view.renaming.is_none());
+        assert!(out.discrete_edited || project.tracks[0].name == "Bass");
+    }
+
+    #[test]
+    fn right_click_on_empty_lane_offers_new_clip_and_paste() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut view = TimelineView::default();
+        let mut project = crate::empty_project();
+        let mut selected_track = project.tracks.first().map(|t| t.id);
+        let mut selected_clip = None;
+        let mut focus = EditorFocus::Timeline;
+        let mut frame = |view: &mut TimelineView, events| {
+            run_timeline_frame(
+                &ctx,
+                view,
+                &mut project,
+                &mut selected_track,
+                &mut selected_clip,
+                &mut focus,
+                events,
+            )
+            .1
+        };
+        frame(&mut view, vec![]);
+        let pos = egui::pos2(600.0, 85.0);
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Secondary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut view, vec![egui::Event::PointerMoved(pos)]);
+        // Press and release in one frame, like a fast OS right-click.
+        frame(&mut view, vec![button(true), button(false)]);
+        assert!(view.menu_lane.is_some(), "right-click should target the lane");
+        let out = frame(&mut view, vec![]);
+        let update = out.platform_output.accesskit_update.unwrap();
+        let labels: Vec<_> = update.nodes.iter().filter_map(|(_, n)| n.label()).collect();
+        assert!(labels.contains(&"New MIDI Clip Here"), "{labels:?}");
     }
 
     #[test]

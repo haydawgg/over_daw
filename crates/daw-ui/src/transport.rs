@@ -3,7 +3,8 @@
 
 use crate::engine_commands::EngineCommands;
 use daw_core::{
-    Command, MAX_BPM, MIN_BPM, TelemetrySnapshot, TransportState, tick_to_musical_position,
+    Command, MAX_BPM, MIN_BPM, TelemetrySnapshot, TimeSignature, TransportState,
+    tick_to_musical_position,
 };
 use eframe::egui;
 
@@ -12,6 +13,8 @@ pub struct TransportRecordUi<'a> {
     pub recording: bool,
     pub count_in_label: Option<&'a str>,
     pub count_in_bars: &'a mut u8,
+    pub metronome_enabled: &'a mut bool,
+    pub metronome_gain: &'a mut f32,
 }
 
 /// Action and undo-tracking signals returned by [`TransportBar::ui`].
@@ -24,6 +27,7 @@ pub struct TransportOutput {
     pub stopped: bool,
     pub record_toggled: bool,
     pub open_audio_settings: bool,
+    pub metronome_changed: bool,
 }
 
 /// Transient UI state for the DAW transport bar (canonical settings live in `TransportState`).
@@ -34,6 +38,8 @@ pub struct TransportBar {
     pending_seek_generation: u64,
     requested_playing: Option<bool>,
     last_seek_tick: Option<u64>,
+    /// Recent tap-tempo presses (`ui` time, seconds).
+    taps: Vec<f64>,
 }
 
 impl Default for TransportBar {
@@ -45,8 +51,33 @@ impl Default for TransportBar {
             pending_seek_generation: 0,
             requested_playing: None,
             last_seek_tick: None,
+            taps: Vec::new(),
         }
     }
+}
+
+/// Meters offered in the time-signature menu.
+const TIME_SIGNATURES: [(u8, u8); 8] = [
+    (2, 4),
+    (3, 4),
+    (4, 4),
+    (5, 4),
+    (6, 8),
+    (7, 8),
+    (9, 8),
+    (12, 8),
+];
+
+/// Tempo from tap times: the average of the last (up to) four intervals, or `None`
+/// until there are two taps.
+pub(crate) fn tap_tempo(taps: &[f64]) -> Option<f64> {
+    let recent = &taps[taps.len().saturating_sub(5)..];
+    if recent.len() < 2 {
+        return None;
+    }
+    let span = recent[recent.len() - 1] - recent[0];
+    let interval = span / (recent.len() - 1) as f64;
+    (interval > 0.0).then(|| (60.0 / interval).clamp(MIN_BPM, MAX_BPM))
 }
 
 impl TransportBar {
@@ -242,6 +273,42 @@ impl TransportBar {
                     ui.selectable_value(record.count_in_bars, 2, "2 Bar Count-in");
                 });
 
+            let click_on = *record.metronome_enabled;
+            let click_btn = egui::Button::new(egui::RichText::new("Click").color(if click_on {
+                egui::Color32::from_rgb(20, 24, 28)
+            } else {
+                egui::Color32::LIGHT_GRAY
+            }))
+            .fill(if click_on {
+                egui::Color32::from_rgb(250, 194, 72)
+            } else {
+                egui::Color32::from_rgb(48, 54, 64)
+            });
+            let click_resp = ui
+                .add(click_btn.min_size(egui::vec2(52.0, 28.0)))
+                .on_hover_text(
+                    "Metronome during playback and recording (count-in always clicks).\nRight-click for level.",
+                );
+            if click_resp.clicked() {
+                *record.metronome_enabled = !*record.metronome_enabled;
+                out.metronome_changed = true;
+            }
+            click_resp.context_menu(|ui| {
+                let mut percent = *record.metronome_gain * 100.0;
+                if ui
+                    .add(
+                        egui::Slider::new(&mut percent, 0.0..=100.0)
+                            .suffix("%")
+                            .fixed_decimals(0)
+                            .text("Click level"),
+                    )
+                    .changed()
+                {
+                    *record.metronome_gain = percent / 100.0;
+                    out.metronome_changed = true;
+                }
+            });
+
             if ui
                 .add_sized([54.0, 28.0], egui::Button::new("Panic"))
                 .on_hover_text("Release all active voices (Esc)")
@@ -271,22 +338,76 @@ impl TransportBar {
 
             ui.separator();
 
-            // BPM slider bound directly to `transport.bpm`.
-            ui.label("BPM");
-            let bpm_resp = ui.add(
-                egui::Slider::new(&mut transport.bpm, MIN_BPM..=MAX_BPM)
-                    .fixed_decimals(1)
-                    .clamping(egui::SliderClamping::Always),
-            );
+            // Tempo: drag or type, or tap.
+            let bpm_resp = ui
+                .add(
+                    egui::DragValue::new(&mut transport.bpm)
+                        .range(MIN_BPM..=MAX_BPM)
+                        .speed(0.2)
+                        .fixed_decimals(1)
+                        .suffix(" BPM"),
+                )
+                .on_hover_text("Drag or click to type a tempo");
             if bpm_resp.changed()
                 && let Some(tx) = cmd_tx.as_deref_mut()
             {
                 tx.send(Command::SetBpm(transport.bpm));
             }
-            if bpm_resp.drag_started() || bpm_resp.dragged() || bpm_resp.is_pointer_button_down_on()
-            {
+            if bpm_resp.dragged() {
                 out.gesture_active = true;
-            } else if bpm_resp.double_clicked() || bpm_resp.changed() {
+            } else if bpm_resp.changed() {
+                out.discrete_edited = true;
+            }
+            let now = ui.input(|i| i.time);
+            if ui
+                .add(egui::Button::new("Tap").min_size(egui::vec2(36.0, 26.0)))
+                .on_hover_text("Tap in time (2+ taps) to set the tempo")
+                .clicked()
+            {
+                if self.taps.last().is_some_and(|&last| now - last > 2.0) {
+                    self.taps.clear();
+                }
+                self.taps.push(now);
+                if self.taps.len() > 8 {
+                    self.taps.remove(0);
+                }
+                if let Some(bpm) = tap_tempo(&self.taps) {
+                    transport.bpm = (bpm * 10.0).round() / 10.0;
+                    if let Some(tx) = cmd_tx.as_deref_mut() {
+                        tx.send(Command::SetBpm(transport.bpm));
+                    }
+                    out.discrete_edited = true;
+                }
+            }
+
+            // Time signature.
+            let current = transport.time_signature;
+            let mut chosen = None;
+            egui::ComboBox::from_id_salt("transport_time_signature")
+                .selected_text(format!("{}/{}", current.numerator, current.denominator))
+                .width(52.0)
+                .show_ui(ui, |ui| {
+                    for (numerator, denominator) in TIME_SIGNATURES {
+                        let signature = TimeSignature {
+                            numerator,
+                            denominator,
+                        };
+                        if ui
+                            .selectable_label(signature == current, format!("{numerator}/{denominator}"))
+                            .clicked()
+                            && signature != current
+                        {
+                            chosen = Some(signature);
+                        }
+                    }
+                })
+                .response
+                .on_hover_text("Time signature");
+            if let Some(signature) = chosen {
+                transport.time_signature = signature;
+                if let Some(tx) = cmd_tx.as_deref_mut() {
+                    tx.send(Command::SetTimeSignature(signature));
+                }
                 out.discrete_edited = true;
             }
 
@@ -525,5 +646,20 @@ impl TransportBar {
             egui::Stroke::new(2.0, needle_color),
         );
         navigate_to
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tap_tempo_averages_recent_intervals() {
+        assert_eq!(tap_tempo(&[1.0]), None);
+        assert_eq!(tap_tempo(&[1.0, 1.5]), Some(120.0));
+        // Uses the last five taps (four intervals) only.
+        let taps = [0.0, 3.0, 3.5, 4.0, 4.5, 5.0];
+        assert_eq!(tap_tempo(&taps), Some(120.0));
+        assert_eq!(tap_tempo(&[0.0, 10.0]), Some(MIN_BPM));
     }
 }

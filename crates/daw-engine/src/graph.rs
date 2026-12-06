@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use daw_core::{
     AudioClipSchedule, Command, FilterParams, Garbage, LiveMidiEvent, LoopRegion, MAX_TRACKS,
     PreparedAudioClips, Project, SequenceData, SharedTelemetry, SynthPatch, TimeSignature,
-    TrackPeakSnapshot, sample_to_tick_floor, tick_to_sample,
+    TrackPeakSnapshot, monotonic_ns, sample_to_tick_floor, tick_to_sample,
 };
 use rtrb::{Consumer, Producer, RingBuffer};
 
@@ -17,6 +17,7 @@ use crate::clap_host::{
     transport_event,
 };
 use crate::fx::{CompensationDelay, StereoDelay, StereoSvfFilter};
+use crate::metronome::Metronome;
 use crate::sequencer::{AudioRenderContext, NoteSink, Sequencer};
 use crate::synth::{NoteSource, Synth};
 
@@ -140,6 +141,7 @@ struct TrackMixer {
     scratch_r: Vec<f32>,
     gain_smooth_coeff: f32,
     signature: TimeSignature,
+    metronome: Metronome,
 }
 
 enum AudioClips {
@@ -169,6 +171,7 @@ impl TrackMixer {
             scratch_r: vec![0.0; MAX_BLOCK_FRAMES],
             gain_smooth_coeff: compute_gain_smooth_coeff(sample_rate),
             signature: TimeSignature::FOUR_FOUR,
+            metronome: Metronome::new(sample_rate, MAX_BLOCK_FRAMES, MAX_PLUGIN_LATENCY * 2),
         }
     }
 
@@ -345,6 +348,7 @@ impl NoteSink for TrackMixer {
         if frames == 0 {
             return;
         }
+        self.metronome.render(frames, audio_ctx, self.signature);
 
         let any_solo = self.any_solo();
         let coeff = self.gain_smooth_coeff;
@@ -454,6 +458,7 @@ pub struct AudioEngine {
     clap_cmd_rx: Consumer<ClapTrackCommand>,
     clap_garbage_tx: Producer<ClapPluginGarbage>,
     clap_garbage_overflow: [Option<ClapPluginGarbage>; GARBAGE_OVERFLOW_SLOTS],
+    last_block_frames: u32,
 }
 
 impl AudioEngine {
@@ -568,6 +573,7 @@ impl AudioEngine {
             clap_cmd_rx,
             clap_garbage_tx,
             clap_garbage_overflow: std::array::from_fn(|_| None),
+            last_block_frames: 0,
         };
 
         let channels = EngineChannels {
@@ -649,18 +655,40 @@ impl AudioEngine {
             let chunk_frames = remaining.min(MAX_BLOCK_FRAMES);
             self.scratch_left[..chunk_frames].fill(0.0);
             self.scratch_right[..chunk_frames].fill(0.0);
+            self.mixer.metronome.begin_block(chunk_frames);
 
-            self.sequencer.process_block(
-                &mut self.mixer,
-                &mut self.scratch_left,
-                &mut self.scratch_right,
-                chunk_frames,
-            );
+            // A count-in ends on an exact frame: split the chunk there and start playback.
+            let mut rendered = 0_usize;
+            while rendered < chunk_frames {
+                let todo = chunk_frames - rendered;
+                let frames = self
+                    .mixer
+                    .metronome
+                    .count_in_remaining()
+                    .map_or(todo, |left| (left as usize).clamp(1, todo));
+                self.sequencer.process_block(
+                    &mut self.mixer,
+                    &mut self.scratch_left[rendered..],
+                    &mut self.scratch_right[rendered..],
+                    frames,
+                );
+                rendered += frames;
+                if self.mixer.metronome.take_count_in_finished() {
+                    self.sequencer.set_playing(true, &mut self.mixer);
+                }
+            }
 
             self.master_delay.process_block(
                 &mut self.scratch_left,
                 &mut self.scratch_right,
                 chunk_frames,
+            );
+            let latency = self.mixer.clap_rack.max_latency();
+            self.mixer.metronome.mix_into(
+                &mut self.scratch_left,
+                &mut self.scratch_right,
+                chunk_frames,
+                latency,
             );
 
             let out_slice =
@@ -693,10 +721,16 @@ impl AudioEngine {
             remaining -= chunk_frames;
         }
 
+        self.last_block_frames = u32::try_from(total_frames).unwrap_or(u32::MAX);
         self.publish_telemetry(peak_left, peak_right);
     }
 
     fn publish_telemetry(&self, peak_left: f32, peak_right: f32) {
+        self.telemetry.publish_timing(
+            self.mixer.metronome.count_in_beats_left(),
+            monotonic_ns(),
+            self.last_block_frames,
+        );
         let mut track_peaks = [TrackPeakSnapshot::default(); MAX_TRACKS];
         self.mixer.collect_track_peaks(&mut track_peaks);
         self.telemetry.publish(
@@ -773,16 +807,37 @@ impl AudioEngine {
                     self.mixer.all_notes_off();
                 }
                 Command::SetPlaying(playing) => {
+                    self.mixer.metronome.cancel_count_in();
                     self.sequencer.set_playing(playing, &mut self.mixer);
                 }
                 Command::SetPlayingAcknowledged {
                     playing,
                     generation,
                 } => {
+                    self.mixer.metronome.cancel_count_in();
                     self.sequencer.set_playing(playing, &mut self.mixer);
                     self.sequencer.acknowledge_transport(generation);
                 }
+                Command::SetMetronome { enabled, gain } => {
+                    self.mixer.metronome.set_params(enabled, gain);
+                }
+                Command::StartCountIn { beats } => {
+                    if beats == 0 {
+                        self.sequencer.set_playing(true, &mut self.mixer);
+                    } else {
+                        self.sequencer.set_playing(false, &mut self.mixer);
+                        self.mixer.metronome.start_count_in(
+                            beats,
+                            self.sequencer.bpm(),
+                            self.mixer.signature,
+                        );
+                    }
+                }
+                Command::CancelCountIn => {
+                    self.mixer.metronome.cancel_count_in();
+                }
                 Command::StopAndRewind { generation } => {
+                    self.mixer.metronome.cancel_count_in();
                     self.sequencer.stop_and_rewind(generation, &mut self.mixer);
                     self.mixer.reset_compensation();
                 }
@@ -1449,6 +1504,47 @@ mod tests {
         assert_eq!(snap2.applied_seek_generation, 5);
         assert_eq!(snap2.playhead_tick, 0);
         assert!(!snap2.playing);
+    }
+
+    #[test]
+    fn count_in_starts_playback_on_the_exact_frame_and_can_be_cancelled() {
+        let project = Project::demo_4bar();
+        let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+        // 120 BPM in 4/4: one beat is 24_000 frames, so a 2-beat count-in is 48_000 frames.
+        let mut buf = vec![0.0_f32; 1_000 * 2];
+        channels
+            .cmd_tx
+            .push(Command::StartCountIn { beats: 2 })
+            .unwrap();
+        let mut heard_click = false;
+        for _ in 0..47 {
+            engine.render_interleaved_f32(&mut buf, 2);
+            heard_click |= buf.iter().any(|s| s.abs() > 1e-4);
+            let snap = channels.telemetry.read_and_reset_peaks();
+            assert!(!snap.playing, "playback must wait for the count-in");
+            assert_eq!(snap.playhead_sample, 0);
+        }
+        assert!(heard_click, "count-in must be audible");
+        // The 48th block plays the final count-in frames, then transport starts at frame 0.
+        engine.render_interleaved_f32(&mut buf, 2);
+        let snap = channels.telemetry.read_and_reset_peaks();
+        assert!(snap.playing);
+        assert_eq!(snap.playhead_sample, 0);
+        engine.render_interleaved_f32(&mut buf, 2);
+        let snap = channels.telemetry.read_and_reset_peaks();
+        assert!(snap.playing);
+        assert_eq!(snap.playhead_sample, 1_000);
+
+        channels.cmd_tx.push(Command::StopAndRewind { generation: 1 }).unwrap();
+        channels
+            .cmd_tx
+            .push(Command::StartCountIn { beats: 4 })
+            .unwrap();
+        channels.cmd_tx.push(Command::CancelCountIn).unwrap();
+        for _ in 0..200 {
+            engine.render_interleaved_f32(&mut buf, 2);
+        }
+        assert!(!channels.telemetry.read_and_reset_peaks().playing);
     }
 
     #[test]

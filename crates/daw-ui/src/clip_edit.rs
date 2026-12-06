@@ -54,32 +54,6 @@ impl SelectedClip {
         true
     }
 
-    pub(crate) fn duplicate(self, project: &mut Project, track: u64) -> Option<Self> {
-        let (start, length) = self.bounds(project, track)?;
-        let next = start.checked_add(length)?;
-        match self {
-            Self::Midi(id) => {
-                let mut clip = project.clip(track, id)?.clone();
-                clip.id = project.allocate_id();
-                clip.start_tick = next;
-                for note in &mut clip.notes {
-                    note.id = project.allocate_id();
-                }
-                let selected = Self::Midi(clip.id);
-                project.track_mut(track)?.clips.push(clip);
-                Some(selected)
-            }
-            Self::Audio(id) => {
-                let mut clip = project.audio_clip(track, id)?.clone();
-                clip.id = project.allocate_id();
-                clip.start_tick = next;
-                let selected = Self::Audio(clip.id);
-                project.track_mut(track)?.audio_clips.push(clip);
-                Some(selected)
-            }
-        }
-    }
-
     pub(crate) fn split(self, project: &mut Project, track: u64, tick: u64) -> Option<Self> {
         let (start, length) = self.bounds(project, track)?;
         let cut = tick.checked_sub(start)?;
@@ -216,9 +190,10 @@ mod tests {
         assert_eq!(project.clip(t2, c1).unwrap().start_tick, 3_840);
 
         // Duplicate places an independent copy immediately after.
-        let SelectedClip::Midi(dup) = SelectedClip::Midi(c1).duplicate(&mut project, t2).unwrap()
+        let [(_, SelectedClip::Midi(dup))] =
+            crate::clipboard::duplicate_clips(&mut project, &[(t2, SelectedClip::Midi(c1))])[..]
         else {
-            panic!("expected MIDI clip");
+            panic!("expected one MIDI clip");
         };
         assert_eq!(project.clip(t2, dup).unwrap().start_tick, 7_680);
         assert_ne!(

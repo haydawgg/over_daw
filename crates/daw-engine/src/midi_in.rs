@@ -7,7 +7,7 @@ use core::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use daw_core::LiveMidiEvent;
+use daw_core::{LiveMidiEvent, monotonic_ns};
 use midir::{ConnectErrorKind, Ignore, InitError, MidiInput, MidiInputConnection};
 use rtrb::{Consumer, Producer, RingBuffer};
 
@@ -97,11 +97,14 @@ pub fn list_midi_input_ports() -> Result<Vec<String>, MidiInputError> {
     Ok(names)
 }
 
+/// A hardware MIDI event and its arrival time on the [`monotonic_ns`] clock.
+pub type TimedMidiEvent = (LiveMidiEvent, u64);
+
 struct MidiCallbackState {
     tx: Option<Producer<LiveMidiEvent>>,
     handoff: Arc<Mutex<Option<Producer<LiveMidiEvent>>>>,
-    record_tx: Option<Producer<LiveMidiEvent>>,
-    record_handoff: Arc<Mutex<Option<Producer<LiveMidiEvent>>>>,
+    record_tx: Option<Producer<TimedMidiEvent>>,
+    record_handoff: Arc<Mutex<Option<Producer<TimedMidiEvent>>>>,
     activity_count: Arc<AtomicU64>,
 }
 
@@ -110,7 +113,7 @@ impl MidiCallbackState {
         mut self,
     ) -> (
         Option<Producer<LiveMidiEvent>>,
-        Option<Producer<LiveMidiEvent>>,
+        Option<Producer<TimedMidiEvent>>,
     ) {
         let tx = self
             .tx
@@ -128,8 +131,8 @@ impl MidiCallbackState {
 pub struct MidiInputHost {
     connection: Option<MidiInputConnection<MidiCallbackState>>,
     producer: Option<Producer<LiveMidiEvent>>,
-    record_producer: Option<Producer<LiveMidiEvent>>,
-    record_consumer: Consumer<LiveMidiEvent>,
+    record_producer: Option<Producer<TimedMidiEvent>>,
+    record_consumer: Consumer<TimedMidiEvent>,
     connected_port_name: Option<String>,
     activity_count: Arc<AtomicU64>,
 }
@@ -149,8 +152,8 @@ impl MidiInputHost {
         }
     }
 
-    /// Drains any hardware MIDI events captured since the last poll for UI recording/monitoring.
-    pub fn drain_recorded_events(&mut self, out: &mut Vec<LiveMidiEvent>) {
+    /// Drains hardware MIDI events (with arrival timestamps) captured since the last poll.
+    pub fn drain_recorded_events(&mut self, out: &mut Vec<TimedMidiEvent>) {
         while let Ok(ev) = self.record_consumer.pop() {
             out.push(ev);
         }
@@ -238,7 +241,7 @@ impl MidiInputHost {
                 }
                 if let Some(ev) = parse_midi_bytes(bytes) {
                     if let Some(rec) = state.record_tx.as_mut() {
-                        let _ = rec.push(ev);
+                        let _ = rec.push((ev, monotonic_ns()));
                     }
                     if let Some(tx) = state.tx.as_mut()
                         && tx.push(ev).is_ok()
