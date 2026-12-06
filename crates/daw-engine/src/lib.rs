@@ -1,0 +1,32 @@
+//! Real-time audio engine, polyphonic synthesizer, sample-accurate sequencer,
+//! DSP effects, pure-Rust audio file decoding, CLAP plugin hosting, offline WAV
+//! exporter, live MIDI input, and CPAL audio output host.
+
+pub mod audio_file;
+pub mod clap_host;
+pub mod export;
+pub mod fx;
+pub mod graph;
+pub mod host;
+pub mod midi_in;
+pub mod sequencer;
+pub mod synth;
+
+pub use audio_file::{AudioBufferCache, AudioDecodeError, decode_audio_bytes, decode_audio_file};
+pub use clap_host::{
+    ClapAudioNode, ClapHostError, ClapPluginRack, DiscoveredClapPlugin, OverDawClapHost,
+    default_clap_search_paths, scan_clap_plugins,
+};
+pub use export::{
+    ExportConfig, ExportError, ExportOptions, ExportRange, ExportSummary, WavFormat,
+    export_project_to_wav, export_project_to_wav_with_options,
+};
+pub use fx::{StereoDelay, StereoSvfFilter};
+pub use graph::{AudioEngine, EngineChannels, MAX_BLOCK_FRAMES};
+pub use host::{
+    AudioHost, AudioHostError, AudioHostInfo, HostId, OutputDeviceInfo, list_available_hosts,
+    list_output_devices,
+};
+pub use midi_in::{MidiInputError, MidiInputHost, list_midi_input_ports, parse_midi_bytes};
+pub use sequencer::{AudioRenderContext, NoteSink, Sequencer};
+pub use synth::{MAX_VOICES, NoteSource, Synth};

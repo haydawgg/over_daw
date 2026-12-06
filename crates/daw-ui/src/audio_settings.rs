@@ -1,0 +1,114 @@
+use std::sync::atomic::Ordering;
+
+use daw_engine::{list_available_hosts, list_midi_input_ports, list_output_devices};
+use eframe::egui;
+
+use crate::DawApp;
+
+impl DawApp {
+    pub(crate) fn draw_audio_settings(&mut self, ctx: &egui::Context, ui_time: f64) {
+        if !self.show_audio_settings {
+            return;
+        }
+        let mut open = self.show_audio_settings;
+        egui::Window::new("Audio & MIDI Settings")
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(390.0)
+            .show(ctx, |ui| {
+                ui.strong("Audio output");
+                if self.available_hosts.len() > 1 {
+                    let mut picked = self.selected_host_id;
+                    egui::ComboBox::from_label("Backend")
+                        .selected_text(picked.map_or("System default", |id| id.name()))
+                        .show_ui(ui, |ui| {
+                            for host in &self.available_hosts {
+                                ui.selectable_value(&mut picked, Some(host.id), host.name);
+                            }
+                        });
+                    if picked != self.selected_host_id {
+                        self.start_audio_device(picked, None);
+                    }
+                }
+
+                let mut picked_device = self.selected_device.clone();
+                egui::ComboBox::from_label("Output device")
+                    .selected_text(picked_device.as_deref().unwrap_or("System default"))
+                    .width(270.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut picked_device, None, "System default");
+                        for device in &self.available_devices {
+                            ui.selectable_value(&mut picked_device, Some(device.name.clone()), &device.name);
+                        }
+                    });
+                if picked_device != self.selected_device {
+                    self.start_audio_device(self.selected_host_id, picked_device.as_deref());
+                }
+
+                ui.horizontal(|ui| {
+                    if ui.button("Refresh Devices").clicked() {
+                        self.available_hosts = list_available_hosts();
+                        self.available_devices = list_output_devices(self.selected_host_id).unwrap_or_default();
+                        match list_midi_input_ports() {
+                            Ok(ports) => { self.available_midi_ports = ports; self.midi_error = None; }
+                            Err(err) => self.midi_error = Some(err.to_string()),
+                        }
+                    }
+                    if ui.button("Reconnect Output").clicked() {
+                        let device = self.selected_device.clone();
+                        self.start_audio_device(self.selected_host_id, device.as_deref());
+                    }
+                    if ui.button("Release All Notes").clicked() {
+                        self.panic_all_notes();
+                    }
+                });
+                if let Some(err) = &self.audio_error {
+                    ui.colored_label(ui.visuals().error_fg_color, err);
+                }
+                if let Some(host) = &self.audio_host {
+                    ui.label(format!("{} Hz · {} channels · {}", host.sample_rate, host.channels, host.host_id.name()));
+                }
+
+                ui.separator();
+                ui.strong("MIDI input");
+                let mut picked_midi = self.selected_midi_port.clone();
+                egui::ComboBox::from_label("Input port")
+                    .selected_text(picked_midi.as_deref().unwrap_or("None"))
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut picked_midi, None, "None");
+                        for port in &self.available_midi_ports {
+                            ui.selectable_value(&mut picked_midi, Some(port.clone()), port);
+                        }
+                    });
+                if picked_midi != self.selected_midi_port {
+                    self.panic_all_notes();
+                    self.selected_midi_port = picked_midi;
+                    self.midi_error = None;
+                    if let Some(host) = &mut self.midi_host {
+                        if let Some(port) = &self.selected_midi_port {
+                            if let Err(err) = host.connect(port) {
+                                self.midi_error = Some(err.to_string());
+                                self.selected_midi_port = None;
+                            }
+                        } else {
+                            host.disconnect();
+                        }
+                    }
+                }
+                if let Some(err) = &self.midi_error {
+                    ui.colored_label(ui.visuals().error_fg_color, err);
+                }
+                if self.last_midi_activity_time.is_some_and(|t| ui_time - t < 0.5) {
+                    ui.label("MIDI activity");
+                }
+
+                ui.separator();
+                ui.collapsing("Engine Diagnostics", |ui| {
+                    let errors = self.audio_host.as_ref().map_or(0, |host| host.error_count.load(Ordering::Relaxed));
+                    let leaks = self.latest_telemetry.map_or(0, |snapshot| snapshot.leaked_garbage_count);
+                    ui.monospace(format!("Output errors     {errors}\nRetired snapshots {}\nDropped snapshots {leaks}", self.retired_garbage_count));
+                });
+            });
+        self.show_audio_settings = open;
+    }
+}

@@ -1,0 +1,554 @@
+//! Pure-Rust audio sample/clip decoding via `symphonia`, waveform peak extraction,
+//! and project-level [`AudioBufferCache`] management.
+
+use core::fmt;
+use std::collections::HashMap;
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use daw_core::{AudioClipSchedule, DecodedAudio, MAX_TRACKS, Project, ScheduledAudioClip};
+use symphonia::core::audio::SampleBuffer;
+use symphonia::core::codecs::{CODEC_TYPE_NULL, DecoderOptions};
+use symphonia::core::errors::Error as SymphoniaError;
+use symphonia::core::formats::FormatOptions;
+use symphonia::core::io::{MediaSource, MediaSourceStream, MediaSourceStreamOptions};
+use symphonia::core::meta::MetadataOptions;
+use symphonia::core::probe::Hint;
+
+const MAX_WAVEFORM_PEAKS: usize = 1024;
+const MIN_WAVEFORM_PEAKS: usize = 64;
+
+/// Errors raised while probing or decoding an audio sample file.
+#[derive(Debug)]
+pub enum AudioDecodeError {
+    Io(std::io::Error),
+    Probe(String),
+    NoAudioTrack,
+    UnsupportedSampleRate,
+    Decode(String),
+    EmptyAudio,
+}
+
+impl fmt::Display for AudioDecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(err) => write!(f, "audio file I/O error: {err}"),
+            Self::Probe(msg) => write!(f, "unsupported or unrecognized audio format: {msg}"),
+            Self::NoAudioTrack => write!(f, "no decodable audio track found in file"),
+            Self::UnsupportedSampleRate => write!(f, "audio track reports invalid sample rate"),
+            Self::Decode(msg) => write!(f, "audio decode failed: {msg}"),
+            Self::EmptyAudio => write!(f, "decoded audio contains zero sample frames"),
+        }
+    }
+}
+
+impl std::error::Error for AudioDecodeError {}
+
+impl From<std::io::Error> for AudioDecodeError {
+    fn from(value: std::io::Error) -> Self {
+        Self::Io(value)
+    }
+}
+
+/// Decodes a WAV, FLAC, MP3, or OGG Vorbis file on disk into an immutable stereo buffer.
+pub fn decode_audio_file(path: &Path) -> Result<Arc<DecodedAudio>, AudioDecodeError> {
+    let file = std::fs::File::open(path)?;
+    let mss = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
+    let ext = path.extension().and_then(|s| s.to_str());
+    decode_media_source(mss, ext)
+}
+
+/// Decodes raw audio bytes in memory (WAV, FLAC, MP3, OGG Vorbis) into an immutable stereo buffer.
+pub fn decode_audio_bytes(
+    bytes: Vec<u8>,
+    extension_hint: Option<&str>,
+) -> Result<Arc<DecodedAudio>, AudioDecodeError> {
+    let cursor = Cursor::new(bytes);
+    let source: Box<dyn MediaSource> = Box::new(cursor);
+    let mss = MediaSourceStream::new(source, MediaSourceStreamOptions::default());
+    decode_media_source(mss, extension_hint)
+}
+
+fn decode_media_source(
+    mss: MediaSourceStream,
+    extension_hint: Option<&str>,
+) -> Result<Arc<DecodedAudio>, AudioDecodeError> {
+    let mut hint = Hint::new();
+    if let Some(ext) = extension_hint {
+        hint.with_extension(ext);
+    }
+
+    let probed = symphonia::default::get_probe()
+        .format(
+            &hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .map_err(|err| AudioDecodeError::Probe(err.to_string()))?;
+
+    let mut format = probed.format;
+    let track = format
+        .tracks()
+        .iter()
+        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+        .ok_or(AudioDecodeError::NoAudioTrack)?;
+
+    let track_id = track.id;
+    let mut sample_rate = track.codec_params.sample_rate.unwrap_or(0);
+    let codec_params = track.codec_params.clone();
+
+    let mut decoder = symphonia::default::get_codecs()
+        .make(&codec_params, &DecoderOptions::default())
+        .map_err(|err| AudioDecodeError::Decode(err.to_string()))?;
+
+    let mut left = Vec::new();
+    let mut right = Vec::new();
+    let mut sample_buf: Option<SampleBuffer<f32>> = None;
+
+    loop {
+        let packet = match format.next_packet() {
+            Ok(packet) => packet,
+            Err(SymphoniaError::IoError(err))
+                if err.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                break;
+            }
+            Err(SymphoniaError::ResetRequired) => {
+                decoder.reset();
+                continue;
+            }
+            Err(err) => return Err(AudioDecodeError::Decode(err.to_string())),
+        };
+
+        if packet.track_id() != track_id {
+            continue;
+        }
+
+        let decoded = match decoder.decode(&packet) {
+            Ok(decoded) => decoded,
+            Err(SymphoniaError::DecodeError(_)) => continue,
+            Err(SymphoniaError::IoError(_)) => break,
+            Err(SymphoniaError::ResetRequired) => {
+                decoder.reset();
+                continue;
+            }
+            Err(err) => return Err(AudioDecodeError::Decode(err.to_string())),
+        };
+
+        let spec = *decoded.spec();
+        if sample_rate == 0 {
+            sample_rate = spec.rate;
+        }
+        let n_channels = spec.channels.count();
+        let n_frames = decoded.frames();
+        if n_channels == 0 || n_frames == 0 {
+            continue;
+        }
+
+        let needed_samples = n_frames * n_channels;
+        let recreate = sample_buf
+            .as_ref()
+            .is_none_or(|b| b.capacity() < needed_samples);
+        if recreate {
+            sample_buf = Some(SampleBuffer::<f32>::new(decoded.capacity() as u64, spec));
+        }
+
+        let buf = sample_buf.as_mut().expect("sample buffer initialized");
+        buf.copy_interleaved_ref(decoded);
+        let interleaved = buf.samples();
+
+        left.reserve(n_frames);
+        right.reserve(n_frames);
+
+        match n_channels {
+            1 => {
+                for &s in interleaved.iter().take(n_frames) {
+                    let clean = sanitize_sample(s);
+                    left.push(clean);
+                    right.push(clean);
+                }
+            }
+            2 => {
+                for frame in interleaved.as_chunks::<2>().0.iter().take(n_frames) {
+                    left.push(sanitize_sample(frame[0]));
+                    right.push(sanitize_sample(frame[1]));
+                }
+            }
+            _ => {
+                for frame in interleaved.chunks_exact(n_channels).take(n_frames) {
+                    let center = sanitize_sample(frame[2]) * 0.707;
+                    let mut l_acc = sanitize_sample(frame[0]) + center;
+                    let mut r_acc = sanitize_sample(frame[1]) + center;
+                    for (idx, &extra) in frame.iter().enumerate().skip(3) {
+                        if idx % 2 == 1 {
+                            l_acc += sanitize_sample(extra) * 0.5;
+                        } else {
+                            r_acc += sanitize_sample(extra) * 0.5;
+                        }
+                    }
+                    left.push(l_acc.clamp(-1.0, 1.0));
+                    right.push(r_acc.clamp(-1.0, 1.0));
+                }
+            }
+        }
+    }
+
+    if sample_rate == 0 {
+        return Err(AudioDecodeError::UnsupportedSampleRate);
+    }
+    if left.is_empty() {
+        return Err(AudioDecodeError::EmptyAudio);
+    }
+
+    let peaks = compute_waveform_peaks(&left, &right);
+    Ok(Arc::new(DecodedAudio {
+        sample_rate,
+        left,
+        right,
+        peaks,
+    }))
+}
+
+#[inline]
+fn sanitize_sample(sample: f32) -> f32 {
+    if sample.is_finite() {
+        sample.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+fn compute_waveform_peaks(left: &[f32], right: &[f32]) -> Vec<(f32, f32)> {
+    let total_frames = left.len().min(right.len());
+    if total_frames == 0 {
+        return Vec::new();
+    }
+
+    let target_bins = (total_frames / 128)
+        .clamp(MIN_WAVEFORM_PEAKS, MAX_WAVEFORM_PEAKS)
+        .min(total_frames);
+    let mut peaks = Vec::with_capacity(target_bins);
+
+    for bin in 0..target_bins {
+        let start = (bin * total_frames) / target_bins;
+        let end = (((bin + 1) * total_frames) / target_bins)
+            .max(start + 1)
+            .min(total_frames);
+        let mut lo = f32::INFINITY;
+        let mut hi = f32::NEG_INFINITY;
+        for i in start..end {
+            let mono = 0.5 * (left[i] + right[i]);
+            lo = lo.min(mono);
+            hi = hi.max(mono);
+        }
+        peaks.push((lo, hi));
+    }
+    peaks
+}
+
+/// UI/export cache mapping file paths on disk to shared immutable [`DecodedAudio`] buffers,
+/// and caching failed paths so `build_schedule` never probes missing files repeatedly at 60 fps.
+#[derive(Debug, Default)]
+pub struct AudioBufferCache {
+    entries: HashMap<PathBuf, Arc<DecodedAudio>>,
+    failed: HashMap<PathBuf, String>,
+}
+
+impl AudioBufferCache {
+    /// Returns a cached buffer if already loaded (never performs disk I/O).
+    #[must_use]
+    pub fn get_cached(&self, path: &Path) -> Option<&Arc<DecodedAudio>> {
+        self.entries.get(path)
+    }
+
+    /// Returns the cached failure reason for `path` if a prior load failed.
+    #[must_use]
+    pub fn cached_failure(&self, path: &Path) -> Option<&str> {
+        self.failed.get(path).map(String::as_str)
+    }
+
+    /// Inserts an already-decoded buffer under `path`, clearing any prior cached failure.
+    pub fn insert(&mut self, path: impl Into<PathBuf>, buffer: Arc<DecodedAudio>) {
+        let path = path.into();
+        self.failed.remove(&path);
+        self.entries.insert(path, buffer);
+    }
+
+    pub fn record_failure(&mut self, path: PathBuf, error: String) {
+        self.failed.insert(path, error);
+    }
+
+    /// Returns a cached [`DecodedAudio`] handle or decodes the file from `path`.
+    ///
+    /// Records decode/I/O errors in `failed` and clears `failed` on success.
+    pub fn load_or_get(&mut self, path: &Path) -> Result<Arc<DecodedAudio>, AudioDecodeError> {
+        if let Some(existing) = self.entries.get(path) {
+            return Ok(Arc::clone(existing));
+        }
+        match decode_audio_file(path) {
+            Ok(decoded) => {
+                self.failed.remove(path);
+                self.entries
+                    .insert(path.to_path_buf(), Arc::clone(&decoded));
+                Ok(decoded)
+            }
+            Err(err) => {
+                self.failed.insert(path.to_path_buf(), err.to_string());
+                Err(err)
+            }
+        }
+    }
+
+    /// Clears any cached failure for `path` and retries loading from disk.
+    pub fn retry_path(&mut self, path: &Path) -> Result<Arc<DecodedAudio>, AudioDecodeError> {
+        self.entries.remove(path);
+        self.failed.remove(path);
+        self.load_or_get(path)
+    }
+
+    /// Retains only media referenced by the current project.
+    pub fn retain_project_media(&mut self, project: &Project) {
+        let paths: std::collections::HashSet<&Path> = project
+            .tracks
+            .iter()
+            .flat_map(|track| &track.audio_clips)
+            .map(|clip| Path::new(&clip.file_path))
+            .collect();
+        self.entries
+            .retain(|path, _| paths.contains(path.as_path()));
+        self.failed.retain(|path, _| paths.contains(path.as_path()));
+    }
+
+    /// Clears all cached missing/failed path entries (e.g., when opening a project).
+    pub fn clear_failures(&mut self) {
+        self.failed.clear();
+    }
+
+    /// Resolves every track `AudioClip` in `project` into an [`AudioClipSchedule`] snapshot,
+    /// returning `(schedule, warnings)` for any missing or unreadable files.
+    ///
+    /// Paths that already failed previously are served from `failed` without re-opening disk files.
+    pub fn build_schedule(&mut self, project: &Project) -> (AudioClipSchedule, Vec<String>) {
+        self.build_schedule_for(project, |_, _| true, true)
+    }
+
+    pub fn build_export_schedule(
+        &mut self,
+        project: &Project,
+        start_tick: u64,
+        end_tick: u64,
+    ) -> (AudioClipSchedule, Vec<String>) {
+        let any_solo = project
+            .tracks
+            .iter()
+            .take(MAX_TRACKS)
+            .any(|track| track.solo);
+        self.build_schedule_for(
+            project,
+            |track, clip| {
+                !track.muted
+                    && (!any_solo || track.solo)
+                    && clip.gain > 0.0
+                    && clip.start_tick < end_tick
+                    && clip.start_tick.saturating_add(clip.length_ticks) > start_tick
+            },
+            true,
+        )
+    }
+
+    /// Builds a schedule using only media already resolved by the loader.
+    pub fn build_cached_schedule(&mut self, project: &Project) -> (AudioClipSchedule, Vec<String>) {
+        self.build_schedule_for(project, |_, _| true, false)
+    }
+
+    fn build_schedule_for(
+        &mut self,
+        project: &Project,
+        include: impl Fn(&daw_core::Track, &daw_core::AudioClip) -> bool,
+        decode: bool,
+    ) -> (AudioClipSchedule, Vec<String>) {
+        let mut clips = Vec::new();
+        let mut warnings = Vec::new();
+
+        for track in project.tracks.iter().take(MAX_TRACKS) {
+            for ac in &track.audio_clips {
+                if !include(track, ac) {
+                    continue;
+                }
+                let path = Path::new(&ac.file_path);
+                if let Some(buffer) = self.entries.get(path) {
+                    clips.push(ScheduledAudioClip {
+                        track_id: track.id,
+                        clip_id: ac.id,
+                        start_tick: ac.start_tick,
+                        end_tick: ac.start_tick.saturating_add(ac.length_ticks),
+                        offset_secs: ac.offset_secs,
+                        gain: ac.gain,
+                        buffer: Arc::clone(buffer),
+                    });
+                    continue;
+                }
+                if let Some(cached_err) = self.failed.get(path) {
+                    let msg = format!("{}: {cached_err}", ac.file_path);
+                    if !warnings.contains(&msg) {
+                        warnings.push(msg);
+                    }
+                    continue;
+                }
+                if !decode {
+                    continue;
+                }
+
+                match self.load_or_get(path) {
+                    Ok(buffer) => {
+                        clips.push(ScheduledAudioClip {
+                            track_id: track.id,
+                            clip_id: ac.id,
+                            start_tick: ac.start_tick,
+                            end_tick: ac.start_tick.saturating_add(ac.length_ticks),
+                            offset_secs: ac.offset_secs,
+                            gain: ac.gain,
+                            buffer,
+                        });
+                    }
+                    Err(err) => {
+                        let msg = format!("{}: {err}", ac.file_path);
+                        if !warnings.contains(&msg) {
+                            warnings.push(msg);
+                        }
+                    }
+                }
+            }
+        }
+
+        (AudioClipSchedule { clips }, warnings)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::f32::consts::TAU;
+
+    use super::*;
+
+    fn make_test_wav_bytes(sr: u32, frames: usize) -> Vec<u8> {
+        let mut wav_bytes = Vec::new();
+        let cursor = Cursor::new(&mut wav_bytes);
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: sr,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut writer = hound::WavWriter::new(cursor, spec).unwrap();
+        for i in 0..frames {
+            let phase = (i as f32) * 440.0 / (sr as f32);
+            let s = (phase * TAU).sin() * 0.5;
+            let sample = (s * f32::from(i16::MAX)).round() as i16;
+            writer.write_sample(sample).unwrap();
+            writer.write_sample(-sample).unwrap();
+        }
+        writer.finalize().unwrap();
+        wav_bytes
+    }
+
+    #[test]
+    fn decode_audio_bytes_and_file_extract_stereo_samples_and_peaks() {
+        let sr = 44_100_u32;
+        let frames = 8_820_usize; // 0.2 seconds
+        let wav_bytes = make_test_wav_bytes(sr, frames);
+
+        let decoded = decode_audio_bytes(wav_bytes.clone(), Some("wav")).unwrap();
+        assert_eq!(decoded.sample_rate, sr);
+        assert_eq!(decoded.frame_count(), frames);
+        assert!(decoded.left.iter().all(|s| s.is_finite()));
+        assert!(decoded.right.iter().all(|s| s.is_finite()));
+        assert!(!decoded.peaks.is_empty());
+        assert!((decoded.duration_secs() - 0.2).abs() < 1e-6);
+
+        // Verify disk round-trip + cache reuse as well.
+        let tmp_path =
+            std::env::temp_dir().join(format!("overdaw_decode_test_{}.wav", std::process::id()));
+        std::fs::write(&tmp_path, &wav_bytes).unwrap();
+        let file_decoded = decode_audio_file(&tmp_path).unwrap();
+        assert_eq!(file_decoded.frame_count(), frames);
+
+        let mut cache = AudioBufferCache::default();
+        let cached_1 = cache.load_or_get(&tmp_path).unwrap();
+        let cached_2 = cache.load_or_get(&tmp_path).unwrap();
+        assert!(Arc::ptr_eq(&cached_1, &cached_2));
+
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn audio_buffer_cache_caches_missing_paths_and_recovers_on_retry_or_clear() {
+        let pid = std::process::id();
+        let missing_path_1 = std::env::temp_dir().join(format!("overdaw_missing_1_{pid}.wav"));
+        let missing_path_2 = std::env::temp_dir().join(format!("overdaw_missing_2_{pid}.wav"));
+        let _ = std::fs::remove_file(&missing_path_1);
+        let _ = std::fs::remove_file(&missing_path_2);
+
+        let mut project = Project::demo_4bar();
+        let t1 = project.tracks[0].id;
+        project
+            .add_audio_clip(
+                t1,
+                "Missing 1",
+                missing_path_1.to_string_lossy().into_owned(),
+                0,
+                1_920,
+            )
+            .unwrap();
+        project
+            .add_audio_clip(
+                t1,
+                "Missing 2",
+                missing_path_2.to_string_lossy().into_owned(),
+                1_920,
+                1_920,
+            )
+            .unwrap();
+
+        let mut cache = AudioBufferCache::default();
+
+        // 1. First build_schedule records both missing files in `failed`.
+        let (sched1, warnings1) = cache.build_schedule(&project);
+        assert!(sched1.clips.is_empty());
+        assert_eq!(warnings1.len(), 2);
+        assert!(cache.cached_failure(&missing_path_1).is_some());
+        assert!(cache.cached_failure(&missing_path_2).is_some());
+
+        // 2. Write both files onto disk; a subsequent build_schedule must still skip disk I/O
+        //    because both paths are cached as failed.
+        let wav_bytes = make_test_wav_bytes(44_100, 4_410);
+        std::fs::write(&missing_path_1, &wav_bytes).unwrap();
+        std::fs::write(&missing_path_2, &wav_bytes).unwrap();
+
+        let (sched2, warnings2) = cache.build_schedule(&project);
+        assert!(sched2.clips.is_empty());
+        assert_eq!(warnings2.len(), 2);
+
+        // 3. `retry_path` recovers path 1 specifically while path 2 remains cached-failed.
+        let recovered_1 = cache.retry_path(&missing_path_1).unwrap();
+        assert_eq!(recovered_1.frame_count(), 4_410);
+        assert!(cache.cached_failure(&missing_path_1).is_none());
+        assert!(cache.cached_failure(&missing_path_2).is_some());
+
+        let (sched3, warnings3) = cache.build_schedule(&project);
+        assert_eq!(sched3.clips.len(), 1);
+        assert_eq!(warnings3.len(), 1);
+
+        // 4. `clear_failures` allows `build_schedule` to probe and load path 2 cleanly.
+        cache.clear_failures();
+        assert!(cache.cached_failure(&missing_path_2).is_none());
+        let (sched4, warnings4) = cache.build_schedule(&project);
+        assert_eq!(sched4.clips.len(), 2);
+        assert!(warnings4.is_empty());
+
+        let _ = std::fs::remove_file(&missing_path_1);
+        let _ = std::fs::remove_file(&missing_path_2);
+    }
+}

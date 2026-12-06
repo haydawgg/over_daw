@@ -1,0 +1,2076 @@
+//! OverDAW desktop entry point (Milestones 1–5C):
+//! - Uses `Project` as the single source of truth for transport, tracks, MIDI/audio clips, mixer, and FX.
+//! - Wires UI <-> Engine lock-free `rtrb` command, live MIDI, CLAP node, & garbage queues plus atomic `SharedTelemetry`.
+//! - Hosts File/Edit menu bar, `TransportBar`, Synth Rack + CLAP Plugin Hosting (`clack-host`) + track rename,
+//!   Mixer, Piano Roll / Audio Clip inspector, Arrangement (`TimelineView` w/ waveform previews), coalesced
+//!   `UndoHistory`, project JSON persistence, SMF `.mid`, live `midir` MIDI input, `symphonia` audio clip
+//!   import, and offline WAV export.
+
+mod audio_settings;
+mod engine_commands;
+mod media;
+mod mixer;
+mod piano_roll;
+mod project_files;
+mod timeline;
+mod transport;
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use daw_core::{
+    ClapPluginConfig, Command, Garbage, PPQ, Project, SharedTelemetry, TelemetrySnapshot, Track,
+    UndoHistory, Waveform, tick_to_musical_position,
+};
+use daw_engine::{
+    AudioBufferCache, AudioHost, AudioHostInfo, DiscoveredClapPlugin, EngineChannels, HostId,
+    MAX_BLOCK_FRAMES, MidiInputHost, OutputDeviceInfo,
+    clap_host::{ClapPluginGarbage, ClapPluginRole, ClapTrackCommand, LoadedClapPlugin},
+    list_available_hosts, list_midi_input_ports, list_output_devices, scan_clap_plugins,
+};
+use eframe::egui;
+use engine_commands::EngineCommands;
+use media::MediaLoader;
+use mixer::MixerView;
+use piano_roll::PianoRollView;
+use project_files::{FilePicker, FileWorkflow, ProjectAction, Recovery};
+use rtrb::{Consumer, Producer};
+use timeline::{TimelineView, draw_waveform_peaks};
+use transport::TransportBar;
+
+/// Single exclusive editor focus so `Delete`/`Backspace` never deletes in two panes at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EditorFocus {
+    Timeline,
+    #[default]
+    PianoRoll,
+}
+
+/// Unified clip selection across MIDI clips and audio sample clips.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectedClip {
+    Midi(u64),
+    Audio(u64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum BottomTab {
+    #[default]
+    PianoRoll,
+    Mixer,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MountedClapRecord {
+    instance_id: u64,
+    config: ClapPluginConfig,
+}
+
+type ClapSlot = (u64, ClapPluginRole);
+
+struct ActiveEngine {
+    cmd_tx: EngineCommands,
+    armed_track_id: Arc<AtomicU64>,
+    telemetry: Arc<SharedTelemetry>,
+    garbage_rx: Consumer<Garbage>,
+    clap_cmd_tx: Producer<ClapTrackCommand>,
+    clap_garbage_rx: Consumer<ClapPluginGarbage>,
+}
+
+fn main() -> eframe::Result {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1340.0, 880.0])
+            .with_min_inner_size([800.0, 480.0]),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "OverDAW — Untitled",
+        options,
+        Box::new(|cc| {
+            configure_workspace_style(&cc.egui_ctx);
+            let mut app = DawApp::new();
+            app.files.recovery = Recovery::discover();
+            Ok(Box::new(app))
+        }),
+    )
+}
+
+fn configure_workspace_style(ctx: &egui::Context) {
+    ctx.set_theme(egui::ThemePreference::Dark);
+    ctx.style_mut_of(egui::Theme::Dark, |style| {
+        use egui::Color32;
+        style.visuals = egui::Visuals::dark();
+        style.visuals.panel_fill = Color32::from_rgb(19, 23, 31);
+        style.visuals.window_fill = Color32::from_rgb(28, 34, 45);
+        style.visuals.faint_bg_color = Color32::from_rgb(26, 32, 42);
+        style.visuals.extreme_bg_color = Color32::from_rgb(13, 17, 24);
+        style.visuals.selection.bg_fill = Color32::from_rgb(37, 95, 140);
+        style.visuals.selection.stroke = egui::Stroke::new(1.0, Color32::from_rgb(156, 218, 255));
+        style.spacing.item_spacing = egui::vec2(6.0, 5.0);
+        style.spacing.interact_size.y = 22.0;
+        style
+            .text_styles
+            .insert(egui::TextStyle::Body, egui::FontId::proportional(13.0));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Button, egui::FontId::proportional(13.0));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Small, egui::FontId::proportional(11.0));
+    });
+}
+
+struct DawApp {
+    project: Project,
+    audio_cache: AudioBufferCache,
+    history: UndoHistory,
+    gesture_in_progress: bool,
+    current_project_path: Option<PathBuf>,
+    saved_project: Option<Project>,
+    is_dirty: bool,
+    last_window_title: String,
+    status_banner: Option<(String, bool, f64)>,
+    engine_track_ids: Vec<u64>,
+
+    selected_track_id: Option<u64>,
+    selected_clip: Option<SelectedClip>,
+    editor_focus: EditorFocus,
+    bottom_tab: BottomTab,
+
+    audio_host: Option<AudioHost>,
+    channels: Option<ActiveEngine>,
+    available_hosts: Vec<AudioHostInfo>,
+    selected_host_id: Option<HostId>,
+    available_devices: Vec<OutputDeviceInfo>,
+    selected_device: Option<String>,
+    audio_error: Option<String>,
+
+    midi_host: Option<MidiInputHost>,
+    available_midi_ports: Vec<String>,
+    selected_midi_port: Option<String>,
+    midi_error: Option<String>,
+    last_midi_activity_count: u64,
+    last_midi_activity_time: Option<f64>,
+
+    transport: TransportBar,
+    timeline: TimelineView,
+    piano_roll: PianoRollView,
+    mixer: MixerView,
+    files: FileWorkflow,
+    media_loader: MediaLoader,
+
+    show_audio_settings: bool,
+    show_synth_panel: bool,
+    show_keyboard_panel: bool,
+
+    latest_telemetry: Option<TelemetrySnapshot>,
+    meter_peak_left: f32,
+    meter_peak_right: f32,
+    retired_garbage_count: u64,
+
+    discovered_claps: Vec<DiscoveredClapPlugin>,
+    clap_instances: HashMap<u64, LoadedClapPlugin>,
+    mounted_claps: HashMap<(u64, ClapPluginRole), MountedClapRecord>,
+    clap_restarting: HashMap<u64, ClapSlot>,
+    clap_inactive: Vec<(ClapSlot, LoadedClapPlugin)>,
+    clap_error: Option<String>,
+    clap_sync_pending: bool,
+
+    base_octave: i8,
+    qwerty_held: HashMap<egui::Key, (u64, u8)>,
+    mouse_held_note: Option<(u64, u8)>,
+}
+
+impl Drop for DawApp {
+    fn drop(&mut self) {
+        // Always stop the audio stream and release StartedPluginAudioProcessor handles
+        // before dropping UI-owned PluginInstance handles.
+        self.audio_host = None;
+        self.drain_clap_garbage();
+        self.channels = None;
+        self.mounted_claps.clear();
+        self.clap_instances.clear();
+    }
+}
+
+impl DawApp {
+    fn new() -> Self {
+        let mut project = Project::demo_4bar();
+        project.ensure_valid_next_id();
+        let selected_track_id = project.tracks.first().map(|t| t.id);
+        let selected_clip = first_selected_clip(&project, selected_track_id);
+        let engine_track_ids = project.tracks.iter().map(|t| t.id).collect();
+
+        let available_hosts = list_available_hosts();
+        let default_host_id = available_hosts.iter().find(|h| h.is_default).map(|h| h.id);
+        let available_devices = list_output_devices(default_host_id).unwrap_or_default();
+        let available_midi_ports = list_midi_input_ports().unwrap_or_default();
+
+        let mut app = Self {
+            saved_project: Some(project.clone()),
+            project,
+            audio_cache: AudioBufferCache::default(),
+            history: UndoHistory::default(),
+            gesture_in_progress: false,
+            current_project_path: None,
+            is_dirty: false,
+            last_window_title: "OverDAW — Untitled".to_owned(),
+            status_banner: None,
+            engine_track_ids,
+            selected_track_id,
+            selected_clip,
+            editor_focus: EditorFocus::PianoRoll,
+            bottom_tab: BottomTab::PianoRoll,
+            audio_host: None,
+            channels: None,
+            available_hosts,
+            selected_host_id: default_host_id,
+            available_devices,
+            selected_device: None,
+            audio_error: None,
+            midi_host: None,
+            available_midi_ports,
+            selected_midi_port: None,
+            midi_error: None,
+            last_midi_activity_count: 0,
+            last_midi_activity_time: None,
+            transport: TransportBar::default(),
+            timeline: TimelineView::default(),
+            piano_roll: PianoRollView::default(),
+            mixer: MixerView::default(),
+            files: FileWorkflow::default(),
+            media_loader: MediaLoader::new(),
+            show_audio_settings: false,
+            show_synth_panel: true,
+            show_keyboard_panel: false,
+            latest_telemetry: None,
+            meter_peak_left: 0.0,
+            meter_peak_right: 0.0,
+            retired_garbage_count: 0,
+            discovered_claps: Vec::new(),
+            clap_instances: HashMap::new(),
+            mounted_claps: HashMap::new(),
+            clap_restarting: HashMap::new(),
+            clap_inactive: Vec::new(),
+            clap_error: None,
+            clap_sync_pending: false,
+            base_octave: 4,
+            qwerty_held: HashMap::new(),
+            mouse_held_note: None,
+        };
+
+        app.start_audio_device(default_host_id, None);
+        app
+    }
+
+    fn active_track_id(&self) -> Option<u64> {
+        self.selected_track_id
+            .filter(|&id| self.project.track(id).is_some())
+            .or_else(|| self.project.tracks.first().map(|t| t.id))
+    }
+
+    fn active_track_mut(&mut self) -> Option<&mut Track> {
+        if let Some(id) = self.selected_track_id
+            && self.project.track(id).is_some()
+        {
+            return self.project.track_mut(id);
+        }
+        self.project.tracks.first_mut()
+    }
+
+    fn sync_selection_bounds(&mut self) {
+        let track_valid = self
+            .selected_track_id
+            .is_some_and(|tid| self.project.track(tid).is_some());
+        if !track_valid {
+            self.selected_track_id = self.project.tracks.first().map(|t| t.id);
+        }
+
+        if let Some(tid) = self.selected_track_id {
+            let clip_valid = match self.selected_clip {
+                Some(SelectedClip::Midi(cid)) => self.project.clip(tid, cid).is_some(),
+                Some(SelectedClip::Audio(cid)) => self.project.audio_clip(tid, cid).is_some(),
+                None => true,
+            };
+            if !clip_valid {
+                self.selected_clip = first_selected_clip(&self.project, Some(tid));
+            }
+        } else {
+            self.selected_clip = None;
+        }
+
+        self.sync_armed_track();
+    }
+
+    fn sync_armed_track(&self) {
+        if let Some(ch) = &self.channels {
+            let armed = self.active_track_id().unwrap_or(1);
+            ch.armed_track_id.store(armed, Ordering::Relaxed);
+        }
+    }
+
+    fn start_audio_device(&mut self, host_id: Option<HostId>, device_name: Option<&str>) {
+        let (host, ch) = match AudioHost::start(host_id, device_name, &self.project) {
+            Ok(connected) => connected,
+            Err(err) => {
+                self.audio_error = Some(err.to_string());
+                return;
+            }
+        };
+        let position = self.transport.playhead_tick;
+        let was_playing = self.project.transport.playing;
+        self.release_all_live_inputs();
+        self.snapshot_clap_states_into_project();
+        self.project.transport.playing = false;
+
+        self.audio_host = None;
+        self.drain_clap_garbage();
+        self.channels = None;
+        self.mounted_claps.clear();
+        self.clap_instances.clear();
+        self.clap_restarting.clear();
+        self.clap_inactive.clear();
+        self.clap_sync_pending = false;
+        self.clap_error = None;
+        self.audio_error = None;
+        self.latest_telemetry = None;
+        let EngineChannels {
+            cmd_tx,
+            midi_tx,
+            armed_track_id,
+            telemetry,
+            garbage_rx,
+            clap_cmd_tx,
+            clap_garbage_rx,
+        } = ch;
+
+        self.selected_host_id = Some(host.host_id);
+        self.selected_device = Some(host.device_name.clone());
+        self.available_devices = list_output_devices(Some(host.host_id)).unwrap_or_default();
+        self.transport.reset_stream_state(host.sample_rate);
+
+        self.engine_track_ids = self.project.tracks.iter().map(|t| t.id).collect();
+
+        let armed = self.active_track_id().unwrap_or(1);
+        armed_track_id.store(armed, Ordering::Relaxed);
+
+        if let Some(midi_host) = &mut self.midi_host {
+            if let Err(err) = midi_host.replace_producer(midi_tx) {
+                self.midi_error = Some(err.to_string());
+            } else {
+                self.midi_error = None;
+            }
+        } else {
+            let mut midi_host = MidiInputHost::new(midi_tx);
+            if let Some(port_name) = self.selected_midi_port.clone() {
+                if let Err(err) = midi_host.connect(&port_name) {
+                    self.midi_error = Some(err.to_string());
+                } else {
+                    self.midi_error = None;
+                }
+            }
+            self.midi_host = Some(midi_host);
+        }
+
+        self.audio_host = Some(host);
+        self.channels = Some(ActiveEngine {
+            cmd_tx: EngineCommands::new(cmd_tx),
+            armed_track_id,
+            telemetry,
+            garbage_rx,
+            clap_cmd_tx,
+            clap_garbage_rx,
+        });
+        self.sync_audio_clips_to_engine();
+        self.sync_clap_plugins_to_engine(None);
+        let cmd_tx = self.channels.as_mut().map(|ch| &mut ch.cmd_tx);
+        self.transport
+            .issue_seek_tick(position, &mut self.project.transport, cmd_tx);
+        if was_playing {
+            let cmd_tx = self.channels.as_mut().map(|ch| &mut ch.cmd_tx);
+            self.transport
+                .toggle_play(&mut self.project.transport, cmd_tx);
+        }
+    }
+
+    fn send_command(&mut self, cmd: Command) {
+        if let Some(ch) = &mut self.channels {
+            ch.cmd_tx.send(cmd);
+        }
+    }
+
+    fn sync_sequence_to_engine(&mut self) {
+        let seq = daw_core::PreparedSequence::new(self.project.compile_sequence());
+        self.send_command(Command::SwapPreparedSequence(seq));
+    }
+
+    fn sync_project_to_engine(&mut self, stop_and_rewind: bool, ui_time: Option<f64>) {
+        self.project.ensure_valid_next_id();
+        self.sync_selection_bounds();
+
+        let prev_ids = self.engine_track_ids.clone();
+        for old_id in prev_ids {
+            if self.project.track(old_id).is_none() {
+                self.send_command(Command::RemoveTrack { track_id: old_id });
+            }
+        }
+
+        let track_cmds: Vec<Command> = self
+            .project
+            .tracks
+            .iter()
+            .map(|t| Command::UpsertTrack {
+                track_id: t.id,
+                patch: t.patch,
+                volume: t.volume,
+                pan: t.pan,
+                muted: t.muted,
+                solo: t.solo,
+                filter: t.filter,
+            })
+            .collect();
+        for cmd in track_cmds {
+            self.send_command(cmd);
+        }
+
+        self.send_command(Command::SetBpm(self.project.transport.bpm));
+        self.send_command(Command::SetTimeSignature(
+            self.project.transport.time_signature,
+        ));
+        self.send_command(Command::SetLoopEnabled(
+            self.project.transport.loop_region.enabled,
+        ));
+        self.send_command(Command::SetLoopRange {
+            start_tick: self.project.transport.loop_region.start_tick,
+            end_tick: self.project.transport.loop_region.end_tick,
+        });
+        self.send_command(Command::SetMasterVolume(self.project.master_volume));
+        self.send_command(Command::SetMasterDelay(self.project.master_delay));
+        self.sync_sequence_to_engine();
+        self.sync_audio_clips_to_engine();
+        self.sync_clap_plugins_to_engine(ui_time);
+
+        if stop_and_rewind {
+            let cmd_tx = self.channels.as_mut().map(|c| &mut c.cmd_tx);
+            self.transport
+                .stop_and_rewind(&mut self.project.transport, cmd_tx);
+        }
+
+        self.engine_track_ids = self.project.tracks.iter().map(|t| t.id).collect();
+        self.sync_armed_track();
+    }
+
+    fn release_all_live_inputs(&mut self) {
+        let mut cmds = Vec::new();
+        for (_, (track_id, pitch)) in self.qwerty_held.drain() {
+            cmds.push(Command::NoteOff { track_id, pitch });
+        }
+        if let Some((track_id, pitch)) = self.mouse_held_note.take() {
+            cmds.push(Command::NoteOff { track_id, pitch });
+        }
+        if let Some((track_id, pitch)) = self.piano_roll.cancel_active_drag() {
+            cmds.push(Command::NoteOff { track_id, pitch });
+        }
+        for cmd in cmds {
+            self.send_command(cmd);
+        }
+    }
+
+    fn panic_all_notes(&mut self) {
+        self.qwerty_held.clear();
+        self.mouse_held_note = None;
+        let _ = self.piano_roll.cancel_active_drag();
+        self.send_command(Command::AllNotesOff);
+    }
+
+    fn set_status(&mut self, msg: impl Into<String>, is_error: bool, ui_time: f64) {
+        self.status_banner = Some((msg.into(), is_error, ui_time));
+    }
+
+    fn update_dirty_state(&mut self) {
+        self.is_dirty = self
+            .saved_project
+            .as_ref()
+            .is_none_or(|saved| projects_differ_ignoring_runtime(saved, &self.project));
+    }
+
+    fn perform_undo(&mut self, ui_time: f64) {
+        if let Some(prev) = self.history.undo(&self.project) {
+            self.gesture_in_progress = false;
+            self.release_all_live_inputs();
+            self.project = prev;
+            self.update_dirty_state();
+            self.sync_project_to_engine(false, Some(ui_time));
+            self.set_status("Undid edit", false, ui_time);
+        }
+    }
+
+    fn perform_redo(&mut self, ui_time: f64) {
+        if let Some(next) = self.history.redo(&self.project) {
+            self.gesture_in_progress = false;
+            self.release_all_live_inputs();
+            self.project = next;
+            self.update_dirty_state();
+            self.sync_project_to_engine(false, Some(ui_time));
+            self.set_status("Redid edit", false, ui_time);
+        }
+    }
+
+    fn drain_clap_garbage(&mut self) {
+        let mut retired = Vec::new();
+        if let Some(ch) = &mut self.channels {
+            while let Ok(ClapPluginGarbage::Node(node)) = ch.clap_garbage_rx.pop() {
+                retired.push(node);
+            }
+        }
+        for node in retired {
+            self.retired_garbage_count += 1;
+            let id = node.instance_id();
+            let restarting = self.clap_restarting.remove(&id);
+            if let Some(mut instance) = self.clap_instances.remove(&id) {
+                instance.deactivate_node(node);
+                if let Some(slot) = restarting
+                    && self
+                        .mounted_claps
+                        .get(&slot)
+                        .is_some_and(|record| record.instance_id == id)
+                {
+                    self.clap_inactive.push((slot, instance));
+                    continue;
+                }
+            }
+            self.mounted_claps.retain(|_, rec| rec.instance_id != id);
+        }
+    }
+
+    fn service_clap_instances(&mut self) {
+        let (Some(host), Some(ch)) = (&self.audio_host, &mut self.channels) else {
+            return;
+        };
+        let mut state_dirty = false;
+        for loaded in self.clap_instances.values_mut() {
+            loaded.poll_main_thread();
+            state_dirty |= loaded.take_state_dirty();
+        }
+        for (&(track_id, role), rec) in &self.mounted_claps {
+            if ch.clap_cmd_tx.slots() == 0 {
+                break;
+            }
+            if !self.clap_restarting.contains_key(&rec.instance_id)
+                && self
+                    .clap_instances
+                    .get(&rec.instance_id)
+                    .is_some_and(|loaded| loaded.take_restart_requested())
+            {
+                ch.clap_cmd_tx
+                    .push(ClapTrackCommand::SetNode {
+                        track_id,
+                        role,
+                        node: None,
+                    })
+                    .expect("reserved a command slot for the restart");
+                self.clap_restarting
+                    .insert(rec.instance_id, (track_id, role));
+            }
+        }
+
+        let mut remaining = Vec::new();
+        for (slot, mut loaded) in std::mem::take(&mut self.clap_inactive) {
+            let Some(record) = self.mounted_claps.get_mut(&slot) else {
+                continue;
+            };
+            if record.instance_id != loaded.instance_id() {
+                continue;
+            }
+            if ch.clap_cmd_tx.slots() == 0 {
+                remaining.push((slot, loaded));
+                continue;
+            }
+            match loaded.reactivate(host.sample_rate, MAX_BLOCK_FRAMES) {
+                Ok(mut node) => {
+                    node.set_bypassed(record.config.bypassed);
+                    let id = loaded.instance_id();
+                    ch.clap_cmd_tx
+                        .push(ClapTrackCommand::SetNode {
+                            track_id: slot.0,
+                            role: slot.1,
+                            node: Some(node),
+                        })
+                        .expect("reserved a command slot for the reactivated plug-in");
+                    record.instance_id = id;
+                    self.clap_instances.insert(id, loaded);
+                }
+                Err(err) => {
+                    self.clap_error =
+                        Some(format!("Could not restart {}: {err}", loaded.plugin_name));
+                    self.mounted_claps.remove(&slot);
+                }
+            }
+        }
+        self.clap_inactive = remaining;
+        if state_dirty {
+            self.snapshot_clap_states_into_project();
+            self.update_dirty_state();
+        }
+    }
+
+    fn snapshot_clap_states_into_project(&mut self) {
+        for track in &mut self.project.tracks {
+            for (role, cfg_opt) in [
+                (ClapPluginRole::Instrument, &mut track.clap_instrument),
+                (ClapPluginRole::Effect, &mut track.clap_effect),
+            ] {
+                let Some(cfg) = cfg_opt.as_mut() else {
+                    continue;
+                };
+                if let Some(rec) = self.mounted_claps.get_mut(&(track.id, role))
+                    && rec.config.bundle_path == cfg.bundle_path
+                    && rec.config.plugin_id == cfg.plugin_id
+                    && rec.config.state_blob == cfg.state_blob
+                    && let Some(loaded) = self.clap_instances.get_mut(&rec.instance_id)
+                    && let Ok(blob) = loaded.save_state()
+                {
+                    rec.config.state_blob.clone_from(&blob);
+                    cfg.state_blob = blob;
+                }
+            }
+        }
+    }
+
+    fn draw_clap_rack_section(&mut self, ui: &mut egui::Ui, ui_time: f64) -> bool {
+        let Some(track_id) = self.active_track_id() else {
+            return false;
+        };
+        let Some(track) = self.project.track_mut(track_id) else {
+            return false;
+        };
+
+        ui.separator();
+        let mut retry = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("CLAP Plugins");
+            if ui.button("Scan Plugins").clicked() {
+                self.discovered_claps = scan_clap_plugins();
+            }
+            if self.clap_error.is_some() && ui.button("Retry Loading").clicked() {
+                retry = true;
+            }
+        });
+
+        let mut changed = false;
+        for (label, role, slot) in [
+            (
+                "Instrument",
+                ClapPluginRole::Instrument,
+                &mut track.clap_instrument,
+            ),
+            (
+                "Insert Effect",
+                ClapPluginRole::Effect,
+                &mut track.clap_effect,
+            ),
+        ] {
+            ui.label(label);
+            let current = slot.as_ref().map_or("None", |cfg| {
+                if cfg.plugin_name.is_empty() {
+                    &cfg.plugin_id
+                } else {
+                    &cfg.plugin_name
+                }
+            });
+            let mut replacement = None;
+            egui::ComboBox::from_id_salt((track_id, role))
+                .selected_text(current)
+                .width(ui.available_width())
+                .truncate()
+                .show_ui(ui, |ui| {
+                    if ui.selectable_label(slot.is_none(), "None").clicked() && slot.is_some() {
+                        replacement = Some(None);
+                    }
+                    let mut plugins = self
+                        .discovered_claps
+                        .iter()
+                        .filter(|plugin| match role {
+                            ClapPluginRole::Instrument => plugin.is_instrument,
+                            ClapPluginRole::Effect => plugin.is_effect,
+                        })
+                        .peekable();
+                    if plugins.peek().is_none() {
+                        ui.weak("No plugins listed. Use Scan Plugins to search.");
+                    }
+                    for plugin in plugins {
+                        let selected = slot.as_ref().is_some_and(|cfg| {
+                            cfg.plugin_id == plugin.id && Path::new(&cfg.bundle_path) == plugin.path
+                        });
+                        if ui
+                            .selectable_label(selected, &plugin.name)
+                            .on_hover_text(plugin.path.display().to_string())
+                            .clicked()
+                            && !selected
+                        {
+                            replacement = Some(Some(ClapPluginConfig {
+                                bundle_path: plugin.path.to_string_lossy().into_owned(),
+                                plugin_id: plugin.id.clone(),
+                                plugin_name: plugin.name.clone(),
+                                ..ClapPluginConfig::default()
+                            }));
+                        }
+                    }
+                });
+            if let Some(config) = replacement {
+                *slot = config;
+                changed = true;
+            }
+            if let Some(cfg) = slot {
+                changed |= ui.checkbox(&mut cfg.bypassed, "Bypass").changed();
+            }
+        }
+
+        if changed || retry {
+            self.sync_clap_plugins_to_engine(Some(ui_time));
+        }
+        if let Some(err) = &self.clap_error {
+            ui.colored_label(ui.visuals().error_fg_color, err);
+        }
+        changed
+    }
+
+    fn sync_clap_plugins_to_engine(&mut self, ui_time: Option<f64>) {
+        self.drain_clap_garbage();
+        self.clap_sync_pending = false;
+        let (Some(host), Some(ch)) = (&self.audio_host, &mut self.channels) else {
+            return;
+        };
+
+        let mut desired = HashMap::new();
+        for track in &self.project.tracks {
+            if let Some(cfg) = &track.clap_instrument {
+                desired.insert((track.id, ClapPluginRole::Instrument), cfg);
+            }
+            if let Some(cfg) = &track.clap_effect {
+                desired.insert((track.id, ClapPluginRole::Effect), cfg);
+            }
+        }
+
+        // Allow one command per existing and desired slot. The audio thread only frees slots.
+        if ch.clap_cmd_tx.slots() < self.mounted_claps.len() + desired.len() {
+            self.clap_sync_pending = true;
+            return;
+        }
+        let mut send = |cmd| {
+            ch.clap_cmd_tx
+                .push(cmd)
+                .expect("reserved space for CLAP sync")
+        };
+
+        self.mounted_claps.retain(|&(track_id, role), _| {
+            if desired.contains_key(&(track_id, role)) {
+                return true;
+            }
+            send(ClapTrackCommand::SetNode {
+                track_id,
+                role,
+                node: None,
+            });
+            false
+        });
+
+        let mut first_err: Option<String> = None;
+        for ((track_id, role), cfg) in desired {
+            let key = (track_id, role);
+            if let Some(rec) = self.mounted_claps.get_mut(&key)
+                && rec.config.bundle_path == cfg.bundle_path
+                && rec.config.plugin_id == cfg.plugin_id
+                && rec.config.state_blob == cfg.state_blob
+            {
+                if rec.config.bypassed != cfg.bypassed {
+                    send(ClapTrackCommand::SetBypassed {
+                        track_id,
+                        role,
+                        bypassed: cfg.bypassed,
+                    });
+                    rec.config.bypassed = cfg.bypassed;
+                }
+                continue;
+            }
+
+            let state_opt = (!cfg.state_blob.is_empty()).then_some(cfg.state_blob.as_slice());
+            match LoadedClapPlugin::load_from_path(
+                Path::new(&cfg.bundle_path),
+                &cfg.plugin_id,
+                &cfg.plugin_name,
+                role,
+                host.sample_rate,
+                MAX_BLOCK_FRAMES,
+                state_opt,
+            ) {
+                Ok((loaded, mut node)) => {
+                    node.set_bypassed(cfg.bypassed);
+                    let instance_id = loaded.instance_id();
+                    send(ClapTrackCommand::SetNode {
+                        track_id,
+                        role,
+                        node: Some(node),
+                    });
+                    self.clap_instances.insert(instance_id, loaded);
+                    self.mounted_claps.insert(
+                        key,
+                        MountedClapRecord {
+                            instance_id,
+                            config: cfg.clone(),
+                        },
+                    );
+                }
+                Err(err) => {
+                    first_err
+                        .get_or_insert_with(|| format!("Could not load {}: {err}", cfg.plugin_id));
+                    if self.mounted_claps.remove(&key).is_some() {
+                        send(ClapTrackCommand::SetNode {
+                            track_id,
+                            role,
+                            node: None,
+                        });
+                    }
+                }
+            }
+        }
+
+        if let Some(err) = first_err {
+            self.clap_error = Some(err.clone());
+            if let Some(t) = ui_time {
+                self.set_status(err, true, t);
+            }
+        } else {
+            self.clap_error = None;
+        }
+    }
+
+    fn drain_engine_queues(&mut self, dt_secs: f32) {
+        self.drain_clap_garbage();
+        self.service_clap_instances();
+
+        let (snap, retired_now) = {
+            let Some(ch) = &mut self.channels else {
+                return;
+            };
+            ch.cmd_tx.flush();
+
+            let mut retired = 0_u64;
+            while let Ok(garbage) = ch.garbage_rx.pop() {
+                drop(garbage);
+                retired += 1;
+            }
+
+            let snap = ch.telemetry.read_and_reset_peaks();
+            (snap, retired)
+        };
+
+        self.retired_garbage_count += retired_now;
+
+        let decay = (-dt_secs / 0.12).exp();
+        self.meter_peak_left = (self.meter_peak_left * decay).max(snap.peak_left);
+        self.meter_peak_right = (self.meter_peak_right * decay).max(snap.peak_right);
+
+        self.mixer.update_track_meters(&snap, dt_secs);
+        self.transport
+            .sync_from_telemetry(&snap, &mut self.project.transport);
+        self.latest_telemetry = Some(snap);
+    }
+
+    fn handle_keyboard_input(&mut self, ctx: &egui::Context, ui_time: f64) {
+        let has_focus = ctx.input(|i| i.focused);
+        if !has_focus || ctx.text_edit_focused() || self.files.pending_action.is_some() {
+            self.release_all_live_inputs();
+            return;
+        }
+
+        let Some(active_tid) = self.active_track_id() else {
+            return;
+        };
+
+        let mut pending_cmds: Vec<Command> = Vec::new();
+        let mut toggle_play = false;
+        let mut panic_all = false;
+        let mut undo_requested = false;
+        let mut redo_requested = false;
+        let mut save_requested = false;
+        let mut octave_delta: i8 = 0;
+        let focused_widget = ctx.egui_wants_keyboard_input();
+
+        ctx.input_mut(|input| {
+            // Check Ctrl/Cmd chords FIRST so Z/Y/S shortcuts never trigger QWERTY piano or octave shifts.
+            if input.consume_key(
+                egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                egui::Key::Z,
+            ) || input.consume_key(egui::Modifiers::COMMAND, egui::Key::Y)
+            {
+                redo_requested = true;
+            } else if input.consume_key(egui::Modifiers::COMMAND, egui::Key::Z) {
+                undo_requested = true;
+            } else if input.consume_key(egui::Modifiers::COMMAND, egui::Key::S) {
+                save_requested = true;
+            }
+
+            let no_cmd_mod = !input.modifiers.command
+                && !input.modifiers.ctrl
+                && !input.modifiers.alt
+                && !input.modifiers.mac_cmd;
+
+            if no_cmd_mod
+                && !focused_widget
+                && input.consume_key(egui::Modifiers::NONE, egui::Key::Space)
+            {
+                toggle_play = true;
+            }
+            if input.key_pressed(egui::Key::Escape) {
+                panic_all = true;
+            }
+            if no_cmd_mod {
+                if input.key_pressed(egui::Key::Z) {
+                    octave_delta -= 1;
+                }
+                if input.key_pressed(egui::Key::X) {
+                    octave_delta += 1;
+                }
+            }
+
+            for &(key, semitone_offset) in QWERTY_PIANO_KEYS {
+                if no_cmd_mod && input.key_pressed(key) && !self.qwerty_held.contains_key(&key) {
+                    let pitch = ((i16::from(self.base_octave) + 1) * 12
+                        + i16::from(semitone_offset))
+                    .clamp(0, 127) as u8;
+                    self.qwerty_held.insert(key, (active_tid, pitch));
+                    pending_cmds.push(Command::NoteOn {
+                        track_id: active_tid,
+                        pitch,
+                        velocity: 105,
+                    });
+                }
+                if input.key_released(key)
+                    && let Some((tid, pitch)) = self.qwerty_held.remove(&key)
+                {
+                    pending_cmds.push(Command::NoteOff {
+                        track_id: tid,
+                        pitch,
+                    });
+                }
+            }
+        });
+
+        if octave_delta != 0 {
+            self.base_octave = (self.base_octave + octave_delta).clamp(1, 7);
+        }
+        if toggle_play {
+            let cmd_tx = self.channels.as_mut().map(|c| &mut c.cmd_tx);
+            self.transport
+                .toggle_play(&mut self.project.transport, cmd_tx);
+        }
+        if panic_all {
+            self.panic_all_notes();
+        } else {
+            for cmd in pending_cmds {
+                self.send_command(cmd);
+            }
+        }
+        if undo_requested {
+            self.perform_undo(ui_time);
+        } else if redo_requested {
+            self.perform_redo(ui_time);
+        }
+        if save_requested {
+            self.save_project_or_pick(false, ui_time);
+        }
+    }
+
+    fn draw_peak_meter(&self, ui: &mut egui::Ui) {
+        ui.vertical(|ui| {
+            ui.horizontal(|ui| {
+                ui.strong("Master Output");
+                let peak = self.meter_peak_left.max(self.meter_peak_right);
+                let db = if peak > 1e-5 {
+                    20.0 * peak.log10()
+                } else {
+                    -96.0
+                };
+                ui.label(
+                    egui::RichText::new(format!("{db:>5.1} dBFS"))
+                        .monospace()
+                        .color(egui::Color32::from_rgb(175, 190, 210)),
+                );
+            });
+
+            let bar_size = egui::vec2(ui.available_width().max(120.0), 30.0);
+            let (rect, _) = ui.allocate_exact_size(bar_size, egui::Sense::hover());
+            let painter = ui.painter_at(rect);
+
+            painter.rect_filled(rect, 4.0, egui::Color32::from_rgb(20, 24, 30));
+
+            let channels = [("L", self.meter_peak_left), ("R", self.meter_peak_right)];
+            let row_h = (rect.height() - 6.0) / 2.0;
+
+            for (idx, (label, amp)) in channels.iter().enumerate() {
+                let y0 = rect.top() + 2.0 + (idx as f32) * (row_h + 2.0);
+                let bar_rect = egui::Rect::from_min_size(
+                    egui::pos2(rect.left() + 20.0, y0),
+                    egui::vec2((rect.width() - 24.0).max(10.0), row_h),
+                );
+                painter.text(
+                    egui::pos2(rect.left() + 6.0, bar_rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    *label,
+                    egui::FontId::monospace(10.0),
+                    egui::Color32::from_rgb(155, 168, 185),
+                );
+                painter.rect_filled(bar_rect, 2.0, egui::Color32::from_rgb(32, 37, 46));
+
+                let db = if *amp > 1e-5 {
+                    20.0 * amp.log10()
+                } else {
+                    -60.0
+                };
+                let norm = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
+                if norm > 0.0 {
+                    let fill_rect = egui::Rect::from_min_size(
+                        bar_rect.min,
+                        egui::vec2(bar_rect.width() * norm, bar_rect.height()),
+                    );
+                    let color = if *amp >= 0.97 {
+                        egui::Color32::from_rgb(235, 78, 78)
+                    } else if *amp >= 0.7 {
+                        egui::Color32::from_rgb(245, 188, 66)
+                    } else {
+                        egui::Color32::from_rgb(88, 212, 130)
+                    };
+                    painter.rect_filled(fill_rect, 2.0, color);
+                }
+            }
+        });
+    }
+
+    fn draw_piano_keyboard(&mut self, ui: &mut egui::Ui) {
+        let Some(active_tid) = self.active_track_id() else {
+            return;
+        };
+        let start_midi = ((i16::from(self.base_octave) + 1) * 12).clamp(24, 84) as u8;
+        let num_semitones = 25_u8;
+        let end_midi = start_midi + num_semitones - 1;
+
+        let white_notes: Vec<u8> = (start_midi..=end_midi)
+            .filter(|&n| !is_black_key(n))
+            .collect();
+        let black_notes: Vec<u8> = (start_midi..=end_midi)
+            .filter(|&n| is_black_key(n))
+            .collect();
+
+        let available = ui.available_size();
+        let kb_size = egui::vec2(available.x.max(240.0), available.y.clamp(48.0, 138.0));
+        let (rect, response) = ui.allocate_exact_size(kb_size, egui::Sense::click_and_drag());
+        let painter = ui.painter_at(rect);
+
+        let white_w = rect.width() / (white_notes.len() as f32);
+        let black_w = white_w * 0.62;
+        let black_h = rect.height() * 0.62;
+
+        let mut white_rects = Vec::with_capacity(white_notes.len());
+        for (i, &midi) in white_notes.iter().enumerate() {
+            let x0 = rect.left() + (i as f32) * white_w;
+            let key_rect = egui::Rect::from_min_max(
+                egui::pos2(x0, rect.top()),
+                egui::pos2(x0 + white_w - 1.0, rect.bottom()),
+            );
+            white_rects.push((midi, key_rect));
+        }
+
+        let mut black_rects = Vec::with_capacity(black_notes.len());
+        for &midi in &black_notes {
+            let prev_white_idx = white_notes.iter().position(|&w| w == midi - 1).unwrap_or(0);
+            let center_x = rect.left() + ((prev_white_idx + 1) as f32) * white_w;
+            let key_rect = egui::Rect::from_min_max(
+                egui::pos2(center_x - black_w * 0.5, rect.top()),
+                egui::pos2(center_x + black_w * 0.5, rect.top() + black_h),
+            );
+            black_rects.push((midi, key_rect));
+        }
+
+        let pointer_down = response.is_pointer_button_down_on()
+            || (response.dragged() && ui.input(|i| i.pointer.primary_down()));
+        let hovered_pitch = if pointer_down {
+            ui.input(|i| i.pointer.interact_pos()).and_then(|pos| {
+                black_rects
+                    .iter()
+                    .find(|(_, r)| r.contains(pos))
+                    .or_else(|| white_rects.iter().find(|(_, r)| r.contains(pos)))
+                    .map(|(midi, _)| *midi)
+            })
+        } else {
+            None
+        };
+
+        let next_note = hovered_pitch.map(|p| (active_tid, p));
+        if next_note != self.mouse_held_note {
+            if let Some((old_tid, old_pitch)) = self.mouse_held_note {
+                self.send_command(Command::NoteOff {
+                    track_id: old_tid,
+                    pitch: old_pitch,
+                });
+            }
+            if let Some((new_tid, new_pitch)) = next_note {
+                self.send_command(Command::NoteOn {
+                    track_id: new_tid,
+                    pitch: new_pitch,
+                    velocity: 108,
+                });
+            }
+            self.mouse_held_note = next_note;
+        }
+
+        let is_pitch_active = |midi: u8| -> bool {
+            self.mouse_held_note.is_some_and(|(_, p)| p == midi)
+                || self.qwerty_held.values().any(|&(_, p)| p == midi)
+        };
+
+        for &(midi, key_rect) in &white_rects {
+            let active = is_pitch_active(midi);
+            let fill = if active {
+                egui::Color32::from_rgb(104, 212, 255)
+            } else {
+                egui::Color32::from_rgb(238, 241, 246)
+            };
+            painter.rect_filled(key_rect, 3.0, fill);
+            painter.rect_stroke(
+                key_rect,
+                3.0,
+                egui::Stroke::new(1.0, egui::Color32::from_rgb(70, 78, 92)),
+                egui::StrokeKind::Inside,
+            );
+
+            if midi % 12 == 0 {
+                let oct = (midi / 12) as i8 - 1;
+                painter.text(
+                    egui::pos2(key_rect.center().x, key_rect.bottom() - 10.0),
+                    egui::Align2::CENTER_CENTER,
+                    format!("C{oct}"),
+                    egui::FontId::proportional(11.0),
+                    egui::Color32::from_rgb(48, 56, 68),
+                );
+            }
+            if let Some(hint) = qwerty_hint_for_offset(midi.saturating_sub(start_midi)) {
+                painter.text(
+                    egui::pos2(key_rect.center().x, key_rect.bottom() - 25.0),
+                    egui::Align2::CENTER_CENTER,
+                    hint,
+                    egui::FontId::monospace(10.0),
+                    egui::Color32::from_rgb(110, 120, 136),
+                );
+            }
+        }
+
+        for &(midi, key_rect) in &black_rects {
+            let active = is_pitch_active(midi);
+            let fill = if active {
+                egui::Color32::from_rgb(66, 178, 238)
+            } else {
+                egui::Color32::from_rgb(28, 32, 40)
+            };
+            painter.rect_filled(key_rect, 3.0, fill);
+            painter.rect_stroke(
+                key_rect,
+                3.0,
+                egui::Stroke::new(1.0, egui::Color32::from_rgb(12, 15, 20)),
+                egui::StrokeKind::Inside,
+            );
+            if let Some(hint) = qwerty_hint_for_offset(midi.saturating_sub(start_midi)) {
+                painter.text(
+                    egui::pos2(key_rect.center().x, key_rect.bottom() - 12.0),
+                    egui::Align2::CENTER_CENTER,
+                    hint,
+                    egui::FontId::monospace(9.5),
+                    egui::Color32::from_rgb(200, 210, 224),
+                );
+            }
+        }
+    }
+}
+
+impl eframe::App for DawApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let dt = ctx.input(|i| i.unstable_dt).clamp(0.0, 0.1);
+        let ui_time = ctx.input(|i| i.time);
+        self.drain_engine_queues(dt);
+        if self.clap_sync_pending {
+            self.sync_clap_plugins_to_engine(None);
+        }
+        self.poll_file_jobs(ctx, ui_time);
+        self.poll_media(ui_time);
+
+        if let Some(midi_host) = &self.midi_host {
+            let count = midi_host.activity_count();
+            if count != self.last_midi_activity_count {
+                self.last_midi_activity_count = count;
+                self.last_midi_activity_time = Some(ui_time);
+            }
+        }
+        if let Some((_, _, set_time)) = &self.status_banner
+            && (ui_time - set_time) > 5.0
+        {
+            self.status_banner = None;
+        }
+
+        let file_label = self
+            .current_project_path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("Untitled");
+        let dirty_suffix = if self.is_dirty { " *" } else { "" };
+        let desired_title = format!("OverDAW — {file_label}{dirty_suffix}");
+        if desired_title != self.last_window_title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(desired_title.clone()));
+            self.last_window_title = desired_title;
+        }
+
+        let active_voices = self.latest_telemetry.map_or(0, |t| t.active_voices);
+        let export_running = self.files.export.is_running() || self.media_loader.is_loading();
+        let midi_recent = self
+            .last_midi_activity_time
+            .is_some_and(|t| (ui_time - t) < 0.25);
+        if self.project.transport.playing
+            || active_voices > 0
+            || self.meter_peak_left > 1e-4
+            || self.meter_peak_right > 1e-4
+            || export_running
+            || midi_recent
+        {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let ui_time = ctx.input(|i| i.time);
+        self.sync_selection_bounds();
+        self.handle_dropped_files(&ctx, ui_time);
+        self.handle_keyboard_input(&ctx, ui_time);
+
+        let frame_before = self.project.clone();
+        let mut frame_gesture_active = false;
+        let mut frame_discrete_edited = false;
+        let mut skip_frame_undo = false;
+
+        let total_display_bars = project_total_bars(&self.project);
+
+        // 1. Top Panel: MenuBar, Audio/MIDI Device Selector, Undo/Redo, and TransportBar.
+        egui::Panel::top("transport_panel")
+            .frame(
+                egui::Frame::side_top_panel(ui.style())
+                    .inner_margin(egui::Margin::symmetric(12, 8)),
+            )
+            .show(ui, |ui| {
+                egui::MenuBar::new().ui(ui, |ui| {
+                    ui.menu_button("File", |ui| {
+                        if ui.button("New Project").clicked() {
+                            ui.close();
+                            self.request_project_action(ProjectAction::New, ui_time);
+                            skip_frame_undo = true;
+                        }
+                        if ui.button("Open Project...").clicked() {
+                            ui.close();
+                            self.files.picker = Some(FilePicker::OpenProject);
+                        }
+                        ui.separator();
+                        if ui.button("Save        Ctrl+S").clicked() {
+                            ui.close();
+                            self.save_project_or_pick(false, ui_time);
+                        }
+                        if ui.button("Save As...").clicked() {
+                            ui.close();
+                            self.files.picker = Some(FilePicker::SaveProject {
+                                before_action: false,
+                            });
+                        }
+                        ui.separator();
+                        if ui.button("Import MIDI...").clicked() {
+                            ui.close();
+                            self.files.picker = Some(FilePicker::ImportMidi);
+                        }
+                        if ui.button("Export MIDI...").clicked() {
+                            ui.close();
+                            self.files.picker = Some(FilePicker::ExportMidi);
+                        }
+                        if ui.button("Import Audio Clip...").clicked() {
+                            ui.close();
+                            self.files.picker = Some(FilePicker::ImportAudio);
+                        }
+                        ui.separator();
+                        if ui.button("Export WAV...").clicked() {
+                            ui.close();
+                            self.files.export.open = true;
+                        }
+                    });
+                    ui.menu_button("Edit", |ui| {
+                        if ui
+                            .add_enabled(
+                                self.history.can_undo(),
+                                egui::Button::new("Undo    Ctrl+Z"),
+                            )
+                            .clicked()
+                        {
+                            ui.close();
+                            self.perform_undo(ui_time);
+                            skip_frame_undo = true;
+                        }
+                        if ui
+                            .add_enabled(
+                                self.history.can_redo(),
+                                egui::Button::new("Redo    Ctrl+Y"),
+                            )
+                            .clicked()
+                        {
+                            ui.close();
+                            self.perform_redo(ui_time);
+                            skip_frame_undo = true;
+                        }
+                    });
+
+                    ui.separator();
+                    let file_name = self
+                        .current_project_path
+                        .as_ref()
+                        .and_then(|p| p.file_name())
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Untitled");
+                    let dirty_mark = if self.is_dirty { " *" } else { "" };
+                    ui.label(
+                        egui::RichText::new(format!("{file_name}{dirty_mark}"))
+                            .small()
+                            .monospace()
+                            .color(egui::Color32::from_rgb(176, 194, 214)),
+                    );
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let audio_label = if self.audio_host.is_none() {
+                            "Audio Offline"
+                        } else {
+                            "Audio & MIDI"
+                        };
+                        if ui
+                            .button(audio_label)
+                            .on_hover_text("Audio & MIDI Settings")
+                            .clicked()
+                        {
+                            self.show_audio_settings = true;
+                        }
+                        if ui.button("Export WAV…").clicked() {
+                            self.files.export.open = true;
+                        }
+                        ui.separator();
+                        ui.toggle_value(&mut self.show_keyboard_panel, "Live Keyboard");
+                        ui.toggle_value(&mut self.show_synth_panel, "Inspector");
+                        if self.media_loader.is_loading() {
+                            ui.spinner().on_hover_text("Loading audio");
+                        }
+                        if let Some((msg, is_err, _)) = &self.status_banner {
+                            let color = if *is_err {
+                                ui.visuals().error_fg_color
+                            } else {
+                                ui.visuals().weak_text_color()
+                            };
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(msg).small().color(color))
+                                    .truncate(),
+                            )
+                            .on_hover_text(msg);
+                        }
+                    });
+                });
+
+                ui.add_space(5.0);
+                let cmd_tx = self.channels.as_mut().map(|c| &mut c.cmd_tx);
+                let transport_out =
+                    self.transport
+                        .ui(ui, &mut self.project.transport, total_display_bars, cmd_tx);
+                if transport_out.panic_requested {
+                    self.panic_all_notes();
+                }
+                frame_gesture_active |= transport_out.gesture_active;
+                frame_discrete_edited |= transport_out.discrete_edited;
+            });
+
+        // 2. Left Panel (collapsible): Selected Track Synth Voice + Rename + LPF, Master Meter, Diagnostics.
+        let mut show_synth_panel = self.show_synth_panel;
+        egui::Panel::left("synth_panel")
+            .default_size(216.0)
+            .min_size(184.0)
+            .max_size(340.0)
+            .frame(
+                egui::Frame::side_top_panel(ui.style())
+                    .inner_margin(egui::Margin::symmetric(10, 8)),
+            )
+            .show_collapsible(ui, &mut show_synth_panel, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("synth_panel_scroll")
+                    .show(ui, |ui| {
+                        let mut pending_cmds = Vec::new();
+                        let mut synth_gesture = false;
+                        let mut synth_discrete = false;
+
+                        if let Some(track) = self.active_track_mut() {
+                            let tid = track.id;
+                            ui.strong(format!("Synth Rack — {}", track.name));
+                            ui.horizontal(|ui| {
+                                ui.label("Track:");
+                                let rename_resp = ui.text_edit_singleline(&mut track.name);
+                                if rename_resp.has_focus() {
+                                    synth_gesture = true;
+                                }
+                                if rename_resp.lost_focus() {
+                                    let trimmed = track.name.trim().to_owned();
+                                    track.name = if trimmed.is_empty() {
+                                        format!("Track {tid}")
+                                    } else {
+                                        trimmed
+                                    };
+                                }
+                            });
+                            ui.add_space(4.0);
+
+                            ui.horizontal(|ui| {
+                                ui.label("Wave:");
+                                for wf in [Waveform::Sine, Waveform::Saw, Waveform::Square] {
+                                    if ui
+                                        .selectable_label(track.patch.waveform == wf, wf.label())
+                                        .clicked()
+                                    {
+                                        track.patch.waveform = wf;
+                                        pending_cmds.push(Command::SetTrackWaveform {
+                                            track_id: tid,
+                                            waveform: wf,
+                                        });
+                                        synth_discrete = true;
+                                    }
+                                }
+                            });
+
+                            let gain_resp = ui.add(
+                                egui::Slider::new(&mut track.patch.gain, 0.0..=1.0)
+                                    .text("Voice Gain"),
+                            );
+                            if gain_resp.changed() {
+                                pending_cmds.push(Command::SetTrackGain {
+                                    track_id: tid,
+                                    gain: track.patch.gain,
+                                });
+                            }
+                            track_slider_undo(&gain_resp, &mut synth_gesture, &mut synth_discrete);
+
+                            ui.add_space(4.0);
+                            let mut adsr_dirty = false;
+                            let atk_resp = ui.add(
+                                egui::Slider::new(&mut track.patch.adsr.attack_secs, 0.002..=1.0)
+                                    .logarithmic(true)
+                                    .text("Attack"),
+                            );
+                            adsr_dirty |= atk_resp.changed();
+                            track_slider_undo(&atk_resp, &mut synth_gesture, &mut synth_discrete);
+
+                            let dec_resp = ui.add(
+                                egui::Slider::new(&mut track.patch.adsr.decay_secs, 0.005..=2.0)
+                                    .logarithmic(true)
+                                    .text("Decay"),
+                            );
+                            adsr_dirty |= dec_resp.changed();
+                            track_slider_undo(&dec_resp, &mut synth_gesture, &mut synth_discrete);
+
+                            let sus_resp = ui.add(
+                                egui::Slider::new(&mut track.patch.adsr.sustain_level, 0.0..=1.0)
+                                    .text("Sustain"),
+                            );
+                            adsr_dirty |= sus_resp.changed();
+                            track_slider_undo(&sus_resp, &mut synth_gesture, &mut synth_discrete);
+
+                            let rel_resp = ui.add(
+                                egui::Slider::new(&mut track.patch.adsr.release_secs, 0.005..=2.5)
+                                    .logarithmic(true)
+                                    .text("Release"),
+                            );
+                            adsr_dirty |= rel_resp.changed();
+                            track_slider_undo(&rel_resp, &mut synth_gesture, &mut synth_discrete);
+
+                            if adsr_dirty {
+                                pending_cmds.push(Command::SetTrackAdsr {
+                                    track_id: tid,
+                                    adsr: track.patch.adsr,
+                                });
+                            }
+
+                            ui.separator();
+                            let mut filter_dirty = false;
+                            let lpf_check =
+                                ui.checkbox(&mut track.filter.enabled, "Low-Pass Filter");
+                            if lpf_check.changed() {
+                                filter_dirty = true;
+                                synth_discrete = true;
+                            }
+                            let cutoff_resp = ui.add_enabled(
+                                track.filter.enabled,
+                                egui::Slider::new(&mut track.filter.cutoff_hz, 40.0..=18_000.0)
+                                    .logarithmic(true)
+                                    .fixed_decimals(0)
+                                    .text("Cutoff Hz"),
+                            );
+                            filter_dirty |= cutoff_resp.changed();
+                            track_slider_undo(
+                                &cutoff_resp,
+                                &mut synth_gesture,
+                                &mut synth_discrete,
+                            );
+                            let res_resp = ui.add_enabled(
+                                track.filter.enabled,
+                                egui::Slider::new(&mut track.filter.resonance, 0.0..=0.9)
+                                    .fixed_decimals(2)
+                                    .text("Resonance"),
+                            );
+                            filter_dirty |= res_resp.changed();
+                            track_slider_undo(&res_resp, &mut synth_gesture, &mut synth_discrete);
+
+                            if filter_dirty {
+                                pending_cmds.push(Command::SetTrackFilter {
+                                    track_id: tid,
+                                    filter: track.filter,
+                                });
+                            }
+                        } else {
+                            ui.label("No tracks available.");
+                        }
+
+                        ui.separator();
+                        let mv_resp = ui.add(
+                            egui::Slider::new(&mut self.project.master_volume, 0.0..=1.25)
+                                .text("Master Vol"),
+                        );
+                        if mv_resp.changed() {
+                            pending_cmds.push(Command::SetMasterVolume(self.project.master_volume));
+                        }
+                        track_slider_undo(&mv_resp, &mut synth_gesture, &mut synth_discrete);
+
+                        for cmd in pending_cmds {
+                            self.send_command(cmd);
+                        }
+
+                        if self.draw_clap_rack_section(ui, ui_time) {
+                            synth_discrete = true;
+                        }
+
+                        frame_gesture_active |= synth_gesture;
+                        frame_discrete_edited |= synth_discrete;
+
+                        ui.separator();
+                        self.draw_peak_meter(ui);
+                    });
+            });
+        self.show_synth_panel = show_synth_panel;
+
+        // 3. Bottom Panel (collapsible, collapsed by default): Live Interactive Piano Keyboard.
+        let mut show_keyboard_panel = self.show_keyboard_panel;
+        egui::Panel::bottom("keyboard_panel")
+            .resizable(true)
+            .default_size(102.0)
+            .min_size(80.0)
+            .max_size(184.0)
+            .frame(
+                egui::Frame::side_top_panel(ui.style())
+                    .inner_margin(egui::Margin::symmetric(12, 8)),
+            )
+            .show_collapsible(ui, &mut show_keyboard_panel, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong("Live Keyboard");
+                    ui.separator();
+                    if ui.button("Octave Down").on_hover_text("Z").clicked() {
+                        self.base_octave = (self.base_octave - 1).clamp(1, 7);
+                    }
+                    ui.monospace(format!("C{}", self.base_octave));
+                    if ui.button("Octave Up").on_hover_text("X").clicked() {
+                        self.base_octave = (self.base_octave + 1).clamp(1, 7);
+                    }
+                });
+                ui.add_space(4.0);
+                self.draw_piano_keyboard(ui);
+            });
+        self.show_keyboard_panel = show_keyboard_panel;
+
+        // 4. Central Panel: Top ~32% Arrangement + Bottom ~68% tabbed Piano Roll | Mixer.
+        egui::CentralPanel::default().show(ui, |ui| {
+            let avail_h = ui.available_height();
+            let rows = self.project.tracks.len().clamp(1, 4) as f32;
+            let timeline_h = (62.0 + rows * 52.0).min((avail_h - 152.0).max(92.0));
+
+            let mut timeline_dirty = false;
+            let mut audio_clips_dirty = false;
+            let mut open_audio_modal = false;
+            let mut timeline_seek = None;
+            let mut timeline_cmds = Vec::new();
+            let mut deleted_track_id = None;
+
+            egui::Panel::top("arrangement_split")
+                .resizable(true)
+                .default_size(timeline_h)
+                .min_size(92.0)
+                .max_size((avail_h - 150.0).max(92.0))
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| {
+                    let t_out = self.timeline.ui(
+                        ui,
+                        &mut self.project,
+                        &self.audio_cache,
+                        &mut self.selected_track_id,
+                        &mut self.selected_clip,
+                        &mut self.editor_focus,
+                        self.transport.playhead_tick,
+                        total_display_bars,
+                    );
+                    timeline_dirty = t_out.sequence_dirty;
+                    audio_clips_dirty = t_out.audio_clips_dirty;
+                    open_audio_modal = t_out.open_audio_import_modal;
+                    timeline_seek = t_out.seek_tick;
+                    timeline_cmds = t_out.commands;
+                    deleted_track_id = t_out.deleted_track_id;
+                    frame_gesture_active |= t_out.gesture_active;
+                    frame_discrete_edited |= t_out.discrete_edited;
+                });
+
+            if open_audio_modal {
+                self.files.picker = Some(FilePicker::ImportAudio);
+            }
+
+            for cmd in timeline_cmds {
+                if let Command::UpsertTrack { track_id, .. } = cmd
+                    && !self.engine_track_ids.contains(&track_id)
+                {
+                    self.engine_track_ids.push(track_id);
+                }
+                self.send_command(cmd);
+            }
+
+            if let Some(del_tid) = deleted_track_id
+                && self.project.delete_track(del_tid)
+            {
+                let mut released = Vec::new();
+                self.qwerty_held.retain(|_, &mut (tid, pitch)| {
+                    if tid == del_tid {
+                        released.push(Command::NoteOff {
+                            track_id: tid,
+                            pitch,
+                        });
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if let Some((tid, pitch)) = self.mouse_held_note
+                    && tid == del_tid
+                {
+                    self.mouse_held_note = None;
+                    released.push(Command::NoteOff {
+                        track_id: tid,
+                        pitch,
+                    });
+                }
+                for cmd in released {
+                    self.send_command(cmd);
+                }
+                self.send_command(Command::RemoveTrack { track_id: del_tid });
+                self.sync_clap_plugins_to_engine(Some(ui_time));
+                self.engine_track_ids.retain(|&id| id != del_tid);
+                self.sync_selection_bounds();
+                timeline_dirty = true;
+                audio_clips_dirty = true;
+                frame_discrete_edited = true;
+            }
+
+            if let Some(tick) = timeline_seek {
+                let cmd_tx = self.channels.as_mut().map(|c| &mut c.cmd_tx);
+                self.transport
+                    .issue_seek_tick(tick, &mut self.project.transport, cmd_tx);
+            }
+
+            ui.separator();
+
+            // Workspace Tabs for Bottom Pane: Piano Roll | Mixer.
+            let prev_tab = self.bottom_tab;
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.bottom_tab, BottomTab::PianoRoll, "Piano Roll");
+                ui.selectable_value(&mut self.bottom_tab, BottomTab::Mixer, "Mixer");
+            });
+            if self.bottom_tab != prev_tab && prev_tab == BottomTab::PianoRoll {
+                if let Some((tid, pitch)) = self.piano_roll.cancel_active_drag() {
+                    self.send_command(Command::NoteOff {
+                        track_id: tid,
+                        pitch,
+                    });
+                }
+                frame_gesture_active = false;
+            }
+            ui.add_space(4.0);
+
+            match self.bottom_tab {
+                BottomTab::PianoRoll => {
+                    let midi_clip_id = match self.selected_clip {
+                        Some(SelectedClip::Midi(cid)) => Some(cid),
+                        Some(SelectedClip::Audio(_)) | None => None,
+                    };
+
+                    if let (Some(tid), Some(SelectedClip::Audio(ac_id))) =
+                        (self.selected_track_id, self.selected_clip)
+                    {
+                        let sig = self.project.transport.time_signature;
+                        let bpm = self.project.transport.bpm;
+                        let mut retry_load_path: Option<PathBuf> = None;
+                        let mut delete_audio_clip = false;
+
+                        if let (
+                            Some(track_name),
+                            Some((
+                                ac_name,
+                                file_path,
+                                start_tick,
+                                length_ticks,
+                                offset_secs,
+                                current_gain,
+                            )),
+                        ) = (
+                            self.project.track(tid).map(|t| t.name.clone()),
+                            self.project.audio_clip(tid, ac_id).map(|ac| {
+                                (
+                                    ac.name.clone(),
+                                    ac.file_path.clone(),
+                                    ac.start_tick,
+                                    ac.length_ticks,
+                                    ac.offset_secs,
+                                    ac.gain,
+                                )
+                            }),
+                        ) {
+                            let mut gain_val = current_gain;
+                            ui.horizontal_wrapped(|ui| {
+                                ui.strong(format!("Audio Clip — {track_name} / {ac_name}"));
+                                ui.separator();
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Start: {}  |  Len: {} ticks",
+                                        tick_to_musical_position(start_tick, sig),
+                                        length_ticks
+                                    ))
+                                    .small()
+                                    .monospace(),
+                                );
+                                ui.separator();
+                                let gain_resp = ui.add(
+                                    egui::Slider::new(&mut gain_val, 0.0..=2.0)
+                                        .fixed_decimals(2)
+                                        .text("Clip Gain"),
+                                );
+                                if gain_resp.changed()
+                                    && self.project.set_audio_clip_gain(tid, ac_id, gain_val)
+                                {
+                                    audio_clips_dirty = true;
+                                }
+                                track_slider_undo(
+                                    &gain_resp,
+                                    &mut frame_gesture_active,
+                                    &mut frame_discrete_edited,
+                                );
+
+                                ui.separator();
+                                if ui.button("Delete Audio Clip").clicked() {
+                                    delete_audio_clip = true;
+                                }
+                            });
+
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(format!("File: {file_path}"))
+                                        .small()
+                                        .monospace(),
+                                );
+                                if let Some(buf) =
+                                    self.audio_cache.get_cached(Path::new(&file_path))
+                                {
+                                    ui.separator();
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{} Hz stereo | {:.2} s",
+                                            buf.sample_rate,
+                                            buf.duration_secs()
+                                        ))
+                                        .small()
+                                        .color(egui::Color32::from_rgb(132, 236, 212)),
+                                    );
+                                } else {
+                                    ui.separator();
+                                    if let Some(err) =
+                                        self.audio_cache.cached_failure(Path::new(&file_path))
+                                    {
+                                        ui.colored_label(ui.visuals().error_fg_color, err);
+                                        if ui.small_button("Retry").clicked() {
+                                            retry_load_path = Some(PathBuf::from(&file_path));
+                                        }
+                                    } else {
+                                        ui.label("Loading audio?");
+                                    }
+                                    if ui.button("Locate Audio?").clicked() {
+                                        self.files.picker = Some(FilePicker::RelinkAudio(
+                                            PathBuf::from(&file_path),
+                                        ));
+                                    }
+                                }
+                            });
+
+                            ui.add_space(6.0);
+                            let preview_size = egui::vec2(ui.available_width().max(200.0), 110.0);
+                            let (wave_rect, _) =
+                                ui.allocate_exact_size(preview_size, egui::Sense::hover());
+                            let wp = ui.painter_at(wave_rect);
+                            wp.rect_filled(wave_rect, 4.0, egui::Color32::from_rgb(20, 26, 32));
+                            wp.rect_stroke(
+                                wave_rect,
+                                4.0,
+                                egui::Stroke::new(1.0, egui::Color32::from_rgb(56, 84, 92)),
+                                egui::StrokeKind::Inside,
+                            );
+
+                            if let Some(buf) = self.audio_cache.get_cached(Path::new(&file_path)) {
+                                let full_secs = buf.duration_secs().max(1e-6);
+                                let clip_secs =
+                                    (length_ticks as f64 / f64::from(PPQ)) * (60.0 / bpm.max(1.0));
+                                let start_frac = (offset_secs / full_secs).clamp(0.0, 1.0);
+                                let span_frac = (clip_secs / full_secs).max(0.0);
+                                draw_waveform_peaks(
+                                    &wp,
+                                    wave_rect.shrink(6.0),
+                                    &buf.peaks,
+                                    start_frac,
+                                    span_frac,
+                                    gain_val,
+                                    egui::Color32::from_rgb(138, 246, 222),
+                                );
+                            }
+                        }
+
+                        if delete_audio_clip && self.project.delete_audio_clip(tid, ac_id) {
+                            self.selected_clip = first_selected_clip(&self.project, Some(tid));
+                            audio_clips_dirty = true;
+                            frame_discrete_edited = true;
+                        }
+                        if let Some(retry_path) = retry_load_path {
+                            self.relink_audio(retry_path.clone(), retry_path);
+                        }
+
+                        if timeline_dirty {
+                            self.sync_sequence_to_engine();
+                        }
+                        if audio_clips_dirty {
+                            self.sync_audio_clips_to_engine();
+                        }
+                    } else {
+                        let p_out = self.piano_roll.ui(
+                            ui,
+                            &mut self.project,
+                            self.selected_track_id,
+                            midi_clip_id,
+                            &mut self.editor_focus,
+                            self.transport.playhead_tick,
+                        );
+
+                        for (track_id, is_on, pitch, vel) in p_out.audition_events {
+                            if is_on {
+                                self.send_command(Command::NoteOn {
+                                    track_id,
+                                    pitch,
+                                    velocity: vel,
+                                });
+                            } else {
+                                self.send_command(Command::NoteOff { track_id, pitch });
+                            }
+                        }
+
+                        frame_gesture_active |= p_out.gesture_active;
+                        frame_discrete_edited |= p_out.discrete_edited;
+
+                        if timeline_dirty || p_out.sequence_dirty {
+                            self.sync_sequence_to_engine();
+                        }
+                        if audio_clips_dirty {
+                            self.sync_audio_clips_to_engine();
+                        }
+                    }
+                }
+                BottomTab::Mixer => {
+                    if timeline_dirty {
+                        self.sync_sequence_to_engine();
+                    }
+                    if audio_clips_dirty {
+                        self.sync_audio_clips_to_engine();
+                    }
+                    let m_out = self.mixer.ui(
+                        ui,
+                        &mut self.project,
+                        &mut self.selected_track_id,
+                        self.meter_peak_left,
+                        self.meter_peak_right,
+                    );
+                    for cmd in m_out.commands {
+                        self.send_command(cmd);
+                    }
+                    frame_gesture_active |= m_out.gesture_active;
+                    frame_discrete_edited |= m_out.discrete_edited;
+                }
+            }
+        });
+
+        self.sync_selection_bounds();
+
+        if !skip_frame_undo {
+            if self.gesture_in_progress && !frame_gesture_active {
+                if self.history.end_gesture(&self.project) {
+                    self.update_dirty_state();
+                }
+                self.gesture_in_progress = false;
+            }
+            if frame_gesture_active {
+                self.history.begin_gesture(&frame_before);
+                self.gesture_in_progress = true;
+            } else if frame_discrete_edited
+                && projects_differ_ignoring_runtime(&frame_before, &self.project)
+            {
+                self.history.record_snapshot(&frame_before);
+                self.update_dirty_state();
+            }
+        }
+
+        self.draw_audio_settings(&ctx, ui_time);
+        self.show_file_workflows(&ctx, frame, ui_time);
+    }
+}
+
+fn blank_project() -> Project {
+    let mut p = Project::demo_4bar();
+    p.name = "Untitled".to_owned();
+    p.tracks.truncate(1);
+    if let Some(t) = p.tracks.first_mut() {
+        t.name = "Track 1".to_owned();
+        t.clips.truncate(1);
+        if let Some(c) = t.clips.first_mut() {
+            c.name = "Clip 1".to_owned();
+            c.notes.clear();
+        }
+    }
+    p.transport.playing = false;
+    p.transport.playhead_tick = 0;
+    p.ensure_valid_next_id();
+    p
+}
+
+fn track_slider_undo(resp: &egui::Response, gesture_active: &mut bool, discrete_edited: &mut bool) {
+    if resp.drag_started() || resp.dragged() || resp.is_pointer_button_down_on() {
+        *gesture_active = true;
+    } else if resp.double_clicked() || resp.changed() {
+        *discrete_edited = true;
+    }
+}
+
+fn projects_differ_ignoring_runtime(a: &Project, b: &Project) -> bool {
+    a.name != b.name
+        || a.tracks != b.tracks
+        || a.next_id != b.next_id
+        || a.master_volume != b.master_volume
+        || a.master_delay != b.master_delay
+        || a.transport.bpm != b.transport.bpm
+        || a.transport.loop_region != b.transport.loop_region
+        || a.transport.time_signature != b.transport.time_signature
+}
+
+fn first_selected_clip(project: &Project, track_id: Option<u64>) -> Option<SelectedClip> {
+    let tid = track_id?;
+    let track = project.track(tid)?;
+    track
+        .clips
+        .first()
+        .map(|c| SelectedClip::Midi(c.id))
+        .or_else(|| track.audio_clips.first().map(|c| SelectedClip::Audio(c.id)))
+}
+
+fn project_total_bars(project: &Project) -> u32 {
+    let bar_ticks = project.transport.time_signature.ticks_per_bar().max(1);
+    let max_midi_end = project
+        .tracks
+        .iter()
+        .flat_map(|t| t.clips.iter())
+        .map(|c| c.start_tick.saturating_add(c.length_ticks))
+        .max()
+        .unwrap_or(0);
+    let max_audio_end = project
+        .tracks
+        .iter()
+        .flat_map(|t| t.audio_clips.iter())
+        .map(|c| c.start_tick.saturating_add(c.length_ticks))
+        .max()
+        .unwrap_or(0);
+    let max_tick = max_midi_end
+        .max(max_audio_end)
+        .max(project.transport.loop_region.end_tick);
+    (max_tick.div_ceil(bar_ticks) as u32).max(4)
+}
+
+const fn is_black_key(midi: u8) -> bool {
+    matches!(midi % 12, 1 | 3 | 6 | 8 | 10)
+}
+
+const QWERTY_PIANO_KEYS: &[(egui::Key, u8)] = &[
+    (egui::Key::A, 0),
+    (egui::Key::W, 1),
+    (egui::Key::S, 2),
+    (egui::Key::E, 3),
+    (egui::Key::D, 4),
+    (egui::Key::F, 5),
+    (egui::Key::T, 6),
+    (egui::Key::G, 7),
+    (egui::Key::Y, 8),
+    (egui::Key::H, 9),
+    (egui::Key::U, 10),
+    (egui::Key::J, 11),
+    (egui::Key::K, 12),
+    (egui::Key::O, 13),
+    (egui::Key::L, 14),
+    (egui::Key::P, 15),
+    (egui::Key::Semicolon, 16),
+];
+
+const fn qwerty_hint_for_offset(offset: u8) -> Option<&'static str> {
+    match offset {
+        0 => Some("A"),
+        1 => Some("W"),
+        2 => Some("S"),
+        3 => Some("E"),
+        4 => Some("D"),
+        5 => Some("F"),
+        6 => Some("T"),
+        7 => Some("G"),
+        8 => Some("Y"),
+        9 => Some("H"),
+        10 => Some("U"),
+        11 => Some("J"),
+        12 => Some("K"),
+        13 => Some("O"),
+        14 => Some("L"),
+        15 => Some("P"),
+        16 => Some(";"),
+        _ => None,
+    }
+}

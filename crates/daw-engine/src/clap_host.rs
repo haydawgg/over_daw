@@ -1,0 +1,2125 @@
+//! Real-time safe CLAP plugin discovery, lifecycle management, and DSP hosting
+//! via `clack-host` and `clack-extensions`.
+
+use core::fmt;
+use std::collections::HashSet;
+use std::ffi::CString;
+use std::fs;
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+
+use clack_extensions::audio_ports::{
+    AudioPortFlags, AudioPortInfoBuffer, AudioPortRescanFlags, HostAudioPorts, HostAudioPortsImpl,
+    PluginAudioPorts,
+};
+use clack_extensions::latency::{HostLatency, HostLatencyImpl, PluginLatency};
+use clack_extensions::log::{HostLog, HostLogImpl, LogSeverity};
+use clack_extensions::note_ports::{
+    HostNotePorts, HostNotePortsImpl, NoteDialect, NoteDialects, NotePortInfoBuffer,
+    NotePortRescanFlags, PluginNotePorts,
+};
+use clack_extensions::params::{
+    HostParams, HostParamsImplMainThread, HostParamsImplShared, ParamClearFlags, ParamRescanFlags,
+    PluginParams,
+};
+use clack_extensions::state::{HostState, HostStateImpl, PluginState};
+use clack_extensions::tail::{HostTail, HostTailImpl, PluginTail};
+use clack_host::events::event_types::{
+    MidiEvent, NoteChokeEvent, NoteOffEvent, NoteOnEvent, TransportEvent, TransportFlags,
+};
+use clack_host::events::{EventFlags, EventHeader, Match, Pckn};
+use clack_host::prelude::*;
+use clack_host::utils::{BeatTime, SecondsTime};
+use daw_core::{MAX_TRACKS, PPQ, TimeSignature};
+
+use crate::sequencer::AudioRenderContext;
+
+const CLAP_EVENT_CAPACITY: usize = 256;
+const MAX_PLUGIN_CHANNELS: usize = 8;
+const MAX_SCAN_DEPTH: usize = 8;
+pub(crate) const MAX_PLUGIN_LATENCY: usize = 65_536;
+
+static NEXT_CLAP_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Role of a CLAP plugin mounted on a track.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ClapPluginRole {
+    /// Instrument plugin generating track audio from MIDI / CLAP note events.
+    Instrument,
+    /// Stereo audio effect processing the track's audio stream in series.
+    Effect,
+}
+
+/// Errors raised during CLAP plugin scanning, instantiation, activation, or state I/O.
+#[derive(Debug)]
+pub enum ClapHostError {
+    InvalidInput(String),
+    EntryLoad(String),
+    NoPluginFactory,
+    PluginNotFound { path: PathBuf, plugin_id: String },
+    Instance(String),
+    ActivationFailed(String),
+    StartProcessingFailed(String),
+    LatencyTooHigh(u32),
+    State(String),
+    TrackCapacityReached,
+}
+
+impl fmt::Display for ClapHostError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidInput(msg) => write!(f, "invalid CLAP plugin input: {msg}"),
+            Self::EntryLoad(msg) => write!(f, "failed to load CLAP bundle: {msg}"),
+            Self::NoPluginFactory => write!(f, "CLAP bundle does not expose a plugin factory"),
+            Self::PluginNotFound { path, plugin_id } => write!(
+                f,
+                "CLAP plugin '{plugin_id}' not found in {}",
+                path.display()
+            ),
+            Self::Instance(msg) => write!(f, "CLAP plugin instantiation failed: {msg}"),
+            Self::ActivationFailed(msg) => write!(f, "CLAP plugin activation failed: {msg}"),
+            Self::StartProcessingFailed(msg) => {
+                write!(f, "CLAP plugin failed to start processing: {msg}")
+            }
+            Self::LatencyTooHigh(samples) => write!(
+                f,
+                "plug-in latency of {samples} samples exceeds the supported {MAX_PLUGIN_LATENCY}"
+            ),
+            Self::State(msg) => write!(f, "CLAP state error: {msg}"),
+            Self::TrackCapacityReached => write!(f, "CLAP plugin rack track capacity reached"),
+        }
+    }
+}
+
+impl std::error::Error for ClapHostError {}
+
+/// Metadata discovered for a single CLAP plugin entry on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredClapPlugin {
+    pub path: PathBuf,
+    pub id: String,
+    pub name: String,
+    pub vendor: Option<String>,
+    pub version: Option<String>,
+    pub description: Option<String>,
+    pub features: Vec<String>,
+    pub is_instrument: bool,
+    pub is_effect: bool,
+}
+
+/// Returns standard OS-specific CLAP search directories (plus `CLAP_PATH` overrides).
+#[must_use]
+pub fn default_clap_search_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let mut seen = HashSet::new();
+
+    let mut push_unique = |p: PathBuf| {
+        if !p.as_os_str().is_empty() && seen.insert(p.clone()) {
+            paths.push(p);
+        }
+    };
+
+    if let Some(clap_path_env) = std::env::var_os("CLAP_PATH") {
+        for p in std::env::split_paths(&clap_path_env) {
+            push_unique(p);
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(common) = std::env::var_os("COMMONPROGRAMFILES") {
+            push_unique(PathBuf::from(common).join("CLAP"));
+        } else {
+            push_unique(PathBuf::from(r"C:\Program Files\Common Files\CLAP"));
+        }
+        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+            push_unique(
+                PathBuf::from(local_app_data)
+                    .join("Programs")
+                    .join("Common")
+                    .join("CLAP"),
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            push_unique(PathBuf::from(home).join("Library/Audio/Plug-Ins/CLAP"));
+        }
+        push_unique(PathBuf::from("/Library/Audio/Plug-Ins/CLAP"));
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            let home_dir = PathBuf::from(home);
+            push_unique(home_dir.join(".clap"));
+            push_unique(home_dir.join(".local/lib/clap"));
+        }
+        push_unique(PathBuf::from("/usr/lib/clap"));
+        push_unique(PathBuf::from("/usr/local/lib/clap"));
+    }
+
+    paths
+}
+
+/// Scans [`default_clap_search_paths()`] for `.clap` bundles and returns discovered descriptors.
+#[must_use]
+pub fn scan_clap_plugins() -> Vec<DiscoveredClapPlugin> {
+    let paths = default_clap_search_paths();
+    scan_clap_plugins_in(&paths)
+}
+
+/// Scans the provided `search_paths` directories for `.clap` bundles.
+#[must_use]
+pub fn scan_clap_plugins_in(search_paths: &[PathBuf]) -> Vec<DiscoveredClapPlugin> {
+    let mut bundle_paths = Vec::new();
+    let mut visited_files = HashSet::new();
+
+    for root in search_paths {
+        collect_clap_bundles(root, 0, &mut visited_files, &mut bundle_paths);
+    }
+
+    let mut discovered = Vec::new();
+    let mut seen_plugins = HashSet::new();
+
+    for bundle_path in bundle_paths {
+        // SAFETY: `PluginEntry::load` invokes external dynamic library entrypoints per CLAP spec.
+        let Ok(entry) = (unsafe { PluginEntry::load(&bundle_path) }) else {
+            continue;
+        };
+        let Some(factory) = entry.get_plugin_factory() else {
+            continue;
+        };
+
+        for descriptor in factory.plugin_descriptors() {
+            let Some(id_cstr) = descriptor.id() else {
+                continue;
+            };
+            let id = id_cstr.to_string_lossy().into_owned();
+            if id.trim().is_empty() {
+                continue;
+            }
+            if !seen_plugins.insert((bundle_path.clone(), id.clone())) {
+                continue;
+            }
+
+            let name = descriptor
+                .name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| id.clone());
+            let vendor = descriptor
+                .vendor()
+                .map(|s| s.to_string_lossy().into_owned())
+                .filter(|s| !s.trim().is_empty());
+            let version = descriptor
+                .version()
+                .map(|s| s.to_string_lossy().into_owned())
+                .filter(|s| !s.trim().is_empty());
+            let description = descriptor
+                .description()
+                .map(|s| s.to_string_lossy().into_owned())
+                .filter(|s| !s.trim().is_empty());
+
+            let features: Vec<String> = descriptor
+                .features()
+                .map(|f| f.to_string_lossy().into_owned())
+                .collect();
+
+            let is_instrument = features.iter().any(|feat| {
+                matches!(
+                    feat.to_ascii_lowercase().as_str(),
+                    "instrument" | "synthesizer" | "sampler" | "drum" | "drum-machine"
+                )
+            });
+            let is_effect = features
+                .iter()
+                .any(|feat| feat.eq_ignore_ascii_case("audio-effect"))
+                || !is_instrument;
+
+            discovered.push(DiscoveredClapPlugin {
+                path: bundle_path.clone(),
+                id,
+                name,
+                vendor,
+                version,
+                description,
+                features,
+                is_instrument,
+                is_effect,
+            });
+        }
+    }
+
+    discovered.sort_by(|a, b| {
+        a.name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    discovered
+}
+
+fn collect_clap_bundles(
+    dir: &Path,
+    depth: usize,
+    visited: &mut HashSet<PathBuf>,
+    out: &mut Vec<PathBuf>,
+) {
+    if depth > MAX_SCAN_DEPTH || !dir.exists() {
+        return;
+    }
+    if dir
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("clap"))
+    {
+        if visited.insert(dir.to_path_buf()) {
+            out.push(dir.to_path_buf());
+        }
+        return;
+    }
+
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("clap"))
+        {
+            if visited.insert(path.clone()) {
+                out.push(path);
+            }
+        } else if path.is_dir() {
+            collect_clap_bundles(&path, depth + 1, visited, out);
+        }
+    }
+}
+
+/// Thread-safe CLAP host handler storing atomic plugin notifications and queried extensions.
+#[derive(Default)]
+pub struct OverDawSharedHandler {
+    restart_requested: AtomicBool,
+    process_requested: AtomicBool,
+    callback_requested: AtomicBool,
+    flush_requested: AtomicBool,
+    log_warning_or_error_count: AtomicU64,
+    audio_ports: OnceLock<Option<PluginAudioPorts>>,
+    note_ports: OnceLock<Option<PluginNotePorts>>,
+    params: OnceLock<Option<PluginParams>>,
+    state: OnceLock<Option<PluginState>>,
+    latency: OnceLock<Option<PluginLatency>>,
+    tail: OnceLock<Option<PluginTail>>,
+}
+
+impl OverDawSharedHandler {
+    /// Atomically reads and clears the plugin's `request_callback` flag.
+    #[must_use]
+    pub fn take_callback_requested(&self) -> bool {
+        self.callback_requested.swap(false, Ordering::AcqRel)
+    }
+
+    /// Atomically reads and clears the plugin's `request_restart` flag.
+    #[must_use]
+    pub fn take_restart_requested(&self) -> bool {
+        self.restart_requested.swap(false, Ordering::AcqRel)
+    }
+
+    /// Returns true if the plugin requested parameter flush.
+    #[must_use]
+    pub fn take_flush_requested(&self) -> bool {
+        self.flush_requested.swap(false, Ordering::AcqRel)
+    }
+
+    /// Total warning/error/fatal logs emitted by the plugin.
+    #[must_use]
+    pub fn log_issue_count(&self) -> u64 {
+        self.log_warning_or_error_count.load(Ordering::Relaxed)
+    }
+}
+
+impl<'a> SharedHandler<'a> for OverDawSharedHandler {
+    fn initializing(&self, instance: InitializingPluginHandle<'a>) {
+        let _ = self.audio_ports.set(instance.get_extension());
+        let _ = self.note_ports.set(instance.get_extension());
+        let _ = self.params.set(instance.get_extension());
+        let _ = self.state.set(instance.get_extension());
+        let _ = self.latency.set(instance.get_extension());
+        let _ = self.tail.set(instance.get_extension());
+    }
+
+    fn request_restart(&self) {
+        self.restart_requested.store(true, Ordering::Release);
+    }
+
+    fn request_process(&self) {
+        self.process_requested.store(true, Ordering::Release);
+    }
+
+    fn request_callback(&self) {
+        self.callback_requested.store(true, Ordering::Release);
+    }
+}
+
+impl HostLogImpl for OverDawSharedHandler {
+    fn log(&self, severity: LogSeverity, _message: &str) {
+        // Real-time safe: never allocate, lock, or print on the audio thread.
+        if severity >= LogSeverity::Warning {
+            self.log_warning_or_error_count
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+impl HostParamsImplShared for OverDawSharedHandler {
+    fn request_flush(&self) {
+        self.flush_requested.store(true, Ordering::Release);
+    }
+}
+
+/// Main-thread CLAP host handler receiving non-RT extension notifications.
+pub struct OverDawMainThreadHandler<'a> {
+    shared: &'a OverDawSharedHandler,
+    state_dirty: AtomicBool,
+    params_rescan_flags: AtomicU32,
+    latency_changed: AtomicBool,
+    ports_rescan_requested: AtomicBool,
+}
+
+impl<'a> OverDawMainThreadHandler<'a> {
+    fn new(shared: &'a OverDawSharedHandler) -> Self {
+        Self {
+            shared,
+            state_dirty: AtomicBool::new(false),
+            params_rescan_flags: AtomicU32::new(0),
+            latency_changed: AtomicBool::new(false),
+            ports_rescan_requested: AtomicBool::new(false),
+        }
+    }
+
+    #[must_use]
+    pub fn take_state_dirty(&self) -> bool {
+        self.state_dirty.swap(false, Ordering::AcqRel)
+    }
+
+    #[must_use]
+    pub fn shared(&self) -> &OverDawSharedHandler {
+        self.shared
+    }
+}
+
+impl<'a> MainThreadHandler<'a> for OverDawMainThreadHandler<'a> {}
+
+impl HostStateImpl for OverDawMainThreadHandler<'_> {
+    fn mark_dirty(&self) {
+        self.state_dirty.store(true, Ordering::Release);
+    }
+}
+
+impl HostLatencyImpl for OverDawMainThreadHandler<'_> {
+    fn changed(&self) {
+        self.latency_changed.store(true, Ordering::Release);
+    }
+}
+
+impl HostAudioPortsImpl for OverDawMainThreadHandler<'_> {
+    fn is_rescan_flag_supported(&self, _flag: AudioPortRescanFlags) -> bool {
+        true
+    }
+
+    fn rescan(&self, _flags: AudioPortRescanFlags) {
+        self.ports_rescan_requested.store(true, Ordering::Release);
+    }
+}
+
+impl HostNotePortsImpl for OverDawMainThreadHandler<'_> {
+    fn supported_dialects(&self) -> NoteDialects {
+        NoteDialects::CLAP | NoteDialects::MIDI
+    }
+
+    fn rescan(&self, _flags: NotePortRescanFlags) {
+        self.ports_rescan_requested.store(true, Ordering::Release);
+    }
+}
+
+impl HostParamsImplMainThread for OverDawMainThreadHandler<'_> {
+    fn rescan(&self, flags: ParamRescanFlags) {
+        self.params_rescan_flags
+            .fetch_or(flags.bits(), Ordering::AcqRel);
+    }
+
+    fn clear(&self, _param_id: ClapId, _flags: ParamClearFlags) {}
+}
+
+/// Audio-thread CLAP handler tracking tail updates without allocations or locks.
+#[derive(Default)]
+pub struct OverDawAudioProcessorHandler {
+    tail_changed: bool,
+}
+
+impl AudioProcessorHandler<'_> for OverDawAudioProcessorHandler {}
+
+impl HostTailImpl for OverDawAudioProcessorHandler {
+    fn changed(&mut self) {
+        self.tail_changed = true;
+    }
+}
+
+/// OverDAW `clack-host` host specification implementing the CLAP thread model and standard extensions.
+pub struct OverDawClapHost;
+
+impl OverDawClapHost {
+    /// Returns OverDAW's standard CLAP [`HostInfo`] metadata descriptor.
+    pub fn host_info() -> Result<HostInfo, ClapHostError> {
+        HostInfo::new(
+            "OverDAW",
+            "OverDAW",
+            "https://overdaw.local",
+            env!("CARGO_PKG_VERSION"),
+        )
+        .map_err(|err| ClapHostError::InvalidInput(err.to_string()))
+    }
+}
+
+impl HostHandlers for OverDawClapHost {
+    type Shared<'a> = OverDawSharedHandler;
+    type MainThread<'a> = OverDawMainThreadHandler<'a>;
+    type AudioProcessor<'a> = OverDawAudioProcessorHandler;
+
+    fn declare_extensions(builder: &mut HostExtensions<Self>, _: &Self::Shared<'_>) {
+        builder
+            .register::<HostLog>()
+            .register::<HostAudioPorts>()
+            .register::<HostNotePorts>()
+            .register::<HostParams>()
+            .register::<HostState>()
+            .register::<HostLatency>()
+            .register::<HostTail>();
+    }
+}
+
+/// Main-thread owner of an instantiated CLAP plugin and its metadata/state handles.
+pub struct LoadedClapPlugin {
+    instance_id: u64,
+    pub bundle_path: String,
+    pub plugin_id: String,
+    pub plugin_name: String,
+    pub role: ClapPluginRole,
+    pub instance: PluginInstance<OverDawClapHost>,
+}
+
+impl fmt::Debug for LoadedClapPlugin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LoadedClapPlugin")
+            .field("instance_id", &self.instance_id)
+            .field("bundle_path", &self.bundle_path)
+            .field("plugin_id", &self.plugin_id)
+            .field("plugin_name", &self.plugin_name)
+            .field("role", &self.role)
+            .finish_non_exhaustive()
+    }
+}
+
+impl LoadedClapPlugin {
+    /// Loads a `.clap` bundle from disk, restores optional state bytes, activates audio
+    /// processing at `sample_rate`, and returns `(LoadedClapPlugin, Box<ClapAudioNode>)`.
+    pub fn load_from_path(
+        path: &Path,
+        plugin_id: &str,
+        plugin_name: &str,
+        role: ClapPluginRole,
+        sample_rate: u32,
+        max_frames: usize,
+        initial_state: Option<&[u8]>,
+    ) -> Result<(Self, Box<ClapAudioNode>), ClapHostError> {
+        // SAFETY: Loading external `.clap` bundles invokes OS dynamic library entrypoints per CLAP spec.
+        let entry = unsafe { PluginEntry::load(path) }
+            .map_err(|err| ClapHostError::EntryLoad(err.to_string()))?;
+
+        Self::load_from_entry(
+            &entry,
+            &path.display().to_string(),
+            plugin_id,
+            plugin_name,
+            role,
+            sample_rate,
+            max_frames,
+            initial_state,
+        )
+    }
+
+    /// Instantiates a CLAP plugin from an already-loaded [`PluginEntry`], activates it, and
+    /// prepares an RT-safe [`ClapAudioNode`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_from_entry(
+        entry: &PluginEntry,
+        bundle_path: &str,
+        plugin_id: &str,
+        plugin_name: &str,
+        role: ClapPluginRole,
+        sample_rate: u32,
+        max_frames: usize,
+        initial_state: Option<&[u8]>,
+    ) -> Result<(Self, Box<ClapAudioNode>), ClapHostError> {
+        let trimmed_id = plugin_id.trim();
+        if trimmed_id.is_empty() {
+            return Err(ClapHostError::InvalidInput(
+                "plugin_id must not be empty".to_owned(),
+            ));
+        }
+        let id_cstr = CString::new(trimmed_id)
+            .map_err(|err| ClapHostError::InvalidInput(format!("invalid plugin_id: {err}")))?;
+        let host_info = OverDawClapHost::host_info()?;
+
+        let factory = entry
+            .get_plugin_factory()
+            .ok_or(ClapHostError::NoPluginFactory)?;
+        let resolved_name = factory
+            .plugin_descriptors()
+            .find(|d| d.id() == Some(id_cstr.as_c_str()))
+            .and_then(|d| d.name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| {
+                if plugin_name.trim().is_empty() {
+                    trimmed_id.to_owned()
+                } else {
+                    plugin_name.to_owned()
+                }
+            });
+
+        let mut instance = PluginInstance::<OverDawClapHost>::new(
+            |_| OverDawSharedHandler::default(),
+            |shared| OverDawMainThreadHandler::new(shared),
+            entry,
+            id_cstr.as_c_str(),
+            &host_info,
+        )
+        .map_err(|err| ClapHostError::Instance(err.to_string()))?;
+
+        if let Some(blob) = initial_state
+            && !blob.is_empty()
+        {
+            try_load_instance_state(&mut instance, blob)?;
+        }
+
+        let node = ClapAudioNode::activate_from_instance(
+            &mut instance,
+            role,
+            trimmed_id.to_owned(),
+            resolved_name.clone(),
+            sample_rate,
+            max_frames,
+        )?;
+
+        let loaded = Self {
+            instance_id: node.instance_id(),
+            bundle_path: bundle_path.to_owned(),
+            plugin_id: trimmed_id.to_owned(),
+            plugin_name: resolved_name,
+            role,
+            instance,
+        };
+        Ok((loaded, Box::new(node)))
+    }
+
+    /// Unique instance ID linking this main-thread handle with its [`ClapAudioNode`].
+    #[must_use]
+    pub const fn instance_id(&self) -> u64 {
+        self.instance_id
+    }
+
+    /// Saves the plugin's opaque state via the CLAP `state` extension if supported.
+    pub fn save_state(&mut self) -> Result<Vec<u8>, ClapHostError> {
+        let Some(state_ext) = self
+            .instance
+            .access_shared_handler(|h| h.state.get().copied().flatten())
+        else {
+            return Ok(Vec::new());
+        };
+        let mut buf = Vec::new();
+        let handle = self.instance.plugin_handle();
+        state_ext
+            .save(&handle, &mut buf)
+            .map_err(|err| ClapHostError::State(err.to_string()))?;
+        Ok(buf)
+    }
+
+    /// Restores the plugin's opaque state via the CLAP `state` extension if supported.
+    pub fn load_state(&mut self, blob: &[u8]) -> Result<(), ClapHostError> {
+        try_load_instance_state(&mut self.instance, blob)
+    }
+
+    /// Dispatches any pending main-thread callbacks requested by the plugin.
+    pub fn poll_main_thread(&mut self) {
+        let needs_callback = self
+            .instance
+            .access_shared_handler(OverDawSharedHandler::take_callback_requested);
+        if needs_callback {
+            self.instance.call_on_main_thread_callback();
+        }
+    }
+
+    pub fn take_restart_requested(&self) -> bool {
+        self.instance
+            .access_shared_handler(OverDawSharedHandler::take_restart_requested)
+            | self.instance.access_handler(|handler| {
+                handler.ports_rescan_requested.swap(false, Ordering::AcqRel)
+            })
+    }
+
+    pub fn take_state_dirty(&self) -> bool {
+        self.instance
+            .access_handler(|handler| handler.take_state_dirty())
+    }
+
+    /// Activates the same plug-in instance after its previous node has been returned and deactivated.
+    pub fn reactivate(
+        &mut self,
+        sample_rate: u32,
+        max_frames: usize,
+    ) -> Result<Box<ClapAudioNode>, ClapHostError> {
+        let node = ClapAudioNode::activate_from_instance(
+            &mut self.instance,
+            self.role,
+            self.plugin_id.clone(),
+            self.plugin_name.clone(),
+            sample_rate,
+            max_frames,
+        )?;
+        self.instance_id = node.instance_id();
+        Ok(Box::new(node))
+    }
+
+    /// Returns the number of exposed CLAP parameters if the `params` extension is implemented.
+    #[must_use]
+    pub fn param_count(&mut self) -> u32 {
+        let Some(params_ext) = self
+            .instance
+            .access_shared_handler(|h| h.params.get().copied().flatten())
+        else {
+            return 0;
+        };
+        let handle = self.instance.plugin_handle();
+        params_ext.count(&handle)
+    }
+
+    /// Safely stops and deactivates a returned [`ClapAudioNode`] associated with this instance.
+    pub fn deactivate_node(&mut self, node: Box<ClapAudioNode>) {
+        let stopped = node.into_stopped();
+        self.instance.deactivate(stopped);
+    }
+}
+
+fn try_load_instance_state(
+    instance: &mut PluginInstance<OverDawClapHost>,
+    blob: &[u8],
+) -> Result<(), ClapHostError> {
+    let Some(state_ext) = instance.access_shared_handler(|h| h.state.get().copied().flatten())
+    else {
+        return Ok(());
+    };
+    let mut reader = Cursor::new(blob);
+    let handle = instance.plugin_handle();
+    state_ext
+        .load(&handle, &mut reader)
+        .map_err(|err| ClapHostError::State(err.to_string()))
+}
+
+/// Real-time audio-thread DSP node wrapping a started CLAP audio processor and pre-allocated
+/// audio/event buffers (`assert_no_alloc`-clean during processing).
+pub struct ClapAudioNode {
+    instance_id: u64,
+    plugin_id: String,
+    plugin_name: String,
+    role: ClapPluginRole,
+    bypassed: bool,
+    latency_samples: usize,
+    has_audio_in: bool,
+    has_audio_out: bool,
+    in_channels: usize,
+    out_channels: usize,
+    supports_clap_notes: bool,
+    supports_midi_notes: bool,
+    max_frames: usize,
+    processor: StartedPluginAudioProcessor<OverDawClapHost>,
+    input_ports: AudioPorts,
+    output_ports: AudioPorts,
+    in_bufs: Vec<Vec<f32>>,
+    out_bufs: Vec<Vec<f32>>,
+    input_events: EventBuffer,
+    steady_time: u64,
+    held_seq_notes: [Option<(u64, u8)>; 64],
+}
+
+impl fmt::Debug for ClapAudioNode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClapAudioNode")
+            .field("instance_id", &self.instance_id)
+            .field("plugin_id", &self.plugin_id)
+            .field("plugin_name", &self.plugin_name)
+            .field("role", &self.role)
+            .field("bypassed", &self.bypassed)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ClapAudioNode {
+    /// Activates `instance`, starts its audio processor, and pre-allocates all RT buffers.
+    pub fn activate_from_instance(
+        instance: &mut PluginInstance<OverDawClapHost>,
+        role: ClapPluginRole,
+        plugin_id: String,
+        plugin_name: String,
+        sample_rate: u32,
+        max_frames: usize,
+    ) -> Result<Self, ClapHostError> {
+        let max_frames = max_frames.max(1);
+        let (has_audio_in, in_channels, has_audio_out, out_channels, clap_notes, midi_notes) =
+            inspect_plugin_capabilities(instance, role);
+
+        let config = PluginAudioConfiguration {
+            sample_rate: f64::from(sample_rate.max(1)),
+            min_frames_count: 1,
+            max_frames_count: max_frames as u32,
+        };
+
+        let stopped = instance
+            .activate(|_, _| OverDawAudioProcessorHandler::default(), config)
+            .map_err(|err| ClapHostError::ActivationFailed(err.to_string()))?;
+        let latency_ext =
+            instance.access_shared_handler(|handler| handler.latency.get().copied().flatten());
+        let latency_samples =
+            latency_ext.map_or(0, |latency| latency.get(&instance.plugin_handle()));
+        if latency_samples as usize > MAX_PLUGIN_LATENCY {
+            instance.deactivate(stopped);
+            return Err(ClapHostError::LatencyTooHigh(latency_samples));
+        }
+        instance.access_handler(|handler| {
+            handler.latency_changed.store(false, Ordering::Release);
+            handler
+                .ports_rescan_requested
+                .store(false, Ordering::Release);
+        });
+
+        let processor = stopped
+            .start_processing()
+            .map_err(|err| ClapHostError::StartProcessingFailed(err.to_string()))?;
+
+        let in_bufs = (0..in_channels)
+            .map(|_| vec![0.0_f32; max_frames])
+            .collect();
+        let out_bufs = (0..out_channels)
+            .map(|_| vec![0.0_f32; max_frames])
+            .collect();
+
+        // Allocate `channels + 1` slot capacity to avoid Clack's `>= capacity` pointer-rewrite branch.
+        let input_ports = if has_audio_in {
+            AudioPorts::with_capacity(in_channels + 1, 1)
+        } else {
+            AudioPorts::with_capacity(0, 0)
+        };
+        let output_ports = if has_audio_out {
+            AudioPorts::with_capacity(out_channels + 1, 1)
+        } else {
+            AudioPorts::with_capacity(0, 0)
+        };
+
+        let instance_id = NEXT_CLAP_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
+
+        Ok(Self {
+            instance_id,
+            plugin_id,
+            plugin_name,
+            role,
+            bypassed: false,
+            latency_samples: latency_samples as usize,
+            has_audio_in,
+            has_audio_out,
+            in_channels,
+            out_channels,
+            supports_clap_notes: clap_notes,
+            supports_midi_notes: midi_notes,
+            max_frames,
+            processor,
+            input_ports,
+            output_ports,
+            in_bufs,
+            out_bufs,
+            input_events: EventBuffer::with_capacity(CLAP_EVENT_CAPACITY),
+            steady_time: 0,
+            held_seq_notes: [None; 64],
+        })
+    }
+
+    #[must_use]
+    pub const fn instance_id(&self) -> u64 {
+        self.instance_id
+    }
+
+    #[must_use]
+    pub fn plugin_id(&self) -> &str {
+        &self.plugin_id
+    }
+
+    #[must_use]
+    pub fn plugin_name(&self) -> &str {
+        &self.plugin_name
+    }
+
+    #[must_use]
+    pub const fn role(&self) -> ClapPluginRole {
+        self.role
+    }
+
+    #[must_use]
+    pub const fn is_bypassed(&self) -> bool {
+        self.bypassed
+    }
+
+    fn latency(&self) -> usize {
+        if self.bypassed {
+            0
+        } else {
+            self.latency_samples
+        }
+    }
+
+    pub const fn set_bypassed(&mut self, bypassed: bool) {
+        self.bypassed = bypassed;
+    }
+
+    /// Queues a real-time allocation-free note-on event for the next `process_block` call.
+    pub fn queue_note_on(
+        &mut self,
+        sample_offset: u32,
+        pitch: u8,
+        velocity: u8,
+        note_id: Option<u64>,
+    ) {
+        if (self.input_events.len() as usize) >= CLAP_EVENT_CAPACITY {
+            return;
+        }
+        let pitch = pitch.min(127);
+        let vel_byte = velocity.min(127);
+        if self.supports_clap_notes {
+            let note_match = match note_id {
+                Some(id) => Match::Specific((id & 0x7FFF_FFFF) as u32),
+                None => Match::All,
+            };
+            let ev = NoteOnEvent::new(
+                sample_offset,
+                Pckn::new(0_u16, 0_u16, u16::from(pitch), note_match),
+                f64::from(vel_byte) / 127.0,
+            );
+            self.input_events.push(&ev);
+        } else if self.supports_midi_notes {
+            let ev = MidiEvent::new(sample_offset, 0, [0x90, pitch, vel_byte]);
+            self.input_events.push(&ev);
+        }
+        if let Some(nid) = note_id
+            && let Some(slot) = self.held_seq_notes.iter_mut().find(|s| s.is_none())
+        {
+            *slot = Some((nid, pitch));
+        }
+    }
+
+    /// Queues a real-time allocation-free note-off event for the next `process_block` call.
+    pub fn queue_note_off(&mut self, sample_offset: u32, pitch: u8, note_id: Option<u64>) {
+        if let Some(nid) = note_id {
+            for slot in &mut self.held_seq_notes {
+                if *slot == Some((nid, pitch.min(127))) {
+                    *slot = None;
+                    break;
+                }
+            }
+        }
+        if (self.input_events.len() as usize) >= CLAP_EVENT_CAPACITY {
+            return;
+        }
+        let pitch = pitch.min(127);
+        if self.supports_clap_notes {
+            let note_match = match note_id {
+                Some(id) => Match::Specific((id & 0x7FFF_FFFF) as u32),
+                None => Match::All,
+            };
+            let ev = NoteOffEvent::new(
+                sample_offset,
+                Pckn::new(0_u16, 0_u16, u16::from(pitch), note_match),
+                0.0,
+            );
+            self.input_events.push(&ev);
+        } else if self.supports_midi_notes {
+            let ev = MidiEvent::new(sample_offset, 0, [0x80, pitch, 0]);
+            self.input_events.push(&ev);
+        }
+    }
+
+    /// Releases all currently held sequencer notes without disturbing live keyboard notes.
+    pub fn release_sequencer_notes(&mut self) {
+        for i in 0..self.held_seq_notes.len() {
+            if let Some((nid, pitch)) = self.held_seq_notes[i].take() {
+                self.queue_note_off(0, pitch, Some(nid));
+            }
+        }
+    }
+
+    /// Releases held sequencer notes that fail `keep(track_id, note_id, pitch)`.
+    pub fn release_sequencer_notes_except(
+        &mut self,
+        track_id: u64,
+        keep: &mut impl FnMut(u64, u64, u8) -> bool,
+    ) {
+        for i in 0..self.held_seq_notes.len() {
+            if let Some((nid, pitch)) = self.held_seq_notes[i]
+                && !keep(track_id, nid, pitch)
+            {
+                self.held_seq_notes[i] = None;
+                self.queue_note_off(0, pitch, Some(nid));
+            }
+        }
+    }
+
+    /// Queues an all-notes choke / MIDI all-notes-off event (allocation-free).
+    pub fn queue_all_notes_off(&mut self) {
+        self.held_seq_notes.fill(None);
+        if (self.input_events.len() as usize) >= CLAP_EVENT_CAPACITY {
+            return;
+        }
+        if self.supports_clap_notes {
+            let choke = NoteChokeEvent::new(0, Pckn::match_all());
+            self.input_events.push(&choke);
+        } else if self.supports_midi_notes {
+            let cc = MidiEvent::new(0, 0, [0xB0, 123, 0]);
+            self.input_events.push(&cc);
+        }
+    }
+
+    /// Resets the underlying CLAP audio processor state and clears pending events.
+    pub fn reset(&mut self) {
+        self.input_events.clear();
+        self.held_seq_notes.fill(None);
+        self.processor.reset();
+    }
+
+    /// Processes `frames` stereo samples through the CLAP plugin without allocating.
+    ///
+    /// For instruments, `in_l`/`in_r` may be empty slices. For effects, when bypassed,
+    /// `in_l`/`in_r` are copied cleanly to `out_l`/`out_r`.
+    pub fn process_block(
+        &mut self,
+        in_l: &[f32],
+        in_r: &[f32],
+        out_l: &mut [f32],
+        out_r: &mut [f32],
+        frames: usize,
+        transport: Option<&TransportEvent>,
+    ) {
+        let frames = frames
+            .min(out_l.len())
+            .min(out_r.len())
+            .min(self.max_frames);
+        if frames == 0 {
+            self.input_events.clear();
+            return;
+        }
+
+        if self.bypassed {
+            self.input_events.clear();
+            if self.role == ClapPluginRole::Effect {
+                let copy_n = frames.min(in_l.len()).min(in_r.len());
+                out_l[..copy_n].copy_from_slice(&in_l[..copy_n]);
+                out_r[..copy_n].copy_from_slice(&in_r[..copy_n]);
+                out_l[copy_n..frames].fill(0.0);
+                out_r[copy_n..frames].fill(0.0);
+            } else {
+                out_l[..frames].fill(0.0);
+                out_r[..frames].fill(0.0);
+            }
+            self.steady_time = self.steady_time.saturating_add(frames as u64);
+            return;
+        }
+
+        if self.has_audio_in && !self.in_bufs.is_empty() {
+            let copy_l = frames.min(in_l.len());
+            let copy_r = frames.min(in_r.len());
+            if self.in_channels >= 1 {
+                self.in_bufs[0][..copy_l].copy_from_slice(&in_l[..copy_l]);
+                self.in_bufs[0][copy_l..frames].fill(0.0);
+            }
+            if self.in_channels >= 2 {
+                self.in_bufs[1][..copy_r].copy_from_slice(&in_r[..copy_r]);
+                self.in_bufs[1][copy_r..frames].fill(0.0);
+            }
+            for ch in self.in_bufs.iter_mut().skip(2) {
+                ch[..frames].fill(0.0);
+            }
+        }
+
+        for ch in &mut self.out_bufs {
+            ch[..frames].fill(0.0);
+        }
+
+        self.input_events.sort();
+
+        let status_ok = {
+            let input_events = self.input_events.as_input();
+            // Neither instrument nor insert slots route plugin-generated events downstream.
+            let mut output_events = OutputEvents::void();
+
+            let input_audio = if self.has_audio_in && self.in_channels > 0 {
+                self.input_ports.with_input_buffers([AudioPortBuffer {
+                    latency: 0,
+                    channels: AudioPortBufferType::f32_input_only(
+                        self.in_bufs[..self.in_channels]
+                            .iter_mut()
+                            .map(|b| InputChannel::variable(&mut b[..frames])),
+                    ),
+                }])
+            } else {
+                InputAudioBuffers::empty()
+            };
+
+            let mut output_audio = if self.has_audio_out && self.out_channels > 0 {
+                self.output_ports.with_output_buffers([AudioPortBuffer {
+                    latency: 0,
+                    channels: AudioPortBufferType::f32_output_only(
+                        self.out_bufs[..self.out_channels]
+                            .iter_mut()
+                            .map(|b| &mut b[..frames]),
+                    ),
+                }])
+            } else {
+                OutputAudioBuffers::empty()
+            };
+
+            self.processor
+                .process(
+                    &input_audio,
+                    &mut output_audio,
+                    &input_events,
+                    &mut output_events,
+                    Some(self.steady_time),
+                    transport,
+                )
+                .is_ok()
+        };
+
+        self.input_events.clear();
+        self.steady_time = self.steady_time.saturating_add(frames as u64);
+
+        if status_ok && self.has_audio_out && self.out_channels > 0 {
+            if self.out_channels == 1 {
+                for i in 0..frames {
+                    let s = sanitize_sample(self.out_bufs[0][i]);
+                    out_l[i] = s;
+                    out_r[i] = s;
+                }
+            } else {
+                for i in 0..frames {
+                    out_l[i] = sanitize_sample(self.out_bufs[0][i]);
+                    out_r[i] = sanitize_sample(self.out_bufs[1][i]);
+                }
+            }
+        } else if self.role == ClapPluginRole::Effect {
+            let copy_n = frames.min(in_l.len()).min(in_r.len());
+            out_l[..copy_n].copy_from_slice(&in_l[..copy_n]);
+            out_r[..copy_n].copy_from_slice(&in_r[..copy_n]);
+            out_l[copy_n..frames].fill(0.0);
+            out_r[copy_n..frames].fill(0.0);
+        } else {
+            out_l[..frames].fill(0.0);
+            out_r[..frames].fill(0.0);
+        }
+    }
+
+    /// Stops audio processing and converts back to [`StoppedPluginAudioProcessor`] so the
+    /// main thread can pass it to [`PluginInstance::deactivate`].
+    #[must_use]
+    pub fn into_stopped(self) -> StoppedPluginAudioProcessor<OverDawClapHost> {
+        self.processor.stop_processing()
+    }
+}
+
+fn inspect_plugin_capabilities(
+    instance: &mut PluginInstance<OverDawClapHost>,
+    role: ClapPluginRole,
+) -> (bool, usize, bool, usize, bool, bool) {
+    let (audio_ports_ext, note_ports_ext) = instance.access_shared_handler(|h| {
+        (
+            *h.audio_ports.get().unwrap_or(&None),
+            *h.note_ports.get().unwrap_or(&None),
+        )
+    });
+
+    let handle = instance.plugin_handle();
+
+    let mut has_audio_in = role == ClapPluginRole::Effect;
+    let mut in_channels = if has_audio_in { 2 } else { 0 };
+    let mut has_audio_out = true;
+    let mut out_channels = 2_usize;
+
+    if let Some(ext) = audio_ports_ext {
+        let in_count = ext.count(&handle, true);
+        if in_count > 0 {
+            let mut buf = AudioPortInfoBuffer::new();
+            if let Some(info) = ext.get(&handle, 0, true, &mut buf) {
+                has_audio_in = info.channel_count > 0;
+                in_channels = (info.channel_count as usize).clamp(1, MAX_PLUGIN_CHANNELS);
+            }
+        } else {
+            has_audio_in = false;
+            in_channels = 0;
+        }
+
+        let out_count = ext.count(&handle, false);
+        if out_count > 0 {
+            let mut buf = AudioPortInfoBuffer::new();
+            if let Some(info) = ext.get(&handle, 0, false, &mut buf) {
+                has_audio_out = info.channel_count > 0;
+                out_channels = (info.channel_count as usize).clamp(1, MAX_PLUGIN_CHANNELS);
+            }
+        } else {
+            has_audio_out = false;
+            out_channels = 0;
+        }
+    }
+
+    let mut supports_clap_notes = role == ClapPluginRole::Instrument;
+    let mut supports_midi_notes = false;
+
+    if let Some(ext) = note_ports_ext {
+        let note_in_count = ext.count(&handle, true);
+        if note_in_count > 0 {
+            let mut buf = NotePortInfoBuffer::new();
+            if let Some(info) = ext.get(&handle, 0, true, &mut buf) {
+                supports_clap_notes = info.supported_dialects.supports(NoteDialect::Clap);
+                supports_midi_notes = info.supported_dialects.supports(NoteDialect::Midi);
+                if !supports_clap_notes && !supports_midi_notes {
+                    supports_clap_notes = info
+                        .preferred_dialect
+                        .is_none_or(|d| d == NoteDialect::Clap);
+                }
+            }
+        } else if role == ClapPluginRole::Effect {
+            supports_clap_notes = false;
+            supports_midi_notes = false;
+        }
+    }
+
+    // Some effects still advertise 0 main flags cleanly; ensure stereo buffer fallback if has_audio_in.
+    if has_audio_in && !has_audio_out {
+        out_channels = 0;
+    }
+    if role == ClapPluginRole::Instrument && !has_audio_out {
+        has_audio_out = true;
+        out_channels = 2;
+    }
+
+    let _ = AudioPortFlags::IS_MAIN;
+    (
+        has_audio_in,
+        in_channels,
+        has_audio_out,
+        out_channels,
+        supports_clap_notes,
+        supports_midi_notes,
+    )
+}
+
+#[inline]
+fn sanitize_sample(s: f32) -> f32 {
+    if s.is_finite() { s } else { 0.0 }
+}
+
+pub(crate) fn transport_event(ctx: AudioRenderContext, signature: TimeSignature) -> TransportEvent {
+    let numerator = signature.numerator.max(1);
+    let denominator = signature.denominator.max(1);
+    let sample_rate = f64::from(ctx.sample_rate.max(1));
+    let time_at = |samples: u64| samples as f64 / sample_rate;
+    let beat_at = |samples| time_at(samples) * (ctx.bpm / 60.0);
+    let beat = beat_at(ctx.start_sample);
+    let beats_per_bar = signature.ticks_per_bar().max(1) as f64 / f64::from(PPQ);
+    let bar_number = (beat / beats_per_bar).floor();
+    let loop_start = ctx.loop_start_sample.unwrap_or_default();
+    let loop_end = ctx.loop_end_sample.unwrap_or_default();
+    let mut flags = TransportFlags::HAS_TEMPO
+        | TransportFlags::HAS_BEATS_TIMELINE
+        | TransportFlags::HAS_SECONDS_TIMELINE
+        | TransportFlags::HAS_TIME_SIGNATURE;
+    flags.set(TransportFlags::IS_PLAYING, ctx.playing);
+    flags.set(TransportFlags::IS_LOOP_ACTIVE, loop_end > loop_start);
+    TransportEvent {
+        header: EventHeader::new_core(0, EventFlags::empty()),
+        flags,
+        song_pos_beats: BeatTime::from_float(beat),
+        song_pos_seconds: SecondsTime::from_float(time_at(ctx.start_sample)),
+        tempo: ctx.bpm,
+        tempo_inc: 0.0,
+        loop_start_beats: BeatTime::from_float(beat_at(loop_start)),
+        loop_end_beats: BeatTime::from_float(beat_at(loop_end)),
+        loop_start_seconds: SecondsTime::from_float(time_at(loop_start)),
+        loop_end_seconds: SecondsTime::from_float(time_at(loop_end)),
+        bar_start: BeatTime::from_float(bar_number * beats_per_bar),
+        bar_number: bar_number as i32,
+        time_signature_numerator: u16::from(numerator),
+        time_signature_denominator: u16::from(denominator),
+    }
+}
+
+/// Commands sent over the lock-free `rtrb` ring to attach, detach, or bypass CLAP nodes.
+pub enum ClapTrackCommand {
+    /// Mount or replace a track's instrument/effect [`ClapAudioNode`]; `None` detaches and returns
+    /// the old node via [`ClapPluginGarbage`].
+    SetNode {
+        track_id: u64,
+        role: ClapPluginRole,
+        node: Option<Box<ClapAudioNode>>,
+    },
+    /// Toggle bypass state of a mounted track CLAP plugin.
+    SetBypassed {
+        track_id: u64,
+        role: ClapPluginRole,
+        bypassed: bool,
+    },
+}
+
+impl fmt::Debug for ClapTrackCommand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SetNode {
+                track_id,
+                role,
+                node,
+            } => f
+                .debug_struct("SetNode")
+                .field("track_id", track_id)
+                .field("role", role)
+                .field("has_node", &node.is_some())
+                .finish(),
+            Self::SetBypassed {
+                track_id,
+                role,
+                bypassed,
+            } => f
+                .debug_struct("SetBypassed")
+                .field("track_id", track_id)
+                .field("role", role)
+                .field("bypassed", bypassed)
+                .finish(),
+        }
+    }
+}
+
+/// Retired CLAP audio nodes pushed off the audio thread for main-thread deactivation and drop.
+#[derive(Debug)]
+pub enum ClapPluginGarbage {
+    Node(Box<ClapAudioNode>),
+}
+
+/// Per-track instrument + insert effect CLAP plugin slot inside [`ClapPluginRack`].
+#[derive(Debug, Default)]
+pub struct ClapTrackSlot {
+    pub track_id: u64,
+    pub instrument: Option<Box<ClapAudioNode>>,
+    pub effect: Option<Box<ClapAudioNode>>,
+}
+
+/// Pre-allocated, RT-safe rack of per-track CLAP instrument and insert effect nodes.
+#[derive(Debug)]
+pub struct ClapPluginRack {
+    slots: Vec<ClapTrackSlot>,
+    scratch_l: Vec<f32>,
+    scratch_r: Vec<f32>,
+}
+
+impl ClapPluginRack {
+    /// Pre-allocates `MAX_TRACKS` empty CLAP slots and scratch buffers on non-RT setup.
+    #[must_use]
+    pub fn new(max_frames: usize) -> Self {
+        let frames = max_frames.max(1);
+        let slots = (0..MAX_TRACKS).map(|_| ClapTrackSlot::default()).collect();
+        Self {
+            slots,
+            scratch_l: vec![0.0_f32; frames],
+            scratch_r: vec![0.0_f32; frames],
+        }
+    }
+
+    fn find_slot_mut(&mut self, track_id: u64) -> Option<&mut ClapTrackSlot> {
+        if track_id == 0 {
+            return None;
+        }
+        self.slots.iter_mut().find(|s| s.track_id == track_id)
+    }
+
+    fn find_slot(&self, track_id: u64) -> Option<&ClapTrackSlot> {
+        if track_id == 0 {
+            return None;
+        }
+        self.slots.iter().find(|s| s.track_id == track_id)
+    }
+
+    pub(crate) fn track_latencies(&self, track_id: u64) -> (usize, usize) {
+        self.find_slot(track_id).map_or((0, 0), |slot| {
+            (
+                slot.instrument.as_ref().map_or(0, |node| node.latency()),
+                slot.effect.as_ref().map_or(0, |node| node.latency()),
+            )
+        })
+    }
+
+    pub(crate) fn max_latency(&self) -> usize {
+        self.slots
+            .iter()
+            .map(|slot| {
+                slot.instrument.as_ref().map_or(0, |node| node.latency())
+                    + slot.effect.as_ref().map_or(0, |node| node.latency())
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn ensure_slot_mut(&mut self, track_id: u64) -> Option<&mut ClapTrackSlot> {
+        if track_id == 0 {
+            return None;
+        }
+        if let Some(pos) = self.slots.iter().position(|s| s.track_id == track_id) {
+            return Some(&mut self.slots[pos]);
+        }
+        if let Some(empty) = self.slots.iter_mut().find(|s| s.track_id == 0) {
+            empty.track_id = track_id;
+            return Some(empty);
+        }
+        None
+    }
+
+    /// Mounts `new_node` into `(track_id, role)` and returns any displaced node so the caller
+    /// can push it onto a non-RT garbage queue instead of dropping it on the audio thread.
+    pub fn swap_node(
+        &mut self,
+        track_id: u64,
+        role: ClapPluginRole,
+        new_node: Option<Box<ClapAudioNode>>,
+    ) -> Result<Option<Box<ClapAudioNode>>, Box<ClapAudioNode>> {
+        if new_node.is_none() {
+            let Some(slot) = self.find_slot_mut(track_id) else {
+                return Ok(None);
+            };
+            let prev = match role {
+                ClapPluginRole::Instrument => slot.instrument.take(),
+                ClapPluginRole::Effect => slot.effect.take(),
+            };
+            if slot.instrument.is_none() && slot.effect.is_none() {
+                slot.track_id = 0;
+            }
+            return Ok(prev);
+        }
+
+        let Some(slot) = self.ensure_slot_mut(track_id) else {
+            return Err(new_node.expect("checked Some above"));
+        };
+        let prev = match role {
+            ClapPluginRole::Instrument => std::mem::replace(&mut slot.instrument, new_node),
+            ClapPluginRole::Effect => std::mem::replace(&mut slot.effect, new_node),
+        };
+        Ok(prev)
+    }
+
+    /// Detaches and returns both `(instrument, effect)` for `track_id` without dropping them.
+    pub fn take_track(
+        &mut self,
+        track_id: u64,
+    ) -> (Option<Box<ClapAudioNode>>, Option<Box<ClapAudioNode>>) {
+        let Some(slot) = self.find_slot_mut(track_id) else {
+            return (None, None);
+        };
+        let inst = slot.instrument.take();
+        let fx = slot.effect.take();
+        slot.track_id = 0;
+        (inst, fx)
+    }
+
+    /// Updates bypass state on `(track_id, role)` in place (zero allocation).
+    pub fn set_bypassed(&mut self, track_id: u64, role: ClapPluginRole, bypassed: bool) {
+        if let Some(slot) = self.find_slot_mut(track_id) {
+            let node = match role {
+                ClapPluginRole::Instrument => &mut slot.instrument,
+                ClapPluginRole::Effect => &mut slot.effect,
+            };
+            if let Some(node) = node {
+                if bypassed && !node.is_bypassed() {
+                    node.reset();
+                }
+                node.set_bypassed(bypassed);
+            }
+        }
+    }
+
+    /// Returns `true` when `track_id` currently has an active (non-bypassed) CLAP instrument.
+    #[must_use]
+    pub fn has_active_instrument(&self, track_id: u64) -> bool {
+        self.find_slot(track_id)
+            .and_then(|s| s.instrument.as_ref())
+            .is_some_and(|n| !n.is_bypassed())
+    }
+
+    /// Returns `true` when `track_id` currently has a mounted (non-bypassed) CLAP effect.
+    #[must_use]
+    pub fn has_active_effect(&self, track_id: u64) -> bool {
+        self.find_slot(track_id)
+            .and_then(|s| s.effect.as_ref())
+            .is_some_and(|n| !n.is_bypassed())
+    }
+
+    /// Returns `true` when `track_id` has either a CLAP instrument or effect mounted.
+    #[must_use]
+    pub fn has_any_plugin(&self, track_id: u64) -> bool {
+        self.find_slot(track_id)
+            .is_some_and(|s| s.instrument.is_some() || s.effect.is_some())
+    }
+
+    /// Releases all held sequencer notes across mounted CLAP instruments.
+    pub fn release_sequencer_notes(&mut self) {
+        for slot in &mut self.slots {
+            if slot.track_id != 0
+                && let Some(inst) = &mut slot.instrument
+            {
+                inst.release_sequencer_notes();
+            }
+        }
+    }
+
+    /// Releases sequencer notes on mounted CLAP instruments that fail `keep(track_id, note_id, pitch)`.
+    pub fn release_sequencer_notes_except(&mut self, keep: &mut impl FnMut(u64, u64, u8) -> bool) {
+        for slot in &mut self.slots {
+            let tid = slot.track_id;
+            if tid != 0
+                && let Some(inst) = &mut slot.instrument
+            {
+                inst.release_sequencer_notes_except(tid, keep);
+            }
+        }
+    }
+
+    /// Queues a live or sequenced NoteOn on `track_id`'s CLAP instrument (and effect if present).
+    pub fn queue_note_on(
+        &mut self,
+        track_id: u64,
+        sample_offset: u32,
+        pitch: u8,
+        velocity: u8,
+        note_id: Option<u64>,
+    ) {
+        if let Some(slot) = self.find_slot_mut(track_id)
+            && let Some(inst) = &mut slot.instrument
+        {
+            inst.queue_note_on(sample_offset, pitch, velocity, note_id);
+        }
+    }
+
+    /// Queues a live or sequenced NoteOff on `track_id`'s CLAP instrument.
+    pub fn queue_note_off(
+        &mut self,
+        track_id: u64,
+        sample_offset: u32,
+        pitch: u8,
+        note_id: Option<u64>,
+    ) {
+        if let Some(slot) = self.find_slot_mut(track_id)
+            && let Some(inst) = &mut slot.instrument
+        {
+            inst.queue_note_off(sample_offset, pitch, note_id);
+        }
+    }
+
+    /// Queues all-notes-off on every mounted CLAP instrument across all tracks.
+    pub fn queue_all_notes_off(&mut self) {
+        for slot in &mut self.slots {
+            if slot.track_id != 0
+                && let Some(inst) = &mut slot.instrument
+            {
+                inst.queue_all_notes_off();
+            }
+        }
+    }
+
+    /// Renders `track_id`'s CLAP instrument additively into `(out_l, out_r)` when active.
+    /// Returns `true` if a non-bypassed CLAP instrument processed the block.
+    pub fn process_instrument_add(
+        &mut self,
+        track_id: u64,
+        out_l: &mut [f32],
+        out_r: &mut [f32],
+        frames: usize,
+        transport: Option<&TransportEvent>,
+    ) -> bool {
+        let frames = frames
+            .min(out_l.len())
+            .min(out_r.len())
+            .min(self.scratch_l.len())
+            .min(self.scratch_r.len());
+        if frames == 0 {
+            return false;
+        }
+        let Some(idx) = self.slots.iter().position(|s| s.track_id == track_id) else {
+            return false;
+        };
+        let Some(inst) = &mut self.slots[idx].instrument else {
+            return false;
+        };
+        if inst.is_bypassed() {
+            inst.input_events.clear();
+            return false;
+        }
+
+        self.scratch_l[..frames].fill(0.0);
+        self.scratch_r[..frames].fill(0.0);
+        inst.process_block(
+            &[],
+            &[],
+            &mut self.scratch_l[..frames],
+            &mut self.scratch_r[..frames],
+            frames,
+            transport,
+        );
+        for i in 0..frames {
+            out_l[i] += self.scratch_l[i];
+            out_r[i] += self.scratch_r[i];
+        }
+        true
+    }
+
+    /// Processes `(io_l, io_r)` in-place through `track_id`'s mounted CLAP insert effect.
+    pub fn process_effect_in_place(
+        &mut self,
+        track_id: u64,
+        io_l: &mut [f32],
+        io_r: &mut [f32],
+        frames: usize,
+        transport: Option<&TransportEvent>,
+    ) {
+        let frames = frames
+            .min(io_l.len())
+            .min(io_r.len())
+            .min(self.scratch_l.len())
+            .min(self.scratch_r.len());
+        if frames == 0 {
+            return;
+        }
+        let Some(idx) = self.slots.iter().position(|s| s.track_id == track_id) else {
+            return;
+        };
+        let Some(fx) = &mut self.slots[idx].effect else {
+            return;
+        };
+        if fx.is_bypassed() {
+            fx.input_events.clear();
+            return;
+        }
+
+        fx.process_block(
+            &io_l[..frames],
+            &io_r[..frames],
+            &mut self.scratch_l[..frames],
+            &mut self.scratch_r[..frames],
+            frames,
+            transport,
+        );
+        io_l[..frames].copy_from_slice(&self.scratch_l[..frames]);
+        io_r[..frames].copy_from_slice(&self.scratch_r[..frames]);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::cell::Cell;
+
+    use assert_no_alloc::assert_no_alloc;
+    use clack_extensions::audio_ports::{
+        AudioPortInfo, AudioPortInfoWriter, AudioPortType, PluginAudioPorts, PluginAudioPortsImpl,
+    };
+    use clack_extensions::note_ports::{
+        NoteDialects, NotePortInfo, NotePortInfoWriter, PluginNotePorts, PluginNotePortsImpl,
+    };
+    use clack_extensions::state::{PluginState, PluginStateImpl};
+    use clack_host::events::Match;
+    use clack_host::events::spaces::CoreEventSpace;
+    use clack_plugin::clack_entry;
+    use clack_plugin::plugin::PluginAudioProcessor as ClapPluginAudioProcessor;
+    use clack_plugin::prelude::*;
+    use clack_plugin::stream::{InputStream, OutputStream};
+
+    use super::*;
+
+    struct TestSynthPlugin;
+    struct TestSynthMainThread {
+        gain: Cell<f32>,
+    }
+    struct TestSynthProcessor {
+        active_notes: [bool; 128],
+        phase: f32,
+        sample_rate: f32,
+        gain: f32,
+    }
+
+    impl Plugin for TestSynthPlugin {
+        type AudioProcessor<'a> = TestSynthProcessor;
+        type Shared<'a> = ();
+        type MainThread<'a> = TestSynthMainThread;
+
+        fn declare_extensions(
+            builder: &mut PluginExtensions<Self>,
+            _shared: Option<&Self::Shared<'_>>,
+        ) {
+            builder
+                .register::<PluginAudioPorts>()
+                .register::<PluginNotePorts>()
+                .register::<PluginState>();
+        }
+    }
+
+    impl PluginMainThread<'_, ()> for TestSynthMainThread {}
+
+    impl PluginAudioPortsImpl for TestSynthMainThread {
+        fn count(&self, is_input: bool) -> u32 {
+            if is_input { 0 } else { 1 }
+        }
+
+        fn get(&self, index: u32, is_input: bool, writer: &mut AudioPortInfoWriter) {
+            if !is_input && index == 0 {
+                writer.set(&AudioPortInfo {
+                    id: ClapId::new(1),
+                    name: b"Main Out",
+                    channel_count: 2,
+                    flags: AudioPortFlags::IS_MAIN,
+                    port_type: Some(AudioPortType::STEREO),
+                    in_place_pair: None,
+                });
+            }
+        }
+    }
+
+    impl PluginNotePortsImpl for TestSynthMainThread {
+        fn count(&self, is_input: bool) -> u32 {
+            if is_input { 1 } else { 0 }
+        }
+
+        fn get(&self, index: u32, is_input: bool, writer: &mut NotePortInfoWriter) {
+            if is_input && index == 0 {
+                writer.set(&NotePortInfo {
+                    id: ClapId::new(1),
+                    name: b"Notes In",
+                    supported_dialects: NoteDialects::CLAP,
+                    preferred_dialect: Some(NoteDialect::Clap),
+                });
+            }
+        }
+    }
+
+    impl PluginStateImpl for TestSynthMainThread {
+        fn save(&self, output: &mut OutputStream) -> Result<(), PluginError> {
+            use std::io::Write;
+            output.write_all(&self.gain.get().to_le_bytes())?;
+            Ok(())
+        }
+
+        fn load(&self, input: &mut InputStream) -> Result<(), PluginError> {
+            use std::io::Read;
+            let mut buf = [0_u8; 4];
+            input.read_exact(&mut buf)?;
+            self.gain.set(f32::from_le_bytes(buf));
+            Ok(())
+        }
+    }
+
+    impl DefaultPluginFactory for TestSynthPlugin {
+        fn get_descriptor() -> PluginDescriptor {
+            use clack_plugin::plugin::features::*;
+            PluginDescriptor::new("org.overdaw.test.synth", "Test CLAP Synth").with_features([
+                INSTRUMENT,
+                SYNTHESIZER,
+                STEREO,
+            ])
+        }
+
+        fn new_shared(_host: HostSharedHandle<'_>) -> Result<Self::Shared<'_>, PluginError> {
+            Ok(())
+        }
+
+        fn new_main_thread<'a>(
+            _host: HostMainThreadHandle<'a>,
+            _shared: &'a Self::Shared<'a>,
+        ) -> Result<Self::MainThread<'a>, PluginError> {
+            Ok(TestSynthMainThread {
+                gain: Cell::new(0.5),
+            })
+        }
+    }
+
+    impl<'a> ClapPluginAudioProcessor<'a, (), TestSynthMainThread> for TestSynthProcessor {
+        fn activate(
+            _host: HostAudioProcessorHandle<'a>,
+            main_thread: &TestSynthMainThread,
+            _shared: &'a (),
+            audio_config: PluginAudioConfiguration,
+        ) -> Result<Self, PluginError> {
+            Ok(Self {
+                active_notes: [false; 128],
+                phase: 0.0,
+                sample_rate: audio_config.sample_rate as f32,
+                gain: main_thread.gain.get(),
+            })
+        }
+
+        fn process(
+            &mut self,
+            _process: Process,
+            mut audio: Audio,
+            events: Events,
+        ) -> Result<ProcessStatus, PluginError> {
+            for event in events.input {
+                if let Some(CoreEventSpace::NoteOn(note)) = event.as_core_event() {
+                    if let Match::Specific(k) = note.key()
+                        && let Some(active) = self.active_notes.get_mut(k as usize)
+                    {
+                        *active = true;
+                    }
+                } else if let Some(CoreEventSpace::NoteOff(note)) = event.as_core_event() {
+                    if let Match::Specific(k) = note.key()
+                        && let Some(active) = self.active_notes.get_mut(k as usize)
+                    {
+                        *active = false;
+                    }
+                } else if let Some(CoreEventSpace::NoteChoke(_)) = event.as_core_event() {
+                    self.active_notes.fill(false);
+                }
+            }
+
+            let any_active = self.active_notes.iter().any(|&a| a);
+            if let Some(mut out) = audio.output_port(0)
+                && let Some(mut chs) = out.channels()?.into_f32()
+            {
+                let frames = chs.frames_count() as usize;
+                let left = chs.channel_mut(0).unwrap();
+                for sample in &mut left[..frames] {
+                    *sample = if any_active {
+                        self.phase = (self.phase + 440.0 / self.sample_rate).fract();
+                        if self.phase < 0.5 {
+                            self.gain
+                        } else {
+                            -self.gain
+                        }
+                    } else {
+                        0.0
+                    };
+                }
+                if chs.channel_count() > 1 {
+                    let (mut c0, mut c1) = chs.split_at_mut(1);
+                    let src = c0.channel_mut(0).unwrap();
+                    let dst = c1.channel_mut(0).unwrap();
+                    dst[..frames].copy_from_slice(&src[..frames]);
+                }
+            }
+            Ok(ProcessStatus::Continue)
+        }
+
+        fn reset(&mut self) {
+            self.active_notes.fill(false);
+            self.phase = 0.0;
+        }
+    }
+
+    struct TestGainEffectPlugin<const DELAY: usize = 0>;
+    struct TestGainEffectMainThread<const DELAY: usize>;
+    struct TestGainEffectProcessor<const DELAY: usize> {
+        left: [f32; DELAY],
+        right: [f32; DELAY],
+        cursor: usize,
+    }
+
+    impl<const DELAY: usize> Plugin for TestGainEffectPlugin<DELAY> {
+        type AudioProcessor<'a> = TestGainEffectProcessor<DELAY>;
+        type Shared<'a> = ();
+        type MainThread<'a> = TestGainEffectMainThread<DELAY>;
+
+        fn declare_extensions(
+            builder: &mut PluginExtensions<Self>,
+            _shared: Option<&Self::Shared<'_>>,
+        ) {
+            builder
+                .register::<PluginAudioPorts>()
+                .register::<PluginLatency>();
+        }
+    }
+
+    impl<const DELAY: usize> PluginMainThread<'_, ()> for TestGainEffectMainThread<DELAY> {}
+
+    impl<const DELAY: usize> clack_extensions::latency::PluginLatencyImpl
+        for TestGainEffectMainThread<DELAY>
+    {
+        fn get(&self) -> u32 {
+            DELAY as u32
+        }
+    }
+
+    impl<const DELAY: usize> PluginAudioPortsImpl for TestGainEffectMainThread<DELAY> {
+        fn count(&self, _is_input: bool) -> u32 {
+            1
+        }
+
+        fn get(&self, index: u32, _is_input: bool, writer: &mut AudioPortInfoWriter) {
+            if index == 0 {
+                writer.set(&AudioPortInfo {
+                    id: ClapId::new(1),
+                    name: b"Stereo",
+                    channel_count: 2,
+                    flags: AudioPortFlags::IS_MAIN,
+                    port_type: Some(AudioPortType::STEREO),
+                    in_place_pair: Some(ClapId::new(1)),
+                });
+            }
+        }
+    }
+
+    impl<const DELAY: usize> DefaultPluginFactory for TestGainEffectPlugin<DELAY> {
+        fn get_descriptor() -> PluginDescriptor {
+            use clack_plugin::plugin::features::{AUDIO_EFFECT, STEREO};
+            let id = if DELAY == 0 {
+                "org.overdaw.test.halfgain"
+            } else {
+                "org.overdaw.test.latency"
+            };
+            PluginDescriptor::new(id, "Test Half Gain FX").with_features([AUDIO_EFFECT, STEREO])
+        }
+
+        fn new_shared(_host: HostSharedHandle<'_>) -> Result<Self::Shared<'_>, PluginError> {
+            Ok(())
+        }
+
+        fn new_main_thread<'a>(
+            _host: HostMainThreadHandle<'a>,
+            _shared: &'a Self::Shared<'a>,
+        ) -> Result<Self::MainThread<'a>, PluginError> {
+            Ok(TestGainEffectMainThread)
+        }
+    }
+
+    impl<'a, const DELAY: usize> ClapPluginAudioProcessor<'a, (), TestGainEffectMainThread<DELAY>>
+        for TestGainEffectProcessor<DELAY>
+    {
+        fn activate(
+            _host: HostAudioProcessorHandle<'a>,
+            _main_thread: &TestGainEffectMainThread<DELAY>,
+            _shared: &'a (),
+            _audio_config: PluginAudioConfiguration,
+        ) -> Result<Self, PluginError> {
+            Ok(Self {
+                left: [0.0; DELAY],
+                right: [0.0; DELAY],
+                cursor: 0,
+            })
+        }
+
+        fn process(
+            &mut self,
+            _process: Process,
+            mut audio: Audio,
+            _events: Events,
+        ) -> Result<ProcessStatus, PluginError> {
+            let mut input_buf = [0.0_f32; 256];
+            let mut input_buf_r = [0.0_f32; 256];
+            let frames = {
+                let in_port = audio.input_port(0).unwrap();
+                let in_chs = in_port.channels().unwrap().into_f32().unwrap();
+                let n = (in_chs.frames_count() as usize).min(256);
+                input_buf[..n].copy_from_slice(&in_chs.channel(0).unwrap()[..n]);
+                input_buf_r[..n].copy_from_slice(&in_chs.channel(1).unwrap()[..n]);
+                n
+            };
+            let mut out_port = audio.output_port(0).unwrap();
+            let mut out_chs = out_port.channels().unwrap().into_f32().unwrap();
+            for (i, sample) in out_chs.channel_mut(0).unwrap()[..frames]
+                .iter_mut()
+                .enumerate()
+            {
+                let input = input_buf[i] * 0.5;
+                *sample = if DELAY == 0 {
+                    input
+                } else {
+                    std::mem::replace(&mut self.left[(self.cursor + i) % DELAY], input)
+                };
+            }
+            for (i, sample) in out_chs.channel_mut(1).unwrap()[..frames]
+                .iter_mut()
+                .enumerate()
+            {
+                let input = input_buf_r[i] * 0.5;
+                *sample = if DELAY == 0 {
+                    input
+                } else {
+                    std::mem::replace(&mut self.right[(self.cursor + i) % DELAY], input)
+                };
+            }
+            if DELAY != 0 {
+                self.cursor = (self.cursor + frames) % DELAY;
+            }
+            Ok(ProcessStatus::Continue)
+        }
+    }
+
+    static SYNTH_ENTRY: EntryDescriptor = clack_entry!(SinglePluginEntry<TestSynthPlugin>);
+    static EFFECT_ENTRY: EntryDescriptor = clack_entry!(SinglePluginEntry<TestGainEffectPlugin>);
+    static LATENCY_ENTRY: EntryDescriptor =
+        clack_entry!(SinglePluginEntry<TestGainEffectPlugin<37>>);
+
+    pub(crate) fn load_latency_entry() -> PluginEntry {
+        unsafe { PluginEntry::load_from_raw(&LATENCY_ENTRY, c"/virtual/latency.clap") }.unwrap()
+    }
+
+    pub(crate) fn load_test_entries() -> (PluginEntry, PluginEntry) {
+        let synth_entry =
+            unsafe { PluginEntry::load_from_raw(&SYNTH_ENTRY, c"/virtual/synth.clap") }.unwrap();
+        let fx_entry =
+            unsafe { PluginEntry::load_from_raw(&EFFECT_ENTRY, c"/virtual/fx.clap") }.unwrap();
+        (synth_entry, fx_entry)
+    }
+
+    #[test]
+    fn default_search_paths_are_non_empty_and_missing_dirs_scan_cleanly() {
+        let paths = default_clap_search_paths();
+        assert!(!paths.is_empty());
+
+        let missing = [PathBuf::from("nonexistent_clap_folder_xyz_12345")];
+        assert!(scan_clap_plugins_in(&missing).is_empty());
+    }
+
+    #[test]
+    fn transport_carries_quarter_note_tempo_loop_and_meter_while_paused() {
+        let ctx = AudioRenderContext {
+            start_sample: 96_000,
+            playing: false,
+            loop_start_sample: Some(48_000),
+            loop_end_sample: Some(144_000),
+            bpm: 120.0,
+            sample_rate: 48_000,
+        };
+        let event = transport_event(
+            ctx,
+            TimeSignature {
+                numerator: 3,
+                denominator: 4,
+            },
+        );
+        assert!(event.flags.contains(
+            TransportFlags::IS_LOOP_ACTIVE
+                | TransportFlags::HAS_TEMPO
+                | TransportFlags::HAS_TIME_SIGNATURE
+        ));
+        assert!(!event.flags.contains(TransportFlags::IS_PLAYING));
+        assert_eq!(event.tempo, 120.0);
+        assert_eq!(event.song_pos_beats, BeatTime::from_float(4.0));
+        assert_eq!(event.loop_end_beats, BeatTime::from_float(6.0));
+        assert_eq!(event.bar_start, BeatTime::from_float(3.0));
+        assert_eq!(event.bar_number, 1);
+    }
+
+    #[test]
+    fn clap_synth_and_effect_rack_render_and_state_roundtrip_allocation_free() {
+        let synth_entry =
+            unsafe { PluginEntry::load_from_raw(&SYNTH_ENTRY, c"/virtual/synth.clap") }.unwrap();
+        let fx_entry =
+            unsafe { PluginEntry::load_from_raw(&EFFECT_ENTRY, c"/virtual/fx.clap") }.unwrap();
+
+        let invalid_state = LoadedClapPlugin::load_from_entry(
+            &synth_entry,
+            "/virtual/synth.clap",
+            "org.overdaw.test.synth",
+            "",
+            ClapPluginRole::Instrument,
+            48_000,
+            256,
+            Some(&[0]),
+        );
+        assert!(matches!(invalid_state, Err(ClapHostError::State(_))));
+
+        let state_bytes = 0.25_f32.to_le_bytes();
+        let (mut loaded_synth, synth_node) = LoadedClapPlugin::load_from_entry(
+            &synth_entry,
+            "/virtual/synth.clap",
+            "org.overdaw.test.synth",
+            "",
+            ClapPluginRole::Instrument,
+            48_000,
+            256,
+            Some(&state_bytes),
+        )
+        .unwrap();
+
+        assert_eq!(loaded_synth.save_state().unwrap(), state_bytes.to_vec());
+
+        let (mut loaded_fx, fx_node) = LoadedClapPlugin::load_from_entry(
+            &fx_entry,
+            "/virtual/fx.clap",
+            "org.overdaw.test.halfgain",
+            "",
+            ClapPluginRole::Effect,
+            48_000,
+            256,
+            None,
+        )
+        .unwrap();
+
+        let mut rack = ClapPluginRack::new(256);
+        assert!(
+            rack.swap_node(1, ClapPluginRole::Instrument, Some(synth_node))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            rack.swap_node(1, ClapPluginRole::Effect, Some(fx_node))
+                .unwrap()
+                .is_none()
+        );
+
+        let mut out_l = [0.0_f32; 128];
+        let mut out_r = [0.0_f32; 128];
+
+        assert_no_alloc(|| {
+            rack.queue_note_on(1, 0, 69, 127, Some(7));
+            assert!(rack.process_instrument_add(1, &mut out_l, &mut out_r, 128, None));
+            rack.process_effect_in_place(1, &mut out_l, &mut out_r, 128, None);
+        });
+
+        let peak = out_l
+            .iter()
+            .chain(out_r.iter())
+            .fold(0.0_f32, |m, &s| m.max(s.abs()));
+        // Saved synth gain 0.25 * HalfGain effect 0.5 = 0.125
+        assert!((peak - 0.125).abs() < 1e-4, "unexpected CLAP peak {peak}");
+
+        out_l.fill(0.0);
+        out_r.fill(0.0);
+        assert_no_alloc(|| {
+            rack.set_bypassed(1, ClapPluginRole::Instrument, true);
+            assert!(!rack.process_instrument_add(1, &mut out_l, &mut out_r, 128, None));
+            rack.set_bypassed(1, ClapPluginRole::Instrument, false);
+            assert!(rack.process_instrument_add(1, &mut out_l, &mut out_r, 128, None));
+        });
+        assert!(out_l.iter().chain(&out_r).all(|&sample| sample == 0.0));
+
+        let (old_inst, old_fx) = rack.take_track(1);
+        loaded_synth.deactivate_node(old_inst.unwrap());
+        loaded_fx.deactivate_node(old_fx.unwrap());
+        let old_id = loaded_synth.instance_id();
+        let restarted = loaded_synth.reactivate(48_000, 128).unwrap();
+        assert_ne!(loaded_synth.instance_id(), old_id);
+        assert_eq!(loaded_synth.save_state().unwrap(), state_bytes);
+        loaded_synth.deactivate_node(restarted);
+    }
+}

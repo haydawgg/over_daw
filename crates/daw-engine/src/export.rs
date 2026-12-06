@@ -1,0 +1,776 @@
+//! Faster-than-real-time offline WAV rendering using `AudioEngine` and `hound`.
+
+use core::fmt;
+use std::path::Path;
+
+use daw_core::file_io::{AtomicFile, paths_refer_to_same_file};
+use daw_core::{Command, MAX_TRACKS, Project, tick_to_sample};
+
+use crate::audio_file::AudioBufferCache;
+use crate::clap_host::{
+    ClapHostError, ClapPluginGarbage, ClapPluginRole, ClapTrackCommand, LoadedClapPlugin,
+};
+use crate::graph::{AudioEngine, EngineChannels, MAX_BLOCK_FRAMES};
+
+const EXPORT_CHUNK_FRAMES: usize = 512;
+
+/// Target sample encoding for exported WAV files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WavFormat {
+    #[default]
+    Pcm16,
+    Float32,
+}
+
+impl WavFormat {
+    /// Human-readable label for UI menus.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Pcm16 => "16-bit PCM",
+            Self::Float32 => "32-bit Float",
+        }
+    }
+}
+
+/// Song span rendered during offline WAV export.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExportRange {
+    #[default]
+    LoopRegion,
+    FullSong,
+}
+
+impl ExportRange {
+    /// Human-readable label for UI menus.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::LoopRegion => "Loop Region",
+            Self::FullSong => "Full Song",
+        }
+    }
+}
+
+/// Configuration for [`export_project_to_wav`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ExportConfig {
+    pub sample_rate: u32,
+    pub format: WavFormat,
+    pub range: ExportRange,
+    pub tail_secs: f32,
+}
+
+impl Default for ExportConfig {
+    fn default() -> Self {
+        Self {
+            sample_rate: 48_000,
+            format: WavFormat::Pcm16,
+            range: ExportRange::LoopRegion,
+            tail_secs: 1.5,
+        }
+    }
+}
+
+/// Summary returned when an offline WAV export succeeds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ExportSummary {
+    pub frames_written: u64,
+    pub duration_secs: f64,
+    pub peak_amplitude: f32,
+}
+
+/// Explicit permissions for the destination and any media skipped during a render.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ExportOptions<'a> {
+    pub overwrite: bool,
+    pub allow_missing_media: bool,
+    pub project_path: Option<&'a Path>,
+}
+
+/// Errors encountered while configuring or writing a WAV export.
+#[derive(Debug)]
+pub enum ExportError {
+    EmptyRange,
+    RangeTooLarge,
+    ProtectedDestination,
+    DestinationExists,
+    MissingMedia(Vec<String>),
+    LatencyChanged,
+    Io(std::io::Error),
+    Wav(hound::Error),
+    Clap {
+        track_id: u64,
+        plugin_id: String,
+        source: ClapHostError,
+    },
+}
+
+impl fmt::Display for ExportError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyRange => write!(f, "nothing to export (range length is zero)"),
+            Self::RangeTooLarge => write!(f, "the selected range exceeds the WAV file size limit"),
+            Self::ProtectedDestination => write!(
+                f,
+                "choose a destination outside the project files and source media"
+            ),
+            Self::DestinationExists => write!(f, "a file already exists at the export destination"),
+            Self::MissingMedia(paths) => {
+                write!(f, "audio media is unavailable: {}", paths.join("; "))
+            }
+            Self::LatencyChanged => write!(
+                f,
+                "a plug-in changed latency while rendering; retry with a fixed plug-in configuration"
+            ),
+            Self::Io(err) => write!(f, "could not publish WAV: {err}"),
+            Self::Wav(err) => write!(f, "WAV encoding failed: {err}"),
+            Self::Clap {
+                track_id,
+                plugin_id,
+                source,
+            } => {
+                write!(f, "CLAP plugin {plugin_id} on track {track_id}: {source}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ExportError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(err) => Some(err),
+            Self::Wav(err) => Some(err),
+            Self::Clap { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}
+
+impl From<hound::Error> for ExportError {
+    fn from(value: hound::Error) -> Self {
+        Self::Wav(value)
+    }
+}
+
+impl From<std::io::Error> for ExportError {
+    fn from(value: std::io::Error) -> Self {
+        if value.kind() == std::io::ErrorKind::AlreadyExists {
+            Self::DestinationExists
+        } else {
+            Self::Io(value)
+        }
+    }
+}
+
+/// Renders `project` offline through [`AudioEngine::from_project`] and writes a stereo WAV file.
+pub fn export_project_to_wav(
+    project: &Project,
+    path: &Path,
+    config: ExportConfig,
+) -> Result<ExportSummary, ExportError> {
+    export_project_to_wav_with_options(project, path, config, ExportOptions::default())
+}
+
+pub fn export_project_to_wav_with_options(
+    project: &Project,
+    path: &Path,
+    config: ExportConfig,
+    options: ExportOptions<'_>,
+) -> Result<ExportSummary, ExportError> {
+    validate_destination(project, path, options.project_path)?;
+    if path.try_exists()? && !options.overwrite {
+        return Err(ExportError::DestinationExists);
+    }
+    let sample_rate = config.sample_rate.clamp(8_000, 192_000);
+    let bpm = project.transport.bpm;
+
+    let (start_tick, end_tick) = match config.range {
+        ExportRange::LoopRegion => {
+            let lr = project.transport.loop_region;
+            (lr.start_tick, lr.end_tick)
+        }
+        ExportRange::FullSong => {
+            let max_midi_end = project
+                .tracks
+                .iter()
+                .flat_map(|t| t.clips.iter())
+                .map(|c| c.start_tick.saturating_add(c.length_ticks))
+                .max()
+                .unwrap_or(0);
+            let max_audio_end = project
+                .tracks
+                .iter()
+                .flat_map(|t| t.audio_clips.iter())
+                .map(|c| c.start_tick.saturating_add(c.length_ticks))
+                .max()
+                .unwrap_or(0);
+            let max_clip_end = max_midi_end.max(max_audio_end);
+            let end = if max_clip_end > 0 {
+                max_clip_end
+            } else {
+                project.transport.loop_region.end_tick
+            };
+            (0, end)
+        }
+    };
+
+    if end_tick <= start_tick {
+        return Err(ExportError::EmptyRange);
+    }
+
+    let start_sample = tick_to_sample(start_tick, bpm, sample_rate);
+    let end_sample = tick_to_sample(end_tick, bpm, sample_rate);
+    let song_frames = end_sample.saturating_sub(start_sample);
+    if song_frames == 0 {
+        return Err(ExportError::EmptyRange);
+    }
+
+    let tail_secs = if config.tail_secs.is_finite() {
+        config.tail_secs.clamp(0.0, 10.0)
+    } else {
+        0.0
+    };
+    let tail_frames = (f64::from(tail_secs) * f64::from(sample_rate)).round() as u64;
+
+    let (sample_format, bits_per_sample) = match config.format {
+        WavFormat::Pcm16 => (hound::SampleFormat::Int, 16),
+        WavFormat::Float32 => (hound::SampleFormat::Float, 32),
+    };
+    let spec = hound::WavSpec {
+        channels: 2,
+        sample_rate,
+        bits_per_sample,
+        sample_format,
+    };
+    let bytes_per_frame = u64::from(spec.channels) * u64::from(spec.bits_per_sample / 8);
+    if song_frames.saturating_add(tail_frames) > (u64::from(u32::MAX) - 128) / bytes_per_frame {
+        return Err(ExportError::RangeTooLarge);
+    }
+
+    let mut buffer_cache = AudioBufferCache::default();
+    // Include media before the range when pre-rolling effects and instruments.
+    let (audio_schedule, warnings) = buffer_cache.build_export_schedule(project, 0, end_tick);
+    if !warnings.is_empty() && !options.allow_missing_media {
+        return Err(ExportError::MissingMedia(warnings));
+    }
+    // The plugin instances outlive the audio nodes, including during error unwinding.
+    let mut mounted_claps = Vec::new();
+    let (mut engine, mut channels) =
+        AudioEngine::from_project_with_audio(sample_rate, project, audio_schedule);
+
+    for track in project.tracks.iter().take(MAX_TRACKS) {
+        for (role, cfg_opt) in [
+            (ClapPluginRole::Instrument, track.clap_instrument.as_ref()),
+            (ClapPluginRole::Effect, track.clap_effect.as_ref()),
+        ] {
+            let Some(cfg) = cfg_opt.filter(|cfg| !cfg.bypassed) else {
+                continue;
+            };
+            let plugin_error = |source| ExportError::Clap {
+                track_id: track.id,
+                plugin_id: cfg.plugin_id.clone(),
+                source,
+            };
+            let state_opt = (!cfg.state_blob.is_empty()).then_some(cfg.state_blob.as_slice());
+            let (loaded, node) = LoadedClapPlugin::load_from_path(
+                Path::new(&cfg.bundle_path),
+                &cfg.plugin_id,
+                &cfg.plugin_name,
+                role,
+                sample_rate,
+                MAX_BLOCK_FRAMES,
+                state_opt,
+            )
+            .map_err(plugin_error)?;
+            channels
+                .clap_cmd_tx
+                .push(ClapTrackCommand::SetNode {
+                    track_id: track.id,
+                    role,
+                    node: Some(node),
+                })
+                .map_err(|_| plugin_error(ClapHostError::TrackCapacityReached))?;
+            mounted_claps.push((track.id, loaded));
+        }
+    }
+
+    let mut output = AtomicFile::create(path)?;
+    let mut writer = hound::WavWriter::new(std::io::BufWriter::new(output.file_mut()), spec)?;
+    let _ = channels.cmd_tx.push(Command::SetLoopEnabled(false));
+    let _ = channels.cmd_tx.push(Command::SetPlaying(true));
+    engine.render_interleaved_f32(&mut [], 2);
+    poll_offline_plugins(&mut engine, &mut channels, &mut mounted_claps, sample_rate)?;
+    let output_latency = engine.output_latency_frames() as u64;
+
+    let mut buffer = vec![0.0_f32; EXPORT_CHUNK_FRAMES * 2];
+    let mut peak_amplitude = 0.0_f32;
+    let mut frames_written = 0_u64;
+
+    // Render from the song start to preserve DSP history, and discard the early output.
+    let mut skip_frames = start_sample.saturating_add(output_latency);
+    for (playing, frames) in [(true, end_sample), (false, tail_frames + output_latency)] {
+        if frames == 0 {
+            continue;
+        }
+        if !playing {
+            let _ = channels.cmd_tx.push(Command::SetPlaying(false));
+        }
+        render_frames_to_wav(
+            |buffer| {
+                engine.render_interleaved_f32(buffer, 2);
+                poll_offline_plugins(&mut engine, &mut channels, &mut mounted_claps, sample_rate)?;
+                if engine.output_latency_frames() as u64 != output_latency {
+                    return Err(ExportError::LatencyChanged);
+                }
+                Ok(())
+            },
+            &mut writer,
+            &mut buffer,
+            frames,
+            config.format,
+            &mut peak_amplitude,
+            &mut frames_written,
+            &mut skip_frames,
+        )?;
+    }
+
+    while channels.garbage_rx.pop().is_ok() {}
+    drop(engine);
+    while channels.clap_garbage_rx.pop().is_ok() {}
+    drop(mounted_claps);
+    writer.finalize()?;
+    validate_destination(project, path, options.project_path)?;
+    output.commit(options.overwrite)?;
+
+    Ok(ExportSummary {
+        frames_written,
+        duration_secs: (frames_written as f64) / f64::from(sample_rate),
+        peak_amplitude,
+    })
+}
+
+fn poll_offline_plugins(
+    engine: &mut AudioEngine,
+    channels: &mut EngineChannels,
+    plugins: &mut [(u64, LoadedClapPlugin)],
+    sample_rate: u32,
+) -> Result<(), ExportError> {
+    for (track_id, plugin) in plugins {
+        plugin.poll_main_thread();
+        if !plugin.take_restart_requested() {
+            continue;
+        }
+        let error = |source| ExportError::Clap {
+            track_id: *track_id,
+            plugin_id: plugin.plugin_id.clone(),
+            source,
+        };
+        let role = plugin.role;
+        channels
+            .clap_cmd_tx
+            .push(ClapTrackCommand::SetNode {
+                track_id: *track_id,
+                role,
+                node: None,
+            })
+            .map_err(|_| error(ClapHostError::TrackCapacityReached))?;
+        engine.render_interleaved_f32(&mut [], 2);
+        let ClapPluginGarbage::Node(retired) = channels.clap_garbage_rx.pop().map_err(|_| {
+            error(ClapHostError::Instance(
+                "restart node was not returned".to_owned(),
+            ))
+        })?;
+        if retired.instance_id() != plugin.instance_id() {
+            return Err(error(ClapHostError::Instance(
+                "unexpected node returned during restart".to_owned(),
+            )));
+        }
+        let plugin_id = plugin.plugin_id.clone();
+        plugin.deactivate_node(retired);
+        let node = plugin
+            .reactivate(sample_rate, MAX_BLOCK_FRAMES)
+            .map_err(|source| ExportError::Clap {
+                track_id: *track_id,
+                plugin_id: plugin_id.clone(),
+                source,
+            })?;
+        channels
+            .clap_cmd_tx
+            .push(ClapTrackCommand::SetNode {
+                track_id: *track_id,
+                role,
+                node: Some(node),
+            })
+            .map_err(|_| ExportError::Clap {
+                track_id: *track_id,
+                plugin_id,
+                source: ClapHostError::TrackCapacityReached,
+            })?;
+        engine.render_interleaved_f32(&mut [], 2);
+    }
+    Ok(())
+}
+
+fn validate_destination(
+    project: &Project,
+    path: &Path,
+    project_path: Option<&Path>,
+) -> Result<(), ExportError> {
+    let mut protected = project_path
+        .into_iter()
+        .chain(project.tracks.iter().flat_map(|track| {
+            track
+                .audio_clips
+                .iter()
+                .map(|clip| Path::new(&clip.file_path))
+                .chain(
+                    track
+                        .clap_instrument
+                        .iter()
+                        .chain(track.clap_effect.iter())
+                        .map(|plugin| Path::new(&plugin.bundle_path)),
+                )
+        }));
+    protected.try_for_each(|source| {
+        if paths_refer_to_same_file(path, source)? {
+            Err(ExportError::ProtectedDestination)
+        } else {
+            Ok(())
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_frames_to_wav(
+    mut render: impl FnMut(&mut [f32]) -> Result<(), ExportError>,
+    writer: &mut hound::WavWriter<impl std::io::Write + std::io::Seek>,
+    buffer: &mut [f32],
+    total_frames: u64,
+    format: WavFormat,
+    peak_amplitude: &mut f32,
+    frames_written: &mut u64,
+    skip_frames: &mut u64,
+) -> Result<(), ExportError> {
+    let mut remaining = total_frames;
+    while remaining > 0 {
+        let chunk = remaining.min(EXPORT_CHUNK_FRAMES as u64) as usize;
+        let slice = &mut buffer[..chunk * 2];
+        render(slice)?;
+
+        let skip = (*skip_frames).min(chunk as u64);
+        *skip_frames -= skip;
+        for &sample in &slice[skip as usize * 2..] {
+            let clean = if sample.is_finite() {
+                sample.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+            *peak_amplitude = peak_amplitude.max(clean.abs());
+            match format {
+                WavFormat::Pcm16 => {
+                    let quantized = (clean * f32::from(i16::MAX)).round() as i16;
+                    writer.write_sample(quantized)?;
+                }
+                WavFormat::Float32 => {
+                    writer.write_sample(clean)?;
+                }
+            }
+        }
+
+        *frames_written = frames_written.saturating_add(chunk as u64 - skip);
+        remaining -= chunk as u64;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use daw_core::TimeSignature;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_wav_path(tag: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        std::env::temp_dir().join(format!("over_daw_export_{tag}_{nanos}.wav"))
+    }
+
+    #[test]
+    fn source_media_cannot_be_replaced_even_through_a_hard_link() {
+        let source = temp_wav_path("protected_media");
+        let alias = temp_wav_path("protected_alias");
+        let original = b"source must stay intact";
+        std::fs::write(&source, original).unwrap();
+        std::fs::hard_link(&source, &alias).unwrap();
+        let mut project = Project::demo_4bar();
+        project
+            .add_audio_clip(
+                project.tracks[0].id,
+                "Recording",
+                source.to_string_lossy(),
+                0,
+                960,
+            )
+            .unwrap();
+        for path in [&source, &alias] {
+            assert!(matches!(
+                export_project_to_wav_with_options(
+                    &project,
+                    path,
+                    ExportConfig::default(),
+                    ExportOptions {
+                        overwrite: true,
+                        allow_missing_media: true,
+                        project_path: None,
+                    }
+                ),
+                Err(ExportError::ProtectedDestination)
+            ));
+        }
+        assert_eq!(std::fs::read(&source).unwrap(), original);
+        std::fs::remove_file(alias).unwrap();
+        std::fs::remove_file(source).unwrap();
+    }
+
+    #[test]
+    fn missing_media_requires_explicit_silence_permission() {
+        let source = temp_wav_path("missing_source");
+        let destination = temp_wav_path("missing_media_choice");
+        let mut project = Project::demo_4bar();
+        let track = &mut project.tracks[0];
+        track.clips.clear();
+        project
+            .add_audio_clip(
+                project.tracks[0].id,
+                "Missing",
+                source.to_string_lossy(),
+                0,
+                960,
+            )
+            .unwrap();
+        let config = ExportConfig {
+            sample_rate: 8_000,
+            range: ExportRange::FullSong,
+            tail_secs: 0.0,
+            ..ExportConfig::default()
+        };
+
+        assert!(matches!(
+            export_project_to_wav(&project, &destination, config),
+            Err(ExportError::MissingMedia(_))
+        ));
+        assert!(!destination.exists());
+        let summary = export_project_to_wav_with_options(
+            &project,
+            &destination,
+            config,
+            ExportOptions {
+                allow_missing_media: true,
+                ..ExportOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(summary.peak_amplitude, 0.0);
+        assert!(matches!(
+            export_project_to_wav(&project, &destination, config),
+            Err(ExportError::DestinationExists)
+        ));
+        std::fs::remove_file(destination).unwrap();
+    }
+
+    #[test]
+    fn export_range_matches_the_full_mix_during_a_note_that_started_earlier() {
+        let full = temp_wav_path("held_note_full");
+        let range = temp_wav_path("held_note_range");
+        let mut project = Project::demo_4bar();
+        project.transport.loop_region.start_tick = 3840;
+        project.transport.loop_region.end_tick = 7680;
+        let track = &mut project.tracks[0];
+        track.clips[0].notes.clear();
+        let track_id = track.id;
+        let clip_id = track.clips[0].id;
+        project
+            .add_note(track_id, clip_id, 60, 100, 0, 8000)
+            .unwrap();
+        let mut configuration = ExportConfig {
+            sample_rate: 8_000,
+            format: WavFormat::Float32,
+            tail_secs: 0.0,
+            range: ExportRange::FullSong,
+        };
+        export_project_to_wav(&project, &full, configuration).unwrap();
+        configuration.range = ExportRange::LoopRegion;
+        let summary = export_project_to_wav(&project, &range, configuration).unwrap();
+        let start =
+            tick_to_sample(3840, project.transport.bpm, configuration.sample_rate) as usize * 2;
+        let count = summary.frames_written as usize * 2;
+        let mut full_reader = hound::WavReader::open(&full).unwrap();
+        let expected: Vec<_> = full_reader
+            .samples::<f32>()
+            .skip(start)
+            .take(count)
+            .map(Result::unwrap)
+            .collect();
+        let actual: Vec<_> = hound::WavReader::open(&range)
+            .unwrap()
+            .into_samples::<f32>()
+            .map(Result::unwrap)
+            .collect();
+        assert!(summary.peak_amplitude > 0.01);
+        assert_eq!(actual, expected);
+        drop(full_reader);
+        std::fs::remove_file(full).unwrap();
+        std::fs::remove_file(range).unwrap();
+    }
+
+    #[test]
+    fn export_reports_unavailable_active_clap_before_opening_destination() {
+        let mut project = Project::demo_4bar();
+        let missing_plugin = temp_wav_path("missing_plugin").with_extension("clap");
+        let track = &mut project.tracks[0];
+        let track_id = track.id;
+        track.clap_instrument = Some(daw_core::ClapPluginConfig {
+            bundle_path: missing_plugin.to_string_lossy().into_owned(),
+            plugin_id: "org.overdaw.test.missing".to_owned(),
+            ..Default::default()
+        });
+        let destination = temp_wav_path("active_plugin_error");
+        let config = ExportConfig {
+            sample_rate: 8_000,
+            tail_secs: 0.0,
+            ..Default::default()
+        };
+
+        assert!(matches!(
+            export_project_to_wav(&project, &destination, config),
+            Err(ExportError::Clap { track_id: id, source: ClapHostError::EntryLoad(_), .. })
+                if id == track_id
+        ));
+        assert!(!destination.exists());
+
+        project.tracks[0].clap_instrument.as_mut().unwrap().bypassed = true;
+        let result = export_project_to_wav(&project, &destination, config).unwrap();
+        std::fs::remove_file(destination).unwrap();
+        assert!(result.peak_amplitude > 0.0);
+    }
+
+    #[test]
+    fn export_project_to_wav_writes_valid_pcm16_and_float32_files() {
+        let mut project = Project::demo_4bar();
+        // Keep test fast with a 1-bar loop export.
+        project.transport.loop_region =
+            daw_core::LoopRegion::bars(0, 1, TimeSignature::FOUR_FOUR, true);
+
+        // 1. 16-bit PCM export.
+        let pcm_path = temp_wav_path("pcm16");
+        let pcm_cfg = ExportConfig {
+            sample_rate: 44_100,
+            format: WavFormat::Pcm16,
+            range: ExportRange::LoopRegion,
+            tail_secs: 0.25,
+        };
+        let pcm_summary =
+            export_project_to_wav(&project, &pcm_path, pcm_cfg).expect("PCM16 export failed");
+        // 1 bar at 120 BPM @ 44.1 kHz = 88,200 frames + 0.25 s (11,025 frames) = 99,225 frames.
+        assert_eq!(pcm_summary.frames_written, 88_200 + 11_025);
+        assert!(pcm_summary.peak_amplitude > 0.05);
+
+        {
+            let mut reader = hound::WavReader::open(&pcm_path).expect("open PCM16 WAV");
+            let spec = reader.spec();
+            assert_eq!(spec.channels, 2);
+            assert_eq!(spec.sample_rate, 44_100);
+            assert_eq!(spec.bits_per_sample, 16);
+            assert_eq!(spec.sample_format, hound::SampleFormat::Int);
+            let samples: Vec<i16> = reader.samples::<i16>().map(|s| s.unwrap()).collect();
+            assert_eq!(samples.len() as u64, pcm_summary.frames_written * 2);
+            assert!(samples.iter().any(|&s| s.abs() > 500));
+        }
+        let _ = std::fs::remove_file(&pcm_path);
+
+        // 2. 32-bit Float export (FullSong = 4 bars at 48 kHz + 0.5 s tail).
+        let f32_path = temp_wav_path("float32");
+        let f32_cfg = ExportConfig {
+            sample_rate: 48_000,
+            format: WavFormat::Float32,
+            range: ExportRange::FullSong,
+            tail_secs: 0.5,
+        };
+        let f32_summary =
+            export_project_to_wav(&project, &f32_path, f32_cfg).expect("Float32 export failed");
+        assert_eq!(f32_summary.frames_written, 384_000 + 24_000);
+        assert!(f32_summary.peak_amplitude > 0.05);
+
+        {
+            let mut reader = hound::WavReader::open(&f32_path).expect("open Float32 WAV");
+            let spec = reader.spec();
+            assert_eq!(spec.channels, 2);
+            assert_eq!(spec.sample_rate, 48_000);
+            assert_eq!(spec.bits_per_sample, 32);
+            assert_eq!(spec.sample_format, hound::SampleFormat::Float);
+            let samples: Vec<f32> = reader.samples::<f32>().map(|s| s.unwrap()).collect();
+            assert_eq!(samples.len() as u64, f32_summary.frames_written * 2);
+            assert!(samples.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+            assert!(samples.iter().any(|&s| s.abs() > 0.05));
+        }
+        let _ = std::fs::remove_file(&f32_path);
+    }
+
+    #[test]
+    fn export_project_to_wav_renders_project_containing_only_audio_clip() {
+        let src_path = temp_wav_path("source_tone");
+        let export_path = temp_wav_path("audio_clip_bounce");
+        {
+            let spec = hound::WavSpec {
+                channels: 2,
+                sample_rate: 44_100,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            };
+            let mut writer = hound::WavWriter::create(&src_path, spec).unwrap();
+            for i in 0..44_100_usize {
+                let s = ((i as f32) * 440.0 * core::f32::consts::TAU / 44_100.0).sin() * 0.6;
+                let sample = (s * f32::from(i16::MAX)).round() as i16;
+                writer.write_sample(sample).unwrap();
+                writer.write_sample(sample).unwrap();
+            }
+            writer.finalize().unwrap();
+        }
+
+        let mut project = Project::demo_4bar();
+        project.tracks[0].clips.clear(); // No MIDI notes at all!
+        let t1 = project.tracks[0].id;
+        project
+            .add_audio_clip(
+                t1,
+                "Tone",
+                src_path.to_string_lossy().into_owned(),
+                0,
+                1_920,
+            )
+            .unwrap();
+
+        let cfg = ExportConfig {
+            sample_rate: 48_000,
+            format: WavFormat::Float32,
+            range: ExportRange::FullSong,
+            tail_secs: 0.1,
+        };
+        let summary = export_project_to_wav(&project, &export_path, cfg).unwrap();
+        // 1,920 ticks (2 beats @ 120 BPM) = 1.0 s (48,000) + 0.1 s tail (4,800) = 52,800 frames.
+        assert_eq!(summary.frames_written, 48_000 + 4_800);
+        assert!(summary.peak_amplitude > 0.1);
+
+        let mut reader = hound::WavReader::open(&export_path).unwrap();
+        let samples: Vec<f32> = reader.samples::<f32>().map(|s| s.unwrap()).collect();
+        assert_eq!(samples.len() as u64, summary.frames_written * 2);
+        assert!(samples.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+        assert!(samples.iter().any(|&s| s.abs() > 0.1));
+
+        let _ = std::fs::remove_file(&src_path);
+        let _ = std::fs::remove_file(&export_path);
+    }
+}

@@ -1,0 +1,1481 @@
+//! Core musical project data structures.
+
+use std::collections::HashSet;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use crate::command::{NoteEvent, NoteEventKind, SequenceData};
+use crate::midi::ImportedMidi;
+use crate::time::{DEFAULT_BPM, LoopRegion, PPQ, TimeSignature, clamp_bpm};
+
+/// Maximum number of pre-allocated instrument tracks supported by the audio mixer.
+pub const MAX_TRACKS: usize = 16;
+
+/// Oscillator waveform shapes supported by the built-in synth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Waveform {
+    Sine,
+    #[default]
+    Saw,
+    Square,
+}
+
+impl Waveform {
+    /// Human-readable label for UI controls.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Sine => "Sine",
+            Self::Saw => "Saw",
+            Self::Square => "Square",
+        }
+    }
+}
+
+/// ADSR amplitude envelope parameters in seconds / normalized sustain.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct AdsrParams {
+    pub attack_secs: f32,
+    pub decay_secs: f32,
+    pub sustain_level: f32,
+    pub release_secs: f32,
+}
+
+impl Default for AdsrParams {
+    fn default() -> Self {
+        Self {
+            attack_secs: 0.008,
+            decay_secs: 0.16,
+            sustain_level: 0.65,
+            release_secs: 0.18,
+        }
+    }
+}
+
+impl AdsrParams {
+    /// Clamps envelope parameters to click-free, finite ranges.
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        let clamp_time = |v: f32, min: f32| {
+            if v.is_finite() {
+                v.clamp(min, 5.0)
+            } else {
+                min
+            }
+        };
+        let sustain = if self.sustain_level.is_finite() {
+            self.sustain_level.clamp(0.0, 1.0)
+        } else {
+            0.65
+        };
+        Self {
+            attack_secs: clamp_time(self.attack_secs, 0.002),
+            decay_secs: clamp_time(self.decay_secs, 0.002),
+            sustain_level: sustain,
+            release_secs: clamp_time(self.release_secs, 0.005),
+        }
+    }
+}
+
+/// Synth instrument patch configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SynthPatch {
+    pub waveform: Waveform,
+    pub adsr: AdsrParams,
+    pub gain: f32,
+}
+
+impl Default for SynthPatch {
+    fn default() -> Self {
+        Self {
+            waveform: Waveform::Saw,
+            adsr: AdsrParams::default(),
+            gain: 0.25,
+        }
+    }
+}
+
+/// Per-track 12 dB/oct low-pass filter settings.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct FilterParams {
+    pub enabled: bool,
+    pub cutoff_hz: f32,
+    pub resonance: f32,
+}
+
+impl Default for FilterParams {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            cutoff_hz: 8_000.0,
+            resonance: 0.15,
+        }
+    }
+}
+
+impl FilterParams {
+    /// Clamps cutoff and resonance to stable finite audio ranges.
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        let cutoff_hz = if self.cutoff_hz.is_finite() {
+            self.cutoff_hz.clamp(20.0, 20_000.0)
+        } else {
+            8_000.0
+        };
+        let resonance = if self.resonance.is_finite() {
+            self.resonance.clamp(0.0, 0.95)
+        } else {
+            0.15
+        };
+        Self {
+            enabled: self.enabled,
+            cutoff_hz,
+            resonance,
+        }
+    }
+}
+
+/// Master bus stereo delay effect settings.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct MasterDelayParams {
+    pub enabled: bool,
+    pub time_ms: f32,
+    pub feedback: f32,
+    pub mix: f32,
+}
+
+impl Default for MasterDelayParams {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            time_ms: 375.0,
+            feedback: 0.35,
+            mix: 0.25,
+        }
+    }
+}
+
+impl MasterDelayParams {
+    /// Clamps delay time, feedback, and wet mix to stable finite ranges.
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        let time_ms = if self.time_ms.is_finite() {
+            self.time_ms.clamp(10.0, 1_500.0)
+        } else {
+            375.0
+        };
+        let feedback = if self.feedback.is_finite() {
+            self.feedback.clamp(0.0, 0.9)
+        } else {
+            0.35
+        };
+        let mix = if self.mix.is_finite() {
+            self.mix.clamp(0.0, 1.0)
+        } else {
+            0.25
+        };
+        Self {
+            enabled: self.enabled,
+            time_ms,
+            feedback,
+            mix,
+        }
+    }
+}
+
+/// A single MIDI note event in PPQ tick space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MidiNote {
+    pub id: u64,
+    pub pitch: u8,
+    pub velocity: u8,
+    pub start_tick: u64,
+    pub duration_ticks: u64,
+}
+
+impl MidiNote {
+    /// End tick of the note (`start_tick + duration_ticks`).
+    #[must_use]
+    pub const fn end_tick(self) -> u64 {
+        self.start_tick.saturating_add(self.duration_ticks)
+    }
+}
+
+/// A MIDI clip placed on a track timeline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Clip {
+    pub id: u64,
+    pub name: String,
+    pub start_tick: u64,
+    pub length_ticks: u64,
+    pub notes: Vec<MidiNote>,
+}
+
+const fn default_audio_clip_gain() -> f32 {
+    1.0
+}
+
+fn sanitize_audio_clip_gain(gain: f32) -> f32 {
+    if gain.is_finite() {
+        gain.clamp(0.0, 2.0)
+    } else {
+        default_audio_clip_gain()
+    }
+}
+
+fn sanitize_offset_secs(offset_secs: f64) -> f64 {
+    if offset_secs.is_finite() && offset_secs >= 0.0 {
+        offset_secs
+    } else {
+        0.0
+    }
+}
+
+/// An audio sample clip placed on a track timeline, referencing an audio file on disk.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioClip {
+    pub id: u64,
+    pub name: String,
+    pub file_path: String,
+    pub start_tick: u64,
+    pub length_ticks: u64,
+    #[serde(default)]
+    pub offset_secs: f64,
+    #[serde(default = "default_audio_clip_gain")]
+    pub gain: f32,
+}
+
+/// Serializable reference and saved binary state for a CLAP plugin mounted on a track.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ClapPluginConfig {
+    /// Path to the `.clap` dynamic library / bundle.
+    pub bundle_path: String,
+    /// Unique CLAP plugin identifier (e.g. `"com.u-he.diva"`).
+    pub plugin_id: String,
+    /// Display name cached for UI when offline or before rescanning.
+    #[serde(default)]
+    pub plugin_name: String,
+    /// Bypass flag for this mounted plugin.
+    #[serde(default)]
+    pub bypassed: bool,
+    /// Opaque CLAP `state` extension binary preset blob.
+    #[serde(default)]
+    pub state_blob: Vec<u8>,
+}
+
+impl ClapPluginConfig {
+    /// Returns `true` when both the bundle path and plugin ID are non-empty.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        !self.bundle_path.trim().is_empty() && !self.plugin_id.trim().is_empty()
+    }
+}
+
+/// A single instrument/MIDI + audio clip track in a project.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Track {
+    pub id: u64,
+    pub name: String,
+    pub volume: f32,
+    pub pan: f32,
+    pub muted: bool,
+    pub solo: bool,
+    pub patch: SynthPatch,
+    #[serde(default)]
+    pub filter: FilterParams,
+    pub clips: Vec<Clip>,
+    #[serde(default)]
+    pub audio_clips: Vec<AudioClip>,
+    #[serde(default)]
+    pub clap_instrument: Option<ClapPluginConfig>,
+    #[serde(default)]
+    pub clap_effect: Option<ClapPluginConfig>,
+}
+
+/// Transport state persisted with the project and mirrored in the UI.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TransportState {
+    pub playing: bool,
+    pub bpm: f64,
+    pub loop_region: LoopRegion,
+    pub time_signature: TimeSignature,
+    pub playhead_tick: u64,
+}
+
+impl Default for TransportState {
+    fn default() -> Self {
+        Self {
+            playing: false,
+            bpm: DEFAULT_BPM,
+            loop_region: LoopRegion::default(),
+            time_signature: TimeSignature::FOUR_FOUR,
+            playhead_tick: 0,
+        }
+    }
+}
+
+/// Top-level DAW project document.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Project {
+    pub name: String,
+    pub transport: TransportState,
+    pub tracks: Vec<Track>,
+    #[serde(default = "default_next_id")]
+    pub next_id: u64,
+    #[serde(default = "default_master_volume")]
+    pub master_volume: f32,
+    #[serde(default)]
+    pub master_delay: MasterDelayParams,
+}
+
+const fn default_next_id() -> u64 {
+    1
+}
+
+const fn default_master_volume() -> f32 {
+    0.8
+}
+
+impl Default for Project {
+    fn default() -> Self {
+        Self::demo_4bar()
+    }
+}
+
+impl Project {
+    /// Ensures `next_id` is strictly greater than every existing track, clip, audio clip,
+    /// and note ID (`>= 1`).
+    pub fn ensure_valid_next_id(&mut self) {
+        let mut max_id = 0_u64;
+        for track in &self.tracks {
+            max_id = max_id.max(track.id);
+            for clip in &track.clips {
+                max_id = max_id.max(clip.id);
+                for note in &clip.notes {
+                    max_id = max_id.max(note.id);
+                }
+            }
+            for audio_clip in &track.audio_clips {
+                max_id = max_id.max(audio_clip.id);
+            }
+        }
+        self.next_id = self.next_id.max(max_id.saturating_add(1)).max(1);
+    }
+
+    /// Sanitizes deserialized or imported project values into safe finite ranges, guarantees
+    /// at least one track exists, and repairs any zero (`id == 0`) or duplicate entity IDs.
+    #[must_use]
+    pub fn sanitized(mut self) -> Self {
+        self.tracks.truncate(MAX_TRACKS);
+        if self.tracks.is_empty() {
+            self.tracks.push(Track {
+                id: 1,
+                name: "Track 1".to_owned(),
+                volume: 0.8,
+                pan: 0.0,
+                muted: false,
+                solo: false,
+                patch: SynthPatch::default(),
+                filter: FilterParams::default(),
+                clips: Vec::new(),
+                audio_clips: Vec::new(),
+                clap_instrument: None,
+                clap_effect: None,
+            });
+        }
+
+        self.transport.playing = false;
+        self.transport.bpm = clamp_bpm(self.transport.bpm);
+        self.transport.time_signature.numerator = self.transport.time_signature.numerator.max(1);
+        self.transport.time_signature.denominator =
+            self.transport.time_signature.denominator.max(1);
+        if self.transport.loop_region.end_tick <= self.transport.loop_region.start_tick {
+            self.transport.loop_region.end_tick = self
+                .transport
+                .loop_region
+                .start_tick
+                .saturating_add(self.transport.time_signature.ticks_per_bar());
+        }
+        self.master_volume = if self.master_volume.is_finite() {
+            self.master_volume.clamp(0.0, 1.5)
+        } else {
+            default_master_volume()
+        };
+        self.master_delay = self.master_delay.sanitized();
+
+        let mut max_id = 0_u64;
+        for track in &self.tracks {
+            max_id = max_id.max(track.id);
+            for clip in &track.clips {
+                max_id = max_id.max(clip.id);
+                for note in &clip.notes {
+                    max_id = max_id.max(note.id);
+                }
+            }
+            for audio_clip in &track.audio_clips {
+                max_id = max_id.max(audio_clip.id);
+            }
+        }
+        let mut next_fresh = max_id.saturating_add(1).max(1);
+        let mut seen_ids = HashSet::new();
+
+        for track in &mut self.tracks {
+            repair_unique_id(&mut track.id, &mut seen_ids, &mut next_fresh);
+            track.volume = if track.volume.is_finite() {
+                track.volume.clamp(0.0, 1.5)
+            } else {
+                0.8
+            };
+            track.pan = if track.pan.is_finite() {
+                track.pan.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+            track.patch.adsr = track.patch.adsr.sanitized();
+            track.patch.gain = if track.patch.gain.is_finite() {
+                track.patch.gain.clamp(0.0, 1.0)
+            } else {
+                0.25
+            };
+            track.filter = track.filter.sanitized();
+            for clip in &mut track.clips {
+                repair_unique_id(&mut clip.id, &mut seen_ids, &mut next_fresh);
+                clip.length_ticks = clip.length_ticks.max(1);
+                for note in &mut clip.notes {
+                    repair_unique_id(&mut note.id, &mut seen_ids, &mut next_fresh);
+                    note.pitch = note.pitch.min(127);
+                    note.velocity = note.velocity.clamp(1, 127);
+                    note.duration_ticks = note.duration_ticks.max(1);
+                }
+            }
+            for audio_clip in &mut track.audio_clips {
+                repair_unique_id(&mut audio_clip.id, &mut seen_ids, &mut next_fresh);
+                audio_clip.length_ticks = audio_clip.length_ticks.max(1);
+                audio_clip.offset_secs = sanitize_offset_secs(audio_clip.offset_secs);
+                audio_clip.gain = sanitize_audio_clip_gain(audio_clip.gain);
+            }
+            if track
+                .clap_instrument
+                .as_ref()
+                .is_some_and(|c| !c.is_valid())
+            {
+                track.clap_instrument = None;
+            }
+            if track.clap_effect.as_ref().is_some_and(|c| !c.is_valid()) {
+                track.clap_effect = None;
+            }
+        }
+
+        self.ensure_valid_next_id();
+        self
+    }
+
+    /// Serializes this project to pretty-printed JSON.
+    pub fn to_json_pretty(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
+    }
+
+    /// Parses a project from JSON and sanitizes all fields, IDs, and playback state.
+    pub fn from_json(json: &str) -> Result<Self, serde_json::Error> {
+        let parsed: Self = serde_json::from_str(json)?;
+        Ok(parsed.sanitized())
+    }
+
+    /// Writes pretty-printed JSON to `path`.
+    pub fn save_to_file(&self, path: &Path) -> std::io::Result<()> {
+        self.save_to_file_with_overwrite(path, true)
+    }
+
+    /// Publishes a complete project file, optionally requiring a new destination.
+    pub fn save_to_file_with_overwrite(&self, path: &Path, overwrite: bool) -> std::io::Result<()> {
+        let json = self
+            .to_json_pretty()
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        crate::file_io::write_atomically(path, json.as_bytes(), overwrite)
+    }
+
+    /// Reads and sanitizes a saved project file from `path`.
+    pub fn load_from_file(path: &Path) -> std::io::Result<Self> {
+        let json = std::fs::read_to_string(path)?;
+        Self::from_json(&json).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    }
+
+    /// Allocates a globally unique positive identifier within this project.
+    pub fn allocate_id(&mut self) -> u64 {
+        let id = self.next_id.max(1);
+        self.next_id = id.saturating_add(1);
+        id
+    }
+
+    /// Builds a ready-to-play 4-bar demo project (15,360 ticks at 960 PPQ).
+    #[must_use]
+    pub fn demo_4bar() -> Self {
+        let sig = TimeSignature::FOUR_FOUR;
+        let bar_ticks = sig.ticks_per_bar();
+        let beat = u64::from(PPQ);
+        let eighth = beat / 2;
+        let total_ticks = 4 * bar_ticks;
+
+        // Four-bar progression: Cm -> Ab -> Eb -> G (bass + warm pad + arp pulse).
+        let bar_roots_and_triads: [(u8, [u8; 3]); 4] = [
+            (48, [60, 63, 67]), // C3 bass, C4-Eb4-G4
+            (44, [56, 60, 63]), // Ab2 bass, Ab3-C4-Eb4
+            (51, [58, 63, 67]), // Eb3 bass, Bb3-Eb4-G4
+            (43, [55, 59, 62]), // G2 bass, G3-B3-D4
+        ];
+
+        let mut next_id = 1_u64;
+        let mut alloc = || {
+            let id = next_id;
+            next_id += 1;
+            id
+        };
+
+        let track_id = alloc();
+        let clip_id = alloc();
+        let mut notes = Vec::new();
+
+        for (bar_idx, (bass, triad)) in bar_roots_and_triads.iter().enumerate() {
+            let bar_start = (bar_idx as u64) * bar_ticks;
+
+            // Root bass pulse on beats 1 and 3.
+            notes.push(MidiNote {
+                id: alloc(),
+                pitch: *bass,
+                velocity: 108,
+                start_tick: bar_start,
+                duration_ticks: beat * 2 - 40,
+            });
+
+            notes.push(MidiNote {
+                id: alloc(),
+                pitch: *bass,
+                velocity: 96,
+                start_tick: bar_start + beat * 2,
+                duration_ticks: beat * 2 - 40,
+            });
+
+            // Arpeggiated 8th-note chord figure across all 8 eighth-notes of each bar.
+            // Note the final note in bar 4 ends exactly on `total_ticks` to exercise
+            // sample-accurate loop-end NoteOff handling.
+            for step in 0..8_u64 {
+                let pitch = match step % 4 {
+                    0 => triad[0],
+                    1 => triad[1],
+                    2 => triad[2],
+                    _ => triad[1] + 12,
+                };
+                let start_tick = bar_start + step * eighth;
+                let duration_ticks = if bar_idx == 3 && step == 7 {
+                    total_ticks - start_tick
+                } else {
+                    eighth - 60
+                };
+                notes.push(MidiNote {
+                    id: alloc(),
+                    pitch,
+                    velocity: if step % 2 == 0 { 92 } else { 76 },
+                    start_tick,
+                    duration_ticks,
+                });
+            }
+        }
+
+        let clip = Clip {
+            id: clip_id,
+            name: "4-Bar Synth Groove".to_owned(),
+            start_tick: 0,
+            length_ticks: total_ticks,
+            notes,
+        };
+
+        let track = Track {
+            id: track_id,
+            name: "Lead Synth".to_owned(),
+            volume: 0.8,
+            pan: 0.0,
+            muted: false,
+            solo: false,
+            patch: SynthPatch::default(),
+            filter: FilterParams::default(),
+            clips: vec![clip],
+            audio_clips: Vec::new(),
+            clap_instrument: None,
+            clap_effect: None,
+        };
+
+        Self {
+            name: "OverDAW Starter".to_owned(),
+            transport: TransportState {
+                playing: false,
+                bpm: DEFAULT_BPM,
+                loop_region: LoopRegion::bars(0, 4, sig, true),
+                time_signature: sig,
+                playhead_tick: 0,
+            },
+            tracks: vec![track],
+            next_id,
+            master_volume: default_master_volume(),
+            master_delay: MasterDelayParams::default(),
+        }
+    }
+
+    /// Looks up a track by ID.
+    #[must_use]
+    pub fn track(&self, track_id: u64) -> Option<&Track> {
+        self.tracks.iter().find(|t| t.id == track_id)
+    }
+
+    /// Looks up a mutable track by ID.
+    pub fn track_mut(&mut self, track_id: u64) -> Option<&mut Track> {
+        self.tracks.iter_mut().find(|t| t.id == track_id)
+    }
+
+    /// Looks up a clip by `(track_id, clip_id)`.
+    #[must_use]
+    pub fn clip(&self, track_id: u64, clip_id: u64) -> Option<&Clip> {
+        self.track(track_id)?.clips.iter().find(|c| c.id == clip_id)
+    }
+
+    /// Looks up a mutable clip by `(track_id, clip_id)`.
+    pub fn clip_mut(&mut self, track_id: u64, clip_id: u64) -> Option<&mut Clip> {
+        self.track_mut(track_id)?
+            .clips
+            .iter_mut()
+            .find(|c| c.id == clip_id)
+    }
+
+    /// Appends a new instrument track and returns its unique ID.
+    pub fn add_track(&mut self, name: impl Into<String>) -> u64 {
+        let id = self.allocate_id();
+        self.tracks.push(Track {
+            id,
+            name: name.into(),
+            volume: 0.8,
+            pan: 0.0,
+            muted: false,
+            solo: false,
+            patch: SynthPatch::default(),
+            filter: FilterParams::default(),
+            clips: Vec::new(),
+            audio_clips: Vec::new(),
+            clap_instrument: None,
+            clap_effect: None,
+        });
+        id
+    }
+
+    /// Renames `track_id` to a non-empty trimmed name. Returns `true` if changed.
+    pub fn rename_track(&mut self, track_id: u64, name: impl Into<String>) -> bool {
+        let candidate = name.into();
+        let trimmed = candidate.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let Some(track) = self.track_mut(track_id) else {
+            return false;
+        };
+        if track.name == trimmed {
+            return false;
+        }
+        track.name = trimmed.to_owned();
+        true
+    }
+
+    /// Deletes `track_id`, refusing if `self.tracks.len() <= 1`. Returns `true` if removed.
+    pub fn delete_track(&mut self, track_id: u64) -> bool {
+        if self.tracks.len() <= 1 {
+            return false;
+        }
+        let Some(pos) = self.tracks.iter().position(|t| t.id == track_id) else {
+            return false;
+        };
+        self.tracks.remove(pos);
+        true
+    }
+
+    /// Imports parsed Standard MIDI tracks into the project up to `MAX_TRACKS`.
+    ///
+    /// Returns the IDs of the newly created tracks.
+    pub fn import_midi(&mut self, imported: ImportedMidi) -> Vec<u64> {
+        let has_existing_notes = self
+            .tracks
+            .iter()
+            .flat_map(|t| t.clips.iter())
+            .any(|c| !c.notes.is_empty());
+        if !has_existing_notes && let Some(bpm) = imported.bpm {
+            self.transport.bpm = clamp_bpm(bpm);
+        }
+
+        let bar_ticks = self.transport.time_signature.ticks_per_bar().max(1);
+        let mut created_tracks = Vec::new();
+
+        for imp_track in imported.tracks {
+            if self.tracks.len() >= MAX_TRACKS {
+                break;
+            }
+            let tid = self.add_track(imp_track.name);
+            let bars = imp_track.length_ticks.div_ceil(bar_ticks).max(1);
+            let clip_len = bars * bar_ticks;
+            if let Some(cid) = self.add_clip(tid, "MIDI Import", 0, clip_len) {
+                for note in imp_track.notes {
+                    let _ = self.add_note(
+                        tid,
+                        cid,
+                        note.pitch,
+                        note.velocity,
+                        note.start_tick,
+                        note.duration_ticks,
+                    );
+                }
+            }
+            created_tracks.push(tid);
+        }
+
+        created_tracks
+    }
+
+    /// Adds a MIDI clip to `track_id` at `[start_tick, start_tick + length_ticks)` and returns its ID.
+    pub fn add_clip(
+        &mut self,
+        track_id: u64,
+        name: impl Into<String>,
+        start_tick: u64,
+        length_ticks: u64,
+    ) -> Option<u64> {
+        let clip_id = self.allocate_id();
+        let track = self.track_mut(track_id)?;
+        track.clips.push(Clip {
+            id: clip_id,
+            name: name.into(),
+            start_tick,
+            length_ticks: length_ticks.max(1),
+            notes: Vec::new(),
+        });
+        Some(clip_id)
+    }
+
+    /// Moves a clip's timeline start tick. Returns `true` if the value changed.
+    pub fn move_clip(&mut self, track_id: u64, clip_id: u64, start_tick: u64) -> bool {
+        let Some(clip) = self.clip_mut(track_id, clip_id) else {
+            return false;
+        };
+        if clip.start_tick == start_tick {
+            return false;
+        }
+        clip.start_tick = start_tick;
+        true
+    }
+
+    /// Resizes a clip's length in ticks (clamped `>= 1`). Returns `true` if changed.
+    pub fn resize_clip(&mut self, track_id: u64, clip_id: u64, length_ticks: u64) -> bool {
+        let clamped = length_ticks.max(1);
+        let Some(clip) = self.clip_mut(track_id, clip_id) else {
+            return false;
+        };
+        if clip.length_ticks == clamped {
+            return false;
+        }
+        clip.length_ticks = clamped;
+        true
+    }
+
+    /// Deletes a clip by ID from `track_id`. Returns `true` if a clip was removed.
+    pub fn delete_clip(&mut self, track_id: u64, clip_id: u64) -> bool {
+        let Some(track) = self.track_mut(track_id) else {
+            return false;
+        };
+        let before = track.clips.len();
+        track.clips.retain(|c| c.id != clip_id);
+        track.clips.len() != before
+    }
+
+    /// Looks up an audio clip by `(track_id, clip_id)`.
+    #[must_use]
+    pub fn audio_clip(&self, track_id: u64, clip_id: u64) -> Option<&AudioClip> {
+        self.track(track_id)?
+            .audio_clips
+            .iter()
+            .find(|c| c.id == clip_id)
+    }
+
+    /// Looks up a mutable audio clip by `(track_id, clip_id)`.
+    pub fn audio_clip_mut(&mut self, track_id: u64, clip_id: u64) -> Option<&mut AudioClip> {
+        self.track_mut(track_id)?
+            .audio_clips
+            .iter_mut()
+            .find(|c| c.id == clip_id)
+    }
+
+    /// Appends an audio clip to `track_id` and returns its unique clip ID.
+    pub fn add_audio_clip(
+        &mut self,
+        track_id: u64,
+        name: impl Into<String>,
+        file_path: impl Into<String>,
+        start_tick: u64,
+        length_ticks: u64,
+    ) -> Option<u64> {
+        let clip_id = self.allocate_id();
+        let track = self.track_mut(track_id)?;
+        track.audio_clips.push(AudioClip {
+            id: clip_id,
+            name: name.into(),
+            file_path: file_path.into(),
+            start_tick,
+            length_ticks: length_ticks.max(1),
+            offset_secs: 0.0,
+            gain: default_audio_clip_gain(),
+        });
+        Some(clip_id)
+    }
+
+    /// Moves an audio clip to a new start tick position. Returns `true` if changed.
+    pub fn move_audio_clip(&mut self, track_id: u64, clip_id: u64, start_tick: u64) -> bool {
+        let Some(clip) = self.audio_clip_mut(track_id, clip_id) else {
+            return false;
+        };
+        if clip.start_tick == start_tick {
+            return false;
+        }
+        clip.start_tick = start_tick;
+        true
+    }
+
+    /// Resizes an audio clip's timeline duration in ticks (clamped `>= 1`). Returns `true` if changed.
+    pub fn resize_audio_clip(&mut self, track_id: u64, clip_id: u64, length_ticks: u64) -> bool {
+        let clamped = length_ticks.max(1);
+        let Some(clip) = self.audio_clip_mut(track_id, clip_id) else {
+            return false;
+        };
+        if clip.length_ticks == clamped {
+            return false;
+        }
+        clip.length_ticks = clamped;
+        true
+    }
+
+    /// Updates an audio clip's linear gain (`0.0..=2.0`). Returns `true` if changed.
+    pub fn set_audio_clip_gain(&mut self, track_id: u64, clip_id: u64, gain: f32) -> bool {
+        let clamped = sanitize_audio_clip_gain(gain);
+        let Some(clip) = self.audio_clip_mut(track_id, clip_id) else {
+            return false;
+        };
+        if (clip.gain - clamped).abs() <= 1e-6 {
+            return false;
+        }
+        clip.gain = clamped;
+        true
+    }
+
+    /// Deletes an audio clip by ID from `track_id`. Returns `true` if removed.
+    pub fn delete_audio_clip(&mut self, track_id: u64, clip_id: u64) -> bool {
+        let Some(track) = self.track_mut(track_id) else {
+            return false;
+        };
+        let before = track.audio_clips.len();
+        track.audio_clips.retain(|c| c.id != clip_id);
+        track.audio_clips.len() != before
+    }
+
+    /// Adds a sanitized MIDI note into `(track_id, clip_id)` and returns its unique note ID.
+    pub fn add_note(
+        &mut self,
+        track_id: u64,
+        clip_id: u64,
+        pitch: u8,
+        velocity: u8,
+        start_tick: u64,
+        duration_ticks: u64,
+    ) -> Option<u64> {
+        let note_id = self.allocate_id();
+        let clip = self.clip_mut(track_id, clip_id)?;
+        clip.notes.push(MidiNote {
+            id: note_id,
+            pitch: pitch.min(127),
+            velocity: velocity.clamp(1, 127),
+            start_tick,
+            duration_ticks: duration_ticks.max(1),
+        });
+        Some(note_id)
+    }
+
+    /// Moves a note to `(start_tick, pitch)` (`pitch` clamped to `0..=127`). Returns `true` if changed.
+    pub fn move_note(
+        &mut self,
+        track_id: u64,
+        clip_id: u64,
+        note_id: u64,
+        start_tick: u64,
+        pitch: u8,
+    ) -> bool {
+        let pitch = pitch.min(127);
+        let Some(clip) = self.clip_mut(track_id, clip_id) else {
+            return false;
+        };
+        let Some(note) = clip.notes.iter_mut().find(|n| n.id == note_id) else {
+            return false;
+        };
+        if note.start_tick == start_tick && note.pitch == pitch {
+            return false;
+        }
+        note.start_tick = start_tick;
+        note.pitch = pitch;
+        true
+    }
+
+    /// Resizes a note's `duration_ticks` (clamped `>= 1`). Returns `true` if changed.
+    pub fn resize_note(
+        &mut self,
+        track_id: u64,
+        clip_id: u64,
+        note_id: u64,
+        duration_ticks: u64,
+    ) -> bool {
+        let duration_ticks = duration_ticks.max(1);
+        let Some(clip) = self.clip_mut(track_id, clip_id) else {
+            return false;
+        };
+        let Some(note) = clip.notes.iter_mut().find(|n| n.id == note_id) else {
+            return false;
+        };
+        if note.duration_ticks == duration_ticks {
+            return false;
+        }
+        note.duration_ticks = duration_ticks;
+        true
+    }
+
+    /// Sets a note's velocity (`1..=127`). Returns `true` if changed.
+    pub fn set_note_velocity(
+        &mut self,
+        track_id: u64,
+        clip_id: u64,
+        note_id: u64,
+        velocity: u8,
+    ) -> bool {
+        let velocity = velocity.clamp(1, 127);
+        let Some(clip) = self.clip_mut(track_id, clip_id) else {
+            return false;
+        };
+        let Some(note) = clip.notes.iter_mut().find(|n| n.id == note_id) else {
+            return false;
+        };
+        if note.velocity == velocity {
+            return false;
+        }
+        note.velocity = velocity;
+        true
+    }
+
+    /// Deletes all notes in `note_ids` from `(track_id, clip_id)`. Returns count removed.
+    pub fn delete_notes(&mut self, track_id: u64, clip_id: u64, note_ids: &[u64]) -> usize {
+        if note_ids.is_empty() {
+            return 0;
+        }
+        let Some(clip) = self.clip_mut(track_id, clip_id) else {
+            return 0;
+        };
+        let before = clip.notes.len();
+        clip.notes.retain(|n| !note_ids.contains(&n.id));
+        before - clip.notes.len()
+    }
+
+    /// Transposes every note in `(track_id, clip_id)` by `semitones` (clamped to `0..=127`).
+    pub fn transpose_clip(&mut self, track_id: u64, clip_id: u64, semitones: i8) -> bool {
+        if semitones == 0 {
+            return false;
+        }
+        let Some(clip) = self.clip_mut(track_id, clip_id) else {
+            return false;
+        };
+        let shift = i16::from(semitones);
+        let mut changed = false;
+        for note in &mut clip.notes {
+            let next_pitch = (i16::from(note.pitch) + shift).clamp(0, 127) as u8;
+            if next_pitch != note.pitch {
+                note.pitch = next_pitch;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Removes all notes inside `(track_id, clip_id)`. Returns `true` if the clip was non-empty.
+    pub fn clear_clip(&mut self, track_id: u64, clip_id: u64) -> bool {
+        let Some(clip) = self.clip_mut(track_id, clip_id) else {
+            return false;
+        };
+        if clip.notes.is_empty() {
+            return false;
+        }
+        clip.notes.clear();
+        true
+    }
+
+    /// Flattens all project track clips into a sorted immutable [`SequenceData`] snapshot.
+    ///
+    /// Includes events from all tracks regardless of `muted` or `solo` flags because the
+    /// real-time audio mixer gates tracks click-free without rebuilding sequences.
+    /// Notes starting at or beyond `clip.length_ticks` (or inside zero-length clips) are skipped,
+    /// and note end ticks are clamped to `clip.start_tick + clip.length_ticks`.
+    #[must_use]
+    pub fn compile_sequence(&self) -> SequenceData {
+        let mut events = Vec::new();
+
+        for track in &self.tracks {
+            for clip in &track.clips {
+                if clip.length_ticks == 0 {
+                    continue;
+                }
+                let clip_end = clip.start_tick.saturating_add(clip.length_ticks);
+                for note in &clip.notes {
+                    if note.start_tick >= clip.length_ticks {
+                        continue;
+                    }
+                    let start = clip.start_tick.saturating_add(note.start_tick);
+                    let raw_end = start.saturating_add(note.duration_ticks.max(1));
+                    let end = raw_end.min(clip_end);
+                    if end <= start {
+                        continue;
+                    }
+                    let velocity = note.velocity.clamp(1, 127);
+                    let pitch = note.pitch.min(127);
+
+                    events.push(NoteEvent {
+                        tick: start,
+                        kind: NoteEventKind::NoteOn,
+                        track_id: track.id,
+                        note_id: note.id,
+                        pitch,
+                        velocity,
+                    });
+                    events.push(NoteEvent {
+                        tick: end,
+                        kind: NoteEventKind::NoteOff,
+                        track_id: track.id,
+                        note_id: note.id,
+                        pitch,
+                        velocity: 0,
+                    });
+                }
+            }
+        }
+
+        events.sort_by_key(|ev| {
+            (
+                ev.tick,
+                ev.kind.sort_order(),
+                ev.track_id,
+                ev.pitch,
+                ev.note_id,
+            )
+        });
+
+        SequenceData { events }
+    }
+}
+
+fn repair_unique_id(id: &mut u64, seen_ids: &mut HashSet<u64>, next_fresh: &mut u64) {
+    if *id == 0 || !seen_ids.insert(*id) {
+        let assigned = *next_fresh;
+        *next_fresh = next_fresh.saturating_add(1);
+        *id = assigned;
+        seen_ids.insert(assigned);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn project_serializes_and_compiles_demo_sequence() {
+        let project = Project::demo_4bar();
+        let json = serde_json::to_string(&project).expect("serialize project");
+        let round_trip: Project = serde_json::from_str(&json).expect("deserialize project");
+        assert_eq!(project, round_trip);
+
+        let seq = project.compile_sequence();
+        assert!(!seq.events.is_empty());
+        assert!(
+            seq.events
+                .iter()
+                .all(|ev| ev.track_id == 1 && ev.note_id > 0)
+        );
+        assert!(seq.events.windows(2).all(|w| {
+            (
+                w[0].tick,
+                w[0].kind.sort_order(),
+                w[0].track_id,
+                w[0].pitch,
+                w[0].note_id,
+            ) <= (
+                w[1].tick,
+                w[1].kind.sort_order(),
+                w[1].track_id,
+                w[1].pitch,
+                w[1].note_id,
+            )
+        }));
+    }
+
+    #[test]
+    fn compile_sequence_enforces_clip_bounds_and_tags_ids() {
+        let clip_ok = Clip {
+            id: 10,
+            name: "Bounded".to_owned(),
+            start_tick: 960,
+            length_ticks: 960, // [960, 1920)
+            notes: vec![
+                // Starts inside clip, extends past clip end -> clamped to 1920.
+                MidiNote {
+                    id: 101,
+                    pitch: 60,
+                    velocity: 100,
+                    start_tick: 480,
+                    duration_ticks: 2_000,
+                },
+                // Starts exactly at clip length -> dropped.
+                MidiNote {
+                    id: 102,
+                    pitch: 64,
+                    velocity: 100,
+                    start_tick: 960,
+                    duration_ticks: 480,
+                },
+                // Starts past clip length -> dropped.
+                MidiNote {
+                    id: 103,
+                    pitch: 67,
+                    velocity: 100,
+                    start_tick: 1_200,
+                    duration_ticks: 480,
+                },
+            ],
+        };
+        let clip_empty = Clip {
+            id: 11,
+            name: "Zero".to_owned(),
+            start_tick: 0,
+            length_ticks: 0,
+            notes: vec![MidiNote {
+                id: 104,
+                pitch: 72,
+                velocity: 100,
+                start_tick: 0,
+                duration_ticks: 480,
+            }],
+        };
+
+        let mut project = Project::demo_4bar();
+        project.tracks = vec![Track {
+            id: 42,
+            name: "Track 42".to_owned(),
+            volume: 1.0,
+            pan: 0.0,
+            muted: false,
+            solo: false,
+            patch: SynthPatch::default(),
+            filter: FilterParams::default(),
+            clips: vec![clip_ok, clip_empty],
+            audio_clips: Vec::new(),
+            clap_instrument: None,
+            clap_effect: None,
+        }];
+
+        let seq = project.compile_sequence();
+        assert_eq!(seq.events.len(), 2);
+        assert_eq!(
+            seq.events[0],
+            NoteEvent {
+                tick: 1_440,
+                kind: NoteEventKind::NoteOn,
+                track_id: 42,
+                note_id: 101,
+                pitch: 60,
+                velocity: 100,
+            }
+        );
+        assert_eq!(
+            seq.events[1],
+            NoteEvent {
+                tick: 1_920,
+                kind: NoteEventKind::NoteOff,
+                track_id: 42,
+                note_id: 101,
+                pitch: 60,
+                velocity: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn project_allocate_id_is_globally_unique_and_edit_helpers_work() {
+        use std::collections::HashSet;
+
+        let mut project = Project::demo_4bar();
+        let mut seen_ids = HashSet::new();
+        for track in &project.tracks {
+            assert!(seen_ids.insert(track.id));
+            for clip in &track.clips {
+                assert!(seen_ids.insert(clip.id));
+                for note in &clip.notes {
+                    assert!(seen_ids.insert(note.id));
+                }
+            }
+        }
+
+        let t2 = project.add_track("Bassline");
+        assert!(seen_ids.insert(t2));
+        let c2 = project.add_clip(t2, "Verse Clip", 960, 3_840).unwrap();
+        assert!(seen_ids.insert(c2));
+        let n1 = project.add_note(t2, c2, 200, 255, 0, 0).unwrap();
+        assert!(seen_ids.insert(n1));
+
+        // Verify clamping on add_note.
+        let note = &project.clip(t2, c2).unwrap().notes[0];
+        assert_eq!(note.pitch, 127);
+        assert_eq!(note.velocity, 127);
+        assert_eq!(note.duration_ticks, 1);
+
+        // Move, resize, velocity, transpose, delete, and clip operations.
+        assert!(project.move_note(t2, c2, n1, 480, 60));
+        assert!(!project.move_note(t2, c2, n1, 480, 60)); // idempotent
+        assert!(project.resize_note(t2, c2, n1, 960));
+        assert!(project.set_note_velocity(t2, c2, n1, 90));
+        assert!(project.transpose_clip(t2, c2, -12));
+        assert_eq!(project.clip(t2, c2).unwrap().notes[0].pitch, 48);
+
+        assert!(project.move_clip(t2, c2, 1_920));
+        assert!(project.resize_clip(t2, c2, 7_680));
+        assert_eq!(project.clip(t2, c2).unwrap().start_tick, 1_920);
+        assert_eq!(project.clip(t2, c2).unwrap().length_ticks, 7_680);
+
+        assert_eq!(project.delete_notes(t2, c2, &[n1]), 1);
+        assert!(project.clip(t2, c2).unwrap().notes.is_empty());
+        assert!(project.delete_clip(t2, c2));
+        assert!(project.track(t2).unwrap().clips.is_empty());
+    }
+
+    #[test]
+    fn ensure_valid_next_id_recovers_stale_counter_and_compile_includes_muted_tracks() {
+        let mut project = Project::demo_4bar();
+        project.next_id = 1; // Simulate stale/missing deserialized counter.
+        project.ensure_valid_next_id();
+        assert!(project.next_id >= 43);
+
+        // Verify FilterParams and MasterDelayParams sanitize NaNs and extremes.
+        let bad_filter = FilterParams {
+            enabled: true,
+            cutoff_hz: f32::NAN,
+            resonance: 9.0,
+        }
+        .sanitized();
+        assert_eq!(bad_filter.cutoff_hz, 8_000.0);
+        assert_eq!(bad_filter.resonance, 0.95);
+
+        let bad_delay = MasterDelayParams {
+            enabled: true,
+            time_ms: 5_000.0,
+            feedback: f32::INFINITY,
+            mix: -1.0,
+        }
+        .sanitized();
+        assert_eq!(bad_delay.time_ms, 1_500.0);
+        assert_eq!(bad_delay.feedback, 0.35);
+        assert_eq!(bad_delay.mix, 0.0);
+
+        // Muted tracks still compile into SequenceData so RT mixer handles Mute/Solo click-free.
+        project.tracks[0].muted = true;
+        let seq = project.compile_sequence();
+        assert!(!seq.events.is_empty());
+    }
+
+    #[test]
+    fn project_json_round_trip_sanitizes_and_resets_playing() {
+        let mut project = Project::demo_4bar();
+        project.transport.playing = true;
+        project.transport.bpm = 999.0;
+        project.master_volume = 5.0;
+        project.tracks[0].pan = -4.0;
+        project.tracks[0].clips[0].notes[0].velocity = 200;
+        project.next_id = 1;
+
+        let json = project.to_json_pretty().expect("serialize pretty");
+        let loaded = Project::from_json(&json).expect("deserialize + sanitize");
+        assert!(!loaded.transport.playing);
+        assert_eq!(loaded.transport.bpm, 300.0);
+        assert_eq!(loaded.master_volume, 1.5);
+        assert_eq!(loaded.tracks[0].pan, -1.0);
+        assert_eq!(loaded.tracks[0].clips[0].notes[0].velocity, 127);
+        assert!(loaded.next_id >= 43);
+    }
+
+    #[test]
+    fn track_rename_and_delete_prevent_removing_last_track() {
+        let mut project = Project::demo_4bar();
+        let t1 = project.tracks[0].id;
+        assert!(!project.delete_track(t1)); // Cannot delete the only remaining track.
+
+        assert!(project.rename_track(t1, "  Warm Pad  "));
+        assert_eq!(project.tracks[0].name, "Warm Pad");
+        assert!(!project.rename_track(t1, "   ")); // Ignores blank rename.
+
+        let t2 = project.add_track("Bass");
+        assert_eq!(project.tracks.len(), 2);
+        assert!(project.delete_track(t1));
+        assert_eq!(project.tracks.len(), 1);
+        assert_eq!(project.tracks[0].id, t2);
+        assert!(!project.delete_track(t2));
+    }
+
+    #[test]
+    fn sanitized_recovers_empty_tracks_zero_and_duplicate_ids() {
+        let mut empty_proj = Project::demo_4bar();
+        empty_proj.tracks.clear();
+        empty_proj.next_id = 0;
+        let recovered = empty_proj.sanitized();
+        assert_eq!(recovered.tracks.len(), 1);
+        assert!(recovered.tracks[0].id >= 1);
+        assert!(recovered.next_id > recovered.tracks[0].id);
+
+        // Corrupt track/clip/note/audio-clip IDs with zeros and duplicates.
+        let mut corrupt = Project::demo_4bar();
+        let t2 = corrupt.add_track("Dup Track");
+        let ac1 = corrupt
+            .add_audio_clip(t2, "Sample", "kick.wav", 0, 0)
+            .unwrap();
+        let ac2 = corrupt
+            .add_audio_clip(t2, "Sample 2", "snare.wav", 960, 1920)
+            .unwrap();
+        let _ = (ac1, ac2);
+
+        corrupt.tracks[0].id = 0;
+        corrupt.tracks[1].id = 5;
+        corrupt.tracks[0].clips[0].id = 5; // collides with track 2
+        corrupt.tracks[0].clips[0].notes[0].id = 0;
+        corrupt.tracks[0].clips[0].notes[1].id = 5;
+        corrupt.tracks[1].audio_clips[0].id = 0;
+        corrupt.tracks[1].audio_clips[1].id = 5;
+        corrupt.next_id = 1;
+
+        let clean = corrupt.sanitized();
+        let mut seen = HashSet::new();
+        for t in &clean.tracks {
+            assert!(t.id >= 1 && seen.insert(t.id));
+            for c in &t.clips {
+                assert!(c.id >= 1 && seen.insert(c.id));
+                for n in &c.notes {
+                    assert!(n.id >= 1 && seen.insert(n.id));
+                }
+            }
+            for ac in &t.audio_clips {
+                assert!(ac.id >= 1 && seen.insert(ac.id));
+                assert!(ac.length_ticks >= 1);
+            }
+        }
+        assert!(seen.iter().all(|&id| clean.next_id > id));
+    }
+
+    #[test]
+    fn audio_clip_json_round_trip_and_backward_compatibility() {
+        let mut project = Project::demo_4bar();
+        let t1 = project.tracks[0].id;
+        let ac_id = project
+            .add_audio_clip(t1, "Vocal", "samples/vocal.wav", 960, 3_840)
+            .unwrap();
+        project.audio_clip_mut(t1, ac_id).unwrap().offset_secs = -2.0;
+        project.audio_clip_mut(t1, ac_id).unwrap().gain = 9.0;
+
+        let json = project.to_json_pretty().unwrap();
+        let loaded = Project::from_json(&json).unwrap();
+        let loaded_ac = loaded.audio_clip(t1, ac_id).unwrap();
+        assert_eq!(loaded_ac.name, "Vocal");
+        assert_eq!(loaded_ac.file_path, "samples/vocal.wav");
+        assert_eq!(loaded_ac.offset_secs, 0.0);
+        assert_eq!(loaded_ac.gain, 2.0);
+
+        // Deserialize a Milestone 5A JSON payload that omits `"audio_clips"`.
+        let legacy_json = r#"{
+            "name": "Legacy",
+            "transport": {
+                "playing": false,
+                "bpm": 120.0,
+                "loop_region": { "start_tick": 0, "end_tick": 15360, "enabled": true },
+                "time_signature": { "numerator": 4, "denominator": 4 },
+                "playhead_tick": 0
+            },
+            "tracks": [{
+                "id": 1,
+                "name": "Legacy Track",
+                "volume": 0.8,
+                "pan": 0.0,
+                "muted": false,
+                "solo": false,
+                "patch": {
+                    "waveform": "Saw",
+                    "adsr": { "attack_secs": 0.01, "decay_secs": 0.1, "sustain_level": 0.7, "release_secs": 0.2 },
+                    "gain": 0.25
+                },
+                "clips": []
+            }]
+        }"#;
+        let legacy = Project::from_json(legacy_json).expect("legacy 5A json must deserialize");
+        assert!(legacy.tracks[0].audio_clips.is_empty());
+    }
+
+    #[test]
+    fn audio_clip_edit_helpers_work_and_clamp_properly() {
+        let mut project = Project::demo_4bar();
+        let t1 = project.tracks[0].id;
+        let ac = project
+            .add_audio_clip(t1, "Loop", "loop.wav", 0, 3_840)
+            .unwrap();
+
+        assert!(project.move_audio_clip(t1, ac, 1_920));
+        assert!(!project.move_audio_clip(t1, ac, 1_920));
+        assert!(project.resize_audio_clip(t1, ac, 0)); // clamped >= 1
+        assert_eq!(project.audio_clip(t1, ac).unwrap().length_ticks, 1);
+
+        assert!(project.set_audio_clip_gain(t1, ac, 5.0)); // clamped to 2.0
+        assert_eq!(project.audio_clip(t1, ac).unwrap().gain, 2.0);
+        assert!(!project.set_audio_clip_gain(t1, ac, 2.0));
+
+        assert!(project.delete_audio_clip(t1, ac));
+        assert!(project.audio_clip(t1, ac).is_none());
+    }
+
+    #[test]
+    fn clap_plugin_config_round_trip_and_sanitization() {
+        let mut project = Project::demo_4bar();
+        project.tracks[0].clap_instrument = Some(ClapPluginConfig {
+            bundle_path: "plugins/synth.clap".to_owned(),
+            plugin_id: "org.example.synth".to_owned(),
+            plugin_name: "Example Synth".to_owned(),
+            bypassed: false,
+            state_blob: vec![1, 2, 3, 4],
+        });
+        project.tracks[0].clap_effect = Some(ClapPluginConfig {
+            bundle_path: "   ".to_owned(),
+            plugin_id: "invalid".to_owned(),
+            plugin_name: "Invalid".to_owned(),
+            bypassed: true,
+            state_blob: Vec::new(),
+        });
+
+        let json = project.to_json_pretty().unwrap();
+        let parsed = Project::from_json(&json).unwrap();
+        assert!(parsed.tracks[0].clap_instrument.is_some());
+        assert_eq!(
+            parsed.tracks[0]
+                .clap_instrument
+                .as_ref()
+                .unwrap()
+                .state_blob,
+            vec![1, 2, 3, 4]
+        );
+        assert!(parsed.tracks[0].clap_effect.is_none());
+    }
+}

@@ -1,0 +1,236 @@
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+
+use daw_core::{DecodedAudio, PreparedAudioClips, Project, snap_tick_floor};
+use daw_engine::decode_audio_file;
+
+use crate::{DawApp, SelectedClip};
+
+pub(crate) enum MediaUse {
+    Session,
+    Import { track_id: u64, tick: u64 },
+    Relink { previous: PathBuf },
+}
+
+struct Request {
+    session: u64,
+    path: PathBuf,
+    usage: MediaUse,
+}
+
+struct Reply {
+    request: Request,
+    decoded: Result<Arc<DecodedAudio>, String>,
+}
+
+pub(crate) struct MediaLoader {
+    session: Arc<AtomicU64>,
+    requests: Sender<Request>,
+    replies: Receiver<Reply>,
+    pending: HashSet<PathBuf>,
+    jobs: usize,
+}
+
+impl MediaLoader {
+    pub(crate) fn new() -> Self {
+        let (requests, input) = mpsc::channel::<Request>();
+        let (output, replies) = mpsc::channel();
+        let session = Arc::new(AtomicU64::new(0));
+        let active_session = Arc::clone(&session);
+        std::thread::spawn(move || {
+            while let Ok(request) = input.recv() {
+                if request.session != active_session.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let decoded = decode_audio_file(&request.path).map_err(|err| err.to_string());
+                if output.send(Reply { request, decoded }).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            session,
+            requests,
+            replies,
+            pending: HashSet::new(),
+            jobs: 0,
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.session.fetch_add(1, Ordering::Relaxed);
+        self.pending.clear();
+        self.jobs = 0;
+    }
+
+    pub(crate) fn is_loading(&self) -> bool {
+        self.jobs > 0
+    }
+
+    fn request(&mut self, path: PathBuf, usage: MediaUse) {
+        if self
+            .requests
+            .send(Request {
+                session: self.session.load(Ordering::Relaxed),
+                path,
+                usage,
+            })
+            .is_ok()
+        {
+            self.jobs += 1;
+        }
+    }
+}
+
+impl DawApp {
+    pub(crate) fn sync_audio_clips_to_engine(&mut self) {
+        self.audio_cache.retain_project_media(&self.project);
+        for clip in self
+            .project
+            .tracks
+            .iter()
+            .flat_map(|track| &track.audio_clips)
+        {
+            let path = Path::new(&clip.file_path);
+            if self.audio_cache.get_cached(path).is_none()
+                && self.audio_cache.cached_failure(path).is_none()
+                && self.media_loader.pending.insert(path.to_path_buf())
+            {
+                self.media_loader
+                    .request(path.to_path_buf(), MediaUse::Session);
+            }
+        }
+        let (schedule, _) = self.audio_cache.build_cached_schedule(&self.project);
+        self.send_command(daw_core::Command::SwapPreparedAudioClips(Box::new(
+            PreparedAudioClips::new(schedule),
+        )));
+    }
+
+    pub(crate) fn import_audio(&mut self, path: PathBuf, ui_time: f64) {
+        let Some(track_id) = self.active_track_id() else {
+            self.set_status("Select a track to import audio", true, ui_time);
+            return;
+        };
+        let tick = snap_tick_floor(
+            self.transport.playhead_tick,
+            self.timeline
+                .snap
+                .ticks(self.project.transport.time_signature),
+        );
+        self.media_loader
+            .request(path, MediaUse::Import { track_id, tick });
+    }
+
+    pub(crate) fn relink_audio(&mut self, previous: PathBuf, path: PathBuf) {
+        self.media_loader
+            .request(path, MediaUse::Relink { previous });
+    }
+
+    pub(crate) fn poll_media(&mut self, ui_time: f64) {
+        let mut changed = false;
+        while let Ok(Reply { request, decoded }) = self.media_loader.replies.try_recv() {
+            let Request {
+                session,
+                path,
+                usage,
+            } = request;
+            if session != self.media_loader.session.load(Ordering::Relaxed) {
+                continue;
+            }
+            self.media_loader.jobs -= 1;
+            if matches!(usage, MediaUse::Session) {
+                self.media_loader.pending.remove(&path);
+                if !references(&self.project, &path) {
+                    continue;
+                }
+            }
+            let buffer = match decoded {
+                Ok(buffer) => buffer,
+                Err(error) => {
+                    self.set_status(
+                        format!("Could not load {}: {error}", path.display()),
+                        true,
+                        ui_time,
+                    );
+                    if matches!(usage, MediaUse::Session) {
+                        self.audio_cache.record_failure(path, error);
+                    }
+                    continue;
+                }
+            };
+
+            match usage {
+                MediaUse::Session => {}
+                MediaUse::Import { track_id, tick } => {
+                    if self.project.track(track_id).is_none() {
+                        continue;
+                    }
+                    let before = self.project.clone();
+                    let bpm = self.project.transport.bpm;
+                    let length_ticks = daw_core::sample_to_tick(
+                        buffer.frame_count() as u64,
+                        bpm,
+                        buffer.sample_rate,
+                    )
+                    .max(1);
+                    let name = path
+                        .file_stem()
+                        .and_then(|stem| stem.to_str())
+                        .unwrap_or("Audio Clip");
+                    let Some(id) = self.project.add_audio_clip(
+                        track_id,
+                        name,
+                        path.to_string_lossy(),
+                        tick,
+                        length_ticks,
+                    ) else {
+                        continue;
+                    };
+                    self.history.record_snapshot(&before);
+                    self.update_dirty_state();
+                    self.selected_track_id = Some(track_id);
+                    self.selected_clip = Some(SelectedClip::Audio(id));
+                    self.bottom_tab = crate::BottomTab::PianoRoll;
+                    self.set_status(format!("Imported {name}"), false, ui_time);
+                }
+                MediaUse::Relink { previous } => {
+                    if !references(&self.project, &previous) {
+                        continue;
+                    }
+                    if path != previous {
+                        let before = self.project.clone();
+                        for clip in self
+                            .project
+                            .tracks
+                            .iter_mut()
+                            .flat_map(|track| &mut track.audio_clips)
+                        {
+                            if Path::new(&clip.file_path) == previous {
+                                clip.file_path = path.to_string_lossy().into_owned();
+                            }
+                        }
+                        self.history.record_snapshot(&before);
+                        self.update_dirty_state();
+                    }
+                    self.set_status(format!("Loaded {}", path.display()), false, ui_time);
+                }
+            }
+            self.audio_cache.insert(path, buffer);
+            changed = true;
+        }
+        if changed {
+            self.sync_audio_clips_to_engine();
+        }
+    }
+}
+
+fn references(project: &Project, path: &Path) -> bool {
+    project
+        .tracks
+        .iter()
+        .flat_map(|track| &track.audio_clips)
+        .any(|clip| Path::new(&clip.file_path) == path)
+}

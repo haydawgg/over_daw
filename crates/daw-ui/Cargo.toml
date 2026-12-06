@@ -1,0 +1,15 @@
+[package]
+name = "daw-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+daw-core.workspace = true
+daw-engine.workspace = true
+eframe.workspace = true
+egui.workspace = true
+rtrb.workspace = true
+rfd.workspace = true
+serde.workspace = true
+serde_json.workspace = true

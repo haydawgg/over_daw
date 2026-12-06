@@ -1,0 +1,368 @@
+//! Standard MIDI File (`.mid`) import and export using `midly`.
+
+use core::fmt;
+use std::collections::{HashMap, VecDeque};
+use std::path::Path;
+
+use midly::num::{u4, u7, u15, u24, u28};
+use midly::{Format, Header, MetaMessage, MidiMessage, Smf, Timing, TrackEvent, TrackEventKind};
+
+use crate::model::{MidiNote, Project};
+use crate::time::{PPQ, clamp_bpm};
+
+/// A parsed MIDI track ready to import into a [`Project`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportedMidiTrack {
+    pub name: String,
+    pub notes: Vec<MidiNote>,
+    pub length_ticks: u64,
+}
+
+/// Parsed contents of a Standard MIDI File rescaled to OverDAW's `960` PPQ.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImportedMidi {
+    pub bpm: Option<f64>,
+    pub tracks: Vec<ImportedMidiTrack>,
+}
+
+/// Errors encountered while reading, parsing, or writing `.mid` files.
+#[derive(Debug)]
+pub enum MidiFileError {
+    Io(std::io::Error),
+    Parse(midly::Error),
+    UnsupportedTimecodeTiming,
+}
+
+impl fmt::Display for MidiFileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(err) => write!(f, "MIDI file I/O error: {err}"),
+            Self::Parse(err) => write!(f, "invalid Standard MIDI File: {err}"),
+            Self::UnsupportedTimecodeTiming => {
+                write!(
+                    f,
+                    "SMPTE timecode MIDI timing is unsupported (requires PPQ metrical)"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for MidiFileError {}
+
+impl From<std::io::Error> for MidiFileError {
+    fn from(value: std::io::Error) -> Self {
+        Self::Io(value)
+    }
+}
+
+impl From<midly::Error> for MidiFileError {
+    fn from(value: midly::Error) -> Self {
+        Self::Parse(value)
+    }
+}
+
+/// Parses raw `.mid` bytes (SMF Format 0 or 1, Metrical PPQ) and rescales ticks to `PPQ = 960`.
+pub fn import_midi_bytes(bytes: &[u8]) -> Result<ImportedMidi, MidiFileError> {
+    let smf = Smf::parse(bytes)?;
+    let source_ppq = match smf.header.timing {
+        Timing::Metrical(tpqn) => u64::from(tpqn.as_int()).max(1),
+        Timing::Timecode(_, _) => return Err(MidiFileError::UnsupportedTimecodeTiming),
+    };
+
+    let mut bpm: Option<f64> = None;
+    let mut tracks = Vec::new();
+    let mut temp_note_id = 1_u64;
+
+    for (track_idx, raw_track) in smf.tracks.iter().enumerate() {
+        let mut abs_src_tick = 0_u64;
+        let mut track_name: Option<String> = None;
+        let mut open_notes: HashMap<(u8, u8), VecDeque<(u64, u8)>> = HashMap::new();
+        let mut notes = Vec::new();
+
+        for ev in raw_track {
+            abs_src_tick = abs_src_tick.saturating_add(u64::from(ev.delta.as_int()));
+            let tick = rescale_tick(abs_src_tick, source_ppq);
+
+            match ev.kind {
+                TrackEventKind::Meta(MetaMessage::Tempo(us_per_beat)) => {
+                    let us = us_per_beat.as_int();
+                    if bpm.is_none() && us > 0 {
+                        bpm = Some(clamp_bpm(60_000_000.0 / f64::from(us)));
+                    }
+                }
+                TrackEventKind::Meta(MetaMessage::TrackName(name_bytes)) => {
+                    let decoded = String::from_utf8_lossy(name_bytes).trim().to_owned();
+                    if !decoded.is_empty() {
+                        track_name = Some(decoded);
+                    }
+                }
+                TrackEventKind::Midi { channel, message } => {
+                    let ch = channel.as_int();
+                    match message {
+                        MidiMessage::NoteOn { key, vel } if vel.as_int() > 0 => {
+                            open_notes
+                                .entry((ch, key.as_int()))
+                                .or_default()
+                                .push_back((tick, vel.as_int()));
+                        }
+                        MidiMessage::NoteOn { key, .. } | MidiMessage::NoteOff { key, .. } => {
+                            if let Some((start_tick, velocity)) = open_notes
+                                .get_mut(&(ch, key.as_int()))
+                                .and_then(VecDeque::pop_front)
+                            {
+                                let duration = tick.saturating_sub(start_tick).max(1);
+                                notes.push(MidiNote {
+                                    id: temp_note_id,
+                                    pitch: key.as_int(),
+                                    velocity: velocity.clamp(1, 127),
+                                    start_tick,
+                                    duration_ticks: duration,
+                                });
+                                temp_note_id += 1;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Close any notes left open at end of track.
+        let track_end_tick = rescale_tick(abs_src_tick, source_ppq);
+        for ((_, pitch), mut queue) in open_notes {
+            while let Some((start_tick, velocity)) = queue.pop_front() {
+                let duration = track_end_tick.saturating_sub(start_tick).max(1);
+                notes.push(MidiNote {
+                    id: temp_note_id,
+                    pitch,
+                    velocity: velocity.clamp(1, 127),
+                    start_tick,
+                    duration_ticks: duration,
+                });
+                temp_note_id += 1;
+            }
+        }
+
+        if !notes.is_empty() {
+            notes.sort_by_key(|n| (n.start_tick, n.pitch));
+            let max_note_end = notes.iter().map(|n| n.end_tick()).max().unwrap_or(0);
+            let length_ticks = track_end_tick.max(max_note_end).max(1);
+            tracks.push(ImportedMidiTrack {
+                name: track_name.unwrap_or_else(|| format!("MIDI Track {}", track_idx + 1)),
+                notes,
+                length_ticks,
+            });
+        }
+    }
+
+    Ok(ImportedMidi { bpm, tracks })
+}
+
+/// Reads and parses a `.mid` file from disk.
+pub fn import_midi_file(path: &Path) -> Result<ImportedMidi, MidiFileError> {
+    let bytes = std::fs::read(path)?;
+    import_midi_bytes(&bytes)
+}
+
+/// Serializes `project` into an SMF Format 1 byte vector at `PPQ = 960`.
+pub fn export_project_to_midi_bytes(project: &Project) -> Result<Vec<u8>, MidiFileError> {
+    let header = Header::new(Format::Parallel, Timing::Metrical(u15::new(PPQ as u16)));
+    let mut smf = Smf::new(header);
+
+    // Track 0: Conductor track carrying Tempo and Time Signature.
+    let bpm = clamp_bpm(project.transport.bpm);
+    let us_per_beat = (60_000_000.0 / bpm).round().clamp(1.0, 16_777_215.0) as u32;
+    let sig = project.transport.time_signature;
+    let denom_pow = (sig.denominator.max(1).trailing_zeros() as u8).min(7);
+
+    let conductor_track = vec![
+        TrackEvent {
+            delta: u28::new(0),
+            kind: TrackEventKind::Meta(MetaMessage::Tempo(u24::new(us_per_beat))),
+        },
+        TrackEvent {
+            delta: u28::new(0),
+            kind: TrackEventKind::Meta(MetaMessage::TimeSignature(
+                sig.numerator.max(1),
+                denom_pow,
+                24,
+                8,
+            )),
+        },
+        TrackEvent {
+            delta: u28::new(0),
+            kind: TrackEventKind::Meta(MetaMessage::EndOfTrack),
+        },
+    ];
+    smf.tracks.push(conductor_track);
+
+    // Track 1..N: One MIDI track per OverDAW track.
+    for (idx, track) in project.tracks.iter().enumerate() {
+        let midi_channel = u4::new((idx % 16) as u8);
+        let mut events: Vec<(u64, u8, u8, u8)> = Vec::new(); // (tick, order, pitch, vel_or_0)
+
+        for clip in &track.clips {
+            if clip.length_ticks == 0 {
+                continue;
+            }
+            let clip_end = clip.start_tick.saturating_add(clip.length_ticks);
+            for note in &clip.notes {
+                if note.start_tick >= clip.length_ticks {
+                    continue;
+                }
+                let start = clip.start_tick.saturating_add(note.start_tick);
+                let end = start
+                    .saturating_add(note.duration_ticks.max(1))
+                    .min(clip_end);
+                if end <= start {
+                    continue;
+                }
+                let pitch = note.pitch.min(127);
+                let vel = note.velocity.clamp(1, 127);
+                events.push((start, 1, pitch, vel));
+                events.push((end, 0, pitch, 0));
+            }
+        }
+
+        events.sort_by_key(|&(tick, order, pitch, _)| (tick, order, pitch));
+
+        let mut midi_track = Vec::with_capacity(events.len() + 2);
+        midi_track.push(TrackEvent {
+            delta: u28::new(0),
+            kind: TrackEventKind::Meta(MetaMessage::TrackName(track.name.as_bytes())),
+        });
+
+        let mut prev_tick = 0_u64;
+        for (tick, order, pitch, vel) in events {
+            let delta_ticks = tick
+                .saturating_sub(prev_tick)
+                .min(u64::from(u28::max_value().as_int()));
+            prev_tick = tick;
+            let message = if order == 1 {
+                MidiMessage::NoteOn {
+                    key: u7::new(pitch),
+                    vel: u7::new(vel),
+                }
+            } else {
+                MidiMessage::NoteOff {
+                    key: u7::new(pitch),
+                    vel: u7::new(0),
+                }
+            };
+            midi_track.push(TrackEvent {
+                delta: u28::new(delta_ticks as u32),
+                kind: TrackEventKind::Midi {
+                    channel: midi_channel,
+                    message,
+                },
+            });
+        }
+
+        midi_track.push(TrackEvent {
+            delta: u28::new(0),
+            kind: TrackEventKind::Meta(MetaMessage::EndOfTrack),
+        });
+
+        smf.tracks.push(midi_track);
+    }
+
+    let mut out = Vec::new();
+    smf.write_std(&mut out)?;
+    Ok(out)
+}
+
+/// Exports `project` to a Standard MIDI File on disk.
+pub fn export_project_to_midi_file(project: &Project, path: &Path) -> Result<(), MidiFileError> {
+    let bytes = export_project_to_midi_bytes(project)?;
+    crate::file_io::write_atomically(path, &bytes, true)?;
+    Ok(())
+}
+
+fn rescale_tick(src_tick: u64, src_ppq: u64) -> u64 {
+    if src_ppq == u64::from(PPQ) {
+        return src_tick;
+    }
+    ((src_tick as f64) * f64::from(PPQ) / (src_ppq as f64)).round() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn midi_export_and_import_round_trip_preserves_bpm_tracks_and_notes() {
+        let mut project = Project::demo_4bar();
+        project.transport.bpm = 136.0;
+        let t2 = project.add_track("Counter Melody");
+        let c2 = project.add_clip(t2, "Melody", 960, 3_840).unwrap();
+        project.add_note(t2, c2, 72, 112, 0, 480).unwrap();
+        project.add_note(t2, c2, 76, 98, 480, 960).unwrap();
+
+        let bytes = export_project_to_midi_bytes(&project).expect("export MIDI");
+        let imported = import_midi_bytes(&bytes).expect("import MIDI");
+
+        let imported_bpm = imported.bpm.expect("tempo extracted");
+        assert!((imported_bpm - 136.0).abs() < 0.05, "bpm={imported_bpm}");
+        assert_eq!(imported.tracks.len(), 2);
+        assert_eq!(imported.tracks[0].name, "Lead Synth");
+        assert_eq!(imported.tracks[1].name, "Counter Melody");
+        assert_eq!(
+            imported.tracks[0].notes.len(),
+            project.tracks[0].clips[0].notes.len()
+        );
+        assert_eq!(imported.tracks[1].notes.len(), 2);
+        assert_eq!(imported.tracks[1].notes[0].pitch, 72);
+        assert_eq!(imported.tracks[1].notes[0].velocity, 112);
+        assert_eq!(imported.tracks[1].notes[0].start_tick, 960);
+        assert_eq!(imported.tracks[1].notes[0].duration_ticks, 480);
+    }
+
+    #[test]
+    fn midi_import_rescales_480_ppq_to_960_ppq_accurately() {
+        let header = Header::new(Format::SingleTrack, Timing::Metrical(u15::new(480)));
+        let mut smf = Smf::new(header);
+        smf.tracks.push(vec![
+            TrackEvent {
+                delta: u28::new(0),
+                kind: TrackEventKind::Meta(MetaMessage::TrackName(b"480 PPQ Track")),
+            },
+            TrackEvent {
+                delta: u28::new(240), // half-beat at 480 PPQ -> 480 ticks at 960 PPQ
+                kind: TrackEventKind::Midi {
+                    channel: u4::new(0),
+                    message: MidiMessage::NoteOn {
+                        key: u7::new(64),
+                        vel: u7::new(90),
+                    },
+                },
+            },
+            TrackEvent {
+                delta: u28::new(480), // 1 beat duration at 480 PPQ -> 960 ticks at 960 PPQ
+                kind: TrackEventKind::Midi {
+                    channel: u4::new(0),
+                    message: MidiMessage::NoteOn {
+                        key: u7::new(64),
+                        vel: u7::new(0), // running-status NoteOff convention
+                    },
+                },
+            },
+            TrackEvent {
+                delta: u28::new(0),
+                kind: TrackEventKind::Meta(MetaMessage::EndOfTrack),
+            },
+        ]);
+
+        let mut bytes = Vec::new();
+        smf.write_std(&mut bytes).unwrap();
+        let imported = import_midi_bytes(&bytes).unwrap();
+        assert_eq!(imported.tracks.len(), 1);
+        assert_eq!(imported.tracks[0].name, "480 PPQ Track");
+        let n = &imported.tracks[0].notes[0];
+        assert_eq!(n.pitch, 64);
+        assert_eq!(n.velocity, 90);
+        assert_eq!(n.start_tick, 480);
+        assert_eq!(n.duration_ticks, 960);
+    }
+}

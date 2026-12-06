@@ -1,0 +1,2044 @@
+//! Multi-track audio routing, per-track synths & filters, smooth volume/pan/mute/solo
+//! mixing, master stereo delay, safety limiter, and lock-free IPC.
+
+use core::f32::consts::FRAC_PI_2;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use daw_core::{
+    AudioClipSchedule, Command, FilterParams, Garbage, LiveMidiEvent, LoopRegion, MAX_TRACKS,
+    PreparedAudioClips, Project, SequenceData, SharedTelemetry, SynthPatch, TimeSignature,
+    TrackPeakSnapshot, sample_to_tick_floor, tick_to_sample,
+};
+use rtrb::{Consumer, Producer, RingBuffer};
+
+use crate::clap_host::{
+    ClapPluginGarbage, ClapPluginRack, ClapPluginRole, ClapTrackCommand, MAX_PLUGIN_LATENCY,
+    transport_event,
+};
+use crate::fx::{CompensationDelay, StereoDelay, StereoSvfFilter};
+use crate::sequencer::{AudioRenderContext, NoteSink, Sequencer};
+use crate::synth::{NoteSource, Synth};
+
+/// Maximum frames processed per internal DSP sub-block (pre-allocated scratch size).
+pub const MAX_BLOCK_FRAMES: usize = 8192;
+
+const RING_CAPACITY: usize = 512;
+const GARBAGE_OVERFLOW_SLOTS: usize = 16;
+
+/// UI-side endpoints returned when constructing [`AudioEngine`].
+pub struct EngineChannels {
+    pub cmd_tx: Producer<Command>,
+    pub midi_tx: Producer<LiveMidiEvent>,
+    pub armed_track_id: Arc<AtomicU64>,
+    pub telemetry: Arc<SharedTelemetry>,
+    pub garbage_rx: Consumer<Garbage>,
+    pub clap_cmd_tx: Producer<ClapTrackCommand>,
+    pub clap_garbage_rx: Consumer<ClapPluginGarbage>,
+}
+
+struct TrackChannel {
+    in_use: bool,
+    track_id: u64,
+    synth: Synth,
+    filter: StereoSvfFilter,
+    dry_compensation: CompensationDelay,
+    track_compensation: CompensationDelay,
+    volume: f32,
+    pan: f32,
+    muted: bool,
+    solo: bool,
+    current_gain_l: f32,
+    current_gain_r: f32,
+    block_peak_l: f32,
+    block_peak_r: f32,
+}
+
+#[derive(Clone, Copy)]
+struct TrackParams {
+    track_id: u64,
+    patch: SynthPatch,
+    volume: f32,
+    pan: f32,
+    muted: bool,
+    solo: bool,
+    filter: FilterParams,
+}
+
+impl TrackChannel {
+    fn new(sample_rate: u32) -> Self {
+        Self {
+            in_use: false,
+            track_id: 0,
+            synth: Synth::new(sample_rate),
+            filter: StereoSvfFilter::new(sample_rate),
+            dry_compensation: CompensationDelay::new(MAX_PLUGIN_LATENCY),
+            track_compensation: CompensationDelay::new(MAX_PLUGIN_LATENCY * 2),
+            volume: 0.8,
+            pan: 0.0,
+            muted: false,
+            solo: false,
+            current_gain_l: 0.0,
+            current_gain_r: 0.0,
+            block_peak_l: 0.0,
+            block_peak_r: 0.0,
+        }
+    }
+
+    fn activate(&mut self, params: TrackParams, any_solo: bool, immediate: bool) {
+        self.in_use = true;
+        self.track_id = params.track_id;
+        self.synth.hard_reset();
+        self.dry_compensation.reset();
+        self.track_compensation.reset();
+        if immediate {
+            self.synth.apply_patch_immediate(params.patch);
+            self.filter.set_params_immediate(params.filter);
+        } else {
+            self.synth.apply_patch(params.patch);
+            self.filter.reset();
+            self.filter.set_params(params.filter);
+        }
+        self.volume = sanitize_volume(params.volume);
+        self.pan = sanitize_pan(params.pan);
+        self.muted = params.muted;
+        self.solo = params.solo;
+        let (gl, gr) = self.target_gains(any_solo);
+        self.current_gain_l = gl;
+        self.current_gain_r = gr;
+        self.block_peak_l = 0.0;
+        self.block_peak_r = 0.0;
+    }
+
+    fn target_gains(&self, any_solo: bool) -> (f32, f32) {
+        let gate = if !self.muted && (!any_solo || self.solo) {
+            1.0
+        } else {
+            0.0
+        };
+        let pan_norm = (self.pan + 1.0) * 0.5;
+        let angle = pan_norm * FRAC_PI_2;
+        let mut pan_l = angle.cos();
+        let mut pan_r = angle.sin();
+        if pan_l < 1e-6 {
+            pan_l = 0.0;
+        }
+        if pan_r < 1e-6 {
+            pan_r = 0.0;
+        }
+        let g = self.volume * gate;
+        (g * pan_l, g * pan_r)
+    }
+}
+
+/// Pre-allocated multi-track synth + filter + mixer rack receiving events from [`Sequencer`].
+struct TrackMixer {
+    channels: Vec<TrackChannel>,
+    clap_rack: ClapPluginRack,
+    audio_clips: AudioClips,
+    scratch_l: Vec<f32>,
+    scratch_r: Vec<f32>,
+    gain_smooth_coeff: f32,
+    signature: TimeSignature,
+}
+
+enum AudioClips {
+    Legacy(Box<AudioClipSchedule>),
+    Prepared(Box<PreparedAudioClips>),
+}
+
+impl AudioClips {
+    fn into_garbage(self) -> Garbage {
+        match self {
+            Self::Legacy(schedule) => Garbage::AudioClips(schedule),
+            Self::Prepared(schedule) => Garbage::PreparedAudioClips(schedule),
+        }
+    }
+}
+
+impl TrackMixer {
+    fn new(sample_rate: u32) -> Self {
+        let channels = (0..MAX_TRACKS)
+            .map(|_| TrackChannel::new(sample_rate))
+            .collect();
+        Self {
+            channels,
+            clap_rack: ClapPluginRack::new(MAX_BLOCK_FRAMES),
+            audio_clips: AudioClips::Prepared(Box::default()),
+            scratch_l: vec![0.0; MAX_BLOCK_FRAMES],
+            scratch_r: vec![0.0; MAX_BLOCK_FRAMES],
+            gain_smooth_coeff: compute_gain_smooth_coeff(sample_rate),
+            signature: TimeSignature::FOUR_FOUR,
+        }
+    }
+
+    fn any_solo(&self) -> bool {
+        self.channels.iter().any(|c| c.in_use && c.solo)
+    }
+
+    fn reset_compensation(&mut self) {
+        for channel in &mut self.channels {
+            channel.dry_compensation.reset();
+            channel.track_compensation.reset();
+        }
+    }
+
+    fn find_slot_mut(&mut self, track_id: u64) -> Option<&mut TrackChannel> {
+        self.channels
+            .iter_mut()
+            .find(|c| c.in_use && c.track_id == track_id)
+    }
+
+    fn upsert_track(&mut self, params: TrackParams) {
+        self.upsert_track_with_mode(params, false);
+    }
+
+    fn upsert_track_immediate(&mut self, params: TrackParams) {
+        self.upsert_track_with_mode(params, true);
+    }
+
+    fn upsert_track_with_mode(&mut self, params: TrackParams, immediate: bool) {
+        if params.track_id == 0 {
+            return;
+        }
+        if let Some(slot) = self.find_slot_mut(params.track_id) {
+            if immediate {
+                slot.synth.apply_patch_immediate(params.patch);
+                slot.filter.set_params_immediate(params.filter);
+            } else {
+                slot.synth.apply_patch(params.patch);
+                slot.filter.set_params(params.filter);
+            }
+            slot.volume = sanitize_volume(params.volume);
+            slot.pan = sanitize_pan(params.pan);
+            slot.muted = params.muted;
+            slot.solo = params.solo;
+            return;
+        }
+
+        let any_solo = self.any_solo() || params.solo;
+        if let Some(empty) = self.channels.iter_mut().find(|c| !c.in_use) {
+            empty.activate(params, any_solo, immediate);
+        }
+    }
+
+    fn snap_all_gains(&mut self) {
+        let any_solo = self.any_solo();
+        for slot in &mut self.channels {
+            if slot.in_use {
+                let (gl, gr) = slot.target_gains(any_solo);
+                slot.current_gain_l = gl;
+                slot.current_gain_r = gr;
+            }
+        }
+    }
+
+    fn remove_track(&mut self, track_id: u64) {
+        if let Some(slot) = self.find_slot_mut(track_id) {
+            slot.synth.hard_reset();
+            slot.filter.reset();
+            slot.in_use = false;
+            slot.track_id = 0;
+            slot.block_peak_l = 0.0;
+            slot.block_peak_r = 0.0;
+        }
+    }
+
+    fn all_notes_off(&mut self) {
+        for slot in &mut self.channels {
+            if slot.in_use {
+                slot.synth.all_notes_off();
+            }
+        }
+        self.clap_rack.queue_all_notes_off();
+    }
+
+    fn reset_block_peaks(&mut self) {
+        for slot in &mut self.channels {
+            slot.block_peak_l = 0.0;
+            slot.block_peak_r = 0.0;
+        }
+    }
+
+    fn collect_track_peaks(&self, out: &mut [TrackPeakSnapshot; MAX_TRACKS]) {
+        // Keep a 1-to-1 mapping with `self.channels` indices so removing an earlier
+        // track never shifts later tracks into different `SharedTelemetry` atomic slots.
+        for (idx, slot) in self.channels.iter().enumerate().take(MAX_TRACKS) {
+            out[idx] = if slot.in_use {
+                TrackPeakSnapshot {
+                    track_id: slot.track_id,
+                    peak_left: slot.block_peak_l,
+                    peak_right: slot.block_peak_r,
+                }
+            } else {
+                TrackPeakSnapshot::default()
+            };
+        }
+    }
+
+    fn active_voice_count(&self) -> u16 {
+        self.channels
+            .iter()
+            .filter(|c| c.in_use)
+            .map(|c| u16::from(c.synth.active_voice_count()))
+            .sum()
+    }
+}
+
+impl NoteSink for TrackMixer {
+    fn note_on(
+        &mut self,
+        track_id: u64,
+        pitch: u8,
+        velocity: u8,
+        source: NoteSource,
+        note_id: Option<u64>,
+    ) {
+        if self.clap_rack.has_active_instrument(track_id) {
+            self.clap_rack
+                .queue_note_on(track_id, 0, pitch, velocity, note_id);
+        } else if let Some(slot) = self.find_slot_mut(track_id) {
+            slot.synth.note_on(pitch, velocity, source, note_id);
+        }
+    }
+
+    fn note_off(&mut self, track_id: u64, pitch: u8, source: NoteSource, note_id: Option<u64>) {
+        if let Some(slot) = self.find_slot_mut(track_id) {
+            slot.synth.note_off(pitch, source, note_id);
+        }
+        self.clap_rack.queue_note_off(track_id, 0, pitch, note_id);
+    }
+
+    fn release_source(&mut self, source: NoteSource) {
+        for slot in &mut self.channels {
+            if slot.in_use {
+                slot.synth.release_source(source);
+            }
+        }
+        if source == NoteSource::Sequencer {
+            self.clap_rack.release_sequencer_notes();
+        }
+    }
+
+    fn release_sequencer_voices_except(&mut self, mut keep: impl FnMut(u64, u64, u8) -> bool) {
+        for slot in &mut self.channels {
+            if slot.in_use {
+                let tid = slot.track_id;
+                slot.synth
+                    .release_sequencer_voices_except(|nid, pitch| keep(tid, nid, pitch));
+            }
+        }
+        self.clap_rack.release_sequencer_notes_except(&mut keep);
+    }
+
+    fn render_chunk(
+        &mut self,
+        left: &mut [f32],
+        right: &mut [f32],
+        frames: usize,
+        audio_ctx: Option<AudioRenderContext>,
+    ) {
+        let frames = frames
+            .min(left.len())
+            .min(right.len())
+            .min(MAX_BLOCK_FRAMES);
+        if frames == 0 {
+            return;
+        }
+
+        let any_solo = self.any_solo();
+        let coeff = self.gain_smooth_coeff;
+        let max_latency = self.clap_rack.max_latency();
+        let transport = audio_ctx.map(|ctx| transport_event(ctx, self.signature));
+
+        for slot in &mut self.channels {
+            if !slot.in_use {
+                continue;
+            }
+            let (target_gl, target_gr) = slot.target_gains(any_solo);
+
+            // Fast-path skip DSP work when track has no CLAP plugins and is completely silent & gated off.
+            if !self.clap_rack.has_any_plugin(slot.track_id)
+                && slot.synth.active_voice_count() == 0
+                && slot.current_gain_l < 1e-6
+                && slot.current_gain_r < 1e-6
+                && target_gl == 0.0
+                && target_gr == 0.0
+            {
+                slot.current_gain_l = 0.0;
+                slot.current_gain_r = 0.0;
+                slot.track_compensation.reset();
+                continue;
+            }
+
+            self.scratch_l[..frames].fill(0.0);
+            self.scratch_r[..frames].fill(0.0);
+
+            slot.synth
+                .render_add(&mut self.scratch_l, &mut self.scratch_r, frames);
+            if let Some(ctx) = audio_ctx.filter(|ctx| ctx.playing) {
+                render_track_audio_clips(
+                    &self.audio_clips,
+                    slot.track_id,
+                    &mut self.scratch_l,
+                    &mut self.scratch_r,
+                    frames,
+                    ctx,
+                );
+            }
+            let (instrument_latency, effect_latency) =
+                self.clap_rack.track_latencies(slot.track_id);
+            slot.dry_compensation.process(
+                instrument_latency,
+                &mut self.scratch_l[..frames],
+                &mut self.scratch_r[..frames],
+            );
+            self.clap_rack.process_instrument_add(
+                slot.track_id,
+                &mut self.scratch_l,
+                &mut self.scratch_r,
+                frames,
+                transport.as_ref(),
+            );
+            slot.filter
+                .process_block(&mut self.scratch_l, &mut self.scratch_r, frames);
+            self.clap_rack.process_effect_in_place(
+                slot.track_id,
+                &mut self.scratch_l,
+                &mut self.scratch_r,
+                frames,
+                transport.as_ref(),
+            );
+            slot.track_compensation.process(
+                max_latency - instrument_latency - effect_latency,
+                &mut self.scratch_l[..frames],
+                &mut self.scratch_r[..frames],
+            );
+
+            for i in 0..frames {
+                slot.current_gain_l += (target_gl - slot.current_gain_l) * coeff;
+                slot.current_gain_r += (target_gr - slot.current_gain_r) * coeff;
+
+                let l = self.scratch_l[i] * slot.current_gain_l;
+                let r = self.scratch_r[i] * slot.current_gain_r;
+
+                slot.block_peak_l = slot.block_peak_l.max(l.abs());
+                slot.block_peak_r = slot.block_peak_r.max(r.abs());
+
+                left[i] += l;
+                right[i] += r;
+            }
+        }
+    }
+}
+
+/// Real-time audio engine driving the sequencer, multi-track mixer, effects, and lock-free IPC.
+pub struct AudioEngine {
+    sequencer: Sequencer,
+    mixer: TrackMixer,
+    master_delay: StereoDelay,
+    sample_rate: u32,
+    sample_position: u64,
+    current_master_gain: f32,
+    target_master_gain: f32,
+    gain_smooth_coeff: f32,
+    scratch_left: Vec<f32>,
+    scratch_right: Vec<f32>,
+    cmd_rx: Consumer<Command>,
+    midi_rx: Consumer<LiveMidiEvent>,
+    armed_track_id: Arc<AtomicU64>,
+    midi_held_track: [u64; 128],
+    telemetry: Arc<SharedTelemetry>,
+    garbage_tx: Producer<Garbage>,
+    garbage_overflow: [Option<Garbage>; GARBAGE_OVERFLOW_SLOTS],
+    clap_cmd_rx: Consumer<ClapTrackCommand>,
+    clap_garbage_tx: Producer<ClapPluginGarbage>,
+    clap_garbage_overflow: [Option<ClapPluginGarbage>; GARBAGE_OVERFLOW_SLOTS],
+}
+
+impl AudioEngine {
+    /// Creates a single-track engine pre-initialized with Track 1 (`initial_sequence`).
+    #[must_use]
+    pub fn new(
+        sample_rate: u32,
+        initial_sequence: SequenceData,
+        loop_region: LoopRegion,
+    ) -> (Self, EngineChannels) {
+        let mut engine_and_ch = Self::create_empty(sample_rate, initial_sequence, loop_region);
+        engine_and_ch.0.mixer.upsert_track_immediate(TrackParams {
+            track_id: 1,
+            patch: SynthPatch::default(),
+            volume: 0.8,
+            pan: 0.0,
+            muted: false,
+            solo: false,
+            filter: FilterParams::default(),
+        });
+        engine_and_ch.0.mixer.snap_all_gains();
+        engine_and_ch
+    }
+
+    /// Creates a multi-track engine populated directly from `project` with no audio clips.
+    #[must_use]
+    pub fn from_project(sample_rate: u32, project: &Project) -> (Self, EngineChannels) {
+        Self::from_project_with_audio(sample_rate, project, AudioClipSchedule::default())
+    }
+
+    /// Creates a multi-track engine populated from `project` and an initial `audio_schedule`.
+    #[must_use]
+    pub fn from_project_with_audio(
+        sample_rate: u32,
+        project: &Project,
+        audio_schedule: AudioClipSchedule,
+    ) -> (Self, EngineChannels) {
+        let sequence = project.compile_sequence();
+        let (mut engine, channels) =
+            Self::create_empty(sample_rate, sequence, project.transport.loop_region);
+
+        let initial_armed = project.tracks.first().map_or(1, |t| t.id);
+        engine
+            .armed_track_id
+            .store(initial_armed, Ordering::Relaxed);
+
+        engine.sequencer.set_bpm(project.transport.bpm);
+        engine.mixer.signature = project.transport.time_signature;
+        let mv = sanitize_volume(project.master_volume);
+        engine.current_master_gain = mv;
+        engine.target_master_gain = mv;
+        engine
+            .master_delay
+            .set_params_immediate(project.master_delay);
+        engine.mixer.audio_clips =
+            AudioClips::Prepared(Box::new(PreparedAudioClips::new(audio_schedule)));
+
+        for track in project.tracks.iter().take(MAX_TRACKS) {
+            engine.mixer.upsert_track_immediate(TrackParams {
+                track_id: track.id,
+                patch: track.patch,
+                volume: track.volume,
+                pan: track.pan,
+                muted: track.muted,
+                solo: track.solo,
+                filter: track.filter,
+            });
+        }
+        engine.mixer.snap_all_gains();
+
+        engine.publish_telemetry(0.0, 0.0);
+        (engine, channels)
+    }
+
+    fn create_empty(
+        sample_rate: u32,
+        initial_sequence: SequenceData,
+        loop_region: LoopRegion,
+    ) -> (Self, EngineChannels) {
+        let sample_rate = sample_rate.max(1);
+        let (cmd_tx, cmd_rx) = RingBuffer::new(RING_CAPACITY);
+        let (midi_tx, midi_rx) = RingBuffer::new(RING_CAPACITY);
+        let (garbage_tx, garbage_rx) = RingBuffer::new(RING_CAPACITY);
+        let (clap_cmd_tx, clap_cmd_rx) = RingBuffer::new(RING_CAPACITY);
+        let (clap_garbage_tx, clap_garbage_rx) = RingBuffer::new(RING_CAPACITY);
+        let armed_track_id = Arc::new(AtomicU64::new(1));
+        let sequencer = Sequencer::new(sample_rate, initial_sequence, loop_region);
+        let telemetry = Arc::new(SharedTelemetry::new(
+            sample_rate,
+            sequencer.bpm(),
+            sequencer.is_loop_enabled(),
+        ));
+
+        let engine = Self {
+            sequencer,
+            mixer: TrackMixer::new(sample_rate),
+            master_delay: StereoDelay::new(sample_rate),
+            sample_rate,
+            sample_position: 0,
+            current_master_gain: 0.8,
+            target_master_gain: 0.8,
+            gain_smooth_coeff: compute_gain_smooth_coeff(sample_rate),
+            scratch_left: vec![0.0; MAX_BLOCK_FRAMES],
+            scratch_right: vec![0.0; MAX_BLOCK_FRAMES],
+            cmd_rx,
+            midi_rx,
+            armed_track_id: Arc::clone(&armed_track_id),
+            midi_held_track: [0; 128],
+            telemetry: Arc::clone(&telemetry),
+            garbage_tx,
+            garbage_overflow: std::array::from_fn(|_| None),
+            clap_cmd_rx,
+            clap_garbage_tx,
+            clap_garbage_overflow: std::array::from_fn(|_| None),
+        };
+
+        let channels = EngineChannels {
+            cmd_tx,
+            midi_tx,
+            armed_track_id,
+            telemetry,
+            garbage_rx,
+            clap_cmd_tx,
+            clap_garbage_rx,
+        };
+        (engine, channels)
+    }
+
+    /// Monotonic count of audio frames rendered since engine creation.
+    #[must_use]
+    pub const fn sample_position(&self) -> u64 {
+        self.sample_position
+    }
+
+    /// Current sequencer playhead sample position.
+    #[must_use]
+    pub const fn playhead_sample(&self) -> u64 {
+        self.sequencer.playhead_sample()
+    }
+
+    /// Longest active plug-in chain in samples, including the compensation on other tracks.
+    pub fn output_latency_frames(&self) -> usize {
+        self.mixer.clap_rack.max_latency()
+    }
+
+    /// Total active synth voices across all track channels.
+    #[must_use]
+    pub fn active_voice_count(&self) -> u16 {
+        self.mixer.active_voice_count()
+    }
+
+    /// Renders interleaved `f32` audio into `output`.
+    ///
+    /// Strictly real-time safe: performs zero heap allocations, zero deallocations,
+    /// zero locks, and zero logging.
+    pub fn render_interleaved_f32(&mut self, output: &mut [f32], channels: usize) {
+        self.render_interleaved_with(output, channels, |s| s);
+    }
+
+    /// Renders interleaved audio into an arbitrary sample type `T` using `convert`.
+    ///
+    /// Strictly real-time safe: performs zero heap allocations, zero deallocations,
+    /// zero locks, and zero logging.
+    pub fn render_interleaved_with<T: Copy>(
+        &mut self,
+        output: &mut [T],
+        channels: usize,
+        mut convert: impl FnMut(f32) -> T,
+    ) {
+        self.flush_garbage_overflow();
+        self.drain_commands();
+        self.drain_clap_commands();
+        self.drain_midi_events();
+        self.mixer.reset_block_peaks();
+
+        if channels == 0 || output.is_empty() {
+            self.publish_telemetry(0.0, 0.0);
+            return;
+        }
+
+        let total_frames = output.len() / channels;
+        if total_frames == 0 {
+            self.publish_telemetry(0.0, 0.0);
+            return;
+        }
+
+        let mut peak_left = 0.0_f32;
+        let mut peak_right = 0.0_f32;
+        let mut frame_offset = 0_usize;
+        let mut remaining = total_frames;
+
+        while remaining > 0 {
+            let chunk_frames = remaining.min(MAX_BLOCK_FRAMES);
+            self.scratch_left[..chunk_frames].fill(0.0);
+            self.scratch_right[..chunk_frames].fill(0.0);
+
+            self.sequencer.process_block(
+                &mut self.mixer,
+                &mut self.scratch_left,
+                &mut self.scratch_right,
+                chunk_frames,
+            );
+
+            self.master_delay.process_block(
+                &mut self.scratch_left,
+                &mut self.scratch_right,
+                chunk_frames,
+            );
+
+            let out_slice =
+                &mut output[frame_offset * channels..(frame_offset + chunk_frames) * channels];
+
+            for i in 0..chunk_frames {
+                self.current_master_gain +=
+                    (self.target_master_gain - self.current_master_gain) * self.gain_smooth_coeff;
+
+                let l = soft_clip(self.scratch_left[i] * self.current_master_gain);
+                let r = soft_clip(self.scratch_right[i] * self.current_master_gain);
+
+                peak_left = peak_left.max(l.abs());
+                peak_right = peak_right.max(r.abs());
+
+                let base = i * channels;
+                if channels == 1 {
+                    out_slice[base] = convert(0.5 * (l + r));
+                } else {
+                    out_slice[base] = convert(l);
+                    out_slice[base + 1] = convert(r);
+                    for extra in 2..channels {
+                        out_slice[base + extra] = convert(0.0);
+                    }
+                }
+            }
+
+            self.sample_position = self.sample_position.saturating_add(chunk_frames as u64);
+            frame_offset += chunk_frames;
+            remaining -= chunk_frames;
+        }
+
+        self.publish_telemetry(peak_left, peak_right);
+    }
+
+    fn publish_telemetry(&self, peak_left: f32, peak_right: f32) {
+        let mut track_peaks = [TrackPeakSnapshot::default(); MAX_TRACKS];
+        self.mixer.collect_track_peaks(&mut track_peaks);
+        self.telemetry.publish(
+            self.sample_position,
+            self.sequencer.playhead_sample(),
+            self.sequencer.playhead_tick_display(),
+            self.sequencer.is_playing(),
+            self.sequencer.is_loop_enabled(),
+            self.sequencer.bpm(),
+            self.sample_rate,
+            peak_left,
+            peak_right,
+            self.mixer.active_voice_count(),
+            self.sequencer.applied_seek_generation(),
+            &track_peaks,
+        );
+    }
+
+    fn drain_midi_events(&mut self) {
+        let armed_id = self.armed_track_id.load(Ordering::Relaxed);
+        while let Ok(ev) = self.midi_rx.pop() {
+            match ev {
+                LiveMidiEvent::NoteOn { pitch, velocity } => {
+                    let pitch = pitch.min(127);
+                    let idx = pitch as usize;
+                    let prev_track = self.midi_held_track[idx];
+                    if prev_track != 0 && prev_track != armed_id {
+                        self.mixer
+                            .note_off(prev_track, pitch, NoteSource::Live, None);
+                    }
+                    self.midi_held_track[idx] = armed_id;
+                    self.mixer
+                        .note_on(armed_id, pitch, velocity, NoteSource::Live, None);
+                }
+                LiveMidiEvent::NoteOff { pitch } => {
+                    let pitch = pitch.min(127);
+                    let idx = pitch as usize;
+                    let target = if self.midi_held_track[idx] != 0 {
+                        self.midi_held_track[idx]
+                    } else {
+                        armed_id
+                    };
+                    self.midi_held_track[idx] = 0;
+                    self.mixer.note_off(target, pitch, NoteSource::Live, None);
+                }
+                LiveMidiEvent::AllNotesOff => {
+                    self.midi_held_track.fill(0);
+                    self.mixer.all_notes_off();
+                }
+            }
+        }
+    }
+
+    fn drain_commands(&mut self) {
+        while let Ok(cmd) = self.cmd_rx.pop() {
+            match cmd {
+                Command::NoteOn {
+                    track_id,
+                    pitch,
+                    velocity,
+                } => {
+                    self.mixer
+                        .note_on(track_id, pitch, velocity, NoteSource::Live, None);
+                }
+                Command::NoteOff { track_id, pitch } => {
+                    self.mixer.note_off(track_id, pitch, NoteSource::Live, None);
+                }
+                Command::AllNotesOff => {
+                    self.midi_held_track.fill(0);
+                    self.mixer.all_notes_off();
+                }
+                Command::SetPlaying(playing) => {
+                    self.sequencer.set_playing(playing, &mut self.mixer);
+                }
+                Command::SetPlayingAcknowledged {
+                    playing,
+                    generation,
+                } => {
+                    self.sequencer.set_playing(playing, &mut self.mixer);
+                    self.sequencer.acknowledge_transport(generation);
+                }
+                Command::StopAndRewind { generation } => {
+                    self.sequencer.stop_and_rewind(generation, &mut self.mixer);
+                    self.mixer.reset_compensation();
+                }
+                Command::SeekTick { tick, generation } => {
+                    self.sequencer.seek_tick(tick, generation, &mut self.mixer);
+                    self.mixer.reset_compensation();
+                }
+                Command::SetBpm(bpm) => {
+                    self.sequencer.set_bpm(bpm);
+                }
+                Command::SetTimeSignature(signature) => {
+                    self.mixer.signature = signature;
+                }
+                Command::SetLoopEnabled(enabled) => {
+                    self.sequencer.set_loop_enabled(enabled);
+                }
+                Command::SetLoopRange {
+                    start_tick,
+                    end_tick,
+                } => {
+                    self.sequencer.set_loop_range(start_tick, end_tick);
+                }
+                Command::SetMasterVolume(vol) => {
+                    if vol.is_finite() {
+                        self.target_master_gain = vol.clamp(0.0, 1.5);
+                    }
+                }
+                Command::SetMasterDelay(delay) => {
+                    self.master_delay.set_params(delay);
+                }
+                Command::UpsertTrack {
+                    track_id,
+                    patch,
+                    volume,
+                    pan,
+                    muted,
+                    solo,
+                    filter,
+                } => {
+                    self.mixer.upsert_track(TrackParams {
+                        track_id,
+                        patch,
+                        volume,
+                        pan,
+                        muted,
+                        solo,
+                        filter,
+                    });
+                }
+                Command::RemoveTrack { track_id } => {
+                    for held in &mut self.midi_held_track {
+                        if *held == track_id {
+                            *held = 0;
+                        }
+                    }
+                    self.mixer.remove_track(track_id);
+                    let (old_inst, old_fx) = self.mixer.clap_rack.take_track(track_id);
+                    if let Some(node) = old_inst {
+                        self.retire_clap_garbage(ClapPluginGarbage::Node(node));
+                    }
+                    if let Some(node) = old_fx {
+                        self.retire_clap_garbage(ClapPluginGarbage::Node(node));
+                    }
+                }
+                Command::SetTrackVolume { track_id, volume } => {
+                    if let Some(slot) = self.mixer.find_slot_mut(track_id) {
+                        slot.volume = sanitize_volume(volume);
+                    }
+                }
+                Command::SetTrackPan { track_id, pan } => {
+                    if let Some(slot) = self.mixer.find_slot_mut(track_id) {
+                        slot.pan = sanitize_pan(pan);
+                    }
+                }
+                Command::SetTrackMute { track_id, muted } => {
+                    if let Some(slot) = self.mixer.find_slot_mut(track_id) {
+                        slot.muted = muted;
+                    }
+                }
+                Command::SetTrackSolo { track_id, solo } => {
+                    if let Some(slot) = self.mixer.find_slot_mut(track_id) {
+                        slot.solo = solo;
+                    }
+                }
+                Command::SetTrackWaveform { track_id, waveform } => {
+                    if let Some(slot) = self.mixer.find_slot_mut(track_id) {
+                        slot.synth.set_waveform(waveform);
+                    }
+                }
+                Command::SetTrackAdsr { track_id, adsr } => {
+                    if let Some(slot) = self.mixer.find_slot_mut(track_id) {
+                        slot.synth.set_adsr(adsr);
+                    }
+                }
+                Command::SetTrackGain { track_id, gain } => {
+                    if let Some(slot) = self.mixer.find_slot_mut(track_id) {
+                        slot.synth.set_voice_gain(gain);
+                    }
+                }
+                Command::SetTrackFilter { track_id, filter } => {
+                    if let Some(slot) = self.mixer.find_slot_mut(track_id) {
+                        slot.filter.set_params(filter);
+                    }
+                }
+                Command::SwapSequence(new_seq) => {
+                    let old = self.sequencer.swap_sequence(new_seq, &mut self.mixer);
+                    self.retire_garbage(Garbage::Sequence(old));
+                }
+                Command::SwapPreparedSequence(new_seq) => {
+                    let old = self
+                        .sequencer
+                        .swap_prepared_sequence(new_seq, &mut self.mixer);
+                    self.retire_garbage(Garbage::PreparedSequence(old));
+                }
+                Command::SwapAudioClips(new_schedule) => {
+                    let old = std::mem::replace(
+                        &mut self.mixer.audio_clips,
+                        AudioClips::Legacy(new_schedule),
+                    );
+                    self.retire_garbage(old.into_garbage());
+                }
+                Command::SwapPreparedAudioClips(new_schedule) => {
+                    let old = std::mem::replace(
+                        &mut self.mixer.audio_clips,
+                        AudioClips::Prepared(new_schedule),
+                    );
+                    self.retire_garbage(old.into_garbage());
+                }
+            }
+        }
+    }
+
+    fn drain_clap_commands(&mut self) {
+        while let Ok(cmd) = self.clap_cmd_rx.pop() {
+            match cmd {
+                ClapTrackCommand::SetNode {
+                    track_id,
+                    role,
+                    node,
+                } => {
+                    let was_instrument = self.mixer.clap_rack.has_active_instrument(track_id);
+                    let replacing = node.is_some();
+                    // Track removal runs on the main command queue and can overtake a queued mount.
+                    let result = if node.is_some() && self.mixer.find_slot_mut(track_id).is_none() {
+                        node.map_or(Ok(None), Err)
+                    } else {
+                        self.mixer.clap_rack.swap_node(track_id, role, node)
+                    };
+                    if result.is_ok() && role == ClapPluginRole::Instrument {
+                        let now_instrument = self.mixer.clap_rack.has_active_instrument(track_id);
+                        if was_instrument != now_instrument || (replacing && now_instrument) {
+                            self.refresh_instrument_notes(track_id, now_instrument);
+                        }
+                    }
+                    if let Ok(Some(retired)) | Err(retired) = result {
+                        self.retire_clap_garbage(ClapPluginGarbage::Node(retired));
+                    }
+                }
+                ClapTrackCommand::SetBypassed {
+                    track_id,
+                    role,
+                    bypassed,
+                } => {
+                    let before = self.mixer.clap_rack.has_active_instrument(track_id);
+                    self.mixer.clap_rack.set_bypassed(track_id, role, bypassed);
+                    let after = self.mixer.clap_rack.has_active_instrument(track_id);
+                    if before != after {
+                        self.refresh_instrument_notes(track_id, after);
+                    }
+                }
+            }
+        }
+    }
+
+    fn refresh_instrument_notes(&mut self, track_id: u64, clap_active: bool) {
+        if clap_active && let Some(track) = self.mixer.find_slot_mut(track_id) {
+            track.synth.release_source(NoteSource::Sequencer);
+        }
+        self.sequencer
+            .restore_track_notes(track_id, &mut self.mixer);
+    }
+
+    fn retire_garbage(&mut self, item: Garbage) {
+        if let Err(rtrb::PushError::Full(rejected)) = self.garbage_tx.push(item) {
+            for slot in &mut self.garbage_overflow {
+                if slot.is_none() {
+                    *slot = Some(rejected);
+                    return;
+                }
+            }
+            self.telemetry.record_leaked_garbage();
+            std::mem::forget(rejected);
+        }
+    }
+
+    fn retire_clap_garbage(&mut self, item: ClapPluginGarbage) {
+        if let Err(rtrb::PushError::Full(rejected)) = self.clap_garbage_tx.push(item) {
+            for slot in &mut self.clap_garbage_overflow {
+                if slot.is_none() {
+                    *slot = Some(rejected);
+                    return;
+                }
+            }
+            self.telemetry.record_leaked_garbage();
+            std::mem::forget(rejected);
+        }
+    }
+
+    fn flush_garbage_overflow(&mut self) {
+        for slot in &mut self.garbage_overflow {
+            if let Some(garbage) = slot.take()
+                && let Err(rtrb::PushError::Full(rejected)) = self.garbage_tx.push(garbage)
+            {
+                *slot = Some(rejected);
+                break;
+            }
+        }
+        for slot in &mut self.clap_garbage_overflow {
+            if let Some(garbage) = slot.take()
+                && let Err(rtrb::PushError::Full(rejected)) = self.clap_garbage_tx.push(garbage)
+            {
+                *slot = Some(rejected);
+                break;
+            }
+        }
+    }
+}
+
+fn sanitize_volume(volume: f32) -> f32 {
+    if volume.is_finite() {
+        volume.clamp(0.0, 1.5)
+    } else {
+        0.8
+    }
+}
+
+fn sanitize_pan(pan: f32) -> f32 {
+    if pan.is_finite() {
+        pan.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn soft_clip(sample: f32) -> f32 {
+    if !sample.is_finite() {
+        return 0.0;
+    }
+    let abs = sample.abs();
+    if abs <= 0.85 {
+        sample
+    } else {
+        let excess = abs - 0.85;
+        let compressed = 0.85 + 0.15 * (excess / 0.15).tanh();
+        sample.signum() * compressed.min(1.0)
+    }
+}
+
+fn compute_gain_smooth_coeff(sample_rate: u32) -> f32 {
+    let tau_samples = (0.01_f32 * sample_rate as f32).max(1.0);
+    1.0 - (-1.0 / tau_samples).exp()
+}
+
+fn render_track_audio_clips(
+    schedule: &AudioClips,
+    track_id: u64,
+    out_l: &mut [f32],
+    out_r: &mut [f32],
+    frames: usize,
+    ctx: AudioRenderContext,
+) {
+    let eng_sr = ctx.sample_rate.max(1);
+    let sub_start = ctx.start_sample;
+    let sub_end = sub_start.saturating_add(frames as u64);
+    let fade_len = ((0.002_f64 * f64::from(eng_sr)).round() as u64).max(1);
+
+    let mut mix_clip = |clip: &daw_core::ScheduledAudioClip| {
+        if clip.gain <= 0.0 {
+            return;
+        }
+        let buf_frames = clip.buffer.frame_count();
+        if buf_frames == 0 || clip.buffer.sample_rate == 0 {
+            return;
+        }
+
+        let clip_start_sample = tick_to_sample(clip.start_tick, ctx.bpm, eng_sr);
+        let clip_end_sample = tick_to_sample(clip.end_tick, ctx.bpm, eng_sr);
+        if clip_end_sample <= clip_start_sample {
+            return;
+        }
+
+        let overlap_start = sub_start.max(clip_start_sample);
+        let overlap_end = sub_end.min(clip_end_sample);
+        if overlap_end <= overlap_start {
+            return;
+        }
+
+        let clip_len = clip_end_sample - clip_start_sample;
+        let eff_fade = fade_len.min((clip_len / 2).max(1));
+        let loop_start_fade = ctx
+            .loop_start_sample
+            .filter(|&ls| ls > clip_start_sample && ls < clip_end_sample);
+        let loop_end_fade = ctx
+            .loop_end_sample
+            .filter(|&le| le > clip_start_sample && le <= clip_end_sample);
+
+        let buf_sr_f = f64::from(clip.buffer.sample_rate);
+        let ratio = buf_sr_f / f64::from(eng_sr);
+        let offset_samples = clip.offset_secs.max(0.0) * buf_sr_f;
+        let gain = clip.gain;
+
+        let start_idx = (overlap_start - sub_start) as usize;
+        let count = (overlap_end - overlap_start) as usize;
+
+        for k in 0..count {
+            let i = start_idx + k;
+            let s = overlap_start + (k as u64);
+            let src_pos = offset_samples + ((s - clip_start_sample) as f64) * ratio;
+            if !src_pos.is_finite() || src_pos < 0.0 {
+                continue;
+            }
+            let idx0 = src_pos.floor() as usize;
+            if idx0 >= buf_frames {
+                continue;
+            }
+            let frac = (src_pos - (idx0 as f64)) as f32;
+            let idx1 = idx0 + 1;
+            let l0 = clip.buffer.left[idx0];
+            let r0 = clip.buffer.right[idx0];
+            let (l1, r1) = if idx1 < buf_frames {
+                (clip.buffer.left[idx1], clip.buffer.right[idx1])
+            } else {
+                (0.0, 0.0)
+            };
+            let interp_l = l0 + (l1 - l0) * frac;
+            let interp_r = r0 + (r1 - r0) * frac;
+
+            // ~2 ms de-click envelope at clip boundaries and active loop edges.
+            let mut env = 1.0_f32;
+            let from_start = s - clip_start_sample;
+            if from_start < eff_fade {
+                env = env.min((from_start as f32) / (eff_fade as f32));
+            }
+            let before_end = clip_end_sample - s;
+            if before_end <= eff_fade {
+                env = env.min(((before_end - 1) as f32) / (eff_fade as f32));
+            }
+            if let Some(ls) = loop_start_fade
+                && s >= ls
+            {
+                let from_loop = s - ls;
+                if from_loop < eff_fade {
+                    env = env.min((from_loop as f32) / (eff_fade as f32));
+                }
+            }
+            if let Some(le) = loop_end_fade
+                && s < le
+            {
+                let to_loop = le - s;
+                if to_loop <= eff_fade {
+                    env = env.min(((to_loop - 1) as f32) / (eff_fade as f32));
+                }
+            }
+
+            let amp = gain * env.clamp(0.0, 1.0);
+            out_l[i] += interp_l * amp;
+            out_r[i] += interp_r * amp;
+        }
+    };
+    match schedule {
+        AudioClips::Legacy(schedule) => {
+            schedule
+                .clips
+                .iter()
+                .filter(|clip| clip.track_id == track_id)
+                .for_each(mix_clip);
+        }
+        AudioClips::Prepared(schedule) => {
+            // Include the neighboring tick on each side to account for sample rounding.
+            let first_tick = sample_to_tick_floor(sub_start, ctx.bpm, eng_sr).saturating_sub(1);
+            let last_tick = sample_to_tick_floor(sub_end, ctx.bpm, eng_sr).saturating_add(2);
+            schedule.visit(track_id, first_tick, last_tick, &mut mix_clip);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use assert_no_alloc::{AllocDisabler, assert_no_alloc, permit_alloc};
+    use daw_core::{MasterDelayParams, TimeSignature, tick_to_sample};
+
+    #[cfg(debug_assertions)]
+    #[global_allocator]
+    static A: AllocDisabler = AllocDisabler;
+
+    #[test]
+    fn multitrack_pan_mute_and_solo_isolate_channels_click_free() {
+        let mut project = Project::demo_4bar();
+        project.tracks[0].pan = -1.0; // Track 1 hard left
+        let t2 = project.add_track("Right Track");
+        let c2 = project.add_clip(t2, "Right Clip", 0, 3_840).unwrap();
+        project.add_note(t2, c2, 72, 110, 0, 1_920).unwrap();
+        project.track_mut(t2).unwrap().pan = 1.0; // Track 2 hard right
+
+        let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+        channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+
+        let mut buf = vec![0.0_f32; 512 * 2];
+        for _ in 0..4 {
+            engine.render_interleaved_f32(&mut buf, 2);
+        }
+
+        // Mute Track 1 -> Left channel drops toward 0 while Right channel keeps Track 2 audio.
+        channels
+            .cmd_tx
+            .push(Command::SetTrackMute {
+                track_id: 1,
+                muted: true,
+            })
+            .unwrap();
+        for _ in 0..8 {
+            engine.render_interleaved_f32(&mut buf, 2);
+        }
+        let (pairs, _) = buf.as_chunks::<2>();
+        let peak_l_muted: f32 = pairs.iter().map(|f| f[0].abs()).fold(0.0, f32::max);
+        let peak_r_active: f32 = pairs.iter().map(|f| f[1].abs()).fold(0.0, f32::max);
+        assert!(
+            peak_l_muted < 1e-4,
+            "expected muted left track, got {peak_l_muted}"
+        );
+        assert!(
+            peak_r_active > 0.05,
+            "expected audible right track, got {peak_r_active}"
+        );
+
+        // Solo Track 1 (even unmuted) -> Right channel drops toward 0 while Left plays!
+        channels
+            .cmd_tx
+            .push(Command::SetTrackMute {
+                track_id: 1,
+                muted: false,
+            })
+            .unwrap();
+        channels
+            .cmd_tx
+            .push(Command::SetTrackSolo {
+                track_id: 1,
+                solo: true,
+            })
+            .unwrap();
+        for _ in 0..8 {
+            engine.render_interleaved_f32(&mut buf, 2);
+        }
+        let (pairs, _) = buf.as_chunks::<2>();
+        let peak_l_solo: f32 = pairs.iter().map(|f| f[0].abs()).fold(0.0, f32::max);
+        let peak_r_solo_off: f32 = pairs.iter().map(|f| f[1].abs()).fold(0.0, f32::max);
+        assert!(
+            peak_l_solo > 0.05,
+            "expected soloed left track, got {peak_l_solo}"
+        );
+        assert!(
+            peak_r_solo_off < 1e-4,
+            "expected non-solo right track silent, got {peak_r_solo_off}"
+        );
+    }
+
+    #[test]
+    fn headless_multi_track_render_is_allocation_free_and_non_silent() {
+        let mut project = Project::demo_4bar();
+        let t2 = project.add_track("Counter Harmony");
+        let c2 = project.add_clip(t2, "Harmony", 0, 15_360).unwrap();
+        project.add_note(t2, c2, 72, 100, 0, 3_840).unwrap();
+
+        let sample_rate = 48_000_u32;
+        let swapped_seq_1 = Box::new(project.compile_sequence());
+        let swapped_seq_2 = Box::new(project.compile_sequence());
+        let (mut engine, mut channels) = AudioEngine::from_project(sample_rate, &project);
+
+        channels.cmd_tx.push(Command::SetBpm(120.0)).unwrap();
+        channels.cmd_tx.push(Command::SetLoopEnabled(true)).unwrap();
+        channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+        channels
+            .cmd_tx
+            .push(Command::SwapSequence(swapped_seq_1))
+            .unwrap();
+
+        let block_frames = 512_usize;
+        let channels_count = 2_usize;
+        let mut buffer = vec![0.0_f32; block_frames * channels_count];
+
+        let loop_frames = tick_to_sample(
+            4 * TimeSignature::FOUR_FOUR.ticks_per_bar(),
+            120.0,
+            sample_rate,
+        );
+        let target_frames = (loop_frames * 5) / 2;
+        let blocks = (target_frames as usize).div_ceil(block_frames);
+
+        let mut second_swap = Some(swapped_seq_2);
+        let mut peak = 0.0_f32;
+        let mut rendered_frames = 0_u64;
+
+        assert_no_alloc(|| {
+            for block_idx in 0..blocks {
+                match block_idx {
+                    60 => {
+                        let _ = channels.cmd_tx.push(Command::SetTrackVolume {
+                            track_id: 1,
+                            volume: 0.75,
+                        });
+                        let _ = channels.cmd_tx.push(Command::SetTrackPan {
+                            track_id: 1,
+                            pan: -0.35,
+                        });
+                        let _ = channels.cmd_tx.push(Command::SetTrackPan {
+                            track_id: t2,
+                            pan: 0.35,
+                        });
+                        let _ = channels.cmd_tx.push(Command::SetTrackFilter {
+                            track_id: 1,
+                            filter: FilterParams {
+                                enabled: true,
+                                cutoff_hz: 2_400.0,
+                                resonance: 0.3,
+                            },
+                        });
+                        let _ = channels
+                            .cmd_tx
+                            .push(Command::SetMasterDelay(MasterDelayParams {
+                                enabled: true,
+                                time_ms: 250.0,
+                                feedback: 0.3,
+                                mix: 0.2,
+                            }));
+                    }
+                    120 => {
+                        let _ = channels.cmd_tx.push(Command::SetTrackMute {
+                            track_id: t2,
+                            muted: true,
+                        });
+                        let _ = channels.cmd_tx.push(Command::SetBpm(132.0));
+                        let _ = channels.cmd_tx.push(Command::NoteOn {
+                            track_id: 1,
+                            pitch: 72,
+                            velocity: 110,
+                        });
+                    }
+                    180 => {
+                        let _ = channels.cmd_tx.push(Command::NoteOff {
+                            track_id: 1,
+                            pitch: 72,
+                        });
+                        let _ = channels.cmd_tx.push(Command::SetTrackMute {
+                            track_id: t2,
+                            muted: false,
+                        });
+                        let _ = channels.cmd_tx.push(Command::SetTrackSolo {
+                            track_id: 1,
+                            solo: true,
+                        });
+                    }
+                    240 => {
+                        let _ = channels.cmd_tx.push(Command::SetTrackSolo {
+                            track_id: 1,
+                            solo: false,
+                        });
+                        let _ = channels.cmd_tx.push(Command::UpsertTrack {
+                            track_id: 99,
+                            patch: SynthPatch::default(),
+                            volume: 0.6,
+                            pan: 0.0,
+                            muted: false,
+                            solo: false,
+                            filter: FilterParams::default(),
+                        });
+                    }
+                    300 => {
+                        let _ = channels.cmd_tx.push(Command::SeekTick {
+                            tick: 1_920,
+                            generation: 1,
+                        });
+                        if let Some(seq) = second_swap.take() {
+                            let _ = channels.cmd_tx.push(Command::SwapSequence(seq));
+                        }
+                    }
+                    400 => {
+                        let _ = channels.cmd_tx.push(Command::SetBpm(120.0));
+                    }
+                    _ => {}
+                }
+
+                engine.render_interleaved_f32(&mut buffer, channels_count);
+                for &sample in &buffer {
+                    assert!(sample.is_finite(), "NaN or Inf encountered in audio buffer");
+                    assert!(sample.abs() <= 1.0, "sample exceeded [-1.0, 1.0]: {sample}");
+                    peak = peak.max(sample.abs());
+                }
+                rendered_frames += block_frames as u64;
+            }
+        });
+
+        assert_eq!(engine.sample_position(), rendered_frames);
+        assert!(
+            peak > 0.05,
+            "expected audible multi-track output, got peak {peak}"
+        );
+        assert!(engine.playhead_sample() < loop_frames);
+
+        let snap = channels.telemetry.read_and_reset_peaks();
+        assert_eq!(snap.sample_position, rendered_frames);
+        assert_eq!(snap.applied_seek_generation, 1);
+        assert_eq!(snap.leaked_garbage_count, 0);
+        assert!(snap.peak_left.is_finite() && snap.peak_left > 0.05);
+        assert!(snap.peak_right.is_finite() && snap.peak_right > 0.05);
+        assert!(snap.track_peak(1).0 > 0.01 && snap.track_peak(1).1 > 0.01);
+        assert!(snap.track_peak(t2).0 > 0.0 || snap.track_peak(t2).1 > 0.0);
+
+        let retired_1 = channels.garbage_rx.pop();
+        let retired_2 = channels.garbage_rx.pop();
+        assert!(retired_1.is_ok());
+        assert!(retired_2.is_ok());
+        permit_alloc(|| {
+            drop(retired_1);
+            drop(retired_2);
+        });
+    }
+
+    #[test]
+    fn seek_generation_updates_on_seek_tick_and_stop_and_rewind() {
+        let project = Project::demo_4bar();
+        let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+        let mut buf = [0.0_f32; 256];
+
+        channels
+            .cmd_tx
+            .push(Command::SeekTick {
+                tick: 3_840,
+                generation: 4,
+            })
+            .unwrap();
+        engine.render_interleaved_f32(&mut buf, 2);
+        let snap1 = channels.telemetry.read_and_reset_peaks();
+        assert_eq!(snap1.applied_seek_generation, 4);
+        assert_eq!(snap1.playhead_tick, 3_840);
+
+        channels
+            .cmd_tx
+            .push(Command::StopAndRewind { generation: 5 })
+            .unwrap();
+        engine.render_interleaved_f32(&mut buf, 2);
+        let snap2 = channels.telemetry.read_and_reset_peaks();
+        assert_eq!(snap2.applied_seek_generation, 5);
+        assert_eq!(snap2.playhead_tick, 0);
+        assert!(!snap2.playing);
+    }
+
+    #[test]
+    fn from_project_prevents_block0_solo_bleed_and_filter_transient() {
+        // 1. Solo bleed check: Track 1 has a note at tick 0, Track 2 is soloed.
+        // Block 0 must emit zero sound from Track 1 immediately at startup.
+        let mut solo_proj = Project::demo_4bar();
+        let t2 = solo_proj.add_track("Soloed Track");
+        solo_proj.track_mut(t2).unwrap().solo = true;
+
+        let (mut solo_engine, mut solo_ch) = AudioEngine::from_project(48_000, &solo_proj);
+        solo_ch.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+        let mut solo_buf = [0.0_f32; 256 * 2];
+        solo_engine.render_interleaved_f32(&mut solo_buf, 2);
+        let peak_solo_bleed = solo_buf.iter().fold(0.0_f32, |a, &x| a.max(x.abs()));
+        assert!(
+            peak_solo_bleed < 1e-6,
+            "expected zero block-0 bleed from non-soloed Track 1 when Track 2 is soloed, got {peak_solo_bleed}"
+        );
+
+        // 2. Startup LPF purity: Block 0 through an enabled 200 Hz LPF must already be
+        // heavily attenuated at high frequencies compared to an unfiltered sawtooth.
+        let mut dry_proj = Project::demo_4bar();
+        dry_proj.tracks[0].filter.enabled = false;
+        let (mut dry_engine, mut dry_ch) = AudioEngine::from_project(48_000, &dry_proj);
+        dry_ch.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+
+        let mut filt_proj = Project::demo_4bar();
+        filt_proj.tracks[0].filter = FilterParams {
+            enabled: true,
+            cutoff_hz: 200.0,
+            resonance: 0.0,
+        };
+        let (mut filt_engine, mut filt_ch) = AudioEngine::from_project(48_000, &filt_proj);
+        filt_ch.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+
+        let mut dry_buf = [0.0_f32; 512 * 2];
+        let mut filt_buf = [0.0_f32; 512 * 2];
+        dry_engine.render_interleaved_f32(&mut dry_buf, 2);
+        filt_engine.render_interleaved_f32(&mut filt_buf, 2);
+
+        let hf_dry: f32 = dry_buf
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| c[0])
+            .collect::<Vec<_>>()
+            .windows(2)
+            .map(|w| (w[1] - w[0]).powi(2))
+            .sum();
+        let hf_filt: f32 = filt_buf
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| c[0])
+            .collect::<Vec<_>>()
+            .windows(2)
+            .map(|w| (w[1] - w[0]).powi(2))
+            .sum();
+        assert!(
+            hf_filt < hf_dry * 0.15,
+            "expected block-0 200 Hz LPF attenuation with zero startup ramp transient: dry={hf_dry}, filt={hf_filt}"
+        );
+    }
+
+    #[test]
+    fn collect_track_peaks_preserves_slot_indices_after_earlier_track_removal() {
+        let mut project = Project::demo_4bar();
+        let t2 = project.add_track("Track Two");
+        let _t3 = project.add_track("Track Three");
+        let c2 = project.add_clip(t2, "C2", 0, 3_840).unwrap();
+        project.add_note(t2, c2, 72, 120, 0, 1_920).unwrap();
+
+        let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+        channels
+            .cmd_tx
+            .push(Command::RemoveTrack { track_id: 1 })
+            .unwrap();
+        channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+
+        let mut buf = [0.0_f32; 512 * 2];
+        engine.render_interleaved_f32(&mut buf, 2);
+        let snap = channels.telemetry.read_and_reset_peaks();
+
+        assert_eq!(snap.track_peaks[0].track_id, 0);
+        assert_eq!(snap.track_peaks[1].track_id, t2);
+        assert!(snap.track_peaks[1].peak_left > 0.01);
+        assert!(snap.track_peak(t2).0 > 0.01);
+    }
+
+    #[test]
+    fn live_midi_events_route_to_armed_track_allocation_free() {
+        let mut project = Project::demo_4bar();
+        project.tracks[0].pan = -1.0; // Track 1 hard left
+        let t2 = project.add_track("Track Two");
+        project.track_mut(t2).unwrap().pan = 1.0; // Track 2 hard right
+
+        let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+        channels.armed_track_id.store(t2, Ordering::Relaxed);
+
+        let mut buf = vec![0.0_f32; 512 * 2];
+        assert_no_alloc(|| {
+            let _ = channels.midi_tx.push(LiveMidiEvent::NoteOn {
+                pitch: 69,
+                velocity: 120,
+            });
+            for _ in 0..4 {
+                engine.render_interleaved_f32(&mut buf, 2);
+            }
+        });
+
+        let (pairs, _) = buf.as_chunks::<2>();
+        let peak_l: f32 = pairs.iter().map(|f| f[0].abs()).fold(0.0, f32::max);
+        let peak_r: f32 = pairs.iter().map(|f| f[1].abs()).fold(0.0, f32::max);
+        assert!(peak_l < 1e-5, "expected silent Left track 1, got {peak_l}");
+        assert!(
+            peak_r > 0.05,
+            "expected audible Right armed track 2, got {peak_r}"
+        );
+
+        assert_no_alloc(|| {
+            let _ = channels.midi_tx.push(LiveMidiEvent::AllNotesOff);
+            channels.armed_track_id.store(1, Ordering::Relaxed);
+            let _ = channels.midi_tx.push(LiveMidiEvent::NoteOn {
+                pitch: 60,
+                velocity: 120,
+            });
+            for _ in 0..8 {
+                engine.render_interleaved_f32(&mut buf, 2);
+            }
+        });
+
+        let (pairs, _) = buf.as_chunks::<2>();
+        let peak_l2: f32 = pairs.iter().map(|f| f[0].abs()).fold(0.0, f32::max);
+        assert!(
+            peak_l2 > 0.05,
+            "expected audible Left armed track 1, got {peak_l2}"
+        );
+    }
+
+    #[test]
+    fn hardware_midi_note_tracks_originating_armed_track_on_note_off() {
+        let mut project = Project::demo_4bar();
+        let t2 = project.add_track("Second Track");
+        let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+
+        // Hold MIDI note on Track 1, then switch armed track to Track 2 before NoteOff arrives.
+        channels.armed_track_id.store(1, Ordering::Relaxed);
+        channels
+            .midi_tx
+            .push(LiveMidiEvent::NoteOn {
+                pitch: 64,
+                velocity: 115,
+            })
+            .unwrap();
+
+        let mut buf = [0.0_f32; 512 * 2];
+        engine.render_interleaved_f32(&mut buf, 2);
+        assert_eq!(engine.active_voice_count(), 1);
+
+        channels.armed_track_id.store(t2, Ordering::Relaxed);
+        channels
+            .midi_tx
+            .push(LiveMidiEvent::NoteOff { pitch: 64 })
+            .unwrap();
+
+        // Render enough frames for ADSR release (~0.25 s = ~24 blocks) and verify voice releases to 0.
+        for _ in 0..32 {
+            engine.render_interleaved_f32(&mut buf, 2);
+        }
+        assert_eq!(
+            engine.active_voice_count(),
+            0,
+            "expected Track 1 voice to release cleanly after armed track switched"
+        );
+    }
+
+    #[test]
+    fn remove_track_and_slot_reuse_produces_exact_zero_no_stale_tail() {
+        let mut project = Project::demo_4bar();
+        // Long release on Track 1 so removing it during note tail would normally linger.
+        project.tracks[0].patch.adsr.release_secs = 2.0;
+        let t1 = project.tracks[0].id;
+        let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+
+        channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+        let mut buf = [0.0_f32; 256 * 2];
+        engine.render_interleaved_f32(&mut buf, 2);
+        assert!(engine.active_voice_count() > 0);
+
+        // Pause transport, remove Track 1, and immediately insert a new quiet track in slot 0.
+        channels.cmd_tx.push(Command::SetPlaying(false)).unwrap();
+        channels
+            .cmd_tx
+            .push(Command::RemoveTrack { track_id: t1 })
+            .unwrap();
+        channels
+            .cmd_tx
+            .push(Command::UpsertTrack {
+                track_id: 999,
+                patch: SynthPatch::default(),
+                volume: 1.0,
+                pan: 0.0,
+                muted: false,
+                solo: false,
+                filter: FilterParams::default(),
+            })
+            .unwrap();
+
+        engine.render_interleaved_f32(&mut buf, 2);
+        let peak = buf.iter().fold(0.0_f32, |a, &x| a.max(x.abs()));
+        assert!(
+            peak == 0.0,
+            "expected exact zero output from reused slot with no frozen release tail, got {peak}"
+        );
+    }
+
+    #[test]
+    fn audio_clip_pitch_resampling_and_swap_are_allocation_free() {
+        use core::f32::consts::TAU;
+        use daw_core::{DecodedAudio, LoopRegion, ScheduledAudioClip};
+
+        // 44.1 kHz stereo 4,000 Hz tone (0.5 s) played inside a 48 kHz AudioEngine:
+        // linear resampling keeps pitch at 4,000 Hz (~12.0 samples/cycle at 48 kHz)
+        // and lets a 12 dB/oct 200 Hz LPF attenuate it sharply.
+        let src_sr = 44_100_u32;
+        let src_frames = 22_050_usize;
+        let mut left = Vec::with_capacity(src_frames);
+        let mut right = Vec::with_capacity(src_frames);
+        for i in 0..src_frames {
+            let s = ((i as f32) * 4_000.0 * TAU / (src_sr as f32)).sin() * 0.6;
+            left.push(s);
+            right.push(s);
+        }
+        let decoded = Arc::new(DecodedAudio {
+            sample_rate: src_sr,
+            left,
+            right,
+            peaks: vec![(-0.6, 0.6); 64],
+        });
+
+        let mut project = Project::demo_4bar();
+        project.tracks[0].clips.clear();
+        project.tracks[0].pan = -1.0; // Hard left -> audio clip must obey track pan!
+        let t2 = project.add_track("Empty Track 2");
+        project.transport.loop_region = LoopRegion::bars(0, 1, TimeSignature::FOUR_FOUR, true);
+
+        let initial_schedule = AudioClipSchedule {
+            clips: vec![ScheduledAudioClip {
+                track_id: 1,
+                clip_id: 500,
+                start_tick: 0,
+                end_tick: 1_920, // 1.0 s @ 120 BPM
+                offset_secs: 0.0,
+                gain: 1.0,
+                buffer: Arc::clone(&decoded),
+            }],
+        };
+        let replacement_schedule = Box::new(AudioClipSchedule {
+            clips: vec![ScheduledAudioClip {
+                track_id: 1,
+                clip_id: 501,
+                start_tick: 0,
+                end_tick: 3_840,
+                offset_secs: 0.0,
+                gain: 0.9,
+                buffer: Arc::clone(&decoded),
+            }],
+        });
+
+        let (mut engine, mut channels) =
+            AudioEngine::from_project_with_audio(48_000, &project, initial_schedule);
+        channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+
+        let mut swap_holder = Some(replacement_schedule);
+        let mut buf = vec![0.0_f32; 512 * 2];
+        let mut peak_l = 0.0_f32;
+        let mut peak_r = 0.0_f32;
+        let mut zero_crossings_pos = 0_usize;
+
+        assert_no_alloc(|| {
+            // Render > 1.25 loops (240 blocks @ 512 frames = 122,880 frames > 96,000-frame 1-bar loop).
+            for block_idx in 0..240 {
+                if block_idx == 20
+                    && let Some(sched) = swap_holder.take()
+                {
+                    let _ = channels.cmd_tx.push(Command::SwapAudioClips(sched));
+                }
+                engine.render_interleaved_f32(&mut buf, 2);
+                let pairs = buf.as_chunks::<2>().0;
+                for frame in pairs {
+                    assert!(frame[0].is_finite() && frame[1].is_finite());
+                    peak_l = peak_l.max(frame[0].abs());
+                    peak_r = peak_r.max(frame[1].abs());
+                }
+                if block_idx == 30 {
+                    for w in pairs.windows(2) {
+                        if w[0][0] <= 0.0 && w[1][0] > 0.0 {
+                            zero_crossings_pos += 1;
+                        }
+                    }
+                }
+            }
+
+            // Track filter affects the audio clip cleanly.
+            let _ = channels.cmd_tx.push(Command::SeekTick {
+                tick: 240,
+                generation: 10,
+            });
+            let _ = channels.cmd_tx.push(Command::SetTrackFilter {
+                track_id: 1,
+                filter: FilterParams {
+                    enabled: true,
+                    cutoff_hz: 200.0,
+                    resonance: 0.0,
+                },
+            });
+            for _ in 0..6 {
+                engine.render_interleaved_f32(&mut buf, 2);
+            }
+            let filt_peak_l = buf
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|f| f[0].abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                filt_peak_l < peak_l * 0.25,
+                "expected 200 Hz LPF to attenuate 4 kHz audio clip: dry={peak_l}, filt={filt_peak_l}"
+            );
+
+            // Track Mute silences the audio clip cleanly.
+            let _ = channels.cmd_tx.push(Command::SetTrackMute {
+                track_id: 1,
+                muted: true,
+            });
+            for _ in 0..8 {
+                engine.render_interleaved_f32(&mut buf, 2);
+            }
+            let muted_peak = buf.iter().fold(0.0_f32, |a, &x| a.max(x.abs()));
+            assert!(
+                muted_peak < 1e-4,
+                "expected muted track audio clip silence, got {muted_peak}"
+            );
+
+            // Track Solo on Track 2 (even when Track 1 is unmuted) silences Track 1 audio clip.
+            let _ = channels.cmd_tx.push(Command::SetTrackMute {
+                track_id: 1,
+                muted: false,
+            });
+            let _ = channels.cmd_tx.push(Command::SetTrackSolo {
+                track_id: t2,
+                solo: true,
+            });
+            for _ in 0..8 {
+                engine.render_interleaved_f32(&mut buf, 2);
+            }
+            let solo_silenced_peak = buf.iter().fold(0.0_f32, |a, &x| a.max(x.abs()));
+            assert!(
+                solo_silenced_peak < 1e-4,
+                "expected soloed Track 2 to silence Track 1 audio clip, got {solo_silenced_peak}"
+            );
+        });
+
+        // 512 frames @ 48 kHz = 10.67 ms -> 4,000 Hz has ~42.7 positive zero crossings.
+        assert!(
+            (40..=45).contains(&zero_crossings_pos),
+            "expected ~42-43 cycles @ 4 kHz in 512 frames at 48 kHz (resampled from 44.1 kHz), got {zero_crossings_pos}"
+        );
+        assert!(
+            peak_l > 0.1,
+            "expected audible Left channel audio clip, got {peak_l}"
+        );
+        assert!(
+            peak_r < 1e-4,
+            "expected silent Right channel under hard-left track pan, got {peak_r}"
+        );
+
+        let retired = channels.garbage_rx.pop();
+        assert!(
+            retired.is_ok(),
+            "expected retired AudioClipSchedule on garbage_rx"
+        );
+        assert!(matches!(retired, Ok(Garbage::PreparedAudioClips(_))));
+        permit_alloc(|| {
+            drop(retired);
+            drop(decoded);
+        });
+    }
+
+    #[test]
+    fn audio_engine_mounts_and_retires_clap_plugins_allocation_free() {
+        use crate::clap_host::{ClapPluginRole, LoadedClapPlugin};
+
+        let (synth_entry, fx_entry) = crate::clap_host::tests::load_test_entries();
+        let project = Project::demo_4bar();
+        let track_id = project.tracks[0].id;
+        let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+
+        let (mut loaded_synth, synth_node) = LoadedClapPlugin::load_from_entry(
+            &synth_entry,
+            "/virtual/synth.clap",
+            "org.overdaw.test.synth",
+            "Test CLAP Synth",
+            ClapPluginRole::Instrument,
+            48_000,
+            MAX_BLOCK_FRAMES,
+            None,
+        )
+        .unwrap();
+        let (mut loaded_fx, fx_node) = LoadedClapPlugin::load_from_entry(
+            &fx_entry,
+            "/virtual/fx.clap",
+            "org.overdaw.test.halfgain",
+            "Test Half Gain FX",
+            ClapPluginRole::Effect,
+            48_000,
+            MAX_BLOCK_FRAMES,
+            None,
+        )
+        .unwrap();
+
+        channels
+            .clap_cmd_tx
+            .push(ClapTrackCommand::SetNode {
+                track_id,
+                role: ClapPluginRole::Instrument,
+                node: Some(synth_node),
+            })
+            .unwrap();
+        channels
+            .clap_cmd_tx
+            .push(ClapTrackCommand::SetNode {
+                track_id,
+                role: ClapPluginRole::Effect,
+                node: Some(fx_node),
+            })
+            .unwrap();
+
+        let mut buf = vec![0.0_f32; 256 * 2];
+        let mut active_peak = 0.0_f32;
+
+        assert_no_alloc(|| {
+            engine.render_interleaved_f32(&mut [], 2);
+            let _ = channels.cmd_tx.push(Command::NoteOn {
+                track_id,
+                pitch: 64,
+                velocity: 120,
+            });
+            for _ in 0..4 {
+                engine.render_interleaved_f32(&mut buf, 2);
+                active_peak = active_peak.max(buf.iter().fold(0.0_f32, |m, &s| m.max(s.abs())));
+            }
+            let _ = channels.cmd_tx.push(Command::NoteOff {
+                track_id,
+                pitch: 64,
+            });
+            // Detach both CLAP nodes without dropping them inside the audio callback.
+            let _ = channels.clap_cmd_tx.push(ClapTrackCommand::SetNode {
+                track_id,
+                role: ClapPluginRole::Instrument,
+                node: None,
+            });
+            let _ = channels.clap_cmd_tx.push(ClapTrackCommand::SetNode {
+                track_id,
+                role: ClapPluginRole::Effect,
+                node: None,
+            });
+            engine.render_interleaved_f32(&mut buf, 2);
+        });
+
+        assert!(
+            active_peak > 0.05,
+            "expected audible CLAP instrument + FX output through AudioEngine, got {active_peak}"
+        );
+        assert_eq!(
+            engine.active_voice_count(),
+            0,
+            "CLAP routed note used the built-in synth"
+        );
+
+        let mut retired_count = 0;
+        while let Ok(ClapPluginGarbage::Node(node)) = channels.clap_garbage_rx.pop() {
+            retired_count += 1;
+            if node.instance_id() == loaded_synth.instance_id() {
+                loaded_synth.deactivate_node(node);
+            } else if node.instance_id() == loaded_fx.instance_id() {
+                loaded_fx.deactivate_node(node);
+            }
+        }
+        assert_eq!(retired_count, 2);
+
+        let (mut loaded_synth, synth_node) = LoadedClapPlugin::load_from_entry(
+            &synth_entry,
+            "/virtual/synth.clap",
+            "org.overdaw.test.synth",
+            "Test CLAP Synth",
+            ClapPluginRole::Instrument,
+            48_000,
+            MAX_BLOCK_FRAMES,
+            None,
+        )
+        .unwrap();
+        assert_no_alloc(|| {
+            channels
+                .clap_cmd_tx
+                .push(ClapTrackCommand::SetNode {
+                    track_id,
+                    role: ClapPluginRole::Instrument,
+                    node: Some(synth_node),
+                })
+                .unwrap();
+            channels
+                .cmd_tx
+                .push(Command::RemoveTrack { track_id })
+                .unwrap();
+            engine.render_interleaved_f32(&mut buf, 2);
+        });
+        let ClapPluginGarbage::Node(retired) = channels.clap_garbage_rx.pop().unwrap();
+        assert_eq!(retired.instance_id(), loaded_synth.instance_id());
+        loaded_synth.deactivate_node(retired);
+    }
+
+    #[test]
+    fn clap_effect_latency_is_compensated_across_tracks() {
+        use crate::clap_host::LoadedClapPlugin;
+        use daw_core::{DecodedAudio, ScheduledAudioClip};
+
+        let mut project = Project::demo_4bar();
+        project.transport.loop_region.enabled = false;
+        project.master_volume = 1.0;
+        project.tracks[0].clips.clear();
+        project.tracks[0].pan = -1.0;
+        project.tracks[0].volume = 1.0;
+        let left = project.tracks[0].id;
+        let right = project.add_track("With plug-in");
+        let track = project.track_mut(right).unwrap();
+        track.pan = 1.0;
+        track.volume = 1.0;
+
+        let mut samples = vec![0.0; 512];
+        samples[256] = 0.5;
+        let buffer = Arc::new(DecodedAudio {
+            sample_rate: 48_000,
+            left: samples.clone(),
+            right: samples,
+            peaks: Vec::new(),
+        });
+        let schedule = AudioClipSchedule {
+            clips: [left, right]
+                .into_iter()
+                .map(|track_id| ScheduledAudioClip {
+                    track_id,
+                    clip_id: track_id,
+                    start_tick: 0,
+                    end_tick: 960,
+                    offset_secs: 0.0,
+                    gain: 1.0,
+                    buffer: Arc::clone(&buffer),
+                })
+                .collect(),
+        };
+        let entry = crate::clap_host::tests::load_latency_entry();
+        let (loaded, node) = LoadedClapPlugin::load_from_entry(
+            &entry,
+            "/virtual/latency.clap",
+            "org.overdaw.test.latency",
+            "Test Delay",
+            ClapPluginRole::Effect,
+            48_000,
+            MAX_BLOCK_FRAMES,
+            None,
+        )
+        .unwrap();
+        let (mut engine, mut channels) =
+            AudioEngine::from_project_with_audio(48_000, &project, schedule);
+        channels
+            .clap_cmd_tx
+            .push(ClapTrackCommand::SetNode {
+                track_id: right,
+                role: ClapPluginRole::Effect,
+                node: Some(node),
+            })
+            .unwrap();
+        channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+        let mut output = vec![0.0; 1024];
+        assert_no_alloc(|| {
+            for block in output.chunks_mut(194) {
+                engine.render_interleaved_f32(block, 2);
+            }
+        });
+        assert_eq!(engine.output_latency_frames(), 37);
+        let nonzero: Vec<_> = output
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(_, frame)| frame.iter().any(|&sample| sample.abs() > 0.001))
+            .collect();
+        assert_eq!(nonzero.len(), 1);
+        assert_eq!(nonzero[0].0, 256 + 37);
+        assert!((nonzero[0].1[0] - 0.5).abs() < 0.001);
+        assert!((nonzero[0].1[1] - 0.25).abs() < 0.001);
+        drop(engine);
+        drop(loaded);
+    }
+}

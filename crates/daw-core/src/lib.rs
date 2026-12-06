@@ -1,0 +1,36 @@
+//! Pure musical data models, sample-accurate timing math, undo/redo history,
+//! Standard MIDI File import/export, and lock-free engine communication types.
+//!
+//! `daw-core` intentionally has zero audio-driver or UI dependencies so its
+//! timing conversions, serialization, MIDI codec, and history stack can be
+//! unit-tested quickly in isolation.
+
+pub mod command;
+pub mod file_io;
+pub mod history;
+mod intervals;
+pub mod midi;
+pub mod model;
+pub mod time;
+
+pub use command::{
+    AudioClipSchedule, Command, DecodedAudio, Garbage, LiveMidiEvent, NoteEvent, NoteEventKind,
+    PreparedAudioClips, PreparedSequence, ScheduledAudioClip, SequenceData, SequenceNoteIndex,
+    SharedTelemetry, TelemetrySnapshot, TrackPeakSnapshot,
+};
+pub use history::UndoHistory;
+pub use midi::{
+    ImportedMidi, ImportedMidiTrack, MidiFileError, export_project_to_midi_bytes,
+    export_project_to_midi_file, import_midi_bytes, import_midi_file,
+};
+pub use model::{
+    AdsrParams, AudioClip, ClapPluginConfig, Clip, FilterParams, MAX_TRACKS, MasterDelayParams,
+    MidiNote, Project, SynthPatch, Track, TransportState, Waveform,
+};
+pub use time::{
+    DEFAULT_BPM, GridDivision, LoopRegion, MAX_BPM, MIN_BPM, MusicalPosition, PPQ, SegmentStep,
+    TimeSignature, clamp_bpm, next_loop_segment, sample_to_beat_f64, sample_to_musical_position,
+    sample_to_tick, sample_to_tick_floor, samples_per_beat, samples_per_tick, snap_tick,
+    snap_tick_floor, tick_to_musical_position, tick_to_sample, wrap_sample_in_loop,
+    wrap_tick_in_loop,
+};

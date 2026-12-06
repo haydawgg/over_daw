@@ -1,0 +1,610 @@
+//! Lock-free command, sequence snapshot, and atomic telemetry types exchanged
+//! between the UI thread and the real-time audio callback thread.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
+
+use serde::{Deserialize, Serialize};
+
+use crate::intervals::Intervals;
+use crate::model::{AdsrParams, FilterParams, MAX_TRACKS, MasterDelayParams, SynthPatch, Waveform};
+use crate::time::{DEFAULT_BPM, TimeSignature};
+
+/// Sequencer event type. `NoteOff` sorts before `NoteOn` at identical ticks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NoteEventKind {
+    NoteOff,
+    NoteOn,
+}
+
+impl NoteEventKind {
+    /// Deterministic sort key ensuring `NoteOff` is processed before `NoteOn` on the same tick.
+    #[must_use]
+    pub const fn sort_order(self) -> u8 {
+        match self {
+            Self::NoteOff => 0,
+            Self::NoteOn => 1,
+        }
+    }
+}
+
+/// Pre-sorted MIDI event inside a [`SequenceData`] snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteEvent {
+    pub tick: u64,
+    pub kind: NoteEventKind,
+    pub track_id: u64,
+    pub note_id: u64,
+    pub pitch: u8,
+    pub velocity: u8,
+}
+
+/// Immutable sequence snapshot allocated on the UI thread and swapped into the engine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SequenceData {
+    pub events: Vec<NoteEvent>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PreparedSequence {
+    pub sequence: Box<SequenceData>,
+    pub notes: SequenceNoteIndex,
+}
+
+impl PreparedSequence {
+    pub fn new(sequence: SequenceData) -> Self {
+        let notes = SequenceNoteIndex::new(&sequence);
+        Self {
+            sequence: Box::new(sequence),
+            notes,
+        }
+    }
+}
+
+/// Note spans indexed before publication to the audio thread.
+#[derive(Debug, Clone, Default)]
+pub struct SequenceNoteIndex {
+    spans: Intervals<(NoteEvent, u64)>,
+    by_id: HashMap<(u64, u64), (NoteEvent, u64)>,
+}
+
+impl SequenceNoteIndex {
+    pub fn new(sequence: &SequenceData) -> Self {
+        let mut starts = HashMap::new();
+        let mut by_id = HashMap::new();
+        let mut spans = Vec::new();
+        for &event in &sequence.events {
+            let key = (event.track_id, event.note_id);
+            match event.kind {
+                NoteEventKind::NoteOn => {
+                    starts.insert(key, event);
+                }
+                NoteEventKind::NoteOff => {
+                    if let Some(start) = starts.remove(&key) {
+                        spans.push((start.tick, event.tick, (start, event.tick)));
+                        by_id.insert(key, (start, event.tick));
+                    }
+                }
+            }
+        }
+        Self {
+            spans: Intervals::new(spans),
+            by_id,
+        }
+    }
+
+    pub fn visit(&self, start_tick: u64, end_tick: u64, mut visitor: impl FnMut(NoteEvent, u64)) {
+        self.spans
+            .visit(start_tick, end_tick, |&(event, end)| visitor(event, end));
+    }
+
+    pub fn note(&self, track_id: u64, note_id: u64) -> Option<(NoteEvent, u64)> {
+        self.by_id.get(&(track_id, note_id)).copied()
+    }
+}
+
+/// Immutable decoded stereo PCM buffer and downsampled peak envelope shared via `Arc`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecodedAudio {
+    pub sample_rate: u32,
+    pub left: Vec<f32>,
+    pub right: Vec<f32>,
+    /// Precomputed min/max waveform peak bins across the clip (`-1.0..=1.0`).
+    pub peaks: Vec<(f32, f32)>,
+}
+
+impl DecodedAudio {
+    /// Total number of stereo sample frames stored in this buffer.
+    #[must_use]
+    pub fn frame_count(&self) -> usize {
+        self.left.len().min(self.right.len())
+    }
+
+    /// Total duration of this decoded buffer in seconds.
+    #[must_use]
+    pub fn duration_secs(&self) -> f64 {
+        (self.frame_count() as f64) / f64::from(self.sample_rate.max(1))
+    }
+}
+
+/// Resolved audio clip entry inside an [`AudioClipSchedule`] snapshot.
+#[derive(Debug, Clone)]
+pub struct ScheduledAudioClip {
+    pub track_id: u64,
+    pub clip_id: u64,
+    pub start_tick: u64,
+    pub end_tick: u64,
+    pub offset_secs: f64,
+    pub gain: f32,
+    pub buffer: Arc<DecodedAudio>,
+}
+
+/// Immutable snapshot of all playable audio clips allocated on the UI thread.
+#[derive(Debug, Clone, Default)]
+pub struct AudioClipSchedule {
+    pub clips: Vec<ScheduledAudioClip>,
+}
+
+/// Schedule indexed separately for each track, with no allocation during overlap queries.
+#[derive(Debug, Clone, Default)]
+pub struct PreparedAudioClips {
+    tracks: HashMap<u64, Intervals<ScheduledAudioClip>>,
+}
+
+impl PreparedAudioClips {
+    pub fn new(schedule: AudioClipSchedule) -> Self {
+        let mut tracks: HashMap<u64, Vec<_>> = HashMap::new();
+        for clip in schedule.clips {
+            tracks
+                .entry(clip.track_id)
+                .or_default()
+                .push((clip.start_tick, clip.end_tick, clip));
+        }
+        Self {
+            tracks: tracks
+                .into_iter()
+                .map(|(track_id, clips)| (track_id, Intervals::new(clips)))
+                .collect(),
+        }
+    }
+
+    pub fn visit(
+        &self,
+        track_id: u64,
+        start_tick: u64,
+        end_tick: u64,
+        visitor: impl FnMut(&ScheduledAudioClip),
+    ) {
+        if let Some(track) = self.tracks.get(&track_id) {
+            track.visit(start_tick, end_tick, visitor);
+        }
+    }
+}
+
+/// Lock-free hardware MIDI input event pushed from the OS MIDI callback thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveMidiEvent {
+    NoteOn { pitch: u8, velocity: u8 },
+    NoteOff { pitch: u8 },
+    AllNotesOff,
+}
+
+/// Commands sent from the UI thread to the real-time audio engine via `rtrb`.
+#[derive(Debug, Clone)]
+pub enum Command {
+    /// Trigger a live note on `track_id` (on-screen keyboard / QWERTY / piano roll audition).
+    NoteOn {
+        track_id: u64,
+        pitch: u8,
+        velocity: u8,
+    },
+    /// Release a live note on `track_id`.
+    NoteOff {
+        track_id: u64,
+        pitch: u8,
+    },
+    /// Immediately release all live and sequencer voices across all tracks.
+    AllNotesOff,
+    /// Start or pause sequencer playback at the current playhead.
+    SetPlaying(bool),
+    SetPlayingAcknowledged {
+        playing: bool,
+        generation: u64,
+    },
+    /// Stop sequencer playback, release sequencer notes, and rewind playhead to loop start (or 0).
+    StopAndRewind {
+        generation: u64,
+    },
+    /// Move the sequencer playhead to a specific PPQ tick.
+    SeekTick {
+        tick: u64,
+        generation: u64,
+    },
+    /// Update tempo in BPM.
+    SetBpm(f64),
+    SetTimeSignature(TimeSignature),
+    /// Enable or disable transport looping.
+    SetLoopEnabled(bool),
+    /// Set loop bounds in PPQ ticks (`[start_tick, end_tick)`).
+    SetLoopRange {
+        start_tick: u64,
+        end_tick: u64,
+    },
+    /// Set master output linear volume (`0.0..=1.5`).
+    SetMasterVolume(f32),
+    /// Update master bus stereo delay parameters.
+    SetMasterDelay(MasterDelayParams),
+    /// Create or synchronize a track DSP channel strip inside the engine mixer.
+    UpsertTrack {
+        track_id: u64,
+        patch: SynthPatch,
+        volume: f32,
+        pan: f32,
+        muted: bool,
+        solo: bool,
+        filter: FilterParams,
+    },
+    /// Remove a track DSP channel strip from the engine mixer.
+    RemoveTrack {
+        track_id: u64,
+    },
+    /// Set per-track linear fader volume (`0.0..=1.5`).
+    SetTrackVolume {
+        track_id: u64,
+        volume: f32,
+    },
+    /// Set per-track stereo pan (`-1.0..=1.0`).
+    SetTrackPan {
+        track_id: u64,
+        pan: f32,
+    },
+    /// Set per-track mute flag (click-free mixer gate).
+    SetTrackMute {
+        track_id: u64,
+        muted: bool,
+    },
+    /// Set per-track solo flag (click-free mixer gate).
+    SetTrackSolo {
+        track_id: u64,
+        solo: bool,
+    },
+    /// Switch active oscillator waveform for `track_id`.
+    SetTrackWaveform {
+        track_id: u64,
+        waveform: Waveform,
+    },
+    /// Update synth ADSR envelope parameters for `track_id`.
+    SetTrackAdsr {
+        track_id: u64,
+        adsr: AdsrParams,
+    },
+    /// Update per-voice patch gain for `track_id`.
+    SetTrackGain {
+        track_id: u64,
+        gain: f32,
+    },
+    /// Update per-track low-pass filter settings.
+    SetTrackFilter {
+        track_id: u64,
+        filter: FilterParams,
+    },
+    /// Swap a newly compiled sequence into the engine; the old one is returned via [`Garbage`].
+    SwapSequence(Box<SequenceData>),
+    SwapPreparedSequence(PreparedSequence),
+    /// Swap a newly built audio clip schedule into the engine; the old one is returned via [`Garbage`].
+    SwapAudioClips(Box<AudioClipSchedule>),
+    SwapPreparedAudioClips(Box<PreparedAudioClips>),
+}
+
+/// Stereo peak snapshot for a single track slot (`track_id == 0` indicates unused slot).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct TrackPeakSnapshot {
+    pub track_id: u64,
+    pub peak_left: f32,
+    pub peak_right: f32,
+}
+
+/// Snapshot of real-time engine telemetry read by the UI thread.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TelemetrySnapshot {
+    /// Monotonic count of audio sample frames rendered by the engine.
+    pub sample_position: u64,
+    /// Current song/loop cursor in sample frames.
+    pub playhead_sample: u64,
+    /// Current song/loop cursor converted to PPQ ticks.
+    pub playhead_tick: u64,
+    /// True while sequencer playback is running.
+    pub playing: bool,
+    /// True while transport loop wrapping is enabled.
+    pub loop_enabled: bool,
+    /// Active engine BPM.
+    pub bpm: f64,
+    /// Active output sample rate in Hz.
+    pub sample_rate: u32,
+    /// Peak linear amplitude on master left channel since the previous UI reset.
+    pub peak_left: f32,
+    /// Peak linear amplitude on master right channel since the previous UI reset.
+    pub peak_right: f32,
+    /// Total currently active (non-idle) synth voices across all tracks.
+    pub active_voices: u16,
+    /// Number of retired objects leaked under catastrophic backpressure.
+    pub leaked_garbage_count: u64,
+    /// Monotonic seek/stop generation most recently applied by the audio thread.
+    pub applied_seek_generation: u64,
+    /// Post-fader stereo peaks per track slot (`track_id == 0` when unused).
+    pub track_peaks: [TrackPeakSnapshot; MAX_TRACKS],
+}
+
+impl TelemetrySnapshot {
+    /// Returns the `(peak_left, peak_right)` pair for `track_id` (`(0.0, 0.0)` if absent).
+    #[must_use]
+    pub fn track_peak(&self, track_id: u64) -> (f32, f32) {
+        if track_id == 0 {
+            return (0.0, 0.0);
+        }
+        for slot in &self.track_peaks {
+            if slot.track_id == track_id {
+                return (slot.peak_left, slot.peak_right);
+            }
+        }
+        (0.0, 0.0)
+    }
+}
+
+#[derive(Debug)]
+struct AtomicTrackPeak {
+    track_id: AtomicU64,
+    peak_left_bits: AtomicU32,
+    peak_right_bits: AtomicU32,
+}
+
+impl AtomicTrackPeak {
+    fn new() -> Self {
+        Self {
+            track_id: AtomicU64::new(0),
+            peak_left_bits: AtomicU32::new(0),
+            peak_right_bits: AtomicU32::new(0),
+        }
+    }
+}
+
+/// Lock-free atomic telemetry bridge between the audio thread and UI thread.
+///
+/// The audio thread publishes the latest playhead/transport state and accumulates
+/// master + per-track stereo peak transients via lock-free max-CAS. The UI thread
+/// reads the latest snapshot and atomically resets peaks with `swap(0)`.
+#[derive(Debug)]
+pub struct SharedTelemetry {
+    sample_position: AtomicU64,
+    playhead_sample: AtomicU64,
+    playhead_tick: AtomicU64,
+    playing: AtomicBool,
+    loop_enabled: AtomicBool,
+    bpm_bits: AtomicU64,
+    sample_rate: AtomicU32,
+    peak_left_bits: AtomicU32,
+    peak_right_bits: AtomicU32,
+    active_voices: AtomicU16,
+    leaked_garbage_count: AtomicU64,
+    applied_seek_generation: AtomicU64,
+    track_peaks: [AtomicTrackPeak; MAX_TRACKS],
+}
+
+impl Default for SharedTelemetry {
+    fn default() -> Self {
+        Self::new(48_000, DEFAULT_BPM, true)
+    }
+}
+
+impl SharedTelemetry {
+    /// Initializes shared telemetry with startup audio parameters.
+    #[must_use]
+    pub fn new(sample_rate: u32, bpm: f64, loop_enabled: bool) -> Self {
+        Self {
+            sample_position: AtomicU64::new(0),
+            playhead_sample: AtomicU64::new(0),
+            playhead_tick: AtomicU64::new(0),
+            playing: AtomicBool::new(false),
+            loop_enabled: AtomicBool::new(loop_enabled),
+            bpm_bits: AtomicU64::new(bpm.to_bits()),
+            sample_rate: AtomicU32::new(sample_rate.max(1)),
+            peak_left_bits: AtomicU32::new(0),
+            peak_right_bits: AtomicU32::new(0),
+            active_voices: AtomicU16::new(0),
+            leaked_garbage_count: AtomicU64::new(0),
+            applied_seek_generation: AtomicU64::new(0),
+            track_peaks: std::array::from_fn(|_| AtomicTrackPeak::new()),
+        }
+    }
+
+    /// Publishes audio-block state and max-merges master + per-track peak amplitudes atomically.
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish(
+        &self,
+        sample_position: u64,
+        playhead_sample: u64,
+        playhead_tick: u64,
+        playing: bool,
+        loop_enabled: bool,
+        bpm: f64,
+        sample_rate: u32,
+        peak_left: f32,
+        peak_right: f32,
+        active_voices: u16,
+        applied_seek_generation: u64,
+        track_peaks: &[TrackPeakSnapshot],
+    ) {
+        self.playhead_sample
+            .store(playhead_sample, Ordering::Relaxed);
+        self.playhead_tick.store(playhead_tick, Ordering::Relaxed);
+        self.playing.store(playing, Ordering::Relaxed);
+        self.loop_enabled.store(loop_enabled, Ordering::Relaxed);
+        self.bpm_bits.store(bpm.to_bits(), Ordering::Relaxed);
+        self.sample_rate.store(sample_rate, Ordering::Relaxed);
+        self.active_voices.store(active_voices, Ordering::Relaxed);
+        self.applied_seek_generation
+            .store(applied_seek_generation, Ordering::Relaxed);
+
+        atomic_max_f32(&self.peak_left_bits, peak_left);
+        atomic_max_f32(&self.peak_right_bits, peak_right);
+
+        for (slot_idx, atomic_slot) in self.track_peaks.iter().enumerate() {
+            if let Some(tp) = track_peaks.get(slot_idx).filter(|tp| tp.track_id != 0) {
+                let prev_id = atomic_slot.track_id.load(Ordering::Relaxed);
+                if prev_id != tp.track_id {
+                    atomic_slot.peak_left_bits.store(0, Ordering::Relaxed);
+                    atomic_slot.peak_right_bits.store(0, Ordering::Relaxed);
+                    atomic_slot.track_id.store(tp.track_id, Ordering::Relaxed);
+                }
+                atomic_max_f32(&atomic_slot.peak_left_bits, tp.peak_left);
+                atomic_max_f32(&atomic_slot.peak_right_bits, tp.peak_right);
+            } else {
+                atomic_slot.track_id.store(0, Ordering::Relaxed);
+                atomic_slot.peak_left_bits.store(0, Ordering::Relaxed);
+                atomic_slot.peak_right_bits.store(0, Ordering::Relaxed);
+            }
+        }
+
+        self.sample_position
+            .store(sample_position, Ordering::Release);
+    }
+
+    /// Increments the atomic leak counter when overflow fallback cannot retain a retired item.
+    pub fn record_leaked_garbage(&self) {
+        self.leaked_garbage_count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Reads the newest state snapshot and atomically resets master + track peak holds to `0.0`.
+    #[must_use]
+    pub fn read_and_reset_peaks(&self) -> TelemetrySnapshot {
+        let sample_position = self.sample_position.load(Ordering::Acquire);
+        let peak_left = f32::from_bits(self.peak_left_bits.swap(0, Ordering::AcqRel));
+        let peak_right = f32::from_bits(self.peak_right_bits.swap(0, Ordering::AcqRel));
+
+        let mut track_peaks = [TrackPeakSnapshot::default(); MAX_TRACKS];
+        for (i, slot) in self.track_peaks.iter().enumerate() {
+            let track_id = slot.track_id.load(Ordering::Relaxed);
+            if track_id != 0 {
+                track_peaks[i] = TrackPeakSnapshot {
+                    track_id,
+                    peak_left: f32::from_bits(slot.peak_left_bits.swap(0, Ordering::AcqRel)),
+                    peak_right: f32::from_bits(slot.peak_right_bits.swap(0, Ordering::AcqRel)),
+                };
+            }
+        }
+
+        TelemetrySnapshot {
+            sample_position,
+            playhead_sample: self.playhead_sample.load(Ordering::Relaxed),
+            playhead_tick: self.playhead_tick.load(Ordering::Relaxed),
+            playing: self.playing.load(Ordering::Relaxed),
+            loop_enabled: self.loop_enabled.load(Ordering::Relaxed),
+            bpm: f64::from_bits(self.bpm_bits.load(Ordering::Relaxed)),
+            sample_rate: self.sample_rate.load(Ordering::Relaxed),
+            peak_left,
+            peak_right,
+            active_voices: self.active_voices.load(Ordering::Relaxed),
+            leaked_garbage_count: self.leaked_garbage_count.load(Ordering::Relaxed),
+            applied_seek_generation: self.applied_seek_generation.load(Ordering::Relaxed),
+            track_peaks,
+        }
+    }
+}
+
+#[inline]
+fn atomic_max_f32(atom: &AtomicU32, value: f32) {
+    let v = if value.is_finite() {
+        value.max(0.0)
+    } else {
+        0.0
+    };
+    if v == 0.0 {
+        return;
+    }
+
+    let target_bits = v.to_bits();
+    let mut cur_bits = atom.load(Ordering::Relaxed);
+    loop {
+        if f32::from_bits(cur_bits) >= v {
+            break;
+        }
+        match atom.compare_exchange_weak(cur_bits, target_bits, Ordering::AcqRel, Ordering::Relaxed)
+        {
+            Ok(_) => break,
+            Err(actual) => cur_bits = actual,
+        }
+    }
+}
+
+/// Heap-allocated objects retired by the audio thread for safe deallocation on the UI thread.
+#[derive(Debug)]
+pub enum Garbage {
+    Sequence(Box<SequenceData>),
+    PreparedSequence(PreparedSequence),
+    AudioClips(Box<AudioClipSchedule>),
+    PreparedAudioClips(Box<PreparedAudioClips>),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_telemetry_tracks_max_peaks_and_resets_atomically() {
+        let telemetry = SharedTelemetry::new(48_000, 120.0, true);
+        let t_peaks_1 = [
+            TrackPeakSnapshot {
+                track_id: 1,
+                peak_left: 0.4,
+                peak_right: 0.9,
+            },
+            TrackPeakSnapshot {
+                track_id: 2,
+                peak_left: 0.7,
+                peak_right: 0.2,
+            },
+        ];
+        let t_peaks_2 = [
+            TrackPeakSnapshot {
+                track_id: 1,
+                peak_left: 0.6,
+                peak_right: 0.3,
+            },
+            TrackPeakSnapshot {
+                track_id: 2,
+                peak_left: 0.5,
+                peak_right: 0.55,
+            },
+        ];
+
+        telemetry.publish(
+            512, 512, 20, true, true, 124.5, 48_000, 0.25, 0.80, 3, 1, &t_peaks_1,
+        );
+        telemetry.publish(
+            1024, 1024, 40, true, true, 124.5, 48_000, 0.65, 0.40, 2, 2, &t_peaks_2,
+        );
+
+        let snap = telemetry.read_and_reset_peaks();
+        assert_eq!(snap.sample_position, 1024);
+        assert_eq!(snap.playhead_tick, 40);
+        assert_eq!(snap.bpm, 124.5);
+        assert_eq!(snap.active_voices, 2);
+        assert_eq!(snap.applied_seek_generation, 2);
+        assert!((snap.peak_left - 0.65).abs() < 1e-6);
+        assert!((snap.peak_right - 0.80).abs() < 1e-6);
+
+        assert!((snap.track_peak(1).0 - 0.6).abs() < 1e-6);
+        assert!((snap.track_peak(1).1 - 0.9).abs() < 1e-6);
+        assert!((snap.track_peak(2).0 - 0.7).abs() < 1e-6);
+        assert!((snap.track_peak(2).1 - 0.55).abs() < 1e-6);
+        assert_eq!(snap.track_peak(99), (0.0, 0.0));
+
+        // Next read without new audio blocks sees zeroed master and per-track peaks.
+        let snap2 = telemetry.read_and_reset_peaks();
+        assert_eq!(snap2.peak_left, 0.0);
+        assert_eq!(snap2.peak_right, 0.0);
+        assert_eq!(snap2.track_peak(1), (0.0, 0.0));
+        assert_eq!(snap2.track_peak(2), (0.0, 0.0));
+    }
+}

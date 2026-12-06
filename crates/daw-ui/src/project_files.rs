@@ -1,0 +1,765 @@
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+
+use daw_core::file_io::{paths_refer_to_same_file, write_atomically};
+use daw_core::{Project, export_project_to_midi_bytes, import_midi_file};
+use daw_engine::{
+    AudioBufferCache, ExportConfig, ExportError, ExportOptions, ExportRange, ExportSummary,
+    WavFormat, export_project_to_wav_with_options,
+};
+use eframe::egui;
+use serde::{Deserialize, Serialize};
+
+use crate::{DawApp, blank_project, first_selected_clip};
+
+const AUDIO_EXTENSIONS: &[&str] = &["wav", "flac", "mp3", "ogg"];
+
+#[derive(Debug)]
+pub(crate) enum FilePicker {
+    OpenProject,
+    SaveProject { before_action: bool },
+    ImportMidi,
+    ExportMidi,
+    ImportAudio,
+    RelinkAudio(PathBuf),
+    ExportWav,
+}
+
+#[derive(Debug)]
+pub(crate) enum ProjectAction {
+    New,
+    Open(PathBuf),
+    Close,
+}
+
+#[derive(Default)]
+pub(crate) struct FileWorkflow {
+    pub picker: Option<FilePicker>,
+    pub pending_action: Option<ProjectAction>,
+    pub closing: bool,
+    pub export: ExportDialog,
+    pub recovery: Option<Recovery>,
+    last_directory: Option<PathBuf>,
+    action_error: Option<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct ExportDialog {
+    pub open: bool,
+    config: ExportConfig,
+    destination: Option<PathBuf>,
+    overwrite: bool,
+    state: ExportState,
+}
+
+#[derive(Default)]
+enum ExportState {
+    #[default]
+    Idle,
+    Rendering(Receiver<Result<ExportSummary, ExportError>>),
+    Finished(Result<ExportSummary, ExportError>),
+}
+
+impl ExportDialog {
+    pub fn is_running(&self) -> bool {
+        matches!(self.state, ExportState::Rendering(_))
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct RecoverySnapshot {
+    origin: Option<PathBuf>,
+    project: Project,
+}
+
+pub(crate) struct Recovery {
+    path: PathBuf,
+    previous: Option<PathBuf>,
+    next_save: f64,
+}
+
+impl Recovery {
+    pub fn discover() -> Option<Self> {
+        #[cfg(target_os = "windows")]
+        let root = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        #[cfg(target_os = "macos")]
+        let root = std::env::var_os("HOME")
+            .map(|home| PathBuf::from(home).join("Library/Application Support"));
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        let root = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share"))
+            });
+        let dir = root?.join("OverDAW").join("Recovery");
+        let previous = std::fs::read_dir(&dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                name.starts_with("session-") && name.ends_with(".json")
+            })
+            .filter_map(|entry| Some((entry.metadata().ok()?.modified().ok()?, entry.path())))
+            .max_by_key(|(modified, _)| *modified)
+            .map(|(_, path)| path);
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_nanos();
+        let path = dir.join(format!("session-{}-{nonce}.json", std::process::id()));
+        Some(Self {
+            path,
+            previous,
+            next_save: 0.0,
+        })
+    }
+}
+
+impl DawApp {
+    pub(crate) fn request_project_action(&mut self, action: ProjectAction, ui_time: f64) {
+        if self.is_dirty || self.gesture_in_progress {
+            self.files.pending_action = Some(action);
+            self.files.action_error = None;
+        } else {
+            self.apply_project_action(action, ui_time);
+        }
+    }
+
+    fn apply_project_action(&mut self, action: ProjectAction, ui_time: f64) {
+        match action {
+            ProjectAction::New => {
+                self.replace_project(blank_project(), None, false, ui_time);
+                self.set_status("Created new project", false, ui_time);
+            }
+            ProjectAction::Open(path) => match Project::load_from_file(&path) {
+                Ok(mut project) => {
+                    resolve_project_paths(&mut project, &path);
+                    self.replace_project(project, Some(path.clone()), false, ui_time);
+                    self.set_status(format!("Opened {}", path.display()), false, ui_time);
+                }
+                Err(err) => self.set_status(format!("Open failed: {err}"), true, ui_time),
+            },
+            ProjectAction::Close => {
+                self.clear_recovery();
+                self.files.closing = true;
+            }
+        }
+    }
+
+    fn replace_project(
+        &mut self,
+        project: Project,
+        path: Option<PathBuf>,
+        dirty: bool,
+        ui_time: f64,
+    ) {
+        self.clear_recovery();
+        self.release_all_live_inputs();
+        self.history.clear();
+        self.gesture_in_progress = false;
+        self.project = project;
+        self.current_project_path = path;
+        self.saved_project = (!dirty).then(|| self.project.clone());
+        self.is_dirty = dirty;
+        self.audio_cache = AudioBufferCache::default();
+        self.media_loader.reset();
+        self.selected_track_id = self.project.tracks.first().map(|track| track.id);
+        self.selected_clip = first_selected_clip(&self.project, self.selected_track_id);
+        self.bottom_tab = crate::BottomTab::PianoRoll;
+        self.sync_project_to_engine(true, Some(ui_time));
+    }
+
+    pub(crate) fn save_project_or_pick(&mut self, before_action: bool, ui_time: f64) {
+        if let Some(path) = self.current_project_path.clone() {
+            self.finish_save(path, true, before_action, ui_time);
+        } else {
+            self.files.picker = Some(FilePicker::SaveProject { before_action });
+        }
+    }
+
+    fn finish_save(&mut self, path: PathBuf, overwrite: bool, before_action: bool, ui_time: f64) {
+        self.snapshot_clap_states_into_project();
+        match check_destination(&self.project, &path, None)
+            .and_then(|()| self.project.save_to_file_with_overwrite(&path, overwrite))
+        {
+            Ok(()) => {
+                self.current_project_path = Some(path.clone());
+                self.saved_project = Some(self.project.clone());
+                self.is_dirty = false;
+                self.gesture_in_progress = false;
+                self.clear_recovery();
+                self.set_status(format!("Saved {}", path.display()), false, ui_time);
+                if before_action && let Some(action) = self.files.pending_action.take() {
+                    self.apply_project_action(action, ui_time);
+                }
+            }
+            Err(err) => {
+                let message = format!("Save failed: {err}");
+                if before_action {
+                    self.files.action_error = Some(message.clone());
+                }
+                self.set_status(message, true, ui_time);
+            }
+        }
+    }
+
+    pub(crate) fn poll_file_jobs(&mut self, ctx: &egui::Context, ui_time: f64) {
+        if ctx.input(|input| input.viewport().close_requested())
+            && !self.files.closing
+            && (self.is_dirty || self.gesture_in_progress || self.files.export.is_running())
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if self.files.export.is_running() {
+                self.set_status(
+                    "Wait for the WAV export to finish before closing",
+                    true,
+                    ui_time,
+                );
+            } else if self.files.pending_action.is_none() {
+                self.request_project_action(ProjectAction::Close, ui_time);
+            }
+        }
+        if let ExportState::Rendering(rx) = &self.files.export.state {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.files.export.state = ExportState::Finished(result);
+                    if let ExportState::Finished(Ok(_)) = self.files.export.state
+                        && let Some(path) = self.files.export.destination.as_ref()
+                    {
+                        self.set_status(format!("Exported {}", path.display()), false, ui_time);
+                    }
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.files.export.state = ExportState::Finished(Err(ExportError::Io(
+                        std::io::Error::other("the export worker stopped"),
+                    )));
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        self.poll_recovery(ui_time);
+    }
+
+    fn poll_recovery(&mut self, ui_time: f64) {
+        let Some(recovery) = self.files.recovery.as_mut() else {
+            return;
+        };
+        if !self.is_dirty || recovery.previous.is_some() || ui_time < recovery.next_save {
+            return;
+        }
+        recovery.next_save = ui_time + 10.0;
+        let path = recovery.path.clone();
+        self.snapshot_clap_states_into_project();
+        let backup = RecoverySnapshot {
+            origin: self.current_project_path.clone(),
+            project: self.project.clone(),
+        };
+        let result = (|| -> std::io::Result<()> {
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            write_atomically(&path, &serde_json::to_vec(&backup)?, true)
+        })();
+        if let Err(err) = result {
+            self.set_status(format!("Recovery snapshot failed: {err}"), true, ui_time);
+        }
+    }
+
+    fn clear_recovery(&self) {
+        if let Some(recovery) = &self.files.recovery {
+            let _ = std::fs::remove_file(&recovery.path);
+        }
+    }
+
+    pub(crate) fn handle_dropped_files(&mut self, ctx: &egui::Context, ui_time: f64) {
+        let paths: Vec<_> = ctx.input_mut(|input| {
+            std::mem::take(&mut input.raw.dropped_files)
+                .into_iter()
+                .map(|file| file.path().to_path_buf())
+                .collect()
+        });
+        if self.files.pending_action.is_some() {
+            return;
+        }
+        if let Some(path) = paths.iter().find(|path| extension_is(path, &["json"])) {
+            self.request_project_action(ProjectAction::Open(path.clone()), ui_time);
+            return;
+        }
+        for path in paths {
+            if extension_is(&path, AUDIO_EXTENSIONS) {
+                self.import_audio(path, ui_time);
+            } else if extension_is(&path, &["mid", "midi"]) {
+                self.import_midi(&path, ui_time);
+            } else {
+                self.set_status(
+                    format!("Unsupported file type: {}", path.display()),
+                    true,
+                    ui_time,
+                );
+            }
+        }
+    }
+
+    pub(crate) fn show_file_workflows(
+        &mut self,
+        ctx: &egui::Context,
+        frame: &eframe::Frame,
+        ui_time: f64,
+    ) {
+        self.draw_export_dialog(ctx);
+        self.draw_project_guard(ctx, ui_time);
+        self.draw_recovery_dialog(ctx, ui_time);
+        self.run_file_picker(frame, ui_time);
+        if self.files.closing {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    fn draw_project_guard(&mut self, ctx: &egui::Context, ui_time: f64) {
+        if self.files.pending_action.is_none() {
+            return;
+        }
+        let mut choice = None;
+        let modal = egui::Modal::new(egui::Id::unique("save_project_first")).show(ctx, |ui| {
+            ui.heading("Save changes?");
+            ui.label("This project has unsaved edits.");
+            if let Some(error) = &self.files.action_error {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+            ui.horizontal(|ui| {
+                for button in ["Save", "Discard Changes", "Cancel"] {
+                    if ui.button(button).clicked() {
+                        choice = Some(button);
+                    }
+                }
+            });
+        });
+        match choice {
+            Some("Save") => self.save_project_or_pick(true, ui_time),
+            Some("Discard Changes") => {
+                if let Some(action) = self.files.pending_action.take() {
+                    self.apply_project_action(action, ui_time);
+                }
+            }
+            Some("Cancel") => self.files.pending_action = None,
+            _ if modal.should_close() => self.files.pending_action = None,
+            _ => {}
+        }
+    }
+
+    fn draw_recovery_dialog(&mut self, ctx: &egui::Context, ui_time: f64) {
+        let Some(path) = self
+            .files
+            .recovery
+            .as_ref()
+            .and_then(|state| state.previous.clone())
+        else {
+            return;
+        };
+        let mut restore = None;
+        egui::Modal::new(egui::Id::unique("restore_project")).show(ctx, |ui| {
+            ui.heading("Recover an unsaved session?");
+            ui.label("OverDAW found a recovery snapshot.");
+            ui.horizontal(|ui| {
+                if ui.button("Recover Project").clicked() {
+                    restore = Some(true);
+                }
+                if ui.button("Discard Snapshot").clicked() {
+                    restore = Some(false);
+                }
+            });
+        });
+        if let Some(restore) = restore {
+            if let Some(recovery) = &mut self.files.recovery {
+                recovery.previous = None;
+            }
+            if restore {
+                let result = std::fs::read(&path).and_then(|data| {
+                    serde_json::from_slice::<RecoverySnapshot>(&data).map_err(std::io::Error::other)
+                });
+                match result {
+                    Ok(snapshot) => {
+                        self.replace_project(
+                            snapshot.project.sanitized(),
+                            snapshot.origin,
+                            true,
+                            ui_time,
+                        );
+                        self.poll_recovery(ui_time);
+                        if self
+                            .files
+                            .recovery
+                            .as_ref()
+                            .is_some_and(|state| state.path.exists())
+                        {
+                            let _ = std::fs::remove_file(path);
+                        }
+                        self.set_status("Recovered unsaved edits", false, ui_time);
+                    }
+                    Err(err) => self.set_status(
+                        format!("Could not read recovery snapshot: {err}"),
+                        true,
+                        ui_time,
+                    ),
+                }
+            } else {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
+    fn run_file_picker(&mut self, frame: &eframe::Frame, ui_time: f64) {
+        use FilePicker::*;
+        let Some(request) = self.files.picker.take() else {
+            return;
+        };
+        let mut dialog = rfd::FileDialog::new().set_parent(frame);
+        if let Some(dir) = &self.files.last_directory {
+            dialog = dialog.set_directory(dir);
+        }
+        let (title, filter, extensions, save_name) = match &request {
+            OpenProject => ("Open Project", "OverDAW project", &["json"][..], None),
+            SaveProject { .. } => (
+                "Save Project",
+                "OverDAW project",
+                &["json"][..],
+                Some("Untitled.overdaw.json"),
+            ),
+            ImportMidi => ("Import MIDI", "MIDI files", &["mid", "midi"][..], None),
+            ExportMidi => (
+                "Export MIDI",
+                "MIDI files",
+                &["mid"][..],
+                Some("OverDAW.mid"),
+            ),
+            ImportAudio => ("Import Audio", "Audio files", AUDIO_EXTENSIONS, None),
+            RelinkAudio(_) => ("Locate Source Audio", "Audio files", AUDIO_EXTENSIONS, None),
+            ExportWav => (
+                "Choose WAV Destination",
+                "WAV audio",
+                &["wav"][..],
+                Some("OverDAW.wav"),
+            ),
+        };
+        let dialog = dialog.set_title(title).add_filter(filter, extensions);
+        let picked = if let Some(name) = save_name {
+            dialog.set_file_name(name).save_file()
+        } else {
+            dialog.pick_file()
+        };
+        let Some(mut path) = picked else { return };
+        let mut overwrite = path.exists();
+        if save_name.is_some() && path.extension().is_none() {
+            path.set_extension(if matches!(request, SaveProject { .. }) {
+                "overdaw.json"
+            } else {
+                extensions[0]
+            });
+            overwrite = false;
+        }
+        self.files.last_directory = path.parent().map(Path::to_path_buf);
+        // The native save picker confirms replacement when the chosen path exists.
+        match request {
+            OpenProject => self.request_project_action(ProjectAction::Open(path), ui_time),
+            SaveProject { before_action } => {
+                self.finish_save(path, overwrite, before_action, ui_time)
+            }
+            ImportMidi => self.import_midi(&path, ui_time),
+            ExportMidi => {
+                let result =
+                    check_destination(&self.project, &path, self.current_project_path.as_deref())
+                        .and_then(|()| {
+                            export_project_to_midi_bytes(&self.project)
+                                .map_err(std::io::Error::other)
+                        })
+                        .and_then(|bytes| write_atomically(&path, &bytes, overwrite));
+                match result {
+                    Ok(()) => self.set_status(
+                        format!("Exported MIDI to {}", path.display()),
+                        false,
+                        ui_time,
+                    ),
+                    Err(err) => {
+                        self.set_status(format!("MIDI export failed: {err}"), true, ui_time)
+                    }
+                }
+            }
+            ImportAudio => self.import_audio(path, ui_time),
+            RelinkAudio(previous) => self.relink_audio(previous, path),
+            ExportWav => {
+                self.files.export.destination = Some(path);
+                self.files.export.overwrite = overwrite;
+                self.files.export.state = ExportState::Idle;
+            }
+        }
+    }
+
+    fn import_midi(&mut self, path: &Path, ui_time: f64) {
+        match import_midi_file(path) {
+            Ok(imported) => {
+                let requested = imported.tracks.len();
+                let before = self.project.clone();
+                let tracks = self.project.import_midi(imported);
+                if let Some(&first) = tracks.first() {
+                    self.history.record_snapshot(&before);
+                    self.update_dirty_state();
+                    self.selected_track_id = Some(first);
+                    self.selected_clip = first_selected_clip(&self.project, Some(first));
+                    self.sync_project_to_engine(false, Some(ui_time));
+                    self.set_status(
+                        format!("Imported {} of {requested} MIDI tracks", tracks.len()),
+                        tracks.len() != requested,
+                        ui_time,
+                    );
+                } else {
+                    self.project = before;
+                    self.set_status("No MIDI tracks imported. The file is empty or the track limit was reached.", true, ui_time);
+                }
+            }
+            Err(err) => self.set_status(format!("MIDI import failed: {err}"), true, ui_time),
+        }
+    }
+
+    fn draw_export_dialog(&mut self, ctx: &egui::Context) {
+        let export = &mut self.files.export;
+        if !export.open {
+            return;
+        }
+        let mut open = export.open;
+        let mut start = None;
+        let running = export.is_running();
+        egui::Window::new("Export WAV")
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(410.0)
+            .show(ctx, |ui| {
+                let mut settings_changed = false;
+                ui.add_enabled_ui(!running, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui.button("Choose Destination…").clicked() {
+                            self.files.picker = Some(FilePicker::ExportWav);
+                        }
+                        let name = export
+                            .destination
+                            .as_ref()
+                            .and_then(|path| path.file_name())
+                            .and_then(|name| name.to_str())
+                            .unwrap_or("No destination selected");
+                        ui.label(name);
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Sample rate");
+                        for rate in [44_100, 48_000, 96_000] {
+                            settings_changed |= ui
+                                .selectable_value(
+                                    &mut export.config.sample_rate,
+                                    rate,
+                                    format!("{rate} Hz"),
+                                )
+                                .changed();
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Format");
+                        for format in [WavFormat::Pcm16, WavFormat::Float32] {
+                            settings_changed |= ui
+                                .selectable_value(&mut export.config.format, format, format.label())
+                                .changed();
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Range");
+                        for range in [ExportRange::LoopRegion, ExportRange::FullSong] {
+                            settings_changed |= ui
+                                .selectable_value(&mut export.config.range, range, range.label())
+                                .changed();
+                        }
+                    });
+                    settings_changed |= ui
+                        .add(
+                            egui::Slider::new(&mut export.config.tail_secs, 0.0..=10.0)
+                                .text("Tail (s)"),
+                        )
+                        .changed();
+                    if ui
+                        .add_enabled(
+                            export.destination.is_some(),
+                            egui::Button::new("Export WAV"),
+                        )
+                        .clicked()
+                    {
+                        start = Some(false);
+                    }
+                });
+                if settings_changed {
+                    export.state = ExportState::Idle;
+                }
+                match &export.state {
+                    ExportState::Idle => {}
+                    ExportState::Rendering(_) => {
+                        ui.spinner();
+                        ui.label("Rendering audio…");
+                    }
+                    ExportState::Finished(Ok(summary)) => {
+                        ui.label(format!("Exported {:.2} s", summary.duration_secs));
+                    }
+                    ExportState::Finished(Err(ExportError::MissingMedia(paths))) => {
+                        ui.colored_label(
+                            ui.visuals().error_fg_color,
+                            "Locate missing audio in the clip inspector",
+                        );
+                        egui::ScrollArea::vertical()
+                            .max_height(160.0)
+                            .show(ui, |ui| {
+                                for path in paths {
+                                    ui.label(path);
+                                }
+                            });
+                        if ui.button("Export With Missing Audio Silenced").clicked() {
+                            start = Some(true);
+                        }
+                    }
+                    ExportState::Finished(Err(err)) => {
+                        ui.colored_label(ui.visuals().error_fg_color, err.to_string());
+                    }
+                }
+            });
+        export.open = open;
+        if let Some(allow_missing_media) = start {
+            self.start_wav_export(allow_missing_media, ctx.clone());
+        }
+    }
+
+    fn start_wav_export(&mut self, allow_missing_media: bool, ctx: egui::Context) {
+        let Some(path) = self.files.export.destination.clone() else {
+            return;
+        };
+        self.snapshot_clap_states_into_project();
+        let project = self.project.clone();
+        let origin = self.current_project_path.clone();
+        let config = self.files.export.config;
+        let overwrite = self.files.export.overwrite;
+        let (tx, rx) = mpsc::channel();
+        self.files.export.state = ExportState::Rendering(rx);
+        std::thread::spawn(move || {
+            let options = ExportOptions {
+                overwrite,
+                allow_missing_media,
+                project_path: origin.as_deref(),
+            };
+            let _ = tx.send(export_project_to_wav_with_options(
+                &project, &path, config, options,
+            ));
+            ctx.request_repaint();
+        });
+    }
+}
+
+fn extension_is(path: &Path, extensions: &[&str]) -> bool {
+    path.extension().is_some_and(|ext| {
+        extensions
+            .iter()
+            .any(|expected| ext.eq_ignore_ascii_case(expected))
+    })
+}
+
+fn resolve_project_paths(project: &mut Project, path: &Path) {
+    let folder = path.parent().unwrap_or_else(|| Path::new("."));
+    let resolve = |reference: &mut String| {
+        let relative = Path::new(reference.as_str());
+        if relative.is_relative() {
+            let from_project = folder.join(relative);
+            let source = if from_project.exists() || !relative.exists() {
+                from_project.as_path()
+            } else {
+                relative
+            };
+            if let Ok(absolute) = std::path::absolute(source) {
+                *reference = absolute.to_string_lossy().into_owned();
+            }
+        }
+    };
+    for track in &mut project.tracks {
+        for clip in &mut track.audio_clips {
+            resolve(&mut clip.file_path);
+        }
+        for plugin in track
+            .clap_instrument
+            .iter_mut()
+            .chain(track.clap_effect.iter_mut())
+        {
+            resolve(&mut plugin.bundle_path);
+        }
+    }
+}
+
+fn check_destination(
+    project: &Project,
+    destination: &Path,
+    project_path: Option<&Path>,
+) -> std::io::Result<()> {
+    let inputs = project_path
+        .into_iter()
+        .chain(project.tracks.iter().flat_map(|track| {
+            track
+                .audio_clips
+                .iter()
+                .map(|clip| Path::new(&clip.file_path))
+                .chain(
+                    track
+                        .clap_instrument
+                        .iter()
+                        .chain(track.clap_effect.iter())
+                        .map(|plugin| Path::new(&plugin.bundle_path)),
+                )
+        }));
+    for input in inputs {
+        if paths_refer_to_same_file(destination, input)? {
+            return Err(std::io::Error::other(
+                "the chosen file is used by the current project",
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dirty_project_is_preserved_until_the_pending_action_is_saved() {
+        let path = std::env::temp_dir().join(format!(
+            "overdaw-save-guard-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut app = DawApp::new();
+        app.project.name = "Unsaved song".to_owned();
+        app.update_dirty_state();
+
+        app.request_project_action(ProjectAction::Close, 0.0);
+        assert!(!app.files.closing);
+        assert!(matches!(
+            app.files.pending_action,
+            Some(ProjectAction::Close)
+        ));
+        app.request_project_action(ProjectAction::New, 0.1);
+        assert_eq!(app.project.name, "Unsaved song");
+        assert!(matches!(app.files.pending_action, Some(ProjectAction::New)));
+
+        app.finish_save(path.clone(), false, true, 0.2);
+        assert_eq!(Project::load_from_file(&path).unwrap().name, "Unsaved song");
+        assert_eq!(app.project.name, "Untitled");
+        assert!(app.files.pending_action.is_none());
+        assert!(!app.is_dirty);
+        std::fs::remove_file(path).unwrap();
+    }
+}
