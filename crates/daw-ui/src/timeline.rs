@@ -949,7 +949,7 @@ Double-click or press F2 to rename · right-click for track options"
                                         ))
                                         .clicked()
                                     {
-                                        crate::set_track_armed(project, track_id, !armed);
+                                        crate::recording::set_track_armed(project, track_id, !armed);
                                         out.discrete_edited = true;
                                     }
                                     if ui

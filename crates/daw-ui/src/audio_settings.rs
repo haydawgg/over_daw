@@ -91,7 +91,7 @@ impl DawApp {
                 }
                 let mut picked_input = self.input_device.clone();
                 // Switching devices mid-take would splice two streams into one file.
-                let recording_audio = self.record_session.as_ref().is_some_and(|session| session.audio.is_some());
+                let recording_audio = self.is_recording_audio();
                 ui.horizontal(|ui| {
                     crate::theme::caption_fixed(ui, "Input");
                     ui.add_enabled_ui(!recording_audio, |ui| {

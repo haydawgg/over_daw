@@ -1,0 +1,334 @@
+//! Status messages, selection summary, and audio meters.
+
+use daw_core::TelemetrySnapshot;
+use eframe::egui;
+
+use crate::{DawApp, EditorFocus, clipboard, theme};
+
+#[derive(Default)]
+pub(super) struct StatusBar {
+    /// Latest info message and when it was set.
+    info: Option<(String, f64)>,
+    /// Unread errors, newest last. They stay until dismissed.
+    errors: Vec<String>,
+    /// Audio-callback load with peak hold and slow decay.
+    dsp_load: f32,
+    /// Engine overrun count most recently read, and the count the user last cleared to.
+    seen_overruns: u64,
+    overrun_baseline: u64,
+    /// Seconds left to flash the overload warning.
+    overrun_flash: f32,
+}
+
+impl StatusBar {
+    pub(super) fn expire_info(&mut self, ui_time: f64) {
+        if self
+            .info
+            .as_ref()
+            .is_some_and(|(_, set_time)| ui_time - set_time > 5.0)
+        {
+            self.info = None;
+        }
+    }
+
+    pub(super) fn reset_engine_load(&mut self) {
+        self.dsp_load = 0.0;
+        self.seen_overruns = 0;
+        self.overrun_baseline = 0;
+        self.overrun_flash = 0.0;
+    }
+
+    pub(super) fn update_engine_load(&mut self, snap: &TelemetrySnapshot, dt_secs: f32) {
+        self.dsp_load = (self.dsp_load * (-dt_secs / 0.8).exp()).max(snap.dsp_load);
+        self.overrun_flash = (self.overrun_flash - dt_secs).max(0.0);
+        if snap.overruns > self.seen_overruns {
+            self.overrun_flash = 3.0;
+        }
+        self.seen_overruns = snap.overruns;
+    }
+}
+
+impl DawApp {
+    pub(super) fn set_status(&mut self, msg: impl Into<String>, is_error: bool, ui_time: f64) {
+        const MAX_ERRORS: usize = 5;
+        let msg = msg.into();
+        if is_error {
+            self.status_bar.errors.retain(|existing| *existing != msg);
+            self.status_bar.errors.push(msg);
+            let overflow = self.status_bar.errors.len().saturating_sub(MAX_ERRORS);
+            self.status_bar.errors.drain(..overflow);
+        } else {
+            self.status_bar.info = Some((msg, ui_time));
+        }
+    }
+
+    pub(super) fn draw_status_bar(&mut self, ui: &mut egui::Ui, ui_time: f64) {
+        // Status bar: messages on the left (errors stay until dismissed), audio on the right.
+        egui::Panel::bottom("status_bar")
+            .exact_size(24.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::palette::BG0)
+                    .inner_margin(egui::Margin::symmetric(10, 0)),
+            )
+            .show(ui, |ui| {
+                use theme::{palette, role};
+                ui.horizontal_centered(|ui| {
+                    // Messages live in the status bar so they never cover the editor or mixer.
+                    let message = self
+                        .status_bar
+                        .errors
+                        .last()
+                        .cloned()
+                        .or_else(|| self.status_bar.info.as_ref().map(|entry| entry.0.clone()));
+                    if let Some(message) = message {
+                        let is_error = !self.status_bar.errors.is_empty();
+                        ui.scope(|ui| {
+                            ui.spacing_mut().button_padding = egui::vec2(6.0, 0.0);
+                            ui.set_max_width((ui.available_width() * 0.6).max(200.0));
+                            theme::status_dot(
+                                ui,
+                                if is_error { role::DANGER } else { role::ACCENT },
+                            );
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(&message).size(11.5).color(
+                                    if is_error {
+                                        palette::TEXT
+                                    } else {
+                                        palette::TEXT_MUTED
+                                    },
+                                ))
+                                .truncate(),
+                            )
+                            .on_hover_text(&message);
+                            if message.starts_with("Exported ")
+                                && ui.small_button("Show in Folder").clicked()
+                            {
+                                self.show_export_folder(ui_time);
+                            }
+                            if message.starts_with("Deleted ")
+                                && self.history.can_undo()
+                                && ui.small_button("Undo").clicked()
+                            {
+                                self.perform_undo(ui_time);
+                            }
+                            if message.contains("missing") && ui.small_button("Locate…").clicked()
+                            {
+                                self.files.show_missing_media = true;
+                            }
+                            if self.audio_host.is_none()
+                                && ui.small_button("Set Up Audio").clicked()
+                            {
+                                self.show_audio_settings = true;
+                            }
+                            if ui
+                                .small_button("×")
+                                .on_hover_text("Dismiss message")
+                                .clicked()
+                                && self.status_bar.errors.pop().is_none()
+                            {
+                                self.status_bar.info = None;
+                            }
+                        });
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let detail = self.audio_host.as_ref().map_or_else(
+                            || "No audio output".to_owned(),
+                            |host| {
+                                format!(
+                                    "{} · {:.1} kHz · {}",
+                                    host.device_name,
+                                    f64::from(host.sample_rate) / 1000.0,
+                                    host.host_id.name()
+                                )
+                            },
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&detail)
+                                    .size(11.0)
+                                    .color(palette::TEXT_FAINT),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(detail);
+                        theme::status_dot(
+                            ui,
+                            if self.audio_host.is_some() {
+                                role::ONLINE
+                            } else {
+                                role::DANGER
+                            },
+                        );
+                        if self.media_loader.is_loading() {
+                            ui.spinner().on_hover_text("Loading audio");
+                        }
+                        if self.audio_host.is_some() {
+                            ui.add_space(10.0);
+                            let overloads = self
+                                .status_bar
+                                .seen_overruns
+                                .saturating_sub(self.status_bar.overrun_baseline);
+                            if dsp_meter(
+                                ui,
+                                self.status_bar.dsp_load,
+                                overloads,
+                                self.status_bar.overrun_flash > 0.0,
+                            )
+                            .clicked()
+                            {
+                                self.status_bar.overrun_baseline = self.status_bar.seen_overruns;
+                            }
+                        }
+                        if self.live_input.is_some() {
+                            ui.add_space(10.0);
+                            input_meter(ui, self.input_level);
+                        }
+                        if let Some(summary) = self.selection_summary() {
+                            ui.add_space(14.0);
+                            ui.label(
+                                egui::RichText::new(summary)
+                                    .size(11.5)
+                                    .color(palette::TEXT_MUTED),
+                            );
+                        }
+                    });
+                });
+            });
+    }
+
+    /// Status-bar summary of what is selected in the focused editor.
+    fn selection_summary(&self) -> Option<String> {
+        let notes = match self.editor_focus {
+            EditorFocus::PianoRoll => self.piano_roll.selection_summary(&self.project),
+            EditorFocus::Mixer => return None,
+            EditorFocus::Timeline => None,
+        };
+        notes.or_else(|| {
+            let selection = &self.timeline.selection;
+            let (start, end) = clipboard::group_span(&self.project, selection)?;
+            let bar = self.project.transport.time_signature.ticks_per_bar().max(1) as f64;
+            let bars = (end - start) as f64 / bar;
+            let count = selection.len();
+            let noun = if count == 1 { "clip" } else { "clips" };
+            let length = if (bars - bars.round()).abs() < 0.01 {
+                let whole = bars.round() as u64;
+                format!("{whole} {}", if whole == 1 { "bar" } else { "bars" })
+            } else {
+                format!("{bars:.2} bars")
+            };
+            Some(format!("{count} {noun} · {length}"))
+        })
+    }
+}
+
+/// Status-bar audio input level while recording audio or testing the input.
+fn input_meter(ui: &mut egui::Ui, peak: f32) {
+    use theme::{palette, role};
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(84.0, 16.0), egui::Sense::hover());
+    let db = 20.0 * peak.max(1e-6).log10();
+    response.on_hover_text(format!("Audio input peak {db:.1} dBFS"));
+    let painter = ui.painter();
+    let y = rect.center().y;
+    painter.text(
+        egui::pos2(rect.left(), y),
+        egui::Align2::LEFT_CENTER,
+        "IN",
+        egui::FontId::proportional(10.5),
+        palette::TEXT_FAINT,
+    );
+    let bar = egui::Rect::from_min_size(
+        egui::pos2(rect.left() + 18.0, y - 3.0),
+        egui::vec2(62.0, 6.0),
+    );
+    painter.rect_filled(bar, 2.0, palette::BG3);
+    // −60..0 dBFS across the bar.
+    let fill = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
+    let color = if peak >= 0.99 {
+        role::DANGER
+    } else if db > -6.0 {
+        role::SOLO
+    } else {
+        role::ONLINE
+    };
+    painter.rect_filled(
+        egui::Rect::from_min_size(bar.min, egui::vec2(bar.width() * fill, bar.height())),
+        2.0,
+        color,
+    );
+}
+
+/// Status-bar audio engine load: a small bar with the percentage, plus an overload count.
+/// Clicking clears the count.
+fn dsp_meter(ui: &mut egui::Ui, load: f32, overloads: u64, flash: bool) -> egui::Response {
+    use theme::{palette, role};
+    let width = if overloads > 0 { 116.0 } else { 84.0 };
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 16.0), egui::Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::Role::Button,
+            true,
+            format!(
+                "Audio engine load {:.0} percent, {overloads} overloads",
+                load * 100.0
+            ),
+        )
+    });
+    let painter = ui.painter();
+    let y = rect.center().y;
+    painter.text(
+        egui::pos2(rect.left(), y),
+        egui::Align2::LEFT_CENTER,
+        "DSP",
+        egui::FontId::proportional(10.5),
+        palette::TEXT_FAINT,
+    );
+    let bar = egui::Rect::from_min_size(
+        egui::pos2(rect.left() + 26.0, y - 3.0),
+        egui::vec2(28.0, 6.0),
+    );
+    painter.rect_filled(bar, 2.0, palette::BG3);
+    let color = if load >= 0.9 {
+        role::DANGER
+    } else if load >= 0.7 {
+        role::SOLO
+    } else {
+        role::ONLINE
+    };
+    painter.rect_filled(
+        egui::Rect::from_min_size(
+            bar.min,
+            egui::vec2(bar.width() * load.clamp(0.0, 1.0), bar.height()),
+        ),
+        2.0,
+        color,
+    );
+    painter.text(
+        egui::pos2(bar.right() + 5.0, y),
+        egui::Align2::LEFT_CENTER,
+        format!("{:.0}%", (load * 100.0).min(999.0)),
+        egui::FontId::monospace(10.5),
+        palette::TEXT_MUTED,
+    );
+    if overloads > 0 {
+        let warn = if flash { role::DANGER } else { role::SOLO };
+        let at = egui::pos2(rect.right() - 30.0, y);
+        theme::paint_icon(painter, theme::Icon::Alert, at, 11.0, warn);
+        painter.text(
+            egui::pos2(at.x + 8.0, y),
+            egui::Align2::LEFT_CENTER,
+            overloads.min(999).to_string(),
+            egui::FontId::monospace(10.5),
+            warn,
+        );
+    }
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response.on_hover_text(format!(
+        "Audio engine load: {:.0}% of each buffer's time (recent peak).\n\
+         Above 100% the buffer is late and you may hear a click or dropout.\n\
+         Overloads since cleared: {overloads}. Click to clear.",
+        load * 100.0
+    ))
+}

@@ -1,0 +1,873 @@
+//! Recording, count-in, and live input for the desktop app.
+
+use std::collections::HashMap;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use daw_core::{
+    Command, LiveMidiEvent, MidiNote, Project, TelemetrySnapshot, monotonic_ns, sample_to_tick,
+};
+use daw_engine::{TimedMidiEvent, clap_host::ClapTrackCommand};
+use eframe::egui;
+
+use crate::{DawApp, SelectedClip, app_settings};
+
+enum RecordPhase {
+    /// The engine plays the count-in clicks and starts playback on the exact frame it ends.
+    CountIn {
+        started_at: f64,
+        total_beats: u32,
+        /// Playhead while the engine is stopped for the count-in; recording starts here.
+        start_tick: u64,
+        /// Guards against stale "playing" telemetry from before the count-in was queued.
+        seen_stopped: bool,
+    },
+    Recording {
+        start_tick: u64,
+        active_notes: HashMap<u8, (u64, u8)>,
+        notes: Vec<MidiNote>,
+    },
+}
+
+pub(super) struct RecordSession {
+    pub(super) track_id: u64,
+    phase: RecordPhase,
+    /// Set when recording the audio input instead of MIDI.
+    audio: Option<AudioTake>,
+}
+
+/// Audio captured from the input while recording.
+struct AudioTake {
+    /// Interleaved stereo frames since the recording started.
+    samples: Vec<f32>,
+    /// The first drain after the count-in has been trimmed to the recording start.
+    started: bool,
+    sample_rate: u32,
+    /// The input's dropped-frame count when the take began.
+    dropped_at_start: u64,
+}
+
+impl DawApp {
+    pub(super) fn sync_armed_track(&self) {
+        if let Some(ch) = &self.channels {
+            let monitored = self
+                .project
+                .tracks
+                .iter()
+                .find(|t| t.armed && t.monitor_input)
+                .map_or(0, |t| t.id);
+            ch.armed_track_id.store(monitored, Ordering::Relaxed);
+        }
+    }
+
+    /// Returns `(track_id, monitor_input)` for live computer/on-screen keyboard input.
+    pub(super) fn live_input_target(&self) -> Option<(u64, bool)> {
+        if let Some(track) = self.project.tracks.iter().find(|t| t.armed) {
+            return Some((track.id, track.monitor_input));
+        }
+        let id = self.active_track_id()?;
+        let monitor = self.project.track(id).is_some_and(|t| t.monitor_input);
+        Some((id, monitor))
+    }
+
+    pub(super) fn is_recording(&self) -> bool {
+        matches!(
+            self.record_session.as_ref().map(|s| &s.phase),
+            Some(RecordPhase::Recording { .. })
+        )
+    }
+
+    pub(super) fn is_recording_audio(&self) -> bool {
+        self.record_session
+            .as_ref()
+            .is_some_and(|session| session.audio.is_some())
+    }
+
+    pub(super) fn count_in_beats_left(&self, ui_time: f64) -> Option<u32> {
+        let RecordPhase::CountIn {
+            started_at,
+            total_beats,
+            ..
+        } = &self.record_session.as_ref()?.phase
+        else {
+            return None;
+        };
+        // Prefer the engine's count (it plays the clicks); fall back to the UI clock until
+        // the engine has picked up the count-in command.
+        let engine_left = self
+            .latest_telemetry
+            .map_or(0, |telemetry| telemetry.count_in_beats_left);
+        let remaining = if engine_left > 0 {
+            engine_left
+        } else {
+            let beat_secs = self.project.transport.time_signature.ticks_per_beat() as f64
+                / f64::from(daw_core::PPQ)
+                * 60.0
+                / self.project.transport.bpm.max(20.0);
+            let elapsed = ((ui_time - *started_at).max(0.0) / beat_secs).floor() as u32;
+            total_beats.saturating_sub(elapsed).max(1)
+        };
+        Some(remaining)
+    }
+
+    /// 1.0 right on each count-in beat, fading to 0 before the next one.
+    pub(super) fn count_in_flash(&self, ui_time: f64) -> f32 {
+        let Some(RecordPhase::CountIn { started_at, .. }) =
+            self.record_session.as_ref().map(|session| &session.phase)
+        else {
+            return 0.0;
+        };
+        let beat_secs = self.project.transport.time_signature.ticks_per_beat() as f64
+            / f64::from(daw_core::PPQ)
+            * 60.0
+            / self.project.transport.bpm.max(20.0);
+        let phase = ((ui_time - started_at).max(0.0) / beat_secs).fract() as f32;
+        (1.0 - phase).powi(3)
+    }
+
+    /// Song tick that was audible at `at_ns` on the [`monotonic_ns`] clock.
+    ///
+    /// Extrapolates from the engine's last published playhead and steps back one audio
+    /// block, since the published position is the block being rendered, not the one heard.
+    fn tick_at_ns(&self, at_ns: u64) -> u64 {
+        self.latest_telemetry
+            .and_then(|t| heard_tick(&t, at_ns))
+            .unwrap_or(self.transport.playhead_tick)
+    }
+
+    /// Commits or cancels any recording before the engine is replaced, so a count-in
+    /// can't wait forever on an engine that no longer exists.
+    pub(super) fn end_recording_for_engine_restart(&mut self) {
+        let ui_time = self.last_ui_time;
+        match self.record_session.as_ref().map(|session| &session.phase) {
+            Some(RecordPhase::CountIn { .. }) => {
+                self.record_session = None;
+                self.set_status(
+                    "Count-in cancelled: the audio output changed",
+                    true,
+                    ui_time,
+                );
+            }
+            Some(RecordPhase::Recording { .. }) => {
+                let before = self.project.clone();
+                if self.finish_recording(ui_time, true) {
+                    self.history.record_snapshot(&before);
+                    self.update_dirty_state();
+                }
+            }
+            None => {}
+        }
+    }
+
+    pub(super) fn recording_preview(&self) -> Option<(u64, u64, u64)> {
+        let session = self.record_session.as_ref()?;
+        let RecordPhase::Recording { start_tick, .. } = session.phase else {
+            return None;
+        };
+        Some((
+            session.track_id,
+            start_tick,
+            self.transport.playhead_tick.max(start_tick),
+        ))
+    }
+
+    pub(super) fn record_note_on(&mut self, pitch: u8, velocity: u8, at_ns: u64) {
+        let now_tick = self.tick_at_ns(at_ns);
+        if let Some(session) = &mut self.record_session
+            && let RecordPhase::Recording {
+                start_tick,
+                active_notes,
+                notes,
+            } = &mut session.phase
+        {
+            let rel = now_tick.saturating_sub(*start_tick);
+            if let Some((prev_start, prev_vel)) = active_notes.insert(pitch, (rel, velocity)) {
+                notes.push(MidiNote {
+                    id: 0,
+                    pitch,
+                    velocity: prev_vel.clamp(1, 127),
+                    start_tick: prev_start,
+                    duration_ticks: rel.saturating_sub(prev_start).max(60),
+                });
+            }
+        }
+    }
+
+    pub(super) fn record_note_off(&mut self, pitch: u8, at_ns: u64) {
+        let now_tick = self.tick_at_ns(at_ns);
+        if let Some(session) = &mut self.record_session
+            && let RecordPhase::Recording {
+                start_tick,
+                active_notes,
+                notes,
+            } = &mut session.phase
+            && let Some((note_start, velocity)) = active_notes.remove(&pitch)
+        {
+            let rel = now_tick.saturating_sub(*start_tick);
+            notes.push(MidiNote {
+                id: 0,
+                pitch,
+                velocity: velocity.clamp(1, 127),
+                start_tick: note_start,
+                duration_ticks: rel.saturating_sub(note_start).max(60),
+            });
+        }
+    }
+
+    pub(super) fn start_recording(&mut self, ui_time: f64) {
+        if self.channels.is_none() {
+            return;
+        }
+        let target_track = self
+            .project
+            .tracks
+            .iter()
+            .find(|t| t.armed)
+            .map(|t| t.id)
+            .or_else(|| {
+                let id = self.active_track_id()?;
+                if let Some(t) = self.project.track_mut(id) {
+                    t.armed = true;
+                }
+                Some(id)
+            });
+        let Some(track_id) = target_track else {
+            return;
+        };
+        if self
+            .project
+            .track(track_id)
+            .is_some_and(daw_core::Track::is_return)
+        {
+            if let Some(track) = self.project.track_mut(track_id) {
+                track.armed = false;
+            }
+            self.set_status(
+                "Return tracks can't record: select or arm an instrument track",
+                true,
+                ui_time,
+            );
+            return;
+        }
+        let audio = if self.record_audio {
+            if !self.open_live_input(ui_time) {
+                return;
+            }
+            let Some(input) = self.live_input.as_mut() else {
+                return;
+            };
+            input.discard();
+            Some(AudioTake {
+                samples: Vec::new(),
+                started: false,
+                sample_rate: input.sample_rate,
+                dropped_at_start: input.dropped_frames(),
+            })
+        } else {
+            None
+        };
+        let source = if audio.is_some() { "audio" } else { "MIDI" };
+        self.sync_armed_track();
+        self.send_command(Command::SetLoopEnabled(false));
+
+        let sig = self.project.transport.time_signature;
+        let total_beats = u32::from(self.count_in_bars) * u32::from(sig.numerator.max(1));
+        if total_beats > 0 {
+            if self.project.transport.playing {
+                let cmd_tx = self.channels.as_mut().map(|c| &mut c.cmd_tx);
+                self.transport
+                    .toggle_play(&mut self.project.transport, cmd_tx);
+            }
+            self.send_command(Command::StartCountIn { beats: total_beats });
+            self.record_session = Some(RecordSession {
+                track_id,
+                audio,
+                phase: RecordPhase::CountIn {
+                    started_at: ui_time,
+                    total_beats,
+                    start_tick: self.transport.playhead_tick,
+                    seen_stopped: false,
+                },
+            });
+            self.set_status(
+                format!("Count-in ({} bar)…", self.count_in_bars),
+                false,
+                ui_time,
+            );
+        } else {
+            let start_tick = self.transport.playhead_tick;
+            if !self.project.transport.playing {
+                let cmd_tx = self.channels.as_mut().map(|c| &mut c.cmd_tx);
+                self.transport
+                    .toggle_play(&mut self.project.transport, cmd_tx);
+            }
+            self.record_session = Some(RecordSession {
+                track_id,
+                audio,
+                phase: RecordPhase::Recording {
+                    start_tick,
+                    active_notes: HashMap::new(),
+                    notes: Vec::new(),
+                },
+            });
+            self.set_status(format!("Recording {source}…"), false, ui_time);
+        }
+    }
+
+    pub(super) fn finish_recording(&mut self, ui_time: f64, commit: bool) -> bool {
+        let Some(session) = self.record_session.take() else {
+            return false;
+        };
+        if self.project.transport.playing {
+            let cmd_tx = self.channels.as_mut().map(|c| &mut c.cmd_tx);
+            self.transport
+                .toggle_play(&mut self.project.transport, cmd_tx);
+        }
+        self.send_command(Command::SetLoopEnabled(
+            self.project.transport.loop_region.enabled,
+        ));
+        let RecordSession {
+            track_id,
+            phase,
+            audio,
+        } = session;
+        let RecordPhase::Recording {
+            start_tick,
+            active_notes,
+            mut notes,
+        } = phase
+        else {
+            self.send_command(Command::CancelCountIn);
+            self.set_status("Cancelled count-in", false, ui_time);
+            return false;
+        };
+        if !commit {
+            self.set_status("Recording cancelled", false, ui_time);
+            return false;
+        }
+        if let Some(take) = audio {
+            return self.finish_audio_take(track_id, start_tick, take, ui_time);
+        }
+
+        let end_tick = self.tick_at_ns(monotonic_ns()).max(start_tick);
+        let rel_end = end_tick.saturating_sub(start_tick);
+        for (pitch, (note_start, velocity)) in active_notes {
+            notes.push(MidiNote {
+                id: 0,
+                pitch,
+                velocity: velocity.clamp(1, 127),
+                start_tick: note_start,
+                duration_ticks: rel_end.saturating_sub(note_start).max(60),
+            });
+        }
+        if notes.is_empty() {
+            self.set_status("Recording stopped (no MIDI notes captured)", false, ui_time);
+            return false;
+        }
+
+        let sig = self.project.transport.time_signature;
+        let bar_ticks = sig.ticks_per_bar().max(1);
+        let clip_start = (start_tick / bar_ticks) * bar_ticks;
+        let offset = start_tick - clip_start;
+        let mut max_note_end = rel_end.saturating_add(offset);
+        for note in &mut notes {
+            note.start_tick = note.start_tick.saturating_add(offset);
+            max_note_end = max_note_end.max(note.end_tick());
+        }
+        let bars = max_note_end.div_ceil(bar_ticks).max(1);
+        let clip_len = bars * bar_ticks;
+        let note_count = notes.len();
+        if let Some(clip_id) =
+            self.project
+                .add_clip(track_id, "Recorded MIDI", clip_start, clip_len)
+        {
+            for note in notes {
+                let _ = self.project.add_note(
+                    track_id,
+                    clip_id,
+                    note.pitch,
+                    note.velocity,
+                    note.start_tick,
+                    note.duration_ticks,
+                );
+            }
+            self.selected_track_id = Some(track_id);
+            self.selected_clip = Some(SelectedClip::Midi(clip_id));
+            self.sync_sequence_to_engine();
+            self.set_status(
+                format!("Recorded {note_count} MIDI note(s) into clip"),
+                false,
+                ui_time,
+            );
+            return true;
+        }
+        false
+    }
+
+    /// Opens the shared audio input if it isn't open, and hands its monitor feed to the
+    /// engine when the input and output run at the same rate. `false` (with a status
+    /// message) when the device can't be opened.
+    fn open_live_input(&mut self, ui_time: f64) -> bool {
+        if self.live_input.is_some() {
+            return true;
+        }
+        let host_id = self
+            .audio_host
+            .as_ref()
+            .map(|host| host.host_id)
+            .or(self.selected_host_id);
+        match daw_engine::AudioInput::start(host_id, self.input_device.as_deref()) {
+            Ok(mut input) => {
+                let output_rate = self.audio_host.as_ref().map(|host| host.sample_rate);
+                if let Some(feed) = input.take_monitor_feed() {
+                    if output_rate == Some(input.sample_rate) {
+                        if let Some(ch) = &mut self.channels {
+                            let _ = ch.clap_cmd_tx.push(ClapTrackCommand::SetMonitor {
+                                feed: Some(Box::new(feed)),
+                            });
+                        }
+                    } else if self.monitor_audio {
+                        self.set_status(
+                            format!(
+                                "Can't monitor: the input runs at {} Hz and the output at {} Hz",
+                                input.sample_rate,
+                                output_rate.unwrap_or(0)
+                            ),
+                            true,
+                            ui_time,
+                        );
+                    }
+                }
+                self.monitor_sent_track = u64::MAX;
+                self.live_input = Some(input);
+                true
+            }
+            Err(err) => {
+                self.set_status(format!("Can't open the audio input: {err}"), true, ui_time);
+                false
+            }
+        }
+    }
+
+    /// Stops the shared input and detaches its monitor feed from the engine.
+    pub(crate) fn close_live_input(&mut self) {
+        if self.live_input.take().is_some()
+            && let Some(ch) = &mut self.channels
+        {
+            let _ = ch
+                .clap_cmd_tx
+                .push(ClapTrackCommand::SetMonitor { feed: None });
+            let _ = ch
+                .clap_cmd_tx
+                .push(ClapTrackCommand::SetMonitorTrack { track_id: 0 });
+        }
+        self.monitor_sent_track = 0;
+    }
+
+    /// Opens the input while recording audio, monitoring, or testing needs it, closes it
+    /// otherwise, and keeps the engine monitoring the armed track.
+    fn update_live_input(&mut self, ui_time: f64) {
+        let recording_audio = self.is_recording_audio();
+        let monitor_track = if self.record_audio && self.monitor_audio && self.audio_host.is_some()
+        {
+            self.project
+                .tracks
+                .iter()
+                .find(|t| t.armed && !t.is_return())
+                .map_or(0, |t| t.id)
+        } else {
+            0
+        };
+        if !(self.input_testing || recording_audio || monitor_track != 0) {
+            self.close_live_input();
+            return;
+        }
+        if !self.open_live_input(ui_time) {
+            // Don't retry every frame; the user can turn these back on.
+            self.input_testing = false;
+            self.monitor_audio = false;
+            return;
+        }
+        if monitor_track != self.monitor_sent_track
+            && let Some(ch) = &mut self.channels
+            && ch
+                .clap_cmd_tx
+                .push(ClapTrackCommand::SetMonitorTrack {
+                    track_id: monitor_track,
+                })
+                .is_ok()
+        {
+            self.monitor_sent_track = monitor_track;
+        }
+    }
+
+    /// Moves captured input into the take (dropped during a count-in or when not
+    /// recording). The first drain after recording starts keeps only the audio since the
+    /// start tick.
+    fn capture_audio_input(&mut self) {
+        let now_tick = self.tick_at_ns(monotonic_ns());
+        let bpm = self.project.transport.bpm;
+        let Some(input) = &mut self.live_input else {
+            self.input_level = 0.0;
+            self.timeline.recording_peaks.clear();
+            return;
+        };
+        self.input_level = input.take_peak().max(self.input_level * 0.85);
+        let Some(RecordSession {
+            audio: Some(take),
+            phase,
+            ..
+        }) = &mut self.record_session
+        else {
+            input.discard();
+            self.timeline.recording_peaks.clear();
+            return;
+        };
+        match phase {
+            RecordPhase::CountIn { .. } => input.discard(),
+            RecordPhase::Recording { .. } if take.started => input.drain_into(&mut take.samples),
+            RecordPhase::Recording { start_tick, .. } => {
+                let mut fresh = Vec::new();
+                input.drain_into(&mut fresh);
+                let elapsed = daw_core::tick_to_sample(
+                    now_tick.saturating_sub(*start_tick),
+                    bpm,
+                    take.sample_rate,
+                );
+                let keep = (elapsed as usize * 2).min(fresh.len());
+                take.samples.extend_from_slice(&fresh[fresh.len() - keep..]);
+                take.started = true;
+            }
+        }
+        // Live waveform: one peak per RECORDING_PEAK_FRAMES frames.
+        let peaks = &mut self.timeline.recording_peaks;
+        let complete = take.samples.len() / 2 / RECORDING_PEAK_FRAMES;
+        for bucket in peaks.len()..complete {
+            let start = bucket * RECORDING_PEAK_FRAMES * 2;
+            let slice = &take.samples[start..start + RECORDING_PEAK_FRAMES * 2];
+            peaks.push(slice.iter().fold(0.0_f32, |peak, s| peak.max(s.abs())));
+        }
+        self.timeline.recording_peak_ticks = RECORDING_PEAK_FRAMES as f64
+            / daw_core::samples_per_tick(bpm, take.sample_rate).max(1e-9);
+    }
+
+    /// Writes the take to a WAV file and places it as an audio clip at `start_tick`.
+    fn finish_audio_take(
+        &mut self,
+        track_id: u64,
+        start_tick: u64,
+        take: AudioTake,
+        ui_time: f64,
+    ) -> bool {
+        let AudioTake {
+            mut samples,
+            started,
+            sample_rate,
+            dropped_at_start,
+        } = take;
+        let mut dropped = 0;
+        if let Some(input) = &mut self.live_input {
+            if started {
+                input.drain_into(&mut samples);
+            }
+            dropped = input.dropped_frames().saturating_sub(dropped_at_start);
+        }
+        apply_record_offset(&mut samples, self.record_offset_ms, sample_rate);
+        let frames = samples.len() / 2;
+        if frames < sample_rate as usize / 20 {
+            self.set_status("Recording stopped (no audio captured)", false, ui_time);
+            return false;
+        }
+        let track_name = self
+            .project
+            .track(track_id)
+            .map_or_else(|| "Track".to_owned(), |t| t.name.clone());
+        let safe: String = track_name
+            .chars()
+            .map(|c| {
+                if c.is_alphanumeric() || c == ' ' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let dir = recordings_dir(self.current_project_path.as_deref());
+        // Never overwrite an earlier take (two takes can start in the same second).
+        let path = (0..)
+            .map(|n| {
+                let suffix = if n == 0 {
+                    String::new()
+                } else {
+                    format!("-{n}")
+                };
+                dir.join(format!("{} {stamp}{suffix}.wav", safe.trim()))
+            })
+            .find(|path| !path.exists() && self.audio_cache.get_cached(path).is_none())
+            .unwrap_or_else(|| dir.join(format!("{} {stamp}.wav", safe.trim())));
+        if let Err(err) = daw_engine::write_recording_wav(&path, sample_rate, &samples) {
+            self.set_status(
+                format!("Could not save the recording to {}: {err}", path.display()),
+                true,
+                ui_time,
+            );
+            return false;
+        }
+        let decoded = daw_engine::recording_to_decoded(sample_rate, &samples);
+        let length_ticks =
+            daw_core::sample_to_tick(frames as u64, self.project.transport.bpm, sample_rate).max(1);
+        let Some(clip_id) = self.project.add_audio_clip(
+            track_id,
+            format!("{track_name} Take"),
+            path.to_string_lossy(),
+            start_tick,
+            length_ticks,
+        ) else {
+            return false;
+        };
+        self.audio_cache.insert(path, decoded);
+        self.sync_audio_clips_to_engine();
+        self.selected_track_id = Some(track_id);
+        self.selected_clip = Some(SelectedClip::Audio(clip_id));
+        let secs = frames as f64 / f64::from(sample_rate);
+        if dropped > 0 {
+            self.set_status(
+                format!("Recorded {secs:.1} s of audio; {dropped} frames were lost (the interface was busy)"),
+                true,
+                ui_time,
+            );
+        } else {
+            self.set_status(
+                format!("Recorded {secs:.1} s of audio onto “{track_name}”"),
+                false,
+                ui_time,
+            );
+        }
+        true
+    }
+
+    pub(super) fn poll_recording(&mut self, ctx: &egui::Context, ui_time: f64) {
+        self.update_live_input(ui_time);
+        if self.live_input.is_some() {
+            // Keep the input drained and its meter moving.
+            ctx.request_repaint_after(Duration::from_millis(33));
+        }
+        let mut hw_events: Vec<TimedMidiEvent> = Vec::new();
+        if let Some(midi_host) = &mut self.midi_host {
+            midi_host.drain_recorded_events(&mut hw_events);
+        }
+
+        let engine_playing = self.latest_telemetry.is_some_and(|t| t.playing);
+        let playhead = self.transport.playhead_tick;
+        let mut finish_count_in = None;
+        if let Some(session) = &mut self.record_session {
+            ctx.request_repaint_after(Duration::from_millis(16));
+            if let RecordPhase::CountIn {
+                start_tick,
+                seen_stopped,
+                ..
+            } = &mut session.phase
+            {
+                if !engine_playing {
+                    *seen_stopped = true;
+                    *start_tick = playhead;
+                } else if *seen_stopped {
+                    finish_count_in = Some(*start_tick);
+                }
+            }
+        }
+
+        if let Some(start_tick) = finish_count_in
+            && let Some(session) = &mut self.record_session
+        {
+            session.phase = RecordPhase::Recording {
+                start_tick,
+                active_notes: HashMap::new(),
+                notes: Vec::new(),
+            };
+            let source = if session.audio.is_some() {
+                "audio"
+            } else {
+                "MIDI"
+            };
+            self.set_status(format!("Recording {source}…"), false, ui_time);
+        }
+        self.capture_audio_input();
+
+        if self.is_recording() {
+            for (ev, at_ns) in hw_events {
+                match ev {
+                    LiveMidiEvent::NoteOn { pitch, velocity } => {
+                        self.record_note_on(pitch, velocity, at_ns);
+                    }
+                    LiveMidiEvent::NoteOff { pitch } => {
+                        self.record_note_off(pitch, at_ns);
+                    }
+                    LiveMidiEvent::ControlChange { .. } | LiveMidiEvent::PitchBend(_) => {}
+                    LiveMidiEvent::AllNotesOff => {
+                        let now_tick = self.tick_at_ns(at_ns);
+                        if let Some(session) = &mut self.record_session
+                            && let RecordPhase::Recording {
+                                start_tick,
+                                active_notes,
+                                notes,
+                            } = &mut session.phase
+                        {
+                            let rel = now_tick.saturating_sub(*start_tick);
+                            for (pitch, (note_start, velocity)) in active_notes.drain() {
+                                notes.push(MidiNote {
+                                    id: 0,
+                                    pitch,
+                                    velocity: velocity.clamp(1, 127),
+                                    start_tick: note_start,
+                                    duration_ticks: rel.saturating_sub(note_start).max(60),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn release_all_live_inputs(&mut self) {
+        let mut cmds = Vec::new();
+        for (_, (track_id, pitch)) in self.qwerty_held.drain() {
+            cmds.push(Command::NoteOff { track_id, pitch });
+        }
+        if let Some((track_id, pitch)) = self.mouse_held_note.take() {
+            cmds.push(Command::NoteOff { track_id, pitch });
+        }
+        if let Some((track_id, pitch)) = self.piano_roll.cancel_active_drag() {
+            cmds.push(Command::NoteOff { track_id, pitch });
+        }
+        for cmd in cmds {
+            self.send_command(cmd);
+        }
+    }
+
+    pub(super) fn panic_all_notes(&mut self) {
+        self.qwerty_held.clear();
+        self.mouse_held_note = None;
+        let _ = self.piano_roll.cancel_active_drag();
+        self.send_command(Command::AllNotesOff);
+    }
+}
+
+/// Arms or disarms a track. Recording and live input go to a single track, so arming
+/// one disarms the rest: what is lit red is exactly what records.
+pub(crate) fn set_track_armed(project: &mut Project, track_id: u64, armed: bool) {
+    // Return tracks have no input to record.
+    let armed = armed && project.track(track_id).is_some_and(|t| !t.is_return());
+    for track in &mut project.tracks {
+        if track.id == track_id {
+            track.armed = armed;
+        } else if armed {
+            track.armed = false;
+        }
+    }
+}
+
+/// Keeps at most one armed track (projects saved by older builds could arm several).
+pub(crate) fn normalize_armed_tracks(project: &mut Project) {
+    let mut seen = false;
+    for track in &mut project.tracks {
+        if track.armed {
+            track.armed = !seen;
+            seen = true;
+        }
+    }
+}
+
+/// Cancels interface latency in an interleaved stereo take: a positive offset drops the
+/// late start, a negative one pads silence in front.
+fn apply_record_offset(samples: &mut Vec<f32>, offset_ms: f32, sample_rate: u32) {
+    let offset = (f64::from(offset_ms) * f64::from(sample_rate) / 1000.0).round() as i64;
+    if offset > 0 {
+        samples.drain(..(offset as usize * 2).min(samples.len()));
+    } else if offset < 0 {
+        samples.splice(
+            0..0,
+            std::iter::repeat_n(0.0, offset.unsigned_abs() as usize * 2),
+        );
+    }
+}
+
+/// Frames per peak in the live recording waveform.
+const RECORDING_PEAK_FRAMES: usize = 512;
+
+/// Where new takes are written: beside the saved project, else in the data directory.
+fn recordings_dir(project_path: Option<&std::path::Path>) -> std::path::PathBuf {
+    if let Some(path) = project_path
+        && let Some(parent) = path.parent()
+    {
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Project");
+        return parent.join(format!("{stem} Recordings"));
+    }
+    app_settings::data_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("Recordings")
+}
+
+/// Maps a [`monotonic_ns`] timestamp to the song tick heard at that moment, or `None`
+/// when the transport isn't playing.
+fn heard_tick(t: &TelemetrySnapshot, at_ns: u64) -> Option<u64> {
+    if !t.playing || t.published_at_ns == 0 {
+        return None;
+    }
+    let rate = f64::from(t.sample_rate.max(1));
+    let elapsed_secs = (at_ns as f64 - t.published_at_ns as f64) / 1e9;
+    let heard = t.playhead_sample as f64 + elapsed_secs * rate - f64::from(t.block_frames);
+    Some(sample_to_tick(heard.max(0.0) as u64, t.bpm, t.sample_rate))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use daw_core::SharedTelemetry;
+
+    #[test]
+    fn record_offset_trims_or_pads_whole_stereo_frames() {
+        let take: Vec<f32> = (0..20).map(|i| i as f32).collect();
+        let mut late = take.clone();
+        apply_record_offset(&mut late, 3.0, 1000);
+        assert_eq!(late[..2], [6.0, 7.0], "3 ms at 1 kHz drops 3 frames");
+        let mut early = take.clone();
+        apply_record_offset(&mut early, -2.0, 1000);
+        assert_eq!(early.len(), 24);
+        assert_eq!(early[..5], [0.0, 0.0, 0.0, 0.0, 0.0]);
+        let mut short = take;
+        apply_record_offset(&mut short, 500.0, 1000);
+        assert!(short.is_empty());
+        assert_eq!(
+            recordings_dir(Some(std::path::Path::new("/music/Song.overdaw"))),
+            std::path::PathBuf::from("/music/Song Recordings")
+        );
+    }
+
+    #[test]
+    fn midi_timestamps_map_to_the_heard_tick_between_frames() {
+        let telemetry = SharedTelemetry::new(48_000, 120.0, false);
+        let mut t = telemetry.read_and_reset_peaks();
+        t.playing = true;
+        t.bpm = 120.0;
+        t.sample_rate = 48_000;
+        t.playhead_sample = 96_000; // bar 2 at 120 BPM (one beat = 24_000 frames)
+        t.published_at_ns = 1_000_000_000;
+        t.block_frames = 480;
+        // 0.25 s after publishing = +12_000 frames; minus the 480-frame block being rendered.
+        let tick = heard_tick(&t, 1_250_000_000).unwrap();
+        let expected = sample_to_tick(96_000 + 12_000 - 480, 120.0, 48_000);
+        assert_eq!(tick, expected);
+        // Events stamped before the publish (common: MIDI arrives mid-frame) still map backwards.
+        assert!(heard_tick(&t, 990_000_000).unwrap() < tick);
+        t.playing = false;
+        assert_eq!(heard_tick(&t, 1_250_000_000), None);
+    }
+}
