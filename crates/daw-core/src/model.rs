@@ -5,7 +5,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::command::{NoteEvent, NoteEventKind, SequenceData, TrackAutomation};
+use crate::command::{NoteEvent, NoteEventKind, SequenceData, TrackAutomation, ParamAutomation};
 use crate::midi::ImportedMidi;
 use crate::time::{DEFAULT_BPM, LoopRegion, PPQ, TimeSignature, clamp_bpm};
 
@@ -14,6 +14,9 @@ pub const MAX_TRACKS: usize = 16;
 /// Insert-effect slots in each track's CLAP chain.
 pub const MAX_TRACK_EFFECTS: usize = 4;
 /// Return (send effect) tracks a project may have.
+/// Most plug-in parameter automation lanes per track.
+pub const MAX_PARAM_LANES: usize = 8;
+
 pub const MAX_RETURNS: usize = 4;
 
 /// Oscillator waveform shapes supported by the built-in synth.
@@ -441,6 +444,9 @@ pub struct Track {
     /// Pan automation (`-1.0..=1.0`).
     #[serde(default)]
     pub pan_automation: AutomationLane,
+    /// Plug-in parameter automation lanes (at most [`MAX_PARAM_LANES`]).
+    #[serde(default)]
+    pub param_automation: Vec<ParamLane>,
 }
 
 impl Track {
@@ -468,6 +474,7 @@ impl Track {
             color: Some(color),
             volume_automation: AutomationLane::default(),
             pan_automation: AutomationLane::default(),
+            param_automation: Vec::new(),
         }
     }
 
@@ -499,6 +506,24 @@ impl Track {
             }
             None => {}
         }
+    }
+
+    /// Index of the automation lane for `param_id` on plug-in `slot`, if there is one.
+    #[must_use]
+    pub fn param_lane_index(&self, slot: u8, param_id: u32) -> Option<usize> {
+        self.param_automation.iter().position(|p| p.slot == slot && p.param_id == param_id)
+    }
+
+    /// Keeps parameter lanes attached to their plug-ins when the insert chain changes:
+    /// `map(old_slot)` gives the new slot, or `None` when that plug-in was removed.
+    pub fn remap_param_slots(&mut self, map: impl Fn(u8) -> Option<u8>) {
+        self.param_automation.retain_mut(|p| match map(p.slot) {
+            Some(slot) => {
+                p.slot = slot;
+                true
+            }
+            None => false,
+        });
     }
 
     /// Send level to `return_id` (0 when there is no send).
@@ -564,6 +589,38 @@ impl AutomationLane {
         }
         self.points.sort_by_key(|p| p.tick);
         self.points.dedup_by_key(|p| p.tick);
+    }
+}
+
+/// Automation of one plug-in parameter. Points hold the value normalized to `0..=1`
+/// across `min..=max`, so the lane draws the same way for every parameter.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ParamLane {
+    /// `0` = the track's CLAP instrument, `n` = insert effect `n - 1`.
+    pub slot: u8,
+    pub param_id: u32,
+    /// Parameter name as the plug-in reported it (shown on the lane).
+    pub name: String,
+    pub min: f64,
+    pub max: f64,
+    #[serde(default)]
+    pub stepped: bool,
+    pub lane: AutomationLane,
+}
+
+impl ParamLane {
+    /// The plug-in value for a normalized lane value.
+    #[must_use]
+    pub fn denormalize(&self, norm: f32) -> f64 {
+        let value = self.min + f64::from(norm.clamp(0.0, 1.0)) * (self.max - self.min);
+        if self.stepped { value.round() } else { value }
+    }
+
+    /// The normalized lane value for a plug-in value.
+    #[must_use]
+    pub fn normalize(&self, value: f64) -> f32 {
+        let span = self.max - self.min;
+        if span.abs() < f64::EPSILON { 0.0 } else { ((value - self.min) / span).clamp(0.0, 1.0) as f32 }
     }
 }
 
@@ -764,6 +821,7 @@ impl Project {
                 color: Some(0),
                 volume_automation: AutomationLane::default(),
                 pan_automation: AutomationLane::default(),
+            param_automation: Vec::new(),
             });
         }
         // Older projects have no stored colors: hand out palette slots in track order.
@@ -874,6 +932,20 @@ impl Project {
             }
             track.clap_effects.retain(ClapPluginConfig::is_valid);
             track.clap_effects.truncate(MAX_TRACK_EFFECTS);
+            let effects = track.clap_effects.len();
+            let has_instrument = track.clap_instrument.is_some();
+            let mut seen = Vec::new();
+            track.param_automation.retain(|p| {
+                let slot_exists = if p.slot == 0 { has_instrument } else { usize::from(p.slot) <= effects };
+                let key = (p.slot, p.param_id);
+                let keep = slot_exists && p.min.is_finite() && p.max.is_finite() && p.max >= p.min && !seen.contains(&key);
+                seen.push(key);
+                keep
+            });
+            track.param_automation.truncate(MAX_PARAM_LANES);
+            for param in &mut track.param_automation {
+                param.lane.sanitize(0.0..=1.0);
+            }
             if track.is_return() {
                 // Returns take their input from sends only.
                 track.clips.clear();
@@ -1057,6 +1129,7 @@ impl Project {
             color: Some(0),
             volume_automation: AutomationLane::default(),
             pan_automation: AutomationLane::default(),
+            param_automation: Vec::new(),
         };
 
         Self {
@@ -1128,6 +1201,7 @@ impl Project {
             color: Some(color),
             volume_automation: AutomationLane::default(),
             pan_automation: AutomationLane::default(),
+            param_automation: Vec::new(),
         });
         Some(id)
     }
@@ -1795,10 +1869,24 @@ impl Project {
                     if lane.is_active() { lane.points.clone() } else { Vec::new() }
                 };
                 let (volume, pan) = (lane(&track.volume_automation), lane(&track.pan_automation));
-                (!volume.is_empty() || !pan.is_empty()).then_some(TrackAutomation {
+                let params: Vec<ParamAutomation> = track
+                    .param_automation
+                    .iter()
+                    .filter(|p| p.lane.is_active())
+                    .map(|p| ParamAutomation {
+                        slot: p.slot,
+                        param_id: p.param_id,
+                        min: p.min,
+                        max: p.max,
+                        stepped: p.stepped,
+                        points: p.lane.points.clone(),
+                    })
+                    .collect();
+                (!volume.is_empty() || !pan.is_empty() || !params.is_empty()).then_some(TrackAutomation {
                     track_id: track.id,
                     volume,
                     pan,
+                    params,
                 })
             })
             .collect();
@@ -2236,6 +2324,7 @@ mod tests {
             color: Some(0),
             volume_automation: AutomationLane::default(),
             pan_automation: AutomationLane::default(),
+            param_automation: Vec::new(),
         }];
 
         let seq = project.compile_sequence();
@@ -2530,6 +2619,48 @@ mod tests {
             &[1, 2, 3, 4]
         );
         assert!(parsed.tracks[0].clap_effects.is_empty());
+    }
+
+    #[test]
+    fn param_lanes_follow_their_plugins_and_drop_when_the_slot_is_gone() {
+        let mut project = Project::demo_4bar();
+        let fx = |id: &str| ClapPluginConfig {
+            bundle_path: "builtin:overdaw".to_owned(),
+            plugin_id: id.to_owned(),
+            ..Default::default()
+        };
+        let lane = |slot: u8, param_id: u32| ParamLane {
+            slot,
+            param_id,
+            name: format!("P{param_id}"),
+            min: 0.0,
+            max: 24.0,
+            stepped: false,
+            lane: AutomationLane { enabled: true, points: vec![AutomationPoint { tick: 0, value: 2.0, curve: 0.0 }] },
+        };
+        let track = &mut project.tracks[0];
+        track.clap_effects = vec![fx("a"), fx("b")];
+        // Slot 0 (no instrument), a duplicate, and slot 3 (no third effect) are dropped.
+        track.param_automation = vec![lane(1, 5), lane(2, 1), lane(1, 5), lane(0, 1), lane(3, 1)];
+        let mut project = project.sanitized();
+        let track = &mut project.tracks[0];
+        assert_eq!(
+            track.param_automation.iter().map(|p| (p.slot, p.param_id)).collect::<Vec<_>>(),
+            vec![(1, 5), (2, 1)]
+        );
+        assert_eq!(track.param_automation[0].lane.points[0].value, 1.0, "values clamp to 0..=1");
+        assert!((track.param_automation[0].denormalize(0.5) - 12.0).abs() < 1e-9);
+
+        // Removing effect 1 (slot 1) drops its lane and shifts slot 2 down.
+        track.remap_param_slots(|s| match s {
+            1 => None,
+            s => Some(s - 1),
+        });
+        assert_eq!(track.param_automation.iter().map(|p| (p.slot, p.param_id)).collect::<Vec<_>>(), vec![(1, 1)]);
+
+        let sequence = project.compile_sequence();
+        assert_eq!(sequence.automation[0].params.len(), 1);
+        assert!((sequence.automation[0].params[0].value_at(0).unwrap() - 24.0).abs() < 1e-9);
     }
 
     #[test]

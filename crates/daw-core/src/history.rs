@@ -261,6 +261,10 @@ fn describe_track_change(b: &Track, a: &Track) -> String {
         format!("Volume Automation: {name}")
     } else if b.pan_automation != a.pan_automation {
         format!("Pan Automation: {name}")
+    } else if b.param_automation != a.param_automation {
+        format!("Plug-in Automation: {name}")
+    } else if b.sends != a.sends {
+        format!("Send: {name}")
     } else if b.volume != a.volume {
         format!("Volume: {name}")
     } else if b.pan != a.pan {

@@ -430,6 +430,29 @@ impl DawApp {
                         }
                     }
                 }
+                // The first track sweeps a built-in compressor's makeup gain.
+                if let Some(track) = self.project.tracks.first_mut() {
+                    track.clap_effects = vec![daw_core::ClapPluginConfig {
+                        bundle_path: daw_engine::clap_host::BUILTIN_BUNDLE_PATH.to_owned(),
+                        plugin_id: "org.overdaw.compressor".to_owned(),
+                        plugin_name: "OverDAW Compressor".to_owned(),
+                        ..Default::default()
+                    }];
+                    let mut lane = daw_core::AutomationLane { enabled: true, points: Vec::new() };
+                    lane.insert_point(0, 0.1);
+                    lane.insert_point(2 * bar, 0.8);
+                    lane.insert_point(4 * bar, 0.3);
+                    track.param_automation.push(daw_core::ParamLane {
+                        slot: 1,
+                        param_id: 5,
+                        name: "Makeup".to_owned(),
+                        min: 0.0,
+                        max: 24.0,
+                        stepped: false,
+                        lane,
+                    });
+                    self.timeline.automation_view.insert(track.id, timeline::AutoParam::Plugin(0));
+                }
                 self.sync_project_to_engine(false, None);
                 if let Some(&(track, clip)) = picked.first() {
                     self.selected_track_id = Some(track);
@@ -1685,19 +1708,38 @@ impl DawApp {
 
         // Put the edited slots back on the track, then apply any remove / reorder.
         if let Some(track) = self.project.track_mut(track_id) {
+            let before = slot_plugin_ids(track);
             track.clap_instrument = instrument_slot;
             track.clap_effects = effect_slots.into_iter().flatten().collect();
+            // A lane automates one plug-in's parameter: drop it when that plug-in is swapped out.
+            let after = slot_plugin_ids(track);
+            track
+                .param_automation
+                .retain(|p| before.get(usize::from(p.slot)) == after.get(usize::from(p.slot)));
         }
         if let Some((index, edit)) = chain_edit {
             self.snapshot_clap_states_into_project();
             if let Some(track) = self.project.track_mut(track_id) {
-                let effects = &mut track.clap_effects;
+                let len = track.clap_effects.len();
+                // Effect `i` is automation slot `i + 1`.
+                let slot = index as u8 + 1;
                 match edit {
-                    ChainEdit::Remove if index < effects.len() => {
-                        effects.remove(index);
+                    ChainEdit::Remove if index < len => {
+                        track.clap_effects.remove(index);
+                        track.remap_param_slots(|s| match s.cmp(&slot) {
+                            std::cmp::Ordering::Less => Some(s),
+                            std::cmp::Ordering::Equal => None,
+                            std::cmp::Ordering::Greater => Some(s - 1),
+                        });
                     }
-                    ChainEdit::MoveUp if index > 0 && index < effects.len() => effects.swap(index - 1, index),
-                    ChainEdit::MoveDown if index + 1 < effects.len() => effects.swap(index, index + 1),
+                    ChainEdit::MoveUp if index > 0 && index < len => {
+                        track.clap_effects.swap(index - 1, index);
+                        track.remap_param_slots(|s| Some(if s == slot { s - 1 } else if s == slot - 1 { slot } else { s }));
+                    }
+                    ChainEdit::MoveDown if index + 1 < len => {
+                        track.clap_effects.swap(index, index + 1);
+                        track.remap_param_slots(|s| Some(if s == slot { s + 1 } else if s == slot + 1 { slot } else { s }));
+                    }
                     _ => {}
                 }
                 changed = true;
@@ -1719,6 +1761,10 @@ impl DawApp {
         }
         if changed || retry {
             self.sync_clap_plugins_to_engine(Some(ui_time));
+        }
+        if changed {
+            // Parameter lanes follow their plug-ins through the chain.
+            self.sync_sequence_to_engine();
         }
         if let Some(err) = &self.clap_error {
             ui.colored_label(ui.visuals().error_fg_color, err);
@@ -1939,6 +1985,22 @@ impl DawApp {
         let mut bypass_changed = false;
         let mut edited_params: Vec<(u32, f64)> = Vec::new();
         let mut param_held = false;
+        let mut automate: Option<daw_core::ParamLane> = None;
+        let automation_slot = match role {
+            ClapPluginRole::Instrument => 0,
+            ClapPluginRole::Effect(i) => i + 1,
+        };
+        let automated: Vec<(u32, bool)> = self
+            .project
+            .track(track_id)
+            .map(|t| {
+                t.param_automation
+                    .iter()
+                    .filter(|p| p.slot == automation_slot)
+                    .map(|p| (p.param_id, p.lane.is_active()))
+                    .collect()
+            })
+            .unwrap_or_default();
 
         egui::Window::new(format!("{plugin_name} ({track_name} · {role_label})"))
             .id(egui::Id::NULL.with("clap_plugin_editor_window"))
@@ -1979,6 +2041,34 @@ impl DawApp {
                                     format!("{} / {}", p.module, p.name)
                                 };
                                 ui.horizontal(|ui| {
+                                    let lane = automated.iter().find(|(id, _)| *id == p.id).map(|(_, active)| *active);
+                                    let tip = match lane {
+                                        Some(true) => "Automated (Read): show its lane in the arrangement",
+                                        Some(false) => "Has an automation lane (Off): show it in the arrangement",
+                                        None => "Automate this parameter: adds a lane to the track in the arrangement",
+                                    };
+                                    let mut auto_btn = theme::Button::icon(theme::Icon::Automation).small().tooltip(tip);
+                                    if let Some(active) = lane {
+                                        auto_btn = auto_btn.toggled(
+                                            true,
+                                            egui::Color32::from_rgb(196, 150, 255),
+                                            if active { theme::OnStyle::Solid } else { theme::OnStyle::Tint },
+                                        );
+                                    }
+                                    if ui.add_enabled(!p.is_readonly, auto_btn).clicked() {
+                                        let mut lane = daw_core::ParamLane {
+                                            slot: automation_slot,
+                                            param_id: p.id,
+                                            name: p.name.clone(),
+                                            min: p.min_value,
+                                            max: p.max_value,
+                                            stepped: p.is_stepped,
+                                            lane: daw_core::AutomationLane { enabled: true, points: Vec::new() },
+                                        };
+                                        let start = lane.normalize(p.value);
+                                        lane.lane.insert_point(0, start);
+                                        automate = Some(lane);
+                                    }
                                     ui.add_sized([140.0, 20.0], egui::Label::new(title).truncate());
                                     let mut val = p.value;
                                     let changed = if p.is_stepped
@@ -2034,6 +2124,38 @@ impl DawApp {
             self.history.record_snapshot(&before);
             self.sync_clap_plugins_to_engine(Some(ui_time));
             self.update_dirty_state();
+        }
+        if let Some(new_lane) = automate {
+            let before = self.project.clone();
+            let mut shown = None;
+            let mut full = false;
+            if let Some(track) = self.project.track_mut(track_id) {
+                if let Some(index) = track.param_lane_index(new_lane.slot, new_lane.param_id) {
+                    shown = Some(index);
+                } else if track.param_automation.len() < daw_core::MAX_PARAM_LANES {
+                    track.param_automation.push(new_lane);
+                    shown = Some(track.param_automation.len() - 1);
+                } else {
+                    full = true;
+                }
+            }
+            if let Some(index) = shown {
+                self.timeline
+                    .automation_view
+                    .insert(track_id, timeline::AutoParam::Plugin(index as u8));
+                if self.project != before {
+                    self.history.record_snapshot(&before);
+                    self.sync_sequence_to_engine();
+                    self.update_dirty_state();
+                    self.set_status("Automation lane added: click in the lane to add points", false, ui_time);
+                }
+            } else if full {
+                self.set_status(
+                    format!("A track can automate at most {} plug-in parameters", daw_core::MAX_PARAM_LANES),
+                    true,
+                    ui_time,
+                );
+            }
         }
         if (param_held || !edited_params.is_empty()) && !self.clap_param_gesture {
                 // The project still holds the pre-edit state; refresh it from the plugin
@@ -4308,6 +4430,14 @@ pub(crate) fn append_track(project: &mut Project) -> (u64, Command) {
         filter: t.filter,
     };
     (id, cmd)
+}
+
+/// Plug-in id in each automation slot (instrument, then each insert).
+fn slot_plugin_ids(track: &daw_core::Track) -> Vec<Option<String>> {
+    std::iter::once(track.clap_instrument.as_ref())
+        .chain((0..daw_core::MAX_TRACK_EFFECTS).map(|i| track.clap_effects.get(i)))
+        .map(|cfg| cfg.map(|c| c.plugin_id.clone()))
+        .collect()
 }
 
 /// Display name of a CLAP plug-in (its name, else its id).

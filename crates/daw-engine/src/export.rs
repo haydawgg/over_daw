@@ -701,6 +701,41 @@ mod tests {
     }
 
     #[test]
+    fn plugin_parameter_automation_drives_builtin_effects_in_export() {
+        let render = |automate: bool| {
+            let mut project = Project::demo_4bar();
+            let track = &mut project.tracks[0];
+            track.clap_effects = vec![daw_core::ClapPluginConfig {
+                bundle_path: crate::clap_host::BUILTIN_BUNDLE_PATH.to_owned(),
+                plugin_id: "org.overdaw.compressor".to_owned(),
+                ..Default::default()
+            }];
+            if automate {
+                // Makeup (0..24 dB) held at its maximum.
+                let mut lane = daw_core::AutomationLane { enabled: true, points: Vec::new() };
+                lane.insert_point(0, 1.0);
+                track.param_automation.push(daw_core::ParamLane {
+                    slot: 1,
+                    param_id: 5,
+                    name: "Makeup".to_owned(),
+                    min: 0.0,
+                    max: 24.0,
+                    stepped: false,
+                    lane,
+                });
+            }
+            let destination = temp_wav_path(if automate { "param_auto_on" } else { "param_auto_off" });
+            let config = ExportConfig { sample_rate: 8_000, tail_secs: 0.0, ..Default::default() };
+            let summary = export_project_to_wav(&project, &destination, config).unwrap();
+            std::fs::remove_file(destination).unwrap();
+            summary.peak_amplitude
+        };
+        let (plain, boosted) = (render(false), render(true));
+        assert!(plain > 0.001, "rendered silence");
+        assert!(boosted > plain * 2.0, "automated makeup gain is applied ({plain} -> {boosted})");
+    }
+
+    #[test]
     fn export_project_to_wav_writes_valid_pcm16_and_float32_files() {
         let mut project = Project::demo_4bar();
         // Keep test fast with a 1-bar loop export.

@@ -44,20 +44,56 @@ pub struct TimelineOutput {
 pub(crate) enum AutoParam {
     Volume,
     Pan,
+    /// Index into the track's `param_automation`.
+    Plugin(u8),
 }
 
+/// Plug-in parameter lanes draw in violet.
+const PLUGIN_LANE_COLOR: egui::Color32 = egui::Color32::from_rgb(196, 150, 255);
+
 impl AutoParam {
-    fn label(self) -> &'static str {
+    /// Every lane the track can show, in menu / cycling order.
+    fn all(track: &daw_core::Track) -> impl Iterator<Item = AutoParam> + '_ {
+        [Self::Volume, Self::Pan]
+            .into_iter()
+            .chain((0..track.param_automation.len()).map(|i| Self::Plugin(i as u8)))
+    }
+
+    /// Whether this lane still exists on `track`.
+    fn exists(self, track: &daw_core::Track) -> bool {
         match self {
-            Self::Volume => "Volume",
-            Self::Pan => "Pan",
+            Self::Plugin(i) => usize::from(i) < track.param_automation.len(),
+            _ => true,
         }
+    }
+
+    fn param_lane(self, track: &daw_core::Track) -> Option<&daw_core::ParamLane> {
+        match self {
+            Self::Plugin(i) => track.param_automation.get(usize::from(i)),
+            _ => None,
+        }
+    }
+
+    fn title(self, track: &daw_core::Track) -> String {
+        match self {
+            Self::Volume => "Volume".to_owned(),
+            Self::Pan => "Pan".to_owned(),
+            Self::Plugin(_) => self.param_lane(track).map_or_else(|| "Parameter".to_owned(), |p| p.name.clone()),
+        }
+    }
+
+    /// The lane after this one, wrapping to Volume.
+    fn next(self, track: &daw_core::Track) -> Self {
+        let all: Vec<AutoParam> = Self::all(track).collect();
+        let at = all.iter().position(|p| *p == self).unwrap_or(0);
+        all[(at + 1) % all.len()]
     }
 
     fn color(self) -> egui::Color32 {
         match self {
             Self::Volume => egui::Color32::from_rgb(255, 196, 96),
             Self::Pan => egui::Color32::from_rgb(120, 214, 255),
+            Self::Plugin(_) => PLUGIN_LANE_COLOR,
         }
     }
 
@@ -65,6 +101,7 @@ impl AutoParam {
         match self {
             Self::Volume => &track.volume_automation,
             Self::Pan => &track.pan_automation,
+            Self::Plugin(i) => &track.param_automation[usize::from(i)].lane,
         }
     }
 
@@ -72,6 +109,7 @@ impl AutoParam {
         match self {
             Self::Volume => &mut track.volume_automation,
             Self::Pan => &mut track.pan_automation,
+            Self::Plugin(i) => &mut track.param_automation[usize::from(i)].lane,
         }
     }
 
@@ -80,6 +118,7 @@ impl AutoParam {
         match self {
             Self::Volume => crate::mixer::gain_to_fader(value),
             Self::Pan => (value.clamp(-1.0, 1.0) + 1.0) * 0.5,
+            Self::Plugin(_) => value.clamp(0.0, 1.0),
         }
     }
 
@@ -92,14 +131,31 @@ impl AutoParam {
                 // Snap to center within 2 %.
                 if pan.abs() < 0.02 { 0.0 } else { pan }
             }
+            Self::Plugin(_) => norm,
         }
     }
 
-    fn format(self, value: f32) -> String {
+    /// `range` is the plug-in parameter's `(min, max, stepped)` for plug-in lanes.
+    fn format(self, value: f32, range: (f64, f64, bool)) -> String {
         match self {
             Self::Volume => crate::mixer::format_db(value),
             Self::Pan => crate::mixer::format_pan(value),
+            Self::Plugin(_) => {
+                let (min, max, stepped) = range;
+                let v = min + f64::from(value.clamp(0.0, 1.0)) * (max - min);
+                if stepped || v.abs() >= 100.0 {
+                    format!("{v:.0}")
+                } else if v.abs() >= 10.0 {
+                    format!("{v:.1}")
+                } else {
+                    format!("{v:.2}")
+                }
+            }
         }
+    }
+
+    fn range(self, track: &daw_core::Track) -> (f64, f64, bool) {
+        self.param_lane(track).map_or((0.0, 1.0, false), |p| (p.min, p.max, p.stepped))
     }
 
     /// The fader / knob value the lane falls back to.
@@ -107,8 +163,16 @@ impl AutoParam {
         match self {
             Self::Volume => track.volume,
             Self::Pan => track.pan,
+            Self::Plugin(_) => 0.5,
         }
     }
+}
+
+/// A lane name cut to fit the automation chip.
+fn chip_name(name: &str) -> String {
+    let mut chars = name.chars();
+    let short: String = chars.by_ref().take(8).collect();
+    if chars.next().is_some() { format!("{short}…") } else { short }
 }
 
 /// An automation point or segment being dragged.
@@ -279,7 +343,8 @@ impl TimelineView {
         let snap_step = self.snap.ticks(sig);
         self.apply_wheel_zoom(ui, ticks_per_beat);
         self.sync_selection(project, *selected_track_id, *selected_clip);
-        self.automation_view.retain(|id, _| project.track(*id).is_some());
+        self.automation_view
+            .retain(|id, param| project.track(*id).is_some_and(|t| param.exists(t)));
         if self
             .auto_drag
             .is_some_and(|d| self.automation_view.get(&d.track_id).copied() != Some(d.param))
@@ -678,11 +743,14 @@ Shift+drag: draw a new loop · right-click: add a marker (or press M)",
                                 }
                                 ui.separator();
                                 let view = self.automation_view.get(&track_id).copied();
-                                for param in [AutoParam::Volume, AutoParam::Pan] {
+                                let params: Vec<(AutoParam, String)> = AutoParam::all(&project.tracks[idx])
+                                    .map(|p| (p, p.title(&project.tracks[idx])))
+                                    .collect();
+                                for (param, title) in params {
                                     if ui
                                         .add(egui::Button::selectable(
                                             view == Some(param),
-                                            format!("Show {} Automation", param.label()),
+                                            format!("Show {title} Automation"),
                                         ))
                                         .clicked()
                                     {
@@ -912,11 +980,12 @@ Double-click or press F2 to rename · right-click for track options"
                                     let shown = self.automation_view.contains_key(&track_id);
                                     let track = &project.tracks[idx];
                                     let reading = track.volume_automation.is_active()
-                                        || track.pan_automation.is_active();
+                                        || track.pan_automation.is_active()
+                                        || track.param_automation.iter().any(|p| p.lane.is_active());
                                     let a_tip = if reading {
-                                        "Automation (in use): show or hide the volume / pan lane"
+                                        "Automation (in use): show or hide the automation lane"
                                     } else {
-                                        "Automation: draw volume and pan changes over this track's lane"
+                                        "Automation: draw volume, pan, or plug-in parameter changes over this track's lane"
                                     };
                                     if ui
                                         .add(toggle("A", shown || reading, AutoParam::Volume.color(), if shown { OnStyle::Solid } else { OnStyle::Tint }, a_tip))
@@ -3173,6 +3242,12 @@ impl TimelineView {
         out: &mut TimelineOutput,
     ) {
         let track_id = project.tracks[track_idx].id;
+        if !param.exists(&project.tracks[track_idx]) {
+            self.automation_view.remove(&track_id);
+            return;
+        }
+        let title = param.title(&project.tracks[track_idx]);
+        let range = param.range(&project.tracks[track_idx]);
         let visible = lane_rect.intersect(ui.clip_rect());
         if !visible.is_positive() {
             return;
@@ -3192,22 +3267,25 @@ impl TimelineView {
         // Parameter / mode chip at the visible left edge.
         let chip = egui::Rect::from_min_size(
             egui::pos2(visible.left() + 6.0, lane_rect.top() + 4.0),
-            egui::vec2(108.0, 18.0),
+            egui::vec2(132.0, 18.0),
         );
-        let (name_rect, mode_rect) = chip.split_left_right_at_x(chip.left() + 60.0);
+        let (name_rect, mode_rect) = chip.split_left_right_at_x(chip.left() + 84.0);
         let id = ui.scope_id().with(("automation_chip", track_id));
         let name_resp = ui
             .interact(name_rect, id.with("param"), egui::Sense::click())
-            .on_hover_text("Switch between volume and pan automation");
+            .on_hover_text(if matches!(param, AutoParam::Plugin(_)) {
+                format!("{title}: click for the next automation lane")
+            } else {
+                "Switch to the next automation lane (volume, pan, plug-in parameters)".to_owned()
+            });
         let mode_resp = ui
             .interact(mode_rect, id.with("mode"), egui::Sense::click())
             .on_hover_text("Read: the lane drives the track · Off: the fader / knob does");
-        name_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{} automation", param.label())));
+        name_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{title} automation")));
         let enabled = param.lane(&project.tracks[track_idx]).enabled;
         mode_resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, enabled, "Read automation"));
         if name_resp.clicked() {
-            let next = if param == AutoParam::Volume { AutoParam::Pan } else { AutoParam::Volume };
-            self.automation_view.insert(track_id, next);
+            self.automation_view.insert(track_id, param.next(&project.tracks[track_idx]));
         }
         if mode_resp.clicked() {
             let lane = param.lane_mut(&mut project.tracks[track_idx]);
@@ -3328,7 +3406,7 @@ impl TimelineView {
                             egui::PopupAnchor::Pointer,
                         )
                         .show(|ui| {
-                            ui.label(format!("{} {}", param.label(), param.format(value)));
+                            ui.label(format!("{title} {}", param.format(value, range)));
                         });
                     }
                 }
@@ -3367,7 +3445,7 @@ impl TimelineView {
                     changed = true;
                 }
                 if ui
-                    .add_enabled(!lane.points.is_empty(), egui::Button::new(format!("Clear {} Automation", param.label())))
+                    .add_enabled(!lane.points.is_empty(), egui::Button::new(format!("Clear {title} Automation")))
                     .clicked()
                 {
                     lane.points.clear();
@@ -3375,10 +3453,26 @@ impl TimelineView {
                     ui.close();
                 }
                 ui.separator();
-                let other = if param == AutoParam::Volume { AutoParam::Pan } else { AutoParam::Volume };
-                if ui.button(format!("Show {} Automation", other.label())).clicked() {
-                    self.automation_view.insert(track_id, other);
+                let others: Vec<(AutoParam, String)> = AutoParam::all(&project.tracks[track_idx])
+                    .filter(|p| *p != param)
+                    .map(|p| (p, p.title(&project.tracks[track_idx])))
+                    .collect();
+                for (other, other_title) in others {
+                    if ui.button(format!("Show {other_title} Automation")).clicked() {
+                        self.automation_view.insert(track_id, other);
+                        ui.close();
+                    }
+                }
+                if let AutoParam::Plugin(index) = param
+                    && ui.button(format!("Remove {title} Lane")).clicked()
+                {
+                    project.tracks[track_idx].param_automation.remove(usize::from(index));
+                    self.automation_view.insert(track_id, AutoParam::Volume);
+                    self.auto_drag = None;
+                    out.sequence_dirty = true;
+                    out.discrete_edited = true;
                     ui.close();
+                    return;
                 }
                 if ui.button("Hide Automation").clicked() {
                     self.automation_view.remove(&track_id);
@@ -3394,6 +3488,11 @@ impl TimelineView {
             out.discrete_edited = true;
         }
 
+        // The lane menu can remove this lane.
+        if !param.exists(&project.tracks[track_idx]) {
+            return;
+        }
+
         // Painting: dim the clips, then the curve on top.
         let track = &project.tracks[track_idx];
         let lane = param.lane(track);
@@ -3402,6 +3501,7 @@ impl TimelineView {
         let reference = match param {
             AutoParam::Volume => 1.0,
             AutoParam::Pan => 0.0,
+            AutoParam::Plugin(_) => 0.5,
         };
         painter.hline(
             visible.x_range(),
@@ -3419,7 +3519,7 @@ impl TimelineView {
                 painter.text(
                     egui::pos2(chip.right() + 10.0, chip.center().y),
                     egui::Align2::LEFT_CENTER,
-                    format!("Click to add {} points · Alt+drag bends a segment", param.label().to_lowercase()),
+                    format!("Click to add {} points · Alt+drag bends a segment", title.to_lowercase()),
                     egui::FontId::proportional(11.0),
                     theme::palette::TEXT_MUTED,
                 );
@@ -3485,7 +3585,7 @@ impl TimelineView {
                 painter.text(
                     center + egui::vec2(8.0, -8.0),
                     egui::Align2::LEFT_BOTTOM,
-                    param.format(point.value),
+                    param.format(point.value, range),
                     egui::FontId::monospace(10.5),
                     egui::Color32::WHITE,
                 );
@@ -3507,7 +3607,7 @@ impl TimelineView {
         chip_painter.text(
             name_rect.center(),
             egui::Align2::CENTER_CENTER,
-            format!("{} ▾", param.label()),
+            format!("{} ▾", chip_name(&title)),
             egui::FontId::proportional(11.0),
             param.color(),
         );

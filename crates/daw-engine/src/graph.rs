@@ -171,6 +171,9 @@ struct TrackMixer {
     gain_smooth_coeff: f32,
     signature: TimeSignature,
     metronome: Metronome,
+    /// Last value sent for each plug-in parameter lane, `(track, slot, param, value)`,
+    /// so automation only sends events when the value moves.
+    param_sent: Vec<(u64, u8, u32, f64)>,
 }
 
 enum AudioClips {
@@ -208,6 +211,16 @@ impl TrackMixer {
             gain_smooth_coeff: compute_gain_smooth_coeff(sample_rate),
             signature: TimeSignature::FOUR_FOUR,
             metronome: Metronome::new(sample_rate, MAX_BLOCK_FRAMES, MAX_PLUGIN_LATENCY * 2),
+            param_sent: vec![(u64::MAX, 0, 0, f64::NAN); MAX_TRACKS * daw_core::MAX_PARAM_LANES],
+        }
+    }
+
+    /// Makes the next automation pass resend every parameter lane on `track_id`.
+    fn forget_sent_params(&mut self, track_id: u64) {
+        for sent in &mut self.param_sent {
+            if sent.0 == track_id {
+                sent.0 = u64::MAX;
+            }
         }
     }
 
@@ -284,10 +297,26 @@ impl TrackMixer {
             slot.auto_volume = None;
             slot.auto_pan = None;
         }
+        let mut sent_index = 0;
         for lane in lanes {
             if let Some(slot) = self.find_slot_mut(lane.track_id) {
                 slot.auto_volume = daw_core::automation_value(&lane.volume, tick).map(sanitize_volume);
                 slot.auto_pan = daw_core::automation_value(&lane.pan, tick).map(sanitize_pan);
+            }
+            for param in &lane.params {
+                let Some(sent) = self.param_sent.get_mut(sent_index) else { return };
+                sent_index += 1;
+                let Some(value) = param.value_at(tick).filter(|v| v.is_finite()) else { continue };
+                let key = (lane.track_id, param.slot, param.param_id);
+                if (sent.0, sent.1, sent.2) == key && (sent.3 - value).abs() < 1e-9 {
+                    continue;
+                }
+                *sent = (key.0, key.1, key.2, value);
+                let role = match param.slot {
+                    0 => ClapPluginRole::Instrument,
+                    n => ClapPluginRole::Effect(n - 1),
+                };
+                self.clap_rack.queue_param_value(lane.track_id, role, param.param_id, value);
             }
         }
     }
@@ -1173,6 +1202,8 @@ impl AudioEngine {
                     if let Ok(Some(retired)) | Err(retired) = result {
                         self.retire_clap_garbage(ClapPluginGarbage::Node(retired));
                     }
+                    // A freshly mounted plug-in starts from its saved state: resend automation.
+                    self.mixer.forget_sent_params(track_id);
                 }
                 ClapTrackCommand::SetBypassed {
                     track_id,

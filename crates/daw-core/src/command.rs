@@ -69,6 +69,31 @@ pub struct TrackAutomation {
     pub track_id: u64,
     pub volume: Vec<AutomationPoint>,
     pub pan: Vec<AutomationPoint>,
+    /// Plug-in parameter lanes in Read.
+    #[serde(default)]
+    pub params: Vec<ParamAutomation>,
+}
+
+/// One plug-in parameter's automation as the engine plays it (points normalized `0..=1`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ParamAutomation {
+    /// `0` = instrument, `n` = insert effect `n - 1`.
+    pub slot: u8,
+    pub param_id: u32,
+    pub min: f64,
+    pub max: f64,
+    pub stepped: bool,
+    pub points: Vec<AutomationPoint>,
+}
+
+impl ParamAutomation {
+    /// The plug-in value at `tick`, or `None` without points.
+    #[must_use]
+    pub fn value_at(&self, tick: u64) -> Option<f64> {
+        let norm = crate::automation_value(&self.points, tick)?;
+        let value = self.min + f64::from(norm.clamp(0.0, 1.0)) * (self.max - self.min);
+        Some(if self.stepped { value.round() } else { value })
+    }
 }
 
 #[derive(Debug, Clone)]
