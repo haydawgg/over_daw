@@ -248,7 +248,7 @@ impl DawApp {
         if let Some(folder) = path.parent().and_then(|dir| std::path::absolute(dir).ok()) {
             for track in &mut saved.tracks {
                 for reference in track.audio_clips.iter_mut().map(|clip| &mut clip.file_path)
-                    .chain(track.clap_instrument.iter_mut().chain(&mut track.clap_effect).map(|plugin| &mut plugin.bundle_path)) {
+                    .chain(track.clap_instrument.iter_mut().chain(&mut track.clap_effects).map(|plugin| &mut plugin.bundle_path)) {
                     if let Ok(relative) = Path::new(reference).strip_prefix(&folder) {
                         *reference = relative.to_string_lossy().into_owned();
                     }
@@ -990,7 +990,7 @@ fn resolve_project_paths(project: &mut Project, path: &Path) {
         for plugin in track
             .clap_instrument
             .iter_mut()
-            .chain(track.clap_effect.iter_mut())
+            .chain(track.clap_effects.iter_mut())
         {
             resolve(&mut plugin.bundle_path);
         }
@@ -1013,7 +1013,7 @@ fn check_destination(
                     track
                         .clap_instrument
                         .iter()
-                        .chain(track.clap_effect.iter())
+                        .chain(track.clap_effects.iter())
                         .map(|plugin| Path::new(&plugin.bundle_path))
                         .filter(|path| !daw_engine::clap_host::is_builtin_bundle(path)),
                 )

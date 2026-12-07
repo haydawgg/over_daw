@@ -262,12 +262,20 @@ pub fn export_project_to_wav_with_options(
     let (mut engine, mut channels) =
         AudioEngine::from_project_with_audio(sample_rate, project, audio_schedule);
 
-    let any_solo = project.tracks.iter().take(MAX_TRACKS).any(|track| track.solo);
-    for track in project.tracks.iter().take(MAX_TRACKS).filter(|track| !track.muted && (!any_solo || track.solo)) {
-        for (role, cfg_opt) in [
-            (ClapPluginRole::Instrument, track.clap_instrument.as_ref()),
-            (ClapPluginRole::Effect, track.clap_effect.as_ref()),
-        ] {
+    let any_solo = project.tracks.iter().take(MAX_TRACKS).any(|track| track.solo && !track.is_return());
+    for track in project
+        .tracks
+        .iter()
+        .take(MAX_TRACKS)
+        .filter(|track| !track.muted && (track.is_return() || !any_solo || track.solo))
+    {
+        let effects = track
+            .clap_effects
+            .iter()
+            .take(crate::clap_host::MAX_TRACK_EFFECTS)
+            .enumerate()
+            .map(|(index, cfg)| (ClapPluginRole::Effect(index as u8), Some(cfg)));
+        for (role, cfg_opt) in std::iter::once((ClapPluginRole::Instrument, track.clap_instrument.as_ref())).chain(effects) {
             let Some(cfg) = cfg_opt.filter(|cfg| !cfg.bypassed) else {
                 continue;
             };
@@ -432,7 +440,7 @@ fn validate_destination(
                     track
                         .clap_instrument
                         .iter()
-                        .chain(track.clap_effect.iter())
+                        .chain(track.clap_effects.iter())
                         .map(|plugin| Path::new(&plugin.bundle_path))
                         .filter(|path| !crate::clap_host::is_builtin_bundle(path)),
                 )
@@ -672,11 +680,18 @@ mod tests {
                 plugin_name: "OverDAW FM Keys".to_owned(),
                 ..Default::default()
             });
-            track.clap_effect = Some(daw_core::ClapPluginConfig {
-                bundle_path: crate::clap_host::BUILTIN_BUNDLE_PATH.to_owned(),
-                plugin_id: "org.overdaw.chorus".to_owned(),
-                ..Default::default()
-            });
+            track.clap_effects = vec![
+                daw_core::ClapPluginConfig {
+                    bundle_path: crate::clap_host::BUILTIN_BUNDLE_PATH.to_owned(),
+                    plugin_id: "org.overdaw.compressor".to_owned(),
+                    ..Default::default()
+                },
+                daw_core::ClapPluginConfig {
+                    bundle_path: crate::clap_host::BUILTIN_BUNDLE_PATH.to_owned(),
+                    plugin_id: "org.overdaw.chorus".to_owned(),
+                    ..Default::default()
+                },
+            ];
         }
         let destination = temp_wav_path("builtin_plugins");
         let config = ExportConfig { sample_rate: 8_000, tail_secs: 0.5, ..Default::default() };

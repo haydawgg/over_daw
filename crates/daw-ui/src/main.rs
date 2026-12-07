@@ -71,6 +71,14 @@ enum RecentChoice {
     Clear,
 }
 
+/// A structural edit to a track's insert chain, applied after plug-in states are saved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChainEdit {
+    Remove,
+    MoveUp,
+    MoveDown,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum BottomTab {
     #[default]
@@ -390,7 +398,17 @@ impl DawApp {
         }
         self.request_project_action(ProjectAction::Demo, 0.0);
         match scenario {
-            Scenario::Mixer => self.bottom_tab = BottomTab::Mixer,
+            Scenario::Mixer => {
+                self.bottom_tab = BottomTab::Mixer;
+                self.add_return(false, 0.0);
+                let first = self.project.tracks.first().map(|t| t.id);
+                let reverb = self.project.tracks.iter().find(|t| t.is_return()).map(|t| t.id);
+                if let (Some(first), Some(reverb)) = (first, reverb) {
+                    self.project.set_send_level(first, reverb, 0.35);
+                    self.selected_track_id = Some(first);
+                    self.sync_project_to_engine(false, None);
+                }
+            }
             Scenario::Panels => {
                 self.show_keyboard_panel = true;
                 self.files.export.open = true;
@@ -1007,6 +1025,38 @@ impl DawApp {
         }
     }
 
+    /// Adds a return track carrying a fully wet built-in reverb (or delay) and selects it.
+    /// The caller records undo history.
+    fn add_return(&mut self, delay: bool, ui_time: f64) {
+        self.snapshot_clap_states_into_project();
+        let base = if delay { "Delay" } else { "Reverb" };
+        let taken = |name: &str| self.project.tracks.iter().any(|t| t.name == name);
+        let name = (1..)
+            .map(|n| if n == 1 { base.to_owned() } else { format!("{base} {n}") })
+            .find(|name| !taken(name))
+            .unwrap_or_else(|| base.to_owned());
+        match self.project.add_return_track(name.clone()) {
+            Some(id) => {
+                if let Some(track) = self.project.track_mut(id) {
+                    track.clap_effects = vec![daw_engine::clap_host::builtin_return_effect(delay)];
+                }
+                self.sync_project_to_engine(false, Some(ui_time));
+                self.selected_track_id = Some(id);
+                self.selected_clip = None;
+                self.set_status(format!("Added return “{name}”: raise a track's send to feed it"), false, ui_time);
+            }
+            None => self.set_status(
+                format!(
+                    "Can't add a return: the limit is {} returns and {} tracks",
+                    daw_core::MAX_RETURNS,
+                    daw_core::MAX_TRACKS
+                ),
+                true,
+                ui_time,
+            ),
+        }
+    }
+
     fn sync_project_to_engine(&mut self, stop_and_rewind: bool, ui_time: Option<f64>) {
         self.project.ensure_valid_next_id();
         self.sync_selection_bounds();
@@ -1033,6 +1083,19 @@ impl DawApp {
             })
             .collect();
         for cmd in track_cmds {
+            self.send_command(cmd);
+        }
+        // Routing after every upsert, so sends never name a return the engine lacks.
+        let routing_cmds: Vec<Command> = self
+            .project
+            .tracks
+            .iter()
+            .map(|t| {
+                let (is_return, sends) = t.routing();
+                Command::SetTrackRouting { track_id: t.id, is_return, sends }
+            })
+            .collect();
+        for cmd in routing_cmds {
             self.send_command(cmd);
         }
 
@@ -1373,13 +1436,18 @@ impl DawApp {
 
     fn snapshot_clap_states_into_project(&mut self) {
         for track in &mut self.project.tracks {
-            for (role, cfg_opt) in [
-                (ClapPluginRole::Instrument, &mut track.clap_instrument),
-                (ClapPluginRole::Effect, &mut track.clap_effect),
-            ] {
-                let Some(cfg) = cfg_opt.as_mut() else {
-                    continue;
-                };
+            let effects = track
+                .clap_effects
+                .iter_mut()
+                .enumerate()
+                .map(|(index, cfg)| (ClapPluginRole::Effect(index as u8), cfg));
+            for (role, cfg) in track
+                .clap_instrument
+                .as_mut()
+                .map(|cfg| (ClapPluginRole::Instrument, cfg))
+                .into_iter()
+                .chain(effects)
+            {
                 if let Some(rec) = self.mounted_claps.get_mut(&(track.id, role))
                     && rec.config.bundle_path == cfg.bundle_path
                     && rec.config.plugin_id == cfg.plugin_id
@@ -1457,19 +1525,54 @@ impl DawApp {
         let mut open_editor: Option<(u64, ClapPluginRole)> = None;
         let mut toggle_window: Option<(u64, String)> = None;
         let track_name = track.name.clone();
-        for (label, role, slot) in [
-            (
-                "Instrument",
-                ClapPluginRole::Instrument,
-                &mut track.clap_instrument,
-            ),
-            (
-                "Insert Effect",
-                ClapPluginRole::Effect,
-                &mut track.clap_effect,
-            ),
-        ] {
-            theme::caption(ui, label);
+        let is_return = track.is_return();
+        // The chain is edited as a list of optional slots: each existing effect, plus an
+        // empty "add" slot while there is room. Removing or reordering is applied after the
+        // loop so plug-in states can be saved first (their slot indices change).
+        let effect_count = track.clap_effects.len();
+        let mut effect_slots: Vec<Option<ClapPluginConfig>> =
+            track.clap_effects.drain(..).map(Some).collect();
+        if effect_slots.len() < daw_core::MAX_TRACK_EFFECTS {
+            effect_slots.push(None);
+        }
+        let mut instrument_slot = track.clap_instrument.take();
+        let mut chain_edit: Option<(usize, ChainEdit)> = None;
+        let instrument = (!is_return).then_some(("Instrument".to_owned(), ClapPluginRole::Instrument, &mut instrument_slot, None));
+        let effects = effect_slots.iter_mut().enumerate().map(|(index, slot)| {
+            let label = if index < effect_count {
+                format!("Insert {}", index + 1)
+            } else if effect_count == 0 {
+                "Insert Effect".to_owned()
+            } else {
+                "Add Insert".to_owned()
+            };
+            (label, ClapPluginRole::Effect(index as u8), slot, Some(index))
+        });
+        for (label, role, slot, effect_index) in instrument.into_iter().chain(effects) {
+            let label = label.as_str();
+            ui.horizontal(|ui| {
+                theme::caption(ui, label);
+                if let Some(index) = effect_index.filter(|&index| index < effect_count) {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        use theme::{Button, Icon, Kind};
+                        if ui.add(Button::icon(Icon::Close).small().kind(Kind::Ghost).tooltip("Remove this insert")).clicked() {
+                            chain_edit = Some((index, ChainEdit::Remove));
+                        }
+                        if ui
+                            .add_enabled(index + 1 < effect_count, Button::icon(Icon::ChevronDown).small().kind(Kind::Ghost).tooltip("Move later in the chain"))
+                            .clicked()
+                        {
+                            chain_edit = Some((index, ChainEdit::MoveDown));
+                        }
+                        if ui
+                            .add_enabled(index > 0, Button::icon(Icon::ChevronUp).small().kind(Kind::Ghost).tooltip("Move earlier in the chain"))
+                            .clicked()
+                        {
+                            chain_edit = Some((index, ChainEdit::MoveUp));
+                        }
+                    });
+                }
+            });
             let current = slot.as_ref().map_or("None", |cfg| {
                 if cfg.plugin_name.is_empty() {
                     &cfg.plugin_id
@@ -1491,7 +1594,7 @@ impl DawApp {
                         .iter()
                         .filter(|plugin| match role {
                             ClapPluginRole::Instrument => plugin.is_instrument,
-                            ClapPluginRole::Effect => plugin.is_effect,
+                            ClapPluginRole::Effect(_) => plugin.is_effect,
                         })
                         .peekable();
                     if plugins.peek().is_none() {
@@ -1580,6 +1683,26 @@ impl DawApp {
             }
         }
 
+        // Put the edited slots back on the track, then apply any remove / reorder.
+        if let Some(track) = self.project.track_mut(track_id) {
+            track.clap_instrument = instrument_slot;
+            track.clap_effects = effect_slots.into_iter().flatten().collect();
+        }
+        if let Some((index, edit)) = chain_edit {
+            self.snapshot_clap_states_into_project();
+            if let Some(track) = self.project.track_mut(track_id) {
+                let effects = &mut track.clap_effects;
+                match edit {
+                    ChainEdit::Remove if index < effects.len() => {
+                        effects.remove(index);
+                    }
+                    ChainEdit::MoveUp if index > 0 && index < effects.len() => effects.swap(index - 1, index),
+                    ChainEdit::MoveDown if index + 1 < effects.len() => effects.swap(index, index + 1),
+                    _ => {}
+                }
+                changed = true;
+            }
+        }
         if let Some(slot) = open_editor {
             self.clap_editor_slot = Some(slot);
         }
@@ -1790,7 +1913,7 @@ impl DawApp {
             .unwrap_or_else(|| format!("Track {track_id}"));
         let role_label = match role {
             ClapPluginRole::Instrument => "Instrument",
-            ClapPluginRole::Effect => "Insert Effect",
+            ClapPluginRole::Effect(_) => "Insert Effect",
         };
         const PARAM_REFRESH_SECS: f64 = 0.25;
         let stale = self.clap_param_cache.as_ref().is_none_or(|(id, fetched, _)| {
@@ -1825,14 +1948,10 @@ impl DawApp {
             .max_height((ctx.input(|i| i.content_rect().height()) - 100.0).max(200.0))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    if let Some(track) = self.project.track_mut(track_id) {
-                        let slot = match role {
-                            ClapPluginRole::Instrument => &mut track.clap_instrument,
-                            ClapPluginRole::Effect => &mut track.clap_effect,
-                        };
-                        if let Some(cfg) = slot {
-                            bypass_changed = ui.checkbox(&mut cfg.bypassed, "Bypass").changed();
-                        }
+                    if let Some(track) = self.project.track_mut(track_id)
+                        && let Some(cfg) = plugin_slot_mut(track, role)
+                    {
+                        bypass_changed = ui.checkbox(&mut cfg.bypassed, "Bypass").changed();
                     }
                     ui.separator();
                     ui.label("Filter:");
@@ -1907,14 +2026,10 @@ impl DawApp {
         // This window draws after the frame's undo bookkeeping, so it records its own steps.
         if bypass_changed {
             let mut before = self.project.clone();
-            if let Some(track) = before.track_mut(track_id) {
-                let slot = match role {
-                    ClapPluginRole::Instrument => &mut track.clap_instrument,
-                    ClapPluginRole::Effect => &mut track.clap_effect,
-                };
-                if let Some(cfg) = slot {
-                    cfg.bypassed = !cfg.bypassed;
-                }
+            if let Some(track) = before.track_mut(track_id)
+                && let Some(cfg) = plugin_slot_mut(track, role)
+            {
+                cfg.bypassed = !cfg.bypassed;
             }
             self.history.record_snapshot(&before);
             self.sync_clap_plugins_to_engine(Some(ui_time));
@@ -1954,8 +2069,8 @@ impl DawApp {
             if let Some(cfg) = &track.clap_instrument {
                 desired.insert((track.id, ClapPluginRole::Instrument), cfg);
             }
-            if let Some(cfg) = &track.clap_effect {
-                desired.insert((track.id, ClapPluginRole::Effect), cfg);
+            for (index, cfg) in track.clap_effects.iter().take(daw_core::MAX_TRACK_EFFECTS).enumerate() {
+                desired.insert((track.id, ClapPluginRole::Effect(index as u8)), cfg);
             }
         }
 
@@ -2248,6 +2363,8 @@ impl DawApp {
                 let mut synth_discrete = false;
                 let mut arm_request: Option<(u64, bool)> = None;
 
+                let inspector_returns: Vec<(u64, String)> =
+                    self.project.tracks.iter().filter(|t| t.is_return()).map(|t| (t.id, t.name.clone())).collect();
                 if let Some(track) = self.active_track_mut() {
                     let tid = track.id;
                     ui.horizontal(|ui| {
@@ -2287,6 +2404,9 @@ impl DawApp {
                             };
                         }
                     });
+                    if track.is_return() {
+                        ui.weak("Return track: other tracks feed it through their sends, and its insert effects process the mix.");
+                    } else {
                     ui.horizontal_wrapped(|ui| {
                         use theme::{Button, Icon, OnStyle, role};
                         if ui
@@ -2315,6 +2435,7 @@ impl DawApp {
                             synth_discrete = true;
                         }
                     });
+                    }
                     ui.add_space(4.0);
 
                     // Volume and pan, the same as the mixer strip, without leaving Arrange.
@@ -2422,6 +2543,40 @@ impl DawApp {
                     });
                     ui.add_space(6.0);
 
+                    if !track.is_return() && !inspector_returns.is_empty() {
+                        ui.label(theme::heading("Sends"));
+                        let mut routing_changed = false;
+                        for (return_id, return_name) in &inspector_returns {
+                            ui.horizontal(|ui| {
+                                theme::caption_fixed(ui, return_name);
+                                let value_w = 64.0;
+                                ui.spacing_mut().slider_width =
+                                    (ui.available_width() - value_w - 2.0 * ui.spacing().item_spacing.x).max(48.0);
+                                let mut level = track.send_level(*return_id);
+                                let resp = ui
+                                    .add(
+                                        egui::Slider::new(&mut level, 0.0..=1.0)
+                                            .custom_formatter(|v, _| theme::format_unit(v, theme::Unit::Percent))
+                                            .custom_parser(|t| theme::parse_unit(t, theme::Unit::Percent)),
+                                    )
+                                    .on_hover_text(format!("Post-fader send to “{return_name}” · double-click for none"));
+                                if resp.double_clicked() {
+                                    level = 0.0;
+                                }
+                                if resp.changed() || resp.double_clicked() {
+                                    track.set_send(*return_id, level);
+                                    routing_changed = true;
+                                }
+                                track_slider_undo(&resp, &mut synth_gesture, &mut synth_discrete);
+                            });
+                        }
+                        if routing_changed {
+                            let (is_return, sends) = track.routing();
+                            pending_cmds.push(Command::SetTrackRouting { track_id: tid, is_return, sends });
+                        }
+                        ui.add_space(6.0);
+                    }
+
                     let clap_instrument = track
                         .clap_instrument
                         .as_ref()
@@ -2430,6 +2585,7 @@ impl DawApp {
                         Some(name) => format!("Built-in Synth (bypassed by {name})"),
                         None => "Built-in Synth".to_owned(),
                     };
+                    if !track.is_return() {
                     egui::CollapsingHeader::new(theme::heading(header))
                         .id_salt(("builtin_synth", tid, clap_instrument.is_some()))
                         .default_open(clap_instrument.is_none())
@@ -2496,6 +2652,7 @@ impl DawApp {
                         });
                     }
                         });
+                    }
 
                     ui.separator();
                     let mut filter_dirty = false;
@@ -3829,6 +3986,10 @@ impl eframe::App for DawApp {
                         self.duplicate_track(id, ui_time);
                         frame_discrete_edited = true;
                     }
+                    if let Some(delay) = m_out.add_return {
+                        self.add_return(delay, ui_time);
+                        frame_discrete_edited = true;
+                    }
                     if m_out.show_inspector {
                         if compact {
                             self.show_compact_inspector = true;
@@ -3872,6 +4033,8 @@ impl eframe::App for DawApp {
 /// Arms or disarms a track. Recording and live input go to a single track, so arming
 /// one disarms the rest: what is lit red is exactly what records.
 pub(crate) fn set_track_armed(project: &mut Project, track_id: u64, armed: bool) {
+    // Return tracks have no input to record.
+    let armed = armed && project.track(track_id).is_some_and(|t| !t.is_return());
     for track in &mut project.tracks {
         if track.id == track_id {
             track.armed = armed;
@@ -4326,6 +4489,14 @@ fn arrange_divider(ui: &mut egui::Ui, current: f32, min: f32, max: f32) -> Optio
         Some(Some((current + response.drag_delta().y).clamp(min, max)))
     } else {
         None
+    }
+}
+
+/// The plug-in config mounted in `role` on `track`, if any.
+fn plugin_slot_mut(track: &mut daw_core::Track, role: ClapPluginRole) -> Option<&mut ClapPluginConfig> {
+    match role {
+        ClapPluginRole::Instrument => track.clap_instrument.as_mut(),
+        ClapPluginRole::Effect(index) => track.clap_effects.get_mut(usize::from(index)),
     }
 }
 

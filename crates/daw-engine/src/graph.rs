@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use daw_core::{
-    AudioClipSchedule, Command, FilterParams, Garbage, LiveMidiEvent, LoopRegion, MAX_TRACKS,
+    AudioClipSchedule, Command, FilterParams, Garbage, LiveMidiEvent, LoopRegion, MAX_RETURNS, MAX_TRACKS,
     PreparedAudioClips, Project, SequenceData, SharedTelemetry, SynthPatch, TimeSignature,
     TrackPeakSnapshot, monotonic_ns, sample_to_tick_floor, tick_to_sample,
 };
@@ -58,6 +58,18 @@ struct TrackChannel {
     current_gain_r: f32,
     block_peak_l: f32,
     block_peak_r: f32,
+    /// Return buses take their input from sends instead of the synth, clips and instrument.
+    is_return: bool,
+    /// Post-fader sends `(return_id, target level)`; id 0 is an unused slot.
+    sends: [(u64, f32); MAX_RETURNS],
+    send_current: [f32; MAX_RETURNS],
+}
+
+/// Summed send input for one return bus during a block.
+struct ReturnInput {
+    track_id: u64,
+    left: Vec<f32>,
+    right: Vec<f32>,
 }
 
 #[derive(Clone, Copy)]
@@ -90,6 +102,9 @@ impl TrackChannel {
             current_gain_r: 0.0,
             block_peak_l: 0.0,
             block_peak_r: 0.0,
+            is_return: false,
+            sends: [(0, 0.0); MAX_RETURNS],
+            send_current: [0.0; MAX_RETURNS],
         }
     }
 
@@ -118,10 +133,14 @@ impl TrackChannel {
         self.current_gain_r = gr;
         self.block_peak_l = 0.0;
         self.block_peak_r = 0.0;
+        self.is_return = false;
+        self.sends = [(0, 0.0); MAX_RETURNS];
+        self.send_current = [0.0; MAX_RETURNS];
     }
 
     fn target_gains(&self, any_solo: bool) -> (f32, f32) {
-        let gate = if !self.muted && (!any_solo || self.solo) {
+        // Returns are solo-safe: soloing a track keeps its reverb / delay audible.
+        let gate = if !self.muted && (self.is_return || !any_solo || self.solo) {
             1.0
         } else {
             0.0
@@ -144,6 +163,7 @@ impl TrackChannel {
 /// Pre-allocated multi-track synth + filter + mixer rack receiving events from [`Sequencer`].
 struct TrackMixer {
     channels: Vec<TrackChannel>,
+    returns: Vec<ReturnInput>,
     clap_rack: ClapPluginRack,
     audio_clips: AudioClips,
     scratch_l: Vec<f32>,
@@ -174,6 +194,13 @@ impl TrackMixer {
             .collect();
         Self {
             channels,
+            returns: (0..MAX_RETURNS)
+                .map(|_| ReturnInput {
+                    track_id: 0,
+                    left: vec![0.0; MAX_BLOCK_FRAMES],
+                    right: vec![0.0; MAX_BLOCK_FRAMES],
+                })
+                .collect(),
             clap_rack: ClapPluginRack::new(MAX_BLOCK_FRAMES),
             audio_clips: AudioClips::Prepared(Box::default()),
             scratch_l: vec![0.0; MAX_BLOCK_FRAMES],
@@ -185,7 +212,24 @@ impl TrackMixer {
     }
 
     fn any_solo(&self) -> bool {
-        self.channels.iter().any(|c| c.in_use && c.solo)
+        self.channels.iter().any(|c| c.in_use && c.solo && !c.is_return)
+    }
+
+    fn set_routing(&mut self, track_id: u64, is_return: bool, sends: [(u64, f32); MAX_RETURNS]) {
+        if let Some(slot) = self.find_slot_mut(track_id) {
+            if slot.is_return != is_return {
+                slot.synth.hard_reset();
+            }
+            slot.is_return = is_return;
+            for (index, (current, (id, level))) in slot.sends.iter_mut().zip(sends).enumerate() {
+                let level = if level.is_finite() { level.clamp(0.0, 1.0) } else { 0.0 };
+                if current.0 != id {
+                    // A different bus in this slot starts from silence rather than gliding.
+                    slot.send_current[index] = 0.0;
+                }
+                *current = (id, level);
+            }
+        }
     }
 
     fn reset_compensation(&mut self) {
@@ -378,82 +422,139 @@ impl NoteSink for TrackMixer {
         let max_latency = self.clap_rack.max_latency();
         let transport = audio_ctx.map(|ctx| transport_event(ctx, self.signature));
 
-        for slot in &mut self.channels {
-            if !slot.in_use {
-                continue;
+        // Bind each in-use return bus to an input buffer for this block.
+        let mut bound = 0;
+        for input in &mut self.returns {
+            input.track_id = 0;
+        }
+        for slot in self.channels.iter().filter(|slot| slot.in_use && slot.is_return) {
+            if let Some(input) = self.returns.get_mut(bound) {
+                input.track_id = slot.track_id;
+                input.left[..frames].fill(0.0);
+                input.right[..frames].fill(0.0);
+                bound += 1;
             }
-            let (target_gl, target_gr) = slot.target_gains(any_solo);
+        }
 
-            // Fast-path skip DSP work when track has no CLAP plugins and is completely silent & gated off.
-            if max_latency == 0 && !self.clap_rack.has_any_plugin(slot.track_id)
-                && slot.synth.active_voice_count() == 0
-                && slot.current_gain_l < 1e-6
-                && slot.current_gain_r < 1e-6
-                && target_gl == 0.0
-                && target_gr == 0.0
-            {
-                slot.current_gain_l = 0.0;
-                slot.current_gain_r = 0.0;
-                slot.track_compensation.reset();
-                continue;
-            }
+        // Instrument tracks first (they feed the returns' inputs), then the returns.
+        for returns_pass in [false, true] {
+            for slot in &mut self.channels {
+                if !slot.in_use || slot.is_return != returns_pass {
+                    continue;
+                }
+                let (target_gl, target_gr) = slot.target_gains(any_solo);
+                let return_index = returns_pass
+                    .then(|| self.returns.iter().position(|input| input.track_id == slot.track_id))
+                    .flatten();
+                if returns_pass && return_index.is_none() {
+                    continue;
+                }
 
-            self.scratch_l[..frames].fill(0.0);
-            self.scratch_r[..frames].fill(0.0);
+                // Fast-path skip DSP work when track has no CLAP plugins and is completely silent & gated off.
+                if !returns_pass && max_latency == 0 && !self.clap_rack.has_any_plugin(slot.track_id)
+                    && slot.synth.active_voice_count() == 0
+                    && slot.current_gain_l < 1e-6
+                    && slot.current_gain_r < 1e-6
+                    && target_gl == 0.0
+                    && target_gr == 0.0
+                {
+                    slot.current_gain_l = 0.0;
+                    slot.current_gain_r = 0.0;
+                    slot.send_current = [0.0; MAX_RETURNS];
+                    slot.track_compensation.reset();
+                    continue;
+                }
 
-            slot.synth
-                .render_add(&mut self.scratch_l, &mut self.scratch_r, frames);
-            if let Some(ctx) = audio_ctx.filter(|ctx| ctx.playing) {
-                render_track_audio_clips(
-                    &self.audio_clips,
+                let (instrument_latency, effect_latency) =
+                    self.clap_rack.track_latencies(slot.track_id);
+                if let Some(index) = return_index {
+                    let input = &self.returns[index];
+                    self.scratch_l[..frames].copy_from_slice(&input.left[..frames]);
+                    self.scratch_r[..frames].copy_from_slice(&input.right[..frames]);
+                } else {
+                    self.scratch_l[..frames].fill(0.0);
+                    self.scratch_r[..frames].fill(0.0);
+                    slot.synth
+                        .render_add(&mut self.scratch_l, &mut self.scratch_r, frames);
+                    if let Some(ctx) = audio_ctx.filter(|ctx| ctx.playing) {
+                        render_track_audio_clips(
+                            &self.audio_clips,
+                            slot.track_id,
+                            &mut self.scratch_l,
+                            &mut self.scratch_r,
+                            frames,
+                            ctx,
+                        );
+                    }
+                    slot.dry_compensation.process(
+                        instrument_latency,
+                        &mut self.scratch_l[..frames],
+                        &mut self.scratch_r[..frames],
+                    );
+                    self.clap_rack.process_instrument_add(
+                        slot.track_id,
+                        &mut self.scratch_l,
+                        &mut self.scratch_r,
+                        frames,
+                        transport.as_ref(),
+                    );
+                }
+                slot.filter
+                    .process_block(&mut self.scratch_l, &mut self.scratch_r, frames);
+                self.clap_rack.process_effect_in_place(
                     slot.track_id,
                     &mut self.scratch_l,
                     &mut self.scratch_r,
                     frames,
-                    ctx,
+                    transport.as_ref(),
                 );
-            }
-            let (instrument_latency, effect_latency) =
-                self.clap_rack.track_latencies(slot.track_id);
-            slot.dry_compensation.process(
-                instrument_latency,
-                &mut self.scratch_l[..frames],
-                &mut self.scratch_r[..frames],
-            );
-            self.clap_rack.process_instrument_add(
-                slot.track_id,
-                &mut self.scratch_l,
-                &mut self.scratch_r,
-                frames,
-                transport.as_ref(),
-            );
-            slot.filter
-                .process_block(&mut self.scratch_l, &mut self.scratch_r, frames);
-            self.clap_rack.process_effect_in_place(
-                slot.track_id,
-                &mut self.scratch_l,
-                &mut self.scratch_r,
-                frames,
-                transport.as_ref(),
-            );
-            slot.track_compensation.process(
-                max_latency - instrument_latency - effect_latency,
-                &mut self.scratch_l[..frames],
-                &mut self.scratch_r[..frames],
-            );
+                // Return inputs are already aligned to the longest chain; only instrument
+                // tracks need delaying up to it.
+                if !returns_pass {
+                    slot.track_compensation.process(
+                        max_latency - instrument_latency - effect_latency,
+                        &mut self.scratch_l[..frames],
+                        &mut self.scratch_r[..frames],
+                    );
+                }
 
-            for i in 0..frames {
-                slot.current_gain_l += (target_gl - slot.current_gain_l) * coeff;
-                slot.current_gain_r += (target_gr - slot.current_gain_r) * coeff;
+                // Where each send goes this block (index into `returns`) and its target level.
+                let mut send_targets = [(usize::MAX, 0.0_f32); MAX_RETURNS];
+                if !returns_pass {
+                    for (target, &(id, level)) in send_targets.iter_mut().zip(&slot.sends) {
+                        if id != 0
+                            && let Some(index) = self.returns.iter().position(|input| input.track_id == id)
+                        {
+                            *target = (index, level);
+                        }
+                    }
+                }
+                let has_sends = send_targets.iter().any(|&(index, _)| index != usize::MAX);
 
-                let l = self.scratch_l[i] * slot.current_gain_l;
-                let r = self.scratch_r[i] * slot.current_gain_r;
+                for i in 0..frames {
+                    slot.current_gain_l += (target_gl - slot.current_gain_l) * coeff;
+                    slot.current_gain_r += (target_gr - slot.current_gain_r) * coeff;
 
-                slot.block_peak_l = slot.block_peak_l.max(l.abs());
-                slot.block_peak_r = slot.block_peak_r.max(r.abs());
+                    let l = self.scratch_l[i] * slot.current_gain_l;
+                    let r = self.scratch_r[i] * slot.current_gain_r;
 
-                left[i] += l;
-                right[i] += r;
+                    slot.block_peak_l = slot.block_peak_l.max(l.abs());
+                    slot.block_peak_r = slot.block_peak_r.max(r.abs());
+
+                    left[i] += l;
+                    right[i] += r;
+
+                    if has_sends {
+                        for (send, &(index, level)) in send_targets.iter().enumerate() {
+                            let current = &mut slot.send_current[send];
+                            *current += (level - *current) * coeff;
+                            if let Some(input) = self.returns.get_mut(index) {
+                                input.left[i] += l * *current;
+                                input.right[i] += r * *current;
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -553,6 +654,8 @@ impl AudioEngine {
                 solo: track.solo,
                 filter: track.filter,
             });
+            let (is_return, sends) = track.routing();
+            engine.mixer.set_routing(track.id, is_return, sends);
         }
         // Start on the automated values so the first block doesn't fade from the faders.
         let tick = engine.sequencer.playhead_tick();
@@ -958,6 +1061,13 @@ impl AudioEngine {
                         filter,
                     });
                 }
+                Command::SetTrackRouting {
+                    track_id,
+                    is_return,
+                    sends,
+                } => {
+                    self.mixer.set_routing(track_id, is_return, sends);
+                }
                 Command::RemoveTrack { track_id } => {
                     for held in &mut self.midi_held_track {
                         if *held == track_id {
@@ -966,10 +1076,7 @@ impl AudioEngine {
                     }
                     self.mixer.remove_track(track_id);
                     let (old_inst, old_fx) = self.mixer.clap_rack.take_track(track_id);
-                    if let Some(node) = old_inst {
-                        self.retire_clap_garbage(ClapPluginGarbage::Node(node));
-                    }
-                    if let Some(node) = old_fx {
+                    for node in old_inst.into_iter().chain(old_fx.into_iter().flatten()) {
                         self.retire_clap_garbage(ClapPluginGarbage::Node(node));
                     }
                 }
@@ -1782,6 +1889,43 @@ mod tests {
     }
 
     #[test]
+    fn sends_feed_return_tracks_post_fader_and_returns_are_solo_safe() {
+        // Returns the (return track peak, master peak) after a sustained note.
+        let render = |send: f32, solo_lead: bool, mute_lead: bool| {
+            let mut project = Project::demo_4bar();
+            let lead = project.tracks[0].id;
+            let bus = project.add_return_track("Bus").unwrap();
+            project.set_send_level(lead, bus, send);
+            project.tracks[0].solo = solo_lead;
+            project.tracks[0].muted = mute_lead;
+            let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+            let _ = channels.cmd_tx.push(Command::SetPlaying(true));
+            let mut buf = vec![0.0_f32; 512 * 2];
+            let mut return_peak = 0.0_f32;
+            let mut master_peak = 0.0_f32;
+            assert_no_alloc(|| {
+                for _ in 0..20 {
+                    engine.mixer.reset_block_peaks();
+                    engine.render_interleaved_f32(&mut buf, 2);
+                    let slot = engine.mixer.channels.iter().find(|c| c.in_use && c.track_id == bus).unwrap();
+                    return_peak = return_peak.max(slot.block_peak_l.max(slot.block_peak_r));
+                    master_peak = buf.iter().fold(master_peak, |p, s| p.max(s.abs()));
+                }
+            });
+            (return_peak, master_peak)
+        };
+        let (dry_bus, dry_master) = render(0.0, false, false);
+        assert_eq!(dry_bus, 0.0, "nothing reaches the bus without a send");
+        let (wet_bus, wet_master) = render(1.0, false, false);
+        assert!(wet_bus > 0.01, "the send feeds the return ({wet_bus})");
+        assert!(wet_master > dry_master, "the return adds to the mix");
+        let (solo_bus, _) = render(1.0, true, false);
+        assert!(solo_bus > 0.01, "soloing a track keeps its return audible");
+        let (muted_bus, _) = render(1.0, false, true);
+        assert_eq!(muted_bus, 0.0, "sends are post-fader");
+    }
+
+    #[test]
     fn hardware_all_notes_off_releases_only_live_notes() {
         // Controllers often send CC 123 when the last key is released; that must not cut
         // sequenced notes that are still sounding.
@@ -2187,7 +2331,7 @@ mod tests {
             "/virtual/fx.clap",
             "org.overdaw.test.halfgain",
             "Test Half Gain FX",
-            ClapPluginRole::Effect,
+            ClapPluginRole::Effect(0),
             48_000,
             MAX_BLOCK_FRAMES,
             None,
@@ -2206,7 +2350,7 @@ mod tests {
             .clap_cmd_tx
             .push(ClapTrackCommand::SetNode {
                 track_id,
-                role: ClapPluginRole::Effect,
+                role: ClapPluginRole::Effect(0),
                 node: Some(fx_node),
             })
             .unwrap();
@@ -2237,7 +2381,7 @@ mod tests {
             });
             let _ = channels.clap_cmd_tx.push(ClapTrackCommand::SetNode {
                 track_id,
-                role: ClapPluginRole::Effect,
+                role: ClapPluginRole::Effect(0),
                 node: None,
             });
             engine.render_interleaved_f32(&mut buf, 2);
@@ -2342,7 +2486,7 @@ mod tests {
             "/virtual/latency.clap",
             "org.overdaw.test.latency",
             "Test Delay",
-            ClapPluginRole::Effect,
+            ClapPluginRole::Effect(0),
             48_000,
             MAX_BLOCK_FRAMES,
             None,
@@ -2354,7 +2498,7 @@ mod tests {
             .clap_cmd_tx
             .push(ClapTrackCommand::SetNode {
                 track_id: right,
-                role: ClapPluginRole::Effect,
+                role: ClapPluginRole::Effect(0),
                 node: Some(node),
             })
             .unwrap();

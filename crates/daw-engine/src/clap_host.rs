@@ -50,8 +50,18 @@ static NEXT_CLAP_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 pub enum ClapPluginRole {
     /// Instrument plugin generating track audio from MIDI / CLAP note events.
     Instrument,
-    /// Stereo audio effect processing the track's audio stream in series.
-    Effect,
+    /// Stereo audio effect in slot `n` of the track's insert chain (processed in slot order).
+    Effect(u8),
+}
+
+/// Insert-effect slots per track.
+pub const MAX_TRACK_EFFECTS: usize = daw_core::MAX_TRACK_EFFECTS;
+
+impl ClapPluginRole {
+    #[must_use]
+    pub const fn is_effect(self) -> bool {
+        matches!(self, Self::Effect(_))
+    }
 }
 
 /// Errors raised during CLAP plugin scanning, instantiation, activation, or state I/O.
@@ -226,6 +236,23 @@ pub fn is_builtin_bundle(path: &Path) -> bool {
 fn builtin_entry() -> Result<PluginEntry, ClapHostError> {
     PluginEntry::load_from_clack::<daw_plugins::OverDawEntry>(c"builtin:overdaw")
         .map_err(|err| ClapHostError::EntryLoad(err.to_string()))
+}
+
+/// A 100 %-wet built-in reverb (or delay) for a new return track.
+#[must_use]
+pub fn builtin_return_effect(delay: bool) -> daw_core::ClapPluginConfig {
+    let (id, name) = if delay {
+        (daw_plugins::DELAY_ID, "OverDAW Delay")
+    } else {
+        (daw_plugins::REVERB_ID, "OverDAW Reverb")
+    };
+    daw_core::ClapPluginConfig {
+        bundle_path: BUILTIN_BUNDLE_PATH.to_owned(),
+        plugin_id: id.to_owned(),
+        plugin_name: name.to_owned(),
+        bypassed: false,
+        state_blob: daw_plugins::fully_wet_state(id).unwrap_or_default().into(),
+    }
 }
 
 /// Descriptors for OverDAW's built-in instruments and effects (always available, no scan needed).
@@ -1337,7 +1364,7 @@ impl ClapAudioNode {
 
         if self.bypassed {
             self.flush_bypassed();
-            if self.role == ClapPluginRole::Effect {
+            if self.role.is_effect() {
                 let copy_n = frames.min(in_l.len()).min(in_r.len());
                 out_l[..copy_n].copy_from_slice(&in_l[..copy_n]);
                 out_r[..copy_n].copy_from_slice(&in_r[..copy_n]);
@@ -1403,7 +1430,7 @@ impl ClapAudioNode {
                     out_r[i] = sanitize_sample(main[1][i]);
                 }
             }
-        } else if self.role == ClapPluginRole::Effect {
+        } else if self.role.is_effect() {
             let copy_n = frames.min(in_l.len()).min(in_r.len());
             out_l[..copy_n].copy_from_slice(&in_l[..copy_n]);
             out_r[..copy_n].copy_from_slice(&in_r[..copy_n]);
@@ -1469,7 +1496,7 @@ fn inspect_plugin_capabilities(
                         .is_none_or(|d| d == NoteDialect::Clap);
                 }
             }
-        } else if role == ClapPluginRole::Effect {
+        } else if role.is_effect() {
             supports_clap_notes = false;
             supports_midi_notes = false;
         }
@@ -1592,7 +1619,24 @@ pub enum ClapPluginGarbage {
 pub struct ClapTrackSlot {
     pub track_id: u64,
     pub instrument: Option<Box<ClapAudioNode>>,
-    pub effect: Option<Box<ClapAudioNode>>,
+    pub effects: [Option<Box<ClapAudioNode>>; MAX_TRACK_EFFECTS],
+}
+
+impl ClapTrackSlot {
+    fn node_mut(&mut self, role: ClapPluginRole) -> Option<&mut Option<Box<ClapAudioNode>>> {
+        match role {
+            ClapPluginRole::Instrument => Some(&mut self.instrument),
+            ClapPluginRole::Effect(index) => self.effects.get_mut(usize::from(index)),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.instrument.is_none() && self.effects.iter().all(Option::is_none)
+    }
+
+    fn effect_latency(&self) -> usize {
+        self.effects.iter().flatten().map(|node| node.latency()).sum()
+    }
 }
 
 /// Pre-allocated, RT-safe rack of per-track CLAP instrument and insert effect nodes.
@@ -1634,7 +1678,7 @@ impl ClapPluginRack {
         self.find_slot(track_id).map_or((0, 0), |slot| {
             (
                 slot.instrument.as_ref().map_or(0, |node| node.latency()),
-                slot.effect.as_ref().map_or(0, |node| node.latency()),
+                slot.effect_latency(),
             )
         })
     }
@@ -1644,7 +1688,7 @@ impl ClapPluginRack {
             .iter()
             .map(|slot| {
                 slot.instrument.as_ref().map_or(0, |node| node.latency())
-                    + slot.effect.as_ref().map_or(0, |node| node.latency())
+                    + slot.effect_latency()
             })
             .max()
             .unwrap_or(0)
@@ -1676,11 +1720,8 @@ impl ClapPluginRack {
             let Some(slot) = self.find_slot_mut(track_id) else {
                 return Ok(None);
             };
-            let prev = match role {
-                ClapPluginRole::Instrument => slot.instrument.take(),
-                ClapPluginRole::Effect => slot.effect.take(),
-            };
-            if slot.instrument.is_none() && slot.effect.is_none() {
+            let prev = slot.node_mut(role).and_then(Option::take);
+            if slot.is_empty() {
                 slot.track_id = 0;
             }
             return Ok(prev);
@@ -1689,40 +1730,35 @@ impl ClapPluginRack {
         let Some(slot) = self.ensure_slot_mut(track_id) else {
             return Err(new_node.expect("checked Some above"));
         };
-        let prev = match role {
-            ClapPluginRole::Instrument => std::mem::replace(&mut slot.instrument, new_node),
-            ClapPluginRole::Effect => std::mem::replace(&mut slot.effect, new_node),
+        let Some(target) = slot.node_mut(role) else {
+            return Err(new_node.expect("checked Some above"));
         };
-        Ok(prev)
+        Ok(std::mem::replace(target, new_node))
     }
 
-    /// Detaches and returns both `(instrument, effect)` for `track_id` without dropping them.
+    /// Detaches and returns `(instrument, effects)` for `track_id` without dropping them.
     pub fn take_track(
         &mut self,
         track_id: u64,
-    ) -> (Option<Box<ClapAudioNode>>, Option<Box<ClapAudioNode>>) {
+    ) -> (Option<Box<ClapAudioNode>>, [Option<Box<ClapAudioNode>>; MAX_TRACK_EFFECTS]) {
         let Some(slot) = self.find_slot_mut(track_id) else {
-            return (None, None);
+            return (None, Default::default());
         };
         let inst = slot.instrument.take();
-        let fx = slot.effect.take();
+        let fx = std::mem::take(&mut slot.effects);
         slot.track_id = 0;
         (inst, fx)
     }
 
     /// Updates bypass state on `(track_id, role)` in place (zero allocation).
     pub fn set_bypassed(&mut self, track_id: u64, role: ClapPluginRole, bypassed: bool) {
-        if let Some(slot) = self.find_slot_mut(track_id) {
-            let node = match role {
-                ClapPluginRole::Instrument => &mut slot.instrument,
-                ClapPluginRole::Effect => &mut slot.effect,
-            };
-            if let Some(node) = node {
-                if bypassed && !node.is_bypassed() {
-                    node.reset();
-                }
-                node.set_bypassed(bypassed);
+        if let Some(slot) = self.find_slot_mut(track_id)
+            && let Some(Some(node)) = slot.node_mut(role)
+        {
+            if bypassed && !node.is_bypassed() {
+                node.reset();
             }
+            node.set_bypassed(bypassed);
         }
     }
 
@@ -1734,14 +1770,10 @@ impl ClapPluginRack {
         param_id: u32,
         value: f64,
     ) {
-        if let Some(slot) = self.find_slot_mut(track_id) {
-            let node = match role {
-                ClapPluginRole::Instrument => &mut slot.instrument,
-                ClapPluginRole::Effect => &mut slot.effect,
-            };
-            if let Some(node) = node {
-                node.queue_param_value(param_id, value);
-            }
+        if let Some(slot) = self.find_slot_mut(track_id)
+            && let Some(Some(node)) = slot.node_mut(role)
+        {
+            node.queue_param_value(param_id, value);
         }
     }
 
@@ -1757,15 +1789,14 @@ impl ClapPluginRack {
     #[must_use]
     pub fn has_active_effect(&self, track_id: u64) -> bool {
         self.find_slot(track_id)
-            .and_then(|s| s.effect.as_ref())
-            .is_some_and(|n| !n.is_bypassed())
+            .is_some_and(|s| s.effects.iter().flatten().any(|n| !n.is_bypassed()))
     }
 
     /// Returns `true` when `track_id` has either a CLAP instrument or effect mounted.
     #[must_use]
     pub fn has_any_plugin(&self, track_id: u64) -> bool {
         self.find_slot(track_id)
-            .is_some_and(|s| s.instrument.is_some() || s.effect.is_some())
+            .is_some_and(|s| !s.is_empty())
     }
 
     /// Releases all held sequencer notes across mounted CLAP instruments.
@@ -1906,25 +1937,24 @@ impl ClapPluginRack {
         let Some(idx) = self.slots.iter().position(|s| s.track_id == track_id) else {
             return;
         };
-        let Some(fx) = &mut self.slots[idx].effect else {
-            return;
-        };
-        if fx.is_bypassed() {
-            fx.flush_bypassed();
-            return;
+        let slot = &mut self.slots[idx];
+        for fx in slot.effects.iter_mut().flatten() {
+            if fx.is_bypassed() {
+                fx.flush_bypassed();
+                continue;
+            }
+            let frames = frames.min(fx.max_frames);
+            fx.process_block(
+                &io_l[..frames],
+                &io_r[..frames],
+                &mut self.scratch_l[..frames],
+                &mut self.scratch_r[..frames],
+                frames,
+                transport,
+            );
+            io_l[..frames].copy_from_slice(&self.scratch_l[..frames]);
+            io_r[..frames].copy_from_slice(&self.scratch_r[..frames]);
         }
-
-        let frames = frames.min(fx.max_frames);
-        fx.process_block(
-            &io_l[..frames],
-            &io_r[..frames],
-            &mut self.scratch_l[..frames],
-            &mut self.scratch_r[..frames],
-            frames,
-            transport,
-        );
-        io_l[..frames].copy_from_slice(&self.scratch_l[..frames]);
-        io_r[..frames].copy_from_slice(&self.scratch_r[..frames]);
     }
 }
 
@@ -2485,7 +2515,7 @@ pub(crate) mod tests {
             "/virtual/fx.clap",
             "org.overdaw.test.halfgain",
             "",
-            ClapPluginRole::Effect,
+            ClapPluginRole::Effect(0),
             48_000,
             256,
             None,
@@ -2499,7 +2529,7 @@ pub(crate) mod tests {
                 .is_none()
         );
         assert!(
-            rack.swap_node(1, ClapPluginRole::Effect, Some(fx_node))
+            rack.swap_node(1, ClapPluginRole::Effect(0), Some(fx_node))
                 .unwrap()
                 .is_none()
         );
@@ -2532,12 +2562,54 @@ pub(crate) mod tests {
 
         let (old_inst, old_fx) = rack.take_track(1);
         loaded_synth.deactivate_node(old_inst.unwrap());
-        loaded_fx.deactivate_node(old_fx.unwrap());
+        loaded_fx.deactivate_node(old_fx.into_iter().flatten().next().unwrap());
         let old_id = loaded_synth.instance_id();
         let restarted = loaded_synth.reactivate(48_000, 128).unwrap();
         assert_ne!(loaded_synth.instance_id(), old_id);
         assert_eq!(loaded_synth.save_state().unwrap(), state_bytes);
         loaded_synth.deactivate_node(restarted);
+    }
+
+    #[test]
+    fn effect_chain_processes_every_slot_in_order_and_skips_bypassed_ones() {
+        let synth_entry = unsafe { PluginEntry::load_from_raw(&SYNTH_ENTRY, c"/virtual/synth.clap") }.unwrap();
+        let fx_entry = unsafe { PluginEntry::load_from_raw(&EFFECT_ENTRY, c"/virtual/fx.clap") }.unwrap();
+        let state = 0.5_f32.to_le_bytes();
+        let (mut synth, synth_node) = LoadedClapPlugin::load_from_entry(
+            &synth_entry, "/virtual/synth.clap", "org.overdaw.test.synth", "", ClapPluginRole::Instrument, 48_000, 256, Some(&state),
+        )
+        .unwrap();
+        let mut rack = ClapPluginRack::new(256);
+        rack.swap_node(1, ClapPluginRole::Instrument, Some(synth_node)).unwrap();
+        let mut effects = Vec::new();
+        for slot in [0_u8, 2] {
+            let (loaded, node) = LoadedClapPlugin::load_from_entry(
+                &fx_entry, "/virtual/fx.clap", "org.overdaw.test.halfgain", "", ClapPluginRole::Effect(slot), 48_000, 256, None,
+            )
+            .unwrap();
+            rack.swap_node(1, ClapPluginRole::Effect(slot), Some(node)).unwrap();
+            effects.push(loaded);
+        }
+        assert!(rack.swap_node(1, ClapPluginRole::Effect(MAX_TRACK_EFFECTS as u8), None).unwrap().is_none());
+
+        let peak = |rack: &mut ClapPluginRack| {
+            let (mut l, mut r) = ([0.0_f32; 128], [0.0_f32; 128]);
+            assert_no_alloc(|| {
+                rack.queue_note_on(1, 0, 69, 127, Some(1));
+                rack.process_instrument_add(1, &mut l, &mut r, 128, None);
+                rack.process_effect_in_place(1, &mut l, &mut r, 128, None);
+            });
+            l.iter().fold(0.0_f32, |m, s| m.max(s.abs()))
+        };
+        assert!((peak(&mut rack) - 0.125).abs() < 1e-4, "two half-gain inserts in series");
+        rack.set_bypassed(1, ClapPluginRole::Effect(2), true);
+        assert!((peak(&mut rack) - 0.25).abs() < 1e-4, "a bypassed slot passes audio through");
+
+        let (inst, fx) = rack.take_track(1);
+        synth.deactivate_node(inst.unwrap());
+        for (loaded, node) in effects.iter_mut().zip(fx.into_iter().flatten()) {
+            loaded.deactivate_node(node);
+        }
     }
 
     #[test]
@@ -2556,7 +2628,7 @@ pub(crate) mod tests {
             LoadedClapPlugin::load_from_path(Path::new(BUILTIN_BUNDLE_PATH), id, "", role, 48_000, 256, state).unwrap()
         };
         let (mut drums, drums_node) = load("org.overdaw.drums", ClapPluginRole::Instrument, None);
-        let (mut comp, comp_node) = load("org.overdaw.compressor", ClapPluginRole::Effect, None);
+        let (mut comp, comp_node) = load("org.overdaw.compressor", ClapPluginRole::Effect(0), None);
 
         let params = drums.list_params();
         let level = params.iter().find(|p| p.name == "Level").expect("drum level param");
@@ -2565,7 +2637,7 @@ pub(crate) mod tests {
 
         let mut rack = ClapPluginRack::new(256);
         rack.swap_node(1, ClapPluginRole::Instrument, Some(drums_node)).unwrap();
-        rack.swap_node(1, ClapPluginRole::Effect, Some(comp_node)).unwrap();
+        rack.swap_node(1, ClapPluginRole::Effect(0), Some(comp_node)).unwrap();
         let mut out_l = [0.0_f32; 256];
         let mut out_r = [0.0_f32; 256];
         let mut peak = 0.0_f32;
@@ -2585,12 +2657,12 @@ pub(crate) mod tests {
         let (inst, fx) = rack.take_track(1);
         let state = drums.save_state().unwrap();
         drums.deactivate_node(inst.unwrap());
-        comp.deactivate_node(fx.unwrap());
+        comp.deactivate_node(fx.into_iter().flatten().next().unwrap());
         let (mut reloaded, node) = load("org.overdaw.drums", ClapPluginRole::Instrument, Some(&state));
         assert_eq!(reloaded.save_state().unwrap(), state);
         reloaded.deactivate_node(node);
 
-        let missing = LoadedClapPlugin::load_from_path(Path::new(BUILTIN_BUNDLE_PATH), "org.overdaw.nope", "", ClapPluginRole::Effect, 48_000, 256, None);
+        let missing = LoadedClapPlugin::load_from_path(Path::new(BUILTIN_BUNDLE_PATH), "org.overdaw.nope", "", ClapPluginRole::Effect(0), 48_000, 256, None);
         assert!(missing.is_err());
     }
 }

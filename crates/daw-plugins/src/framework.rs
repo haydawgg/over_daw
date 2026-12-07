@@ -34,7 +34,7 @@ pub const MAX_PARAMS: usize = 16;
 /// Pitch-bend range applied to MIDI pitch-wheel messages, in semitones.
 pub const PITCH_BEND_RANGE: f32 = 2.0;
 
-const STATE_MAGIC: &[u8; 4] = b"ODP1";
+pub(crate) const STATE_MAGIC: &[u8; 4] = b"ODP1";
 
 /// How a parameter value is shown to the user.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

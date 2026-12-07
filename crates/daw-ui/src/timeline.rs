@@ -604,6 +604,7 @@ Shift+drag: draw a new loop · right-click: add a marker (or press M)",
                                 !solo && !muted && project.tracks.iter().any(|t| t.solo);
                             let armed = project.tracks[idx].armed;
                             let monitor = project.tracks[idx].monitor_input;
+                            let is_return = project.tracks[idx].is_return();
                             let accent = crate::track_accent_color(&project.tracks[idx]);
                             let is_selected = *selected_track_id == Some(track_id);
 
@@ -856,6 +857,14 @@ Double-click or press F2 to rename · right-click for track options"
                                             .tooltip(tip);
                                         if compact_rows { btn.small() } else { btn }
                                     };
+                                    if is_return {
+                                        ui.label(
+                                            egui::RichText::new("RETURN")
+                                                .size(10.0)
+                                                .color(theme::palette::TEXT_MUTED),
+                                        )
+                                        .on_hover_text("Return track: fed by other tracks' sends");
+                                    } else {
                                     if ui
                                         .add(toggle(
                                             "R",
@@ -881,6 +890,7 @@ Double-click or press F2 to rename · right-click for track options"
                                     {
                                         project.tracks[idx].monitor_input = !monitor;
                                         out.discrete_edited = true;
+                                    }
                                     }
                                     ui.add_space(if compact_rows { 2.0 } else { 4.0 });
                                     if ui

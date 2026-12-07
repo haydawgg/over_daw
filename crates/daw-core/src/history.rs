@@ -273,7 +273,7 @@ fn describe_track_change(b: &Track, a: &Track) -> String {
         format!("Synth: {name}")
     } else if b.filter != a.filter {
         format!("Filter: {name}")
-    } else if b.clap_instrument != a.clap_instrument || b.clap_effect != a.clap_effect {
+    } else if b.clap_instrument != a.clap_instrument || b.clap_effects != a.clap_effects {
         format!("Plug-in: {name}")
     } else if b.color != a.color {
         "Track Color".to_owned()

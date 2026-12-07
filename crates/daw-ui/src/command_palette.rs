@@ -23,6 +23,8 @@ const COMMANDS: &[(&str, &str)] = &[
     ("Release all notes", "Esc"),
     ("Add track", "Ctrl+T"),
     ("Duplicate track", "Ctrl+Shift+D"),
+    ("Add reverb return", ""),
+    ("Add delay return", ""),
     ("Create MIDI clip", ""),
     ("Add marker", "M"),
     ("Toggle volume automation", ""),
@@ -161,6 +163,14 @@ impl DawApp {
                 self.history.record_snapshot(&before);
                 self.update_dirty_state();
             }
+            "Add reverb return" | "Add delay return" => {
+                let before = self.project.clone();
+                self.add_return(action == "Add delay return", time);
+                if self.project != before {
+                    self.history.record_snapshot(&before);
+                    self.update_dirty_state();
+                }
+            }
             "Add track"
             | "Duplicate track"
             | "Add marker"
@@ -210,7 +220,7 @@ impl DawApp {
                         if action == "Open instrument parameters" {
                             ClapPluginRole::Instrument
                         } else {
-                            ClapPluginRole::Effect
+                            ClapPluginRole::Effect(0)
                         },
                     ));
                 }

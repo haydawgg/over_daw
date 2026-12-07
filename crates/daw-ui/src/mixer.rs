@@ -22,6 +22,15 @@ pub struct MixerOutput {
     pub show_inspector: bool,
     /// Track to copy below itself.
     pub duplicate_track_id: Option<u64>,
+    /// Add a return track: `Some(true)` for a delay, `Some(false)` for a reverb.
+    pub add_return: Option<bool>,
+}
+
+/// A return's name cut to fit beside a strip's send slider.
+fn short_name(name: &str) -> String {
+    let mut chars = name.chars();
+    let short: String = chars.by_ref().take(6).collect();
+    if chars.next().is_some() { format!("{short}…") } else { short }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -197,7 +206,10 @@ impl MixerView {
         let mut measured_overhead: Option<f32> = None;
         // Arming touches every track, so it is applied after the strip loop.
         let mut arm_request: Option<(u64, bool)> = None;
-        let any_solo = project.tracks.iter().any(|t| t.solo);
+        let any_solo = project.tracks.iter().any(|t| t.solo && !t.is_return());
+        let returns: Vec<(u64, String)> =
+            project.tracks.iter().filter(|t| t.is_return()).map(|t| (t.id, t.name.clone())).collect();
+        let can_add_return = returns.len() < daw_core::MAX_RETURNS && project.tracks.len() < MAX_TRACKS;
         let track_count = project.tracks.len();
         // Like arming, these touch other tracks and run after the strip loop.
         let mut mute_request: Option<(u64, bool)> = None;
@@ -339,15 +351,25 @@ impl MixerView {
 
                                                 // Plug-in slots: what plays this track and what processes it.
                                                 // Plug-ins are chosen in the inspector, so a click opens it.
-                                                let instrument = track
-                                                    .clap_instrument
-                                                    .as_ref()
-                                                    .map_or("Built-in Synth", crate::plugin_label);
-                                                let effect = track.clap_effect.as_ref().map(crate::plugin_label);
+                                                let instrument = if track.is_return() {
+                                                    "Sends"
+                                                } else {
+                                                    track
+                                                        .clap_instrument
+                                                        .as_ref()
+                                                        .map_or("Built-in Synth", crate::plugin_label)
+                                                };
+                                                let effect = match track.clap_effects.as_slice() {
+                                                    [] => None,
+                                                    [only] => Some(crate::plugin_label(only).to_owned()),
+                                                    [first, rest @ ..] => {
+                                                        Some(format!("{} +{}", crate::plugin_label(first), rest.len()))
+                                                    }
+                                                };
                                                 ui.add_space(2.0);
                                                 for (caption, name, empty) in [
-                                                    ("INST", instrument, false),
-                                                    ("FX", effect.unwrap_or("Empty"), effect.is_none()),
+                                                    (if track.is_return() { "IN" } else { "INST" }, instrument, false),
+                                                    ("FX", effect.as_deref().unwrap_or("Empty"), effect.is_none()),
                                                 ] {
                                                     if plugin_slot(ui, strip_w - 4.0, caption, name, empty)
                                                         .on_hover_text(format!(
@@ -424,6 +446,10 @@ impl MixerView {
                                                 let btn_w = ((strip_w - 18.0) * 0.25).max(26.0);
                                                 ui.horizontal(|ui| {
                                                     ui.spacing_mut().item_spacing.x = 6.0;
+                                                    // Returns have no input: keep M / S where they sit on other strips.
+                                                    if track.is_return() {
+                                                        ui.add_space(2.0 * btn_w + 6.0);
+                                                    } else {
                                                     if ui
                                                         .add(
                                                             Button::icon(Icon::Record)
@@ -447,6 +473,7 @@ impl MixerView {
                                                     {
                                                         track.monitor_input = !track.monitor_input;
                                                         out.discrete_edited = true;
+                                                    }
                                                     }
                                                     if ui
                                                         .add(
@@ -606,6 +633,46 @@ impl MixerView {
                                                         );
                                                     }
                                                 }
+                                                if !track.is_return() && !returns.is_empty() {
+                                                    ui.separator();
+                                                    let mut routing_changed = false;
+                                                    for (return_id, return_name) in &returns {
+                                                        let mut level = track.send_level(*return_id);
+                                                        let resp = ui
+                                                            .add(
+                                                                egui::Slider::new(&mut level, 0.0..=1.0)
+                                                                    .custom_formatter(|v, _| theme::format_unit(v, theme::Unit::Percent))
+                                                                    .custom_parser(|t| theme::parse_unit(t, theme::Unit::Percent))
+                                                                    .text(short_name(return_name)),
+                                                            )
+                                                            .on_hover_text(format!(
+                                                                "Send to “{return_name}” (post-fader). Double-click to reset."
+                                                            ));
+                                                        if resp.double_clicked() {
+                                                            level = 0.0;
+                                                        }
+                                                        if resp.changed() || resp.double_clicked() {
+                                                            track.set_send(*return_id, level);
+                                                            routing_changed = true;
+                                                        }
+                                                        if resp.double_clicked() {
+                                                            out.discrete_edited = true;
+                                                        }
+                                                        track_continuous_undo(
+                                                            &resp,
+                                                            &mut out.gesture_active,
+                                                            &mut out.discrete_edited,
+                                                        );
+                                                    }
+                                                    if routing_changed {
+                                                        let (is_return, sends) = track.routing();
+                                                        out.commands.push(Command::SetTrackRouting {
+                                                            track_id: track.id,
+                                                            is_return,
+                                                            sends,
+                                                        });
+                                                    }
+                                                }
                                                 let used = ui.cursor().top() - content_top;
                                                 let overhead = used - fader_h;
                                                 measured_overhead = Some(
@@ -678,6 +745,22 @@ impl MixerView {
                                         *selected_track_id = Some(id);
                                         out.discrete_edited = true;
                                     }
+                                }
+                                if can_add_return {
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 4.0;
+                                        for (label, delay, tip) in [
+                                            ("+ Reverb Return", false, "Add a return track with a 100 % wet reverb; feed it with each track's send"),
+                                            ("+ Delay Return", true, "Add a return track with a 100 % wet delay; feed it with each track's send"),
+                                        ] {
+                                            if ui
+                                                .add(Button::new(label).small().min_width(96.0).tooltip(tip))
+                                                .clicked()
+                                            {
+                                                out.add_return = Some(delay);
+                                            }
+                                        }
+                                    });
                                 }
                             });
                         });

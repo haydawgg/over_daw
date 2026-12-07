@@ -11,6 +11,10 @@ use crate::time::{DEFAULT_BPM, LoopRegion, PPQ, TimeSignature, clamp_bpm};
 
 /// Maximum number of pre-allocated instrument tracks supported by the audio mixer.
 pub const MAX_TRACKS: usize = 16;
+/// Insert-effect slots in each track's CLAP chain.
+pub const MAX_TRACK_EFFECTS: usize = 4;
+/// Return (send effect) tracks a project may have.
+pub const MAX_RETURNS: usize = 4;
 
 /// Oscillator waveform shapes supported by the built-in synth.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -376,6 +380,24 @@ impl ClapPluginConfig {
     }
 }
 
+/// What a track carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum TrackKind {
+    /// MIDI and audio clips played through the built-in synth or a CLAP instrument.
+    #[default]
+    Instrument,
+    /// No clips: its input is the sum of other tracks' sends (reverb / delay buses).
+    Return,
+}
+
+/// A post-fader send from one track to a return track.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TrackSend {
+    pub return_id: u64,
+    /// Linear gain, `0.0..=1.0`.
+    pub level: f32,
+}
+
 /// A single instrument/MIDI + audio clip track in a project.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Track {
@@ -397,8 +419,18 @@ pub struct Track {
     pub audio_clips: Vec<AudioClip>,
     #[serde(default)]
     pub clap_instrument: Option<ClapPluginConfig>,
+    /// Insert effects, processed in order (at most [`MAX_TRACK_EFFECTS`]).
     #[serde(default)]
-    pub clap_effect: Option<ClapPluginConfig>,
+    pub clap_effects: Vec<ClapPluginConfig>,
+    /// Single insert effect written by older versions; moved into `clap_effects` on load.
+    #[serde(default, rename = "clap_effect", skip_serializing)]
+    pub legacy_clap_effect: Option<ClapPluginConfig>,
+    /// Instrument track, or a return track fed by other tracks' sends.
+    #[serde(default)]
+    pub kind: TrackKind,
+    /// Post-fader sends to return tracks.
+    #[serde(default)]
+    pub sends: Vec<TrackSend>,
     /// Slot in the UI's track color palette (`0..TRACK_COLOR_COUNT`). Stored so a track
     /// keeps its color when others are added, removed, or reordered.
     #[serde(default)]
@@ -409,6 +441,71 @@ pub struct Track {
     /// Pan automation (`-1.0..=1.0`).
     #[serde(default)]
     pub pan_automation: AutomationLane,
+}
+
+impl Track {
+    /// A fresh instrument track with default settings.
+    #[must_use]
+    pub fn new(id: u64, name: impl Into<String>, color: u8) -> Self {
+        Self {
+            id,
+            name: name.into(),
+            volume: 0.8,
+            pan: 0.0,
+            muted: false,
+            solo: false,
+            armed: false,
+            monitor_input: true,
+            patch: SynthPatch::default(),
+            filter: FilterParams::default(),
+            clips: Vec::new(),
+            audio_clips: Vec::new(),
+            clap_instrument: None,
+            clap_effects: Vec::new(),
+            legacy_clap_effect: None,
+            kind: TrackKind::Instrument,
+            sends: Vec::new(),
+            color: Some(color),
+            volume_automation: AutomationLane::default(),
+            pan_automation: AutomationLane::default(),
+        }
+    }
+
+    #[must_use]
+    pub fn is_return(&self) -> bool {
+        self.kind == TrackKind::Return
+    }
+
+    /// Engine routing for this track: whether it is a return and its sends, padded with zeros.
+    #[must_use]
+    pub fn routing(&self) -> (bool, [(u64, f32); MAX_RETURNS]) {
+        let mut sends = [(0, 0.0); MAX_RETURNS];
+        for (slot, send) in sends.iter_mut().zip(&self.sends) {
+            *slot = (send.return_id, send.level);
+        }
+        (self.is_return(), sends)
+    }
+
+    /// Sets this track's send to `return_id` (removing it at 0) without checking that the
+    /// target is a return; [`Project::set_send_level`] validates, and `sanitize` prunes.
+    pub fn set_send(&mut self, return_id: u64, level: f32) {
+        let level = if level.is_finite() { level.clamp(0.0, 1.0) } else { 0.0 };
+        let full = self.sends.len() >= MAX_RETURNS;
+        match self.sends.iter_mut().find(|send| send.return_id == return_id) {
+            Some(send) if level > 0.0 => send.level = level,
+            Some(_) => self.sends.retain(|send| send.return_id != return_id),
+            None if level > 0.0 && !full => {
+                self.sends.push(TrackSend { return_id, level });
+            }
+            None => {}
+        }
+    }
+
+    /// Send level to `return_id` (0 when there is no send).
+    #[must_use]
+    pub fn send_level(&self, return_id: u64) -> f32 {
+        self.sends.iter().find(|send| send.return_id == return_id).map_or(0.0, |send| send.level)
+    }
 }
 
 /// One automation breakpoint: a parameter value at a song tick. `curve` bends the segment
@@ -660,7 +757,10 @@ impl Project {
                 clips: Vec::new(),
                 audio_clips: Vec::new(),
                 clap_instrument: None,
-                clap_effect: None,
+                clap_effects: Vec::new(),
+            legacy_clap_effect: None,
+            kind: TrackKind::Instrument,
+            sends: Vec::new(),
                 color: Some(0),
                 volume_automation: AutomationLane::default(),
                 pan_automation: AutomationLane::default(),
@@ -769,8 +869,40 @@ impl Project {
             {
                 track.clap_instrument = None;
             }
-            if track.clap_effect.as_ref().is_some_and(|c| !c.is_valid()) {
-                track.clap_effect = None;
+            if let Some(legacy) = track.legacy_clap_effect.take() {
+                track.clap_effects.insert(0, legacy);
+            }
+            track.clap_effects.retain(ClapPluginConfig::is_valid);
+            track.clap_effects.truncate(MAX_TRACK_EFFECTS);
+            if track.is_return() {
+                // Returns take their input from sends only.
+                track.clips.clear();
+                track.audio_clips.clear();
+                track.clap_instrument = None;
+                track.armed = false;
+                track.sends.clear();
+            }
+        }
+        // Keep the first MAX_RETURNS returns, and only sends that point at one of them.
+        let mut returns = 0;
+        for track in &mut self.tracks {
+            if track.is_return() {
+                returns += 1;
+                if returns > MAX_RETURNS {
+                    track.kind = TrackKind::Instrument;
+                }
+            }
+        }
+        let return_ids: Vec<u64> = self.tracks.iter().filter(|t| t.is_return()).map(|t| t.id).collect();
+        for track in &mut self.tracks {
+            let mut seen = Vec::new();
+            track.sends.retain(|send| {
+                let keep = return_ids.contains(&send.return_id) && !seen.contains(&send.return_id);
+                seen.push(send.return_id);
+                keep
+            });
+            for send in &mut track.sends {
+                send.level = if send.level.is_finite() { send.level.clamp(0.0, 1.0) } else { 0.0 };
             }
         }
 
@@ -918,7 +1050,10 @@ impl Project {
             clips: vec![clip],
             audio_clips: Vec::new(),
             clap_instrument: None,
-            clap_effect: None,
+            clap_effects: Vec::new(),
+            legacy_clap_effect: None,
+            kind: TrackKind::Instrument,
+            sends: Vec::new(),
             color: Some(0),
             volume_automation: AutomationLane::default(),
             pan_automation: AutomationLane::default(),
@@ -986,12 +1121,47 @@ impl Project {
             clips: Vec::new(),
             audio_clips: Vec::new(),
             clap_instrument: None,
-            clap_effect: None,
+            clap_effects: Vec::new(),
+            legacy_clap_effect: None,
+            kind: TrackKind::Instrument,
+            sends: Vec::new(),
             color: Some(color),
             volume_automation: AutomationLane::default(),
             pan_automation: AutomationLane::default(),
         });
         Some(id)
+    }
+
+    /// Number of return tracks.
+    #[must_use]
+    pub fn return_count(&self) -> usize {
+        self.tracks.iter().filter(|t| t.is_return()).count()
+    }
+
+    /// Appends a return track (a send-effect bus). `None` at the track or return limit.
+    pub fn add_return_track(&mut self, name: impl Into<String>) -> Option<u64> {
+        if self.return_count() >= MAX_RETURNS {
+            return None;
+        }
+        let id = self.add_track(name)?;
+        let track = self.track_mut(id)?;
+        track.kind = TrackKind::Return;
+        track.monitor_input = false;
+        track.volume = 1.0;
+        Some(id)
+    }
+
+    /// Sets `track_id`'s send to `return_id` (removing it at 0). `false` if either id is
+    /// invalid or the target is not a return track.
+    pub fn set_send_level(&mut self, track_id: u64, return_id: u64, level: f32) -> bool {
+        if track_id == return_id || !self.track(return_id).is_some_and(Track::is_return) {
+            return false;
+        }
+        let Some(track) = self.track_mut(track_id).filter(|t| !t.is_return()) else {
+            return false;
+        };
+        track.set_send(return_id, level);
+        true
     }
 
     /// The least-used palette slot (lowest first), so new tracks step through the palette
@@ -1047,6 +1217,9 @@ impl Project {
             return None;
         }
         let pos = self.tracks.iter().position(|t| t.id == track_id)?;
+        if self.tracks[pos].is_return() && self.return_count() >= MAX_RETURNS {
+            return None;
+        }
         let mut copy = self.tracks[pos].clone();
         copy.id = self.allocate_id();
         copy.name = format!("{} copy", copy.name);
@@ -1072,6 +1245,9 @@ impl Project {
             return false;
         };
         self.tracks.remove(pos);
+        for track in &mut self.tracks {
+            track.sends.retain(|send| send.return_id != track_id);
+        }
         true
     }
 
@@ -1124,6 +1300,9 @@ impl Project {
         start_tick: u64,
         length_ticks: u64,
     ) -> Option<u64> {
+        if self.track(track_id)?.is_return() {
+            return None;
+        }
         let clip_id = self.allocate_id();
         let track = self.track_mut(track_id)?;
         track.clips.push(Clip {
@@ -1199,6 +1378,9 @@ impl Project {
         start_tick: u64,
         length_ticks: u64,
     ) -> Option<u64> {
+        if self.track(track_id)?.is_return() {
+            return None;
+        }
         let clip_id = self.allocate_id();
         let track = self.track_mut(track_id)?;
         track.audio_clips.push(AudioClip {
@@ -2047,7 +2229,10 @@ mod tests {
             clips: vec![clip_ok, clip_empty],
             audio_clips: Vec::new(),
             clap_instrument: None,
-            clap_effect: None,
+            clap_effects: Vec::new(),
+            legacy_clap_effect: None,
+            kind: TrackKind::Instrument,
+            sends: Vec::new(),
             color: Some(0),
             volume_automation: AutomationLane::default(),
             pan_automation: AutomationLane::default(),
@@ -2325,13 +2510,13 @@ mod tests {
             bypassed: false,
             state_blob: vec![1, 2, 3, 4].into(),
         });
-        project.tracks[0].clap_effect = Some(ClapPluginConfig {
+        project.tracks[0].clap_effects = vec![ClapPluginConfig {
             bundle_path: "   ".to_owned(),
             plugin_id: "invalid".to_owned(),
             plugin_name: "Invalid".to_owned(),
             bypassed: true,
             state_blob: Default::default(),
-        });
+        }];
 
         let json = project.to_json_pretty().unwrap();
         let parsed = Project::from_json(&json).unwrap();
@@ -2344,7 +2529,54 @@ mod tests {
                 .state_blob.as_ref(),
             &[1, 2, 3, 4]
         );
-        assert!(parsed.tracks[0].clap_effect.is_none());
+        assert!(parsed.tracks[0].clap_effects.is_empty());
+    }
+
+    #[test]
+    fn single_effect_projects_load_into_the_effect_chain() {
+        let mut json: serde_json::Value = serde_json::from_str(&Project::demo_4bar().to_json_pretty().unwrap()).unwrap();
+        let track = json["tracks"][0].as_object_mut().unwrap();
+        track.remove("clap_effects");
+        track.remove("kind");
+        track.remove("sends");
+        track.insert(
+            "clap_effect".into(),
+            serde_json::json!({ "bundle_path": "builtin:overdaw", "plugin_id": "org.overdaw.chorus" }),
+        );
+        let project = Project::from_json(&json.to_string()).unwrap();
+        let effects = &project.tracks[0].clap_effects;
+        assert_eq!(effects.len(), 1);
+        assert_eq!(effects[0].plugin_id, "org.overdaw.chorus");
+        let saved = project.to_json_pretty().unwrap();
+        assert!(!saved.contains("\"clap_effect\""), "the legacy field is not written back");
+    }
+
+    #[test]
+    fn sends_only_target_return_tracks_and_are_dropped_with_them() {
+        let mut project = Project::demo_4bar();
+        let lead = project.tracks[0].id;
+        let other = project.add_track("Other").unwrap();
+        let reverb = project.add_return_track("Reverb").unwrap();
+        assert!(project.track(reverb).unwrap().is_return());
+        assert!(project.add_clip(reverb, "nope", 0, 960).is_none());
+        assert!(!project.set_send_level(lead, other, 0.5), "sends need a return target");
+        assert!(!project.set_send_level(reverb, reverb, 0.5));
+        assert!(project.set_send_level(lead, reverb, 0.4));
+        assert_eq!(project.track(lead).unwrap().send_level(reverb), 0.4);
+        assert!(project.set_send_level(lead, reverb, 0.0));
+        assert!(project.track(lead).unwrap().sends.is_empty());
+
+        project.set_send_level(lead, reverb, 2.0);
+        assert_eq!(project.track(lead).unwrap().send_level(reverb), 1.0);
+        let reloaded = Project::from_json(&project.to_json_pretty().unwrap()).unwrap();
+        assert_eq!(reloaded.track(lead).unwrap().send_level(reverb), 1.0);
+
+        for n in 0..MAX_RETURNS {
+            let _ = project.add_return_track(format!("R{n}"));
+        }
+        assert_eq!(project.return_count(), MAX_RETURNS);
+        assert!(project.delete_track(reverb));
+        assert!(project.track(lead).unwrap().sends.is_empty());
     }
 
     #[test]
