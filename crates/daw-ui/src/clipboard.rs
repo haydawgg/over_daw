@@ -191,13 +191,16 @@ pub(crate) fn paste_clips(
     let Some(top) = project.tracks.iter().position(|t| t.id == track) else {
         return Vec::new();
     };
+    if project.tracks[top].is_frozen() {
+        return Vec::new();
+    }
     let last = project.tracks.len() - 1;
     let mut pasted = Vec::with_capacity(clips.len());
     for entry in clips {
         // Return tracks take no clips: use the nearest instrument track instead.
         let wanted = (top + entry.track_offset).min(last);
         let Some(index) = (0..=last)
-            .filter(|&i| !project.tracks[i].is_return())
+            .filter(|&i| project.tracks[i].accepts_clips())
             .min_by_key(|&i| (i.abs_diff(wanted), i < wanted))
         else {
             continue;
@@ -282,7 +285,7 @@ pub(crate) fn move_clips(
     let mut plan = Vec::with_capacity(clips.len());
     for &(track, clip) in clips {
         let index = project.tracks.iter().position(|t| t.id == track)? as i64 + tracks;
-        let target = project.tracks.get(usize::try_from(index).ok()?).filter(|t| !t.is_return())?.id;
+        let target = project.tracks.get(usize::try_from(index).ok()?).filter(|t| t.accepts_clips())?.id;
         let (start, _) = clip.bounds(project, track)?;
         plan.push((track, clip, target, (start as i64 + ticks) as u64));
     }

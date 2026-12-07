@@ -24,6 +24,7 @@ mod status_bar;
 mod theme;
 mod timeline;
 mod track_inspector;
+mod track_render;
 mod transport;
 
 use std::collections::HashMap;
@@ -194,6 +195,7 @@ struct DawApp {
     mixer: MixerView,
     files: FileWorkflow,
     media_loader: MediaLoader,
+    track_render: Option<track_render::TrackRenderJob>,
 
     show_audio_settings: bool,
     show_synth_panel: bool,
@@ -329,6 +331,7 @@ impl DawApp {
             mixer: MixerView::default(),
             files: FileWorkflow::default(),
             media_loader: MediaLoader::new(),
+            track_render: None,
             show_audio_settings: false,
             show_synth_panel: true,
             show_compact_inspector: false,
@@ -473,9 +476,9 @@ impl DawApp {
         if let Some(id) = self.selected_track_id
             && self.project.track(id).is_some()
         {
-            return self.project.track_mut(id);
+            return self.project.track_mut(id).filter(|track| !track.is_frozen());
         }
-        self.project.tracks.first_mut()
+        self.project.tracks.first_mut().filter(|track| !track.is_frozen())
     }
 
     fn sync_selection_bounds(&mut self) {
@@ -487,11 +490,7 @@ impl DawApp {
         }
 
         if let Some(tid) = self.selected_track_id {
-            let clip_valid = match self.selected_clip {
-                Some(SelectedClip::Midi(cid)) => self.project.clip(tid, cid).is_some(),
-                Some(SelectedClip::Audio(cid)) => self.project.audio_clip(tid, cid).is_some(),
-                None => true,
-            };
+            let clip_valid = self.selected_clip.is_none_or(|clip| clip.bounds(&self.project, tid).is_some());
             if !clip_valid {
                 self.selected_clip = first_selected_clip(&self.project, Some(tid));
             }
@@ -737,6 +736,7 @@ impl DawApp {
             .tracks
             .iter()
             .map(|t| Command::UpsertTrack {
+                frozen: t.is_frozen(),
                 track_id: t.id,
                 patch: t.patch,
                 volume: t.volume,
@@ -1040,7 +1040,7 @@ impl DawApp {
     }
 
     fn snapshot_clap_states_into_project(&mut self) {
-        for track in &mut self.project.tracks {
+        for track in self.project.tracks.iter_mut().filter(|track| !track.is_frozen()) {
             let effects = track
                 .clap_effects
                 .iter_mut()
@@ -1241,7 +1241,7 @@ impl DawApp {
         };
 
         let mut desired = HashMap::new();
-        for track in &self.project.tracks {
+        for track in self.project.tracks.iter().filter(|track| !track.is_frozen()) {
             if let Some(cfg) = &track.clap_instrument {
                 desired.insert((track.id, ClapPluginRole::Instrument), cfg);
             }
@@ -1681,6 +1681,7 @@ impl eframe::App for DawApp {
         }
         self.poll_file_jobs(ctx, ui_time);
         self.poll_media(ui_time);
+        self.poll_track_render(ui_time);
         self.poll_clap_scan(ctx, ui_time);
         self.poll_recording(ctx, ui_time);
 
@@ -2259,6 +2260,7 @@ impl eframe::App for DawApp {
             let mut timeline_cmds = Vec::new();
             let mut deleted_track_id = None;
             let mut duplicated_track_id = None;
+            let mut track_render_action = None;
             let mut timeline_status = None;
 
             if self.bottom_tab == BottomTab::PianoRoll {
@@ -2293,6 +2295,7 @@ impl eframe::App for DawApp {
                     timeline_cmds = t_out.commands;
                     deleted_track_id = t_out.deleted_track_id;
                     duplicated_track_id = t_out.duplicate_track_id;
+                    track_render_action = t_out.track_render_action;
                     if t_out.open_clip_editor {
                         self.editor_focus = EditorFocus::PianoRoll;
                         ui.ctx().memory_mut(|m| m.stop_text_input());
@@ -2339,6 +2342,9 @@ impl eframe::App for DawApp {
                 self.send_command(cmd);
             }
 
+            if let Some(action) = track_render_action {
+                frame_discrete_edited |= self.request_track_render(action, ui_time);
+            }
             if let Some(id) = duplicated_track_id {
                 self.duplicate_track(id, ui_time);
                 frame_discrete_edited = true;
@@ -2662,6 +2668,9 @@ impl eframe::App for DawApp {
                     for cmd in m_out.commands {
                         self.send_command(cmd);
                     }
+                    if let Some(action) = m_out.track_render_action {
+                        frame_discrete_edited |= self.request_track_render(action, ui_time);
+                    }
                     if let Some(id) = m_out.duplicate_track_id {
                         self.duplicate_track(id, ui_time);
                         frame_discrete_edited = true;
@@ -2883,6 +2892,7 @@ pub(crate) fn append_track(project: &mut Project) -> (u64, Command) {
     let id = project.add_track(format!("Track {idx}")).unwrap();
     let t = project.track(id).expect("track was just added");
     let cmd = Command::UpsertTrack {
+        frozen: false,
         track_id: t.id,
         patch: t.patch,
         volume: t.volume,
@@ -2954,7 +2964,7 @@ fn projects_differ_ignoring_runtime(a: &Project, b: &Project) -> bool {
 
 fn first_selected_clip(project: &Project, track_id: Option<u64>) -> Option<SelectedClip> {
     let tid = track_id?;
-    let track = project.track(tid)?;
+    let track = project.track(tid).filter(|t| !t.is_frozen())?;
     track
         .clips
         .first()
@@ -2974,7 +2984,7 @@ fn project_total_bars(project: &Project) -> u32 {
     let max_audio_end = project
         .tracks
         .iter()
-        .flat_map(|t| t.audio_clips.iter())
+        .flat_map(Track::playback_audio_clips)
         .map(|c| c.start_tick.saturating_add(c.length_ticks))
         .max()
         .unwrap_or(0);

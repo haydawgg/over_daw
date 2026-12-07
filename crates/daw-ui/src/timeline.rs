@@ -30,6 +30,7 @@ pub struct TimelineOutput {
     pub deleted_track_id: Option<u64>,
     /// Track to copy below itself (main runs it so plug-ins and the engine follow).
     pub duplicate_track_id: Option<u64>,
+    pub track_render_action: Option<crate::track_render::TrackRenderAction>,
     pub gesture_active: bool,
     pub discrete_edited: bool,
     pub open_clip_editor: bool,
@@ -675,7 +676,7 @@ Shift+drag: draw a new loop · right-click: add a marker (or press M)",
                                 !solo && !muted && project.tracks.iter().any(|t| t.solo);
                             let armed = project.tracks[idx].armed;
                             let monitor = project.tracks[idx].monitor_input;
-                            let is_return = project.tracks[idx].is_return();
+                            let accepts_clips = project.tracks[idx].accepts_clips();
                             let accent = crate::track_accent_color(&project.tracks[idx]);
                             let is_selected = *selected_track_id == Some(track_id);
 
@@ -749,8 +750,10 @@ Shift+drag: draw a new loop · right-click: add a marker (or press M)",
                                 }
                                 ui.separator();
                                 let view = self.automation_view.get(&track_id).copied();
-                                let params: Vec<(AutoParam, String)> = AutoParam::all(&project.tracks[idx])
-                                    .map(|p| (p, p.title(&project.tracks[idx])))
+                                let track = &project.tracks[idx];
+                                let params: Vec<(AutoParam, String)> = AutoParam::all(track)
+                                    .filter(|_| !track.is_frozen())
+                                    .map(|p| (p, p.title(track)))
                                     .collect();
                                 for (param, title) in params {
                                     if ui
@@ -766,6 +769,10 @@ Shift+drag: draw a new loop · right-click: add a marker (or press M)",
                                 }
                                 if ui.add_enabled(view.is_some(), egui::Button::new("Hide Automation")).clicked() {
                                     self.automation_view.remove(&track_id);
+                                    ui.close();
+                                }
+                                if let Some(action) = crate::track_render::track_render_menu(ui, track, track_count) {
+                                    out.track_render_action = Some(action);
                                     ui.close();
                                 }
                                 ui.separator();
@@ -931,7 +938,7 @@ Double-click or press F2 to rename · right-click for track options"
                                             .tooltip(tip);
                                         if compact_rows { btn.small() } else { btn }
                                     };
-                                    if is_return {
+                                    if !accepts_clips {
                                         ui.label(
                                             egui::RichText::new("RETURN")
                                                 .size(10.0)
@@ -1135,9 +1142,10 @@ Double-click or press F2 to rename · right-click for track options"
                                 ));
 
                                 // An open automation lane takes the lane's mouse input.
-                                let automating = self.automation_view.contains_key(&track_id);
+                                let frozen = project.tracks[track_idx].is_frozen();
+                                let automating = !frozen && self.automation_view.contains_key(&track_id);
                                 // Hover cursor over MIDI & audio clip bodies / resize edges.
-                                let hovered_clip = lane_resp.hover_pos().filter(|_| !automating).and_then(|pos| {
+                                let hovered_clip = lane_resp.hover_pos().filter(|_| !automating && !frozen).and_then(|pos| {
                                     find_any_clip_hit(
                                         &project.tracks[track_idx],
                                         lane_rect,
@@ -1157,7 +1165,24 @@ Double-click or press F2 to rename · right-click for track options"
                                 // Ctrl/Cmd or Shift adds to / removes from the selection.
                                 let additive =
                                     ui.input(|i| i.modifiers.command || i.modifiers.shift);
-                                if automating {
+                                if frozen {
+                                    if lane_resp.clicked() || lane_resp.secondary_clicked() {
+                                        *selected_track_id = Some(track_id);
+                                        *selected_clip = None;
+                                        *editor_focus = EditorFocus::Timeline;
+                                        self.selection.clear();
+                                    }
+                                    if lane_resp.double_clicked() {
+                                        out.status = Some("Unfreeze the track to edit its clips".to_owned());
+                                    }
+                                    lane_resp.clone().on_hover_text("Unfreeze the track to edit its clips");
+                                    lane_resp.context_menu(|ui| {
+                                        if ui.button("Unfreeze Track").clicked() {
+                                            out.track_render_action = Some(crate::track_render::TrackRenderAction::Unfreeze(track_id));
+                                            ui.close();
+                                        }
+                                    });
+                                } else if automating {
                                     // Handled by `automation_lane` once the clips are painted.
                                 } else if lane_resp.drag_started()
                                     && let Some(pos) = ui
@@ -1328,6 +1353,7 @@ Double-click or press F2 to rename · right-click for track options"
                                 if let Some((owner, clip)) = self.menu_clip
                                     && owner == track_id
                                     && !automating
+                                    && !frozen
                                 {
                                     let group = self.selection.clone();
                                     lane_resp.context_menu(|ui| {
@@ -1347,6 +1373,7 @@ Double-click or press F2 to rename · right-click for track options"
                                 } else if let Some((owner, tick)) = self.menu_lane
                                     && owner == track_id
                                     && !automating
+                                    && !frozen
                                 {
                                     lane_resp.context_menu(|ui| {
                                         if ui.button("New MIDI Clip Here").clicked() {
@@ -1407,6 +1434,25 @@ Double-click or press F2 to rename · right-click for track options"
                                 );
 
                                 let track_accent = crate::track_accent_color(&project.tracks[track_idx]);
+                                if let Some(clip) = &project.tracks[track_idx].frozen {
+                                    let cr = clip_rect(lane_rect, clip.start_tick, clip.length_ticks, px_per_tick);
+                                    let decoded = audio_cache.get_cached(Path::new(&clip.file_path));
+                                    let fill = if decoded.is_some() {
+                                        clip_fill(track_accent, is_track_selected)
+                                    } else {
+                                        egui::Color32::from_rgb(94, 44, 52)
+                                    };
+                                    lp.rect_filled(cr, 4.0, fill);
+                                    let label = if decoded.is_some() { "Frozen" } else { "Frozen · audio unavailable" };
+                                    lp.text(cr.min + egui::vec2(6.0, 3.0), egui::Align2::LEFT_TOP, label,
+                                        egui::FontId::proportional(11.0), egui::Color32::WHITE);
+                                    if let Some(buffer) = decoded {
+                                        let mut waveform = cr.shrink(4.0);
+                                        waveform.min.y += 12.0;
+                                        draw_waveform_peaks(&lp, waveform, &buffer.peaks, 0.0, 1.0, 1.0, track_accent);
+                                    }
+                                    continue;
+                                }
                                 // Paint MIDI clips in this track.
                                 for clip in &project.tracks[track_idx].clips {
                                     let cr = clip_rect(
@@ -1832,7 +1878,7 @@ Double-click or press F2 to rename · right-click for track options"
                                             index_of(t).is_some_and(|i| {
                                                 let to = i as i64 + track_delta;
                                                 (0..lane_rects.len() as i64).contains(&to)
-                                                    && !project.tracks[to as usize].is_return()
+                                                    && project.tracks[to as usize].accepts_clips()
                                             })
                                         });
                                         if fits {
@@ -2722,6 +2768,10 @@ Double-click or press F2 to rename · right-click for track options"
             return;
         }
         let row = &project.tracks[target];
+        if row.is_frozen() {
+            *selected_clip = None;
+            return;
+        }
         let mut clips = row
             .clips
             .iter()
@@ -2908,6 +2958,10 @@ Double-click or press F2 to rename · right-click for track options"
                 out.status = Some(format!("Deleted {label}"));
             }
             ClipAction::Paste { track, tick, item } => {
+                if project.track(track).is_some_and(daw_core::Track::is_frozen) {
+                    out.status = Some("Unfreeze the track before pasting clips".to_owned());
+                    return;
+                }
                 let ClipboardItem::Clips(clips) = item else {
                     out.status = Some(
                         "The clipboard holds notes: paste them in the piano roll".to_owned(),
@@ -2988,6 +3042,7 @@ Double-click or press F2 to rename · right-click for track options"
                 self.selection = project
                     .tracks
                     .iter()
+                    .filter(|track| !track.is_frozen())
                     .flat_map(|t| {
                         t.clips
                             .iter()
@@ -3190,7 +3245,7 @@ fn clip_outline(accent: egui::Color32, selected: bool) -> egui::Color32 {
 }
 
 fn first_clip_on_track(project: &Project, track_id: u64) -> Option<SelectedClip> {
-    let track = project.track(track_id)?;
+    let track = project.track(track_id).filter(|t| !t.is_frozen())?;
     track
         .clips
         .first()

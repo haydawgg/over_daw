@@ -54,7 +54,7 @@ impl DawApp {
                 .project
                 .tracks
                 .iter()
-                .find(|t| t.armed && t.monitor_input)
+                .find(|t| t.armed && t.monitor_input && t.accepts_clips())
                 .map_or(0, |t| t.id);
             ch.armed_track_id.store(monitored, Ordering::Relaxed);
         }
@@ -62,11 +62,11 @@ impl DawApp {
 
     /// Returns `(track_id, monitor_input)` for live computer/on-screen keyboard input.
     pub(super) fn live_input_target(&self) -> Option<(u64, bool)> {
-        if let Some(track) = self.project.tracks.iter().find(|t| t.armed) {
+        if let Some(track) = self.project.tracks.iter().find(|t| t.armed && !t.is_frozen()) {
             return Some((track.id, track.monitor_input));
         }
         let id = self.active_track_id()?;
-        let monitor = self.project.track(id).is_some_and(|t| t.monitor_input);
+        let monitor = self.project.track(id).filter(|t| !t.is_frozen())?.monitor_input;
         Some((id, monitor))
     }
 
@@ -222,7 +222,7 @@ impl DawApp {
             .project
             .tracks
             .iter()
-            .find(|t| t.armed)
+            .find(|t| t.armed && !t.is_frozen())
             .map(|t| t.id)
             .or_else(|| {
                 let id = self.active_track_id()?;
@@ -247,6 +247,13 @@ impl DawApp {
                 true,
                 ui_time,
             );
+            return;
+        }
+        if self.project.track(track_id).is_some_and(daw_core::Track::is_frozen) {
+            if let Some(track) = self.project.track_mut(track_id) {
+                track.armed = false;
+            }
+            self.set_status("Unfreeze the track before recording", true, ui_time);
             return;
         }
         let audio = if self.record_audio {
@@ -473,7 +480,7 @@ impl DawApp {
             self.project
                 .tracks
                 .iter()
-                .find(|t| t.armed && !t.is_return())
+                .find(|t| t.armed && t.accepts_clips())
                 .map_or(0, |t| t.id)
         } else {
             0
@@ -761,7 +768,7 @@ impl DawApp {
 /// one disarms the rest: what is lit red is exactly what records.
 pub(crate) fn set_track_armed(project: &mut Project, track_id: u64, armed: bool) {
     // Return tracks have no input to record.
-    let armed = armed && project.track(track_id).is_some_and(|t| !t.is_return());
+    let armed = armed && project.track(track_id).is_some_and(daw_core::Track::accepts_clips);
     for track in &mut project.tracks {
         if track.id == track_id {
             track.armed = armed;
@@ -800,7 +807,7 @@ fn apply_record_offset(samples: &mut Vec<f32>, offset_ms: f32, sample_rate: u32)
 const RECORDING_PEAK_FRAMES: usize = 512;
 
 /// Where new takes are written: beside the saved project, else in the data directory.
-fn recordings_dir(project_path: Option<&std::path::Path>) -> std::path::PathBuf {
+pub(super) fn recordings_dir(project_path: Option<&std::path::Path>) -> std::path::PathBuf {
     if let Some(path) = project_path
         && let Some(parent) = path.parent()
     {
