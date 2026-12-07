@@ -1567,6 +1567,11 @@ pub enum ClapTrackCommand {
         param_id: u32,
         value: f64,
     },
+    /// Install (or with `None`, remove) the live audio input monitor feed. The previous
+    /// feed comes back through `EngineChannels::monitor_garbage_rx`.
+    SetMonitor { feed: Option<Box<crate::audio_input::MonitorFeed>> },
+    /// Which track hears the monitor feed (`0` = none; the input is discarded).
+    SetMonitorTrack { track_id: u64 },
 }
 
 impl fmt::Debug for ClapTrackCommand {
@@ -1604,6 +1609,10 @@ impl fmt::Debug for ClapTrackCommand {
                 .field("param_id", param_id)
                 .field("value", value)
                 .finish(),
+            Self::SetMonitor { feed } => f.debug_struct("SetMonitor").field("has_feed", &feed.is_some()).finish(),
+            Self::SetMonitorTrack { track_id } => {
+                f.debug_struct("SetMonitorTrack").field("track_id", track_id).finish()
+            }
         }
     }
 }

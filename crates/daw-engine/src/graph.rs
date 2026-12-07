@@ -16,6 +16,7 @@ use crate::clap_host::{
     ClapPluginGarbage, ClapPluginRack, ClapPluginRole, ClapTrackCommand, MAX_PLUGIN_LATENCY,
     transport_event,
 };
+use crate::audio_input::MonitorFeed;
 use crate::fx::{CompensationDelay, StereoDelay, StereoReverb, StereoSvfFilter};
 use crate::metronome::Metronome;
 use crate::sequencer::{AudioRenderContext, NoteSink, Sequencer};
@@ -38,6 +39,8 @@ pub struct EngineChannels {
     pub garbage_rx: Consumer<Garbage>,
     pub clap_cmd_tx: Producer<ClapTrackCommand>,
     pub clap_garbage_rx: Consumer<ClapPluginGarbage>,
+    /// Monitor feeds the engine replaced, to drop on this (non-audio) thread.
+    pub monitor_garbage_rx: Consumer<Box<MonitorFeed>>,
 }
 
 struct TrackChannel {
@@ -174,6 +177,9 @@ struct TrackMixer {
     /// Last value sent for each plug-in parameter lane, `(track, slot, param, value)`,
     /// so automation only sends events when the value moves.
     param_sent: Vec<(u64, u8, u32, f64)>,
+    /// Live audio input heard on `monitor_track` (`0` = nobody).
+    monitor: Option<Box<MonitorFeed>>,
+    monitor_track: u64,
 }
 
 enum AudioClips {
@@ -212,6 +218,8 @@ impl TrackMixer {
             signature: TimeSignature::FOUR_FOUR,
             metronome: Metronome::new(sample_rate, MAX_BLOCK_FRAMES, MAX_PLUGIN_LATENCY * 2),
             param_sent: vec![(u64::MAX, 0, 0, f64::NAN); MAX_TRACKS * daw_core::MAX_PARAM_LANES],
+            monitor: None,
+            monitor_track: 0,
         }
     }
 
@@ -465,6 +473,7 @@ impl NoteSink for TrackMixer {
             }
         }
 
+        let mut monitored = false;
         // Instrument tracks first (they feed the returns' inputs), then the returns.
         for returns_pass in [false, true] {
             for slot in &mut self.channels {
@@ -480,7 +489,8 @@ impl NoteSink for TrackMixer {
                 }
 
                 // Fast-path skip DSP work when track has no CLAP plugins and is completely silent & gated off.
-                if !returns_pass && max_latency == 0 && !self.clap_rack.has_any_plugin(slot.track_id)
+                let hears_input = !returns_pass && self.monitor.is_some() && slot.track_id == self.monitor_track;
+                if !returns_pass && !hears_input && max_latency == 0 && !self.clap_rack.has_any_plugin(slot.track_id)
                     && slot.synth.active_voice_count() == 0
                     && slot.current_gain_l < 1e-6
                     && slot.current_gain_r < 1e-6
@@ -514,6 +524,10 @@ impl NoteSink for TrackMixer {
                             frames,
                             ctx,
                         );
+                    }
+                    if hears_input && let Some(feed) = &mut self.monitor {
+                        feed.add_into(&mut self.scratch_l, &mut self.scratch_r, frames);
+                        monitored = true;
                     }
                     slot.dry_compensation.process(
                         instrument_latency,
@@ -586,6 +600,9 @@ impl NoteSink for TrackMixer {
                 }
             }
         }
+        if !monitored && let Some(feed) = &mut self.monitor {
+            feed.discard();
+        }
     }
 }
 
@@ -612,6 +629,7 @@ pub struct AudioEngine {
     clap_cmd_rx: Consumer<ClapTrackCommand>,
     clap_garbage_tx: Producer<ClapPluginGarbage>,
     clap_garbage_overflow: [Option<ClapPluginGarbage>; GARBAGE_OVERFLOW_SLOTS],
+    monitor_garbage_tx: Producer<Box<MonitorFeed>>,
     last_block_frames: u32,
 }
 
@@ -706,6 +724,7 @@ impl AudioEngine {
         let (garbage_tx, garbage_rx) = RingBuffer::new(RING_CAPACITY);
         let (clap_cmd_tx, clap_cmd_rx) = RingBuffer::new(RING_CAPACITY);
         let (clap_garbage_tx, clap_garbage_rx) = RingBuffer::new(RING_CAPACITY);
+        let (monitor_garbage_tx, monitor_garbage_rx) = RingBuffer::new(8);
         let armed_track_id = Arc::new(AtomicU64::new(1));
         let sequencer = Sequencer::new(sample_rate, initial_sequence, loop_region);
         let telemetry = Arc::new(SharedTelemetry::new(
@@ -736,6 +755,7 @@ impl AudioEngine {
             clap_cmd_rx,
             clap_garbage_tx,
             clap_garbage_overflow: std::array::from_fn(|_| None),
+            monitor_garbage_tx,
             last_block_frames: 0,
         };
 
@@ -747,6 +767,7 @@ impl AudioEngine {
             garbage_rx,
             clap_cmd_tx,
             clap_garbage_rx,
+            monitor_garbage_rx,
         };
         (engine, channels)
     }
@@ -1227,6 +1248,16 @@ impl AudioEngine {
                         .clap_rack
                         .queue_param_value(track_id, role, param_id, value);
                 }
+                ClapTrackCommand::SetMonitor { feed } => {
+                    if let Some(old) = std::mem::replace(&mut self.mixer.monitor, feed)
+                        && let Err(rtrb::PushError::Full(old)) = self.monitor_garbage_tx.push(old)
+                    {
+                        // Only happens if the UI stops draining; never free on this thread.
+                        self.telemetry.record_leaked_garbage();
+                        std::mem::forget(old);
+                    }
+                }
+                ClapTrackCommand::SetMonitorTrack { track_id } => self.mixer.monitor_track = track_id,
             }
         }
     }
@@ -1917,6 +1948,36 @@ mod tests {
         };
         assert!(tail_peak(false) < 1e-6);
         assert!(tail_peak(true) > 1e-4);
+    }
+
+    #[test]
+    fn input_monitor_plays_through_the_chosen_track_only() {
+        let project = Project::demo_4bar();
+        let track_id = project.tracks[0].id;
+        let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+        let (feed, producer) = MonitorFeed::for_test(4096, 0.25);
+        channels.clap_cmd_tx.push(ClapTrackCommand::SetMonitor { feed: Some(Box::new(feed)) }).unwrap();
+        channels.clap_cmd_tx.push(ClapTrackCommand::SetMonitorTrack { track_id }).unwrap();
+        let mut buf = vec![0.0_f32; 256 * 2];
+        engine.render_interleaved_f32(&mut buf, 2);
+        // A long backlog is cut to a short cushion, so only the newest input is heard.
+        let heard = buf.iter().fold(0.0_f32, |a, &b| a.max(b.abs()));
+        assert!(heard > 0.05, "monitored input reaches the output ({heard})");
+        engine.render_interleaved_f32(&mut buf, 2);
+        assert!(buf.iter().all(|s| s.abs() < 1e-6), "an underrun waits for a new cushion instead of crackling");
+
+        channels.clap_cmd_tx.push(ClapTrackCommand::SetMonitorTrack { track_id: 0 }).unwrap();
+        for _ in 0..40 {
+            engine.render_interleaved_f32(&mut buf, 2);
+        }
+        let silent = buf.iter().fold(0.0_f32, |a, &b| a.max(b.abs()));
+        assert!(silent < 1e-3, "no track, no monitor ({silent})");
+        // Unheard input is discarded, so the ring keeps room for new frames.
+        assert!(producer.slots() > 8000 * 2);
+
+        channels.clap_cmd_tx.push(ClapTrackCommand::SetMonitor { feed: None }).unwrap();
+        engine.render_interleaved_f32(&mut buf, 2);
+        assert!(channels.monitor_garbage_rx.pop().is_ok(), "the old feed is handed back");
     }
 
     #[test]

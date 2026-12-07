@@ -101,6 +101,7 @@ struct ActiveEngine {
     garbage_rx: Consumer<Garbage>,
     clap_cmd_tx: Producer<ClapTrackCommand>,
     clap_garbage_rx: Consumer<ClapPluginGarbage>,
+    monitor_garbage_rx: Consumer<Box<daw_engine::MonitorFeed>>,
 }
 
 mod command_palette;
@@ -244,8 +245,15 @@ struct DawApp {
     record_audio: bool,
     input_device: Option<String>,
     record_offset_ms: f32,
-    /// Open while Audio Settings' "Test input" is on.
-    input_test: Option<daw_engine::AudioInput>,
+    /// The one open audio input, shared by recording, monitoring, and the settings test;
+    /// opened while any of them needs it (see `update_live_input`).
+    live_input: Option<daw_engine::AudioInput>,
+    /// Audio Settings' "Test Input" is on.
+    input_testing: bool,
+    /// Hear the input through the armed track (not saved: it can feed back on speakers).
+    monitor_audio: bool,
+    /// Track the engine was last told to monitor on (`u64::MAX` = resend).
+    monitor_sent_track: u64,
     /// Smoothed input peak for the status-bar meter.
     input_level: f32,
     available_inputs: Vec<OutputDeviceInfo>,
@@ -290,11 +298,13 @@ struct RecordSession {
 
 /// Audio captured from the input while recording.
 struct AudioTake {
-    input: daw_engine::AudioInput,
     /// Interleaved stereo frames since the recording started.
     samples: Vec<f32>,
     /// The first drain after the count-in has been trimmed to the recording start.
     started: bool,
+    sample_rate: u32,
+    /// The input's dropped-frame count when the take began.
+    dropped_at_start: u64,
 }
 
 /// Cancels interface latency in an interleaved stereo take: a positive offset drops the
@@ -329,6 +339,8 @@ impl Drop for DawApp {
         if !self.is_dirty { self.clear_recovery(); }
         self.audio_host = None;
         self.drain_clap_garbage();
+        // The monitor feed belongs to the old engine; the input reopens if still needed.
+        self.close_live_input();
         self.channels = None;
         self.mounted_claps.clear();
         self.clap_instances.clear();
@@ -425,7 +437,10 @@ impl DawApp {
             record_audio: settings.record_audio,
             input_device: settings.input_device.clone(),
             record_offset_ms: settings.record_offset_ms,
-            input_test: None,
+            live_input: None,
+            input_testing: false,
+            monitor_audio: false,
+            monitor_sent_track: 0,
             input_level: 0.0,
             available_inputs: Vec::new(),
             inputs_listed: false,
@@ -521,6 +536,8 @@ impl DawApp {
                     self.current_project_path = Some(std::path::PathBuf::from(dir).join("Capture.json"));
                 }
                 self.record_audio = true;
+                // The live take also exercises monitoring (this scenario's input is usually silent).
+                self.monitor_audio = scenario == Scenario::Recording;
                 self.count_in_bars = 0;
                 self.start_recording(0.0);
             }
@@ -793,18 +810,17 @@ impl DawApp {
                 self.set_status("Return tracks can't record: arm an instrument or audio track", true, ui_time);
                 return;
             }
-            // The settings test stream would compete for the device.
-            self.input_test = None;
-            match daw_engine::AudioInput::start(
-                self.audio_host.as_ref().map(|host| host.host_id),
-                self.input_device.as_deref(),
-            ) {
-                Ok(input) => Some(AudioTake { input, samples: Vec::new(), started: false }),
-                Err(err) => {
-                    self.set_status(format!("Can't record audio: {err}"), true, ui_time);
-                    return;
-                }
+            if !self.open_live_input(ui_time) {
+                return;
             }
+            let Some(input) = self.live_input.as_mut() else { return };
+            input.discard();
+            Some(AudioTake {
+                samples: Vec::new(),
+                started: false,
+                sample_rate: input.sample_rate,
+                dropped_at_start: input.dropped_frames(),
+            })
         } else {
             None
         };
@@ -940,37 +956,107 @@ impl DawApp {
         false
     }
 
-    /// Moves captured input into the take (dropped during a count-in). The first drain
-    /// after recording starts keeps only the audio since the start tick.
+    /// Opens the shared audio input if it isn't open, and hands its monitor feed to the
+    /// engine when the input and output run at the same rate. `false` (with a status
+    /// message) when the device can't be opened.
+    fn open_live_input(&mut self, ui_time: f64) -> bool {
+        if self.live_input.is_some() {
+            return true;
+        }
+        let host_id = self.audio_host.as_ref().map(|host| host.host_id).or(self.selected_host_id);
+        match daw_engine::AudioInput::start(host_id, self.input_device.as_deref()) {
+            Ok(mut input) => {
+                let output_rate = self.audio_host.as_ref().map(|host| host.sample_rate);
+                if let Some(feed) = input.take_monitor_feed() {
+                    if output_rate == Some(input.sample_rate) {
+                        if let Some(ch) = &mut self.channels {
+                            let _ = ch.clap_cmd_tx.push(ClapTrackCommand::SetMonitor { feed: Some(Box::new(feed)) });
+                        }
+                    } else if self.monitor_audio {
+                        self.set_status(
+                            format!(
+                                "Can't monitor: the input runs at {} Hz and the output at {} Hz",
+                                input.sample_rate,
+                                output_rate.unwrap_or(0)
+                            ),
+                            true,
+                            ui_time,
+                        );
+                    }
+                }
+                self.monitor_sent_track = u64::MAX;
+                self.live_input = Some(input);
+                true
+            }
+            Err(err) => {
+                self.set_status(format!("Can't open the audio input: {err}"), true, ui_time);
+                false
+            }
+        }
+    }
+
+    /// Stops the shared input and detaches its monitor feed from the engine.
+    pub(crate) fn close_live_input(&mut self) {
+        if self.live_input.take().is_some()
+            && let Some(ch) = &mut self.channels
+        {
+            let _ = ch.clap_cmd_tx.push(ClapTrackCommand::SetMonitor { feed: None });
+            let _ = ch.clap_cmd_tx.push(ClapTrackCommand::SetMonitorTrack { track_id: 0 });
+        }
+        self.monitor_sent_track = 0;
+    }
+
+    /// Opens the input while recording audio, monitoring, or testing needs it, closes it
+    /// otherwise, and keeps the engine monitoring the armed track.
+    fn update_live_input(&mut self, ui_time: f64) {
+        let recording_audio = self.record_session.as_ref().is_some_and(|session| session.audio.is_some());
+        let monitor_track = if self.record_audio && self.monitor_audio && self.audio_host.is_some() {
+            self.project.tracks.iter().find(|t| t.armed && !t.is_return()).map_or(0, |t| t.id)
+        } else {
+            0
+        };
+        if !(self.input_testing || recording_audio || monitor_track != 0) {
+            self.close_live_input();
+            return;
+        }
+        if !self.open_live_input(ui_time) {
+            // Don't retry every frame; the user can turn these back on.
+            self.input_testing = false;
+            self.monitor_audio = false;
+            return;
+        }
+        if monitor_track != self.monitor_sent_track
+            && let Some(ch) = &mut self.channels
+            && ch.clap_cmd_tx.push(ClapTrackCommand::SetMonitorTrack { track_id: monitor_track }).is_ok()
+        {
+            self.monitor_sent_track = monitor_track;
+        }
+    }
+
+    /// Moves captured input into the take (dropped during a count-in or when not
+    /// recording). The first drain after recording starts keeps only the audio since the
+    /// start tick.
     fn capture_audio_input(&mut self) {
         let now_tick = self.tick_at_ns(monotonic_ns());
         let bpm = self.project.transport.bpm;
-        let peak = self
-            .record_session
-            .as_ref()
-            .and_then(|session| session.audio.as_ref())
-            .map(|take| take.input.take_peak())
-            .or_else(|| self.input_test.as_ref().map(daw_engine::AudioInput::take_peak));
-        self.input_level = match peak {
-            Some(peak) => peak.max(self.input_level * 0.85),
-            None => 0.0,
-        };
-        if let Some(test) = &mut self.input_test {
-            test.discard();
-        }
-        if self.record_session.as_ref().is_none_or(|session| session.audio.is_none()) {
+        let Some(input) = &mut self.live_input else {
+            self.input_level = 0.0;
             self.timeline.recording_peaks.clear();
             return;
-        }
-        let Some(session) = &mut self.record_session else { return };
-        let Some(take) = &mut session.audio else { return };
-        match &session.phase {
-            RecordPhase::CountIn { .. } => take.input.discard(),
-            RecordPhase::Recording { .. } if take.started => take.input.drain_into(&mut take.samples),
+        };
+        self.input_level = input.take_peak().max(self.input_level * 0.85);
+        let Some(RecordSession { audio: Some(take), phase, .. }) = &mut self.record_session else {
+            input.discard();
+            self.timeline.recording_peaks.clear();
+            return;
+        };
+        match phase {
+            RecordPhase::CountIn { .. } => input.discard(),
+            RecordPhase::Recording { .. } if take.started => input.drain_into(&mut take.samples),
             RecordPhase::Recording { start_tick, .. } => {
                 let mut fresh = Vec::new();
-                take.input.drain_into(&mut fresh);
-                let elapsed = daw_core::tick_to_sample(now_tick.saturating_sub(*start_tick), bpm, take.input.sample_rate);
+                input.drain_into(&mut fresh);
+                let elapsed = daw_core::tick_to_sample(now_tick.saturating_sub(*start_tick), bpm, take.sample_rate);
                 let keep = (elapsed as usize * 2).min(fresh.len());
                 take.samples.extend_from_slice(&fresh[fresh.len() - keep..]);
                 take.started = true;
@@ -985,18 +1071,19 @@ impl DawApp {
             peaks.push(slice.iter().fold(0.0_f32, |peak, s| peak.max(s.abs())));
         }
         self.timeline.recording_peak_ticks =
-            RECORDING_PEAK_FRAMES as f64 / daw_core::samples_per_tick(bpm, take.input.sample_rate).max(1e-9);
+            RECORDING_PEAK_FRAMES as f64 / daw_core::samples_per_tick(bpm, take.sample_rate).max(1e-9);
     }
 
     /// Writes the take to a WAV file and places it as an audio clip at `start_tick`.
     fn finish_audio_take(&mut self, track_id: u64, start_tick: u64, take: AudioTake, ui_time: f64) -> bool {
-        let AudioTake { mut input, mut samples, started } = take;
-        if started {
-            input.drain_into(&mut samples);
+        let AudioTake { mut samples, started, sample_rate, dropped_at_start } = take;
+        let mut dropped = 0;
+        if let Some(input) = &mut self.live_input {
+            if started {
+                input.drain_into(&mut samples);
+            }
+            dropped = input.dropped_frames().saturating_sub(dropped_at_start);
         }
-        let sample_rate = input.sample_rate;
-        let dropped = input.dropped_frames();
-        drop(input);
         apply_record_offset(&mut samples, self.record_offset_ms, sample_rate);
         let frames = samples.len() / 2;
         if frames < sample_rate as usize / 20 {
@@ -1045,6 +1132,11 @@ impl DawApp {
     }
 
     fn poll_recording(&mut self, ctx: &egui::Context, ui_time: f64) {
+        self.update_live_input(ui_time);
+        if self.live_input.is_some() {
+            // Keep the input drained and its meter moving.
+            ctx.request_repaint_after(Duration::from_millis(33));
+        }
         let mut hw_events: Vec<TimedMidiEvent> = Vec::new();
         if let Some(midi_host) = &mut self.midi_host {
             midi_host.drain_recorded_events(&mut hw_events);
@@ -1157,6 +1249,7 @@ impl DawApp {
             garbage_rx,
             clap_cmd_tx,
             clap_garbage_rx,
+            monitor_garbage_rx,
         } = ch;
 
         self.selected_host_id = Some(host.host_id);
@@ -1195,6 +1288,7 @@ impl DawApp {
             garbage_rx,
             clap_cmd_tx,
             clap_garbage_rx,
+            monitor_garbage_rx,
         });
         self.sync_armed_track();
         self.sync_sequence_to_engine();
@@ -1560,6 +1654,7 @@ impl DawApp {
     fn drain_clap_garbage(&mut self) {
         let mut retired = Vec::new();
         if let Some(ch) = &mut self.channels {
+            while ch.monitor_garbage_rx.pop().is_ok() {}
             while let Ok(ClapPluginGarbage::Node(node)) = ch.clap_garbage_rx.pop() {
                 retired.push(node);
             }
@@ -3611,6 +3706,7 @@ impl eframe::App for DawApp {
                         count_in_beats_left,
                         count_in_bars: &mut self.count_in_bars,
                         record_audio: &mut self.record_audio,
+                        monitor_audio: &mut self.monitor_audio,
                         metronome_enabled: &mut self.metronome_enabled,
                         metronome_gain: &mut self.metronome_gain,
                         count_in_flash,
@@ -3734,9 +3830,7 @@ impl eframe::App for DawApp {
                                 self.overrun_baseline = self.seen_overruns;
                             }
                         }
-                        let input_active = self.input_test.is_some()
-                            || self.record_session.as_ref().is_some_and(|session| session.audio.is_some());
-                        if input_active {
+                        if self.live_input.is_some() {
                             ui.add_space(10.0);
                             input_meter(ui, self.input_level);
                         }

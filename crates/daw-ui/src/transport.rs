@@ -16,6 +16,8 @@ pub struct TransportRecordUi<'a> {
     pub count_in_bars: &'a mut u8,
     /// Record the audio input (true) or MIDI (false).
     pub record_audio: &'a mut bool,
+    /// Hear the audio input through the armed track.
+    pub monitor_audio: &'a mut bool,
     pub metronome_enabled: &'a mut bool,
     pub metronome_gain: &'a mut f32,
     /// 0..=1 flash at each count-in beat (1 right on the beat).
@@ -333,11 +335,16 @@ impl TransportBar {
                     ) {
                         *record.record_audio = audio;
                     }
-                    ui.weak(if audio {
-                        "Records the default audio input onto the armed track."
+                    if audio {
+                        ui.weak("Records the audio input (Audio & MIDI Settings) onto the armed track.");
+                        ui.checkbox(record.monitor_audio, "Monitor input")
+                            .on_hover_text(
+                                "Hear the input through the armed track's effects and fader. \
+                                 Use headphones: speakers can feed back into a microphone.",
+                            );
                     } else {
-                        "Records MIDI notes onto the armed track."
-                    });
+                        ui.weak("Records MIDI notes onto the armed track.");
+                    }
                     ui.add_space(6.0);
                     ui.label(theme::heading("Count-in"));
                     let mut bars = *record.count_in_bars;
@@ -983,6 +990,7 @@ mod tests {
                             count_in_beats_left,
                             count_in_bars: &mut count_in_bars,
                             record_audio: &mut false,
+                            monitor_audio: &mut false,
                             metronome_enabled: &mut metronome_enabled,
                             metronome_gain: &mut metronome_gain,
                             count_in_flash: 1.0,

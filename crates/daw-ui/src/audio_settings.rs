@@ -104,10 +104,8 @@ impl DawApp {
                 });
                 if picked_input != self.input_device {
                     self.input_device = picked_input;
-                    if self.input_test.is_some() {
-                        self.input_test = None;
-                        self.start_input_test(ui_time);
-                    }
+                    // Reopens on the new device next frame if anything still needs it.
+                    self.close_live_input();
                 }
                 ui.horizontal(|ui| {
                     crate::theme::caption_fixed(ui, "Latency");
@@ -122,7 +120,7 @@ impl DawApp {
                     );
                 });
                 ui.horizontal(|ui| {
-                    let testing = self.input_test.is_some();
+                    let testing = self.input_testing;
                     if ui
                         .add(
                             crate::theme::Button::new(if testing { "Stop Test" } else { "Test Input" })
@@ -132,13 +130,9 @@ impl DawApp {
                         )
                         .clicked()
                     {
-                        if testing {
-                            self.input_test = None;
-                        } else {
-                            self.start_input_test(ui_time);
-                        }
+                        self.input_testing = !testing;
                     }
-                    if let Some(input) = &self.input_test {
+                    if let Some(input) = &self.live_input {
                         ui.weak(format!("{} · {} Hz", input.device_name, input.sample_rate));
                     }
                 });
@@ -189,18 +183,7 @@ impl DawApp {
             });
         self.show_audio_settings = open;
         if !open {
-            self.input_test = None;
-        } else if self.input_test.is_some() {
-            // Keep the level meter moving.
-            ctx.request_repaint_after(std::time::Duration::from_millis(33));
-        }
-    }
-
-    fn start_input_test(&mut self, ui_time: f64) {
-        let host_id = self.audio_host.as_ref().map(|host| host.host_id).or(self.selected_host_id);
-        match daw_engine::AudioInput::start(host_id, self.input_device.as_deref()) {
-            Ok(input) => self.input_test = Some(input),
-            Err(err) => self.set_status(format!("Can't open the audio input: {err}"), true, ui_time),
+            self.input_testing = false;
         }
     }
 }

@@ -14,7 +14,7 @@ pub mod midi_in;
 pub mod sequencer;
 pub mod synth;
 
-pub use audio_input::{AudioInput, recording_to_decoded, write_recording_wav};
+pub use audio_input::{AudioInput, MonitorFeed, recording_to_decoded, write_recording_wav};
 pub use audio_file::{AudioBufferCache, AudioDecodeError, decode_audio_bytes, decode_audio_file};
 pub use clap_host::{
     ClapAudioNode, ClapHostError, ClapParamInfo, ClapPluginRack, DiscoveredClapPlugin,

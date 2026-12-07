@@ -27,6 +27,8 @@ pub struct AudioInput {
     /// Peak level since the last [`AudioInput::take_peak`], as `f32` bits.
     peak: Arc<AtomicU32>,
     errors: Arc<AtomicU64>,
+    /// The low-latency copy of the input for monitoring, until handed to the engine.
+    monitor_feed: Option<MonitorFeed>,
 }
 
 impl AudioInput {
@@ -57,8 +59,10 @@ impl AudioInput {
         let dropped = Arc::new(AtomicU64::new(0));
         let peak = Arc::new(AtomicU32::new(0));
         let errors = Arc::new(AtomicU64::new(0));
+        let (monitor_producer, monitor_consumer) = RingBuffer::new(MONITOR_CAPACITY_FRAMES * 2);
         let shared = Capture {
             producer,
+            monitor: monitor_producer,
             channels: usize::from(channels.max(1)),
             dropped: Arc::clone(&dropped),
             peak: Arc::clone(&peak),
@@ -86,7 +90,14 @@ impl AudioInput {
             dropped,
             peak,
             errors,
+            monitor_feed: Some(MonitorFeed::new(monitor_consumer)),
         })
+    }
+
+    /// The input's monitoring feed, for [`crate::clap_host::ClapTrackCommand::SetMonitor`]
+    /// (available once per stream).
+    pub fn take_monitor_feed(&mut self) -> Option<MonitorFeed> {
+        self.monitor_feed.take()
     }
 
     /// Appends every captured stereo frame (interleaved L, R) to `out`.
@@ -128,6 +139,8 @@ impl AudioInput {
 
 struct Capture {
     producer: Producer<f32>,
+    /// Monitoring copy; when full (nobody listening) frames are simply not copied.
+    monitor: Producer<f32>,
     channels: usize,
     dropped: Arc<AtomicU64>,
     peak: Arc<AtomicU32>,
@@ -148,6 +161,10 @@ impl Capture {
                 .map_or(left, |&s| <f32 as FromSample<T>>::from_sample_(s));
             let (left, right) = (sanitize(left), sanitize(right));
             peak = peak.max(left.abs()).max(right.abs());
+            if self.monitor.slots() >= 2 {
+                let _ = self.monitor.push(left);
+                let _ = self.monitor.push(right);
+            }
             if self.producer.slots() < 2 {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
                 continue;
@@ -191,6 +208,79 @@ where
             None,
         )
         .map_err(|e| AudioHostError::BuildStream(e.to_string()))
+}
+
+/// Monitor ring size; the engine keeps far less than this queued.
+const MONITOR_CAPACITY_FRAMES: usize = 8192;
+/// Frames buffered before monitoring starts (and after an underrun), to ride out jitter
+/// between the input and output callbacks.
+const MONITOR_PRIME_FRAMES: usize = 256;
+/// Backlog beyond which old frames are skipped so monitoring latency can't grow.
+const MONITOR_MAX_BACKLOG_FRAMES: usize = 1024;
+
+/// The audio thread's end of the input monitor: adds live input to a track's signal.
+pub struct MonitorFeed {
+    consumer: Consumer<f32>,
+    primed: bool,
+}
+
+impl MonitorFeed {
+    pub(crate) fn new(consumer: Consumer<f32>) -> Self {
+        Self { consumer, primed: false }
+    }
+
+    /// Adds up to `frames` frames of live input to `left` / `right` (allocation-free).
+    pub fn add_into(&mut self, left: &mut [f32], right: &mut [f32], frames: usize) {
+        let frames = frames.min(left.len()).min(right.len());
+        let mut available = self.consumer.slots() / 2;
+        if available > MONITOR_MAX_BACKLOG_FRAMES {
+            let skip = available - MONITOR_PRIME_FRAMES;
+            if let Ok(chunk) = self.consumer.read_chunk(skip * 2) {
+                chunk.commit_all();
+            }
+            available = MONITOR_PRIME_FRAMES;
+        }
+        if !self.primed {
+            if available < MONITOR_PRIME_FRAMES {
+                return;
+            }
+            self.primed = true;
+        }
+        let count = available.min(frames);
+        if let Ok(chunk) = self.consumer.read_chunk(count * 2) {
+            let (a, b) = chunk.as_slices();
+            let mut samples = a.iter().chain(b);
+            for i in 0..count {
+                if let (Some(l), Some(r)) = (samples.next(), samples.next()) {
+                    left[i] += l;
+                    right[i] += r;
+                }
+            }
+            chunk.commit_all();
+        }
+        if count < frames {
+            // Underrun: wait for a fresh cushion rather than crackling every block.
+            self.primed = false;
+        }
+    }
+
+    /// Drops queued input (while no track is listening).
+    pub fn discard(&mut self) {
+        let available = self.consumer.slots() & !1;
+        if let Ok(chunk) = self.consumer.read_chunk(available) {
+            chunk.commit_all();
+        }
+        self.primed = false;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(frames: usize, value: f32) -> (Self, Producer<f32>) {
+        let (mut producer, consumer) = RingBuffer::new(MONITOR_CAPACITY_FRAMES * 2);
+        for _ in 0..frames * 2 {
+            let _ = producer.push(value);
+        }
+        (Self::new(consumer), producer)
+    }
 }
 
 /// A recorded take (interleaved stereo) as a playable buffer with waveform peaks.
