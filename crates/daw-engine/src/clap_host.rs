@@ -1522,32 +1522,41 @@ fn sanitize_sample(s: f32) -> f32 {
     if s.is_finite() { s } else { 0.0 }
 }
 
-pub(crate) fn transport_event(ctx: AudioRenderContext, signature: TimeSignature) -> TransportEvent {
+pub(crate) fn transport_event(
+    ctx: AudioRenderContext<'_>,
+    signature: TimeSignature,
+) -> TransportEvent {
     let numerator = signature.numerator.max(1);
     let denominator = signature.denominator.max(1);
     let sample_rate = f64::from(ctx.sample_rate.max(1));
     let time_at = |samples: u64| samples as f64 / sample_rate;
-    let beat_at = |samples| time_at(samples) * (ctx.bpm / 60.0);
-    let beat = beat_at(ctx.start_sample);
-    let beats_per_bar = signature.ticks_per_bar().max(1) as f64 / f64::from(PPQ);
+    let ppq = f64::from(PPQ);
+    let beat = ctx
+        .tempo_map
+        .sample_to_tick_f64(ctx.start_sample, ctx.sample_rate)
+        / ppq;
+    let beats_per_bar = signature.ticks_per_bar().max(1) as f64 / ppq;
     let bar_number = (beat / beats_per_bar).floor();
-    let loop_start = ctx.loop_start_sample.unwrap_or_default();
-    let loop_end = ctx.loop_end_sample.unwrap_or_default();
+    let loop_samples = ctx.loop_samples();
+    let (loop_start, loop_end) = loop_samples.unwrap_or_default();
+    let loop_beat = |tick: u64| loop_samples.map_or(0.0, |_| tick as f64 / ppq);
     let mut flags = TransportFlags::HAS_TEMPO
         | TransportFlags::HAS_BEATS_TIMELINE
         | TransportFlags::HAS_SECONDS_TIMELINE
         | TransportFlags::HAS_TIME_SIGNATURE;
     flags.set(TransportFlags::IS_PLAYING, ctx.playing);
-    flags.set(TransportFlags::IS_LOOP_ACTIVE, loop_end > loop_start);
+    flags.set(TransportFlags::IS_LOOP_ACTIVE, loop_samples.is_some());
     TransportEvent {
         header: EventHeader::new_core(0, EventFlags::empty()),
         flags,
         song_pos_beats: BeatTime::from_float(beat),
         song_pos_seconds: SecondsTime::from_float(time_at(ctx.start_sample)),
-        tempo: ctx.bpm,
+        tempo: ctx
+            .tempo_map
+            .bpm_at_sample(ctx.start_sample, ctx.sample_rate),
         tempo_inc: 0.0,
-        loop_start_beats: BeatTime::from_float(beat_at(loop_start)),
-        loop_end_beats: BeatTime::from_float(beat_at(loop_end)),
+        loop_start_beats: BeatTime::from_float(loop_beat(ctx.loop_region.start_tick)),
+        loop_end_beats: BeatTime::from_float(loop_beat(ctx.loop_region.end_tick)),
         loop_start_seconds: SecondsTime::from_float(time_at(loop_start)),
         loop_end_seconds: SecondsTime::from_float(time_at(loop_end)),
         bar_start: BeatTime::from_float(bar_number * beats_per_bar),
@@ -2415,12 +2424,24 @@ pub(crate) mod tests {
 
     #[test]
     fn transport_carries_quarter_note_tempo_loop_and_meter_while_paused() {
+        use daw_core::{LoopRegion, TempoMap, TempoPoint};
+
+        let map = TempoMap::new(
+            120.0,
+            &[TempoPoint {
+                tick: 1_920,
+                bpm: 60.0,
+            }],
+        );
         let ctx = AudioRenderContext {
-            start_sample: 96_000,
+            start_sample: 144_000,
             playing: false,
-            loop_start_sample: Some(48_000),
-            loop_end_sample: Some(144_000),
-            bpm: 120.0,
+            loop_region: LoopRegion {
+                enabled: true,
+                start_tick: 960,
+                end_tick: 5_760,
+            },
+            tempo_map: &map,
             sample_rate: 48_000,
         };
         let event = transport_event(
@@ -2436,9 +2457,13 @@ pub(crate) mod tests {
                 | TransportFlags::HAS_TIME_SIGNATURE
         ));
         assert!(!event.flags.contains(TransportFlags::IS_PLAYING));
-        assert_eq!(event.tempo, 120.0);
+        assert_eq!(event.tempo, 60.0);
         assert_eq!(event.song_pos_beats, BeatTime::from_float(4.0));
+        assert_eq!(event.song_pos_seconds, SecondsTime::from_float(3.0));
+        assert_eq!(event.loop_start_beats, BeatTime::from_float(1.0));
+        assert_eq!(event.loop_start_seconds, SecondsTime::from_float(0.5));
         assert_eq!(event.loop_end_beats, BeatTime::from_float(6.0));
+        assert_eq!(event.loop_end_seconds, SecondsTime::from_float(5.0));
         assert_eq!(event.bar_start, BeatTime::from_float(3.0));
         assert_eq!(event.bar_number, 1);
     }
