@@ -11,6 +11,7 @@ mod audio_settings;
 mod capture;
 mod clap_ui;
 mod clip_edit;
+mod clip_process;
 mod clipboard;
 mod command_palette;
 mod engine_commands;
@@ -197,6 +198,7 @@ struct DawApp {
     files: FileWorkflow,
     media_loader: MediaLoader,
     track_render: Option<track_render::TrackRenderJob>,
+    clip_process: Option<clip_process::ClipProcessJob>,
 
     show_audio_settings: bool,
     show_synth_panel: bool,
@@ -333,6 +335,7 @@ impl DawApp {
             files: FileWorkflow::default(),
             media_loader: MediaLoader::new(),
             track_render: None,
+            clip_process: None,
             show_audio_settings: false,
             show_synth_panel: true,
             show_compact_inspector: false,
@@ -471,6 +474,44 @@ impl DawApp {
                 ];
                 self.timeline.tempo_lane.visible = true;
                 self.sync_project_to_engine(false, None);
+            }
+            Scenario::Stretch => {
+                let dir = std::env::var_os("OVERDAW_CAPTURE_PROJECT_DIR")
+                    .map_or_else(std::env::temp_dir, std::path::PathBuf::from);
+                self.current_project_path = Some(dir.join("Capture.json"));
+                // Two seconds of a decaying tone, loudest at the start, so reversal shows.
+                let rate = 48_000_u32;
+                let take: Vec<f32> = (0..2 * rate as usize)
+                    .flat_map(|i| {
+                        let t = i as f32 / rate as f32;
+                        let s = (t * 220.0 * std::f32::consts::TAU).sin() * (-1.5 * t).exp() * 0.5;
+                        [s, s]
+                    })
+                    .collect();
+                let path = dir.join("Capture Tone.wav");
+                if daw_engine::write_recording_wav(&path, rate, &take).is_err() {
+                    return;
+                }
+                let bar = self.project.transport.time_signature.ticks_per_bar();
+                let Some(track) = self.project.add_track("Tone") else { return };
+                let reference = path.to_string_lossy().into_owned();
+                let Some(clip) = self.project.add_audio_clip(track, "Tone", reference, 0, bar) else {
+                    return;
+                };
+                let tempo = self.project.tempo_map();
+                if let Some(audio) = self.project.audio_clip_mut(track, clip) {
+                    audio.set_follow_tempo(true, &tempo);
+                }
+                self.project.tempo_points =
+                    vec![daw_core::TempoPoint { tick: bar / 2, bpm: 60.0 }];
+                self.timeline.tempo_lane.visible = true;
+                if let Ok(decoded) = daw_engine::decode_audio_file(&path) {
+                    self.audio_cache.insert(path, decoded);
+                }
+                self.sync_project_to_engine(false, None);
+                self.selected_track_id = Some(track);
+                self.selected_clip = Some(SelectedClip::Audio(clip));
+                self.request_clip_process(clip_process::ClipProcess::Reverse, &[(track, clip)], 0.0);
             }
             Scenario::Empty | Scenario::Demo => {}
         }
@@ -1696,6 +1737,11 @@ impl eframe::App for DawApp {
         self.poll_file_jobs(ctx, ui_time);
         self.poll_media(ui_time);
         self.poll_track_render(ui_time);
+        self.poll_clip_process(ui_time);
+        if self.track_render.is_some() || self.clip_process.is_some() {
+            // Worker threads don't wake the UI, so check back for their results.
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
         self.poll_clap_scan(ctx, ui_time);
         self.poll_recording(ctx, ui_time);
 
@@ -2273,6 +2319,7 @@ impl eframe::App for DawApp {
             let mut deleted_track_id = None;
             let mut duplicated_track_id = None;
             let mut track_render_action = None;
+            let mut clip_process_request = None;
             let mut timeline_status = None;
 
             if self.bottom_tab == BottomTab::PianoRoll {
@@ -2311,6 +2358,7 @@ impl eframe::App for DawApp {
                     deleted_track_id = t_out.deleted_track_id;
                     duplicated_track_id = t_out.duplicate_track_id;
                     track_render_action = t_out.track_render_action;
+                    clip_process_request = t_out.clip_process.take();
                     if t_out.open_clip_editor {
                         self.editor_focus = EditorFocus::PianoRoll;
                         ui.ctx().memory_mut(|m| m.stop_text_input());
@@ -2359,6 +2407,9 @@ impl eframe::App for DawApp {
 
             if let Some(action) = track_render_action {
                 frame_discrete_edited |= self.request_track_render(action, ui_time);
+            }
+            if let Some((process, clips)) = clip_process_request {
+                self.request_clip_process(process, &clips, ui_time);
             }
             if let Some(id) = duplicated_track_id {
                 self.duplicate_track(id, ui_time);

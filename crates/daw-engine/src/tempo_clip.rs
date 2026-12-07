@@ -120,3 +120,65 @@ impl TempoClipRender {
         }))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use daw_core::{PPQ, Project, TempoPoint};
+
+    use super::*;
+
+    const RATE: u32 = 1_000;
+
+    fn source(seconds: usize) -> Arc<DecodedAudio> {
+        let left: Vec<f32> = (0..seconds * RATE as usize)
+            .map(|i| (i as f32 * 0.05).sin() * 0.5)
+            .collect();
+        Arc::new(DecodedAudio {
+            sample_rate: RATE,
+            right: left.clone(),
+            left,
+            peaks: Vec::new(),
+        })
+    }
+
+    /// Four beats at 120 BPM: two seconds of audio over 4 * PPQ ticks.
+    fn following_clip(tempo: &TempoMap) -> AudioClip {
+        let mut project = Project::default();
+        let track = project.add_track("Audio").unwrap();
+        let id = project
+            .add_audio_clip(track, "Loop", "loop.wav", 0, 4 * u64::from(PPQ))
+            .unwrap();
+        let mut clip = project.audio_clip(track, id).unwrap().clone();
+        clip.set_follow_tempo(true, tempo);
+        clip
+    }
+
+    #[test]
+    fn following_clips_play_unstretched_at_their_own_tempo() {
+        let tempo = TempoMap::constant(120.0);
+        let clip = following_clip(&tempo);
+        assert_eq!(clip.duration_secs, Some(2.0));
+        assert!(TempoClipRender::new(&clip, &tempo, &source(2)).is_none());
+    }
+
+    #[test]
+    fn following_clips_stretch_each_tempo_segment_to_its_beats() {
+        let clip = following_clip(&TempoMap::constant(120.0));
+        // The second half of the clip plays at half speed.
+        let tempo = TempoMap::new(
+            120.0,
+            &[TempoPoint {
+                tick: 2 * u64::from(PPQ),
+                bpm: 60.0,
+            }],
+        );
+        let render = TempoClipRender::new(&clip, &tempo, &source(2)).unwrap();
+        assert_eq!(render.spans, vec![(1_000, 1_000), (1_000, 2_000)]);
+        let audio = render.render().unwrap();
+        let expected = tempo.tick_to_sample(clip.end_tick(), RATE) as usize;
+        assert_eq!(audio.left.len(), expected);
+        assert_eq!(audio.left.len(), 3_000);
+        // The unchanged first span is a straight copy of the source.
+        assert_eq!(audio.left[..1_000], source(2).left[..1_000]);
+    }
+}

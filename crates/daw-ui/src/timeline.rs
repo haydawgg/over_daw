@@ -36,6 +36,8 @@ pub struct TimelineOutput {
     pub discrete_edited: bool,
     pub open_clip_editor: bool,
     pub relink_path: Option<std::path::PathBuf>,
+    /// Offline edit to run on these `(track, audio clip)` pairs.
+    pub clip_process: Option<(crate::clip_process::ClipProcess, Vec<(u64, u64)>)>,
     pub loop_changed: bool,
     pub tempo_changed: bool,
     /// Short confirmation for the status bar (e.g. "Copied clip “Verse”").
@@ -3069,6 +3071,27 @@ Double-click or press F2 to rename · right-click for track options"
                 }
             }
             ClipAction::Locate(path) => out.relink_path = Some(path),
+            ClipAction::FollowTempo(enabled) => {
+                let tempo = project.tempo_map();
+                let targets = audio_targets(&group, *selected_track, *selected_clip);
+                for &(track, id) in &targets {
+                    if let Some(clip) = project.audio_clip_mut(track, id) {
+                        clip.set_follow_tempo(enabled, &tempo);
+                    }
+                }
+                out.audio_clips_dirty = true;
+                out.discrete_edited = true;
+                let noun = clipboard::count_label(targets.len(), "audio clip");
+                out.status = Some(if enabled {
+                    format!("{noun} now follow the project tempo")
+                } else {
+                    format!("{noun} now keep their original speed")
+                });
+            }
+            ClipAction::Process(process) => {
+                out.clip_process =
+                    Some((process, audio_targets(&group, *selected_track, *selected_clip)));
+            }
             ClipAction::NewClip { track, tick } => {
                 let number = project.track(track).map_or(0, |t| t.clips.len()) + 1;
                 if let Some(id) = project.add_clip(
@@ -3128,11 +3151,33 @@ enum ClipAction {
     Join,
     Delete,
     Locate(std::path::PathBuf),
+    FollowTempo(bool),
+    Process(crate::clip_process::ClipProcess),
     NewClip {
         track: u64,
         tick: u64,
     },
     SelectAll,
+}
+
+/// The audio clips an audio-only action applies to: the selection, else the selected clip.
+fn audio_targets(
+    group: &[ClipRef],
+    track: Option<u64>,
+    clip: Option<SelectedClip>,
+) -> Vec<(u64, u64)> {
+    let fallback = track.zip(clip);
+    let refs = if group.is_empty() {
+        fallback.as_slice()
+    } else {
+        group
+    };
+    refs.iter()
+        .filter_map(|&(track, clip)| match clip {
+            SelectedClip::Audio(id) => Some((track, id)),
+            SelectedClip::Midi(_) => None,
+        })
+        .collect()
 }
 
 /// The shared track and clip IDs when `group` is two or more MIDI clips on one track.
@@ -3193,7 +3238,12 @@ fn draw_arranged_waveform(
 ) {
     let source_secs = audio.duration_secs().max(1e-6);
     let start = tempo.tick_to_seconds(clip.start_tick);
-    if tempo.is_constant() {
+    if clip.follow_tempo {
+        // Stretched audio spreads its source window evenly over the clip's beats.
+        let duration = clip.source_duration_secs(tempo);
+        draw_waveform_peaks(painter, rect, &audio.peaks,
+            clip.offset_secs / source_secs, duration / source_secs, clip.gain, color);
+    } else if tempo.is_constant() {
         let duration = tempo.tick_to_seconds(clip.end_tick()) - start;
         draw_waveform_peaks(painter, rect, &audio.peaks,
             clip.offset_secs / source_secs, duration / source_secs, clip.gain, color);
@@ -4039,6 +4089,53 @@ fn clip_menu(
         {
             action = Some(ClipAction::Join);
         }
+    }
+    let audio = audio_targets(group, Some(track), Some(clip));
+    if !audio.is_empty() {
+        ui.separator();
+        let mut follow = audio
+            .iter()
+            .all(|&(track, id)| project.audio_clip(track, id).is_some_and(|c| c.follow_tempo));
+        if ui
+            .checkbox(&mut follow, "Follow Project Tempo")
+            .on_hover_text(
+                "Stretch the audio so it keeps its length in beats when the tempo changes",
+            )
+            .changed()
+        {
+            action = Some(ClipAction::FollowTempo(follow));
+        }
+        ui.menu_button("Process Audio", |ui| {
+            use crate::clip_process::ClipProcess;
+            ui.set_min_width(190.0);
+            let mut pick = |ui: &mut egui::Ui, text: &str, hint: &str, process| {
+                if ui.button(text).on_hover_text(hint).clicked() {
+                    action = Some(ClipAction::Process(process));
+                    ui.close();
+                }
+            };
+            pick(ui, "Reverse", "Play the clip backwards", ClipProcess::Reverse);
+            pick(
+                ui,
+                "Normalize",
+                "Raise the level so the loudest peak reaches 0 dBFS",
+                ClipProcess::Normalize,
+            );
+            ui.separator();
+            for (text, semitones) in [
+                ("Pitch Up an Octave", 12),
+                ("Pitch Up a Semitone", 1),
+                ("Pitch Down a Semitone", -1),
+                ("Pitch Down an Octave", -12),
+            ] {
+                pick(
+                    ui,
+                    text,
+                    "Shift the pitch without changing the length",
+                    ClipProcess::Pitch(semitones),
+                );
+            }
+        });
     }
     if let SelectedClip::Audio(id) = clip
         && let Some(audio) = project.audio_clip(track, id)
