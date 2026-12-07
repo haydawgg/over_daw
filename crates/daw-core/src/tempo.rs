@@ -142,6 +142,17 @@ impl TempoMap {
         }
     }
 
+    /// Converts a fractional tick position to elapsed seconds.
+    pub fn tick_to_seconds_f64(&self, tick: f64) -> f64 {
+        let tick = tick.clamp(0.0, u64::MAX as f64);
+        if !tick.is_finite() {
+            return 0.0;
+        }
+        let whole = tick as u64;
+        self.tick_to_seconds(whole)
+            + (tick - whole as f64) * 60.0 / (self.bpm_at_tick(whole) * f64::from(PPQ))
+    }
+
     /// Converts elapsed song time to the nearest tick.
     pub fn seconds_to_tick(&self, seconds: f64) -> u64 {
         if !seconds.is_finite() || seconds <= 0.0 {

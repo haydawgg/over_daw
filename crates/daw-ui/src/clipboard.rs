@@ -56,6 +56,7 @@ impl ClipboardItem {
 
     /// Copies arrangement clips (MIDI notes included), keeping their relative layout.
     pub(crate) fn from_clips(project: &Project, clips: &[ClipRef]) -> Option<Self> {
+        let tempo = project.tempo_map();
         let mut entries = Vec::with_capacity(clips.len());
         for &(track, clip) in clips {
             let index = project.tracks.iter().position(|t| t.id == track)?;
@@ -65,8 +66,13 @@ impl ClipboardItem {
                     (c.start_tick, CopiedClipData::Midi(c.clone()))
                 }
                 SelectedClip::Audio(id) => {
-                    let c = project.audio_clip(track, id)?;
-                    (c.start_tick, CopiedClipData::Audio(c.clone()))
+                    let mut c = project.audio_clip(track, id)?.clone();
+                    if c.duration_secs.is_none() {
+                        c.duration_secs = Some(
+                            tempo.tick_to_seconds(c.end_tick()) - tempo.tick_to_seconds(c.start_tick),
+                        );
+                    }
+                    (c.start_tick, CopiedClipData::Audio(c))
                 }
             };
             entries.push((index, start, data));
@@ -196,6 +202,7 @@ pub(crate) fn paste_clips(
     }
     let last = project.tracks.len() - 1;
     let mut pasted = Vec::with_capacity(clips.len());
+    let tempo = project.tempo_map();
     for entry in clips {
         // Return tracks take no clips: use the nearest instrument track instead.
         let wanted = (top + entry.track_offset).min(last);
@@ -219,7 +226,7 @@ pub(crate) fn paste_clips(
             CopiedClipData::Audio(source) => {
                 let mut clip = source.clone();
                 clip.id = project.allocate_id();
-                clip.start_tick = start;
+                clip.retime(&tempo, &tempo, start);
                 let selected = SelectedClip::Audio(clip.id);
                 project.tracks[index].audio_clips.push(clip);
                 selected

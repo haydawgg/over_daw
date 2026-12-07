@@ -4,7 +4,7 @@
 use crate::engine_commands::EngineCommands;
 use crate::theme::{self, Button, Icon, OnStyle, Size, palette, role};
 use daw_core::{
-    Command, MAX_BPM, MIN_BPM, PPQ, TelemetrySnapshot, TimeSignature, TransportState,
+    Command, MAX_BPM, MIN_BPM, TelemetrySnapshot, TempoMap, TimeSignature, TransportState,
     tick_to_musical_position,
 };
 use eframe::egui;
@@ -200,6 +200,7 @@ impl TransportBar {
         &mut self,
         ui: &mut egui::Ui,
         transport: &mut TransportState,
+        timing: &TempoMap,
         tracks: &[daw_core::Track],
         total_display_bars: u32,
         viewport: Option<(u64, u64)>,
@@ -399,7 +400,7 @@ impl TransportBar {
 
             // Position readout.
             let readout = if self.show_clock {
-                format_clock(self.playhead_tick, transport.bpm)
+                format_clock(self.playhead_tick, timing)
             } else {
                 tick_to_musical_position(self.playhead_tick, sig).to_string()
             };
@@ -445,12 +446,7 @@ impl TransportBar {
                             .fixed_decimals(1)
                             .suffix(" BPM"),
                     )
-                    .on_hover_text("Drag or click to type a tempo");
-                if bpm_resp.changed()
-                    && let Some(tx) = cmd_tx.as_deref_mut()
-                {
-                    tx.send(Command::SetBpm(transport.bpm));
-                }
+                    .on_hover_text("Drag or click to set the tempo at the start of the song");
                 if bpm_resp.dragged() {
                     out.gesture_active = true;
                 } else if bpm_resp.changed() {
@@ -470,9 +466,6 @@ impl TransportBar {
                     }
                     if let Some(bpm) = tap_tempo(&self.taps) {
                         transport.bpm = (bpm * 10.0).round() / 10.0;
-                        if let Some(tx) = cmd_tx.as_deref_mut() {
-                            tx.send(Command::SetBpm(transport.bpm));
-                        }
                         out.discrete_edited = true;
                     }
                 }
@@ -901,8 +894,8 @@ fn draw_master_meter(ui: &mut egui::Ui, peak_left: f32, peak_right: f32, clipped
 
 /// "2" for a bar line, "2.3" for beat 3 of bar 2 (`beat` is 0-based).
 /// Playhead as `mm:ss.mmm` at the project tempo.
-fn format_clock(tick: u64, bpm: f64) -> String {
-    let millis = (tick as f64 / PPQ as f64 * 60_000.0 / bpm.max(1.0)).round() as u64;
+fn format_clock(tick: u64, tempo: &TempoMap) -> String {
+    let millis = (tempo.tick_to_seconds(tick) * 1000.0).round() as u64;
     format!("{:02}:{:02}.{:03}", millis / 60_000, millis / 1000 % 60, millis % 1000)
 }
 
@@ -982,6 +975,7 @@ mod tests {
                     bar.ui(
                         ui,
                         &mut transport,
+                        &TempoMap::constant(daw_core::DEFAULT_BPM),
                         &[],
                         8,
                         None,
@@ -1048,12 +1042,12 @@ mod loop_field_tests {
 
     #[test]
     fn clock_readout_uses_the_tempo() {
-        let ppq = PPQ as u64;
-        assert_eq!(format_clock(0, 120.0), "00:00.000");
+        let ppq = u64::from(daw_core::PPQ);
+        assert_eq!(format_clock(0, &TempoMap::constant(120.0)), "00:00.000");
         // At 120 BPM a beat lasts half a second.
-        assert_eq!(format_clock(ppq / 4, 120.0), "00:00.125");
-        assert_eq!(format_clock(ppq * 130, 120.0), "01:05.000");
-        assert_eq!(format_clock(ppq * 3, 90.0), "00:02.000");
+        assert_eq!(format_clock(ppq / 4, &TempoMap::constant(120.0)), "00:00.125");
+        assert_eq!(format_clock(ppq * 130, &TempoMap::constant(120.0)), "01:05.000");
+        assert_eq!(format_clock(ppq * 3, &TempoMap::constant(90.0)), "00:02.000");
     }
 
     #[test]
