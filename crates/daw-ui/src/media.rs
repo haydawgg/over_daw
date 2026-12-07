@@ -98,12 +98,7 @@ impl MediaLoader {
 impl DawApp {
     pub(crate) fn sync_audio_clips_to_engine(&mut self) {
         self.audio_cache.retain_project_media(&self.project);
-        for clip in self
-            .project
-            .tracks
-            .iter()
-            .flat_map(daw_core::Track::media_clips)
-        {
+        for clip in self.project.tracks.iter().flat_map(|t| t.media_clips()) {
             let path = Path::new(&clip.file_path);
             if self.audio_cache.get_cached(path).is_none()
                 && self.audio_cache.cached_failure(path).is_none()
@@ -118,7 +113,7 @@ impl DawApp {
             .project
             .tracks
             .iter()
-            .flat_map(daw_core::Track::playback_audio_clips)
+            .flat_map(|t| t.playback_audio_clips())
         {
             if !self.media_loader.pending_tempo.contains(&clip.id)
                 && let Some(render) = self.audio_cache.pending_tempo_render(clip, &tempo)
@@ -272,8 +267,17 @@ impl DawApp {
                             self.gesture_in_progress = false;
                         }
                         let before = self.project.clone();
-                        for clip in
-                            self.project.tracks.iter_mut().flat_map(|track| {
+                        for clip in self
+                            .project
+                            .tracks
+                            .iter_mut()
+                            .filter(|track| {
+                                track
+                                    .media_clips()
+                                    .any(|clip| Path::new(&clip.file_path) == previous)
+                            })
+                            .flat_map(|track| {
+                                let track = &mut **track;
                                 track.audio_clips.iter_mut().chain(&mut track.frozen)
                             })
                         {
@@ -301,6 +305,6 @@ fn references(project: &Project, path: &Path) -> bool {
     project
         .tracks
         .iter()
-        .flat_map(daw_core::Track::media_clips)
+        .flat_map(|t| t.media_clips())
         .any(|clip| Path::new(&clip.file_path) == path)
 }

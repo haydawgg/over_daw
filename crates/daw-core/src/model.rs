@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::command::{NoteEvent, NoteEventKind, ParamAutomation, SequenceData, TrackAutomation};
 use crate::midi::ImportedMidi;
+use crate::shared::Shared;
 use crate::tempo::{TempoMap, TempoPoint, normalize_tempo_points};
 use crate::time::{DEFAULT_BPM, LoopRegion, PPQ, TimeSignature, clamp_bpm};
 
@@ -833,7 +834,8 @@ pub struct Project {
     /// Step changes after the base tempo at tick zero.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tempo_points: Vec<TempoPoint>,
-    pub tracks: Vec<Track>,
+    /// Shared copy-on-write, so project snapshots only copy the tracks that change.
+    pub tracks: Vec<Shared<Track>>,
     #[serde(default = "default_next_id")]
     pub next_id: u64,
     #[serde(default = "default_master_volume")]
@@ -881,6 +883,10 @@ impl Project {
             return;
         }
         for track in &mut self.tracks {
+            if track.audio_clips.is_empty() && track.frozen.is_none() {
+                continue;
+            }
+            let track = &mut **track;
             for clip in track.audio_clips.iter_mut().chain(&mut track.frozen) {
                 clip.retime(before, &after, clip.start_tick);
             }
@@ -964,7 +970,7 @@ impl Project {
     pub fn sanitized(mut self) -> Self {
         self.tracks.truncate(MAX_TRACKS);
         if self.tracks.is_empty() {
-            self.tracks.push(Track {
+            self.tracks.push(Shared::new(Track {
                 id: 1,
                 name: "Track 1".to_owned(),
                 volume: 0.8,
@@ -987,7 +993,7 @@ impl Project {
                 volume_automation: AutomationLane::default(),
                 pan_automation: AutomationLane::default(),
                 param_automation: Vec::new(),
-            });
+            }));
         }
         // Older projects have no stored colors: hand out palette slots in track order.
         for i in 0..self.tracks.len() {
@@ -1042,6 +1048,7 @@ impl Project {
         let mut seen_ids = HashSet::new();
 
         for track in &mut self.tracks {
+            let track = &mut **track;
             repair_unique_id(&mut track.id, &mut seen_ids, &mut next_fresh);
             track.volume = if track.volume.is_finite() {
                 track.volume.clamp(0.0, 1.5)
@@ -1343,7 +1350,7 @@ impl Project {
                 time_signature: sig,
                 playhead_tick: 0,
             },
-            tracks: vec![track],
+            tracks: vec![track.into()],
             tempo_points: Vec::new(),
             next_id,
             master_volume: default_master_volume(),
@@ -1356,12 +1363,15 @@ impl Project {
     /// Looks up a track by ID.
     #[must_use]
     pub fn track(&self, track_id: u64) -> Option<&Track> {
-        self.tracks.iter().find(|t| t.id == track_id)
+        self.tracks.iter().find(|t| t.id == track_id).map(|t| &**t)
     }
 
     /// Looks up a mutable track by ID.
     pub fn track_mut(&mut self, track_id: u64) -> Option<&mut Track> {
-        self.tracks.iter_mut().find(|t| t.id == track_id)
+        self.tracks
+            .iter_mut()
+            .find(|t| t.id == track_id)
+            .map(|t| &mut **t)
     }
 
     /// Looks up a clip by `(track_id, clip_id)`.
@@ -1386,7 +1396,7 @@ impl Project {
         }
         let id = self.allocate_id();
         let color = self.next_track_color();
-        self.tracks.push(Track {
+        self.tracks.push(Shared::new(Track {
             id,
             name: name.into(),
             volume: 0.8,
@@ -1409,7 +1419,7 @@ impl Project {
             volume_automation: AutomationLane::default(),
             pan_automation: AutomationLane::default(),
             param_automation: Vec::new(),
-        });
+        }));
         Some(id)
     }
 
@@ -1501,7 +1511,7 @@ impl Project {
         if self.tracks[pos].is_return() && self.return_count() >= MAX_RETURNS {
             return None;
         }
-        let mut copy = self.tracks[pos].clone();
+        let mut copy = Track::clone(&self.tracks[pos]);
         copy.id = self.allocate_id();
         copy.name = format!("{} copy", copy.name);
         copy.armed = false;
@@ -1513,7 +1523,7 @@ impl Project {
             clip.id = self.allocate_id();
         }
         let id = copy.id;
-        self.tracks.insert(pos + 1, copy);
+        self.tracks.insert(pos + 1, copy.into());
         Some(id)
     }
 
@@ -1527,7 +1537,9 @@ impl Project {
         };
         self.tracks.remove(pos);
         for track in &mut self.tracks {
-            track.sends.retain(|send| send.return_id != track_id);
+            if track.sends.iter().any(|send| send.return_id == track_id) {
+                track.sends.retain(|send| send.return_id != track_id);
+            }
         }
         true
     }
@@ -2675,7 +2687,7 @@ mod tests {
         };
 
         let mut project = Project::demo_4bar();
-        project.tracks = vec![Track {
+        project.tracks = vec![Shared::new(Track {
             id: 42,
             name: "Track 42".to_owned(),
             volume: 1.0,
@@ -2698,7 +2710,7 @@ mod tests {
             volume_automation: AutomationLane::default(),
             pan_automation: AutomationLane::default(),
             param_automation: Vec::new(),
-        }];
+        })];
 
         let seq = project.compile_sequence();
         assert_eq!(seq.events.len(), 2);
@@ -3139,5 +3151,16 @@ mod tests {
         let loaded = Project::from_json(&value.to_string()).unwrap();
         assert!(!loaded.tracks[0].armed);
         assert!(loaded.tracks[0].monitor_input);
+    }
+
+    #[test]
+    fn project_copies_share_every_track_they_do_not_change() {
+        let mut project = Project::demo_4bar();
+        let second = project.add_track("Second").unwrap();
+        let snapshot = project.clone();
+        project.track_mut(second).unwrap().volume = 0.25;
+        assert!(Shared::ptr_eq(&project.tracks[0], &snapshot.tracks[0]));
+        assert!(!Shared::ptr_eq(&project.tracks[1], &snapshot.tracks[1]));
+        assert!((snapshot.tracks[1].volume - 0.8).abs() < f32::EPSILON);
     }
 }

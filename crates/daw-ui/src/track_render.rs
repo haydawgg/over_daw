@@ -291,7 +291,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut app = DawApp::new();
         app.project = Project::demo_4bar();
-        let source = app.project.tracks[0].clone();
+        let source = daw_core::Track::clone(&app.project.tracks[0]);
         let config = ExportConfig {
             sample_rate: 8_000,
             format: WavFormat::Float32,

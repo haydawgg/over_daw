@@ -11,6 +11,7 @@ pub mod history;
 mod intervals;
 pub mod midi;
 pub mod model;
+mod shared;
 pub mod tempo;
 pub mod time;
 
@@ -31,6 +32,7 @@ pub use model::{
     MasterReverbParams, MidiNote, ParamLane, Project, SynthPatch, TRACK_COLOR_COUNT, Track,
     TrackKind, TrackSend, TransportState, Waveform, automation_curve, automation_value,
 };
+pub use shared::Shared;
 pub use tempo::{TempoMap, TempoPoint, normalize_tempo_points};
 pub use time::{
     DEFAULT_BPM, GridDivision, LoopRegion, MAX_BPM, MIN_BPM, MusicalPosition, PPQ, SegmentStep,

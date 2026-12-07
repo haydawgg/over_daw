@@ -277,6 +277,7 @@ impl DawApp {
         let mut saved = self.project.clone();
         if let Some(folder) = path.parent().and_then(|dir| std::path::absolute(dir).ok()) {
             for track in &mut saved.tracks {
+                let track = &mut **track;
                 for reference in track
                     .audio_clips
                     .iter_mut()
@@ -987,7 +988,7 @@ impl DawApp {
             .project
             .tracks
             .iter()
-            .flat_map(daw_core::Track::media_clips)
+            .flat_map(|t| t.media_clips())
             .map(|clip| PathBuf::from(&clip.file_path))
             .filter(|path| self.audio_cache.cached_failure(path).is_some())
             .collect::<Vec<_>>();
@@ -1105,6 +1106,7 @@ fn resolve_project_paths(project: &mut Project, path: &Path) {
         }
     };
     for track in &mut project.tracks {
+        let track = &mut **track;
         for clip in track.audio_clips.iter_mut().chain(&mut track.frozen) {
             resolve(&mut clip.file_path);
         }

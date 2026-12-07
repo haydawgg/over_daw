@@ -588,6 +588,7 @@ impl DawApp {
             .tracks
             .first_mut()
             .filter(|track| !track.is_frozen())
+            .map(|track| &mut **track)
     }
 
     fn sync_selection_bounds(&mut self) {
@@ -1206,20 +1207,21 @@ impl DawApp {
     }
 
     fn snapshot_clap_states_into_project(&mut self) {
-        for track in self
-            .project
-            .tracks
-            .iter_mut()
-            .filter(|track| !track.is_frozen())
-        {
+        // Read every slot first and write back only the blobs that changed, so tracks
+        // still shared with undo snapshots are not copied for nothing.
+        let mut changes = Vec::new();
+        for (track_index, track) in self.project.tracks.iter().enumerate() {
+            if track.is_frozen() {
+                continue;
+            }
             let effects = track
                 .clap_effects
-                .iter_mut()
+                .iter()
                 .enumerate()
                 .map(|(index, cfg)| (ClapPluginRole::Effect(index as u8), cfg));
             for (role, cfg) in track
                 .clap_instrument
-                .as_mut()
+                .as_ref()
                 .map(|cfg| (ClapPluginRole::Instrument, cfg))
                 .into_iter()
                 .chain(effects)
@@ -1232,9 +1234,19 @@ impl DawApp {
                     && let Ok(blob) = loaded.save_state()
                     && cfg.state_blob.as_ref() != blob.as_slice()
                 {
-                    cfg.state_blob = blob.into();
-                    rec.config.state_blob = cfg.state_blob.clone();
+                    rec.config.state_blob = blob.into();
+                    changes.push((track_index, role, rec.config.state_blob.clone()));
                 }
+            }
+        }
+        for (track_index, role, blob) in changes {
+            let track = &mut self.project.tracks[track_index];
+            let cfg = match role {
+                ClapPluginRole::Instrument => track.clap_instrument.as_mut(),
+                ClapPluginRole::Effect(index) => track.clap_effects.get_mut(usize::from(index)),
+            };
+            if let Some(cfg) = cfg {
+                cfg.state_blob = blob;
             }
         }
     }
@@ -3346,7 +3358,7 @@ fn project_total_bars(project: &Project) -> u32 {
     let max_audio_end = project
         .tracks
         .iter()
-        .flat_map(Track::playback_audio_clips)
+        .flat_map(|t| t.playback_audio_clips())
         .map(|c| c.start_tick.saturating_add(c.length_ticks))
         .max()
         .unwrap_or(0);
