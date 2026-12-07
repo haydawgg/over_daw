@@ -21,6 +21,7 @@ mod plugin_worker;
 mod project_files;
 mod recording;
 mod status_bar;
+mod tempo_lane;
 mod theme;
 mod timeline;
 mod track_inspector;
@@ -35,7 +36,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use daw_core::{
-    ClapPluginConfig, Command, Garbage, PPQ, Project, SharedTelemetry,
+    ClapPluginConfig, Command, Garbage, Project, SharedTelemetry,
     TelemetrySnapshot, Track, UndoHistory, monotonic_ns, tick_to_musical_position,
 };
 use daw_engine::{
@@ -462,6 +463,15 @@ impl DawApp {
                 self.count_in_bars = 0;
                 self.start_recording(0.0);
             }
+            Scenario::Tempo => {
+                let bar = self.project.transport.time_signature.ticks_per_bar();
+                self.project.tempo_points = vec![
+                    daw_core::TempoPoint { tick: 2 * bar, bpm: 90.0 },
+                    daw_core::TempoPoint { tick: 4 * bar, bpm: 140.0 },
+                ];
+                self.timeline.tempo_lane.visible = true;
+                self.sync_project_to_engine(false, None);
+            }
             Scenario::Empty | Scenario::Demo => {}
         }
     }
@@ -659,6 +669,10 @@ impl DawApp {
         }
     }
 
+    fn sync_tempo_to_engine(&mut self) {
+        self.send_command(Command::SwapTempoMap(self.project.tempo_map()));
+    }
+
     fn sync_sequence_to_engine(&mut self) {
         let seq = daw_core::PreparedSequence::new(self.project.compile_sequence());
         self.send_command(Command::SwapPreparedSequence(seq));
@@ -763,7 +777,7 @@ impl DawApp {
             self.send_command(cmd);
         }
 
-        self.send_command(Command::SetBpm(self.project.transport.bpm));
+        self.sync_tempo_to_engine();
         self.send_command(Command::SetTimeSignature(
             self.project.transport.time_signature,
         ));
@@ -2073,10 +2087,11 @@ impl eframe::App for DawApp {
                 self.transport
                     .marker_ticks
                     .extend(self.project.markers.iter().map(|m| m.tick));
-                let previous_bpm = self.project.transport.bpm;
+                let previous_tempo = self.project.tempo_map();
                 let transport_out = self.transport.ui(
                     ui,
                     &mut self.project.transport,
+                    &previous_tempo,
                     &self.project.tracks,
                     total_display_bars,
                     self.timeline.viewport_ticks,
@@ -2098,14 +2113,9 @@ impl eframe::App for DawApp {
                     },
                     cmd_tx,
                 );
-                if previous_bpm != self.project.transport.bpm {
-                    let ratio = self.project.transport.bpm / previous_bpm;
-                    for clip in self.project.tracks.iter_mut().flat_map(|t| &mut t.audio_clips) {
-                        clip.length_ticks = ((clip.length_ticks as f64 * ratio).round() as u64).max(1);
-                        clip.fade_in_ticks = (clip.fade_in_ticks as f64 * ratio).round() as u64;
-                        clip.fade_out_ticks = (clip.fade_out_ticks as f64 * ratio).round() as u64;
-                        clip.clamp_fades();
-                    }
+                if previous_tempo.base_bpm() != self.project.transport.bpm {
+                    self.project.retime_audio_for_tempo(&previous_tempo);
+                    self.sync_tempo_to_engine();
                     self.sync_audio_clips_to_engine();
                 }
                 if transport_out.open_audio_settings {
@@ -2247,7 +2257,9 @@ impl eframe::App for DawApp {
             let rows = self.project.tracks.len().clamp(1, 8) as f32;
             let min_editor = if compact { 136.0 } else { 240.0 };
             let max_timeline_h = (avail_h - min_editor).max(92.0);
-            let fit_h = 112.0 + rows * self.timeline.row_height();
+            let fit_h = 112.0 + rows * self.timeline.row_height()
+                + if self.timeline.tempo_lane.visible { tempo_lane::HEIGHT } else { 0.0 }
+                + if self.project.tempo_points.is_empty() { 0.0 } else { 12.0 };
             let timeline_h = self
                 .arrange_height
                 .unwrap_or(if compact { fit_h.min(180.0) } else { fit_h })
@@ -2289,7 +2301,10 @@ impl eframe::App for DawApp {
                         rec_preview,
                     );
                     timeline_dirty = t_out.sequence_dirty;
-                    audio_clips_dirty = t_out.audio_clips_dirty;
+                    audio_clips_dirty = t_out.audio_clips_dirty || t_out.tempo_changed;
+                    if t_out.tempo_changed {
+                        self.sync_tempo_to_engine();
+                    }
                     open_audio_modal = t_out.open_audio_import_modal;
                     timeline_seek = t_out.seek_tick;
                     timeline_cmds = t_out.commands;
@@ -2414,7 +2429,7 @@ impl eframe::App for DawApp {
                         (self.selected_track_id, self.selected_clip)
                     {
                         let sig = self.project.transport.time_signature;
-                        let bpm = self.project.transport.bpm;
+                        let tempo = self.project.tempo_map();
                         let mut retry_load_path: Option<PathBuf> = None;
                         let mut delete_audio_clip = false;
 
@@ -2520,7 +2535,7 @@ impl eframe::App for DawApp {
                             if let Some(buf) = self.audio_cache.get_cached(Path::new(&file_path)) {
                                 let full_secs = buf.duration_secs().max(1e-6);
                                 let clip_secs =
-                                    (length_ticks as f64 / f64::from(PPQ)) * (60.0 / bpm.max(1.0));
+                                    tempo.tick_to_seconds(start_tick.saturating_add(length_ticks)) - tempo.tick_to_seconds(start_tick);
                                 let start_frac = (offset_secs / full_secs).clamp(0.0, 1.0);
                                 let span_frac = (clip_secs / full_secs).max(0.0);
                                 draw_waveform_peaks(
@@ -2958,6 +2973,7 @@ fn projects_differ_ignoring_runtime(a: &Project, b: &Project) -> bool {
         || a.master_delay != b.master_delay
         || a.markers != b.markers
         || a.transport.bpm != b.transport.bpm
+        || a.tempo_points != b.tempo_points
         || a.transport.loop_region != b.transport.loop_region
         || a.transport.time_signature != b.transport.time_signature
 }
@@ -2990,7 +3006,8 @@ fn project_total_bars(project: &Project) -> u32 {
         .unwrap_or(0);
     let max_tick = max_midi_end
         .max(max_audio_end)
-        .max(project.transport.loop_region.end_tick);
+        .max(project.transport.loop_region.end_tick)
+        .max(project.tempo_points.last().map_or(0, |point| point.tick));
     (max_tick.div_ceil(bar_ticks) as u32).max(4)
 }
 

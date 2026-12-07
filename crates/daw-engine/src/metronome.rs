@@ -5,7 +5,7 @@
 
 use core::f32::consts::TAU;
 
-use daw_core::{TimeSignature, sample_to_tick_floor, tick_to_sample};
+use daw_core::{TimeSignature, tick_to_sample};
 
 use crate::sequencer::AudioRenderContext;
 
@@ -127,7 +127,7 @@ impl Metronome {
     pub fn render(
         &mut self,
         frames: usize,
-        ctx: Option<AudioRenderContext>,
+        ctx: Option<AudioRenderContext<'_>>,
         signature: TimeSignature,
     ) {
         let frames = frames.min(self.buf.len().saturating_sub(self.cursor));
@@ -175,11 +175,7 @@ impl Metronome {
                 self.trigger(beat_index.is_multiple_of(per_bar));
                 let following = beat_index + 1;
                 next_click = Some((
-                    tick_to_sample(
-                        following * signature.ticks_per_beat().max(1),
-                        ctx.bpm,
-                        ctx.sample_rate,
-                    ),
+                    ctx.tick_to_sample(following * signature.ticks_per_beat().max(1)),
                     following,
                     ctx,
                 ));
@@ -205,15 +201,18 @@ impl Metronome {
     }
 
     fn first_beat_at_or_after(
-        ctx: AudioRenderContext,
+        ctx: AudioRenderContext<'_>,
         signature: TimeSignature,
-    ) -> (u64, u64, AudioRenderContext) {
+    ) -> (u64, u64, AudioRenderContext<'_>) {
         let tpb = signature.ticks_per_beat().max(1);
-        let mut beat = sample_to_tick_floor(ctx.start_sample, ctx.bpm, ctx.sample_rate) / tpb;
-        let mut sample = tick_to_sample(beat * tpb, ctx.bpm, ctx.sample_rate);
+        let mut beat = ctx
+            .tempo_map
+            .sample_to_tick_floor(ctx.start_sample, ctx.sample_rate)
+            / tpb;
+        let mut sample = ctx.tick_to_sample(beat * tpb);
         while sample < ctx.start_sample {
             beat += 1;
-            sample = tick_to_sample(beat * tpb, ctx.bpm, ctx.sample_rate);
+            sample = ctx.tick_to_sample(beat * tpb);
         }
         (sample, beat, ctx)
     }
@@ -245,6 +244,7 @@ impl Metronome {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use daw_core::{LoopRegion, TempoMap, TempoPoint};
 
     fn onsets(buf: &[f32]) -> Vec<usize> {
         // A click starts where the previous sample was silent and this one is non-zero,
@@ -288,14 +288,23 @@ mod tests {
     }
 
     #[test]
-    fn playback_clicks_land_on_beats_only_when_enabled() {
+    fn playback_clicks_follow_beats_after_a_tempo_change_when_enabled() {
         let sr = 48_000;
+        let map = TempoMap::new(
+            120.0,
+            &[TempoPoint {
+                tick: 480,
+                bpm: 60.0,
+            }],
+        );
         let ctx = AudioRenderContext {
-            start_sample: 12_000,
+            start_sample: 8_000,
             playing: true,
-            loop_start_sample: None,
-            loop_end_sample: None,
-            bpm: 120.0,
+            loop_region: LoopRegion {
+                enabled: false,
+                ..LoopRegion::default()
+            },
+            tempo_map: &map,
             sample_rate: sr,
         };
         let mut m = Metronome::new(sr, 8192, 0);
@@ -305,20 +314,20 @@ mod tests {
 
         m.set_params(true, 1.0);
         let mut rendered = Vec::new();
-        for block in 0..6 {
+        for block in 0..10 {
             m.begin_block(8000);
             m.render(
                 8000,
                 Some(AudioRenderContext {
-                    start_sample: 12_000 + block * 8000,
+                    start_sample: ctx.start_sample + block * 8000,
                     ..ctx
                 }),
                 TimeSignature::FOUR_FOUR,
             );
             rendered.extend_from_slice(&m.buf[..8000]);
         }
-        // Beat 1 at sample 24_000 -> offset 12_000; beat 2 at 48_000 -> offset 36_000.
-        assert_eq!(onsets(&rendered), vec![12_000, 36_000]);
+        // After the change at 12_000, beats land at song samples 36_000 and 84_000.
+        assert_eq!(onsets(&rendered), vec![28_000, 76_000]);
     }
 
     #[test]

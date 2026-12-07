@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use daw_core::{
-    Command, LiveMidiEvent, MidiNote, Project, TelemetrySnapshot, monotonic_ns, sample_to_tick,
+    Command, LiveMidiEvent, MidiNote, Project, TelemetrySnapshot, TempoMap, monotonic_ns,
 };
 use daw_engine::{TimedMidiEvent, clap_host::ClapTrackCommand};
 use eframe::egui;
@@ -62,11 +62,20 @@ impl DawApp {
 
     /// Returns `(track_id, monitor_input)` for live computer/on-screen keyboard input.
     pub(super) fn live_input_target(&self) -> Option<(u64, bool)> {
-        if let Some(track) = self.project.tracks.iter().find(|t| t.armed && !t.is_frozen()) {
+        if let Some(track) = self
+            .project
+            .tracks
+            .iter()
+            .find(|t| t.armed && !t.is_frozen())
+        {
             return Some((track.id, track.monitor_input));
         }
         let id = self.active_track_id()?;
-        let monitor = self.project.track(id).filter(|t| !t.is_frozen())?.monitor_input;
+        let monitor = self
+            .project
+            .track(id)
+            .filter(|t| !t.is_frozen())?
+            .monitor_input;
         Some((id, monitor))
     }
 
@@ -87,6 +96,7 @@ impl DawApp {
         let RecordPhase::CountIn {
             started_at,
             total_beats,
+            start_tick,
             ..
         } = &self.record_session.as_ref()?.phase
         else {
@@ -103,7 +113,7 @@ impl DawApp {
             let beat_secs = self.project.transport.time_signature.ticks_per_beat() as f64
                 / f64::from(daw_core::PPQ)
                 * 60.0
-                / self.project.transport.bpm.max(20.0);
+                / self.project.tempo_map().bpm_at_tick(*start_tick);
             let elapsed = ((ui_time - *started_at).max(0.0) / beat_secs).floor() as u32;
             total_beats.saturating_sub(elapsed).max(1)
         };
@@ -112,15 +122,18 @@ impl DawApp {
 
     /// 1.0 right on each count-in beat, fading to 0 before the next one.
     pub(super) fn count_in_flash(&self, ui_time: f64) -> f32 {
-        let Some(RecordPhase::CountIn { started_at, .. }) =
-            self.record_session.as_ref().map(|session| &session.phase)
+        let Some(RecordPhase::CountIn {
+            started_at,
+            start_tick,
+            ..
+        }) = self.record_session.as_ref().map(|session| &session.phase)
         else {
             return 0.0;
         };
         let beat_secs = self.project.transport.time_signature.ticks_per_beat() as f64
             / f64::from(daw_core::PPQ)
             * 60.0
-            / self.project.transport.bpm.max(20.0);
+            / self.project.tempo_map().bpm_at_tick(*start_tick);
         let phase = ((ui_time - started_at).max(0.0) / beat_secs).fract() as f32;
         (1.0 - phase).powi(3)
     }
@@ -131,7 +144,7 @@ impl DawApp {
     /// block, since the published position is the block being rendered, not the one heard.
     fn tick_at_ns(&self, at_ns: u64) -> u64 {
         self.latest_telemetry
-            .and_then(|t| heard_tick(&t, at_ns))
+            .and_then(|t| heard_tick(&t, at_ns, &self.project.tempo_map()))
             .unwrap_or(self.transport.playhead_tick)
     }
 
@@ -249,7 +262,11 @@ impl DawApp {
             );
             return;
         }
-        if self.project.track(track_id).is_some_and(daw_core::Track::is_frozen) {
+        if self
+            .project
+            .track(track_id)
+            .is_some_and(daw_core::Track::is_frozen)
+        {
             if let Some(track) = self.project.track_mut(track_id) {
                 track.armed = false;
             }
@@ -513,7 +530,7 @@ impl DawApp {
     /// start tick.
     fn capture_audio_input(&mut self) {
         let now_tick = self.tick_at_ns(monotonic_ns());
-        let bpm = self.project.transport.bpm;
+        let tempo = self.project.tempo_map();
         let Some(input) = &mut self.live_input else {
             self.input_level = 0.0;
             self.timeline.recording_peaks.clear();
@@ -536,11 +553,9 @@ impl DawApp {
             RecordPhase::Recording { start_tick, .. } => {
                 let mut fresh = Vec::new();
                 input.drain_into(&mut fresh);
-                let elapsed = daw_core::tick_to_sample(
-                    now_tick.saturating_sub(*start_tick),
-                    bpm,
-                    take.sample_rate,
-                );
+                let elapsed = tempo
+                    .tick_to_sample(now_tick, take.sample_rate)
+                    .saturating_sub(tempo.tick_to_sample(*start_tick, take.sample_rate));
                 let keep = (elapsed as usize * 2).min(fresh.len());
                 take.samples.extend_from_slice(&fresh[fresh.len() - keep..]);
                 take.started = true;
@@ -554,8 +569,7 @@ impl DawApp {
             let slice = &take.samples[start..start + RECORDING_PEAK_FRAMES * 2];
             peaks.push(slice.iter().fold(0.0_f32, |peak, s| peak.max(s.abs())));
         }
-        self.timeline.recording_peak_ticks = RECORDING_PEAK_FRAMES as f64
-            / daw_core::samples_per_tick(bpm, take.sample_rate).max(1e-9);
+        self.timeline.recording_sample_rate = take.sample_rate;
     }
 
     /// Writes the take to a WAV file and places it as an audio clip at `start_tick`.
@@ -624,8 +638,14 @@ impl DawApp {
             return false;
         }
         let decoded = daw_engine::recording_to_decoded(sample_rate, &samples);
-        let length_ticks =
-            daw_core::sample_to_tick(frames as u64, self.project.transport.bpm, sample_rate).max(1);
+        let tempo = self.project.tempo_map();
+        let end_sample = tempo
+            .tick_to_sample(start_tick, sample_rate)
+            .saturating_add(frames as u64);
+        let length_ticks = tempo
+            .sample_to_tick(end_sample, sample_rate)
+            .saturating_sub(start_tick)
+            .max(1);
         let Some(clip_id) = self.project.add_audio_clip(
             track_id,
             format!("{track_name} Take"),
@@ -635,6 +655,9 @@ impl DawApp {
         ) else {
             return false;
         };
+        if let Some(clip) = self.project.audio_clip_mut(track_id, clip_id) {
+            clip.duration_secs = Some(frames as f64 / f64::from(sample_rate));
+        }
         self.audio_cache.insert(path, decoded);
         self.sync_audio_clips_to_engine();
         self.selected_track_id = Some(track_id);
@@ -768,7 +791,10 @@ impl DawApp {
 /// one disarms the rest: what is lit red is exactly what records.
 pub(crate) fn set_track_armed(project: &mut Project, track_id: u64, armed: bool) {
     // Return tracks have no input to record.
-    let armed = armed && project.track(track_id).is_some_and(daw_core::Track::accepts_clips);
+    let armed = armed
+        && project
+            .track(track_id)
+            .is_some_and(daw_core::Track::accepts_clips);
     for track in &mut project.tracks {
         if track.id == track_id {
             track.armed = armed;
@@ -804,7 +830,7 @@ fn apply_record_offset(samples: &mut Vec<f32>, offset_ms: f32, sample_rate: u32)
 }
 
 /// Frames per peak in the live recording waveform.
-const RECORDING_PEAK_FRAMES: usize = 512;
+pub(crate) const RECORDING_PEAK_FRAMES: usize = 512;
 
 /// Where new takes are written: beside the saved project, else in the data directory.
 pub(super) fn recordings_dir(project_path: Option<&std::path::Path>) -> std::path::PathBuf {
@@ -824,14 +850,14 @@ pub(super) fn recordings_dir(project_path: Option<&std::path::Path>) -> std::pat
 
 /// Maps a [`monotonic_ns`] timestamp to the song tick heard at that moment, or `None`
 /// when the transport isn't playing.
-fn heard_tick(t: &TelemetrySnapshot, at_ns: u64) -> Option<u64> {
+fn heard_tick(t: &TelemetrySnapshot, at_ns: u64, tempo: &TempoMap) -> Option<u64> {
     if !t.playing || t.published_at_ns == 0 {
         return None;
     }
     let rate = f64::from(t.sample_rate.max(1));
     let elapsed_secs = (at_ns as f64 - t.published_at_ns as f64) / 1e9;
     let heard = t.playhead_sample as f64 + elapsed_secs * rate - f64::from(t.block_frames);
-    Some(sample_to_tick(heard.max(0.0) as u64, t.bpm, t.sample_rate))
+    Some(tempo.sample_to_tick(heard.max(0.0) as u64, t.sample_rate))
 }
 
 #[cfg(test)]
@@ -869,12 +895,13 @@ mod tests {
         t.published_at_ns = 1_000_000_000;
         t.block_frames = 480;
         // 0.25 s after publishing = +12_000 frames; minus the 480-frame block being rendered.
-        let tick = heard_tick(&t, 1_250_000_000).unwrap();
-        let expected = sample_to_tick(96_000 + 12_000 - 480, 120.0, 48_000);
+        let tempo = TempoMap::constant(t.bpm);
+        let tick = heard_tick(&t, 1_250_000_000, &tempo).unwrap();
+        let expected = daw_core::sample_to_tick(96_000 + 12_000 - 480, 120.0, 48_000);
         assert_eq!(tick, expected);
         // Events stamped before the publish (common: MIDI arrives mid-frame) still map backwards.
-        assert!(heard_tick(&t, 990_000_000).unwrap() < tick);
+        assert!(heard_tick(&t, 990_000_000, &tempo).unwrap() < tick);
         t.playing = false;
-        assert_eq!(heard_tick(&t, 1_250_000_000), None);
+        assert_eq!(heard_tick(&t, 1_250_000_000, &tempo), None);
     }
 }

@@ -28,6 +28,8 @@ pub(crate) enum Scenario {
     Recording,
     /// A two-second take recorded and stopped, so the new audio clip shows.
     Recorded,
+    /// The demo with tempo changes and the tempo lane open.
+    Tempo,
 }
 
 pub(crate) struct Capture {
@@ -48,6 +50,7 @@ impl Capture {
             Ok("panels") => Scenario::Panels,
             Ok("recording") => Scenario::Recording,
             Ok("recorded") => Scenario::Recorded,
+            Ok("tempo") => Scenario::Tempo,
             _ => Scenario::Demo,
         };
         Some(Self {
