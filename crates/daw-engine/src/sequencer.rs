@@ -179,10 +179,6 @@ impl Sequencer {
         old
     }
 
-    pub(crate) const fn tempo_map(&self) -> &TempoMap {
-        &self.tempo_map
-    }
-
     /// Returns the active tempo in BPM.
     #[must_use]
     pub fn bpm(&self) -> f64 {
@@ -339,6 +335,31 @@ impl Sequencer {
     #[must_use]
     pub fn automation(&self) -> &[daw_core::TrackAutomation] {
         &self.sequence.automation
+    }
+
+    /// Tick of the audio that entered the mix `delay` samples before the playhead, i.e.
+    /// what a stage behind `delay` samples of plug-in latency is processing now. While
+    /// looping it wraps back to the end of the loop instead of stopping at the loop start.
+    #[must_use]
+    pub fn tick_delayed_by(&self, delay: u64) -> u64 {
+        let mut sample = self.playhead_sample.saturating_sub(delay);
+        if self.playing
+            && self.loop_region.enabled
+            && delay > 0
+            && let (start, end) = (
+                self.tempo_map
+                    .tick_to_sample(self.loop_region.start_tick, self.sample_rate),
+                self.tempo_map
+                    .tick_to_sample(self.loop_region.end_tick, self.sample_rate),
+            )
+            && end > start
+            && (start..end).contains(&self.playhead_sample)
+            && self.playhead_sample.saturating_sub(start) < delay
+        {
+            let behind = (delay - (self.playhead_sample - start)) % (end - start);
+            sample = end - behind;
+        }
+        self.tempo_map.sample_to_tick(sample, self.sample_rate)
     }
 
     /// Returns the nearest playhead tick.
@@ -689,6 +710,26 @@ mod tests {
             ],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn delayed_ticks_wrap_to_the_loop_end_just_after_the_loop_restarts() {
+        // 120 BPM at 9 600 Hz with 960 PPQ: one tick is 5 samples. Loop ticks 480..1 440.
+        let loop_region = LoopRegion {
+            enabled: true,
+            start_tick: 480,
+            end_tick: 1_440,
+        };
+        let mut sequencer = Sequencer::new(9_600, single_note(500, 520), loop_region);
+        let mut sink = RecordingSink::default();
+        sequencer.seek_tick(490, 1, &mut sink);
+        sequencer.set_playing(true, &mut sink);
+        assert_eq!(sequencer.tick_delayed_by(0), 490);
+        // 10 ticks after the loop start; 60 ticks of latency reach 50 back from the end.
+        assert_eq!(sequencer.tick_delayed_by(300), 1_390);
+        assert_eq!(sequencer.tick_delayed_by(50), 480);
+        sequencer.set_playing(false, &mut sink);
+        assert_eq!(sequencer.tick_delayed_by(300), 430, "stopped: no wrap");
     }
 
     #[test]

@@ -1846,6 +1846,21 @@ impl ClapPluginRack {
         self.slots.iter().find(|s| s.track_id == track_id)
     }
 
+    /// Latency in front of insert effect `index` on `track_id`: the instrument plus every
+    /// earlier insert.
+    pub(crate) fn effect_input_latency(&self, track_id: u64, index: usize) -> usize {
+        self.find_slot(track_id).map_or(0, |slot| {
+            slot.instrument.as_ref().map_or(0, |node| node.latency())
+                + slot
+                    .effects
+                    .iter()
+                    .take(index)
+                    .flatten()
+                    .map(|node| node.latency())
+                    .sum::<usize>()
+        })
+    }
+
     pub(crate) fn track_latencies(&self, track_id: u64) -> (usize, usize) {
         self.find_slot(track_id).map_or((0, 0), |slot| {
             (
