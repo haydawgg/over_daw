@@ -2945,7 +2945,12 @@ fn frame_may_edit(ctx: &egui::Context, gesture_in_progress: bool) -> bool {
         let hover_only = input.events.iter().all(|event| {
             matches!(
                 event,
-                egui::Event::PointerMoved(_) | egui::Event::MouseMoved(_) | egui::Event::PointerGone
+                egui::Event::PointerMoved(_)
+                    | egui::Event::MouseMoved(_)
+                    | egui::Event::PointerGone
+                    // Scrolling and zooming move the view, never the project.
+                    | egui::Event::MouseWheel { .. }
+                    | egui::Event::Zoom(_)
             )
         });
         !hover_only
@@ -3272,6 +3277,19 @@ mod tests {
         };
         assert!(!run(vec![], false), "idle repaint (e.g. playback)");
         assert!(!run(vec![egui::Event::PointerMoved(pos)], false), "hover");
+        assert!(
+            !run(
+                vec![egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: egui::vec2(0.0, 1.0),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                false
+            ),
+            "scroll"
+        );
         assert!(run(vec![button(true)], false), "press");
         // Held but not yet a gesture: a drag may start this frame.
         assert!(run(vec![egui::Event::PointerMoved(egui::pos2(20.0, 10.0))], false));
