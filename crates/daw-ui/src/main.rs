@@ -3017,16 +3017,36 @@ fn commit_frame_undo(
 }
 
 fn projects_differ_ignoring_runtime(a: &Project, b: &Project) -> bool {
-    a.name != b.name
-        || a.tracks != b.tracks
-        || a.next_id != b.next_id
-        || a.master_volume != b.master_volume
-        || a.master_delay != b.master_delay
-        || a.markers != b.markers
-        || a.transport.bpm != b.transport.bpm
-        || a.tempo_points != b.tempo_points
-        || a.transport.loop_region != b.transport.loop_region
-        || a.transport.time_signature != b.transport.time_signature
+    // Destructured so a new persistent field fails to compile until it is listed here.
+    let Project {
+        name,
+        transport,
+        tempo_points,
+        tracks,
+        next_id,
+        master_volume,
+        master_delay,
+        master_reverb,
+        markers,
+    } = a;
+    let daw_core::TransportState {
+        playing: _,
+        bpm,
+        loop_region,
+        time_signature,
+        playhead_tick: _,
+    } = transport;
+    *name != b.name
+        || *tracks != b.tracks
+        || *next_id != b.next_id
+        || *master_volume != b.master_volume
+        || *master_delay != b.master_delay
+        || *master_reverb != b.master_reverb
+        || *markers != b.markers
+        || *bpm != b.transport.bpm
+        || *tempo_points != b.tempo_points
+        || *loop_region != b.transport.loop_region
+        || *time_signature != b.transport.time_signature
 }
 
 fn first_selected_clip(project: &Project, track_id: Option<u64>) -> Option<SelectedClip> {
@@ -3205,6 +3225,17 @@ mod tests {
         assert!(!run(vec![egui::Event::PointerMoved(egui::pos2(30.0, 10.0))], true));
         assert!(run(vec![button(false)], true), "release ends the gesture");
         assert!(run(vec![egui::Event::Text("a".to_owned())], false), "typing");
+    }
+
+    #[test]
+    fn master_reverb_edits_count_as_project_changes() {
+        let a = Project::demo_4bar();
+        let mut b = a.clone();
+        b.transport.playing = !b.transport.playing;
+        b.transport.playhead_tick += 480;
+        assert!(!projects_differ_ignoring_runtime(&a, &b), "runtime-only fields");
+        b.master_reverb.enabled = !b.master_reverb.enabled;
+        assert!(projects_differ_ignoring_runtime(&a, &b));
     }
 
     #[test]

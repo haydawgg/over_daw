@@ -29,7 +29,7 @@ impl CompensationDelay {
     }
 
     pub(crate) fn process(&mut self, delay: usize, l: &mut [f32], r: &mut [f32]) {
-        debug_assert!(delay <= self.buffer.len());
+        let delay = delay.min(self.buffer.len());
         if delay != self.frames {
             self.frames = delay;
             self.reset();

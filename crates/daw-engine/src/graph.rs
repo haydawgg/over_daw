@@ -43,6 +43,11 @@ pub struct EngineChannels {
     pub monitor_garbage_rx: Consumer<Box<MonitorFeed>>,
 }
 
+/// Longest plug-in chain (instrument plus inserts, or a return's inserts) the mixer
+/// compensates for. Each plug-in may report up to [`MAX_PLUGIN_LATENCY`]; longer chains are
+/// clamped so the preallocated delay lines can never overrun.
+pub(crate) const MAX_CHAIN_LATENCY: usize = MAX_PLUGIN_LATENCY * 2;
+
 struct TrackChannel {
     in_use: bool,
     track_id: u64,
@@ -99,8 +104,8 @@ impl TrackChannel {
             synth: Synth::new(sample_rate),
             filter: StereoSvfFilter::new(sample_rate),
             dry_compensation: CompensationDelay::new(MAX_PLUGIN_LATENCY),
-            track_compensation: CompensationDelay::new(MAX_PLUGIN_LATENCY * 2),
-            return_alignment: CompensationDelay::new(MAX_PLUGIN_LATENCY * 2),
+            track_compensation: CompensationDelay::new(MAX_CHAIN_LATENCY),
+            return_alignment: CompensationDelay::new(MAX_CHAIN_LATENCY),
             volume: 0.8,
             pan: 0.0,
             auto_volume: None,
@@ -228,7 +233,7 @@ impl TrackMixer {
             scratch_r: vec![0.0; MAX_BLOCK_FRAMES],
             gain_smooth_coeff: compute_gain_smooth_coeff(sample_rate),
             signature: TimeSignature::FOUR_FOUR,
-            metronome: Metronome::new(sample_rate, MAX_BLOCK_FRAMES, MAX_PLUGIN_LATENCY * 2),
+            metronome: Metronome::new(sample_rate, MAX_BLOCK_FRAMES, MAX_CHAIN_LATENCY * 2),
             param_sent: vec![(u64::MAX, 0, 0, f64::NAN); MAX_TRACKS * daw_core::MAX_PARAM_LANES],
             monitor: None,
             monitor_track: 0,
@@ -248,7 +253,9 @@ impl TrackMixer {
                 tracks = tracks.max(instrument + effects);
             }
         }
-        (tracks, returns)
+        // A chain longer than the compensation buffers is clamped: it plays slightly early
+        // instead of overrunning a buffer on the audio thread.
+        (tracks.min(MAX_CHAIN_LATENCY), returns.min(MAX_CHAIN_LATENCY))
     }
 
     /// Total plug-in latency of the mix (see [`Self::latencies`]).
@@ -978,7 +985,7 @@ impl AudioEngine {
                 &mut self.scratch_right,
                 chunk_frames,
             );
-            let latency = self.mixer.total_latency().min(MAX_PLUGIN_LATENCY * 2);
+            let latency = self.mixer.total_latency();
             self.mixer.metronome.mix_into(
                 &mut self.scratch_left,
                 &mut self.scratch_right,
@@ -2863,6 +2870,49 @@ mod tests {
             .map(|(index, _)| index)
             .collect();
         assert_eq!(nonzero, vec![256 + 37], "dry and wet arrive on the same frame");
+        drop(engine);
+        drop(loaded);
+    }
+
+    #[test]
+    fn effect_chain_longer_than_the_compensation_buffers_is_clamped() {
+        use crate::clap_host::LoadedClapPlugin;
+
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        project.add_track("Plain").unwrap();
+        let entry = crate::clap_host::tests::load_long_latency_entry();
+        let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+        let mut loaded = Vec::new();
+        for slot in 0..crate::clap_host::MAX_TRACK_EFFECTS as u8 {
+            let (plugin, node) = LoadedClapPlugin::load_from_entry(
+                &entry,
+                "/virtual/long-latency.clap",
+                "org.overdaw.test.latency",
+                "Long Delay",
+                ClapPluginRole::Effect(slot),
+                48_000,
+                MAX_BLOCK_FRAMES,
+                None,
+            )
+            .unwrap();
+            loaded.push(plugin);
+            channels
+                .clap_cmd_tx
+                .push(ClapTrackCommand::SetNode {
+                    track_id: track,
+                    role: ClapPluginRole::Effect(slot),
+                    node: Some(node),
+                })
+                .unwrap();
+        }
+        channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+        let mut output = vec![0.0; 1024];
+        for block in output.chunks_mut(256) {
+            engine.render_interleaved_f32(block, 2);
+        }
+        // 4 x 60 000 frames is past what the delay lines hold; it is clamped, not overrun.
+        assert_eq!(engine.output_latency_frames(), MAX_CHAIN_LATENCY);
         drop(engine);
         drop(loaded);
     }
