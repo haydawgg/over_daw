@@ -6,6 +6,7 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     process::Command,
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 
@@ -31,7 +32,13 @@ enum RenderResult {
 /// How long a plug-in bundle may take to be scanned before it counts as hung.
 const SCAN_TIMEOUT: Duration = Duration::from_secs(15);
 
-fn child(mode: &str, input: &Path, output: &Path, timeout: Option<Duration>) -> io::Result<()> {
+fn child(
+    mode: &str,
+    input: &Path,
+    output: &Path,
+    timeout: Option<Duration>,
+    cancel: Option<&AtomicBool>,
+) -> io::Result<()> {
     let mut command = Command::new(std::env::current_exe()?);
     #[cfg(windows)]
     {
@@ -43,6 +50,14 @@ fn child(mode: &str, input: &Path, output: &Path, timeout: Option<Duration>) -> 
     let status = loop {
         if let Some(status) = process.try_wait()? {
             break status;
+        }
+        if cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed)) {
+            let _ = process.kill();
+            let _ = process.wait();
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Export cancelled",
+            ));
         }
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             let _ = process.kill();
@@ -119,16 +134,20 @@ pub fn export(
     config: ExportConfig,
     overwrite: bool,
     allow_missing_media: bool,
+    cancel: &AtomicBool,
 ) -> Result<ExportSummary, ExportError> {
-    run_render(Render {
-        project,
-        path,
-        origin,
-        config,
-        overwrite,
-        allow_missing_media,
-        track_id: None,
-    })
+    run_render(
+        Render {
+            project,
+            path,
+            origin,
+            config,
+            overwrite,
+            allow_missing_media,
+            track_id: None,
+        },
+        Some(cancel),
+    )
 }
 
 pub fn render_track(
@@ -138,24 +157,27 @@ pub fn render_track(
     config: ExportConfig,
     track_id: u64,
 ) -> Result<ExportSummary, ExportError> {
-    run_render(Render {
-        project,
-        path,
-        origin,
-        config,
-        // The caller reserved this unique path before starting the worker.
-        overwrite: true,
-        allow_missing_media: false,
-        track_id: Some(track_id),
-    })
+    run_render(
+        Render {
+            project,
+            path,
+            origin,
+            config,
+            // The caller reserved this unique path before starting the worker.
+            overwrite: true,
+            allow_missing_media: false,
+            track_id: Some(track_id),
+        },
+        None,
+    )
 }
 
-fn run_render(job: Render) -> Result<ExportSummary, ExportError> {
+fn run_render(job: Render, cancel: Option<&AtomicBool>) -> Result<ExportSummary, ExportError> {
     let dir = tempfile::tempdir()?;
     let input = dir.path().join("render.json");
     let output = dir.path().join("result.json");
     serde_json::to_writer(fs::File::create(&input)?, &job).map_err(io::Error::other)?;
-    child("--render-wav", &input, &output, None)?;
+    child("--render-wav", &input, &output, None, cancel)?;
     match serde_json::from_reader(fs::File::open(output)?).map_err(io::Error::other)? {
         RenderResult::Finished(summary) => Ok(summary),
         RenderResult::Missing(paths) => Err(ExportError::MissingMedia(paths)),
@@ -187,7 +209,7 @@ pub fn scan() -> Vec<DiscoveredClapPlugin> {
         // A plug-in that exits early without writing must not leave the previous
         // bundle's results behind to be read again.
         let _ = fs::remove_file(&output);
-        if child("--scan-clap", &path, &output, Some(SCAN_TIMEOUT)).is_err() {
+        if child("--scan-clap", &path, &output, Some(SCAN_TIMEOUT), None).is_err() {
             failed.insert(path, modified);
         } else if let Ok(entries) = fs::File::open(&output).and_then(|f| {
             serde_json::from_reader::<_, Vec<DiscoveredClapPlugin>>(f).map_err(io::Error::other)

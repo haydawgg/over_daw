@@ -420,6 +420,9 @@ pub struct TelemetrySnapshot {
     pub published_at_ns: u64,
     /// Frames in the most recently rendered audio callback (approximate output delay).
     pub block_frames: u32,
+    /// Plug-in delay compensation applied to the whole mix: what is heard lags the
+    /// playhead by this many frames.
+    pub output_latency_frames: u32,
     /// Highest audio-callback load since the previous UI read: render time divided by the
     /// time the buffer lasts (`1.0` means the engine only just kept up).
     pub dsp_load: f32,
@@ -484,6 +487,7 @@ pub struct SharedTelemetry {
     count_in_beats_left: AtomicU32,
     published_at_ns: AtomicU64,
     block_frames: AtomicU32,
+    output_latency_frames: AtomicU32,
     dsp_load_bits: AtomicU32,
     overruns: AtomicU64,
 }
@@ -516,6 +520,7 @@ impl SharedTelemetry {
             count_in_beats_left: AtomicU32::new(0),
             published_at_ns: AtomicU64::new(0),
             block_frames: AtomicU32::new(0),
+            output_latency_frames: AtomicU32::new(0),
             dsp_load_bits: AtomicU32::new(0),
             overruns: AtomicU64::new(0),
         }
@@ -590,6 +595,12 @@ impl SharedTelemetry {
         self.publication.fetch_add(1, Ordering::Release);
     }
 
+    /// Publishes the mix's plug-in delay compensation (see
+    /// [`TelemetrySnapshot::output_latency_frames`]).
+    pub fn publish_output_latency(&self, frames: u32) {
+        self.output_latency_frames.store(frames, Ordering::Relaxed);
+    }
+
     /// Publishes timing details used for count-in display and timestamped MIDI recording.
     fn publish_timing(&self, count_in_beats_left: u32, published_at_ns: u64, block_frames: u32) {
         self.count_in_beats_left
@@ -651,6 +662,7 @@ impl SharedTelemetry {
                 count_in_beats_left: self.count_in_beats_left.load(Ordering::Relaxed),
                 published_at_ns: self.published_at_ns.load(Ordering::Relaxed),
                 block_frames: self.block_frames.load(Ordering::Relaxed),
+                output_latency_frames: self.output_latency_frames.load(Ordering::Relaxed),
                 dsp_load,
                 overruns: self.overruns.load(Ordering::Relaxed),
             };

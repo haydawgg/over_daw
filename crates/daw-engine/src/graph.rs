@@ -1097,6 +1097,8 @@ impl AudioEngine {
             &track_peaks,
             timing,
         );
+        self.telemetry
+            .publish_output_latency(u32::try_from(self.mixer.total_latency()).unwrap_or(u32::MAX));
     }
 
     fn drain_midi_events(&mut self) {
