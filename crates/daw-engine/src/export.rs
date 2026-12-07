@@ -15,7 +15,7 @@ use crate::graph::{AudioEngine, EngineChannels, MAX_BLOCK_FRAMES};
 const EXPORT_CHUNK_FRAMES: usize = 512;
 
 /// Target sample encoding for exported WAV files.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WavFormat {
     #[default]
     Pcm16,
@@ -34,7 +34,7 @@ impl WavFormat {
 }
 
 /// Song span rendered during offline WAV export.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ExportRange {
     LoopRegion,
     #[default]
@@ -84,7 +84,7 @@ impl ExportRange {
 }
 
 /// Configuration for [`export_project_to_wav`].
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq)]
 pub struct ExportConfig {
     pub sample_rate: u32,
     pub format: WavFormat,
@@ -104,7 +104,7 @@ impl Default for ExportConfig {
 }
 
 /// Summary returned when an offline WAV export succeeds.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq)]
 pub struct ExportSummary {
     pub frames_written: u64,
     pub duration_secs: f64,
@@ -262,11 +262,20 @@ pub fn export_project_to_wav_with_options(
     let (mut engine, mut channels) =
         AudioEngine::from_project_with_audio(sample_rate, project, audio_schedule);
 
-    for track in project.tracks.iter().take(MAX_TRACKS) {
-        for (role, cfg_opt) in [
-            (ClapPluginRole::Instrument, track.clap_instrument.as_ref()),
-            (ClapPluginRole::Effect, track.clap_effect.as_ref()),
-        ] {
+    let any_solo = project.tracks.iter().take(MAX_TRACKS).any(|track| track.solo && !track.is_return());
+    for track in project
+        .tracks
+        .iter()
+        .take(MAX_TRACKS)
+        .filter(|track| !track.muted && (track.is_return() || !any_solo || track.solo))
+    {
+        let effects = track
+            .clap_effects
+            .iter()
+            .take(crate::clap_host::MAX_TRACK_EFFECTS)
+            .enumerate()
+            .map(|(index, cfg)| (ClapPluginRole::Effect(index as u8), Some(cfg)));
+        for (role, cfg_opt) in std::iter::once((ClapPluginRole::Instrument, track.clap_instrument.as_ref())).chain(effects) {
             let Some(cfg) = cfg_opt.filter(|cfg| !cfg.bypassed) else {
                 continue;
             };
@@ -275,7 +284,7 @@ pub fn export_project_to_wav_with_options(
                 plugin_id: cfg.plugin_id.clone(),
                 source,
             };
-            let state_opt = (!cfg.state_blob.is_empty()).then_some(cfg.state_blob.as_slice());
+            let state_opt = (!cfg.state_blob.is_empty()).then_some(cfg.state_blob.as_ref());
             let (loaded, node) = LoadedClapPlugin::load_from_path(
                 Path::new(&cfg.bundle_path),
                 &cfg.plugin_id,
@@ -431,8 +440,9 @@ fn validate_destination(
                     track
                         .clap_instrument
                         .iter()
-                        .chain(track.clap_effect.iter())
-                        .map(|plugin| Path::new(&plugin.bundle_path)),
+                        .chain(track.clap_effects.iter())
+                        .map(|plugin| Path::new(&plugin.bundle_path))
+                        .filter(|path| !crate::clap_host::is_builtin_bundle(path)),
                 )
         }));
     protected.try_for_each(|source| {
@@ -658,6 +668,71 @@ mod tests {
         let result = export_project_to_wav(&project, &destination, config).unwrap();
         std::fs::remove_file(destination).unwrap();
         assert!(result.peak_amplitude > 0.0);
+    }
+
+    #[test]
+    fn export_renders_builtin_instruments_and_effects() {
+        let mut project = Project::demo_4bar();
+        for track in &mut project.tracks {
+            track.clap_instrument = Some(daw_core::ClapPluginConfig {
+                bundle_path: crate::clap_host::BUILTIN_BUNDLE_PATH.to_owned(),
+                plugin_id: "org.overdaw.fm-keys".to_owned(),
+                plugin_name: "OverDAW FM Keys".to_owned(),
+                ..Default::default()
+            });
+            track.clap_effects = vec![
+                daw_core::ClapPluginConfig {
+                    bundle_path: crate::clap_host::BUILTIN_BUNDLE_PATH.to_owned(),
+                    plugin_id: "org.overdaw.compressor".to_owned(),
+                    ..Default::default()
+                },
+                daw_core::ClapPluginConfig {
+                    bundle_path: crate::clap_host::BUILTIN_BUNDLE_PATH.to_owned(),
+                    plugin_id: "org.overdaw.chorus".to_owned(),
+                    ..Default::default()
+                },
+            ];
+        }
+        let destination = temp_wav_path("builtin_plugins");
+        let config = ExportConfig { sample_rate: 8_000, tail_secs: 0.5, ..Default::default() };
+        let summary = export_project_to_wav(&project, &destination, config).unwrap();
+        std::fs::remove_file(destination).unwrap();
+        assert!(summary.peak_amplitude > 0.01, "built-ins rendered silence");
+    }
+
+    #[test]
+    fn plugin_parameter_automation_drives_builtin_effects_in_export() {
+        let render = |automate: bool| {
+            let mut project = Project::demo_4bar();
+            let track = &mut project.tracks[0];
+            track.clap_effects = vec![daw_core::ClapPluginConfig {
+                bundle_path: crate::clap_host::BUILTIN_BUNDLE_PATH.to_owned(),
+                plugin_id: "org.overdaw.compressor".to_owned(),
+                ..Default::default()
+            }];
+            if automate {
+                // Makeup (0..24 dB) held at its maximum.
+                let mut lane = daw_core::AutomationLane { enabled: true, points: Vec::new() };
+                lane.insert_point(0, 1.0);
+                track.param_automation.push(daw_core::ParamLane {
+                    slot: 1,
+                    param_id: 5,
+                    name: "Makeup".to_owned(),
+                    min: 0.0,
+                    max: 24.0,
+                    stepped: false,
+                    lane,
+                });
+            }
+            let destination = temp_wav_path(if automate { "param_auto_on" } else { "param_auto_off" });
+            let config = ExportConfig { sample_rate: 8_000, tail_secs: 0.0, ..Default::default() };
+            let summary = export_project_to_wav(&project, &destination, config).unwrap();
+            std::fs::remove_file(destination).unwrap();
+            summary.peak_amplitude
+        };
+        let (plain, boosted) = (render(false), render(true));
+        assert!(plain > 0.001, "rendered silence");
+        assert!(boosted > plain * 2.0, "automated makeup gain is applied ({plain} -> {boosted})");
     }
 
     #[test]

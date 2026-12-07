@@ -172,6 +172,7 @@ impl DawApp {
                     if self.project.track(track_id).is_none() {
                         continue;
                     }
+                    if self.gesture_in_progress { self.history.end_gesture(&self.project); self.gesture_in_progress = false; }
                     let before = self.project.clone();
                     let bpm = self.project.transport.bpm;
                     let length_ticks = daw_core::sample_to_tick(
@@ -205,7 +206,8 @@ impl DawApp {
                         continue;
                     }
                     if path != previous {
-                        let before = self.project.clone();
+                        if self.gesture_in_progress { self.history.end_gesture(&self.project); self.gesture_in_progress = false; }
+                    let before = self.project.clone();
                         for clip in self
                             .project
                             .tracks
@@ -219,6 +221,7 @@ impl DawApp {
                         self.history.record_snapshot(&before);
                         self.update_dirty_state();
                     }
+                    self.clear_missing_export_error();
                     self.set_status(format!("Loaded {}", path.display()), false, ui_time);
                 }
             }

@@ -1,6 +1,6 @@
 use std::sync::atomic::Ordering;
 
-use daw_engine::{list_available_hosts, list_midi_input_ports, list_output_devices};
+use daw_engine::{list_available_hosts, list_input_devices, list_midi_input_ports, list_output_devices};
 use eframe::egui;
 
 use crate::DawApp;
@@ -11,54 +11,67 @@ impl DawApp {
             return;
         }
         let mut open = self.show_audio_settings;
+        // Opens under its toolbar button (top right), clear of the menu, transport, and
+        // inspector; it can still be dragged anywhere.
+        let content = ctx.content_rect();
         egui::Window::new("Audio & MIDI Settings")
             .open(&mut open)
+            .pivot(egui::Align2::RIGHT_TOP)
+            .default_pos(egui::pos2(content.right() - 12.0, content.top() + 40.0))
             .collapsible(false)
             .default_width(390.0)
             .show(ctx, |ui| {
-                ui.strong("Audio output");
+                ui.label(crate::theme::heading("Audio output"));
                 if self.available_hosts.len() > 1 {
                     let mut picked = self.selected_host_id;
-                    egui::ComboBox::from_label("Backend")
-                        .selected_text(picked.map_or("System default", |id| id.name()))
-                        .show_ui(ui, |ui| {
-                            for host in &self.available_hosts {
-                                ui.selectable_value(&mut picked, Some(host.id), host.name);
-                            }
-                        });
+                    ui.horizontal(|ui| {
+                        crate::theme::caption_fixed(ui, "Backend");
+                        egui::ComboBox::from_id_salt("Backend")
+                            .width(260.0)
+                            .selected_text(picked.map_or("System default", |id| id.name()))
+                            .show_ui(ui, |ui| {
+                                for host in &self.available_hosts {
+                                    ui.selectable_value(&mut picked, Some(host.id), host.name);
+                                }
+                            });
+                    });
                     if picked != self.selected_host_id {
                         self.start_audio_device(picked, None);
                     }
                 }
 
                 let mut picked_device = self.selected_device.clone();
-                egui::ComboBox::from_label("Output device")
-                    .selected_text(picked_device.as_deref().unwrap_or("System default"))
-                    .width(270.0)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut picked_device, None, "System default");
-                        for device in &self.available_devices {
-                            ui.selectable_value(&mut picked_device, Some(device.name.clone()), &device.name);
-                        }
-                    });
+                ui.horizontal(|ui| {
+                    crate::theme::caption_fixed(ui, "Output");
+                    egui::ComboBox::from_id_salt("Output device")
+                        .width(260.0)
+                        .selected_text(picked_device.as_deref().unwrap_or("System default"))
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut picked_device, None, "System default");
+                            for device in &self.available_devices {
+                                ui.selectable_value(&mut picked_device, Some(device.name.clone()), &device.name);
+                            }
+                        });
+                });
                 if picked_device != self.selected_device {
                     self.start_audio_device(self.selected_host_id, picked_device.as_deref());
                 }
 
                 ui.horizontal(|ui| {
-                    if ui.button("Refresh Devices").clicked() {
+                    if ui.add(crate::theme::Button::new("Refresh").small().tooltip("Look for new audio and MIDI devices")).clicked() {
                         self.available_hosts = list_available_hosts();
                         self.available_devices = list_output_devices(self.selected_host_id).unwrap_or_default();
+                        self.available_inputs = list_input_devices(self.selected_host_id).unwrap_or_default();
                         match list_midi_input_ports() {
                             Ok(ports) => { self.available_midi_ports = ports; self.midi_error = None; }
                             Err(err) => self.midi_error = Some(err.to_string()),
                         }
                     }
-                    if ui.button("Reconnect Output").clicked() {
+                    if ui.add(crate::theme::Button::new("Reconnect").small().tooltip("Restart the audio output")).clicked() {
                         let device = self.selected_device.clone();
                         self.start_audio_device(self.selected_host_id, device.as_deref());
                     }
-                    if ui.button("Release All Notes").clicked() {
+                    if ui.add(crate::theme::Button::new("Release All Notes").small().tooltip("Silence stuck notes (Esc)")).clicked() {
                         self.panic_all_notes();
                     }
                 });
@@ -70,16 +83,81 @@ impl DawApp {
                 }
 
                 ui.separator();
-                ui.strong("MIDI input");
+                ui.label(crate::theme::heading("Audio input"));
+                if !self.inputs_listed {
+                    let host_id = self.audio_host.as_ref().map(|host| host.host_id).or(self.selected_host_id);
+                    self.available_inputs = list_input_devices(host_id).unwrap_or_default();
+                    self.inputs_listed = true;
+                }
+                let mut picked_input = self.input_device.clone();
+                // Switching devices mid-take would splice two streams into one file.
+                let recording_audio = self.record_session.as_ref().is_some_and(|session| session.audio.is_some());
+                ui.horizontal(|ui| {
+                    crate::theme::caption_fixed(ui, "Input");
+                    ui.add_enabled_ui(!recording_audio, |ui| {
+                    egui::ComboBox::from_id_salt("Input device")
+                        .width(260.0)
+                        .selected_text(picked_input.as_deref().unwrap_or("System default"))
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut picked_input, None, "System default");
+                            for device in &self.available_inputs {
+                                ui.selectable_value(&mut picked_input, Some(device.name.clone()), &device.name);
+                            }
+                        });
+                    })
+                    .response
+                    .on_disabled_hover_text("Stop recording to change the input");
+                });
+                if picked_input != self.input_device {
+                    self.input_device = picked_input;
+                    // Reopens on the new device next frame if anything still needs it.
+                    self.close_live_input();
+                }
+                ui.horizontal(|ui| {
+                    crate::theme::caption_fixed(ui, "Latency");
+                    ui.add(
+                        egui::Slider::new(&mut self.record_offset_ms, -100.0..=200.0)
+                            .suffix(" ms")
+                            .fixed_decimals(0),
+                    )
+                    .on_hover_text(
+                        "Moves recorded audio earlier by this much to cancel the interface's round-trip delay. \
+                         Record the metronome through a mic and raise this until the take lines up with the grid.",
+                    );
+                });
+                ui.horizontal(|ui| {
+                    let testing = self.input_testing;
+                    if ui
+                        .add(
+                            crate::theme::Button::new(if testing { "Stop Test" } else { "Test Input" })
+                                .small()
+                                .toggled(testing, crate::theme::role::ONLINE, crate::theme::OnStyle::Tint)
+                                .tooltip("Open the input and show its level in the status bar"),
+                        )
+                        .clicked()
+                    {
+                        self.input_testing = !testing;
+                    }
+                    if let Some(input) = &self.live_input {
+                        ui.weak(format!("{} · {} Hz", input.device_name, input.sample_rate));
+                    }
+                });
+
+                ui.separator();
+                ui.label(crate::theme::heading("MIDI input"));
                 let mut picked_midi = self.selected_midi_port.clone();
-                egui::ComboBox::from_label("Input port")
-                    .selected_text(picked_midi.as_deref().unwrap_or("None"))
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut picked_midi, None, "None");
-                        for port in &self.available_midi_ports {
-                            ui.selectable_value(&mut picked_midi, Some(port.clone()), port);
-                        }
-                    });
+                ui.horizontal(|ui| {
+                    crate::theme::caption_fixed(ui, "Port");
+                    egui::ComboBox::from_id_salt("Input port")
+                        .width(260.0)
+                        .selected_text(picked_midi.as_deref().unwrap_or("None"))
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut picked_midi, None, "None");
+                            for port in &self.available_midi_ports {
+                                ui.selectable_value(&mut picked_midi, Some(port.clone()), port);
+                            }
+                        });
+                });
                 if picked_midi != self.selected_midi_port {
                     self.panic_all_notes();
                     self.selected_midi_port = picked_midi;
@@ -110,5 +188,8 @@ impl DawApp {
                 });
             });
         self.show_audio_settings = open;
+        if !open {
+            self.input_testing = false;
+        }
     }
 }

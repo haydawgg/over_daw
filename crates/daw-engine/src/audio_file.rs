@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use daw_core::{AudioClipSchedule, DecodedAudio, MAX_TRACKS, Project, ScheduledAudioClip};
-use symphonia::core::audio::SampleBuffer;
+use symphonia::core::audio::{Channels, SampleBuffer};
 use symphonia::core::codecs::{CODEC_TYPE_NULL, DecoderOptions};
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::FormatOptions;
@@ -147,6 +147,10 @@ fn decode_media_source(
             continue;
         }
 
+        // Limit the two decoded f32 buffers to 512 MiB per clip.
+        if n_frames > (64usize * 1024 * 1024).saturating_sub(left.len()) {
+            return Err(AudioDecodeError::Decode("Clip exceeds the 512 MiB decoded audio limit".into()));
+        }
         let needed_samples = n_frames * n_channels;
         let recreate = sample_buf
             .as_ref()
@@ -178,18 +182,20 @@ fn decode_media_source(
             }
             _ => {
                 for frame in interleaved.chunks_exact(n_channels).take(n_frames) {
-                    let center = sanitize_sample(frame[2]) * 0.707;
-                    let mut l_acc = sanitize_sample(frame[0]) + center;
-                    let mut r_acc = sanitize_sample(frame[1]) + center;
-                    for (idx, &extra) in frame.iter().enumerate().skip(3) {
-                        if idx % 2 == 1 {
-                            l_acc += sanitize_sample(extra) * 0.5;
-                        } else {
-                            r_acc += sanitize_sample(extra) * 0.5;
+                    let (mut l, mut r) = (0.0, 0.0);
+                    for (channel, &value) in spec.channels.iter().zip(frame) {
+                        let s = sanitize_sample(value);
+                        match channel {
+                            Channels::FRONT_LEFT => l += s,
+                            Channels::FRONT_RIGHT => r += s,
+                            Channels::REAR_LEFT | Channels::SIDE_LEFT => l += s * 0.707,
+                            Channels::REAR_RIGHT | Channels::SIDE_RIGHT => r += s * 0.707,
+                            Channels::LFE1 | Channels::LFE2 => {}
+                            _ => { l += s * 0.707; r += s * 0.707; }
                         }
                     }
-                    left.push(l_acc.clamp(-1.0, 1.0));
-                    right.push(r_acc.clamp(-1.0, 1.0));
+                    left.push(l);
+                    right.push(r);
                 }
             }
         }
@@ -214,13 +220,13 @@ fn decode_media_source(
 #[inline]
 fn sanitize_sample(sample: f32) -> f32 {
     if sample.is_finite() {
-        sample.clamp(-1.0, 1.0)
+        sample.clamp(-16.0, 16.0)
     } else {
         0.0
     }
 }
 
-fn compute_waveform_peaks(left: &[f32], right: &[f32]) -> Vec<(f32, f32)> {
+pub(crate) fn compute_waveform_peaks(left: &[f32], right: &[f32]) -> Vec<(f32, f32)> {
     let total_frames = left.len().min(right.len());
     if total_frames == 0 {
         return Vec::new();
@@ -386,6 +392,8 @@ impl AudioBufferCache {
                         end_tick: ac.start_tick.saturating_add(ac.length_ticks),
                         offset_secs: ac.offset_secs,
                         gain: ac.gain,
+                        fade_in_ticks: ac.fade_in_ticks,
+                        fade_out_ticks: ac.fade_out_ticks,
                         buffer: Arc::clone(buffer),
                     });
                     continue;
@@ -410,6 +418,8 @@ impl AudioBufferCache {
                             end_tick: ac.start_tick.saturating_add(ac.length_ticks),
                             offset_secs: ac.offset_secs,
                             gain: ac.gain,
+                            fade_in_ticks: ac.fade_in_ticks,
+                            fade_out_ticks: ac.fade_out_ticks,
                             buffer,
                         });
                     }
