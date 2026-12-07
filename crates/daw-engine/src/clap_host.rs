@@ -463,6 +463,13 @@ pub struct OverDawSharedHandler {
 }
 
 impl OverDawSharedHandler {
+    /// Forgets editor show/hide/close requests left over from a previous editor window.
+    fn clear_gui_requests(&self) {
+        self.gui_closed.store(false, Ordering::Release);
+        self.gui_show_requested.store(false, Ordering::Release);
+        self.gui_hide_requested.store(false, Ordering::Release);
+    }
+
     /// Atomically reads and clears the plugin's `request_callback` flag.
     #[must_use]
     pub fn take_callback_requested(&self) -> bool {
@@ -915,13 +922,16 @@ impl LoadedClapPlugin {
         let gui = self
             .instance
             .access_shared_handler(|h| h.gui.get().copied().flatten())?;
-        let configuration = GuiConfiguration {
-            api_type: GuiApiType::default_for_current_platform()?,
-            is_floating: true,
-        };
         let handle = self.instance.plugin_handle();
-        gui.is_api_supported(&handle, configuration)
-            .then_some((gui, configuration))
+        floating_api_candidates()
+            .into_iter()
+            .flatten()
+            .map(|api_type| GuiConfiguration {
+                api_type,
+                is_floating: true,
+            })
+            .find(|&configuration| gui.is_api_supported(&handle, configuration))
+            .map(|configuration| (gui, configuration))
     }
 
     /// Whether the plug-in can open its own floating editor window.
@@ -943,7 +953,7 @@ impl LoadedClapPlugin {
         let (gui, configuration) = self.floating_gui().ok_or_else(unsupported)?;
         if !self.gui_open {
             self.instance
-                .access_shared_handler(|h| h.gui_closed.store(false, Ordering::Release));
+                .access_shared_handler(|h| h.clear_gui_requests());
         }
         let handle = self.instance.plugin_handle();
         if !self.gui_open {
@@ -964,6 +974,8 @@ impl LoadedClapPlugin {
             return;
         }
         self.gui_open = false;
+        self.instance
+            .access_shared_handler(|h| h.clear_gui_requests());
         if let Some(gui) = self
             .instance
             .access_shared_handler(|h| h.gui.get().copied().flatten())
@@ -2155,6 +2167,18 @@ impl ClapPluginRack {
             io_r[..frames].copy_from_slice(&self.scratch_r[..frames]);
         }
     }
+}
+
+/// Window APIs to try for a floating editor, best first. Under a Wayland session a
+/// plug-in that speaks Wayland natively gets a real Wayland window; every other
+/// plug-in falls back to the platform default (X11 through XWayland on Linux).
+fn floating_api_candidates() -> [Option<GuiApiType<'static>>; 2] {
+    let wayland = cfg!(all(unix, not(target_os = "macos")))
+        && std::env::var_os("WAYLAND_DISPLAY").is_some_and(|display| !display.is_empty());
+    [
+        wayland.then_some(GuiApiType::WAYLAND),
+        GuiApiType::default_for_current_platform(),
+    ]
 }
 
 #[cfg(test)]
