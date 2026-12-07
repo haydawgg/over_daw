@@ -1046,6 +1046,7 @@ impl DawApp {
         });
         self.send_command(Command::SetMasterVolume(self.project.master_volume));
         self.send_command(Command::SetMasterDelay(self.project.master_delay));
+        self.send_command(Command::SetMasterReverb(self.project.master_reverb));
         self.sync_sequence_to_engine();
         self.sync_audio_clips_to_engine();
         self.sync_clap_plugins_to_engine(ui_time);

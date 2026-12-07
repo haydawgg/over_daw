@@ -16,7 +16,7 @@ use crate::clap_host::{
     ClapPluginGarbage, ClapPluginRack, ClapPluginRole, ClapTrackCommand, MAX_PLUGIN_LATENCY,
     transport_event,
 };
-use crate::fx::{CompensationDelay, StereoDelay, StereoSvfFilter};
+use crate::fx::{CompensationDelay, StereoDelay, StereoReverb, StereoSvfFilter};
 use crate::metronome::Metronome;
 use crate::sequencer::{AudioRenderContext, NoteSink, Sequencer};
 use crate::synth::{NoteSource, Synth};
@@ -464,6 +464,7 @@ pub struct AudioEngine {
     sequencer: Sequencer,
     mixer: TrackMixer,
     master_delay: StereoDelay,
+    master_reverb: StereoReverb,
     sample_rate: u32,
     sample_position: u64,
     current_master_gain: f32,
@@ -536,6 +537,9 @@ impl AudioEngine {
         engine
             .master_delay
             .set_params_immediate(project.master_delay);
+        engine
+            .master_reverb
+            .set_params_immediate(project.master_reverb);
         engine.mixer.audio_clips =
             AudioClips::Prepared(Box::new(PreparedAudioClips::new(audio_schedule)));
 
@@ -582,6 +586,7 @@ impl AudioEngine {
             sequencer,
             mixer: TrackMixer::new(sample_rate),
             master_delay: StereoDelay::new(sample_rate),
+            master_reverb: StereoReverb::new(sample_rate),
             sample_rate,
             sample_position: 0,
             current_master_gain: 0.8,
@@ -714,6 +719,11 @@ impl AudioEngine {
             }
 
             self.master_delay.process_block(
+                &mut self.scratch_left,
+                &mut self.scratch_right,
+                chunk_frames,
+            );
+            self.master_reverb.process_block(
                 &mut self.scratch_left,
                 &mut self.scratch_right,
                 chunk_frames,
@@ -925,6 +935,9 @@ impl AudioEngine {
                 }
                 Command::SetMasterDelay(delay) => {
                     self.master_delay.set_params(delay);
+                }
+                Command::SetMasterReverb(reverb) => {
+                    self.master_reverb.set_params(reverb);
                 }
                 Command::UpsertTrack {
                     track_id,
@@ -1738,6 +1751,34 @@ mod tests {
         assert_eq!(snap.track_peaks[1].track_id, t2);
         assert!(snap.track_peaks[1].peak_left > 0.01);
         assert!(snap.track_peak(t2).0 > 0.01);
+    }
+
+    #[test]
+    fn master_reverb_command_extends_the_tail_after_notes_end() {
+        let tail_peak = |reverb_on: bool| {
+            let mut project = Project::demo_4bar();
+            let track = project.tracks[0].id;
+            project.tracks[0].clips.clear();
+            let clip = project.add_clip(track, "Hit", 0, 15_360).unwrap();
+            project.add_note(track, clip, 60, 120, 0, 120).unwrap();
+            let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+            let _ = channels.cmd_tx.push(Command::SetMasterReverb(daw_core::MasterReverbParams {
+                enabled: reverb_on,
+                size: 0.9,
+                ..Default::default()
+            }));
+            let _ = channels.cmd_tx.push(Command::SetPlaying(true));
+            let mut buf = vec![0.0_f32; 512 * 2];
+            // ~0.85 s: the 1/32 note and its 180 ms release are long over.
+            assert_no_alloc(|| {
+                for _ in 0..80 {
+                    engine.render_interleaved_f32(&mut buf, 2);
+                }
+            });
+            buf.iter().fold(0.0_f32, |p, s| p.max(s.abs()))
+        };
+        assert!(tail_peak(false) < 1e-6);
+        assert!(tail_peak(true) > 1e-4);
     }
 
     #[test]

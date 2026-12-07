@@ -136,6 +136,51 @@ impl FilterParams {
     }
 }
 
+/// Master bus algorithmic reverb settings.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MasterReverbParams {
+    pub enabled: bool,
+    /// Room size, `0.0` (small) to `1.0` (hall).
+    pub size: f32,
+    /// High-frequency damping of the tail, `0.0` (bright) to `1.0` (dark).
+    pub damping: f32,
+    /// Wet level added on top of the dry signal, `0.0..=1.0`.
+    pub mix: f32,
+}
+
+impl Default for MasterReverbParams {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            size: 0.6,
+            damping: 0.45,
+            mix: 0.2,
+        }
+    }
+}
+
+impl MasterReverbParams {
+    /// Clamps every field to a stable finite range.
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        let defaults = Self::default();
+        let unit = |value: f32, fallback: f32| {
+            if value.is_finite() {
+                value.clamp(0.0, 1.0)
+            } else {
+                fallback
+            }
+        };
+        Self {
+            enabled: self.enabled,
+            size: unit(self.size, defaults.size),
+            damping: unit(self.damping, defaults.damping),
+            mix: unit(self.mix, defaults.mix),
+        }
+    }
+}
+
 /// Master bus stereo delay effect settings.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct MasterDelayParams {
@@ -494,6 +539,8 @@ pub struct Project {
     pub master_volume: f32,
     #[serde(default)]
     pub master_delay: MasterDelayParams,
+    #[serde(default)]
+    pub master_reverb: MasterReverbParams,
     /// Named positions on the timeline, kept sorted by tick.
     #[serde(default)]
     pub markers: Vec<Marker>,
@@ -648,6 +695,7 @@ impl Project {
             default_master_volume()
         };
         self.master_delay = self.master_delay.sanitized();
+        self.master_reverb = self.master_reverb.sanitized();
 
         let mut max_id = 0_u64;
         for track in &self.tracks {
@@ -889,6 +937,7 @@ impl Project {
             next_id,
             master_volume: default_master_volume(),
             master_delay: MasterDelayParams::default(),
+            master_reverb: MasterReverbParams::default(),
             markers: Vec::new(),
         }
     }
@@ -1497,6 +1546,20 @@ mod tests {
             .collect();
         notes.sort_unstable();
         notes
+    }
+
+    #[test]
+    fn projects_saved_before_master_reverb_load_with_it_off() {
+        let mut value: serde_json::Value =
+            serde_json::from_str(&Project::demo_4bar().to_json_pretty().unwrap()).unwrap();
+        assert!(value.as_object_mut().unwrap().remove("master_reverb").is_some());
+        let project = Project::from_json(&value.to_string()).unwrap();
+        assert_eq!(project.master_reverb, MasterReverbParams::default());
+        assert!(!project.master_reverb.enabled);
+
+        let wild = MasterReverbParams { enabled: true, size: f32::NAN, damping: 7.0, mix: -1.0 };
+        let clean = wild.sanitized();
+        assert_eq!((clean.size, clean.damping, clean.mix), (0.6, 1.0, 0.0));
     }
 
     #[test]

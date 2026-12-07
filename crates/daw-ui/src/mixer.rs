@@ -843,6 +843,49 @@ impl MixerView {
                                         out.commands
                                             .push(Command::SetMasterDelay(project.master_delay));
                                     }
+
+                                    // Master Reverb.
+                                    ui.add_space(4.0);
+                                    let mut reverb_changed = false;
+                                    if ui
+                                        .add(
+                                            Button::new("Reverb")
+                                                .small()
+                                                .min_width(master_strip_w - 30.0)
+                                                .toggled(project.master_reverb.enabled, role::ACCENT, OnStyle::Tint)
+                                                .tooltip("Room reverb on the master bus"),
+                                        )
+                                        .clicked()
+                                    {
+                                        project.master_reverb.enabled = !project.master_reverb.enabled;
+                                        reverb_changed = true;
+                                        out.discrete_edited = true;
+                                    }
+                                    let reverb = &mut project.master_reverb;
+                                    for (value, label, tip) in [
+                                        (&mut reverb.size, "Size", "Room size: small room to large hall"),
+                                        (&mut reverb.damping, "Damp", "Darkens the tail by absorbing high frequencies"),
+                                        (&mut reverb.mix, "Mix", "Reverb level added to the dry signal"),
+                                    ] {
+                                        let resp = ui
+                                            .add(
+                                                egui::Slider::new(value, 0.0..=1.0)
+                                                    .custom_formatter(|v, _| theme::format_unit(v, theme::Unit::Percent))
+                                                    .custom_parser(|t| theme::parse_unit(t, theme::Unit::Percent))
+                                                    .text(label),
+                                            )
+                                            .on_hover_text(tip);
+                                        reverb_changed |= resp.changed();
+                                        track_continuous_undo(
+                                            &resp,
+                                            &mut out.gesture_active,
+                                            &mut out.discrete_edited,
+                                        );
+                                    }
+                                    if reverb_changed {
+                                        out.commands
+                                            .push(Command::SetMasterReverb(project.master_reverb));
+                                    }
                                 }
                             });
                     });

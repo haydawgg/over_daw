@@ -24,7 +24,7 @@ pub use midi::{
     export_project_to_midi_file, import_midi_bytes, import_midi_file,
 };
 pub use model::{Marker, AutomationLane, AutomationPoint, automation_curve, automation_value, 
-    AdsrParams, AudioClip, ClapPluginConfig, Clip, FilterParams, MAX_TRACKS, MasterDelayParams,
+    AdsrParams, AudioClip, ClapPluginConfig, Clip, FilterParams, MAX_TRACKS, MasterDelayParams, MasterReverbParams,
     TRACK_COLOR_COUNT,
     MidiNote, Project, SynthPatch, Track, TransportState, Waveform,
 };

@@ -49,6 +49,7 @@ fn coalesces(previous: &Command, next: &Command) -> bool {
         | (SetLoopRange { .. }, SetLoopRange { .. })
         | (SetMasterVolume(_), SetMasterVolume(_))
         | (SetMasterDelay(_), SetMasterDelay(_))
+        | (SetMasterReverb(_), SetMasterReverb(_))
         | (SetMetronome { .. }, SetMetronome { .. })
         | (SwapPreparedSequence(_), SwapPreparedSequence(_))
         | (SwapPreparedAudioClips(_), SwapPreparedAudioClips(_)) => true,

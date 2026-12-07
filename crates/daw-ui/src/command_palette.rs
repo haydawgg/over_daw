@@ -18,6 +18,8 @@ const COMMANDS: &[(&str, &str)] = &[
     ("Stop and rewind", ""),
     ("Record MIDI", ""),
     ("Toggle metronome", ""),
+    ("Toggle master reverb", ""),
+    ("Toggle master delay", ""),
     ("Release all notes", "Esc"),
     ("Add track", "Ctrl+T"),
     ("Duplicate track", "Ctrl+Shift+D"),
@@ -144,6 +146,20 @@ impl DawApp {
             "Toggle metronome" => {
                 self.metronome_enabled = !self.metronome_enabled;
                 self.send_metronome_params();
+            }
+            "Toggle master reverb" | "Toggle master delay" => {
+                let before = self.project.clone();
+                if action == "Toggle master reverb" {
+                    let reverb = &mut self.project.master_reverb;
+                    reverb.enabled = !reverb.enabled;
+                    self.send_command(Command::SetMasterReverb(self.project.master_reverb));
+                } else {
+                    let delay = &mut self.project.master_delay;
+                    delay.enabled = !delay.enabled;
+                    self.send_command(Command::SetMasterDelay(self.project.master_delay));
+                }
+                self.history.record_snapshot(&before);
+                self.update_dirty_state();
             }
             "Add track"
             | "Duplicate track"

@@ -22,7 +22,7 @@ pub use export::{
     ExportConfig, ExportError, ExportOptions, ExportRange, ExportSummary, WavFormat,
     export_project_to_wav, export_project_to_wav_with_options,
 };
-pub use fx::{StereoDelay, StereoSvfFilter};
+pub use fx::{StereoDelay, StereoReverb, StereoSvfFilter};
 pub use graph::{AudioEngine, EngineChannels, MAX_BLOCK_FRAMES};
 pub use host::{
     AudioHost, AudioHostError, AudioHostInfo, HostId, OutputDeviceInfo, list_available_hosts,
