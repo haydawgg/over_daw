@@ -95,7 +95,7 @@ impl AudioInput {
             dropped,
             peak,
             errors,
-            monitor_feed: Some(MonitorFeed::new(monitor_consumer)),
+            monitor_feed: Some(MonitorFeed::new(monitor_consumer, sample_rate)),
         })
     }
 
@@ -224,52 +224,105 @@ const MONITOR_PRIME_FRAMES: usize = 256;
 /// Backlog beyond which old frames are skipped so monitoring latency can't grow.
 const MONITOR_MAX_BACKLOG_FRAMES: usize = 1024;
 
+/// Largest speed-up or slow-down used to keep the monitor backlog at its cushion when the
+/// input and output clocks drift apart (0.1 %, under two cents).
+const MONITOR_DRIFT_CORRECTION: f64 = 0.001;
+
 /// The audio thread's end of the input monitor: adds live input to a track's signal.
+///
+/// Input is resampled to the output rate, so monitoring works when the two devices run
+/// at different rates, and the read speed is nudged to follow clock drift instead of
+/// dropping or repeating frames.
 pub struct MonitorFeed {
     consumer: Consumer<f32>,
     primed: bool,
+    input_rate: u32,
+    /// Input frames per output frame.
+    step: f64,
+    /// Position between `current` and `next`, `0.0..1.0`.
+    phase: f64,
+    current: [f32; 2],
+    next: [f32; 2],
 }
 
 impl MonitorFeed {
-    pub(crate) fn new(consumer: Consumer<f32>) -> Self {
+    pub(crate) fn new(consumer: Consumer<f32>, input_rate: u32) -> Self {
         Self {
             consumer,
             primed: false,
+            input_rate: input_rate.max(1),
+            step: 1.0,
+            phase: 0.0,
+            current: [0.0; 2],
+            next: [0.0; 2],
         }
+    }
+
+    /// Sets the engine's output rate (call before handing the feed to the engine).
+    pub fn set_output_rate(&mut self, output_rate: u32) {
+        self.step = f64::from(self.input_rate) / f64::from(output_rate.max(1));
+    }
+
+    /// Cushion and backlog limits in input frames, scaled for faster inputs.
+    fn limits(&self) -> (usize, usize) {
+        let scale = self.step.max(1.0);
+        (
+            (MONITOR_PRIME_FRAMES as f64 * scale) as usize,
+            (MONITOR_MAX_BACKLOG_FRAMES as f64 * scale) as usize,
+        )
+    }
+
+    fn pop_frame(&mut self) -> Option<[f32; 2]> {
+        if self.consumer.slots() < 2 {
+            return None;
+        }
+        Some([self.consumer.pop().ok()?, self.consumer.pop().ok()?])
     }
 
     /// Adds up to `frames` frames of live input to `left` / `right` (allocation-free).
     pub fn add_into(&mut self, left: &mut [f32], right: &mut [f32], frames: usize) {
         let frames = frames.min(left.len()).min(right.len());
+        let (prime, max_backlog) = self.limits();
         let mut available = self.consumer.slots() / 2;
-        if available > MONITOR_MAX_BACKLOG_FRAMES {
-            let skip = available - MONITOR_PRIME_FRAMES;
+        if available > max_backlog {
+            let skip = available - prime;
             if let Ok(chunk) = self.consumer.read_chunk(skip * 2) {
                 chunk.commit_all();
             }
-            available = MONITOR_PRIME_FRAMES;
+            available = prime;
         }
         if !self.primed {
-            if available < MONITOR_PRIME_FRAMES {
+            if available < prime.max(2) {
                 return;
             }
+            let (Some(current), Some(next)) = (self.pop_frame(), self.pop_frame()) else {
+                return;
+            };
+            (self.current, self.next, self.phase) = (current, next, 0.0);
             self.primed = true;
+            available -= 2;
         }
-        let count = available.min(frames);
-        if let Ok(chunk) = self.consumer.read_chunk(count * 2) {
-            let (a, b) = chunk.as_slices();
-            let mut samples = a.iter().chain(b);
-            for i in 0..count {
-                if let (Some(l), Some(r)) = (samples.next(), samples.next()) {
-                    left[i] += l;
-                    right[i] += r;
-                }
+        // Read a little faster when the backlog grows, slower when it shrinks.
+        let error = (available as f64 - prime as f64) / prime.max(1) as f64;
+        let step = self.step
+            * (1.0
+                + (error * MONITOR_DRIFT_CORRECTION)
+                    .clamp(-MONITOR_DRIFT_CORRECTION, MONITOR_DRIFT_CORRECTION));
+        for i in 0..frames {
+            let t = self.phase as f32;
+            left[i] += self.current[0] + (self.next[0] - self.current[0]) * t;
+            right[i] += self.current[1] + (self.next[1] - self.current[1]) * t;
+            self.phase += step;
+            while self.phase >= 1.0 {
+                let Some(frame) = self.pop_frame() else {
+                    // Underrun: wait for a fresh cushion rather than crackling every block.
+                    self.primed = false;
+                    return;
+                };
+                self.current = self.next;
+                self.next = frame;
+                self.phase -= 1.0;
             }
-            chunk.commit_all();
-        }
-        if count < frames {
-            // Underrun: wait for a fresh cushion rather than crackling every block.
-            self.primed = false;
         }
     }
 
@@ -288,7 +341,7 @@ impl MonitorFeed {
         for _ in 0..frames * 2 {
             let _ = producer.push(value);
         }
-        (Self::new(consumer), producer)
+        (Self::new(consumer, 48_000), producer)
     }
 }
 
@@ -381,6 +434,30 @@ mod tests {
         let direct = recording_to_decoded(rate, &take);
         assert_eq!(direct.left, decoded.left);
         assert!(!direct.peaks.is_empty());
+    }
+
+    #[test]
+    fn monitor_resamples_a_slower_input_to_the_output_rate() {
+        let (mut producer, consumer) = RingBuffer::new(MONITOR_CAPACITY_FRAMES * 2);
+        // A 24 kHz ramp heard through a 48 kHz output: every input frame lasts two frames.
+        for i in 0..1_000 {
+            let v = i as f32 / 1_000.0;
+            producer.push(v).unwrap();
+            producer.push(-v).unwrap();
+        }
+        let mut feed = MonitorFeed::new(consumer, 24_000);
+        feed.set_output_rate(48_000);
+        let (mut left, mut right) = (vec![0.0; 512], vec![0.0; 512]);
+        feed.add_into(&mut left, &mut right, 512);
+        let used = 1_000 - feed.consumer.slots() / 2;
+        assert!(
+            (255..=259).contains(&used),
+            "about 256 input frames, used {used}"
+        );
+        // Interpolated halfway between neighbours, channels kept apart.
+        assert!((left[1] - 0.0005).abs() < 1e-5, "{}", left[1]);
+        assert!((left[100] + right[100]).abs() < 1e-6);
+        assert!(left.windows(2).all(|w| w[1] >= w[0]), "smooth ramp");
     }
 
     /// Needs a real input device: `cargo test -p daw-engine -- --ignored live_input`.
