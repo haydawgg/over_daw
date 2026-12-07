@@ -92,7 +92,7 @@ impl DawApp {
             .project
             .tracks
             .iter()
-            .flat_map(|track| &track.audio_clips)
+            .flat_map(daw_core::Track::media_clips)
         {
             let path = Path::new(&clip.file_path);
             if self.audio_cache.get_cached(path).is_none()
@@ -124,6 +124,10 @@ impl DawApp {
     }
 
     pub(crate) fn import_audio_at(&mut self, path: PathBuf, track_id: u64, tick: u64) {
+        if self.project.track(track_id).is_some_and(daw_core::Track::is_frozen) {
+            self.set_status("Unfreeze the track before importing audio", true, self.last_ui_time);
+            return;
+        }
         self.media_loader
             .request(path, MediaUse::Import { track_id, tick });
     }
@@ -169,7 +173,7 @@ impl DawApp {
             match usage {
                 MediaUse::Session => {}
                 MediaUse::Import { track_id, tick } => {
-                    if self.project.track(track_id).is_none() {
+                    if !self.project.track(track_id).is_some_and(daw_core::Track::accepts_clips) {
                         continue;
                     }
                     if self.gesture_in_progress { self.history.end_gesture(&self.project); self.gesture_in_progress = false; }
@@ -212,7 +216,7 @@ impl DawApp {
                             .project
                             .tracks
                             .iter_mut()
-                            .flat_map(|track| &mut track.audio_clips)
+                            .flat_map(|track| track.audio_clips.iter_mut().chain(&mut track.frozen))
                         {
                             if Path::new(&clip.file_path) == previous {
                                 clip.file_path = path.to_string_lossy().into_owned();
@@ -238,6 +242,6 @@ fn references(project: &Project, path: &Path) -> bool {
     project
         .tracks
         .iter()
-        .flat_map(|track| &track.audio_clips)
+        .flat_map(daw_core::Track::media_clips)
         .any(|clip| Path::new(&clip.file_path) == path)
 }

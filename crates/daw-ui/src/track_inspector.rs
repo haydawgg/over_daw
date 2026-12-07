@@ -63,6 +63,19 @@ impl DawApp {
         gesture_active: &mut bool,
         discrete_edited: &mut bool,
     ) {
+        if let Some(track) = self.active_track_id().and_then(|id| self.project.track(id))
+            && track.is_frozen()
+        {
+            ui.label(theme::heading(&track.name));
+            ui.label("Unfreeze this track to edit its clips, mix, and plug-ins.");
+            let id = track.id;
+            if ui.button("Unfreeze Track").clicked() {
+                *discrete_edited |= self.request_track_render(
+                    crate::track_render::TrackRenderAction::Unfreeze(id), ui_time,
+                );
+            }
+            return;
+        }
         egui::ScrollArea::vertical()
             .id_salt("synth_panel_scroll")
             .show(ui, |ui| {

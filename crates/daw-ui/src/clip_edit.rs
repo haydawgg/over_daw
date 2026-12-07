@@ -4,6 +4,9 @@ use crate::SelectedClip;
 
 impl SelectedClip {
     pub(crate) fn bounds(self, project: &Project, track: u64) -> Option<(u64, u64)> {
+        if project.track(track)?.is_frozen() {
+            return None;
+        }
         match self {
             Self::Midi(id) => project
                 .clip(track, id)
@@ -29,11 +32,11 @@ impl SelectedClip {
         }
         // Return tracks take no clips (they play their sends).
         let Some(destination) =
-            project.tracks.iter().position(|track| track.id == target && !track.is_return())
+            project.tracks.iter().position(|track| track.id == target && track.accepts_clips())
         else {
             return false;
         };
-        let Some(origin) = project.track_mut(source) else {
+        let Some(origin) = project.track_mut(source).filter(|t| t.accepts_clips()) else {
             return false;
         };
         match self {
