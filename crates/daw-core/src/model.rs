@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::command::{NoteEvent, NoteEventKind, SequenceData, TrackAutomation, ParamAutomation};
 use crate::midi::ImportedMidi;
+use crate::tempo::{TempoMap, TempoPoint, normalize_tempo_points};
 use crate::time::{DEFAULT_BPM, LoopRegion, PPQ, TimeSignature, clamp_bpm};
 
 /// Maximum number of pre-allocated instrument tracks supported by the audio mixer.
@@ -710,6 +711,9 @@ impl Default for TransportState {
 pub struct Project {
     pub name: String,
     pub transport: TransportState,
+    /// Step changes after the base tempo at tick zero.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tempo_points: Vec<TempoPoint>,
     pub tracks: Vec<Track>,
     #[serde(default = "default_next_id")]
     pub next_id: u64,
@@ -747,6 +751,10 @@ impl Default for Project {
 }
 
 impl Project {
+    pub fn tempo_map(&self) -> TempoMap {
+        TempoMap::new(self.transport.bpm, &self.tempo_points)
+    }
+
     /// Ensures `next_id` is strictly greater than every existing track, clip, audio clip,
     /// and note ID (`>= 1`).
     pub fn ensure_valid_next_id(&mut self) {
@@ -862,6 +870,7 @@ impl Project {
 
         self.transport.playing = false;
         self.transport.bpm = clamp_bpm(self.transport.bpm);
+        normalize_tempo_points(&mut self.tempo_points);
         self.transport.time_signature.numerator = self.transport.time_signature.numerator.max(1);
         self.transport.time_signature.denominator =
             self.transport.time_signature.denominator.max(1);
@@ -1172,6 +1181,7 @@ impl Project {
                 playhead_tick: 0,
             },
             tracks: vec![track],
+            tempo_points: Vec::new(),
             next_id,
             master_volume: default_master_volume(),
             master_delay: MasterDelayParams::default(),
