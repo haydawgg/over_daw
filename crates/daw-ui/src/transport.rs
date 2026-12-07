@@ -153,6 +153,23 @@ impl TransportBar {
         }
     }
 
+    /// Whether playback is running or has been requested (the engine may not have caught up).
+    pub fn playing_target(&self, transport: &TransportState) -> bool {
+        self.requested_playing.unwrap_or(transport.playing)
+    }
+
+    /// Starts or pauses playback unless that is already the requested state.
+    pub fn set_playing(
+        &mut self,
+        transport: &mut TransportState,
+        playing: bool,
+        cmd_tx: Option<&mut EngineCommands>,
+    ) {
+        if self.playing_target(transport) != playing {
+            self.toggle_play(transport, cmd_tx);
+        }
+    }
+
     /// Toggles Play/Pause and dispatches the command to the audio engine.
     pub fn toggle_play(
         &mut self,
@@ -160,7 +177,7 @@ impl TransportBar {
         cmd_tx: Option<&mut EngineCommands>,
     ) {
         if let Some(tx) = cmd_tx {
-            let playing = !self.requested_playing.unwrap_or(transport.playing);
+            let playing = !self.playing_target(transport);
             self.requested_playing = Some(playing);
             self.pending_seek_generation = self.pending_seek_generation.saturating_add(1);
             tx.send(Command::SetPlayingAcknowledged {
@@ -219,7 +236,7 @@ impl TransportBar {
             let audio_ready = cmd_tx.is_some();
 
             // Play ↔ Pause: one fixed-size icon button whose glyph morphs.
-            let playing_target = self.requested_playing.unwrap_or(transport.playing);
+            let playing_target = self.playing_target(transport);
             let morph = ui.ctx().animate_bool_with_time(
                 egui::Id::NULL.with("transport_play_morph"),
                 playing_target,

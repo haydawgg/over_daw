@@ -118,10 +118,7 @@ impl DawApp {
         let Some(action) = chosen else { return };
         let track = self.active_track_id();
         match action {
-            "Play / Pause" => self.transport.toggle_play(
-                &mut self.project.transport,
-                self.channels.as_mut().map(|ch| &mut ch.cmd_tx),
-            ),
+            "Play / Pause" => self.toggle_play_or_finish_recording(time),
             "Stop and rewind" => {
                 let before = self.project.clone();
                 if self.finish_recording(time, true) {

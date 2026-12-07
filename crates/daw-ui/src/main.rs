@@ -707,6 +707,15 @@ impl DawApp {
     }
 
     fn send_command(&mut self, cmd: Command) {
+        // Track which tracks the engine holds, so a later sync can remove any that undo or
+        // loading made disappear, whichever pane added them.
+        match cmd {
+            Command::UpsertTrack { track_id, .. } if !self.engine_track_ids.contains(&track_id) => {
+                self.engine_track_ids.push(track_id);
+            }
+            Command::RemoveTrack { track_id } => self.engine_track_ids.retain(|&id| id != track_id),
+            _ => {}
+        }
         if let Some(ch) = &mut self.channels {
             ch.cmd_tx.send(cmd);
         }
@@ -1437,6 +1446,21 @@ impl DawApp {
         self.latest_telemetry = Some(snap);
     }
 
+    /// Space / Play-Pause: ends an active recording (keeping the take), else toggles play.
+    pub(crate) fn toggle_play_or_finish_recording(&mut self, ui_time: f64) {
+        if self.record_session.is_some() {
+            let before = self.project.clone();
+            if self.finish_recording(ui_time, true) {
+                self.history.record_snapshot(&before);
+                self.update_dirty_state();
+            }
+        } else {
+            let cmd_tx = self.channels.as_mut().map(|c| &mut c.cmd_tx);
+            self.transport
+                .toggle_play(&mut self.project.transport, cmd_tx);
+        }
+    }
+
     fn handle_keyboard_input(&mut self, ctx: &egui::Context, ui_time: f64) {
         if !editor_shortcuts_allowed(ctx)
             || ctx.text_edit_focused()
@@ -1447,9 +1471,9 @@ impl DawApp {
             return;
         }
 
-        let Some((active_tid, monitor_input)) = self.live_input_target() else {
-            return;
-        };
+        // Without a target (e.g. the selected track is frozen) keys play no notes, but the
+        // global shortcuts below still work.
+        let target = self.live_input_target();
 
         let mut pending_cmds: Vec<Command> = Vec::new();
         let mut recorded_on: Vec<(u8, u8)> = Vec::new();
@@ -1507,8 +1531,9 @@ impl DawApp {
             }
 
             for &(key, semitone_offset) in QWERTY_PIANO_KEYS {
-                if self.computer_keyboard_enabled
-                        && no_cmd_mod
+                if let Some((active_tid, monitor_input)) = target
+                    && self.computer_keyboard_enabled
+                    && no_cmd_mod
                     && input.key_pressed(key)
                     && !self.qwerty_held.contains_key(&key)
                 {
@@ -1548,17 +1573,7 @@ impl DawApp {
             self.base_octave = (self.base_octave + octave_delta).clamp(1, 7);
         }
         if toggle_play {
-            if self.record_session.is_some() {
-                let before = self.project.clone();
-                if self.finish_recording(ui_time, true) {
-                    self.history.record_snapshot(&before);
-                    self.update_dirty_state();
-                }
-            } else {
-                let cmd_tx = self.channels.as_mut().map(|c| &mut c.cmd_tx);
-                self.transport
-                    .toggle_play(&mut self.project.transport, cmd_tx);
-            }
+            self.toggle_play_or_finish_recording(ui_time);
         }
         if panic_all {
             self.panic_all_notes();
@@ -1825,7 +1840,7 @@ impl eframe::App for DawApp {
         // Undo needs the pre-edit project, but cloning it every frame is costly for big
         // sessions. Edits only come from input, so skip the copy on hover-only frames
         // (idle, playback) and while an already-started drag is just moving.
-        let frame_before = (frame_may_edit(&ctx, self.gesture_in_progress) || self.timeline.is_renaming() || self.project_title_draft.is_some())
+        let frame_before = (frame_may_edit(&ctx, self.gesture_in_progress) || self.timeline.is_renaming() || self.mixer.is_renaming() || self.project_title_draft.is_some())
             .then(|| self.project.clone());
         let mut frame_gesture_active = false;
         let mut frame_discrete_edited = false;
@@ -2410,11 +2425,6 @@ impl eframe::App for DawApp {
             }
 
             for cmd in timeline_cmds {
-                if let Command::UpsertTrack { track_id, .. } = cmd
-                    && !self.engine_track_ids.contains(&track_id)
-                {
-                    self.engine_track_ids.push(track_id);
-                }
                 self.send_command(cmd);
             }
 
@@ -2461,7 +2471,6 @@ impl eframe::App for DawApp {
                 }
                 self.send_command(Command::RemoveTrack { track_id: del_tid });
                 self.sync_clap_plugins_to_engine(Some(ui_time));
-                self.engine_track_ids.retain(|&id| id != del_tid);
                 self.timeline.clear_track_ui_state(del_tid);
                 self.sync_selection_bounds();
                 timeline_dirty = true;
@@ -2469,7 +2478,8 @@ impl eframe::App for DawApp {
                 frame_discrete_edited = true;
             }
 
-            if let Some(tick) = timeline_seek {
+            // Seeking mid-take would misplace the recording against the timeline.
+            if let Some(tick) = timeline_seek.filter(|_| self.record_session.is_none()) {
                 let cmd_tx = self.channels.as_mut().map(|c| &mut c.cmd_tx);
                 self.transport
                     .issue_seek_tick(tick, &mut self.project.transport, cmd_tx);
@@ -2708,7 +2718,7 @@ impl eframe::App for DawApp {
                         if let Some(message) = p_out.status {
                             self.set_status(message, false, ui_time);
                         }
-                        if let Some(tick) = p_out.seek_tick {
+                        if let Some(tick) = p_out.seek_tick.filter(|_| self.record_session.is_none()) {
                             let cmd_tx = self.channels.as_mut().map(|c| &mut c.cmd_tx);
                             self.transport
                                 .issue_seek_tick(tick, &mut self.project.transport, cmd_tx);
@@ -2873,9 +2883,14 @@ pub(crate) fn click_mute(project: &mut Project, track_id: u64, alt: bool) -> Vec
 /// Solo button: toggles `track_id`; with Alt, solos only this track (or clears every
 /// solo when it already was the only one).
 pub(crate) fn click_solo(project: &mut Project, track_id: u64, alt: bool) -> Vec<Command> {
-    let only_this = project.tracks.iter().all(|t| t.solo == (t.id == track_id));
+    // Return tracks are never soloed (the engine ignores it there).
+    let only_this = project
+        .tracks
+        .iter()
+        .filter(|t| !t.is_return())
+        .all(|t| t.solo == (t.id == track_id));
     let mut cmds = Vec::new();
-    for t in &mut project.tracks {
+    for t in project.tracks.iter_mut().filter(|t| !t.is_return()) {
         let solo = if alt {
             t.id == track_id && !only_this
         } else if t.id == track_id {
@@ -2984,7 +2999,11 @@ pub(crate) fn append_track(project: &mut Project) -> (u64, Command) {
 }
 
 fn track_slider_undo(resp: &egui::Response, gesture_active: &mut bool, discrete_edited: &mut bool) {
-    if resp.drag_started() || resp.dragged() || resp.is_pointer_button_down_on() {
+    // Typing into a value box is one gesture, committed when it loses focus, not one undo
+    // step per keystroke.
+    if resp.drag_started() || resp.dragged() || resp.is_pointer_button_down_on()
+        || (resp.has_focus() && resp.ctx.text_edit_focused())
+    {
         *gesture_active = true;
     } else if resp.double_clicked() || resp.changed() {
         *discrete_edited = true;

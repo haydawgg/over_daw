@@ -114,6 +114,11 @@ fn track_continuous_undo(
 }
 
 impl MixerView {
+    /// Whether a strip's name is being edited inline.
+    pub fn is_renaming(&self) -> bool {
+        self.renaming.is_some()
+    }
+
     /// Updates decayed per-track and master stereo peak meters, peak hold, and clip latches.
     /// The track's current meter level (linear peak of both channels).
     pub fn track_level(&self, track_id: u64) -> f32 {
@@ -494,7 +499,7 @@ impl MixerView {
                                                     {
                                                         mute_request = Some((track.id, ui.input(|i| i.modifiers.alt)));
                                                     }
-                                                    if ui
+                                                    if !track.is_return() && ui
                                                         .add(
                                                             Button::new("S")
                                                                 .min_width(btn_w)
@@ -588,6 +593,11 @@ impl MixerView {
 
                                                 if show_fx {
                                                     ui.separator();
+                                                    // A frozen track plays rendered audio; the
+                                                    // engine bypasses its filter and sends.
+                                                    if frozen {
+                                                        ui.disable();
+                                                    }
                                                     let mut filter_changed = false;
                                                     if ui
                                                         .add(
