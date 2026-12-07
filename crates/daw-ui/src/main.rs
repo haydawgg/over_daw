@@ -513,7 +513,13 @@ impl DawApp {
                 }
                 self.timeline.selection = picked;
             }
-            Scenario::Recording => {
+            Scenario::Recording | Scenario::Recorded => {
+                if scenario == Scenario::Recorded
+                    && let Some(dir) = std::env::var_os("OVERDAW_CAPTURE_PROJECT_DIR")
+                {
+                    // Takes land beside the (unsaved) project path, not in the data directory.
+                    self.current_project_path = Some(std::path::PathBuf::from(dir).join("Capture.json"));
+                }
                 self.record_audio = true;
                 self.count_in_bars = 0;
                 self.start_recording(0.0);
@@ -4345,6 +4351,13 @@ impl eframe::App for DawApp {
         self.draw_audio_settings(&ctx, ui_time);
         self.draw_clap_editor_window(&ctx, ui_time);
         self.draw_shortcuts_window(&ctx);
+        if self.capture.as_ref().is_some_and(capture::Capture::stop_recording_now) {
+            let before = self.project.clone();
+            if self.finish_recording(ui_time, true) {
+                self.history.record_snapshot(&before);
+                self.update_dirty_state();
+            }
+        }
         if let Some(capture) = &mut self.capture {
             capture.tick(&ctx);
         }

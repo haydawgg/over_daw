@@ -26,6 +26,8 @@ pub(crate) enum Scenario {
     Panels,
     /// An audio take recording from the default input (needs an input device).
     Recording,
+    /// A two-second take recorded and stopped, so the new audio clip shows.
+    Recorded,
 }
 
 pub(crate) struct Capture {
@@ -45,6 +47,7 @@ impl Capture {
             Ok("mixer") => Scenario::Mixer,
             Ok("panels") => Scenario::Panels,
             Ok("recording") => Scenario::Recording,
+            Ok("recorded") => Scenario::Recorded,
             _ => Scenario::Demo,
         };
         Some(Self {
@@ -54,6 +57,11 @@ impl Capture {
             requested: false,
             done: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// `true` on the one frame where the Recorded scenario stops its take.
+    pub(crate) fn stop_recording_now(&self) -> bool {
+        self.scenario == Scenario::Recorded && self.frames == 150
     }
 
     /// Call once per frame. Requests the screenshot after the layout has settled and exits
@@ -73,7 +81,11 @@ impl Capture {
             std::process::exit(0);
         }
         // A recording needs a couple of seconds of input to show.
-        let settle = if self.scenario == Scenario::Recording { 150 } else { 30 };
+        let settle = match self.scenario {
+            Scenario::Recording => 150,
+            Scenario::Recorded => 190,
+            _ => 30,
+        };
         if !self.requested && self.frames >= settle {
             self.requested = true;
             let path = self.path.clone();
