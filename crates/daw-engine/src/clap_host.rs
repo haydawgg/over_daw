@@ -214,6 +214,30 @@ pub fn clap_bundle_paths(search_paths: &[PathBuf]) -> Vec<PathBuf> {
     bundles
 }
 
+/// Pseudo bundle path under which OverDAW's built-in plugins are saved in projects.
+pub const BUILTIN_BUNDLE_PATH: &str = "builtin:overdaw";
+
+/// Whether `path` names OverDAW's in-process built-in plugin bundle rather than a file.
+#[must_use]
+pub fn is_builtin_bundle(path: &Path) -> bool {
+    path.as_os_str() == BUILTIN_BUNDLE_PATH
+}
+
+fn builtin_entry() -> Result<PluginEntry, ClapHostError> {
+    PluginEntry::load_from_clack::<daw_plugins::OverDawEntry>(c"builtin:overdaw")
+        .map_err(|err| ClapHostError::EntryLoad(err.to_string()))
+}
+
+/// Descriptors for OverDAW's built-in instruments and effects (always available, no scan needed).
+#[must_use]
+pub fn builtin_clap_plugins() -> Vec<DiscoveredClapPlugin> {
+    let mut discovered = Vec::new();
+    if let Ok(entry) = builtin_entry() {
+        describe_entry(&entry, Path::new(BUILTIN_BUNDLE_PATH), &mut HashSet::new(), &mut discovered);
+    }
+    discovered
+}
+
 fn scan_bundles(bundle_paths: Vec<PathBuf>) -> Vec<DiscoveredClapPlugin> {
     let mut discovered = Vec::new();
     let mut seen_plugins = HashSet::new();
@@ -223,8 +247,27 @@ fn scan_bundles(bundle_paths: Vec<PathBuf>) -> Vec<DiscoveredClapPlugin> {
         let Ok(entry) = (unsafe { PluginEntry::load(&bundle_path) }) else {
             continue;
         };
+        describe_entry(&entry, &bundle_path, &mut seen_plugins, &mut discovered);
+    }
+
+    discovered.sort_by(|a, b| {
+        a.name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    discovered
+}
+
+fn describe_entry(
+    entry: &PluginEntry,
+    bundle_path: &Path,
+    seen_plugins: &mut HashSet<(PathBuf, String)>,
+    discovered: &mut Vec<DiscoveredClapPlugin>,
+) {
+    {
         let Some(factory) = entry.get_plugin_factory() else {
-            continue;
+            return;
         };
 
         for descriptor in factory.plugin_descriptors() {
@@ -235,7 +278,7 @@ fn scan_bundles(bundle_paths: Vec<PathBuf>) -> Vec<DiscoveredClapPlugin> {
             if id.trim().is_empty() {
                 continue;
             }
-            if !seen_plugins.insert((bundle_path.clone(), id.clone())) {
+            if !seen_plugins.insert((bundle_path.to_path_buf(), id.clone())) {
                 continue;
             }
 
@@ -274,7 +317,7 @@ fn scan_bundles(bundle_paths: Vec<PathBuf>) -> Vec<DiscoveredClapPlugin> {
                 || !is_instrument;
 
             discovered.push(DiscoveredClapPlugin {
-                path: bundle_path.clone(),
+                path: bundle_path.to_path_buf(),
                 id,
                 name,
                 vendor,
@@ -286,14 +329,13 @@ fn scan_bundles(bundle_paths: Vec<PathBuf>) -> Vec<DiscoveredClapPlugin> {
             });
         }
     }
+}
 
-    discovered.sort_by(|a, b| {
-        a.name
-            .to_ascii_lowercase()
-            .cmp(&b.name.to_ascii_lowercase())
-            .then_with(|| a.id.cmp(&b.id))
-    });
-    discovered
+/// A `.clap` file, or on macOS a `.clap` bundle directory. Elsewhere a directory named
+/// `*.clap` is just a folder (Cardinal ships `Cardinal.clap\` holding several plug-ins).
+fn is_clap_bundle(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("clap"))
+        && (cfg!(target_os = "macos") || !path.is_dir())
 }
 
 fn collect_clap_bundles(
@@ -305,10 +347,7 @@ fn collect_clap_bundles(
     if depth > MAX_SCAN_DEPTH || !dir.exists() {
         return;
     }
-    if dir
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("clap"))
-    {
+    if is_clap_bundle(dir) {
         if visited.insert(dir.to_path_buf()) {
             out.push(dir.to_path_buf());
         }
@@ -320,10 +359,7 @@ fn collect_clap_bundles(
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("clap"))
-        {
+        if is_clap_bundle(&path) {
             if visited.insert(path.clone()) {
                 out.push(path);
             }
@@ -609,6 +645,18 @@ impl LoadedClapPlugin {
         max_frames: usize,
         initial_state: Option<&[u8]>,
     ) -> Result<(Self, Box<ClapAudioNode>), ClapHostError> {
+        if is_builtin_bundle(path) {
+            return Self::load_from_entry(
+                &builtin_entry()?,
+                BUILTIN_BUNDLE_PATH,
+                plugin_id,
+                plugin_name,
+                role,
+                sample_rate,
+                max_frames,
+                initial_state,
+            );
+        }
         // SAFETY: Loading external `.clap` bundles invokes OS dynamic library entrypoints per CLAP spec.
         let path = path.canonicalize().map_err(|e| ClapHostError::EntryLoad(e.to_string()))?;
         let trusted = path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("clap"))
@@ -2298,6 +2346,23 @@ pub(crate) mod tests {
         assert!(scan_clap_plugins_in(&missing).is_empty());
     }
 
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn scanner_looks_inside_folders_named_like_bundles() {
+        let root = std::env::temp_dir().join(format!("overdaw_scan_{}", std::process::id()));
+        let folder = root.join("Cardinal.clap");
+        fs::create_dir_all(folder.join("resources")).unwrap();
+        for name in ["CardinalSynth.clap", "CardinalFX.clap"] {
+            fs::write(folder.join(name), b"not a real library").unwrap();
+        }
+        let found: Vec<_> = clap_bundle_paths(std::slice::from_ref(&root))
+            .into_iter()
+            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(found, ["CardinalFX.clap", "CardinalSynth.clap"]);
+    }
+
     #[test]
     fn transport_carries_quarter_note_tempo_loop_and_meter_while_paused() {
         let ctx = AudioRenderContext {
@@ -2473,5 +2538,59 @@ pub(crate) mod tests {
         assert_ne!(loaded_synth.instance_id(), old_id);
         assert_eq!(loaded_synth.save_state().unwrap(), state_bytes);
         loaded_synth.deactivate_node(restarted);
+    }
+
+    #[test]
+    fn builtin_plugins_are_listed_and_render_through_the_host() {
+        let builtins = builtin_clap_plugins();
+        let find = |id: &str| builtins.iter().find(|p| p.id == id).unwrap_or_else(|| panic!("{id} missing"));
+        for id in ["org.overdaw.drums", "org.overdaw.fm-keys"] {
+            assert!(find(id).is_instrument && !find(id).is_effect, "{id} should be an instrument");
+        }
+        for id in ["org.overdaw.chorus", "org.overdaw.compressor"] {
+            assert!(find(id).is_effect && !find(id).is_instrument, "{id} should be an effect");
+        }
+        assert!(builtins.iter().all(|p| is_builtin_bundle(&p.path)));
+
+        let load = |id: &str, role, state: Option<&[u8]>| {
+            LoadedClapPlugin::load_from_path(Path::new(BUILTIN_BUNDLE_PATH), id, "", role, 48_000, 256, state).unwrap()
+        };
+        let (mut drums, drums_node) = load("org.overdaw.drums", ClapPluginRole::Instrument, None);
+        let (mut comp, comp_node) = load("org.overdaw.compressor", ClapPluginRole::Effect, None);
+
+        let params = drums.list_params();
+        let level = params.iter().find(|p| p.name == "Level").expect("drum level param");
+        assert_eq!(level.display, "+0.0 dB");
+        assert_eq!(drums.format_param_value(level.id, -6.0).as_deref(), Some("-6.0 dB"));
+
+        let mut rack = ClapPluginRack::new(256);
+        rack.swap_node(1, ClapPluginRole::Instrument, Some(drums_node)).unwrap();
+        rack.swap_node(1, ClapPluginRole::Effect, Some(comp_node)).unwrap();
+        let mut out_l = [0.0_f32; 256];
+        let mut out_r = [0.0_f32; 256];
+        let mut peak = 0.0_f32;
+        assert_no_alloc(|| {
+            rack.queue_note_on(1, 10, 36, 127, Some(1));
+            for _ in 0..8 {
+                out_l.fill(0.0);
+                out_r.fill(0.0);
+                rack.process_instrument_add(1, &mut out_l, &mut out_r, 256, None);
+                rack.process_effect_in_place(1, &mut out_l, &mut out_r, 256, None);
+                peak = out_l.iter().chain(&out_r).fold(peak, |m, s| m.max(s.abs()));
+            }
+        });
+        assert!(peak > 0.05 && peak <= 1.0, "kick through compressor peaked at {peak}");
+
+        // Saved state survives a reload with the same values.
+        let (inst, fx) = rack.take_track(1);
+        let state = drums.save_state().unwrap();
+        drums.deactivate_node(inst.unwrap());
+        comp.deactivate_node(fx.unwrap());
+        let (mut reloaded, node) = load("org.overdaw.drums", ClapPluginRole::Instrument, Some(&state));
+        assert_eq!(reloaded.save_state().unwrap(), state);
+        reloaded.deactivate_node(node);
+
+        let missing = LoadedClapPlugin::load_from_path(Path::new(BUILTIN_BUNDLE_PATH), "org.overdaw.nope", "", ClapPluginRole::Effect, 48_000, 256, None);
+        assert!(missing.is_err());
     }
 }

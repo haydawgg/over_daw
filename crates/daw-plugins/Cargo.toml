@@ -1,0 +1,13 @@
+[package]
+name = "daw-plugins"
+description = "OverDAW's built-in CLAP instruments and effects"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+clack-plugin.workspace = true
+clack-extensions = { version = "0.2", features = ["clack-plugin", "audio-ports", "note-ports", "params", "state"] }
+
+[dev-dependencies]
+assert_no_alloc.workspace = true

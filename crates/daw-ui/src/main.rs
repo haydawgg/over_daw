@@ -352,7 +352,7 @@ impl DawApp {
             master_clipped: false,
             meter_peak_right: 0.0,
             retired_garbage_count: 0,
-            discovered_claps: Vec::new(),
+            discovered_claps: daw_engine::clap_host::builtin_clap_plugins(),
             clap_scan_rx: None,
             clap_editor_slot: None,
             clap_param_filter: String::new(),
@@ -1492,7 +1492,7 @@ impl DawApp {
                         })
                         .peekable();
                     if plugins.peek().is_none() {
-                        ui.weak("No plugins listed. Use Scan Plugins to search.");
+                        ui.weak("No plugins listed. Use Scan to search the CLAP folders.");
                     }
                     for plugin in plugins {
                         let selected = slot.as_ref().is_some_and(|cfg| {
@@ -1500,7 +1500,11 @@ impl DawApp {
                         });
                         if ui
                             .selectable_label(selected, &plugin.name)
-                            .on_hover_text(plugin.path.display().to_string())
+                            .on_hover_text(if daw_engine::clap_host::is_builtin_bundle(&plugin.path) {
+                                format!("Built into OverDAW. {}", plugin.description.as_deref().unwrap_or_default())
+                            } else {
+                                plugin.path.display().to_string()
+                            })
                             .clicked()
                             && !selected
                         {

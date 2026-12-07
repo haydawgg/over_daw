@@ -433,7 +433,8 @@ fn validate_destination(
                         .clap_instrument
                         .iter()
                         .chain(track.clap_effect.iter())
-                        .map(|plugin| Path::new(&plugin.bundle_path)),
+                        .map(|plugin| Path::new(&plugin.bundle_path))
+                        .filter(|path| !crate::clap_host::is_builtin_bundle(path)),
                 )
         }));
     protected.try_for_each(|source| {
@@ -659,6 +660,29 @@ mod tests {
         let result = export_project_to_wav(&project, &destination, config).unwrap();
         std::fs::remove_file(destination).unwrap();
         assert!(result.peak_amplitude > 0.0);
+    }
+
+    #[test]
+    fn export_renders_builtin_instruments_and_effects() {
+        let mut project = Project::demo_4bar();
+        for track in &mut project.tracks {
+            track.clap_instrument = Some(daw_core::ClapPluginConfig {
+                bundle_path: crate::clap_host::BUILTIN_BUNDLE_PATH.to_owned(),
+                plugin_id: "org.overdaw.fm-keys".to_owned(),
+                plugin_name: "OverDAW FM Keys".to_owned(),
+                ..Default::default()
+            });
+            track.clap_effect = Some(daw_core::ClapPluginConfig {
+                bundle_path: crate::clap_host::BUILTIN_BUNDLE_PATH.to_owned(),
+                plugin_id: "org.overdaw.chorus".to_owned(),
+                ..Default::default()
+            });
+        }
+        let destination = temp_wav_path("builtin_plugins");
+        let config = ExportConfig { sample_rate: 8_000, tail_secs: 0.5, ..Default::default() };
+        let summary = export_project_to_wav(&project, &destination, config).unwrap();
+        std::fs::remove_file(destination).unwrap();
+        assert!(summary.peak_amplitude > 0.01, "built-ins rendered silence");
     }
 
     #[test]

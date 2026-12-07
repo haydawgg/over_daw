@@ -110,7 +110,8 @@ pub fn export(
 }
 
 pub fn scan() -> Vec<DiscoveredClapPlugin> {
-    let mut plugins = Vec::new();
+    // Built-ins are our own code, so they are listed in-process instead of in a scan worker.
+    let mut plugins = daw_engine::clap_host::builtin_clap_plugins();
     let Ok(dir) = tempfile::tempdir() else {
         return plugins;
     };

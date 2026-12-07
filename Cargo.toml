@@ -4,6 +4,8 @@ members = [
     "crates/daw-core",
     "crates/daw-engine",
     "crates/daw-ui",
+    "crates/daw-plugins",
+    "crates/overdaw-clap",
 ]
 
 [workspace.package]
@@ -14,6 +16,7 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 daw-core = { path = "crates/daw-core" }
 daw-engine = { path = "crates/daw-engine" }
+daw-plugins = { path = "crates/daw-plugins" }
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
 cpal = "0.18"

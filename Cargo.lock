@@ -1038,11 +1038,21 @@ dependencies = [
  "clack-plugin",
  "cpal",
  "daw-core",
+ "daw-plugins",
  "hound",
  "midir",
  "rtrb",
  "serde",
  "symphonia",
+]
+
+[[package]]
+name = "daw-plugins"
+version = "0.1.0"
+dependencies = [
+ "assert_no_alloc",
+ "clack-extensions",
+ "clack-plugin",
 ]
 
 [[package]]
@@ -2963,6 +2973,14 @@ checksum = "54a351c59c9045dfd196da7bc84279dbe6d891c2fc0bb19b988de169dd60f1c9"
 dependencies = [
  "libc",
  "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "overdaw-clap"
+version = "0.1.0"
+dependencies = [
+ "clack-plugin",
+ "daw-plugins",
 ]
 
 [[package]]

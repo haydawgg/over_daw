@@ -1,0 +1,594 @@
+//! Generic CLAP glue shared by every built-in plugin.
+//!
+//! A plugin only implements [`Kernel`]: its DSP, its note handling and a static parameter table.
+//! [`BuiltinPlugin`] turns that into a full CLAP plugin with audio/note ports, automatable
+//! parameters, saved state and sample-accurate event handling.
+
+use std::ffi::CStr;
+use std::io::{Read, Write};
+use std::marker::PhantomData;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use clack_extensions::audio_ports::{
+    AudioPortFlags, AudioPortInfo, AudioPortInfoWriter, AudioPortType, PluginAudioPorts,
+    PluginAudioPortsImpl,
+};
+use clack_extensions::note_ports::{
+    NoteDialect, NoteDialects, NotePortInfo, NotePortInfoWriter, PluginNotePorts,
+    PluginNotePortsImpl,
+};
+use clack_extensions::params::{
+    HostParams, ParamDisplayWriter, ParamInfo, ParamInfoFlags, ParamInfoWriter, ParamRescanFlags,
+    PluginAudioProcessorParams, PluginMainThreadParams, PluginParams,
+};
+use clack_extensions::state::{PluginState, PluginStateImpl};
+use clack_plugin::events::Match;
+use clack_plugin::events::spaces::CoreEventSpace;
+use clack_plugin::host::HostInfo;
+use clack_plugin::prelude::*;
+use clack_plugin::stream::{InputStream, OutputStream};
+use clack_plugin::utils::Cookie;
+
+/// Upper bound on parameters per plugin, so the audio thread can keep a fixed-size copy.
+pub const MAX_PARAMS: usize = 16;
+/// Pitch-bend range applied to MIDI pitch-wheel messages, in semitones.
+pub const PITCH_BEND_RANGE: f32 = 2.0;
+
+const STATE_MAGIC: &[u8; 4] = b"ODP1";
+
+/// How a parameter value is shown to the user.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unit {
+    /// 0..1 shown as 0..100 %.
+    Percent,
+    Decibels,
+    Hertz,
+    Milliseconds,
+    Seconds,
+    /// `n : 1` compression ratios.
+    Ratio,
+    /// Frequency multiples such as FM operator ratios.
+    Multiplier,
+    Cents,
+    /// Plain number with two decimals.
+    Plain,
+}
+
+/// Static description of one automatable parameter.
+#[derive(Clone, Copy, Debug)]
+pub struct ParamSpec {
+    pub id: u32,
+    pub name: &'static str,
+    pub min: f64,
+    pub max: f64,
+    pub default: f64,
+    pub unit: Unit,
+    pub stepped: bool,
+}
+
+impl ParamSpec {
+    pub const fn new(
+        id: u32,
+        name: &'static str,
+        min: f64,
+        max: f64,
+        default: f64,
+        unit: Unit,
+    ) -> Self {
+        Self {
+            id,
+            name,
+            min,
+            max,
+            default,
+            unit,
+            stepped: false,
+        }
+    }
+
+    pub const fn stepped(mut self) -> Self {
+        self.stepped = true;
+        self
+    }
+
+    fn clamp(&self, value: f64) -> f64 {
+        if !value.is_finite() {
+            return self.default;
+        }
+        let value = value.clamp(self.min, self.max);
+        if self.stepped { value.round() } else { value }
+    }
+
+    fn format(&self, value: f64, out: &mut impl std::fmt::Write) -> std::fmt::Result {
+        match self.unit {
+            Unit::Percent => write!(out, "{:.0} %", value * 100.0),
+            Unit::Decibels => write!(out, "{value:+.1} dB"),
+            Unit::Hertz if value >= 1000.0 => write!(out, "{:.2} kHz", value / 1000.0),
+            Unit::Hertz => write!(out, "{value:.2} Hz"),
+            Unit::Milliseconds => write!(out, "{value:.1} ms"),
+            Unit::Seconds => write!(out, "{value:.2} s"),
+            Unit::Ratio => write!(out, "{value:.1} : 1"),
+            Unit::Multiplier if self.stepped => write!(out, "x{value:.0}"),
+            Unit::Multiplier => write!(out, "x{value:.2}"),
+            Unit::Cents => write!(out, "{value:.1} ct"),
+            Unit::Plain => write!(out, "{value:.2}"),
+        }
+    }
+
+    fn parse(&self, text: &str) -> Option<f64> {
+        let lower = text.trim().to_ascii_lowercase();
+        let number: String = lower
+            .trim_start_matches('x')
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+'))
+            .collect();
+        let mut value: f64 = number.parse().ok()?;
+        match self.unit {
+            Unit::Percent => value /= 100.0,
+            Unit::Hertz if lower.ends_with("khz") => value *= 1000.0,
+            Unit::Milliseconds
+                if lower.ends_with(" s") || (lower.ends_with('s') && !lower.ends_with("ms")) =>
+            {
+                value *= 1000.0
+            }
+            _ => {}
+        }
+        Some(self.clamp(value))
+    }
+}
+
+/// Static metadata for a built-in plugin.
+pub struct PluginInfo {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub description: &'static str,
+    pub features: &'static [&'static CStr],
+    pub instrument: bool,
+    pub params: &'static [ParamSpec],
+}
+
+impl PluginInfo {
+    pub fn descriptor(&self) -> PluginDescriptor {
+        PluginDescriptor::new(self.id, self.name)
+            .with_vendor(crate::VENDOR)
+            .with_url(crate::URL)
+            .with_version(env!("CARGO_PKG_VERSION"))
+            .with_description(self.description)
+            .with_features(self.features.iter().copied())
+    }
+
+    fn spec(&self, id: u32) -> Option<(usize, &ParamSpec)> {
+        self.params
+            .iter()
+            .enumerate()
+            .find(|(_, spec)| spec.id == id)
+    }
+}
+
+/// The DSP half of a built-in plugin. Everything here runs on the audio thread except `new`.
+pub trait Kernel: Send + Sized + 'static {
+    const INFO: PluginInfo;
+
+    /// Allocates all buffers the kernel will ever need. Called during activation.
+    fn new(sample_rate: f32, max_frames: usize) -> Self;
+    fn reset(&mut self);
+    fn note_on(&mut self, _key: u8, _velocity: f32) {}
+    fn note_off(&mut self, _key: u8) {}
+    /// Silences every voice immediately.
+    fn choke(&mut self) {
+        self.reset();
+    }
+    fn pitch_bend(&mut self, _semitones: f32) {}
+    /// Renders one span of audio. Effects receive their input already in `left`/`right`;
+    /// instruments receive silence. `params` is indexed like [`PluginInfo::params`].
+    fn render(&mut self, params: &[f32], left: &mut [f32], right: &mut [f32]);
+}
+
+/// Parameter values shared between the main and audio threads (f64 bits per slot).
+pub struct SharedParams {
+    values: [AtomicU64; MAX_PARAMS],
+}
+
+impl SharedParams {
+    fn new(specs: &[ParamSpec]) -> Self {
+        let values = std::array::from_fn(|index| {
+            AtomicU64::new(specs.get(index).map_or(0.0, |spec| spec.default).to_bits())
+        });
+        Self { values }
+    }
+
+    fn get(&self, index: usize) -> f64 {
+        f64::from_bits(self.values[index].load(Ordering::Relaxed))
+    }
+
+    fn set(&self, index: usize, value: f64) {
+        self.values[index].store(value.to_bits(), Ordering::Relaxed);
+    }
+}
+
+impl PluginShared<'_> for SharedParams {}
+
+/// Turns a [`Kernel`] into a CLAP plugin.
+pub struct BuiltinPlugin<K>(PhantomData<K>);
+
+pub struct BuiltinMainThread<'a, K> {
+    shared: &'a SharedParams,
+    host: HostMainThreadHandle<'a>,
+    host_params: Option<HostParams>,
+    _kernel: PhantomData<fn() -> K>,
+}
+
+pub struct BuiltinProcessor<'a, K> {
+    kernel: K,
+    shared: &'a SharedParams,
+    params: [f32; MAX_PARAMS],
+    scratch: Box<[f32]>,
+}
+
+impl<K: Kernel> Plugin for BuiltinPlugin<K> {
+    type AudioProcessor<'a> = BuiltinProcessor<'a, K>;
+    type Shared<'a> = SharedParams;
+    type MainThread<'a> = BuiltinMainThread<'a, K>;
+
+    fn declare_extensions(builder: &mut PluginExtensions<Self>, _shared: Option<&SharedParams>) {
+        builder
+            .register::<PluginAudioPorts>()
+            .register::<PluginParams>()
+            .register::<PluginState>();
+        if K::INFO.instrument {
+            builder.register::<PluginNotePorts>();
+        }
+    }
+}
+
+impl<K: Kernel> BuiltinPlugin<K> {
+    pub(crate) fn instantiate<'a>(
+        host_info: HostInfo<'a>,
+        descriptor: &'a PluginDescriptor,
+    ) -> clack_plugin::plugin::PluginInstance<'a> {
+        clack_plugin::plugin::PluginInstance::new::<Self>(
+            host_info,
+            descriptor,
+            |_host| Ok(SharedParams::new(K::INFO.params)),
+            |host, shared| {
+                let host_params = host.get_extension::<HostParams>();
+                Ok(BuiltinMainThread {
+                    shared,
+                    host,
+                    host_params,
+                    _kernel: PhantomData,
+                })
+            },
+        )
+    }
+}
+
+fn apply_param_events<'e>(
+    shared: &SharedParams,
+    events: impl IntoIterator<Item = &'e UnknownEvent>,
+    info: &PluginInfo,
+    mut local: Option<&mut [f32; MAX_PARAMS]>,
+) {
+    for event in events {
+        if let Some(CoreEventSpace::ParamValue(change)) = event.as_core_event()
+            && let Some(id) = change.param_id()
+            && let Some((index, spec)) = info.spec(id.get())
+        {
+            let value = spec.clamp(change.value());
+            shared.set(index, value);
+            if let Some(local) = local.as_deref_mut() {
+                local[index] = value as f32;
+            }
+        }
+    }
+}
+
+impl<'a, K: Kernel> PluginMainThread<'a, SharedParams> for BuiltinMainThread<'a, K> {}
+
+impl<K: Kernel> PluginAudioPortsImpl for BuiltinMainThread<'_, K> {
+    fn count(&self, is_input: bool) -> u32 {
+        u32::from(!is_input || !K::INFO.instrument)
+    }
+
+    fn get(&self, index: u32, is_input: bool, writer: &mut AudioPortInfoWriter) {
+        if index == 0 && PluginAudioPortsImpl::count(self, is_input) == 1 {
+            writer.set(&AudioPortInfo {
+                id: ClapId::new(0),
+                name: if is_input { b"Input" } else { b"Output" },
+                channel_count: 2,
+                flags: AudioPortFlags::IS_MAIN,
+                port_type: Some(AudioPortType::STEREO),
+                in_place_pair: (!K::INFO.instrument).then(|| ClapId::new(0)),
+            });
+        }
+    }
+}
+
+impl<K: Kernel> PluginNotePortsImpl for BuiltinMainThread<'_, K> {
+    fn count(&self, is_input: bool) -> u32 {
+        u32::from(is_input && K::INFO.instrument)
+    }
+
+    fn get(&self, index: u32, is_input: bool, writer: &mut NotePortInfoWriter) {
+        if index == 0 && PluginNotePortsImpl::count(self, is_input) == 1 {
+            writer.set(&NotePortInfo {
+                id: ClapId::new(0),
+                name: b"Notes",
+                supported_dialects: NoteDialects::CLAP | NoteDialects::MIDI,
+                preferred_dialect: Some(NoteDialect::Clap),
+            });
+        }
+    }
+}
+
+impl<K: Kernel> PluginMainThreadParams for BuiltinMainThread<'_, K> {
+    fn count(&self) -> u32 {
+        K::INFO.params.len() as u32
+    }
+
+    fn get_info(&self, param_index: u32, info: &mut ParamInfoWriter) {
+        let Some(spec) = K::INFO.params.get(param_index as usize) else {
+            return;
+        };
+        let mut flags = ParamInfoFlags::IS_AUTOMATABLE;
+        if spec.stepped {
+            flags |= ParamInfoFlags::IS_STEPPED;
+        }
+        info.set(&ParamInfo {
+            id: ClapId::new(spec.id),
+            flags,
+            cookie: Cookie::empty(),
+            name: spec.name.as_bytes(),
+            module: b"",
+            min_value: spec.min,
+            max_value: spec.max,
+            default_value: spec.default,
+        });
+    }
+
+    fn get_value(&self, param_id: ClapId) -> Option<f64> {
+        K::INFO
+            .spec(param_id.get())
+            .map(|(index, _)| self.shared.get(index))
+    }
+
+    fn value_to_text(
+        &self,
+        param_id: ClapId,
+        value: f64,
+        writer: &mut ParamDisplayWriter,
+    ) -> std::fmt::Result {
+        let (_, spec) = K::INFO.spec(param_id.get()).ok_or(std::fmt::Error)?;
+        spec.format(value, writer)
+    }
+
+    fn text_to_value(&self, param_id: ClapId, text: &CStr) -> Option<f64> {
+        let (_, spec) = K::INFO.spec(param_id.get())?;
+        spec.parse(text.to_str().ok()?)
+    }
+
+    fn flush(&self, input: &InputEvents, _output: &mut OutputEvents) {
+        apply_param_events(self.shared, input, &K::INFO, None);
+    }
+}
+
+impl<K: Kernel> PluginStateImpl for BuiltinMainThread<'_, K> {
+    fn save(&self, output: &mut OutputStream) -> Result<(), PluginError> {
+        output.write_all(STATE_MAGIC)?;
+        output.write_all(&(K::INFO.params.len() as u32).to_le_bytes())?;
+        for (index, spec) in K::INFO.params.iter().enumerate() {
+            output.write_all(&spec.id.to_le_bytes())?;
+            output.write_all(&self.shared.get(index).to_le_bytes())?;
+        }
+        Ok(())
+    }
+
+    fn load(&self, input: &mut InputStream) -> Result<(), PluginError> {
+        let mut magic = [0_u8; 4];
+        input.read_exact(&mut magic)?;
+        if &magic != STATE_MAGIC {
+            return Err(PluginError::Message("not an OverDAW plugin preset"));
+        }
+        let mut word = [0_u8; 4];
+        input.read_exact(&mut word)?;
+        let count = u32::from_le_bytes(word).min(1024);
+        for _ in 0..count {
+            let mut value = [0_u8; 8];
+            input.read_exact(&mut word)?;
+            input.read_exact(&mut value)?;
+            // Unknown ids come from newer versions; skip them so old builds still load the rest.
+            if let Some((index, spec)) = K::INFO.spec(u32::from_le_bytes(word)) {
+                self.shared
+                    .set(index, spec.clamp(f64::from_le_bytes(value)));
+            }
+        }
+        if let Some(host_params) = &self.host_params {
+            host_params.rescan(&self.host, ParamRescanFlags::VALUES);
+        }
+        Ok(())
+    }
+}
+
+impl<'a, K: Kernel> PluginAudioProcessor<'a, SharedParams, BuiltinMainThread<'a, K>>
+    for BuiltinProcessor<'a, K>
+{
+    fn activate(
+        _host: HostAudioProcessorHandle<'a>,
+        _main_thread: &BuiltinMainThread<'a, K>,
+        shared: &'a SharedParams,
+        audio_config: PluginAudioConfiguration,
+    ) -> Result<Self, PluginError> {
+        let max_frames = (audio_config.max_frames_count as usize).max(1);
+        Ok(Self {
+            kernel: K::new(audio_config.sample_rate as f32, max_frames),
+            shared,
+            params: [0.0; MAX_PARAMS],
+            scratch: vec![0.0; max_frames].into_boxed_slice(),
+        })
+    }
+
+    fn process(
+        &mut self,
+        _process: Process,
+        mut audio: Audio,
+        events: Events,
+    ) -> Result<ProcessStatus, PluginError> {
+        for index in 0..K::INFO.params.len() {
+            self.params[index] = self.shared.get(index) as f32;
+        }
+        // Hosts may call process with no buffers just to deliver parameter changes, so the
+        // event loop below always runs, rendering into empty slices when there is no audio.
+        let mut port = audio.port_pair(0);
+        let channels = match port.as_mut() {
+            Some(port) => Some(port.channels()?.into_f32().ok_or(PluginError::Message(
+                "OverDAW plugins process 32-bit audio only",
+            ))?),
+            None => None,
+        };
+        let frames = channels
+            .as_ref()
+            .map_or(0, |channels| channels.frames_count() as usize);
+        let (left, right): (&mut [f32], &mut [f32]) = match channels {
+            Some(mut channels) => {
+                let left = channel_output(channels.channel_pair(0), K::INFO.instrument);
+                let right = channel_output(channels.channel_pair(1), K::INFO.instrument);
+                match (left, right) {
+                    (Some(left), Some(right)) => (left, right),
+                    (Some(mono), None) | (None, Some(mono)) => {
+                        let len = frames.min(self.scratch.len()).min(mono.len());
+                        let scratch = &mut self.scratch[..len];
+                        scratch.copy_from_slice(&mono[..len]);
+                        (mono, scratch)
+                    }
+                    (None, None) => (Default::default(), Default::default()),
+                }
+            }
+            None => (Default::default(), Default::default()),
+        };
+        let frames = frames.min(left.len()).min(right.len());
+
+        let mut cursor = 0;
+        for event in events.input {
+            let at = (event.header().time() as usize).min(frames);
+            if at > cursor {
+                self.kernel.render(
+                    &self.params[..],
+                    &mut left[cursor..at],
+                    &mut right[cursor..at],
+                );
+                cursor = at;
+            }
+            handle_event(&mut self.kernel, self.shared, &mut self.params, event);
+        }
+        if frames > cursor {
+            self.kernel.render(
+                &self.params[..],
+                &mut left[cursor..frames],
+                &mut right[cursor..frames],
+            );
+        }
+        Ok(ProcessStatus::Continue)
+    }
+
+    fn reset(&mut self) {
+        self.kernel.reset();
+    }
+}
+
+fn channel_output(pair: Option<ChannelPair<'_, f32>>, instrument: bool) -> Option<&mut [f32]> {
+    match pair? {
+        ChannelPair::InputOnly(_) => None,
+        ChannelPair::OutputOnly(output) => {
+            output.fill(0.0);
+            Some(output)
+        }
+        ChannelPair::InputOutput(input, output) => {
+            if instrument {
+                output.fill(0.0);
+            } else {
+                output.copy_from_slice(input);
+            }
+            Some(output)
+        }
+        ChannelPair::InPlace(output) => {
+            if instrument {
+                output.fill(0.0);
+            }
+            Some(output)
+        }
+    }
+}
+
+fn handle_event<K: Kernel>(
+    kernel: &mut K,
+    shared: &SharedParams,
+    params: &mut [f32; MAX_PARAMS],
+    event: &UnknownEvent,
+) {
+    {
+        match event.as_core_event() {
+            Some(CoreEventSpace::NoteOn(note)) => {
+                if let Match::Specific(key) = note.key() {
+                    if note.velocity() > 0.0 {
+                        kernel.note_on(key.min(127) as u8, note.velocity() as f32);
+                    } else {
+                        kernel.note_off(key.min(127) as u8);
+                    }
+                }
+            }
+            Some(CoreEventSpace::NoteOff(note)) => match note.key() {
+                Match::Specific(key) => kernel.note_off(key.min(127) as u8),
+                Match::All => (0..128).for_each(|key| kernel.note_off(key)),
+            },
+            Some(CoreEventSpace::NoteChoke(_)) => kernel.choke(),
+            Some(CoreEventSpace::ParamValue(_)) => {
+                apply_param_events(shared, [event], &K::INFO, Some(params));
+            }
+            Some(CoreEventSpace::Midi(midi)) => {
+                let [status, data1, data2] = midi.data();
+                match status & 0xF0 {
+                    0x90 if data2 > 0 => kernel.note_on(data1 & 0x7F, f32::from(data2) / 127.0),
+                    0x80 | 0x90 => kernel.note_off(data1 & 0x7F),
+                    0xE0 => {
+                        let bend = (i32::from(data2 & 0x7F) << 7 | i32::from(data1 & 0x7F)) - 8192;
+                        kernel.pitch_bend(bend as f32 / 8192.0 * PITCH_BEND_RANGE);
+                    }
+                    0xB0 if data1 == 120 => kernel.choke(),
+                    0xB0 if data1 == 123 => (0..128).for_each(|key| kernel.note_off(key)),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl<K: Kernel> PluginAudioProcessorParams for BuiltinProcessor<'_, K> {
+    fn flush(&mut self, input: &InputEvents, _output: &mut OutputEvents) {
+        apply_param_events(self.shared, input, &K::INFO, Some(&mut self.params));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn params_format_and_parse_round_trip() {
+        let spec = ParamSpec::new(1, "Cutoff", 20.0, 20_000.0, 1000.0, Unit::Hertz);
+        let mut text = String::new();
+        spec.format(2500.0, &mut text).unwrap();
+        assert_eq!(text, "2.50 kHz");
+        assert_eq!(spec.parse(&text), Some(2500.0));
+        assert_eq!(spec.parse("50000"), Some(20_000.0));
+
+        let mix = ParamSpec::new(2, "Mix", 0.0, 1.0, 0.5, Unit::Percent);
+        assert_eq!(mix.parse("25 %"), Some(0.25));
+        let ms = ParamSpec::new(3, "Release", 1.0, 2000.0, 100.0, Unit::Milliseconds);
+        assert_eq!(ms.parse("0.5 s"), Some(500.0));
+        assert_eq!(ms.parse("250 ms"), Some(250.0));
+        let stepped = ParamSpec::new(4, "Ratio", 1.0, 8.0, 2.0, Unit::Multiplier).stepped();
+        assert_eq!(stepped.clamp(2.6), 3.0);
+        assert_eq!(stepped.clamp(f64::NAN), 2.0);
+    }
+}

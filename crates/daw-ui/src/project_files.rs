@@ -971,7 +971,7 @@ fn resolve_project_paths(project: &mut Project, path: &Path) {
     let folder = path.parent().unwrap_or_else(|| Path::new("."));
     let resolve = |reference: &mut String| {
         let relative = Path::new(reference.as_str());
-        if relative.is_relative() {
+        if relative.is_relative() && !daw_engine::clap_host::is_builtin_bundle(relative) {
             let from_project = folder.join(relative);
             let source = if from_project.exists() || !relative.exists() {
                 from_project.as_path()
@@ -1014,7 +1014,8 @@ fn check_destination(
                         .clap_instrument
                         .iter()
                         .chain(track.clap_effect.iter())
-                        .map(|plugin| Path::new(&plugin.bundle_path)),
+                        .map(|plugin| Path::new(&plugin.bundle_path))
+                        .filter(|path| !daw_engine::clap_host::is_builtin_bundle(path)),
                 )
         }));
     for input in inputs {
