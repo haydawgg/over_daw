@@ -336,9 +336,11 @@ pub struct AudioClip {
     pub file_path: String,
     pub start_tick: u64,
     pub length_ticks: u64,
-    /// Exact duration captured on the first tempo change, before rounding to ticks.
+    /// Exact duration of the source window before timeline rounding or stretching.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_secs: Option<f64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub follow_tempo: bool,
     #[serde(default)]
     pub offset_secs: f64,
     #[serde(default = "default_audio_clip_gain")]
@@ -356,16 +358,37 @@ impl AudioClip {
         self.start_tick.saturating_add(self.length_ticks)
     }
 
+    pub fn source_duration_secs(&self, tempo: &TempoMap) -> f64 {
+        self.duration_secs.unwrap_or_else(|| {
+            tempo.tick_to_seconds(self.end_tick()) - tempo.tick_to_seconds(self.start_tick)
+        })
+    }
+
+    pub fn set_follow_tempo(&mut self, enabled: bool, tempo: &TempoMap) {
+        if enabled == self.follow_tempo {
+            return;
+        }
+        self.duration_secs = Some(self.source_duration_secs(tempo));
+        self.follow_tempo = enabled;
+        if !enabled {
+            self.retime(tempo, tempo, self.start_tick);
+        }
+    }
+
     /// Updates the clip region after a trim or resize.
     pub fn set_length_ticks(&mut self, length: u64) {
+        self.duration_secs = if self.follow_tempo {
+            self.duration_secs.map(|secs| secs * length.max(1) as f64 / self.length_ticks.max(1) as f64)
+        } else {
+            None
+        };
         self.length_ticks = length.max(1);
-        self.duration_secs = None;
         self.clamp_fades();
     }
 
     /// Keeps the audio and fade times when its position or the song tempo changes.
     pub fn retime(&mut self, before: &TempoMap, after: &TempoMap, start_tick: u64) {
-        if before == after && before.is_constant() && self.duration_secs.is_none() {
+        if self.follow_tempo || (before == after && before.is_constant() && self.duration_secs.is_none()) {
             self.start_tick = start_tick;
             return;
         }
@@ -919,6 +942,7 @@ impl Project {
         self.transport.playing = false;
         self.transport.bpm = clamp_bpm(self.transport.bpm);
         normalize_tempo_points(&mut self.tempo_points);
+        let tempo = self.tempo_map();
         self.transport.time_signature.numerator = self.transport.time_signature.numerator.max(1);
         self.transport.time_signature.denominator =
             self.transport.time_signature.denominator.max(1);
@@ -999,6 +1023,9 @@ impl Project {
                 repair_unique_id(&mut audio_clip.id, &mut seen_ids, &mut next_fresh);
                 audio_clip.length_ticks = audio_clip.length_ticks.max(1);
                 audio_clip.duration_secs = audio_clip.duration_secs.filter(|s| s.is_finite() && *s > 0.0);
+                if audio_clip.follow_tempo && audio_clip.duration_secs.is_none() {
+                    audio_clip.duration_secs = Some(audio_clip.source_duration_secs(&tempo));
+                }
                 audio_clip.offset_secs = sanitize_offset_secs(audio_clip.offset_secs);
                 audio_clip.gain = sanitize_audio_clip_gain(audio_clip.gain);
                 audio_clip.clamp_fades();
@@ -1557,6 +1584,7 @@ impl Project {
             start_tick,
             length_ticks: length_ticks.max(1),
             duration_secs: None,
+            follow_tempo: false,
             offset_secs: 0.0,
             gain: default_audio_clip_gain(),
             fade_in_ticks: 0,

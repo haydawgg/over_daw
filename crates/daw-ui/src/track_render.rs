@@ -8,7 +8,7 @@ use daw_engine::{ExportConfig, WavFormat, decode_audio_file};
 use eframe::egui;
 use tempfile::TempPath;
 
-use crate::{DawApp, SelectedClip, first_selected_clip, plugin_worker, recording::recordings_dir};
+use crate::{DawApp, SelectedClip, first_selected_clip, plugin_worker, recording::reserve_render_path};
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum TrackRenderAction {
@@ -206,6 +206,7 @@ impl DawApp {
                     start_tick: 0,
                     length_ticks: length,
                     duration_secs: Some(duration),
+                    follow_tempo: false,
                     offset_secs: 0.0,
                     gain: 1.0,
                     fade_in_ticks: 0,
@@ -266,32 +267,12 @@ fn render_track(
     config: ExportConfig,
     mode: TrackRenderMode,
 ) -> Result<RenderedTrack, String> {
-    let dir = std::path::absolute(recordings_dir(origin.as_deref())).map_err(|e| e.to_string())?;
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let name: String = project
-        .track(track_id)
-        .expect("checked snapshot")
-        .name
-        .chars()
-        .take(40)
-        .map(|c| {
-            if c.is_alphanumeric() || c == ' ' || c == '-' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
+    let name = &project.track(track_id).expect("checked snapshot").name;
     let kind = match mode {
         TrackRenderMode::Bounce => "Bounce",
         TrackRenderMode::Freeze => "Freeze",
     };
-    let file = tempfile::Builder::new()
-        .prefix(&format!("{} {kind} ", name.trim()))
-        .suffix(".wav")
-        .tempfile_in(dir)
-        .map_err(|e| e.to_string())?
-        .into_temp_path();
+    let file = reserve_render_path(origin.as_deref(), name, kind).map_err(|error| error.to_string())?;
     plugin_worker::render_track(project, file.to_path_buf(), origin, config, track_id)
         .map_err(|e| e.to_string())?;
     let audio = decode_audio_file(&file).map_err(|e| e.to_string())?;
