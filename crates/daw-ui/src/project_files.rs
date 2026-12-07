@@ -2,12 +2,9 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use daw_core::file_io::{paths_refer_to_same_file, write_atomically};
-use daw_core::{
-    Project, export_project_to_midi_bytes, import_midi_file, tick_to_musical_position,
-};
+use daw_core::{Project, export_project_to_midi_bytes, import_midi_file, tick_to_musical_position};
 use daw_engine::{
-    AudioBufferCache, ExportConfig, ExportError, ExportRange, ExportSummary,
-    WavFormat,
+    AudioBufferCache, ExportConfig, ExportError, ExportRange, ExportSummary, WavFormat,
 };
 use eframe::egui;
 use serde::{Deserialize, Serialize};
@@ -56,13 +53,16 @@ struct ActivePicker {
 
 struct PickerWake(egui::Context);
 impl std::task::Wake for PickerWake {
-    fn wake(self: std::sync::Arc<Self>) { self.0.request_repaint(); }
+    fn wake(self: std::sync::Arc<Self>) {
+        self.0.request_repaint();
+    }
 }
 
 impl FileWorkflow {
     pub fn blocks_editor_keys(&self) -> bool {
         self.pending_action.is_some()
-            || self.picker.is_some() || self.active_picker.is_some()
+            || self.picker.is_some()
+            || self.active_picker.is_some()
             || self.export.open
             || self.show_missing_media
             || self
@@ -115,10 +115,14 @@ pub(crate) struct Recovery {
 /// Deletes lock files left by sessions whose snapshot is gone (clean exits, discarded or
 /// restored snapshots). A lock another running session still holds is left alone.
 fn remove_orphaned_locks(dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
     for path in entries.filter_map(Result::ok).map(|entry| entry.path()) {
         let is_lock = path.extension().is_some_and(|ext| ext == "lock")
-            && path.file_name().is_some_and(|name| name.to_string_lossy().starts_with("session-"));
+            && path
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with("session-"));
         if is_lock && !path.with_extension("json").exists() && recovery_lock(&path).is_some() {
             // The handle above was dropped, releasing the lock, before the delete.
             let _ = std::fs::remove_file(&path);
@@ -127,7 +131,13 @@ fn remove_orphaned_locks(dir: &Path) {
 }
 
 fn recovery_lock(snapshot: &Path) -> Option<std::fs::File> {
-    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).read(true).open(snapshot.with_extension("lock")).ok()?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .read(true)
+        .open(snapshot.with_extension("lock"))
+        .ok()?;
     file.try_lock().ok()?;
     Some(file)
 }
@@ -174,7 +184,10 @@ impl Recovery {
 
 impl DawApp {
     pub(crate) fn clear_missing_export_error(&mut self) {
-        if matches!(self.files.export.state, ExportState::Finished(Err(ExportError::MissingMedia(_)))) {
+        if matches!(
+            self.files.export.state,
+            ExportState::Finished(Err(ExportError::MissingMedia(_)))
+        ) {
             self.files.export.state = ExportState::Idle;
         }
     }
@@ -262,8 +275,19 @@ impl DawApp {
         let mut saved = self.project.clone();
         if let Some(folder) = path.parent().and_then(|dir| std::path::absolute(dir).ok()) {
             for track in &mut saved.tracks {
-                for reference in track.audio_clips.iter_mut().chain(&mut track.frozen).map(|clip| &mut clip.file_path)
-                    .chain(track.clap_instrument.iter_mut().chain(&mut track.clap_effects).map(|plugin| &mut plugin.bundle_path)) {
+                for reference in track
+                    .audio_clips
+                    .iter_mut()
+                    .chain(&mut track.frozen)
+                    .map(|clip| &mut clip.file_path)
+                    .chain(
+                        track
+                            .clap_instrument
+                            .iter_mut()
+                            .chain(&mut track.clap_effects)
+                            .map(|plugin| &mut plugin.bundle_path),
+                    )
+                {
                     if let Ok(relative) = Path::new(reference).strip_prefix(&folder) {
                         *reference = relative.to_string_lossy().into_owned();
                     }
@@ -334,7 +358,11 @@ impl DawApp {
     }
 
     fn poll_recovery(&mut self, ui_time: f64) {
-        if let Some(r) = &mut self.files.recovery && r.previous.is_none() { r.previous_lock.take(); }
+        if let Some(r) = &mut self.files.recovery
+            && r.previous.is_none()
+        {
+            r.previous_lock.take();
+        }
         self.write_recovery(ui_time, false);
     }
 
@@ -581,47 +609,59 @@ impl DawApp {
     fn run_file_picker(&mut self, ctx: &egui::Context, frame: &eframe::Frame, ui_time: f64) {
         use FilePicker::*;
         if self.files.active_picker.is_none() {
-        let Some(request) = self.files.picker.take() else {
+            let Some(request) = self.files.picker.take() else {
+                return;
+            };
+            let mut dialog = rfd::AsyncFileDialog::new().set_parent(frame);
+            if let Some(dir) = &self.files.last_directory {
+                dialog = dialog.set_directory(dir);
+            }
+            let (title, filter, extensions, save_name) = match &request {
+                OpenProject => ("Open Project", "OverDAW project", &["json"][..], None),
+                SaveProject { .. } => (
+                    "Save Project",
+                    "OverDAW project",
+                    &["json"][..],
+                    Some("Untitled.overdaw.json"),
+                ),
+                ImportMidi => ("Import MIDI", "MIDI files", &["mid", "midi"][..], None),
+                ExportMidi => (
+                    "Export MIDI",
+                    "MIDI files",
+                    &["mid"][..],
+                    Some("OverDAW.mid"),
+                ),
+                ImportMedia => (
+                    "Import Audio or MIDI",
+                    "Audio and MIDI",
+                    &["wav", "flac", "mp3", "ogg", "mid", "midi"][..],
+                    None,
+                ),
+                ImportAudio => ("Import Audio", "Audio files", AUDIO_EXTENSIONS, None),
+                RelinkAudio(_) => ("Locate Source Audio", "Audio files", AUDIO_EXTENSIONS, None),
+                ExportWav => (
+                    "Choose WAV Destination",
+                    "WAV audio",
+                    &["wav"][..],
+                    Some("OverDAW.wav"),
+                ),
+            };
+            let dialog = dialog.set_title(title).add_filter(filter, extensions);
+            let future = async move {
+                if let Some(name) = save_name {
+                    dialog.set_file_name(name).save_file().await
+                } else {
+                    dialog.pick_file().await
+                }
+            };
+            self.files.active_picker = Some(ActivePicker {
+                request,
+                future: Box::pin(future),
+            });
+        }
+        let Some(picker) = &mut self.files.active_picker else {
             return;
         };
-        let mut dialog = rfd::AsyncFileDialog::new().set_parent(frame);
-        if let Some(dir) = &self.files.last_directory {
-            dialog = dialog.set_directory(dir);
-        }
-        let (title, filter, extensions, save_name) = match &request {
-            OpenProject => ("Open Project", "OverDAW project", &["json"][..], None),
-            SaveProject { .. } => (
-                "Save Project",
-                "OverDAW project",
-                &["json"][..],
-                Some("Untitled.overdaw.json"),
-            ),
-            ImportMidi => ("Import MIDI", "MIDI files", &["mid", "midi"][..], None),
-            ExportMidi => (
-                "Export MIDI",
-                "MIDI files",
-                &["mid"][..],
-                Some("OverDAW.mid"),
-            ),
-            ImportMedia => ("Import Audio or MIDI", "Audio and MIDI", &["wav","flac","mp3","ogg","mid","midi"][..], None),
-            ImportAudio => ("Import Audio", "Audio files", AUDIO_EXTENSIONS, None),
-            RelinkAudio(_) => ("Locate Source Audio", "Audio files", AUDIO_EXTENSIONS, None),
-            ExportWav => (
-                "Choose WAV Destination",
-                "WAV audio",
-                &["wav"][..],
-                Some("OverDAW.wav"),
-            ),
-        };
-        let dialog = dialog.set_title(title).add_filter(filter, extensions);
-        let future = async move { if let Some(name) = save_name {
-            dialog.set_file_name(name).save_file().await
-        } else {
-            dialog.pick_file().await
-        } };
-        self.files.active_picker = Some(ActivePicker { request, future: Box::pin(future) });
-        }
-        let Some(picker) = &mut self.files.active_picker else { return };
         let waker = std::task::Waker::from(std::sync::Arc::new(PickerWake(ctx.clone())));
         let std::task::Poll::Ready(picked) = picker
             .future
@@ -633,8 +673,13 @@ impl DawApp {
             return;
         };
         let request = self.files.active_picker.take().unwrap().request;
-        let Some(mut path) = picked.map(|handle| handle.path().to_owned()) else { return };
-        let save_name = matches!(request, FilePicker::SaveProject { .. } | FilePicker::ExportMidi | FilePicker::ExportWav);
+        let Some(mut path) = picked.map(|handle| handle.path().to_owned()) else {
+            return;
+        };
+        let save_name = matches!(
+            request,
+            FilePicker::SaveProject { .. } | FilePicker::ExportMidi | FilePicker::ExportWav
+        );
 
         let overwrite = path.exists();
         if save_name {
@@ -689,7 +734,9 @@ impl DawApp {
                     }
                 }
             }
-            ImportMedia if extension_is(&path, &["mid","midi"]) => self.import_midi(&path, ui_time),
+            ImportMedia if extension_is(&path, &["mid", "midi"]) => {
+                self.import_midi(&path, ui_time)
+            }
             ImportAudio | ImportMedia => self.import_audio(path, ui_time),
             RelinkAudio(previous) => self.relink_audio(previous, path),
             ExportWav => {
@@ -815,7 +862,8 @@ impl DawApp {
                     let transport = &self.project.transport;
                     let rate = export.config.sample_rate;
                     let tempo = self.project.tempo_map();
-                    let frames = tempo.tick_to_sample(end_tick, rate)
+                    let frames = tempo
+                        .tick_to_sample(end_tick, rate)
                         .saturating_sub(tempo.tick_to_sample(start_tick, rate));
                     ui.label(format!(
                         "{} to {} · {:.2} s including tail",
@@ -871,8 +919,9 @@ impl DawApp {
                                             .add(crate::theme::Button::new("Locate File…").small())
                                             .clicked()
                                         {
-                                            self.files.picker =
-                                                Some(FilePicker::RelinkAudio(PathBuf::from(&item.path)));
+                                            self.files.picker = Some(FilePicker::RelinkAudio(
+                                                PathBuf::from(&item.path),
+                                            ));
                                         }
                                         ui.label(media_name(Path::new(&item.path)))
                                             .on_hover_text(item.to_string());
@@ -952,8 +1001,16 @@ impl DawApp {
     }
 
     pub(crate) fn show_export_folder(&mut self, time: f64) {
-        if let Some(folder) = self.files.export.destination.as_deref().and_then(Path::parent)
-            && let Err(err) = open_folder(folder) { self.set_status(err.to_string(), true, time); }
+        if let Some(folder) = self
+            .files
+            .export
+            .destination
+            .as_deref()
+            .and_then(Path::parent)
+            && let Err(err) = open_folder(folder)
+        {
+            self.set_status(err.to_string(), true, time);
+        }
     }
     fn start_wav_export(&mut self, allow_missing_media: bool, ctx: egui::Context) {
         let Some(path) = self.files.export.destination.clone() else {
@@ -967,7 +1024,14 @@ impl DawApp {
         let (tx, rx) = mpsc::channel();
         self.files.export.state = ExportState::Rendering(rx);
         std::thread::spawn(move || {
-            let _ = tx.send(crate::plugin_worker::export(project, path, origin, config, overwrite, allow_missing_media));
+            let _ = tx.send(crate::plugin_worker::export(
+                project,
+                path,
+                origin,
+                config,
+                overwrite,
+                allow_missing_media,
+            ));
             ctx.request_repaint();
         });
     }

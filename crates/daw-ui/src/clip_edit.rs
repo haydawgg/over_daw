@@ -31,8 +31,10 @@ impl SelectedClip {
             };
         }
         // Return tracks take no clips (they play their sends).
-        let Some(destination) =
-            project.tracks.iter().position(|track| track.id == target && track.accepts_clips())
+        let Some(destination) = project
+            .tracks
+            .iter()
+            .position(|track| track.id == target && track.accepts_clips())
         else {
             return false;
         };
@@ -162,7 +164,12 @@ impl SelectedClip {
     }
 }
 
-fn source_seconds(clip: &daw_core::AudioClip, tempo: &daw_core::TempoMap, from: u64, to: u64) -> f64 {
+fn source_seconds(
+    clip: &daw_core::AudioClip,
+    tempo: &daw_core::TempoMap,
+    from: u64,
+    to: u64,
+) -> f64 {
     if clip.follow_tempo {
         clip.source_duration_secs(tempo) * (to - from) as f64 / clip.length_ticks.max(1) as f64
     } else {
@@ -236,6 +243,9 @@ mod tests {
         );
         assert!(SelectedClip::Midi(right).trim_start(&mut project, t2, 3_840 + 1_920));
         assert_eq!(project.clip(t2, right).unwrap().notes[0].start_tick, 0);
-        assert_eq!(project.clip(t2, right).unwrap().notes[0].duration_ticks, 960);
+        assert_eq!(
+            project.clip(t2, right).unwrap().notes[0].duration_ticks,
+            960
+        );
     }
 }

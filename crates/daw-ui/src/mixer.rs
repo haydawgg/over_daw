@@ -31,7 +31,11 @@ pub struct MixerOutput {
 fn short_name(name: &str) -> String {
     let mut chars = name.chars();
     let short: String = chars.by_ref().take(6).collect();
-    if chars.next().is_some() { format!("{short}…") } else { short }
+    if chars.next().is_some() {
+        format!("{short}…")
+    } else {
+        short
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -157,7 +161,8 @@ impl MixerView {
         compact: bool,
     ) -> MixerOutput {
         let mut out = MixerOutput::default();
-        self.track_meters.retain(|id, _| project.track(*id).is_some());
+        self.track_meters
+            .retain(|id, _| project.track(*id).is_some());
 
         let show_fx = !compact || self.show_fx_in_compact;
         let any_clipped =
@@ -198,24 +203,34 @@ impl MixerView {
         let master_strip_w = if compact { 156.0_f32 } else { 184.0_f32 };
         let strip_h = ui.available_height().max(210.0);
         // Strip content (measured) plus the frame's margins and the outer gap.
-        let fader_overhead = self.strip_overhead[usize::from(show_fx)]
-            .unwrap_or(if show_fx { 205.0 } else { 142.0 })
-            + 30.0;
+        let fader_overhead = self.strip_overhead[usize::from(show_fx)].unwrap_or(if show_fx {
+            205.0
+        } else {
+            142.0
+        }) + 30.0;
         let fader_h = (strip_h - fader_overhead).clamp(64.0, 560.0);
         // The master strip sits in a frame with 6 px margins and a scroll area 10 px
         // shorter than the strip; size its fader so all of its controls fit unscrolled.
         let master_fader_h = (strip_h
             - 24.0
-            - self.master_overhead[usize::from(show_fx)]
-                .unwrap_or(if show_fx { 330.0 } else { 120.0 }))
+            - self.master_overhead[usize::from(show_fx)].unwrap_or(if show_fx {
+                330.0
+            } else {
+                120.0
+            }))
         .clamp(64.0, 560.0);
         let mut measured_overhead: Option<f32> = None;
         // Arming touches every track, so it is applied after the strip loop.
         let mut arm_request: Option<(u64, bool)> = None;
         let any_solo = project.tracks.iter().any(|t| t.solo && !t.is_return());
-        let returns: Vec<(u64, String)> =
-            project.tracks.iter().filter(|t| t.is_return()).map(|t| (t.id, t.name.clone())).collect();
-        let can_add_return = returns.len() < daw_core::MAX_RETURNS && project.tracks.len() < MAX_TRACKS;
+        let returns: Vec<(u64, String)> = project
+            .tracks
+            .iter()
+            .filter(|t| t.is_return())
+            .map(|t| (t.id, t.name.clone()))
+            .collect();
+        let can_add_return =
+            returns.len() < daw_core::MAX_RETURNS && project.tracks.len() < MAX_TRACKS;
         let track_count = project.tracks.len();
         // Like arming, these touch other tracks and run after the strip loop.
         let mut mute_request: Option<(u64, bool)> = None;
@@ -1081,7 +1096,11 @@ fn draw_vertical_stereo_meter(ui: &mut egui::Ui, meter: &mut StereoMeterState, s
     let (full, resp) =
         ui.allocate_exact_size(size + egui::vec2(METER_SCALE_W, 0.0), egui::Sense::click());
     resp.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::Role::Meter, true, "Level meter (click to clear the clip light)")
+        egui::WidgetInfo::labeled(
+            egui::Role::Meter,
+            true,
+            "Level meter (click to clear the clip light)",
+        )
     });
     let rect = egui::Rect::from_min_size(full.min, size);
     if resp.clicked() && meter.clipped {
@@ -1226,7 +1245,11 @@ pub(crate) fn db_drag_value(db: &mut f32) -> egui::DragValue<'_> {
 }
 
 fn parse_db(text: &str) -> Option<f64> {
-    let text = text.trim().trim_end_matches("dB").trim_end_matches("db").trim();
+    let text = text
+        .trim()
+        .trim_end_matches("dB")
+        .trim_end_matches("db")
+        .trim();
     if text.eq_ignore_ascii_case("-inf") || text.eq_ignore_ascii_case("inf") {
         return Some(f64::from(MIN_DB));
     }
@@ -1301,7 +1324,6 @@ fn format_peak_db(amp: f32) -> String {
     }
 }
 
-
 /// Meter zones on the `-60..0 dB` scale: (top of zone in dB, lit color).
 const METER_ZONES: [(f32, egui::Color32); 3] = [
     (-12.0, egui::Color32::from_rgb(88, 212, 130)),
@@ -1313,14 +1335,26 @@ const METER_ZONES: [(f32, egui::Color32); 3] = [
 /// -12 to -3 dB, above -3 dB), so headroom reads at a glance. Unlit zones show faintly.
 /// `vertical` meters fill bottom-up, horizontal ones left to right.
 /// A compact plug-in slot on a strip: a small caption and the plug-in's name.
-fn plugin_slot(ui: &mut egui::Ui, width: f32, caption: &str, name: &str, empty: bool) -> egui::Response {
+fn plugin_slot(
+    ui: &mut egui::Ui,
+    width: f32,
+    caption: &str,
+    name: &str,
+    empty: bool,
+) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 18.0), egui::Sense::click());
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{caption}: {name}")));
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{caption}: {name}"))
+    });
     let painter = ui.painter();
     painter.rect(
         rect,
         3.0,
-        if resp.hovered() { palette::BG3 } else { palette::BG0 },
+        if resp.hovered() {
+            palette::BG3
+        } else {
+            palette::BG0
+        },
         egui::Stroke::new(1.0, egui::Color32::from_rgb(44, 50, 62)),
         egui::StrokeKind::Inside,
     );
@@ -1331,13 +1365,19 @@ fn plugin_slot(ui: &mut egui::Ui, width: f32, caption: &str, name: &str, empty: 
         egui::FontId::proportional(9.0),
         palette::TEXT_FAINT,
     );
-    painter.with_clip_rect(rect.shrink2(egui::vec2(4.0, 0.0))).text(
-        egui::pos2(rect.left() + 34.0, rect.center().y),
-        egui::Align2::LEFT_CENTER,
-        name,
-        egui::FontId::proportional(11.0),
-        if empty { palette::TEXT_FAINT } else { palette::TEXT_MUTED },
-    );
+    painter
+        .with_clip_rect(rect.shrink2(egui::vec2(4.0, 0.0)))
+        .text(
+            egui::pos2(rect.left() + 34.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            name,
+            egui::FontId::proportional(11.0),
+            if empty {
+                palette::TEXT_FAINT
+            } else {
+                palette::TEXT_MUTED
+            },
+        );
     resp
 }
 
@@ -1347,7 +1387,11 @@ pub(crate) fn paint_zoned_level(
     amp: f32,
     vertical: bool,
 ) {
-    let db = if amp > 1e-5 { 20.0 * amp.log10() } else { -60.0 };
+    let db = if amp > 1e-5 {
+        20.0 * amp.log10()
+    } else {
+        -60.0
+    };
     let level = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
     let span = |from: f32, to: f32| {
         if vertical {

@@ -1,6 +1,8 @@
 use std::sync::atomic::Ordering;
 
-use daw_engine::{list_available_hosts, list_input_devices, list_midi_input_ports, list_output_devices};
+use daw_engine::{
+    list_available_hosts, list_input_devices, list_midi_input_ports, list_output_devices,
+};
 use eframe::egui;
 
 use crate::DawApp;

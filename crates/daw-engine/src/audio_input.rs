@@ -33,7 +33,10 @@ pub struct AudioInput {
 
 impl AudioInput {
     /// Opens `device_name` (or the default input) on `host_id` (the output's backend).
-    pub fn start(host_id: Option<HostId>, device_name: Option<&str>) -> Result<Self, AudioHostError> {
+    pub fn start(
+        host_id: Option<HostId>,
+        device_name: Option<&str>,
+    ) -> Result<Self, AudioHostError> {
         let host = resolve_host(host_id)?;
         let device = match device_name {
             Some(target) => host
@@ -41,7 +44,9 @@ impl AudioInput {
                 .map_err(|e| AudioHostError::DeviceName(e.to_string()))?
                 .find(|dev| dev.description().is_ok_and(|d| d.name() == target))
                 .ok_or_else(|| AudioHostError::DeviceNotFound(target.to_owned()))?,
-            None => host.default_input_device().ok_or(AudioHostError::NoInputDevice)?,
+            None => host
+                .default_input_device()
+                .ok_or(AudioHostError::NoInputDevice)?,
         };
         let device_name = device
             .description()
@@ -227,7 +232,10 @@ pub struct MonitorFeed {
 
 impl MonitorFeed {
     pub(crate) fn new(consumer: Consumer<f32>) -> Self {
-        Self { consumer, primed: false }
+        Self {
+            consumer,
+            primed: false,
+        }
     }
 
     /// Adds up to `frames` frames of live input to `left` / `right` (allocation-free).
@@ -312,8 +320,15 @@ pub fn write_recording_wav(
 }
 
 /// Writes processed stereo PCM as a floating-point WAV.
-pub fn write_audio_buffer_wav(path: &Path, audio: &daw_core::DecodedAudio) -> Result<(), hound::Error> {
-    let samples = audio.left.iter().zip(&audio.right).flat_map(|(&left, &right)| [left, right]);
+pub fn write_audio_buffer_wav(
+    path: &Path,
+    audio: &daw_core::DecodedAudio,
+) -> Result<(), hound::Error> {
+    let samples = audio
+        .left
+        .iter()
+        .zip(&audio.right)
+        .flat_map(|(&left, &right)| [left, right]);
     write_stereo_wav(path, audio.sample_rate, samples)
 }
 

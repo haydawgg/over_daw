@@ -169,7 +169,11 @@ pub fn import_midi_bytes(bytes: &[u8]) -> Result<ImportedMidi, MidiFileError> {
     if bpm.is_none() && !tempo_points.is_empty() {
         bpm = Some(DEFAULT_BPM);
     }
-    Ok(ImportedMidi { bpm, tempo_points, tracks })
+    Ok(ImportedMidi {
+        bpm,
+        tempo_points,
+        tracks,
+    })
 }
 
 /// Reads and parses a `.mid` file from disk.
@@ -320,8 +324,14 @@ mod tests {
         let mut project = Project::demo_4bar();
         project.transport.bpm = 136.0;
         project.tempo_points = vec![
-            TempoPoint { tick: 3_840, bpm: 125.0 },
-            TempoPoint { tick: 7_680, bpm: 150.0 },
+            TempoPoint {
+                tick: 3_840,
+                bpm: 125.0,
+            },
+            TempoPoint {
+                tick: 7_680,
+                bpm: 150.0,
+            },
         ];
         let t2 = project.add_track("Counter Melody").unwrap();
         let c2 = project.add_clip(t2, "Melody", 960, 3_840).unwrap();

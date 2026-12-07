@@ -334,7 +334,9 @@ impl TransportBar {
                             Button::icon(Icon::ChevronDown)
                                 .large()
                                 .min_width(26.0)
-                                .tooltip("Recording options: source, count-in, and metronome level"),
+                                .tooltip(
+                                    "Recording options: source, count-in, and metronome level",
+                                ),
                         )
                     },
                 )
@@ -355,7 +357,9 @@ impl TransportBar {
                         *record.record_audio = audio;
                     }
                     if audio {
-                        ui.weak("Records the audio input (Audio & MIDI Settings) onto the armed track.");
+                        ui.weak(
+                            "Records the audio input (Audio & MIDI Settings) onto the armed track.",
+                        );
                         ui.checkbox(record.monitor_audio, "Monitor input")
                             .on_hover_text(
                                 "Hear the input through the armed track's effects and fader. \
@@ -650,7 +654,9 @@ impl TransportBar {
 
         // Interactive bar progress & click-to-seek strip.
         ui.add_space(4.0);
-        if !self.show_overview { return out; }
+        if !self.show_overview {
+            return out;
+        }
         out.overview_tick = self.draw_bar_progress(
             ui,
             transport,
@@ -680,7 +686,8 @@ impl TransportBar {
         let total_ticks = u64::from(total_display_bars.max(4)) * ticks_per_bar;
         let desired_size = egui::vec2(ui.available_width().max(120.0), 20.0);
         let (rect, resp) = ui.allocate_exact_size(desired_size, egui::Sense::click_and_drag());
-        let resp = resp.on_hover_text("Click to seek · drag the highlighted window to scroll the arrangement");
+        let resp = resp
+            .on_hover_text("Click to seek · drag the highlighted window to scroll the arrangement");
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Song overview"));
         let mut navigate_to = None;
 
@@ -720,7 +727,12 @@ impl TransportBar {
         let painter = ui.painter_at(rect);
         // A minimap, not a second ruler: quiet background, small labels, loop as a thin band.
         painter.rect_filled(rect, 3.0, crate::theme::palette::BG1);
-        painter.rect_stroke(rect, 3.0, egui::Stroke::new(1.0, crate::theme::palette::BORDER), egui::StrokeKind::Inside);
+        painter.rect_stroke(
+            rect,
+            3.0,
+            egui::Stroke::new(1.0, crate::theme::palette::BORDER),
+            egui::StrokeKind::Inside,
+        );
 
         let total_f = total_ticks as f32;
 
@@ -733,7 +745,10 @@ impl TransportBar {
                 egui::pos2(rect.left() + rect.width() * end_frac, rect.bottom()),
             );
             painter.rect_filled(
-                egui::Rect::from_min_max(loop_rect.left_top(), egui::pos2(loop_rect.right(), loop_rect.top() + 2.0)),
+                egui::Rect::from_min_max(
+                    loop_rect.left_top(),
+                    egui::pos2(loop_rect.right(), loop_rect.top() + 2.0),
+                ),
                 1.0,
                 crate::theme::role::LOOP.gamma_multiply(0.8),
             );
@@ -838,7 +853,10 @@ impl TransportBar {
             painter.vline(
                 x,
                 rect.y_range(),
-                egui::Stroke::new(1.0, egui::Color32::from_rgb(255, 150, 110).gamma_multiply(0.8)),
+                egui::Stroke::new(
+                    1.0,
+                    egui::Color32::from_rgb(255, 150, 110).gamma_multiply(0.8),
+                ),
             );
         }
         let needle_color = if past_end {
@@ -857,12 +875,15 @@ impl TransportBar {
     }
 }
 
-
 /// Compact horizontal L/R output meter with a latched clip light (click to clear).
 fn draw_master_meter(ui: &mut egui::Ui, peak_left: f32, peak_right: f32, clipped: &mut bool) {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(132.0, 22.0), egui::Sense::click());
     response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::Role::Meter, true, "Master level meter (click to clear the clip light)")
+        egui::WidgetInfo::labeled(
+            egui::Role::Meter,
+            true,
+            "Master level meter (click to clear the clip light)",
+        )
     });
     if response.clicked() {
         *clipped = false;
@@ -884,15 +905,7 @@ fn draw_master_meter(ui: &mut egui::Ui, peak_left: f32, peak_right: f32, clipped
         egui::pos2(rect.right() - 16.0, rect.top() + 4.0),
         egui::pos2(rect.right() - 4.0, rect.bottom() - 4.0),
     );
-    painter.rect_filled(
-        led,
-        2.0,
-        if *clipped {
-            role::DANGER
-        } else {
-            palette::BG3
-        },
-    );
+    painter.rect_filled(led, 2.0, if *clipped { role::DANGER } else { palette::BG3 });
     let bars = egui::Rect::from_min_max(
         egui::pos2(rect.left() + 4.0, rect.top() + 4.0),
         egui::pos2(led.left() - 4.0, rect.bottom() - 4.0),
@@ -914,7 +927,12 @@ fn draw_master_meter(ui: &mut egui::Ui, peak_left: f32, peak_right: f32, clipped
 /// Playhead as `mm:ss.mmm` at the project tempo.
 fn format_clock(tick: u64, tempo: &TempoMap) -> String {
     let millis = (tempo.tick_to_seconds(tick) * 1000.0).round() as u64;
-    format!("{:02}:{:02}.{:03}", millis / 60_000, millis / 1000 % 60, millis % 1000)
+    format!(
+        "{:02}:{:02}.{:03}",
+        millis / 60_000,
+        millis / 1000 % 60,
+        millis % 1000
+    )
 }
 
 fn format_loop_start(beat: u64, beats_per_bar: u64) -> String {
@@ -960,7 +978,6 @@ fn parse_loop_end(text: &str, beats_per_bar: u64) -> Option<f64> {
         Some(beat) => (bar - 1) * beats_per_bar + beat,
     } as f64)
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -1063,9 +1080,18 @@ mod loop_field_tests {
         let ppq = u64::from(daw_core::PPQ);
         assert_eq!(format_clock(0, &TempoMap::constant(120.0)), "00:00.000");
         // At 120 BPM a beat lasts half a second.
-        assert_eq!(format_clock(ppq / 4, &TempoMap::constant(120.0)), "00:00.125");
-        assert_eq!(format_clock(ppq * 130, &TempoMap::constant(120.0)), "01:05.000");
-        assert_eq!(format_clock(ppq * 3, &TempoMap::constant(90.0)), "00:02.000");
+        assert_eq!(
+            format_clock(ppq / 4, &TempoMap::constant(120.0)),
+            "00:00.125"
+        );
+        assert_eq!(
+            format_clock(ppq * 130, &TempoMap::constant(120.0)),
+            "01:05.000"
+        );
+        assert_eq!(
+            format_clock(ppq * 3, &TempoMap::constant(90.0)),
+            "00:02.000"
+        );
     }
 
     #[test]
@@ -1075,9 +1101,15 @@ mod loop_field_tests {
         assert_eq!(format_loop_end(16, 4), "4");
         assert_eq!(format_loop_end(10, 4), "3.2");
         for beat in 0..32 {
-            assert_eq!(parse_loop_start(&format_loop_start(beat, 4), 4), Some(beat as f64));
+            assert_eq!(
+                parse_loop_start(&format_loop_start(beat, 4), 4),
+                Some(beat as f64)
+            );
             let end = beat + 1;
-            assert_eq!(parse_loop_end(&format_loop_end(end, 4), 4), Some(end as f64));
+            assert_eq!(
+                parse_loop_end(&format_loop_end(end, 4), 4),
+                Some(end as f64)
+            );
         }
         assert_eq!(parse_loop_start("2:3", 4), Some(6.0));
         assert_eq!(parse_loop_start("0", 4), None);

@@ -114,10 +114,17 @@ impl DawApp {
             }
         }
         let tempo = self.project.tempo_map();
-        for clip in self.project.tracks.iter().flat_map(daw_core::Track::playback_audio_clips) {
+        for clip in self
+            .project
+            .tracks
+            .iter()
+            .flat_map(daw_core::Track::playback_audio_clips)
+        {
             if !self.media_loader.pending_tempo.contains(&clip.id)
                 && let Some(render) = self.audio_cache.pending_tempo_render(clip, &tempo)
-                && self.media_loader.request(PathBuf::from(&clip.file_path), MediaUse::Tempo(render))
+                && self
+                    .media_loader
+                    .request(PathBuf::from(&clip.file_path), MediaUse::Tempo(render))
             {
                 self.media_loader.pending_tempo.insert(clip.id);
             }
@@ -143,8 +150,16 @@ impl DawApp {
     }
 
     pub(crate) fn import_audio_at(&mut self, path: PathBuf, track_id: u64, tick: u64) {
-        if self.project.track(track_id).is_some_and(daw_core::Track::is_frozen) {
-            self.set_status("Unfreeze the track before importing audio", true, self.last_ui_time);
+        if self
+            .project
+            .track(track_id)
+            .is_some_and(daw_core::Track::is_frozen)
+        {
+            self.set_status(
+                "Unfreeze the track before importing audio",
+                true,
+                self.last_ui_time,
+            );
             return;
         }
         self.media_loader
@@ -172,7 +187,11 @@ impl DawApp {
                 self.media_loader.pending_tempo.remove(&render.clip_id);
                 if references(&self.project, &path) {
                     if let Err(error) = &decoded {
-                        self.set_status(format!("Could not stretch audio to the project tempo: {error}"), true, ui_time);
+                        self.set_status(
+                            format!("Could not stretch audio to the project tempo: {error}"),
+                            true,
+                            ui_time,
+                        );
                     }
                     self.audio_cache.cache_tempo_audio(render, decoded);
                 }
@@ -204,13 +223,21 @@ impl DawApp {
                 MediaUse::Session => {}
                 MediaUse::Tempo(_) => unreachable!("tempo render handled before media import"),
                 MediaUse::Import { track_id, tick } => {
-                    if !self.project.track(track_id).is_some_and(daw_core::Track::accepts_clips) {
+                    if !self
+                        .project
+                        .track(track_id)
+                        .is_some_and(daw_core::Track::accepts_clips)
+                    {
                         continue;
                     }
-                    if self.gesture_in_progress { self.history.end_gesture(&self.project); self.gesture_in_progress = false; }
+                    if self.gesture_in_progress {
+                        self.history.end_gesture(&self.project);
+                        self.gesture_in_progress = false;
+                    }
                     let before = self.project.clone();
                     let tempo = self.project.tempo_map();
-                    let end = tempo.seconds_to_tick(tempo.tick_to_seconds(tick) + buffer.duration_secs());
+                    let end =
+                        tempo.seconds_to_tick(tempo.tick_to_seconds(tick) + buffer.duration_secs());
                     let length_ticks = end.saturating_sub(tick).max(1);
                     let name = path
                         .file_stem()
@@ -240,13 +267,15 @@ impl DawApp {
                         continue;
                     }
                     if path != previous {
-                        if self.gesture_in_progress { self.history.end_gesture(&self.project); self.gesture_in_progress = false; }
-                    let before = self.project.clone();
-                        for clip in self
-                            .project
-                            .tracks
-                            .iter_mut()
-                            .flat_map(|track| track.audio_clips.iter_mut().chain(&mut track.frozen))
+                        if self.gesture_in_progress {
+                            self.history.end_gesture(&self.project);
+                            self.gesture_in_progress = false;
+                        }
+                        let before = self.project.clone();
+                        for clip in
+                            self.project.tracks.iter_mut().flat_map(|track| {
+                                track.audio_clips.iter_mut().chain(&mut track.frozen)
+                            })
                         {
                             if Path::new(&clip.file_path) == previous {
                                 clip.file_path = path.to_string_lossy().into_owned();

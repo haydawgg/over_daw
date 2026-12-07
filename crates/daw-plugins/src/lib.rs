@@ -38,14 +38,24 @@ pub const DELAY_ID: &str = "org.overdaw.delay";
 /// defaults, e.g. a 100 %-wet reverb for a return track. `None` for unknown plug-ins.
 #[must_use]
 pub fn preset_state(plugin_id: &str, overrides: &[(u32, f64)]) -> Option<Vec<u8>> {
-    let params = [Drums::INFO, FmKeys::INFO, Chorus::INFO, Compressor::INFO, Reverb::INFO, Delay::INFO]
-        .into_iter()
-        .find(|info| info.id == plugin_id)?
-        .params;
+    let params = [
+        Drums::INFO,
+        FmKeys::INFO,
+        Chorus::INFO,
+        Compressor::INFO,
+        Reverb::INFO,
+        Delay::INFO,
+    ]
+    .into_iter()
+    .find(|info| info.id == plugin_id)?
+    .params;
     let mut state = framework::STATE_MAGIC.to_vec();
     state.extend((params.len() as u32).to_le_bytes());
     for spec in params {
-        let value = overrides.iter().find(|(id, _)| *id == spec.id).map_or(spec.default, |&(_, value)| value);
+        let value = overrides
+            .iter()
+            .find(|(id, _)| *id == spec.id)
+            .map_or(spec.default, |&(_, value)| value);
         state.extend(spec.id.to_le_bytes());
         state.extend(value.clamp(spec.min, spec.max).to_le_bytes());
     }
@@ -345,10 +355,18 @@ mod tests {
         assert_eq!(count, Reverb::INFO.params.len());
         let values: Vec<(u32, f64)> = state[8..]
             .chunks(12)
-            .map(|c| (u32::from_le_bytes(c[..4].try_into().unwrap()), f64::from_le_bytes(c[4..].try_into().unwrap())))
+            .map(|c| {
+                (
+                    u32::from_le_bytes(c[..4].try_into().unwrap()),
+                    f64::from_le_bytes(c[4..].try_into().unwrap()),
+                )
+            })
             .collect();
         assert!(values.contains(&(reverb::MIX_ID, 1.0)));
-        assert!(values.contains(&(0, 0.7)), "other params keep their defaults");
+        assert!(
+            values.contains(&(0, 0.7)),
+            "other params keep their defaults"
+        );
         assert!(fully_wet_state("org.overdaw.drums").is_none());
     }
 

@@ -849,8 +849,16 @@ pub(super) fn reserve_render_path(
 ) -> std::io::Result<tempfile::TempPath> {
     let dir = std::path::absolute(recordings_dir(project_path))?;
     std::fs::create_dir_all(&dir)?;
-    let safe: String = name.chars().take(40)
-        .map(|c| if c.is_alphanumeric() || c == ' ' || c == '-' { c } else { '_' })
+    let safe: String = name
+        .chars()
+        .take(40)
+        .map(|c| {
+            if c.is_alphanumeric() || c == ' ' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     Ok(tempfile::Builder::new()
         .prefix(&format!("{} {kind} ", safe.trim()))

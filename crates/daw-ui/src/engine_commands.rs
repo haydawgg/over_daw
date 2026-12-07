@@ -99,7 +99,11 @@ impl ClapCommands {
     /// target replaces the queued one.
     pub(crate) fn send(&mut self, command: ClapTrackCommand) {
         self.flush();
-        if let Some(index) = self.pending.iter().rposition(|queued| clap_coalesces(queued, &command)) {
+        if let Some(index) = self
+            .pending
+            .iter()
+            .rposition(|queued| clap_coalesces(queued, &command))
+        {
             self.pending.remove(index);
         }
         self.pending.push_back(command);
@@ -121,8 +125,18 @@ fn clap_coalesces(previous: &ClapTrackCommand, next: &ClapTrackCommand) -> bool 
 
     match (previous, next) {
         (
-            SetParam { track_id: a, role: ra, param_id: pa, .. },
-            SetParam { track_id: b, role: rb, param_id: pb, .. },
+            SetParam {
+                track_id: a,
+                role: ra,
+                param_id: pa,
+                ..
+            },
+            SetParam {
+                track_id: b,
+                role: rb,
+                param_id: pb,
+                ..
+            },
         ) => a == b && ra == rb && pa == pb,
         (SetMonitorTrack { .. }, SetMonitorTrack { .. }) => true,
         _ => false,
@@ -178,11 +192,20 @@ mod tests {
         let mut commands = ClapCommands::new(producer);
         let role = daw_engine::clap_host::ClapPluginRole::Instrument;
         for value in [0.1, 0.2, 0.3] {
-            commands.send(ClapTrackCommand::SetParam { track_id: 1, role, param_id: 4, value });
+            commands.send(ClapTrackCommand::SetParam {
+                track_id: 1,
+                role,
+                param_id: 4,
+                value,
+            });
         }
-        assert!(matches!(consumer.pop(), Ok(ClapTrackCommand::SetParam { value, .. }) if value == 0.1));
+        assert!(
+            matches!(consumer.pop(), Ok(ClapTrackCommand::SetParam { value, .. }) if value == 0.1)
+        );
         commands.flush();
-        assert!(matches!(consumer.pop(), Ok(ClapTrackCommand::SetParam { value, .. }) if value == 0.3));
+        assert!(
+            matches!(consumer.pop(), Ok(ClapTrackCommand::SetParam { value, .. }) if value == 0.3)
+        );
         commands.flush();
         assert!(consumer.pop().is_err());
     }

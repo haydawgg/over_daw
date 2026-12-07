@@ -8,7 +8,9 @@ use daw_engine::{ExportConfig, WavFormat, decode_audio_file};
 use eframe::egui;
 use tempfile::TempPath;
 
-use crate::{DawApp, SelectedClip, first_selected_clip, plugin_worker, recording::reserve_render_path};
+use crate::{
+    DawApp, SelectedClip, first_selected_clip, plugin_worker, recording::reserve_render_path,
+};
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum TrackRenderAction {
@@ -272,7 +274,8 @@ fn render_track(
         TrackRenderMode::Bounce => "Bounce",
         TrackRenderMode::Freeze => "Freeze",
     };
-    let file = reserve_render_path(origin.as_deref(), name, kind).map_err(|error| error.to_string())?;
+    let file =
+        reserve_render_path(origin.as_deref(), name, kind).map_err(|error| error.to_string())?;
     plugin_worker::render_track(project, file.to_path_buf(), origin, config, track_id)
         .map_err(|e| e.to_string())?;
     let audio = decode_audio_file(&file).map_err(|e| e.to_string())?;

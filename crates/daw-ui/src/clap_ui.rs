@@ -367,7 +367,11 @@ impl DawApp {
         let Some((track_id, role)) = self.clap_editor_slot else {
             return;
         };
-        if self.project.track(track_id).is_some_and(daw_core::Track::is_frozen) {
+        if self
+            .project
+            .track(track_id)
+            .is_some_and(daw_core::Track::is_frozen)
+        {
             self.clap_editor_slot = None;
             return;
         }

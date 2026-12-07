@@ -11,10 +11,11 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use clack_extensions::audio_ports::{
-    AudioPortInfoBuffer, AudioPortRescanFlags, HostAudioPorts, HostAudioPortsImpl,
-    PluginAudioPorts,
+    AudioPortInfoBuffer, AudioPortRescanFlags, HostAudioPorts, HostAudioPortsImpl, PluginAudioPorts,
 };
-use clack_extensions::gui::{GuiApiType, GuiConfiguration, GuiSize, HostGui, HostGuiImpl, PluginGui};
+use clack_extensions::gui::{
+    GuiApiType, GuiConfiguration, GuiSize, HostGui, HostGuiImpl, PluginGui,
+};
 use clack_extensions::latency::{HostLatency, HostLatencyImpl, PluginLatency};
 use clack_extensions::log::{HostLog, HostLogImpl, LogSeverity};
 use clack_extensions::note_ports::{
@@ -255,7 +256,8 @@ fn is_inside_search_paths(path: &Path, roots: &[PathBuf]) -> bool {
     roots.iter().any(|root| {
         lexically_normalized(root).is_some_and(|root| path.starts_with(root))
             || canonical.as_ref().is_some_and(|canonical| {
-                root.canonicalize().is_ok_and(|root| canonical.starts_with(root))
+                root.canonicalize()
+                    .is_ok_and(|root| canonical.starts_with(root))
             })
     })
 }
@@ -296,7 +298,12 @@ pub fn builtin_return_effect(delay: bool) -> daw_core::ClapPluginConfig {
 pub fn builtin_clap_plugins() -> Vec<DiscoveredClapPlugin> {
     let mut discovered = Vec::new();
     if let Ok(entry) = builtin_entry() {
-        describe_entry(&entry, Path::new(BUILTIN_BUNDLE_PATH), &mut HashSet::new(), &mut discovered);
+        describe_entry(
+            &entry,
+            Path::new(BUILTIN_BUNDLE_PATH),
+            &mut HashSet::new(),
+            &mut discovered,
+        );
     }
     discovered
 }
@@ -397,7 +404,8 @@ fn describe_entry(
 /// A `.clap` file, or on macOS a `.clap` bundle directory. Elsewhere a directory named
 /// `*.clap` is just a folder (Cardinal ships `Cardinal.clap\` holding several plug-ins).
 fn is_clap_bundle(path: &Path) -> bool {
-    path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("clap"))
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("clap"))
         && (cfg!(target_os = "macos") || !path.is_dir())
 }
 
@@ -724,10 +732,15 @@ impl LoadedClapPlugin {
         let path = lexically_normalized(path)
             .filter(|path| path.exists())
             .ok_or_else(|| ClapHostError::EntryLoad(format!("{} not found", path.display())))?;
-        let trusted = path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("clap"))
+        let trusted = path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("clap"))
             && is_inside_search_paths(&path, &default_clap_search_paths());
         if !trusted {
-            return Err(ClapHostError::InvalidInput("Install the plugin in a configured CLAP directory before loading this project".into()));
+            return Err(ClapHostError::InvalidInput(
+                "Install the plugin in a configured CLAP directory before loading this project"
+                    .into(),
+            ));
         }
         let entry = unsafe { PluginEntry::load(&path) }
             .map_err(|err| ClapHostError::EntryLoad(err.to_string()))?;
@@ -858,7 +871,8 @@ impl LoadedClapPlugin {
     }
 
     pub fn take_params_rescan(&self) -> bool {
-        self.instance.access_handler(|h| h.params_rescan_flags.swap(0, Ordering::AcqRel) != 0)
+        self.instance
+            .access_handler(|h| h.params_rescan_flags.swap(0, Ordering::AcqRel) != 0)
     }
 
     pub fn take_restart_requested(&self) -> bool {
@@ -873,7 +887,10 @@ impl LoadedClapPlugin {
 
     pub fn take_state_dirty(&self) -> bool {
         self.instance
-            .access_handler(|handler| handler.take_state_dirty()) | self.instance.access_shared_handler(|h| h.params_applied.swap(false, Ordering::AcqRel))
+            .access_handler(|handler| handler.take_state_dirty())
+            | self
+                .instance
+                .access_shared_handler(|h| h.params_applied.swap(false, Ordering::AcqRel))
     }
 
     /// Activates the same plug-in instance after its previous node has been returned and deactivated.
@@ -1163,12 +1180,16 @@ impl ClapAudioNode {
         let processor = PluginAudioProcessor::Stopped(stopped);
 
         let allocate = |ports: &[usize]| {
-            ports.iter().map(|&count| vec![vec![0.0; max_frames]; count]).collect()
+            ports
+                .iter()
+                .map(|&count| vec![vec![0.0; max_frames]; count])
+                .collect()
         };
         let in_bufs = allocate(&inputs);
         let out_bufs = allocate(&outputs);
         let input_ports = AudioPorts::with_capacity(inputs.iter().sum::<usize>() + 1, inputs.len());
-        let output_ports = AudioPorts::with_capacity(outputs.iter().sum::<usize>() + 1, outputs.len());
+        let output_ports =
+            AudioPorts::with_capacity(outputs.iter().sum::<usize>() + 1, outputs.len());
         let params = instance.access_shared_handler(|h| h.params.get().copied().flatten());
 
         let instance_id = NEXT_CLAP_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
@@ -1268,8 +1289,12 @@ impl ClapAudioNode {
         if (self.input_events.len() as usize) >= CLAP_EVENT_CAPACITY {
             return;
         }
-        if note_id.is_some() && self.held_seq_notes.iter().all(Option::is_some) { return; }
-        if self.bypassed { return; }
+        if note_id.is_some() && self.held_seq_notes.iter().all(Option::is_some) {
+            return;
+        }
+        if self.bypassed {
+            return;
+        }
         let pitch = pitch.min(127);
         let vel_byte = velocity.min(127);
         if self.supports_clap_notes {
@@ -1296,7 +1321,9 @@ impl ClapAudioNode {
 
     /// Queues a real-time allocation-free note-off event for the next `process_block` call.
     pub fn queue_note_off(&mut self, sample_offset: u32, pitch: u8, note_id: Option<u64>) {
-        if self.bypassed { return; }
+        if self.bypassed {
+            return;
+        }
         if self.input_events.len() as usize >= CLAP_EVENT_CAPACITY {
             self.queue_all_notes_off();
             return;
@@ -1380,14 +1407,23 @@ impl ClapAudioNode {
 
     fn acknowledge_params(&mut self) {
         if std::mem::take(&mut self.param_pending) {
-            self.processor.access_shared_handler(|h| h.params_applied.store(true, Ordering::Release));
+            self.processor
+                .access_shared_handler(|h| h.params_applied.store(true, Ordering::Release));
         }
     }
 
     fn flush_bypassed(&mut self) {
-        let requested = self.processor.access_shared_handler(OverDawSharedHandler::take_flush_requested);
-        if let Some(params) = self.params && (requested || !self.input_events.is_empty()) {
-            params.flush_active(&mut self.processor.plugin_handle(), &self.input_events.as_input(), &mut OutputEvents::void());
+        let requested = self
+            .processor
+            .access_shared_handler(OverDawSharedHandler::take_flush_requested);
+        if let Some(params) = self.params
+            && (requested || !self.input_events.is_empty())
+        {
+            params.flush_active(
+                &mut self.processor.plugin_handle(),
+                &self.input_events.as_input(),
+                &mut OutputEvents::void(),
+            );
         }
         self.acknowledge_params();
         self.input_events.clear();
@@ -1455,12 +1491,25 @@ impl ClapAudioNode {
             // Neither instrument nor insert slots route plugin-generated events downstream.
             let mut output_events = OutputEvents::void();
 
-            let input_audio = self.input_ports.with_input_buffers(self.in_bufs.iter_mut().map(|port|
-                AudioPortBuffer { latency: 0, channels: AudioPortBufferType::f32_input_only(
-                    port.iter_mut().map(|b| InputChannel::variable(&mut b[..frames]))) }));
-            let mut output_audio = self.output_ports.with_output_buffers(self.out_bufs.iter_mut().map(|port|
-                AudioPortBuffer { latency: 0, channels: AudioPortBufferType::f32_output_only(
-                    port.iter_mut().map(|b| &mut b[..frames])) }));
+            let input_audio = self
+                .input_ports
+                .with_input_buffers(self.in_bufs.iter_mut().map(|port| {
+                    AudioPortBuffer {
+                        latency: 0,
+                        channels: AudioPortBufferType::f32_input_only(
+                            port.iter_mut()
+                                .map(|b| InputChannel::variable(&mut b[..frames])),
+                        ),
+                    }
+                }));
+            let mut output_audio =
+                self.output_ports
+                    .with_output_buffers(self.out_bufs.iter_mut().map(|port| AudioPortBuffer {
+                        latency: 0,
+                        channels: AudioPortBufferType::f32_output_only(
+                            port.iter_mut().map(|b| &mut b[..frames]),
+                        ),
+                    }));
             !self.start_failed
                 && match self.processor.ensure_processing_started() {
                     Ok(processor) => Some(processor),
@@ -1469,16 +1518,18 @@ impl ClapAudioNode {
                         None
                     }
                 }
-                .and_then(|processor| processor
-                .process(
-                    &input_audio,
-                    &mut output_audio,
-                    &input_events,
-                    &mut output_events,
-                    Some(self.steady_time),
-                    transport,
-                )
-                .ok())
+                .and_then(|processor| {
+                    processor
+                        .process(
+                            &input_audio,
+                            &mut output_audio,
+                            &input_events,
+                            &mut output_events,
+                            Some(self.steady_time),
+                            transport,
+                        )
+                        .ok()
+                })
                 .is_some()
         };
 
@@ -1544,16 +1595,31 @@ fn inspect_plugin_capabilities(
 
     let layout = |input| -> Result<Vec<usize>, ClapHostError> {
         let Some(ext) = audio_ports_ext else {
-            return Ok(if input && role == ClapPluginRole::Instrument { Vec::new() } else { vec![2] });
+            return Ok(if input && role == ClapPluginRole::Instrument {
+                Vec::new()
+            } else {
+                vec![2]
+            });
         };
         let count = ext.count(&handle, input);
-        if count > 64 { return Err(ClapHostError::InvalidInput("Too many CLAP audio ports".into())); }
+        if count > 64 {
+            return Err(ClapHostError::InvalidInput(
+                "Too many CLAP audio ports".into(),
+            ));
+        }
         let mut buf = AudioPortInfoBuffer::new();
-        (0..count).map(|i| {
-            let channels = ext.get(&handle, i, input, &mut buf).map(|info| info.channel_count as usize);
-            channels.filter(|n| (1..=MAX_PLUGIN_CHANNELS).contains(n))
-                .ok_or_else(|| ClapHostError::InvalidInput("Unsupported CLAP channel layout".into()))
-        }).collect()
+        (0..count)
+            .map(|i| {
+                let channels = ext
+                    .get(&handle, i, input, &mut buf)
+                    .map(|info| info.channel_count as usize);
+                channels
+                    .filter(|n| (1..=MAX_PLUGIN_CHANNELS).contains(n))
+                    .ok_or_else(|| {
+                        ClapHostError::InvalidInput("Unsupported CLAP channel layout".into())
+                    })
+            })
+            .collect()
     };
     let inputs = layout(true)?;
     let outputs = layout(false)?;
@@ -1656,7 +1722,9 @@ pub enum ClapTrackCommand {
     },
     /// Install (or with `None`, remove) the live audio input monitor feed. The previous
     /// feed comes back through `EngineChannels::monitor_garbage_rx`.
-    SetMonitor { feed: Option<Box<crate::audio_input::MonitorFeed>> },
+    SetMonitor {
+        feed: Option<Box<crate::audio_input::MonitorFeed>>,
+    },
     /// Which track hears the monitor feed (`0` = none; the input is discarded).
     SetMonitorTrack { track_id: u64 },
 }
@@ -1696,10 +1764,14 @@ impl fmt::Debug for ClapTrackCommand {
                 .field("param_id", param_id)
                 .field("value", value)
                 .finish(),
-            Self::SetMonitor { feed } => f.debug_struct("SetMonitor").field("has_feed", &feed.is_some()).finish(),
-            Self::SetMonitorTrack { track_id } => {
-                f.debug_struct("SetMonitorTrack").field("track_id", track_id).finish()
-            }
+            Self::SetMonitor { feed } => f
+                .debug_struct("SetMonitor")
+                .field("has_feed", &feed.is_some())
+                .finish(),
+            Self::SetMonitorTrack { track_id } => f
+                .debug_struct("SetMonitorTrack")
+                .field("track_id", track_id)
+                .finish(),
         }
     }
 }
@@ -1731,7 +1803,11 @@ impl ClapTrackSlot {
     }
 
     fn effect_latency(&self) -> usize {
-        self.effects.iter().flatten().map(|node| node.latency()).sum()
+        self.effects
+            .iter()
+            .flatten()
+            .map(|node| node.latency())
+            .sum()
     }
 }
 
@@ -1825,7 +1901,10 @@ impl ClapPluginRack {
     pub fn take_track(
         &mut self,
         track_id: u64,
-    ) -> (Option<Box<ClapAudioNode>>, [Option<Box<ClapAudioNode>>; MAX_TRACK_EFFECTS]) {
+    ) -> (
+        Option<Box<ClapAudioNode>>,
+        [Option<Box<ClapAudioNode>>; MAX_TRACK_EFFECTS],
+    ) {
         let Some(slot) = self.find_slot_mut(track_id) else {
             return (None, Default::default());
         };
@@ -1864,7 +1943,13 @@ impl ClapPluginRack {
 
     /// Queues an automation value on `(track_id, role)` (zero allocation; see
     /// [`ClapAudioNode::queue_automation_value`]).
-    pub fn queue_automation_value(&mut self, track_id: u64, role: ClapPluginRole, param_id: u32, value: f64) {
+    pub fn queue_automation_value(
+        &mut self,
+        track_id: u64,
+        role: ClapPluginRole,
+        param_id: u32,
+        value: f64,
+    ) {
         if let Some(slot) = self.find_slot_mut(track_id)
             && let Some(Some(node)) = slot.node_mut(role)
         {
@@ -1890,8 +1975,7 @@ impl ClapPluginRack {
     /// Returns `true` when `track_id` has either a CLAP instrument or effect mounted.
     #[must_use]
     pub fn has_any_plugin(&self, track_id: u64) -> bool {
-        self.find_slot(track_id)
-            .is_some_and(|s| !s.is_empty())
+        self.find_slot(track_id).is_some_and(|s| !s.is_empty())
     }
 
     /// Releases all held sequencer notes across mounted CLAP instruments.
@@ -1949,8 +2033,13 @@ impl ClapPluginRack {
     }
 
     pub fn queue_live_midi(&mut self, track_id: u64, bytes: [u8; 3]) {
-        if let Some(inst) = self.find_slot_mut(track_id).and_then(|s| s.instrument.as_mut())
-            && inst.supports_midi_notes && !inst.is_bypassed() && (inst.input_events.len() as usize) < CLAP_EVENT_CAPACITY - 2 {
+        if let Some(inst) = self
+            .find_slot_mut(track_id)
+            .and_then(|s| s.instrument.as_mut())
+            && inst.supports_midi_notes
+            && !inst.is_bypassed()
+            && (inst.input_events.len() as usize) < CLAP_EVENT_CAPACITY - 2
+        {
             inst.input_events.push(&MidiEvent::new(0, 0, bytes));
         }
     }
@@ -2184,7 +2273,10 @@ pub(crate) mod tests {
             Ok(())
         }
         fn get_size(&self) -> Option<GuiSize> {
-            Some(GuiSize { width: 320, height: 200 })
+            Some(GuiSize {
+                width: 320,
+                height: 200,
+            })
         }
         fn set_size(&self, _size: GuiSize) -> Result<(), PluginError> {
             Ok(())
@@ -2346,10 +2438,14 @@ pub(crate) mod tests {
         fn get(&self, index: u32, _is_input: bool, writer: &mut AudioPortInfoWriter) {
             if index < 2 {
                 writer.set(&AudioPortInfo {
-                    id: ClapId::new(index+1),
+                    id: ClapId::new(index + 1),
                     name: b"Stereo",
                     channel_count: 2,
-                    flags: if index == 0 { AudioPortFlags::IS_MAIN } else { AudioPortFlags::empty() },
+                    flags: if index == 0 {
+                        AudioPortFlags::IS_MAIN
+                    } else {
+                        AudioPortFlags::empty()
+                    },
                     port_type: Some(AudioPortType::STEREO),
                     in_place_pair: Some(ClapId::new(1)),
                 });
@@ -2588,15 +2684,26 @@ pub(crate) mod tests {
         // A plug-in without the GUI extension reports no editor.
         let (mut fx, _fx_node) = load(&fx_entry, "/virtual/fx.clap", "org.overdaw.test.halfgain");
         assert!(!fx.has_editor());
-        assert!(matches!(fx.open_editor("FX"), Err(ClapHostError::Editor(_))));
+        assert!(matches!(
+            fx.open_editor("FX"),
+            Err(ClapHostError::Editor(_))
+        ));
 
-        let (mut synth, _node) = load(&synth_entry, "/virtual/synth.clap", "org.overdaw.test.synth");
+        let (mut synth, _node) = load(
+            &synth_entry,
+            "/virtual/synth.clap",
+            "org.overdaw.test.synth",
+        );
         assert!(synth.has_editor());
         synth.open_editor("Test Synth — Lead (Instrument)").unwrap();
         assert!(synth.editor_open());
         assert_eq!(
             take_log(),
-            ["create floating=true", "title Test Synth — Lead (Instrument)", "show"]
+            [
+                "create floating=true",
+                "title Test Synth — Lead (Instrument)",
+                "show"
+            ]
         );
         // Opening again just re-shows it.
         synth.open_editor("ignored").unwrap();
@@ -2715,25 +2822,47 @@ pub(crate) mod tests {
 
     #[test]
     fn effect_chain_processes_every_slot_in_order_and_skips_bypassed_ones() {
-        let synth_entry = unsafe { PluginEntry::load_from_raw(&SYNTH_ENTRY, c"/virtual/synth.clap") }.unwrap();
-        let fx_entry = unsafe { PluginEntry::load_from_raw(&EFFECT_ENTRY, c"/virtual/fx.clap") }.unwrap();
+        let synth_entry =
+            unsafe { PluginEntry::load_from_raw(&SYNTH_ENTRY, c"/virtual/synth.clap") }.unwrap();
+        let fx_entry =
+            unsafe { PluginEntry::load_from_raw(&EFFECT_ENTRY, c"/virtual/fx.clap") }.unwrap();
         let state = 0.5_f32.to_le_bytes();
         let (mut synth, synth_node) = LoadedClapPlugin::load_from_entry(
-            &synth_entry, "/virtual/synth.clap", "org.overdaw.test.synth", "", ClapPluginRole::Instrument, 48_000, 256, Some(&state),
+            &synth_entry,
+            "/virtual/synth.clap",
+            "org.overdaw.test.synth",
+            "",
+            ClapPluginRole::Instrument,
+            48_000,
+            256,
+            Some(&state),
         )
         .unwrap();
         let mut rack = ClapPluginRack::new(256);
-        rack.swap_node(1, ClapPluginRole::Instrument, Some(synth_node)).unwrap();
+        rack.swap_node(1, ClapPluginRole::Instrument, Some(synth_node))
+            .unwrap();
         let mut effects = Vec::new();
         for slot in [0_u8, 2] {
             let (loaded, node) = LoadedClapPlugin::load_from_entry(
-                &fx_entry, "/virtual/fx.clap", "org.overdaw.test.halfgain", "", ClapPluginRole::Effect(slot), 48_000, 256, None,
+                &fx_entry,
+                "/virtual/fx.clap",
+                "org.overdaw.test.halfgain",
+                "",
+                ClapPluginRole::Effect(slot),
+                48_000,
+                256,
+                None,
             )
             .unwrap();
-            rack.swap_node(1, ClapPluginRole::Effect(slot), Some(node)).unwrap();
+            rack.swap_node(1, ClapPluginRole::Effect(slot), Some(node))
+                .unwrap();
             effects.push(loaded);
         }
-        assert!(rack.swap_node(1, ClapPluginRole::Effect(MAX_TRACK_EFFECTS as u8), None).unwrap().is_none());
+        assert!(
+            rack.swap_node(1, ClapPluginRole::Effect(MAX_TRACK_EFFECTS as u8), None)
+                .unwrap()
+                .is_none()
+        );
 
         let peak = |rack: &mut ClapPluginRack| {
             let (mut l, mut r) = ([0.0_f32; 128], [0.0_f32; 128]);
@@ -2744,9 +2873,15 @@ pub(crate) mod tests {
             });
             l.iter().fold(0.0_f32, |m, s| m.max(s.abs()))
         };
-        assert!((peak(&mut rack) - 0.125).abs() < 1e-4, "two half-gain inserts in series");
+        assert!(
+            (peak(&mut rack) - 0.125).abs() < 1e-4,
+            "two half-gain inserts in series"
+        );
         rack.set_bypassed(1, ClapPluginRole::Effect(2), true);
-        assert!((peak(&mut rack) - 0.25).abs() < 1e-4, "a bypassed slot passes audio through");
+        assert!(
+            (peak(&mut rack) - 0.25).abs() < 1e-4,
+            "a bypassed slot passes audio through"
+        );
 
         let (inst, fx) = rack.take_track(1);
         synth.deactivate_node(inst.unwrap());
@@ -2758,29 +2893,57 @@ pub(crate) mod tests {
     #[test]
     fn builtin_plugins_are_listed_and_render_through_the_host() {
         let builtins = builtin_clap_plugins();
-        let find = |id: &str| builtins.iter().find(|p| p.id == id).unwrap_or_else(|| panic!("{id} missing"));
+        let find = |id: &str| {
+            builtins
+                .iter()
+                .find(|p| p.id == id)
+                .unwrap_or_else(|| panic!("{id} missing"))
+        };
         for id in ["org.overdaw.drums", "org.overdaw.fm-keys"] {
-            assert!(find(id).is_instrument && !find(id).is_effect, "{id} should be an instrument");
+            assert!(
+                find(id).is_instrument && !find(id).is_effect,
+                "{id} should be an instrument"
+            );
         }
         for id in ["org.overdaw.chorus", "org.overdaw.compressor"] {
-            assert!(find(id).is_effect && !find(id).is_instrument, "{id} should be an effect");
+            assert!(
+                find(id).is_effect && !find(id).is_instrument,
+                "{id} should be an effect"
+            );
         }
         assert!(builtins.iter().all(|p| is_builtin_bundle(&p.path)));
 
         let load = |id: &str, role, state: Option<&[u8]>| {
-            LoadedClapPlugin::load_from_path(Path::new(BUILTIN_BUNDLE_PATH), id, "", role, 48_000, 256, state).unwrap()
+            LoadedClapPlugin::load_from_path(
+                Path::new(BUILTIN_BUNDLE_PATH),
+                id,
+                "",
+                role,
+                48_000,
+                256,
+                state,
+            )
+            .unwrap()
         };
         let (mut drums, drums_node) = load("org.overdaw.drums", ClapPluginRole::Instrument, None);
         let (mut comp, comp_node) = load("org.overdaw.compressor", ClapPluginRole::Effect(0), None);
 
         let params = drums.list_params();
-        let level = params.iter().find(|p| p.name == "Level").expect("drum level param");
+        let level = params
+            .iter()
+            .find(|p| p.name == "Level")
+            .expect("drum level param");
         assert_eq!(level.display, "+0.0 dB");
-        assert_eq!(drums.format_param_value(level.id, -6.0).as_deref(), Some("-6.0 dB"));
+        assert_eq!(
+            drums.format_param_value(level.id, -6.0).as_deref(),
+            Some("-6.0 dB")
+        );
 
         let mut rack = ClapPluginRack::new(256);
-        rack.swap_node(1, ClapPluginRole::Instrument, Some(drums_node)).unwrap();
-        rack.swap_node(1, ClapPluginRole::Effect(0), Some(comp_node)).unwrap();
+        rack.swap_node(1, ClapPluginRole::Instrument, Some(drums_node))
+            .unwrap();
+        rack.swap_node(1, ClapPluginRole::Effect(0), Some(comp_node))
+            .unwrap();
         let mut out_l = [0.0_f32; 256];
         let mut out_r = [0.0_f32; 256];
         let mut peak = 0.0_f32;
@@ -2794,18 +2957,33 @@ pub(crate) mod tests {
                 peak = out_l.iter().chain(&out_r).fold(peak, |m, s| m.max(s.abs()));
             }
         });
-        assert!(peak > 0.05 && peak <= 1.0, "kick through compressor peaked at {peak}");
+        assert!(
+            peak > 0.05 && peak <= 1.0,
+            "kick through compressor peaked at {peak}"
+        );
 
         // Saved state survives a reload with the same values.
         let (inst, fx) = rack.take_track(1);
         let state = drums.save_state().unwrap();
         drums.deactivate_node(inst.unwrap());
         comp.deactivate_node(fx.into_iter().flatten().next().unwrap());
-        let (mut reloaded, node) = load("org.overdaw.drums", ClapPluginRole::Instrument, Some(&state));
+        let (mut reloaded, node) = load(
+            "org.overdaw.drums",
+            ClapPluginRole::Instrument,
+            Some(&state),
+        );
         assert_eq!(reloaded.save_state().unwrap(), state);
         reloaded.deactivate_node(node);
 
-        let missing = LoadedClapPlugin::load_from_path(Path::new(BUILTIN_BUNDLE_PATH), "org.overdaw.nope", "", ClapPluginRole::Effect(0), 48_000, 256, None);
+        let missing = LoadedClapPlugin::load_from_path(
+            Path::new(BUILTIN_BUNDLE_PATH),
+            "org.overdaw.nope",
+            "",
+            ClapPluginRole::Effect(0),
+            48_000,
+            256,
+            None,
+        );
         assert!(missing.is_err());
     }
 }

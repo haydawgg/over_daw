@@ -83,7 +83,9 @@ impl AutoParam {
         match self {
             Self::Volume => "Volume".to_owned(),
             Self::Pan => "Pan".to_owned(),
-            Self::Plugin(_) => self.param_lane(track).map_or_else(|| "Parameter".to_owned(), |p| p.name.clone()),
+            Self::Plugin(_) => self
+                .param_lane(track)
+                .map_or_else(|| "Parameter".to_owned(), |p| p.name.clone()),
         }
     }
 
@@ -160,7 +162,8 @@ impl AutoParam {
     }
 
     fn range(self, track: &daw_core::Track) -> (f64, f64, bool) {
-        self.param_lane(track).map_or((0.0, 1.0, false), |p| (p.min, p.max, p.stepped))
+        self.param_lane(track)
+            .map_or((0.0, 1.0, false), |p| (p.min, p.max, p.stepped))
     }
 
     /// The fader / knob value the lane falls back to.
@@ -177,7 +180,11 @@ impl AutoParam {
 fn chip_name(name: &str) -> String {
     let mut chars = name.chars();
     let short: String = chars.by_ref().take(8).collect();
-    if chars.next().is_some() { format!("{short}…") } else { short }
+    if chars.next().is_some() {
+        format!("{short}…")
+    } else {
+        short
+    }
 }
 
 /// An automation point or segment being dragged.
@@ -379,7 +386,9 @@ impl TimelineView {
         // Toolbar row.
         let view_width = ui.available_width();
         ui.horizontal_wrapped(|ui| {
-            if theme::editor_heading(ui, "Arrangement", *editor_focus == EditorFocus::Timeline).clicked() {
+            if theme::editor_heading(ui, "Arrangement", *editor_focus == EditorFocus::Timeline)
+                .clicked()
+            {
                 *editor_focus = EditorFocus::Timeline;
             }
             ui.add_space(6.0);
@@ -405,7 +414,13 @@ impl TimelineView {
                 .clicked()
                 || add_track_shortcut
             {
-                add_track(project, &mut out, selected_track_id, selected_clip, editor_focus);
+                add_track(
+                    project,
+                    &mut out,
+                    selected_track_id,
+                    selected_clip,
+                    editor_focus,
+                );
             }
 
             if ui
@@ -488,16 +503,13 @@ impl TimelineView {
                 self.pixels_per_beat = (self.pixels_per_beat * 1.25).clamp(0.01, 160.0);
             }
             if ui
-                .add(
-                    Button::icon(Icon::Fit)
-                        .small()
-                        .kind(Kind::Ghost)
-                        .tooltip(if self.selection.is_empty() {
-                            "Fit the whole song"
-                        } else {
-                            "Fit the selected clips (deselect to fit the whole song)"
-                        }),
-                )
+                .add(Button::icon(Icon::Fit).small().kind(Kind::Ghost).tooltip(
+                    if self.selection.is_empty() {
+                        "Fit the whole song"
+                    } else {
+                        "Fit the selected clips (deselect to fit the whole song)"
+                    },
+                ))
                 .clicked()
             {
                 let gutter = (view_width * 0.22).clamp(144.0, 190.0);
@@ -508,11 +520,13 @@ impl TimelineView {
                         // Leave a little room on both sides of the selection.
                         let beats = (end - start) as f32 / ticks_per_beat as f32;
                         self.pixels_per_beat = (width * 0.9 / beats).clamp(0.01, 160.0);
-                        let margin = (width * 0.05 / self.pixels_per_beat * ticks_per_beat as f32) as u64;
+                        let margin =
+                            (width * 0.05 / self.pixels_per_beat * ticks_per_beat as f32) as u64;
                         self.pending_scroll_tick = Some(start.saturating_sub(margin));
                     }
                     _ => {
-                        let beats = total_display_bars.max(1) as f32 * f32::from(sig.numerator.max(1));
+                        let beats =
+                            total_display_bars.max(1) as f32 * f32::from(sig.numerator.max(1));
                         self.pixels_per_beat = (width / beats).clamp(0.01, 160.0);
                         self.pending_scroll_tick = Some(0);
                     }
@@ -531,9 +545,12 @@ impl TimelineView {
             }
             if ui
                 .add(
-                    Button::new(format!("Height: {}", ["Small", "Medium", "Large"][self.row_height_index]))
-                        .small()
-                        .tooltip("Track height: click to cycle small, medium, and large"),
+                    Button::new(format!(
+                        "Height: {}",
+                        ["Small", "Medium", "Large"][self.row_height_index]
+                    ))
+                    .small()
+                    .tooltip("Track height: click to cycle small, medium, and large"),
                 )
                 .clicked()
             {
@@ -589,8 +606,15 @@ impl TimelineView {
         ui.add_space(4.0);
 
         // Markers get their own strip under the bar numbers.
-        let ruler_height = if project.markers.is_empty() { 24.0_f32 } else { 34.0 }
-            + if project.tempo_points.is_empty() { 0.0 } else { 12.0 };
+        let ruler_height = if project.markers.is_empty() {
+            24.0_f32
+        } else {
+            34.0
+        } + if project.tempo_points.is_empty() {
+            0.0
+        } else {
+            12.0
+        };
         let lane_height = self.row_height();
         // Small rows put the name and buttons on one line.
         let compact_rows = lane_height < 50.0;
@@ -632,9 +656,15 @@ impl TimelineView {
                 egui::pos2(spacer_rect.right() - 30.0, spacer_rect.center().y),
                 egui::vec2(52.0, 20.0),
             );
-            if ui.put(tempo_button, Button::new("Tempo").small()
-                .toggled(self.tempo_lane.visible, role::ACCENT, OnStyle::Tint)
-                .tooltip("Show the tempo changes lane")).clicked()
+            if ui
+                .put(
+                    tempo_button,
+                    Button::new("Tempo")
+                        .small()
+                        .toggled(self.tempo_lane.visible, role::ACCENT, OnStyle::Tint)
+                        .tooltip("Show the tempo changes lane"),
+                )
+                .clicked()
             {
                 self.tempo_lane.visible = !self.tempo_lane.visible;
             }
@@ -645,7 +675,11 @@ impl TimelineView {
                 egui::Sense::click_and_drag(),
             );
             r_resp.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::Role::Button, true, "Arrangement ruler: click to move the playhead")
+                egui::WidgetInfo::labeled(
+                    egui::Role::Button,
+                    true,
+                    "Arrangement ruler: click to move the playhead",
+                )
             });
             ruler_viewport_rect = r_rect;
             ruler_resp_opt = Some(r_resp.on_hover_text(
@@ -657,14 +691,29 @@ Shift+drag: draw a new loop · right-click: add a marker (or press M)",
         let tempo_response = self.tempo_lane.visible.then(|| {
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
-                let (name_rect, _) = ui.allocate_exact_size(egui::vec2(gutter_width, tempo_lane::HEIGHT), egui::Sense::hover());
-                ui.painter().rect_filled(name_rect, 0.0, theme::palette::BG0);
-                ui.painter().text(name_rect.left_center() + egui::vec2(8.0, 0.0),
-                    egui::Align2::LEFT_CENTER, "Tempo", egui::FontId::proportional(11.0), theme::palette::TEXT_MUTED);
-                ui.allocate_exact_size(egui::vec2(ruler_viewport_rect.width(), tempo_lane::HEIGHT),
-                    egui::Sense::click_and_drag()).1
-                    .on_hover_text("Double-click to add or edit a tempo change. Drag a point to move it.")
-            }).inner
+                let (name_rect, _) = ui.allocate_exact_size(
+                    egui::vec2(gutter_width, tempo_lane::HEIGHT),
+                    egui::Sense::hover(),
+                );
+                ui.painter()
+                    .rect_filled(name_rect, 0.0, theme::palette::BG0);
+                ui.painter().text(
+                    name_rect.left_center() + egui::vec2(8.0, 0.0),
+                    egui::Align2::LEFT_CENTER,
+                    "Tempo",
+                    egui::FontId::proportional(11.0),
+                    theme::palette::TEXT_MUTED,
+                );
+                ui.allocate_exact_size(
+                    egui::vec2(ruler_viewport_rect.width(), tempo_lane::HEIGHT),
+                    egui::Sense::click_and_drag(),
+                )
+                .1
+                .on_hover_text(
+                    "Double-click to add or edit a tempo change. Drag a point to move it.",
+                )
+            })
+            .inner
         });
 
         // 2. Vertically scrollable Track Gutter + Horizontally scrollable Track Lanes.
@@ -2137,12 +2186,17 @@ Double-click or press F2 to rename · right-click for track options"
 
         // 3. Paint & handle interaction on the pinned Bar/Beat Ruler synced to `h_scroll_x`.
         if let Some(response) = tempo_response {
-            let changed = self.tempo_lane.draw(ui, &response, tempo_lane::LaneLayout {
-                origin_x: ruler_viewport_rect.left() - h_scroll_x,
-                px_per_tick,
-                snap_step,
-                end_tick: canvas_ticks,
-            }, project);
+            let changed = self.tempo_lane.draw(
+                ui,
+                &response,
+                tempo_lane::LaneLayout {
+                    origin_x: ruler_viewport_rect.left() - h_scroll_x,
+                    px_per_tick,
+                    snap_step,
+                    end_tick: canvas_ticks,
+                },
+                project,
+            );
             out.tempo_changed |= changed;
             out.discrete_edited |= changed;
         }
@@ -2182,8 +2236,11 @@ Double-click or press F2 to rename · right-click for track options"
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
             let ruler_tick_at = |x: f32| {
-                snap_tick(((x - ruler_origin_x).max(0.0) / px_per_tick) as u64, snap_step)
-                    .min(canvas_ticks)
+                snap_tick(
+                    ((x - ruler_origin_x).max(0.0) / px_per_tick) as u64,
+                    snap_step,
+                )
+                .min(canvas_ticks)
             };
             // Marker flags along the ruler's bottom edge.
             let marker_font = egui::FontId::proportional(10.5);
@@ -2223,7 +2280,11 @@ Double-click or press F2 to rename · right-click for track options"
                 let (target, tick) = self.ruler_menu;
                 if let Some(id) = target {
                     if ui.button("Rename Marker").clicked() {
-                        let name = project.markers.iter().find(|m| m.id == id).map(|m| m.name.clone());
+                        let name = project
+                            .markers
+                            .iter()
+                            .find(|m| m.id == id)
+                            .map(|m| m.name.clone());
                         self.marker_renaming = name.map(|n| (id, n, false));
                         ui.close();
                     }
@@ -2236,7 +2297,10 @@ Double-click or press F2 to rename · right-click for track options"
                     out.discrete_edited = true;
                     ui.close();
                 }
-                if ui.add(egui::Button::new("Add Marker at Playhead").shortcut_text("M")).clicked() {
+                if ui
+                    .add(egui::Button::new("Add Marker at Playhead").shortcut_text("M"))
+                    .clicked()
+                {
                     project.add_marker(playhead_tick);
                     out.discrete_edited = true;
                     ui.close();
@@ -2430,9 +2494,17 @@ Double-click or press F2 to rename · right-click for track options"
 
             if let Some((x0, x1)) = loop_new_preview {
                 let band = egui::Rect::from_x_y_ranges(x0..=x1, ruler_viewport_rect.y_range());
-                rp.rect_filled(band, 0.0, egui::Color32::from_rgba_unmultiplied(250, 194, 72, 60));
+                rp.rect_filled(
+                    band,
+                    0.0,
+                    egui::Color32::from_rgba_unmultiplied(250, 194, 72, 60),
+                );
                 for x in [x0, x1] {
-                    rp.vline(x, ruler_viewport_rect.y_range(), egui::Stroke::new(2.0, theme::role::LOOP));
+                    rp.vline(
+                        x,
+                        ruler_viewport_rect.y_range(),
+                        egui::Stroke::new(2.0, theme::role::LOOP),
+                    );
                 }
             }
             if let Some(x) = loop_edge_preview_x {
@@ -2492,10 +2564,19 @@ Double-click or press F2 to rename · right-click for track options"
                     continue;
                 };
                 let x = flag.left();
-                rp.vline(x, ruler_viewport_rect.y_range(), egui::Stroke::new(1.5, MARKER_COLOR));
+                rp.vline(
+                    x,
+                    ruler_viewport_rect.y_range(),
+                    egui::Stroke::new(1.5, MARKER_COLOR),
+                );
                 rp.rect_filled(
                     *flag,
-                    egui::CornerRadius { nw: 0, ne: 3, sw: 0, se: 3 },
+                    egui::CornerRadius {
+                        nw: 0,
+                        ne: 3,
+                        sw: 0,
+                        se: 3,
+                    },
                     MARKER_COLOR,
                 );
                 rp.with_clip_rect(flag.intersect(ruler_viewport_rect)).text(
@@ -2516,7 +2597,13 @@ Double-click or press F2 to rename · right-click for track options"
             }
             self.show_marker_rename(ui, project, marker_rename_rect, &mut out);
 
-            tempo_lane::ruler_marks(&rp, ruler_viewport_rect, ruler_origin_x, px_per_tick, &project.tempo_points);
+            tempo_lane::ruler_marks(
+                &rp,
+                ruler_viewport_rect,
+                ruler_origin_x,
+                px_per_tick,
+                &project.tempo_points,
+            );
             let ruler_playhead_x = ruler_origin_x + (playhead_tick as f32) * px_per_tick;
             if ruler_playhead_x >= ruler_viewport_rect.left()
                 && ruler_playhead_x <= ruler_viewport_rect.right()
@@ -2537,7 +2624,10 @@ Double-click or press F2 to rename · right-click for track options"
             && (clip_has_focus || !ui.ctx().text_edit_focused());
         if owns_shortcuts {
             if ui.input_mut(|i| {
-                i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::D)
+                i.consume_key(
+                    egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                    egui::Key::D,
+                )
             }) && let Some(track) = *selected_track_id
             {
                 out.duplicate_track_id = Some(track);
@@ -2545,7 +2635,8 @@ Double-click or press F2 to rename · right-click for track options"
             if crate::key_pressed_once(ui, egui::Key::M) && ui.input(|i| i.modifiers.is_none()) {
                 project.add_marker(playhead_tick);
                 out.discrete_edited = true;
-                out.status = Some("Added a marker at the playhead (drag its flag to move it)".to_owned());
+                out.status =
+                    Some("Added a marker at the playhead (drag its flag to move it)".to_owned());
             }
             for (key, forward) in [(egui::Key::ArrowLeft, false), (egui::Key::ArrowRight, true)] {
                 if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, key))
@@ -2623,7 +2714,12 @@ Double-click or press F2 to rename · right-click for track options"
         // Clip moves and trims only change the project on release. Holding them as a gesture
         // takes the undo snapshot once at the start instead of cloning the project every
         // frame of the drag.
-        if !release && matches!(self.drag, TimelineDrag::Moving { .. } | TimelineDrag::Trimming { .. }) {
+        if !release
+            && matches!(
+                self.drag,
+                TimelineDrag::Moving { .. } | TimelineDrag::Trimming { .. }
+            )
+        {
             out.gesture_active = true;
         }
         if release {
@@ -2906,7 +3002,12 @@ Double-click or press F2 to rename · right-click for track options"
                     _ => None,
                 })
                 .sum::<f32>();
-            (i.zoom_delta(), i.pointer.hover_pos(), i.modifiers.alt, wheel)
+            (
+                i.zoom_delta(),
+                i.pointer.hover_pos(),
+                i.modifiers.alt,
+                wheel,
+            )
         });
         let Some(pointer) = pointer.filter(|p| area.contains(*p)) else {
             return;
@@ -2938,9 +3039,9 @@ Double-click or press F2 to rename · right-click for track options"
     /// Scrolls `clip` into view (if needed) and gives it keyboard focus.
     fn reveal_clip(&mut self, ui: &egui::Ui, project: &Project, track: u64, clip: SelectedClip) {
         if let Some((tick, length)) = clip.bounds(project, track)
-            && self.viewport_ticks.is_none_or(|(start, end)| {
-                tick < start || tick.saturating_add(length) > end
-            })
+            && self
+                .viewport_ticks
+                .is_none_or(|(start, end)| tick < start || tick.saturating_add(length) > end)
         {
             self.pending_scroll_tick = Some(tick);
         }
@@ -3041,9 +3142,8 @@ Double-click or press F2 to rename · right-click for track options"
                     return;
                 }
                 let ClipboardItem::Clips(clips) = item else {
-                    out.status = Some(
-                        "The clipboard holds notes: paste them in the piano roll".to_owned(),
-                    );
+                    out.status =
+                        Some("The clipboard holds notes: paste them in the piano roll".to_owned());
                     return;
                 };
                 let pasted = clipboard::paste_clips(project, track, tick, &clips);
@@ -3099,8 +3199,9 @@ Double-click or press F2 to rename · right-click for track options"
                     self.selection = vec![(track, clip)];
                     out.status = Some(format!("Joined {} clips", ids.len()));
                 } else {
-                    out.status =
-                        Some("Select two or more MIDI clips on the same track to join them".to_owned());
+                    out.status = Some(
+                        "Select two or more MIDI clips on the same track to join them".to_owned(),
+                    );
                 }
             }
             ClipAction::Locate(path) => out.relink_path = Some(path),
@@ -3122,8 +3223,10 @@ Double-click or press F2 to rename · right-click for track options"
                 });
             }
             ClipAction::Process(process) => {
-                out.clip_process =
-                    Some((process, audio_targets(&group, *selected_track, *selected_clip)));
+                out.clip_process = Some((
+                    process,
+                    audio_targets(&group, *selected_track, *selected_clip),
+                ));
             }
             ClipAction::NewClip { track, tick } => {
                 let number = project.track(track).map_or(0, |t| t.clips.len()) + 1;
@@ -3134,7 +3237,14 @@ Double-click or press F2 to rename · right-click for track options"
                     2 * sig.ticks_per_bar(),
                 ) {
                     let clip = SelectedClip::Midi(id);
-                    self.select_edited(ui, project, vec![(track, clip)], selected_track, selected_clip, out);
+                    self.select_edited(
+                        ui,
+                        project,
+                        vec![(track, clip)],
+                        selected_track,
+                        selected_clip,
+                        out,
+                    );
                 }
             }
             ClipAction::SelectAll => {
@@ -3146,7 +3256,11 @@ Double-click or press F2 to rename · right-click for track options"
                         t.clips
                             .iter()
                             .map(move |c| (t.id, SelectedClip::Midi(c.id)))
-                            .chain(t.audio_clips.iter().map(move |c| (t.id, SelectedClip::Audio(c.id))))
+                            .chain(
+                                t.audio_clips
+                                    .iter()
+                                    .map(move |c| (t.id, SelectedClip::Audio(c.id))),
+                            )
                     })
                     .collect();
                 if let Some(&(track, clip)) = self
@@ -3234,8 +3348,7 @@ fn mark_group_edit(out: &mut TimelineOutput, clips: &[ClipRef]) {
 
 /// "Paste" entry backed by the in-app clipboard (menus can't read the OS clipboard).
 fn paste_menu_item(ui: &mut egui::Ui, track: u64, tick: u64, label: &str) -> Option<ClipAction> {
-    let item = clipboard::in_app(ui.ctx())
-        .filter(|item| matches!(item, ClipboardItem::Clips(_)));
+    let item = clipboard::in_app(ui.ctx()).filter(|item| matches!(item, ClipboardItem::Clips(_)));
     let button =
         egui::Button::new(label).shortcut_text(clipboard::shortcut_text(ui.ctx(), egui::Key::V));
     let clicked = ui
@@ -3258,7 +3371,9 @@ pub fn draw_waveform_peaks(
     gain: f32,
     color: egui::Color32,
 ) {
-    draw_waveform(painter, rect, peaks, gain, color, |u| start_frac + u * span_frac);
+    draw_waveform(painter, rect, peaks, gain, color, |u| {
+        start_frac + u * span_frac
+    });
 }
 
 fn draw_arranged_waveform(
@@ -3274,12 +3389,26 @@ fn draw_arranged_waveform(
     if clip.follow_tempo {
         // Stretched audio spreads its source window evenly over the clip's beats.
         let duration = clip.source_duration_secs(tempo);
-        draw_waveform_peaks(painter, rect, &audio.peaks,
-            clip.offset_secs / source_secs, duration / source_secs, clip.gain, color);
+        draw_waveform_peaks(
+            painter,
+            rect,
+            &audio.peaks,
+            clip.offset_secs / source_secs,
+            duration / source_secs,
+            clip.gain,
+            color,
+        );
     } else if tempo.is_constant() {
         let duration = tempo.tick_to_seconds(clip.end_tick()) - start;
-        draw_waveform_peaks(painter, rect, &audio.peaks,
-            clip.offset_secs / source_secs, duration / source_secs, clip.gain, color);
+        draw_waveform_peaks(
+            painter,
+            rect,
+            &audio.peaks,
+            clip.offset_secs / source_secs,
+            duration / source_secs,
+            clip.gain,
+            color,
+        );
     } else {
         draw_waveform(painter, rect, &audio.peaks, clip.gain, color, |u| {
             let tick = clip.start_tick as f64 + u * clip.length_ticks as f64;
@@ -3494,7 +3623,8 @@ impl TimelineView {
         let painter = ui.painter_at(lane_rect);
         let inner = lane_rect.shrink2(egui::vec2(0.0, 6.0));
         let y_of = |value: f32| inner.bottom() - inner.height() * param.norm_of(value);
-        let value_at_y = |y: f32| param.value_from_norm((inner.bottom() - y) / inner.height().max(1.0));
+        let value_at_y =
+            |y: f32| param.value_from_norm((inner.bottom() - y) / inner.height().max(1.0));
         let x_of = |tick: u64| lane_rect.left() + tick as f32 * px_per_tick;
         let tick_at_x = |x: f32| ((x - lane_rect.left()).max(0.0) / px_per_tick).round() as u64;
         let point_hit = |lane: &daw_core::AutomationLane, pos: egui::Pos2| {
@@ -3520,11 +3650,16 @@ impl TimelineView {
         let mode_resp = ui
             .interact(mode_rect, id.with("mode"), egui::Sense::click())
             .on_hover_text("Read: the lane drives the track · Off: the fader / knob does");
-        name_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{title} automation")));
+        name_resp.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{title} automation"))
+        });
         let enabled = param.lane(&project.tracks[track_idx]).enabled;
-        mode_resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, enabled, "Read automation"));
+        mode_resp.widget_info(|| {
+            egui::WidgetInfo::selected(egui::Role::Button, true, enabled, "Read automation")
+        });
         if name_resp.clicked() {
-            self.automation_view.insert(track_id, param.next(&project.tracks[track_idx]));
+            self.automation_view
+                .insert(track_id, param.next(&project.tracks[track_idx]));
         }
         if mode_resp.clicked() {
             let lane = param.lane_mut(&mut project.tracks[track_idx]);
@@ -3532,7 +3667,9 @@ impl TimelineView {
             out.sequence_dirty = true;
             out.discrete_edited = true;
         }
-        let pos = lane_resp.interact_pointer_pos().or_else(|| lane_resp.hover_pos());
+        let pos = lane_resp
+            .interact_pointer_pos()
+            .or_else(|| lane_resp.hover_pos());
         let press_origin = ui.input(|i| i.pointer.press_origin());
         let on_chip = name_resp.hovered()
             || mode_resp.hovered()
@@ -3554,7 +3691,10 @@ impl TimelineView {
         let mut changed = false;
         if !on_chip && lane_resp.double_clicked() {
             if let Some(index) = hovered_point {
-                param.lane_mut(&mut project.tracks[track_idx]).points.remove(index);
+                param
+                    .lane_mut(&mut project.tracks[track_idx])
+                    .points
+                    .remove(index);
                 changed = true;
             }
         } else if !on_chip
@@ -3565,13 +3705,22 @@ impl TimelineView {
             let lane = param.lane_mut(&mut project.tracks[track_idx]);
             let tick = tick_at_x(press.x);
             if let Some(index) = point_hit(lane, press) {
-                self.auto_drag = Some(AutoDrag { track_id, param, index, bend: None });
+                self.auto_drag = Some(AutoDrag {
+                    track_id,
+                    param,
+                    index,
+                    bend: None,
+                });
             } else if alt {
                 let index = lane.points.partition_point(|p| p.tick <= tick);
                 if index > 0 && index < lane.points.len() {
                     let curve = lane.points[index - 1].curve;
-                    self.auto_drag =
-                        Some(AutoDrag { track_id, param, index: index - 1, bend: Some((curve, press.y)) });
+                    self.auto_drag = Some(AutoDrag {
+                        track_id,
+                        param,
+                        index: index - 1,
+                        bend: Some((curve, press.y)),
+                    });
                 }
             } else {
                 if lane.points.is_empty() {
@@ -3579,7 +3728,12 @@ impl TimelineView {
                 }
                 // The drag that follows records the new point as one undo step.
                 let index = lane.insert_point(snap_tick(tick, snap_step), value_at_y(press.y));
-                self.auto_drag = Some(AutoDrag { track_id, param, index, bend: None });
+                self.auto_drag = Some(AutoDrag {
+                    track_id,
+                    param,
+                    index,
+                    bend: None,
+                });
                 out.sequence_dirty = true;
             }
         } else if !on_chip
@@ -3597,7 +3751,10 @@ impl TimelineView {
             self.auto_menu = Some((track_id, hovered_point));
         }
 
-        if let Some(drag) = self.auto_drag.filter(|d| d.track_id == track_id && d.param == param) {
+        if let Some(drag) = self
+            .auto_drag
+            .filter(|d| d.track_id == track_id && d.param == param)
+        {
             let lane = param.lane_mut(&mut project.tracks[track_idx]);
             if let Some(pointer) = ui.input(|i| i.pointer.interact_pos())
                 && drag.index < lane.points.len()
@@ -3607,7 +3764,8 @@ impl TimelineView {
                         if let Some(next) = lane.points.get(drag.index + 1).copied() {
                             let rising = next.value >= lane.points[drag.index].value;
                             let up = (start_y - pointer.y) / 50.0;
-                            let curve = (start_curve + if rising { -up } else { up }).clamp(-1.0, 1.0);
+                            let curve =
+                                (start_curve + if rising { -up } else { up }).clamp(-1.0, 1.0);
                             lane.points[drag.index].curve = curve;
                             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
                             egui::Tooltip::always_open(
@@ -3627,12 +3785,17 @@ impl TimelineView {
                         }
                     }
                     None => {
-                        let low = if drag.index == 0 { 0 } else { lane.points[drag.index - 1].tick + 1 };
+                        let low = if drag.index == 0 {
+                            0
+                        } else {
+                            lane.points[drag.index - 1].tick + 1
+                        };
                         let high = lane
                             .points
                             .get(drag.index + 1)
                             .map_or(u64::MAX, |p| p.tick.saturating_sub(1));
-                        let tick = snap_tick(tick_at_x(pointer.x), snap_step).clamp(low, high.max(low));
+                        let tick =
+                            snap_tick(tick_at_x(pointer.x), snap_step).clamp(low, high.max(low));
                         let value = value_at_y(pointer.y.clamp(inner.top(), inner.bottom()));
                         let point = &mut lane.points[drag.index];
                         point.tick = tick;
@@ -3671,7 +3834,10 @@ impl TimelineView {
                         ui.close();
                     }
                     let bent = lane.points.get(index).is_some_and(|p| p.curve != 0.0);
-                    if ui.add_enabled(bent, egui::Button::new("Straighten Curve")).clicked() {
+                    if ui
+                        .add_enabled(bent, egui::Button::new("Straighten Curve"))
+                        .clicked()
+                    {
                         lane.points[index].curve = 0.0;
                         changed = true;
                         ui.close();
@@ -3679,12 +3845,18 @@ impl TimelineView {
                     ui.separator();
                 }
                 let mut read = lane.enabled;
-                if ui.checkbox(&mut read, "Read (the lane drives the track)").changed() {
+                if ui
+                    .checkbox(&mut read, "Read (the lane drives the track)")
+                    .changed()
+                {
                     lane.enabled = read;
                     changed = true;
                 }
                 if ui
-                    .add_enabled(!lane.points.is_empty(), egui::Button::new(format!("Clear {title} Automation")))
+                    .add_enabled(
+                        !lane.points.is_empty(),
+                        egui::Button::new(format!("Clear {title} Automation")),
+                    )
                     .clicked()
                 {
                     lane.points.clear();
@@ -3697,7 +3869,10 @@ impl TimelineView {
                     .map(|p| (p, p.title(&project.tracks[track_idx])))
                     .collect();
                 for (other, other_title) in others {
-                    if ui.button(format!("Show {other_title} Automation")).clicked() {
+                    if ui
+                        .button(format!("Show {other_title} Automation"))
+                        .clicked()
+                    {
                         self.automation_view.insert(track_id, other);
                         ui.close();
                     }
@@ -3705,7 +3880,9 @@ impl TimelineView {
                 if let AutoParam::Plugin(index) = param
                     && ui.button(format!("Remove {title} Lane")).clicked()
                 {
-                    project.tracks[track_idx].param_automation.remove(usize::from(index));
+                    project.tracks[track_idx]
+                        .param_automation
+                        .remove(usize::from(index));
                     self.automation_view.insert(track_id, AutoParam::Volume);
                     self.auto_drag = None;
                     out.sequence_dirty = true;
@@ -3735,7 +3912,11 @@ impl TimelineView {
         // Painting: dim the clips, then the curve on top.
         let track = &project.tracks[track_idx];
         let lane = param.lane(track);
-        let color = if lane.enabled { param.color() } else { theme::palette::TEXT_FAINT };
+        let color = if lane.enabled {
+            param.color()
+        } else {
+            theme::palette::TEXT_FAINT
+        };
         painter.rect_filled(lane_rect, 0.0, egui::Color32::from_black_alpha(120));
         let reference = match param {
             AutoParam::Volume => 1.0,
@@ -3751,21 +3932,31 @@ impl TimelineView {
             let y = y_of(param.static_value(track));
             let mut x = visible.left();
             while x < visible.right() {
-                painter.hline(x..=(x + 6.0).min(visible.right()), y, egui::Stroke::new(1.5, color.gamma_multiply(0.6)));
+                painter.hline(
+                    x..=(x + 6.0).min(visible.right()),
+                    y,
+                    egui::Stroke::new(1.5, color.gamma_multiply(0.6)),
+                );
                 x += 12.0;
             }
             if lane_rect.height() >= 30.0 {
                 painter.text(
                     egui::pos2(chip.right() + 10.0, chip.center().y),
                     egui::Align2::LEFT_CENTER,
-                    format!("Click to add {} points · Alt+drag bends a segment", title.to_lowercase()),
+                    format!(
+                        "Click to add {} points · Alt+drag bends a segment",
+                        title.to_lowercase()
+                    ),
                     egui::FontId::proportional(11.0),
                     theme::palette::TEXT_MUTED,
                 );
             }
         } else {
             let mut line = Vec::with_capacity(lane.points.len() * 8 + 2);
-            line.push(egui::pos2(visible.left().min(x_of(lane.points[0].tick)), y_of(lane.points[0].value)));
+            line.push(egui::pos2(
+                visible.left().min(x_of(lane.points[0].tick)),
+                y_of(lane.points[0].value),
+            ));
             for (index, point) in lane.points.iter().enumerate() {
                 let start = egui::pos2(x_of(point.tick), y_of(point.value));
                 line.push(start);
@@ -3776,30 +3967,39 @@ impl TimelineView {
                         for step in 1..steps {
                             let t = step as f32 / steps as f32;
                             let value = point.value
-                                + (next.value - point.value) * daw_core::automation_curve(t, point.curve);
+                                + (next.value - point.value)
+                                    * daw_core::automation_curve(t, point.curve);
                             line.push(egui::pos2(start.x + (end_x - start.x) * t, y_of(value)));
                         }
                     }
                 }
             }
             let last = lane.points[lane.points.len() - 1];
-            line.push(egui::pos2(visible.right().max(x_of(last.tick)), y_of(last.value)));
+            line.push(egui::pos2(
+                visible.right().max(x_of(last.tick)),
+                y_of(last.value),
+            ));
             painter.add(egui::Shape::line(line, egui::Stroke::new(2.0, color)));
             if let Some(drag) = self
                 .auto_drag
                 .filter(|d| d.track_id == track_id && d.param == param && d.bend.is_some())
-                && let (Some(a), Some(b)) = (lane.points.get(drag.index), lane.points.get(drag.index + 1))
+                && let (Some(a), Some(b)) =
+                    (lane.points.get(drag.index), lane.points.get(drag.index + 1))
             {
                 let (x0, x1) = (x_of(a.tick), x_of(b.tick));
                 let seg_steps = ((x1 - x0) / 4.0).clamp(2.0, 48.0) as usize;
                 let seg: Vec<egui::Pos2> = (0..=seg_steps)
                     .map(|step| {
                         let t = step as f32 / seg_steps as f32;
-                        let value = a.value + (b.value - a.value) * daw_core::automation_curve(t, a.curve);
+                        let value =
+                            a.value + (b.value - a.value) * daw_core::automation_curve(t, a.curve);
                         egui::pos2(x0 + (x1 - x0) * t, y_of(value))
                     })
                     .collect();
-                painter.add(egui::Shape::line(seg, egui::Stroke::new(3.0, egui::Color32::WHITE)));
+                painter.add(egui::Shape::line(
+                    seg,
+                    egui::Stroke::new(3.0, egui::Color32::WHITE),
+                ));
             }
             let active = self
                 .auto_drag
@@ -3850,26 +4050,52 @@ impl TimelineView {
             egui::FontId::proportional(11.0),
             param.color(),
         );
-        let mode_fill = if lane.enabled { param.color().gamma_multiply(0.85) } else { theme::palette::BG3 };
+        let mode_fill = if lane.enabled {
+            param.color().gamma_multiply(0.85)
+        } else {
+            theme::palette::BG3
+        };
         chip_painter.rect_filled(mode_rect.shrink(2.0), 3.0, mode_fill);
         chip_painter.text(
             mode_rect.center(),
             egui::Align2::CENTER_CENTER,
             if lane.enabled { "Read" } else { "Off" },
             egui::FontId::proportional(11.0),
-            if lane.enabled { theme::palette::TEXT_ON_LIGHT } else { theme::palette::TEXT_MUTED },
+            if lane.enabled {
+                theme::palette::TEXT_ON_LIGHT
+            } else {
+                theme::palette::TEXT_MUTED
+            },
         );
     }
 }
 
 /// Centers of an audio clip's fade-in and fade-out handles, just under the name strip:
 /// `[(false, fade-in), (true, fade-out)]`.
-fn fade_handle_centers(cr: egui::Rect, ac: &daw_core::AudioClip, px_per_tick: f32) -> [(bool, egui::Pos2); 2] {
+fn fade_handle_centers(
+    cr: egui::Rect,
+    ac: &daw_core::AudioClip,
+    px_per_tick: f32,
+) -> [(bool, egui::Pos2); 2] {
     let y = (cr.top() + CLIP_HEADER_HEIGHT + 5.0).min(cr.bottom() - 4.0);
     let inner = (cr.left() + 6.0)..=(cr.right() - 6.0).max(cr.left() + 6.0);
     [
-        (false, egui::pos2((cr.left() + ac.fade_in_ticks as f32 * px_per_tick).clamp(*inner.start(), *inner.end()), y)),
-        (true, egui::pos2((cr.right() - ac.fade_out_ticks as f32 * px_per_tick).clamp(*inner.start(), *inner.end()), y)),
+        (
+            false,
+            egui::pos2(
+                (cr.left() + ac.fade_in_ticks as f32 * px_per_tick)
+                    .clamp(*inner.start(), *inner.end()),
+                y,
+            ),
+        ),
+        (
+            true,
+            egui::pos2(
+                (cr.right() - ac.fade_out_ticks as f32 * px_per_tick)
+                    .clamp(*inner.start(), *inner.end()),
+                y,
+            ),
+        ),
     ]
 }
 
@@ -3893,7 +4119,12 @@ fn fade_handle_hit(
 }
 
 /// Shades the faded part of an audio clip and draws the equal-power curve over it.
-fn paint_fades(painter: &egui::Painter, cr: egui::Rect, ac: &daw_core::AudioClip, px_per_tick: f32) {
+fn paint_fades(
+    painter: &egui::Painter,
+    cr: egui::Rect,
+    ac: &daw_core::AudioClip,
+    px_per_tick: f32,
+) {
     let top = (cr.top() + CLIP_HEADER_HEIGHT).min(cr.bottom());
     let height = cr.bottom() - top;
     if height < 4.0 {
@@ -3906,7 +4137,8 @@ fn paint_fades(painter: &egui::Painter, cr: egui::Rect, ac: &daw_core::AudioClip
         }
         let edge = if fade_out { cr.right() } else { cr.left() };
         let dir = if fade_out { -1.0 } else { 1.0 };
-        let y_at = |t: f32| cr.bottom() - height * (t.clamp(0.0, 1.0) * std::f32::consts::FRAC_PI_2).sin();
+        let y_at =
+            |t: f32| cr.bottom() - height * (t.clamp(0.0, 1.0) * std::f32::consts::FRAC_PI_2).sin();
         let steps = (width / 3.0).ceil().max(1.0) as usize;
         for i in 0..steps {
             let t0 = i as f32 / steps as f32;
@@ -3924,7 +4156,10 @@ fn paint_fades(painter: &egui::Painter, cr: egui::Rect, ac: &daw_core::AudioClip
                 egui::pos2(edge + dir * width * t, y_at(t))
             })
             .collect();
-        painter.add(egui::Shape::line(curve, egui::Stroke::new(1.5, egui::Color32::from_white_alpha(210))));
+        painter.add(egui::Shape::line(
+            curve,
+            egui::Stroke::new(1.5, egui::Color32::from_white_alpha(210)),
+        ));
     }
 }
 
@@ -3953,7 +4188,11 @@ fn pointer_tick(pos: egui::Pos2, lane: egui::Rect, pixels_per_tick: f32) -> u64 
 }
 
 fn paint_placement(ui: &egui::Ui, rect: egui::Rect, label: &str) {
-    ui.painter().vline(rect.left(), ui.clip_rect().y_range(), egui::Stroke::new(1.0, theme::role::ACCENT));
+    ui.painter().vline(
+        rect.left(),
+        ui.clip_rect().y_range(),
+        egui::Stroke::new(1.0, theme::role::ACCENT),
+    );
     let painter = ui.painter_at(rect.intersect(ui.clip_rect()));
     painter.rect_filled(
         rect,
@@ -4114,7 +4353,8 @@ fn clip_menu(
         if ui
             .add_enabled(
                 joinable,
-                egui::Button::new(format!("Join {group_len} Clips")).shortcut_text(shortcut(egui::Key::J)),
+                egui::Button::new(format!("Join {group_len} Clips"))
+                    .shortcut_text(shortcut(egui::Key::J)),
             )
             .on_hover_text("Merge the selected MIDI clips into one clip")
             .on_disabled_hover_text("Select two or more MIDI clips on the same track to join them")
@@ -4126,9 +4366,11 @@ fn clip_menu(
     let audio = audio_targets(group, Some(track), Some(clip));
     if !audio.is_empty() {
         ui.separator();
-        let mut follow = audio
-            .iter()
-            .all(|&(track, id)| project.audio_clip(track, id).is_some_and(|c| c.follow_tempo));
+        let mut follow = audio.iter().all(|&(track, id)| {
+            project
+                .audio_clip(track, id)
+                .is_some_and(|c| c.follow_tempo)
+        });
         if ui
             .checkbox(&mut follow, "Follow Project Tempo")
             .on_hover_text(
@@ -4147,7 +4389,12 @@ fn clip_menu(
                     ui.close();
                 }
             };
-            pick(ui, "Reverse", "Play the clip backwards", ClipProcess::Reverse);
+            pick(
+                ui,
+                "Reverse",
+                "Play the clip backwards",
+                ClipProcess::Reverse,
+            );
             pick(
                 ui,
                 "Normalize",
@@ -4272,7 +4519,10 @@ mod tests {
         assert!(out.sequence_dirty && out.discrete_edited);
         assert_eq!(project.tracks[0].clips.len(), 1);
         let joined = &project.tracks[0].clips[0];
-        assert_eq!((joined.id, joined.start_tick, joined.length_ticks), (a, 0, 5_760));
+        assert_eq!(
+            (joined.id, joined.start_tick, joined.length_ticks),
+            (a, 0, 5_760)
+        );
         assert_eq!(joined.notes[0].start_tick, 3_840);
         assert_eq!(selected, Some(SelectedClip::Midi(a)));
 
@@ -4281,7 +4531,10 @@ mod tests {
         project.add_clip(t2, "C", 0, 1_920).unwrap();
         frame(&mut project, vec![chord(egui::Key::A)]);
         frame(&mut project, vec![chord(egui::Key::J)]);
-        assert_eq!(project.tracks[0].clips.len() + project.tracks[1].clips.len(), 2);
+        assert_eq!(
+            project.tracks[0].clips.len() + project.tracks[1].clips.len(),
+            2
+        );
     }
 
     #[test]
@@ -4442,7 +4695,11 @@ mod tests {
             &mut focus,
             tap(egui::Key::F2),
         );
-        assert!(view.clip_renaming.as_ref().is_some_and(|r| (r.0, r.1) == (t1, clip)));
+        assert!(
+            view.clip_renaming
+                .as_ref()
+                .is_some_and(|r| (r.0, r.1) == (t1, clip))
+        );
         view.clip_renaming = None;
         // With no clip selected, F2 renames the track instead.
         view.selection.clear();
@@ -4500,8 +4757,20 @@ mod tests {
         let mut focus = EditorFocus::Timeline;
         let key = |key, modifiers| {
             vec![
-                egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers },
-                egui::Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers },
+                egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                },
+                egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers,
+                },
             ]
         };
         let (out, _) = run_timeline_frame(
@@ -4533,15 +4802,27 @@ mod tests {
     fn fade_handles_hit_at_the_fade_edges_and_stay_inside_the_clip() {
         let mut project = crate::empty_project();
         let t1 = project.tracks[0].id;
-        let id = project.add_audio_clip(t1, "Loop", "loop.wav", 0, 1_920).unwrap();
+        let id = project
+            .add_audio_clip(t1, "Loop", "loop.wav", 0, 1_920)
+            .unwrap();
         let px_per_tick = 0.1; // 192 px wide clip
         let lane = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 56.0));
         let track = project.track(t1).unwrap().clone();
         let cr = clip_rect(lane, 0, 1_920, px_per_tick);
-        let [(_, fade_in), (_, fade_out)] = fade_handle_centers(cr, &track.audio_clips[0], px_per_tick);
-        assert_eq!(fade_handle_hit(&track, lane, px_per_tick, fade_in), Some((id, false)));
-        assert_eq!(fade_handle_hit(&track, lane, px_per_tick, fade_out), Some((id, true)));
-        assert_eq!(fade_handle_hit(&track, lane, px_per_tick, cr.center()), None);
+        let [(_, fade_in), (_, fade_out)] =
+            fade_handle_centers(cr, &track.audio_clips[0], px_per_tick);
+        assert_eq!(
+            fade_handle_hit(&track, lane, px_per_tick, fade_in),
+            Some((id, false))
+        );
+        assert_eq!(
+            fade_handle_hit(&track, lane, px_per_tick, fade_out),
+            Some((id, true))
+        );
+        assert_eq!(
+            fade_handle_hit(&track, lane, px_per_tick, cr.center()),
+            None
+        );
 
         let clip = project.audio_clip_mut(t1, id).unwrap();
         clip.fade_in_ticks = 1_500;
@@ -4620,18 +4901,34 @@ mod tests {
         assert!(out.sequence_dirty && out.discrete_edited);
         assert_eq!(project.tracks[0].clips.len(), 2);
         assert_eq!(project.tracks[0].clips[1].start_tick, 1_920);
-        assert_eq!(selected_clip, Some(SelectedClip::Midi(project.tracks[0].clips[1].id)));
+        assert_eq!(
+            selected_clip,
+            Some(SelectedClip::Midi(project.tracks[0].clips[1].id))
+        );
 
-        let copied = run(&mut view, &mut project, &mut selected_clip, vec![egui::Event::Copy]).1;
+        let copied = run(
+            &mut view,
+            &mut project,
+            &mut selected_clip,
+            vec![egui::Event::Copy],
+        )
+        .1;
         let copied = crate::clipboard::copied_text(&copied).expect("copy writes the clipboard");
         let out = run(
             &mut view,
             &mut project,
             &mut selected_clip,
             vec![egui::Event::Paste("from another app".to_owned())],
-        ).0;
+        )
+        .0;
         assert!(!out.sequence_dirty, "foreign clipboard text must not paste");
-        let out = run(&mut view, &mut project, &mut selected_clip, vec![egui::Event::Paste(copied)]).0;
+        let out = run(
+            &mut view,
+            &mut project,
+            &mut selected_clip,
+            vec![egui::Event::Paste(copied)],
+        )
+        .0;
         assert!(out.sequence_dirty);
         assert_eq!(project.tracks[0].clips.len(), 3);
         // Pasted at the playhead (tick 0) with its own clip and note ids.
@@ -4640,7 +4937,12 @@ mod tests {
         assert_eq!(pasted.notes.len(), 1);
         assert_ne!(pasted.notes[0].id, project.tracks[0].clips[0].notes[0].id);
 
-        run(&mut view, &mut project, &mut selected_clip, vec![egui::Event::Cut]);
+        run(
+            &mut view,
+            &mut project,
+            &mut selected_clip,
+            vec![egui::Event::Cut],
+        );
         assert_eq!(project.tracks[0].clips.len(), 2);
         assert_eq!(selected_clip, None);
     }
@@ -4665,7 +4967,10 @@ mod tests {
             );
         };
         frame(&mut view, vec![]);
-        frame(&mut view, vec![egui::Event::PointerMoved(egui::pos2(600.0, 70.0))]);
+        frame(
+            &mut view,
+            vec![egui::Event::PointerMoved(egui::pos2(600.0, 70.0))],
+        );
         let before = view.pixels_per_beat;
         frame(
             &mut view,
@@ -4680,7 +4985,11 @@ mod tests {
         for _ in 0..30 {
             frame(&mut view, vec![]);
         }
-        assert!(view.pixels_per_beat < before * 0.8, "{}", view.pixels_per_beat);
+        assert!(
+            view.pixels_per_beat < before * 0.8,
+            "{}",
+            view.pixels_per_beat
+        );
     }
 
     #[test]
@@ -4718,12 +5027,22 @@ mod tests {
             .0
         };
         run(&mut view, &mut project, &mut selected_clip, vec![]);
-        let out = run(&mut view, &mut project, &mut selected_clip, vec![key(egui::Key::A)]);
+        let out = run(
+            &mut view,
+            &mut project,
+            &mut selected_clip,
+            vec![key(egui::Key::A)],
+        );
         assert_eq!(view.selection.len(), 2);
         assert_eq!(out.status.as_deref(), Some("Selected 2 clips"));
 
         // Duplicate shifts the two-clip group by its 3840-tick span on the same tracks.
-        let out = run(&mut view, &mut project, &mut selected_clip, vec![key(egui::Key::D)]);
+        let out = run(
+            &mut view,
+            &mut project,
+            &mut selected_clip,
+            vec![key(egui::Key::D)],
+        );
         assert_eq!(out.status.as_deref(), Some("Duplicated 2 clips"));
         assert_eq!(project.tracks[0].clips[1].start_tick, 3_840);
         assert_eq!(project.tracks[1].clips[1].start_tick, 5_760);
@@ -4793,16 +5112,40 @@ mod tests {
                 );
             }
         };
-        click(&mut view, &mut selected_track, &mut selected_clip, egui::pos2(0.0, 0.0), egui::Modifiers::NONE);
+        click(
+            &mut view,
+            &mut selected_track,
+            &mut selected_clip,
+            egui::pos2(0.0, 0.0),
+            egui::Modifiers::NONE,
+        );
         // Lane rects: find where the clips are drawn from the view's layout.
         let lane_x = |tick: u64| 190.0 + tick as f32 * (48.0 / 960.0) + 20.0;
         let row_y = |row: usize| 85.0 + row as f32 * TRACK_ROW_HEIGHT;
-        click(&mut view, &mut selected_track, &mut selected_clip, egui::pos2(lane_x(0), row_y(0)), egui::Modifiers::NONE);
+        click(
+            &mut view,
+            &mut selected_track,
+            &mut selected_clip,
+            egui::pos2(lane_x(0), row_y(0)),
+            egui::Modifiers::NONE,
+        );
         assert_eq!(view.selection, vec![(t1, a)]);
-        click(&mut view, &mut selected_track, &mut selected_clip, egui::pos2(lane_x(1_920), row_y(1)), egui::Modifiers::COMMAND);
+        click(
+            &mut view,
+            &mut selected_track,
+            &mut selected_clip,
+            egui::pos2(lane_x(1_920), row_y(1)),
+            egui::Modifiers::COMMAND,
+        );
         assert_eq!(view.selection, vec![(t1, a), (t2, b)]);
         assert_eq!((selected_track, selected_clip), (Some(t2), Some(b)));
-        click(&mut view, &mut selected_track, &mut selected_clip, egui::pos2(lane_x(0), row_y(0)), egui::Modifiers::COMMAND);
+        click(
+            &mut view,
+            &mut selected_track,
+            &mut selected_clip,
+            egui::pos2(lane_x(0), row_y(0)),
+            egui::Modifiers::COMMAND,
+        );
         assert_eq!(view.selection, vec![(t2, b)]);
         assert_eq!((selected_track, selected_clip), (Some(t2), Some(b)));
     }
@@ -4847,7 +5190,10 @@ mod tests {
                 events,
             );
         }
-        assert!(project.clip(t1, clip).is_none(), "the clip should have left track 1");
+        assert!(
+            project.clip(t1, clip).is_none(),
+            "the clip should have left track 1"
+        );
         assert_eq!(project.tracks[1].clips.len(), 1);
         assert_eq!(project.tracks[1].id, t2);
     }
@@ -4880,10 +5226,17 @@ mod tests {
             button: egui::PointerButton::Primary,
             modifiers: egui::Modifiers::NONE,
         };
-        frame(&mut view, &mut project, vec![egui::Event::PointerMoved(header)]);
+        frame(
+            &mut view,
+            &mut project,
+            vec![egui::Event::PointerMoved(header)],
+        );
         frame(&mut view, &mut project, vec![button(true), button(false)]);
         frame(&mut view, &mut project, vec![button(true), button(false)]);
-        assert!(view.renaming.is_some(), "double-click starts an inline rename");
+        assert!(
+            view.renaming.is_some(),
+            "double-click starts an inline rename"
+        );
         frame(&mut view, &mut project, vec![]);
         let key = |key, modifiers| egui::Event::Key {
             key,
@@ -4895,9 +5248,16 @@ mod tests {
         frame(
             &mut view,
             &mut project,
-            vec![key(egui::Key::A, egui::Modifiers::COMMAND), egui::Event::Text("Bass".to_owned())],
+            vec![
+                key(egui::Key::A, egui::Modifiers::COMMAND),
+                egui::Event::Text("Bass".to_owned()),
+            ],
         );
-        let out = frame(&mut view, &mut project, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+        let out = frame(
+            &mut view,
+            &mut project,
+            vec![key(egui::Key::Enter, egui::Modifiers::NONE)],
+        );
         frame(&mut view, &mut project, vec![]);
         assert_eq!(project.tracks[0].name, "Bass");
         assert!(view.renaming.is_none());
@@ -4936,7 +5296,10 @@ mod tests {
         frame(&mut view, vec![egui::Event::PointerMoved(pos)]);
         // Press and release in one frame, like a fast OS right-click.
         frame(&mut view, vec![button(true), button(false)]);
-        assert!(view.menu_lane.is_some(), "right-click should target the lane");
+        assert!(
+            view.menu_lane.is_some(),
+            "right-click should target the lane"
+        );
         let out = frame(&mut view, vec![]);
         let update = out.platform_output.accesskit_update.unwrap();
         let labels: Vec<_> = update.nodes.iter().filter_map(|(_, n)| n.label()).collect();
@@ -5098,7 +5461,10 @@ mod tests {
             ]
         };
         frame(&mut view, &mut project, tap(a_pos));
-        assert_eq!(view.automation_view.get(&t1).copied(), Some(AutoParam::Volume));
+        assert_eq!(
+            view.automation_view.get(&t1).copied(),
+            Some(AutoParam::Volume)
+        );
 
         // Clicking inside the lane adds the first point and switches Read on.
         let (_, output) = frame(&mut view, &mut project, vec![]);
@@ -5128,7 +5494,10 @@ mod tests {
 
         // Switch back to Volume, drag the point, then double-click to delete it.
         frame(&mut view, &mut project, tap(chip_pos));
-        assert_eq!(view.automation_view.get(&t1).copied(), Some(AutoParam::Volume));
+        assert_eq!(
+            view.automation_view.get(&t1).copied(),
+            Some(AutoParam::Volume)
+        );
         let lane_bounds = nodes
             .iter()
             .find_map(|(_, node)| {
@@ -5149,7 +5518,11 @@ mod tests {
         let pt = project.tracks[0].volume_automation.points[0];
         let start_pos = point_pos(pt);
         let moved_pos = egui::pos2(start_pos.x + 48.0, inner_top + 4.0);
-        frame(&mut view, &mut project, vec![egui::Event::PointerMoved(start_pos)]);
+        frame(
+            &mut view,
+            &mut project,
+            vec![egui::Event::PointerMoved(start_pos)],
+        );
         frame(
             &mut view,
             &mut project,
@@ -5160,7 +5533,11 @@ mod tests {
                 modifiers: egui::Modifiers::NONE,
             }],
         );
-        let (out, _) = frame(&mut view, &mut project, vec![egui::Event::PointerMoved(moved_pos)]);
+        let (out, _) = frame(
+            &mut view,
+            &mut project,
+            vec![egui::Event::PointerMoved(moved_pos)],
+        );
         assert!(out.gesture_active && out.sequence_dirty);
         let (out, _) = frame(
             &mut view,
@@ -5189,7 +5566,11 @@ mod tests {
         for _ in 0..35 {
             frame(&mut view, &mut project, vec![]);
         }
-        frame(&mut view, &mut project, vec![egui::Event::PointerMoved(pt_pos)]);
+        frame(
+            &mut view,
+            &mut project,
+            vec![egui::Event::PointerMoved(pt_pos)],
+        );
         frame(&mut view, &mut project, press_at(pt_pos, true));
         frame(&mut view, &mut project, press_at(pt_pos, false));
         frame(&mut view, &mut project, press_at(pt_pos, true));

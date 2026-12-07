@@ -120,7 +120,11 @@ impl UndoHistory {
         let len = self.undo_stack.len();
         (0..len)
             .map(|i| {
-                let after = if i + 1 < len { &self.undo_stack[i + 1] } else { current };
+                let after = if i + 1 < len {
+                    &self.undo_stack[i + 1]
+                } else {
+                    current
+                };
                 describe_change(&self.undo_stack[i], after)
             })
             .collect()
@@ -133,7 +137,11 @@ impl UndoHistory {
         (0..len)
             .rev()
             .map(|i| {
-                let before = if i + 1 < len { &self.redo_stack[i + 1] } else { current };
+                let before = if i + 1 < len {
+                    &self.redo_stack[i + 1]
+                } else {
+                    current
+                };
                 describe_change(before, &self.redo_stack[i])
             })
             .collect()
@@ -244,7 +252,8 @@ fn describe_track_change(b: &Track, a: &Track) -> String {
             "Rename Clip"
         } else if old.start_tick != clip.start_tick {
             "Move Clip"
-        } else if (old.fade_in_ticks, old.fade_out_ticks) != (clip.fade_in_ticks, clip.fade_out_ticks)
+        } else if (old.fade_in_ticks, old.fade_out_ticks)
+            != (clip.fade_in_ticks, clip.fade_out_ticks)
             && old.length_ticks == clip.length_ticks
         {
             "Edit Fades"
@@ -369,7 +378,11 @@ mod tests {
         let name = project.tracks[0].name.clone();
         assert_eq!(
             history.undo_labels(&project),
-            vec!["Add Notes".to_owned(), "Change Tempo".to_owned(), format!("Volume: {name}")]
+            vec![
+                "Add Notes".to_owned(),
+                "Change Tempo".to_owned(),
+                format!("Volume: {name}")
+            ]
         );
         let project = history.undo(&project).unwrap();
         let project = history.undo(&project).unwrap();
@@ -393,13 +406,21 @@ mod tests {
 
         let mut auto_vol = project.clone();
         auto_vol.tracks[0].volume_automation.enabled = true;
-        assert_eq!(describe_change(&project, &auto_vol), format!("Volume Automation: {name}"));
+        assert_eq!(
+            describe_change(&project, &auto_vol),
+            format!("Volume Automation: {name}")
+        );
         let mut auto_pan = project.clone();
         auto_pan.tracks[0].pan_automation.enabled = true;
-        assert_eq!(describe_change(&project, &auto_pan), format!("Pan Automation: {name}"));
+        assert_eq!(
+            describe_change(&project, &auto_pan),
+            format!("Pan Automation: {name}")
+        );
 
         let mut with_audio = project.clone();
-        let ac_id = with_audio.add_audio_clip(track, "Loop", "loop.wav", 0, 1_920).unwrap();
+        let ac_id = with_audio
+            .add_audio_clip(track, "Loop", "loop.wav", 0, 1_920)
+            .unwrap();
         let mut gained = with_audio.clone();
         gained.set_audio_clip_gain(track, ac_id, 0.5);
         assert_eq!(describe_change(&with_audio, &gained), "Clip Gain");

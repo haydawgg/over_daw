@@ -1204,7 +1204,14 @@ pub fn paint_icon(painter: &egui::Painter, icon: Icon, center: Pos2, size: f32, 
         }
         Icon::Monitor => {
             painter.add(egui::Shape::convex_polygon(
-                vec![p(-0.46, -0.14), p(-0.24, -0.14), p(0.02, -0.4), p(0.02, 0.4), p(-0.24, 0.14), p(-0.46, 0.14)],
+                vec![
+                    p(-0.46, -0.14),
+                    p(-0.24, -0.14),
+                    p(0.02, -0.4),
+                    p(0.02, 0.4),
+                    p(-0.24, 0.14),
+                    p(-0.46, 0.14),
+                ],
                 color,
                 Stroke::NONE,
             ));
@@ -1253,7 +1260,11 @@ mod tests {
     fn text_colors_meet_wcag_aa_on_the_surfaces_they_sit_on() {
         use palette::*;
         for bg in [BG0, BG1, BG2, BG3] {
-            assert!(contrast(TEXT_FAINT, bg) >= 4.5, "faint on {bg:?}: {}", contrast(TEXT_FAINT, bg));
+            assert!(
+                contrast(TEXT_FAINT, bg) >= 4.5,
+                "faint on {bg:?}: {}",
+                contrast(TEXT_FAINT, bg)
+            );
         }
         for bg in [BG0, BG1, BG2, BG3, BG4] {
             assert!(contrast(TEXT_MUTED, bg) >= 4.5, "muted on {bg:?}");
@@ -1279,7 +1290,11 @@ mod tests {
         assert_eq!(parse_unit("440 Hz", Unit::Hertz), Some(440.0));
         assert_eq!(parse_unit("loud", Unit::Percent), None);
         // Every formatted value reads back.
-        for (v, unit) in [(0.42, Unit::Percent), (0.3, Unit::Seconds), (12_000.0, Unit::Hertz)] {
+        for (v, unit) in [
+            (0.42, Unit::Percent),
+            (0.3, Unit::Seconds),
+            (12_000.0, Unit::Hertz),
+        ] {
             let back = parse_unit(&format_unit(v, unit), unit).unwrap();
             assert!((back - v).abs() / v < 0.01, "{unit:?} {v} -> {back}");
         }
