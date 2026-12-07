@@ -336,6 +336,9 @@ pub struct AudioClip {
     pub file_path: String,
     pub start_tick: u64,
     pub length_ticks: u64,
+    /// Exact duration captured on the first tempo change, before rounding to ticks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_secs: Option<f64>,
     #[serde(default)]
     pub offset_secs: f64,
     #[serde(default = "default_audio_clip_gain")]
@@ -349,6 +352,38 @@ pub struct AudioClip {
 }
 
 impl AudioClip {
+    pub fn end_tick(&self) -> u64 {
+        self.start_tick.saturating_add(self.length_ticks)
+    }
+
+    /// Updates the clip region after a trim or resize.
+    pub fn set_length_ticks(&mut self, length: u64) {
+        self.length_ticks = length.max(1);
+        self.duration_secs = None;
+        self.clamp_fades();
+    }
+
+    /// Keeps the audio and fade times when its position or the song tempo changes.
+    pub fn retime(&mut self, before: &TempoMap, after: &TempoMap, start_tick: u64) {
+        if before == after && before.is_constant() && self.duration_secs.is_none() {
+            self.start_tick = start_tick;
+            return;
+        }
+        let start = before.tick_to_seconds(self.start_tick);
+        let end = before.tick_to_seconds(self.end_tick());
+        let fade_in = before.tick_to_seconds(self.start_tick.saturating_add(self.fade_in_ticks)) - start;
+        let fade_out = end - before.tick_to_seconds(self.end_tick().saturating_sub(self.fade_out_ticks));
+        let duration = self.duration_secs.unwrap_or(end - start);
+        let new_start = after.tick_to_seconds(start_tick);
+        let new_end = after.seconds_to_tick(new_start + duration);
+        self.start_tick = start_tick;
+        self.length_ticks = new_end.saturating_sub(start_tick).max(1);
+        self.duration_secs = Some(duration);
+        self.fade_in_ticks = after.seconds_to_tick(new_start + fade_in).saturating_sub(start_tick);
+        self.fade_out_ticks = new_end.saturating_sub(after.seconds_to_tick(new_start + duration - fade_out));
+        self.clamp_fades();
+    }
+
     /// Keeps both fades inside the clip without overlapping.
     pub fn clamp_fades(&mut self) {
         self.fade_in_ticks = self.fade_in_ticks.min(self.length_ticks);
@@ -755,6 +790,19 @@ impl Project {
         TempoMap::new(self.transport.bpm, &self.tempo_points)
     }
 
+    /// Applies a tempo edit and keeps existing audio at its original speed.
+    pub fn retime_audio_for_tempo(&mut self, before: &TempoMap) {
+        let after = self.tempo_map();
+        if *before == after {
+            return;
+        }
+        for track in &mut self.tracks {
+            for clip in track.audio_clips.iter_mut().chain(&mut track.frozen) {
+                clip.retime(before, &after, clip.start_tick);
+            }
+        }
+    }
+
     /// Ensures `next_id` is strictly greater than every existing track, clip, audio clip,
     /// and note ID (`>= 1`).
     pub fn ensure_valid_next_id(&mut self) {
@@ -950,6 +998,7 @@ impl Project {
             for audio_clip in track.audio_clips.iter_mut().chain(&mut track.frozen) {
                 repair_unique_id(&mut audio_clip.id, &mut seen_ids, &mut next_fresh);
                 audio_clip.length_ticks = audio_clip.length_ticks.max(1);
+                audio_clip.duration_secs = audio_clip.duration_secs.filter(|s| s.is_finite() && *s > 0.0);
                 audio_clip.offset_secs = sanitize_offset_secs(audio_clip.offset_secs);
                 audio_clip.gain = sanitize_audio_clip_gain(audio_clip.gain);
                 audio_clip.clamp_fades();
@@ -1375,8 +1424,11 @@ impl Project {
             .iter()
             .flat_map(|t| t.clips.iter())
             .any(|c| !c.notes.is_empty());
-        if !has_existing_notes && let Some(bpm) = imported.bpm {
+        if !has_existing_notes && self.tempo_points.is_empty() && let Some(bpm) = imported.bpm {
+            let before = self.tempo_map();
             self.transport.bpm = clamp_bpm(bpm);
+            self.tempo_points = imported.tempo_points;
+            self.retime_audio_for_tempo(&before);
         }
 
         let bar_ticks = self.transport.time_signature.ticks_per_bar().max(1);
@@ -1504,6 +1556,7 @@ impl Project {
             file_path: file_path.into(),
             start_tick,
             length_ticks: length_ticks.max(1),
+            duration_secs: None,
             offset_secs: 0.0,
             gain: default_audio_clip_gain(),
             fade_in_ticks: 0,
@@ -1514,13 +1567,14 @@ impl Project {
 
     /// Moves an audio clip to a new start tick position. Returns `true` if changed.
     pub fn move_audio_clip(&mut self, track_id: u64, clip_id: u64, start_tick: u64) -> bool {
+        let tempo = self.tempo_map();
         let Some(clip) = self.audio_clip_mut(track_id, clip_id) else {
             return false;
         };
         if clip.start_tick == start_tick {
             return false;
         }
-        clip.start_tick = start_tick;
+        clip.retime(&tempo, &tempo, start_tick);
         true
     }
 
@@ -1533,8 +1587,7 @@ impl Project {
         if clip.length_ticks == clamped {
             return false;
         }
-        clip.length_ticks = clamped;
-        clip.clamp_fades();
+        clip.set_length_ticks(clamped);
         true
     }
 
@@ -1956,6 +2009,30 @@ fn repair_unique_id(id: &mut u64, seen_ids: &mut HashSet<u64>, next_fresh: &mut 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_duration_stays_fixed_across_tempo_edits_and_moves() {
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let beat = u64::from(PPQ);
+        let id = project.add_audio_clip(track, "Sample", "sample.wav", beat / 2, beat * 2).unwrap();
+        let old = project.tempo_map();
+        project.tempo_points.push(TempoPoint { tick: beat, bpm: 60.0 });
+        project.retime_audio_for_tempo(&old);
+        let clip = project.audio_clip(track, id).unwrap();
+        assert_eq!(clip.end_tick(), beat + beat * 3 / 4);
+        assert_eq!(clip.duration_secs, Some(1.0));
+
+        assert!(project.move_audio_clip(track, id, 2 * beat));
+        let moved = project.audio_clip(track, id).unwrap();
+        assert_eq!(moved.length_ticks, beat);
+        assert_eq!(moved.offset_secs, 0.0);
+
+        let old = project.tempo_map();
+        project.tempo_points.clear();
+        project.retime_audio_for_tempo(&old);
+        assert_eq!(project.audio_clip(track, id).unwrap().length_ticks, 2 * beat);
+    }
 
     fn trim_fixture() -> Clip {
         let note = |id, pitch, start_tick, duration_ticks| MidiNote {

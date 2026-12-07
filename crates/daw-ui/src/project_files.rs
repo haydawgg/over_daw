@@ -4,7 +4,6 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use daw_core::file_io::{paths_refer_to_same_file, write_atomically};
 use daw_core::{
     Project, export_project_to_midi_bytes, import_midi_file, tick_to_musical_position,
-    tick_to_sample,
 };
 use daw_engine::{
     AudioBufferCache, ExportConfig, ExportError, ExportRange, ExportSummary,
@@ -798,8 +797,9 @@ impl DawApp {
                     let (start_tick, end_tick) = export.config.range.bounds(&self.project);
                     let transport = &self.project.transport;
                     let rate = export.config.sample_rate;
-                    let frames = tick_to_sample(end_tick, transport.bpm, rate)
-                        .saturating_sub(tick_to_sample(start_tick, transport.bpm, rate));
+                    let tempo = self.project.tempo_map();
+                    let frames = tempo.tick_to_sample(end_tick, rate)
+                        .saturating_sub(tempo.tick_to_sample(start_tick, rate));
                     ui.label(format!(
                         "{} to {} · {:.2} s including tail",
                         tick_to_musical_position(start_tick, transport.time_signature),

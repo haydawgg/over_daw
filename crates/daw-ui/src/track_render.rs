@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 
-use daw_core::{AudioClip, DecodedAudio, MAX_TRACKS, Project, TimeSignature, Track};
+use daw_core::{AudioClip, DecodedAudio, MAX_TRACKS, Project, TempoMap, TimeSignature, Track};
 use daw_engine::{ExportConfig, WavFormat, decode_audio_file};
 use eframe::egui;
 use tempfile::TempPath;
@@ -24,7 +24,7 @@ pub(crate) enum TrackRenderMode {
 
 pub(crate) struct TrackRenderJob {
     source: Track,
-    bpm: f64,
+    tempo: TempoMap,
     signature: TimeSignature,
     mode: TrackRenderMode,
     result: mpsc::Receiver<Result<RenderedTrack, String>>,
@@ -120,7 +120,7 @@ impl DawApp {
         let (send, result) = mpsc::channel();
         self.track_render = Some(TrackRenderJob {
             source,
-            bpm: project.transport.bpm,
+            tempo: project.tempo_map(),
             signature: project.transport.time_signature,
             mode,
             result,
@@ -152,7 +152,7 @@ impl DawApp {
         self.snapshot_clap_states_into_project();
         let track_id = job.source.id;
         if self.project.track(track_id) != Some(&job.source)
-            || self.project.transport.bpm != job.bpm
+            || self.project.tempo_map() != job.tempo
             || self.project.transport.time_signature != job.signature
             || self
                 .record_session
@@ -186,8 +186,11 @@ impl DawApp {
             self.gesture_in_progress = false;
         }
         let before = self.project.clone();
-        let ticks_per_sample = 1.0 / daw_core::samples_per_tick(job.bpm, render.audio.sample_rate);
-        let length = ((render.audio.frame_count() as f64 * ticks_per_sample).ceil() as u64).max(1);
+        let duration = render.audio.duration_secs();
+        let mut length = job.tempo.seconds_to_tick(duration).max(1);
+        if job.tempo.tick_to_seconds(length) < duration {
+            length = length.saturating_add(1);
+        }
         let reference = path.to_string_lossy().into_owned();
         let name = job.source.name;
 
@@ -202,6 +205,7 @@ impl DawApp {
                     file_path: reference,
                     start_tick: 0,
                     length_ticks: length,
+                    duration_secs: Some(duration),
                     offset_secs: 0.0,
                     gain: 1.0,
                     fade_in_ticks: 0,
@@ -235,6 +239,9 @@ impl DawApp {
                     .project
                     .add_audio_clip(id, new_name, reference, 0, length)
                     .expect("new track accepts audio");
+                if let Some(clip) = self.project.audio_clip_mut(id, clip) {
+                    clip.duration_secs = Some(duration);
+                }
                 self.project.move_track(id, index + 1);
                 let source = self.project.track_mut(track_id).expect("checked track");
                 source.muted = true;
@@ -327,7 +334,7 @@ mod tests {
             sender.send(Ok(RenderedTrack { file, audio })).ok().unwrap();
             app.track_render = Some(TrackRenderJob {
                 source: source.clone(),
-                bpm: app.project.transport.bpm,
+                tempo: app.project.tempo_map(),
                 signature: app.project.transport.time_signature,
                 mode,
                 result,

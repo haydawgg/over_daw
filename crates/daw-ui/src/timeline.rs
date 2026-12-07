@@ -7,11 +7,12 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use daw_core::{Command, GridDivision, MAX_TRACKS, PPQ, Project, snap_tick, snap_tick_floor};
+use daw_core::{Command, GridDivision, MAX_TRACKS, Project, snap_tick, snap_tick_floor};
 use daw_engine::AudioBufferCache;
 use eframe::egui;
 
 use crate::clipboard::{self, ClipRef, ClipboardItem};
+use crate::tempo_lane::{self, TempoLane};
 use crate::theme::{self, Button, Icon, Kind, OnStyle, role};
 use crate::{EditorFocus, SelectedClip};
 
@@ -36,6 +37,7 @@ pub struct TimelineOutput {
     pub open_clip_editor: bool,
     pub relink_path: Option<std::path::PathBuf>,
     pub loop_changed: bool,
+    pub tempo_changed: bool,
     /// Short confirmation for the status bar (e.g. "Copied clip “Verse”").
     pub status: Option<String>,
 }
@@ -235,8 +237,9 @@ pub struct TimelineView {
     pub(crate) automation_view: HashMap<u64, AutoParam>,
     /// Peaks of the audio take being recorded (drawn in the recording box).
     pub(crate) recording_peaks: Vec<f32>,
-    /// Song ticks covered by each entry of `recording_peaks`.
-    pub(crate) recording_peak_ticks: f64,
+    /// Sample rate of the audio take being recorded.
+    pub(crate) recording_sample_rate: u32,
+    pub(crate) tempo_lane: TempoLane,
     auto_drag: Option<AutoDrag>,
     /// Automation right-click target: `(track_id, point index under the pointer)`.
     auto_menu: Option<(u64, Option<usize>)>,
@@ -275,7 +278,8 @@ impl Default for TimelineView {
             selection: Vec::new(),
             automation_view: HashMap::new(),
             recording_peaks: Vec::new(),
-            recording_peak_ticks: 0.0,
+            recording_sample_rate: 0,
+            tempo_lane: TempoLane::default(),
             auto_drag: None,
             auto_menu: None,
             renaming: None,
@@ -324,6 +328,7 @@ impl TimelineView {
         self.clip_renaming = None;
         self.marker_renaming = None;
         self.track_drag = None;
+        self.tempo_lane = TempoLane::default();
     }
 
     /// Renders the arrangement toolbar, pinned ruler, track gutter, and scrollable clip canvas.
@@ -345,6 +350,7 @@ impl TimelineView {
         // Screen rect of the header of the clip being renamed, found while painting.
         let mut rename_rect: Option<egui::Rect> = None;
         let sig = project.transport.time_signature;
+        let tempo = project.tempo_map();
         let ticks_per_beat = sig.ticks_per_beat().max(1);
         let ticks_per_bar = sig.ticks_per_bar().max(1);
         let snap_step = self.snap.ticks(sig);
@@ -581,7 +587,8 @@ impl TimelineView {
         ui.add_space(4.0);
 
         // Markers get their own strip under the bar numbers.
-        let ruler_height = if project.markers.is_empty() { 24.0_f32 } else { 34.0 };
+        let ruler_height = if project.markers.is_empty() { 24.0_f32 } else { 34.0 }
+            + if project.tempo_points.is_empty() { 0.0 } else { 12.0 };
         let lane_height = self.row_height();
         // Small rows put the name and buttons on one line.
         let compact_rows = lane_height < 50.0;
@@ -619,6 +626,16 @@ impl TimelineView {
                 egui::FontId::proportional(11.0),
                 egui::Color32::from_rgb(150, 162, 180),
             );
+            let tempo_button = egui::Rect::from_center_size(
+                egui::pos2(spacer_rect.right() - 30.0, spacer_rect.center().y),
+                egui::vec2(52.0, 20.0),
+            );
+            if ui.put(tempo_button, Button::new("Tempo").small()
+                .toggled(self.tempo_lane.visible, role::ACCENT, OnStyle::Tint)
+                .tooltip("Show the tempo changes lane")).clicked()
+            {
+                self.tempo_lane.visible = !self.tempo_lane.visible;
+            }
 
             let ruler_w = ui.available_width().max(120.0);
             let (r_rect, r_resp) = ui.allocate_exact_size(
@@ -633,6 +650,19 @@ impl TimelineView {
                 "Click or drag to move the playhead · drag a loop edge to resize the loop
 Shift+drag: draw a new loop · right-click: add a marker (or press M)",
             ));
+        });
+
+        let tempo_response = self.tempo_lane.visible.then(|| {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                let (name_rect, _) = ui.allocate_exact_size(egui::vec2(gutter_width, tempo_lane::HEIGHT), egui::Sense::hover());
+                ui.painter().rect_filled(name_rect, 0.0, theme::palette::BG0);
+                ui.painter().text(name_rect.left_center() + egui::vec2(8.0, 0.0),
+                    egui::Align2::LEFT_CENTER, "Tempo", egui::FontId::proportional(11.0), theme::palette::TEXT_MUTED);
+                ui.allocate_exact_size(egui::vec2(ruler_viewport_rect.width(), tempo_lane::HEIGHT),
+                    egui::Sense::click_and_drag()).1
+                    .on_hover_text("Double-click to add or edit a tempo change. Drag a point to move it.")
+            }).inner
         });
 
         // 2. Vertically scrollable Track Gutter + Horizontally scrollable Track Lanes.
@@ -1449,7 +1479,7 @@ Double-click or press F2 to rename · right-click for track options"
                                     if let Some(buffer) = decoded {
                                         let mut waveform = cr.shrink(4.0);
                                         waveform.min.y += 12.0;
-                                        draw_waveform_peaks(&lp, waveform, &buffer.peaks, 0.0, 1.0, 1.0, track_accent);
+                                        draw_arranged_waveform(&lp, waveform, buffer, clip, &tempo, track_accent);
                                     }
                                     continue;
                                 }
@@ -1692,19 +1722,12 @@ Double-click or press F2 to rename · right-click for track options"
                                         && preview_rect.height() > 4.0
                                         && !buf.peaks.is_empty()
                                     {
-                                        let full_secs = buf.duration_secs().max(1e-6);
-                                        let clip_secs = (ac.length_ticks as f64 / f64::from(PPQ))
-                                            * (60.0 / project.transport.bpm.max(1.0));
-                                        let start_frac =
-                                            (ac.offset_secs / full_secs).clamp(0.0, 1.0);
-                                        let span_frac = (clip_secs / full_secs).max(0.0);
-                                        draw_waveform_peaks(
+                                        draw_arranged_waveform(
                                             &lp.with_clip_rect(preview_rect),
                                             preview_rect,
-                                            &buf.peaks,
-                                            start_frac,
-                                            span_frac,
-                                            ac.gain,
+                                            buf,
+                                            ac,
+                                            &tempo,
                                             lerp_color(track_accent, egui::Color32::WHITE, 0.72),
                                         );
                                     }
@@ -1753,12 +1776,18 @@ Double-click or press F2 to rename · right-click for track options"
                                         let wave = lp.with_clip_rect(rec_rect.shrink(2.0));
                                         let mid = rec_rect.center().y + 6.0;
                                         let half = (rec_rect.height() - 20.0).max(4.0) * 0.5;
-                                        let step_px = self.recording_peak_ticks as f32 * px_per_tick;
+                                        let rate = self.recording_sample_rate.max(1);
+                                        let start_sample = tempo.tick_to_sample(rec_start, rate);
+                                        let bucket_frames = crate::recording::RECORDING_PEAK_FRAMES as u64;
+                                        let step_ticks = tempo.sample_to_tick_f64(start_sample + bucket_frames, rate) - rec_start as f64;
+                                        let step_px = step_ticks as f32 * px_per_tick;
                                         // Merge peaks so each drawn column is at least a pixel wide.
                                         let per_px = (1.0 / step_px.max(1e-3)).ceil().max(1.0) as usize;
                                         for (column, chunk) in self.recording_peaks.chunks(per_px).enumerate() {
                                             let peak = chunk.iter().fold(0.0_f32, |a, &b| a.max(b)).min(1.0);
-                                            let x = rec_rect.left() + column as f32 * per_px as f32 * step_px;
+                                            let sample = start_sample.saturating_add((column * per_px) as u64 * bucket_frames);
+                                            let tick = tempo.sample_to_tick_f64(sample, rate);
+                                            let x = rec_rect.left() + (tick - rec_start as f64).max(0.0) as f32 * px_per_tick;
                                             if x > rec_rect.right() {
                                                 break;
                                             }
@@ -2020,9 +2049,12 @@ Double-click or press F2 to rename · right-click for track options"
                                                 .min(ac.length_ticks.saturating_sub(ac.fade_out_ticks));
                                         }
                                         out.audio_clips_dirty |= previous != (ac.fade_in_ticks, ac.fade_out_ticks);
-                                        let fade = if fade_out { ac.fade_out_ticks } else { ac.fade_in_ticks };
-                                        let secs = fade as f64 / f64::from(PPQ) * 60.0
-                                            / project.transport.bpm.max(1.0);
+                                        let (from, to) = if fade_out {
+                                            (end.saturating_sub(ac.fade_out_ticks), end)
+                                        } else {
+                                            (ac.start_tick, ac.start_tick.saturating_add(ac.fade_in_ticks))
+                                        };
+                                        let secs = tempo.tick_to_seconds(to) - tempo.tick_to_seconds(from);
                                         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
                                         egui::Tooltip::always_open(
                                             ui.ctx().clone(),
@@ -2075,6 +2107,16 @@ Double-click or press F2 to rename · right-click for track options"
             });
 
         // 3. Paint & handle interaction on the pinned Bar/Beat Ruler synced to `h_scroll_x`.
+        if let Some(response) = tempo_response {
+            let changed = self.tempo_lane.draw(ui, &response, tempo_lane::LaneLayout {
+                origin_x: ruler_viewport_rect.left() - h_scroll_x,
+                px_per_tick,
+                snap_step,
+                end_tick: canvas_ticks,
+            }, project);
+            out.tempo_changed |= changed;
+            out.discrete_edited |= changed;
+        }
         if let Some(ruler_resp) = ruler_resp_opt {
             let ruler_origin_x = ruler_viewport_rect.left() - h_scroll_x;
             self.zoom_anchor = Some((
@@ -2445,6 +2487,7 @@ Double-click or press F2 to rename · right-click for track options"
             }
             self.show_marker_rename(ui, project, marker_rename_rect, &mut out);
 
+            tempo_lane::ruler_marks(&rp, ruler_viewport_rect, ruler_origin_x, px_per_tick, &project.tempo_points);
             let ruler_playhead_x = ruler_origin_x + (playhead_tick as f32) * px_per_tick;
             if ruler_playhead_x >= ruler_viewport_rect.left()
                 && ruler_playhead_x <= ruler_viewport_rect.right()
@@ -3137,6 +3180,39 @@ pub fn draw_waveform_peaks(
     gain: f32,
     color: egui::Color32,
 ) {
+    draw_waveform(painter, rect, peaks, gain, color, |u| start_frac + u * span_frac);
+}
+
+fn draw_arranged_waveform(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    audio: &daw_core::DecodedAudio,
+    clip: &daw_core::AudioClip,
+    tempo: &daw_core::TempoMap,
+    color: egui::Color32,
+) {
+    let source_secs = audio.duration_secs().max(1e-6);
+    let start = tempo.tick_to_seconds(clip.start_tick);
+    if tempo.is_constant() {
+        let duration = tempo.tick_to_seconds(clip.end_tick()) - start;
+        draw_waveform_peaks(painter, rect, &audio.peaks,
+            clip.offset_secs / source_secs, duration / source_secs, clip.gain, color);
+    } else {
+        draw_waveform(painter, rect, &audio.peaks, clip.gain, color, |u| {
+            let tick = clip.start_tick as f64 + u * clip.length_ticks as f64;
+            (tempo.tick_to_seconds_f64(tick) - start + clip.offset_secs) / source_secs
+        });
+    }
+}
+
+fn draw_waveform(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    peaks: &[(f32, f32)],
+    gain: f32,
+    color: egui::Color32,
+    source_fraction: impl Fn(f64) -> f64,
+) {
     if peaks.is_empty() || rect.width() < 2.0 || rect.height() < 2.0 {
         return;
     }
@@ -3159,8 +3235,8 @@ pub fn draw_waveform_peaks(
     for col in 0..cols {
         let u0 = (col as f64) / (cols as f64);
         let u1 = ((col + 1) as f64) / (cols as f64);
-        let f0 = start_frac + u0 * span_frac;
-        let f1 = start_frac + u1 * span_frac;
+        let f0 = source_fraction(u0);
+        let f1 = source_fraction(u1);
         if f0 >= 1.0 {
             continue;
         }

@@ -46,6 +46,7 @@ fn coalesces(previous: &Command, next: &Command) -> bool {
     match (previous, next) {
         (SeekTick { .. }, SeekTick { .. })
         | (SetBpm(_), SetBpm(_))
+        | (SwapTempoMap(_), SwapTempoMap(_))
         | (SetLoopRange { .. }, SetLoopRange { .. })
         | (SetMasterVolume(_), SetMasterVolume(_))
         | (SetMasterDelay(_), SetMasterDelay(_))
