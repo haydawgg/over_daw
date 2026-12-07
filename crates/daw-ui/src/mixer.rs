@@ -842,7 +842,7 @@ impl MixerView {
                                         .color(if self.master_meter.clipped {
                                             egui::Color32::from_rgb(245, 96, 96)
                                         } else {
-                                            egui::Color32::from_rgb(132, 226, 255)
+                                            theme::role::DISPLAY
                                         }),
                                 );
 

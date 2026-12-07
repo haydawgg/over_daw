@@ -69,6 +69,12 @@ pub mod role {
     pub const DANGER: Color32 = Color32::from_rgb(222, 72, 72);
     /// Audio online indicator.
     pub const ONLINE: Color32 = Color32::from_rgb(70, 196, 118);
+    /// Keyboard focus ring, the same everywhere (buttons, clips, rulers).
+    pub const FOCUS: Color32 = ACCENT_HOVER;
+    /// Live numeric displays: playhead, timecode, master level.
+    pub const DISPLAY: Color32 = Color32::from_rgb(132, 226, 255);
+    /// Where a dragged file or clip will land.
+    pub const DROP_TARGET: Color32 = PLAY;
 }
 
 /// Font family for semibold UI text (falls back to the regular face).
@@ -231,11 +237,12 @@ impl Size {
         }
     }
 
+    /// Horizontal padding grows with the button, so large actions don't look cramped.
     const fn pad(self) -> f32 {
         match self {
-            Self::Small => 8.0,
-            Self::Medium => 7.0,
-            Self::Large => 6.0,
+            Self::Small => 7.0,
+            Self::Medium => 10.0,
+            Self::Large => 14.0,
         }
     }
 
