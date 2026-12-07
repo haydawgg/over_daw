@@ -250,8 +250,8 @@ impl DawApp {
         self.saved_project = (!dirty).then(|| self.project.clone());
         self.is_dirty = dirty;
         self.audio_cache = AudioBufferCache::default();
-        self.record_session = None;
-        self.clap_editor_slot = None;
+        self.recording.session = None;
+        self.clap.editor_slot = None;
         self.files.show_missing_media = false;
         if !self.files.export.is_running() {
             self.files.export = ExportDialog::default();

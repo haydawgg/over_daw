@@ -92,7 +92,8 @@ impl DawApp {
             return false;
         }
         if self
-            .record_session
+            .recording
+            .session
             .as_ref()
             .is_some_and(|session| session.track_id == track_id)
         {
@@ -157,7 +158,8 @@ impl DawApp {
             || self.project.tempo_map() != job.tempo
             || self.project.transport.time_signature != job.signature
             || self
-                .record_session
+                .recording
+                .session
                 .as_ref()
                 .is_some_and(|session| session.track_id == track_id)
         {

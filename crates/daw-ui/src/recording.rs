@@ -47,6 +47,50 @@ struct AudioTake {
     dropped_at_start: u64,
 }
 
+/// Audio input and recording state: the shared input stream, monitoring, the
+/// record settings, and the take in progress.
+pub(crate) struct RecordingState {
+    pub(crate) count_in_bars: u8,
+    pub(crate) record_audio: bool,
+    pub(crate) input_device: Option<String>,
+    pub(crate) offset_ms: f32,
+    /// The one open audio input, shared by recording, monitoring, and the settings test;
+    /// opened while any of them needs it (see `update_live_input`).
+    pub(crate) live_input: Option<daw_engine::AudioInput>,
+    /// Audio Settings' "Test Input" is on.
+    pub(crate) input_testing: bool,
+    /// Hear the input through the armed track (not saved: it can feed back on speakers).
+    pub(crate) monitor_audio: bool,
+    /// Track the engine was last told to monitor on (`u64::MAX` = resend).
+    pub(crate) monitor_sent_track: u64,
+    /// Smoothed input peak for the status-bar meter.
+    pub(crate) input_level: f32,
+    pub(crate) available_inputs: Vec<daw_engine::OutputDeviceInfo>,
+    /// Input devices were listed once (the list is fetched lazily; it can be slow).
+    pub(crate) inputs_listed: bool,
+    pub(crate) session: Option<RecordSession>,
+}
+
+impl RecordingState {
+    /// Starts with the record settings saved in `settings`.
+    pub(crate) fn new(settings: &app_settings::AppSettings) -> Self {
+        Self {
+            count_in_bars: settings.count_in_bars,
+            record_audio: settings.record_audio,
+            input_device: settings.input_device.clone(),
+            offset_ms: settings.record_offset_ms,
+            live_input: None,
+            input_testing: false,
+            monitor_audio: false,
+            monitor_sent_track: 0,
+            input_level: 0.0,
+            available_inputs: Vec::new(),
+            inputs_listed: false,
+            session: None,
+        }
+    }
+}
+
 impl DawApp {
     pub(super) fn sync_armed_track(&self) {
         if let Some(ch) = &self.channels {
@@ -81,13 +125,14 @@ impl DawApp {
 
     pub(super) fn is_recording(&self) -> bool {
         matches!(
-            self.record_session.as_ref().map(|s| &s.phase),
+            self.recording.session.as_ref().map(|s| &s.phase),
             Some(RecordPhase::Recording { .. })
         )
     }
 
     pub(super) fn is_recording_audio(&self) -> bool {
-        self.record_session
+        self.recording
+            .session
             .as_ref()
             .is_some_and(|session| session.audio.is_some())
     }
@@ -98,7 +143,7 @@ impl DawApp {
             total_beats,
             start_tick,
             ..
-        } = &self.record_session.as_ref()?.phase
+        } = &self.recording.session.as_ref()?.phase
         else {
             return None;
         };
@@ -126,7 +171,11 @@ impl DawApp {
             started_at,
             start_tick,
             ..
-        }) = self.record_session.as_ref().map(|session| &session.phase)
+        }) = self
+            .recording
+            .session
+            .as_ref()
+            .map(|session| &session.phase)
         else {
             return 0.0;
         };
@@ -152,9 +201,14 @@ impl DawApp {
     /// can't wait forever on an engine that no longer exists.
     pub(super) fn end_recording_for_engine_restart(&mut self) {
         let ui_time = self.last_ui_time;
-        match self.record_session.as_ref().map(|session| &session.phase) {
+        match self
+            .recording
+            .session
+            .as_ref()
+            .map(|session| &session.phase)
+        {
             Some(RecordPhase::CountIn { .. }) => {
-                self.record_session = None;
+                self.recording.session = None;
                 self.set_status(
                     "Count-in cancelled: the audio output changed",
                     true,
@@ -173,7 +227,7 @@ impl DawApp {
     }
 
     pub(super) fn recording_preview(&self) -> Option<(u64, u64, u64)> {
-        let session = self.record_session.as_ref()?;
+        let session = self.recording.session.as_ref()?;
         let RecordPhase::Recording { start_tick, .. } = session.phase else {
             return None;
         };
@@ -186,7 +240,7 @@ impl DawApp {
 
     pub(super) fn record_note_on(&mut self, pitch: u8, velocity: u8, at_ns: u64) {
         let now_tick = self.tick_at_ns(at_ns);
-        if let Some(session) = &mut self.record_session
+        if let Some(session) = &mut self.recording.session
             && let RecordPhase::Recording {
                 start_tick,
                 active_notes,
@@ -208,7 +262,7 @@ impl DawApp {
 
     pub(super) fn record_note_off(&mut self, pitch: u8, at_ns: u64) {
         let now_tick = self.tick_at_ns(at_ns);
-        if let Some(session) = &mut self.record_session
+        if let Some(session) = &mut self.recording.session
             && let RecordPhase::Recording {
                 start_tick,
                 active_notes,
@@ -273,11 +327,11 @@ impl DawApp {
             self.set_status("Unfreeze the track before recording", true, ui_time);
             return;
         }
-        let audio = if self.record_audio {
+        let audio = if self.recording.record_audio {
             if !self.open_live_input(ui_time) {
                 return;
             }
-            let Some(input) = self.live_input.as_mut() else {
+            let Some(input) = self.recording.live_input.as_mut() else {
                 return;
             };
             input.discard();
@@ -295,13 +349,13 @@ impl DawApp {
         self.send_command(Command::SetLoopEnabled(false));
 
         let sig = self.project.transport.time_signature;
-        let total_beats = u32::from(self.count_in_bars) * u32::from(sig.numerator.max(1));
+        let total_beats = u32::from(self.recording.count_in_bars) * u32::from(sig.numerator.max(1));
         if total_beats > 0 {
             let cmd_tx = self.channels.as_mut().map(|c| &mut c.cmd_tx);
             self.transport
                 .set_playing(&mut self.project.transport, false, cmd_tx);
             self.send_command(Command::StartCountIn { beats: total_beats });
-            self.record_session = Some(RecordSession {
+            self.recording.session = Some(RecordSession {
                 track_id,
                 audio,
                 phase: RecordPhase::CountIn {
@@ -312,7 +366,7 @@ impl DawApp {
                 },
             });
             self.set_status(
-                format!("Count-in ({} bar)…", self.count_in_bars),
+                format!("Count-in ({} bar)…", self.recording.count_in_bars),
                 false,
                 ui_time,
             );
@@ -321,7 +375,7 @@ impl DawApp {
             let cmd_tx = self.channels.as_mut().map(|c| &mut c.cmd_tx);
             self.transport
                 .set_playing(&mut self.project.transport, true, cmd_tx);
-            self.record_session = Some(RecordSession {
+            self.recording.session = Some(RecordSession {
                 track_id,
                 audio,
                 phase: RecordPhase::Recording {
@@ -335,7 +389,7 @@ impl DawApp {
     }
 
     pub(super) fn finish_recording(&mut self, ui_time: f64, commit: bool) -> bool {
-        let Some(session) = self.record_session.take() else {
+        let Some(session) = self.recording.session.take() else {
             return false;
         };
         let cmd_tx = self.channels.as_mut().map(|c| &mut c.cmd_tx);
@@ -426,7 +480,7 @@ impl DawApp {
     /// engine when the input and output run at the same rate. `false` (with a status
     /// message) when the device can't be opened.
     fn open_live_input(&mut self, ui_time: f64) -> bool {
-        if self.live_input.is_some() {
+        if self.recording.live_input.is_some() {
             return true;
         }
         let host_id = self
@@ -434,7 +488,7 @@ impl DawApp {
             .as_ref()
             .map(|host| host.host_id)
             .or(self.selected_host_id);
-        match daw_engine::AudioInput::start(host_id, self.input_device.as_deref()) {
+        match daw_engine::AudioInput::start(host_id, self.recording.input_device.as_deref()) {
             Ok(mut input) => {
                 let output_rate = self.audio_host.as_ref().map(|host| host.sample_rate);
                 if let Some(mut feed) = input.take_monitor_feed()
@@ -448,8 +502,8 @@ impl DawApp {
                         });
                     }
                 }
-                self.monitor_sent_track = u64::MAX;
-                self.live_input = Some(input);
+                self.recording.monitor_sent_track = u64::MAX;
+                self.recording.live_input = Some(input);
                 true
             }
             Err(err) => {
@@ -461,7 +515,7 @@ impl DawApp {
 
     /// Stops the shared input and detaches its monitor feed from the engine.
     pub(crate) fn close_live_input(&mut self) {
-        if self.live_input.take().is_some()
+        if self.recording.live_input.take().is_some()
             && let Some(ch) = &mut self.channels
         {
             ch.clap_cmd_tx
@@ -469,14 +523,16 @@ impl DawApp {
             ch.clap_cmd_tx
                 .send(ClapTrackCommand::SetMonitorTrack { track_id: 0 });
         }
-        self.monitor_sent_track = 0;
+        self.recording.monitor_sent_track = 0;
     }
 
     /// Opens the input while recording audio, monitoring, or testing needs it, closes it
     /// otherwise, and keeps the engine monitoring the armed track.
     fn update_live_input(&mut self, ui_time: f64) {
         let recording_audio = self.is_recording_audio();
-        let monitor_track = if self.record_audio && self.monitor_audio && self.audio_host.is_some()
+        let monitor_track = if self.recording.record_audio
+            && self.recording.monitor_audio
+            && self.audio_host.is_some()
         {
             self.project
                 .tracks
@@ -486,23 +542,23 @@ impl DawApp {
         } else {
             0
         };
-        if !(self.input_testing || recording_audio || monitor_track != 0) {
+        if !(self.recording.input_testing || recording_audio || monitor_track != 0) {
             self.close_live_input();
             return;
         }
         if !self.open_live_input(ui_time) {
             // Don't retry every frame; the user can turn these back on.
-            self.input_testing = false;
-            self.monitor_audio = false;
+            self.recording.input_testing = false;
+            self.recording.monitor_audio = false;
             return;
         }
-        if monitor_track != self.monitor_sent_track
+        if monitor_track != self.recording.monitor_sent_track
             && let Some(ch) = &mut self.channels
         {
             ch.clap_cmd_tx.send(ClapTrackCommand::SetMonitorTrack {
                 track_id: monitor_track,
             });
-            self.monitor_sent_track = monitor_track;
+            self.recording.monitor_sent_track = monitor_track;
         }
     }
 
@@ -513,17 +569,17 @@ impl DawApp {
         let now_tick = self.tick_at_ns(monotonic_ns());
         let tempo = self.project.tempo_map();
         let engine_playing = self.latest_telemetry.as_ref().is_some_and(|t| t.playing);
-        let Some(input) = &mut self.live_input else {
-            self.input_level = 0.0;
+        let Some(input) = &mut self.recording.live_input else {
+            self.recording.input_level = 0.0;
             self.timeline.recording_peaks.clear();
             return;
         };
-        self.input_level = input.take_peak().max(self.input_level * 0.85);
+        self.recording.input_level = input.take_peak().max(self.recording.input_level * 0.85);
         let Some(RecordSession {
             audio: Some(take),
             phase,
             ..
-        }) = &mut self.record_session
+        }) = &mut self.recording.session
         else {
             input.discard();
             self.timeline.recording_peaks.clear();
@@ -572,13 +628,13 @@ impl DawApp {
             dropped_at_start,
         } = take;
         let mut dropped = 0;
-        if let Some(input) = &mut self.live_input {
+        if let Some(input) = &mut self.recording.live_input {
             if started {
                 input.drain_into(&mut samples);
             }
             dropped = input.dropped_frames().saturating_sub(dropped_at_start);
         }
-        apply_record_offset(&mut samples, self.record_offset_ms, sample_rate);
+        apply_record_offset(&mut samples, self.recording.offset_ms, sample_rate);
         let frames = samples.len() / 2;
         if frames < sample_rate as usize / 20 {
             self.set_status("Recording stopped (no audio captured)", false, ui_time);
@@ -666,19 +722,19 @@ impl DawApp {
 
     pub(super) fn poll_recording(&mut self, ctx: &egui::Context, ui_time: f64) {
         self.update_live_input(ui_time);
-        if self.live_input.is_some() {
+        if self.recording.live_input.is_some() {
             // Keep the input drained and its meter moving.
             ctx.request_repaint_after(Duration::from_millis(33));
         }
         let mut hw_events: Vec<TimedMidiEvent> = Vec::new();
-        if let Some(midi_host) = &mut self.midi_host {
+        if let Some(midi_host) = &mut self.midi.host {
             midi_host.drain_recorded_events(&mut hw_events);
         }
 
         let engine_playing = self.latest_telemetry.is_some_and(|t| t.playing);
         let playhead = self.transport.playhead_tick;
         let mut finish_count_in = None;
-        if let Some(session) = &mut self.record_session {
+        if let Some(session) = &mut self.recording.session {
             ctx.request_repaint_after(Duration::from_millis(16));
             if let RecordPhase::CountIn {
                 start_tick,
@@ -696,7 +752,7 @@ impl DawApp {
         }
 
         if let Some(start_tick) = finish_count_in
-            && let Some(session) = &mut self.record_session
+            && let Some(session) = &mut self.recording.session
         {
             session.phase = RecordPhase::Recording {
                 start_tick,
@@ -724,7 +780,7 @@ impl DawApp {
                     LiveMidiEvent::ControlChange { .. } | LiveMidiEvent::PitchBend(_) => {}
                     LiveMidiEvent::AllNotesOff => {
                         let now_tick = self.tick_at_ns(at_ns);
-                        if let Some(session) = &mut self.record_session
+                        if let Some(session) = &mut self.recording.session
                             && let RecordPhase::Recording {
                                 start_tick,
                                 active_notes,
