@@ -9,7 +9,7 @@ use daw_core::DecodedAudio;
 use crate::audio_file::compute_waveform_peaks;
 
 // Match the decoder's 512 MiB stereo PCM limit.
-const MAX_CLIP_FRAMES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_CLIP_FRAMES: usize = 64 * 1024 * 1024;
 // The waveform helper multiplies frame counts by up to 1024 bins.
 const MAX_WAVEFORM_FRAMES: usize = usize::MAX / 1024;
 const MIN_ANALYSIS_BLOCK: usize = 16;

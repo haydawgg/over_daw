@@ -91,7 +91,7 @@ impl SelectedClip {
                 right.id = project.allocate_id();
                 right.start_tick = tick;
                 let tempo = project.tempo_map();
-                right.offset_secs += tempo.tick_to_seconds(tick) - tempo.tick_to_seconds(start);
+                right.offset_secs += source_seconds(&right, &tempo, start, tick);
                 // Each half keeps only the fade at its outer edge.
                 right.fade_in_ticks = 0;
                 right.set_length_ticks(length - cut);
@@ -116,8 +116,13 @@ impl SelectedClip {
             Self::Midi(_) => 0,
             Self::Audio(id) => {
                 let tempo = project.tempo_map();
-                let earliest_secs = tempo.tick_to_seconds(start) - project.audio_clip(track, id)?.offset_secs;
-                tempo.seconds_to_tick(earliest_secs)
+                let clip = project.audio_clip(track, id)?;
+                if clip.follow_tempo {
+                    let secs_per_tick = clip.source_duration_secs(&tempo) / length.max(1) as f64;
+                    start.saturating_sub((clip.offset_secs / secs_per_tick).round() as u64)
+                } else {
+                    tempo.seconds_to_tick(tempo.tick_to_seconds(start) - clip.offset_secs)
+                }
             }
         };
         let end = start.saturating_add(length);
@@ -142,8 +147,8 @@ impl SelectedClip {
             }
             Self::Audio(id) => {
                 let tempo = project.tempo_map();
-                let elapsed = (tempo.tick_to_seconds(next) - tempo.tick_to_seconds(start)).abs();
                 let clip = project.audio_clip_mut(track, id).unwrap();
+                let elapsed = source_seconds(clip, &tempo, start.min(next), start.max(next));
                 clip.offset_secs = if next > start {
                     clip.offset_secs + elapsed
                 } else {
@@ -154,6 +159,14 @@ impl SelectedClip {
             }
         }
         true
+    }
+}
+
+fn source_seconds(clip: &daw_core::AudioClip, tempo: &daw_core::TempoMap, from: u64, to: u64) -> f64 {
+    if clip.follow_tempo {
+        clip.source_duration_secs(tempo) * (to - from) as f64 / clip.length_ticks.max(1) as f64
+    } else {
+        tempo.tick_to_seconds(to) - tempo.tick_to_seconds(from)
     }
 }
 
