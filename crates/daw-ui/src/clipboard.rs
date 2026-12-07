@@ -69,7 +69,8 @@ impl ClipboardItem {
                     let mut c = project.audio_clip(track, id)?.clone();
                     if c.duration_secs.is_none() {
                         c.duration_secs = Some(
-                            tempo.tick_to_seconds(c.end_tick()) - tempo.tick_to_seconds(c.start_tick),
+                            tempo.tick_to_seconds(c.end_tick())
+                                - tempo.tick_to_seconds(c.start_tick),
                         );
                     }
                     (c.start_tick, CopiedClipData::Audio(c))
@@ -292,7 +293,11 @@ pub(crate) fn move_clips(
     let mut plan = Vec::with_capacity(clips.len());
     for &(track, clip) in clips {
         let index = project.tracks.iter().position(|t| t.id == track)? as i64 + tracks;
-        let target = project.tracks.get(usize::try_from(index).ok()?).filter(|t| t.accepts_clips())?.id;
+        let target = project
+            .tracks
+            .get(usize::try_from(index).ok()?)
+            .filter(|t| t.accepts_clips())?
+            .id;
         let (start, _) = clip.bounds(project, track)?;
         plan.push((track, clip, target, (start as i64 + ticks) as u64));
     }
@@ -467,7 +472,8 @@ mod tests {
         let t1 = project.tracks[0].id;
         let ret = project.add_return_track("Reverb").unwrap();
         let a = SelectedClip::Midi(project.add_clip(t1, "A", 0, 1_920).unwrap());
-        let Some(ClipboardItem::Clips(copied)) = ClipboardItem::from_clips(&project, &[(t1, a)]) else {
+        let Some(ClipboardItem::Clips(copied)) = ClipboardItem::from_clips(&project, &[(t1, a)])
+        else {
             panic!("expected clips");
         };
         // Pasting with the return selected falls back to the instrument track.

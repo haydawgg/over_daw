@@ -88,10 +88,17 @@ pub fn run_requested() -> Option<io::Result<()>> {
             };
             let rendered = match job.track_id {
                 Some(id) => daw_engine::export_tracks_to_wav(
-                    &job.project, &job.path, job.config, options, &[id],
+                    &job.project,
+                    &job.path,
+                    job.config,
+                    options,
+                    &[id],
                 ),
                 None => daw_engine::export_project_to_wav_with_options(
-                    &job.project, &job.path, job.config, options,
+                    &job.project,
+                    &job.path,
+                    job.config,
+                    options,
                 ),
             };
             let result = match rendered {

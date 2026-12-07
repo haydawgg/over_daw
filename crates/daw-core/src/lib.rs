@@ -16,18 +16,20 @@ pub mod time;
 
 pub use command::{
     AudioClipSchedule, Command, DecodedAudio, Garbage, LiveMidiEvent, NoteEvent, NoteEventKind,
-    PreparedAudioClips, PreparedSequence, ScheduledAudioClip, SequenceData, SequenceNoteIndex, TrackAutomation, ParamAutomation,
-    SharedTelemetry, TelemetrySnapshot, TrackPeakSnapshot, monotonic_ns,
+    ParamAutomation, PreparedAudioClips, PreparedSequence, ScheduledAudioClip, SequenceData,
+    SequenceNoteIndex, SharedTelemetry, TelemetrySnapshot, TrackAutomation, TrackPeakSnapshot,
+    monotonic_ns,
 };
 pub use history::{UndoHistory, describe_change};
 pub use midi::{
     ImportedMidi, ImportedMidiTrack, MidiFileError, export_project_to_midi_bytes,
     export_project_to_midi_file, import_midi_bytes, import_midi_file,
 };
-pub use model::{Marker, AutomationLane, AutomationPoint, automation_curve, automation_value, 
-    AdsrParams, AudioClip, ClapPluginConfig, Clip, FilterParams, MAX_RETURNS, MAX_TRACKS, MAX_TRACK_EFFECTS, MAX_PARAM_LANES, ParamLane, TrackKind, TrackSend, MasterDelayParams, MasterReverbParams,
-    TRACK_COLOR_COUNT,
-    MidiNote, Project, SynthPatch, Track, TransportState, Waveform,
+pub use model::{
+    AdsrParams, AudioClip, AutomationLane, AutomationPoint, ClapPluginConfig, Clip, FilterParams,
+    MAX_PARAM_LANES, MAX_RETURNS, MAX_TRACK_EFFECTS, MAX_TRACKS, Marker, MasterDelayParams,
+    MasterReverbParams, MidiNote, ParamLane, Project, SynthPatch, TRACK_COLOR_COUNT, Track,
+    TrackKind, TrackSend, TransportState, Waveform, automation_curve, automation_value,
 };
 pub use tempo::{TempoMap, TempoPoint, normalize_tempo_points};
 pub use time::{

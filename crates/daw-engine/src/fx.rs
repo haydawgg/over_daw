@@ -434,11 +434,18 @@ impl StereoReverb {
         let channel = |spread: usize| {
             let combs = COMB_TUNING
                 .iter()
-                .map(|&len| Comb { buf: vec![0.0; scale(len + spread)], idx: 0, store: 0.0 })
+                .map(|&len| Comb {
+                    buf: vec![0.0; scale(len + spread)],
+                    idx: 0,
+                    store: 0.0,
+                })
                 .collect();
             let allpasses = ALLPASS_TUNING
                 .iter()
-                .map(|&len| AllPass { buf: vec![0.0; scale(len + spread)], idx: 0 })
+                .map(|&len| AllPass {
+                    buf: vec![0.0; scale(len + spread)],
+                    idx: 0,
+                })
                 .collect();
             (combs, allpasses)
         };
@@ -462,7 +469,11 @@ impl StereoReverb {
     /// Sets parameters with no glide and clears the tail (used for offline export setup).
     pub fn set_params_immediate(&mut self, params: MasterReverbParams) {
         self.params = params.sanitized();
-        self.current_mix = if self.params.enabled { self.params.mix } else { 0.0 };
+        self.current_mix = if self.params.enabled {
+            self.params.mix
+        } else {
+            0.0
+        };
         self.clear();
     }
 
@@ -482,7 +493,11 @@ impl StereoReverb {
     /// Adds the reverb tail to `frames` stereo samples in place, with zero heap allocations.
     pub fn process_block(&mut self, left: &mut [f32], right: &mut [f32], frames: usize) {
         let frames = frames.min(left.len()).min(right.len());
-        let target_mix = if self.params.enabled { self.params.mix } else { 0.0 };
+        let target_mix = if self.params.enabled {
+            self.params.mix
+        } else {
+            0.0
+        };
         if frames == 0 {
             return;
         }
@@ -586,7 +601,10 @@ mod tests {
     fn reverb_adds_decaying_decorrelated_tail_without_allocating() {
         let sr = 48_000;
         let mut reverb = StereoReverb::new(sr);
-        reverb.set_params_immediate(MasterReverbParams { enabled: true, ..Default::default() });
+        reverb.set_params_immediate(MasterReverbParams {
+            enabled: true,
+            ..Default::default()
+        });
         let frames = sr as usize * 2;
         let mut l = vec![0.0_f32; frames];
         let mut r = vec![0.0_f32; frames];
@@ -597,7 +615,10 @@ mod tests {
         let early = energy(&l[2_000..12_000]);
         let late = energy(&l[frames - 10_000..]);
         assert!(early > 1e-4, "expected an audible tail, got {early}");
-        assert!(late < early * 0.05, "tail should decay: early {early}, late {late}");
+        assert!(
+            late < early * 0.05,
+            "tail should decay: early {early}, late {late}"
+        );
         assert!(l.iter().chain(&r).all(|s| s.is_finite() && s.abs() < 4.0));
         // Stereo spread makes the channels differ.
         assert!(l[2_000..12_000] != r[2_000..12_000]);
@@ -608,7 +629,12 @@ mod tests {
         let sr = 48_000;
         let tail = |size, damping| {
             let mut reverb = StereoReverb::new(sr);
-            reverb.set_params_immediate(MasterReverbParams { enabled: true, size, damping, mix: 0.3 });
+            reverb.set_params_immediate(MasterReverbParams {
+                enabled: true,
+                size,
+                damping,
+                mix: 0.3,
+            });
             let (l, _) = impulse_response(&mut reverb, sr as usize * 2);
             energy(&l[sr as usize..])
         };
@@ -620,7 +646,10 @@ mod tests {
     fn disabling_reverb_fades_then_clears_the_tail() {
         let sr = 48_000;
         let mut reverb = StereoReverb::new(sr);
-        reverb.set_params_immediate(MasterReverbParams { enabled: true, ..Default::default() });
+        reverb.set_params_immediate(MasterReverbParams {
+            enabled: true,
+            ..Default::default()
+        });
         let _ = impulse_response(&mut reverb, 4_096);
         reverb.set_params(MasterReverbParams::default());
         let mut l = vec![0.0_f32; 512];
@@ -636,7 +665,10 @@ mod tests {
         assert!(l.iter().chain(&r).all(|&s| s == 0.0));
         assert!(reverb.cleared);
         // Turning it back on starts from silence, not the old tail.
-        reverb.set_params(MasterReverbParams { enabled: true, ..Default::default() });
+        reverb.set_params(MasterReverbParams {
+            enabled: true,
+            ..Default::default()
+        });
         reverb.process_block(&mut l, &mut r, 512);
         assert!(l.iter().chain(&r).all(|&s| s == 0.0));
     }

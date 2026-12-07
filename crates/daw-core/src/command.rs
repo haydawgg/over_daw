@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::intervals::Intervals;
 use crate::model::{
-    AdsrParams, AutomationPoint, FilterParams, MAX_TRACKS, MasterDelayParams, MasterReverbParams, SynthPatch, Waveform,
+    AdsrParams, AutomationPoint, FilterParams, MAX_TRACKS, MasterDelayParams, MasterReverbParams,
+    SynthPatch, Waveform,
 };
 use crate::time::{DEFAULT_BPM, TimeSignature};
 
@@ -593,7 +594,8 @@ impl SharedTelemetry {
     fn publish_timing(&self, count_in_beats_left: u32, published_at_ns: u64, block_frames: u32) {
         self.count_in_beats_left
             .store(count_in_beats_left, Ordering::Relaxed);
-        self.published_at_ns.store(published_at_ns, Ordering::Relaxed);
+        self.published_at_ns
+            .store(published_at_ns, Ordering::Relaxed);
         self.block_frames.store(block_frames, Ordering::Relaxed);
     }
 
@@ -605,7 +607,6 @@ impl SharedTelemetry {
     /// Reads the newest state snapshot and atomically resets master + track peak holds to `0.0`.
     #[must_use]
     pub fn read_and_reset_peaks(&self) -> TelemetrySnapshot {
-
         let peak_left = f32::from_bits(self.peak_left_bits.swap(0, Ordering::AcqRel));
         let peak_right = f32::from_bits(self.peak_right_bits.swap(0, Ordering::AcqRel));
 
@@ -617,37 +618,46 @@ impl SharedTelemetry {
                 let peak_right = f32::from_bits(slot.peak_right_bits.swap(0, Ordering::AcqRel));
                 // The slot was reassigned mid-read: these peaks may belong to the new track.
                 if slot.track_id.load(Ordering::Acquire) == track_id {
-                    track_peaks[i] = TrackPeakSnapshot { track_id, peak_left, peak_right };
+                    track_peaks[i] = TrackPeakSnapshot {
+                        track_id,
+                        peak_left,
+                        peak_right,
+                    };
                 }
             }
         }
 
         let dsp_load = f32::from_bits(self.dsp_load_bits.swap(0, Ordering::AcqRel));
         loop {
-        let generation = self.publication.load(Ordering::Acquire);
-        if generation & 1 != 0 { std::hint::spin_loop(); continue; }
-        let snapshot = TelemetrySnapshot {
-            sample_position: self.sample_position.load(Ordering::Relaxed),
-            playhead_sample: self.playhead_sample.load(Ordering::Relaxed),
-            playhead_tick: self.playhead_tick.load(Ordering::Relaxed),
-            playing: self.playing.load(Ordering::Relaxed),
-            loop_enabled: self.loop_enabled.load(Ordering::Relaxed),
-            bpm: f64::from_bits(self.bpm_bits.load(Ordering::Relaxed)),
-            sample_rate: self.sample_rate.load(Ordering::Relaxed),
-            peak_left,
-            peak_right,
-            active_voices: self.active_voices.load(Ordering::Relaxed),
-            leaked_garbage_count: self.leaked_garbage_count.load(Ordering::Relaxed),
-            applied_seek_generation: self.applied_seek_generation.load(Ordering::Relaxed),
-            track_peaks,
-            count_in_beats_left: self.count_in_beats_left.load(Ordering::Relaxed),
-            published_at_ns: self.published_at_ns.load(Ordering::Relaxed),
-            block_frames: self.block_frames.load(Ordering::Relaxed),
-            dsp_load,
-            overruns: self.overruns.load(Ordering::Relaxed),
-        };
-        std::sync::atomic::fence(Ordering::Acquire);
-        if self.publication.load(Ordering::Relaxed) == generation { return snapshot; }
+            let generation = self.publication.load(Ordering::Acquire);
+            if generation & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let snapshot = TelemetrySnapshot {
+                sample_position: self.sample_position.load(Ordering::Relaxed),
+                playhead_sample: self.playhead_sample.load(Ordering::Relaxed),
+                playhead_tick: self.playhead_tick.load(Ordering::Relaxed),
+                playing: self.playing.load(Ordering::Relaxed),
+                loop_enabled: self.loop_enabled.load(Ordering::Relaxed),
+                bpm: f64::from_bits(self.bpm_bits.load(Ordering::Relaxed)),
+                sample_rate: self.sample_rate.load(Ordering::Relaxed),
+                peak_left,
+                peak_right,
+                active_voices: self.active_voices.load(Ordering::Relaxed),
+                leaked_garbage_count: self.leaked_garbage_count.load(Ordering::Relaxed),
+                applied_seek_generation: self.applied_seek_generation.load(Ordering::Relaxed),
+                track_peaks,
+                count_in_beats_left: self.count_in_beats_left.load(Ordering::Relaxed),
+                published_at_ns: self.published_at_ns.load(Ordering::Relaxed),
+                block_frames: self.block_frames.load(Ordering::Relaxed),
+                dsp_load,
+                overruns: self.overruns.load(Ordering::Relaxed),
+            };
+            std::sync::atomic::fence(Ordering::Acquire);
+            if self.publication.load(Ordering::Relaxed) == generation {
+                return snapshot;
+            }
         }
     }
 }
@@ -735,10 +745,34 @@ mod tests {
         ];
 
         telemetry.publish(
-            512, 512, 20, true, true, 124.5, 48_000, 0.25, 0.80, 3, 1, &t_peaks_1, (0,0,0),
+            512,
+            512,
+            20,
+            true,
+            true,
+            124.5,
+            48_000,
+            0.25,
+            0.80,
+            3,
+            1,
+            &t_peaks_1,
+            (0, 0, 0),
         );
         telemetry.publish(
-            1024, 1024, 40, true, true, 124.5, 48_000, 0.65, 0.40, 2, 2, &t_peaks_2, (0,0,0),
+            1024,
+            1024,
+            40,
+            true,
+            true,
+            124.5,
+            48_000,
+            0.65,
+            0.40,
+            2,
+            2,
+            &t_peaks_2,
+            (0, 0, 0),
         );
 
         let snap = telemetry.read_and_reset_peaks();

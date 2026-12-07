@@ -104,7 +104,8 @@ fn process_clip(
         .zip(&audio.right)
         .flat_map(|(&l, &r)| [l, r])
         .collect();
-    write_recording_wav(&file, audio.sample_rate, &interleaved).map_err(|error| error.to_string())?;
+    write_recording_wav(&file, audio.sample_rate, &interleaved)
+        .map_err(|error| error.to_string())?;
     Ok(ClipOutput {
         track_id: input.track_id,
         clip: input.clip,
@@ -239,7 +240,9 @@ mod tests {
     use super::*;
 
     fn source(frames: usize) -> Arc<DecodedAudio> {
-        let left: Vec<f32> = (0..frames).map(|i| i as f32 / frames as f32 * 0.5).collect();
+        let left: Vec<f32> = (0..frames)
+            .map(|i| i as f32 / frames as f32 * 0.5)
+            .collect();
         let right = left.iter().map(|s| -s).collect();
         Arc::new(DecodedAudio {
             sample_rate: 1_000,
@@ -278,7 +281,8 @@ mod tests {
             start_frame,
             frames,
         };
-        let reversed = process_clip(input(&clip), ClipProcess::Reverse, Some(&project_path)).unwrap();
+        let reversed =
+            process_clip(input(&clip), ClipProcess::Reverse, Some(&project_path)).unwrap();
         assert_eq!(reversed.audio.left.len(), 1_000);
         assert_eq!(reversed.audio.left[0], source.left[1_499]);
         assert_eq!(reversed.audio.right[999], source.right[500]);

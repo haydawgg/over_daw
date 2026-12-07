@@ -193,7 +193,10 @@ impl Synth {
         let vel = velocity.clamp(1, 127);
         let velocity_gain = f32::from(vel) / 127.0;
         let mut phase_inc = midi_note_to_freq(pitch) / f64::from(self.sample_rate);
-        if source == NoteSource::Live { self.sustained[pitch as usize] = false; phase_inc *= self.bend_ratio; }
+        if source == NoteSource::Live {
+            self.sustained[pitch as usize] = false;
+            phase_inc *= self.bend_ratio;
+        }
         self.trigger_counter = self.trigger_counter.saturating_add(1);
         let age = self.trigger_counter;
 
@@ -278,7 +281,10 @@ impl Synth {
     /// Releases active voices matching `(source, note_id)` for sequencer or `(source, pitch)` for live.
     pub fn note_off(&mut self, pitch: u8, source: NoteSource, note_id: Option<u64>) {
         let pitch = pitch.min(127);
-        if self.damper && source == NoteSource::Live { self.sustained[pitch as usize] = true; return; }
+        if self.damper && source == NoteSource::Live {
+            self.sustained[pitch as usize] = true;
+            return;
+        }
         for v in &mut self.voices {
             if !v.active
                 || v.source != source
@@ -330,14 +336,21 @@ impl Synth {
     pub fn set_damper(&mut self, pressed: bool) {
         self.damper = pressed;
         if !pressed {
-            for pitch in 0..128 { if std::mem::take(&mut self.sustained[pitch]) { self.note_off(pitch as u8, NoteSource::Live, None); } }
+            for pitch in 0..128 {
+                if std::mem::take(&mut self.sustained[pitch]) {
+                    self.note_off(pitch as u8, NoteSource::Live, None);
+                }
+            }
         }
     }
 
     pub fn set_live_bend(&mut self, bend: i16) {
         self.bend_ratio = 2.0_f64.powf(f64::from(bend) / (8192.0 * 6.0));
         for v in &mut self.voices {
-            if v.active && v.source == NoteSource::Live { v.phase_inc = midi_note_to_freq(v.pitch) * self.bend_ratio / f64::from(self.sample_rate); }
+            if v.active && v.source == NoteSource::Live {
+                v.phase_inc =
+                    midi_note_to_freq(v.pitch) * self.bend_ratio / f64::from(self.sample_rate);
+            }
         }
     }
 

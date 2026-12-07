@@ -246,7 +246,14 @@ pub fn export_tracks_to_wav(
     render_project.master_delay.enabled = false;
     render_project.master_reverb.enabled = false;
 
-    render_to_wav(&render_project, project, path, config, options, config.format == WavFormat::Float32)
+    render_to_wav(
+        &render_project,
+        project,
+        path,
+        config,
+        options,
+        config.format == WavFormat::Float32,
+    )
 }
 
 fn render_to_wav(
@@ -322,7 +329,9 @@ fn render_to_wav(
         .tracks
         .iter()
         .take(MAX_TRACKS)
-        .filter(|track| !track.is_frozen() && !track.muted && (track.is_return() || !any_solo || track.solo))
+        .filter(|track| {
+            !track.is_frozen() && !track.muted && (track.is_return() || !any_solo || track.solo)
+        })
     {
         let effects = track
             .clap_effects
@@ -330,7 +339,10 @@ fn render_to_wav(
             .take(crate::clap_host::MAX_TRACK_EFFECTS)
             .enumerate()
             .map(|(index, cfg)| (ClapPluginRole::Effect(index as u8), Some(cfg)));
-        for (role, cfg_opt) in std::iter::once((ClapPluginRole::Instrument, track.clap_instrument.as_ref())).chain(effects) {
+        for (role, cfg_opt) in
+            std::iter::once((ClapPluginRole::Instrument, track.clap_instrument.as_ref()))
+                .chain(effects)
+        {
             let Some(cfg) = cfg_opt.filter(|cfg| !cfg.bypassed) else {
                 continue;
             };
@@ -531,7 +543,11 @@ fn render_frames_to_wav(
         *skip_frames -= skip;
         for &sample in &slice[skip as usize * 2..] {
             let clean = if sample.is_finite() {
-                if preserve_headroom { sample } else { sample.clamp(-1.0, 1.0) }
+                if preserve_headroom {
+                    sample
+                } else {
+                    sample.clamp(-1.0, 1.0)
+                }
             } else {
                 0.0
             };
@@ -869,7 +885,11 @@ mod tests {
             ];
         }
         let destination = temp_wav_path("builtin_plugins");
-        let config = ExportConfig { sample_rate: 8_000, tail_secs: 0.5, ..Default::default() };
+        let config = ExportConfig {
+            sample_rate: 8_000,
+            tail_secs: 0.5,
+            ..Default::default()
+        };
         let summary = export_project_to_wav(&project, &destination, config).unwrap();
         std::fs::remove_file(destination).unwrap();
         assert!(summary.peak_amplitude > 0.01, "built-ins rendered silence");
@@ -887,7 +907,10 @@ mod tests {
             }];
             if automate {
                 // Makeup (0..24 dB) held at its maximum.
-                let mut lane = daw_core::AutomationLane { enabled: true, points: Vec::new() };
+                let mut lane = daw_core::AutomationLane {
+                    enabled: true,
+                    points: Vec::new(),
+                };
                 lane.insert_point(0, 1.0);
                 track.param_automation.push(daw_core::ParamLane {
                     slot: 1,
@@ -899,15 +922,26 @@ mod tests {
                     lane,
                 });
             }
-            let destination = temp_wav_path(if automate { "param_auto_on" } else { "param_auto_off" });
-            let config = ExportConfig { sample_rate: 8_000, tail_secs: 0.0, ..Default::default() };
+            let destination = temp_wav_path(if automate {
+                "param_auto_on"
+            } else {
+                "param_auto_off"
+            });
+            let config = ExportConfig {
+                sample_rate: 8_000,
+                tail_secs: 0.0,
+                ..Default::default()
+            };
             let summary = export_project_to_wav(&project, &destination, config).unwrap();
             std::fs::remove_file(destination).unwrap();
             summary.peak_amplitude
         };
         let (plain, boosted) = (render(false), render(true));
         assert!(plain > 0.001, "rendered silence");
-        assert!(boosted > plain * 2.0, "automated makeup gain is applied ({plain} -> {boosted})");
+        assert!(
+            boosted > plain * 2.0,
+            "automated makeup gain is applied ({plain} -> {boosted})"
+        );
     }
 
     #[test]

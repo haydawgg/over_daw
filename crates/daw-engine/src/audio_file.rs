@@ -149,7 +149,9 @@ fn decode_media_source(
 
         // Limit the two decoded f32 buffers to 512 MiB per clip.
         if n_frames > (64usize * 1024 * 1024).saturating_sub(left.len()) {
-            return Err(AudioDecodeError::Decode("Clip exceeds the 512 MiB decoded audio limit".into()));
+            return Err(AudioDecodeError::Decode(
+                "Clip exceeds the 512 MiB decoded audio limit".into(),
+            ));
         }
         let needed_samples = n_frames * n_channels;
         let recreate = sample_buf
@@ -191,7 +193,10 @@ fn decode_media_source(
                             Channels::REAR_LEFT | Channels::SIDE_LEFT => l += s * 0.707,
                             Channels::REAR_RIGHT | Channels::SIDE_RIGHT => r += s * 0.707,
                             Channels::LFE1 | Channels::LFE2 => {}
-                            _ => { l += s * 0.707; r += s * 0.707; }
+                            _ => {
+                                l += s * 0.707;
+                                r += s * 0.707;
+                            }
                         }
                     }
                     left.push(l);
@@ -293,14 +298,17 @@ impl AudioBufferCache {
     ) -> Option<crate::TempoClipRender> {
         let source = self.entries.get(Path::new(&clip.file_path))?;
         let request = crate::TempoClipRender::new(clip, tempo, source)?;
-        self.cached_tempo_audio(&request).is_none().then_some(request)
+        self.cached_tempo_audio(&request)
+            .is_none()
+            .then_some(request)
     }
 
     fn cached_tempo_audio(
         &self,
         request: &crate::TempoClipRender,
     ) -> Option<&Result<Arc<DecodedAudio>, String>> {
-        self.tempo_audio.get(&request.clip_id)
+        self.tempo_audio
+            .get(&request.clip_id)
             .filter(|entry| entry.request.matches(request))
             .map(|entry| &entry.result)
     }
@@ -310,7 +318,8 @@ impl AudioBufferCache {
         request: crate::TempoClipRender,
         result: Result<Arc<DecodedAudio>, String>,
     ) {
-        self.tempo_audio.insert(request.clip_id, CachedTempoAudio { request, result });
+        self.tempo_audio
+            .insert(request.clip_id, CachedTempoAudio { request, result });
     }
 
     /// Returns a cached buffer if already loaded (never performs disk I/O).
@@ -375,8 +384,13 @@ impl AudioBufferCache {
         self.entries
             .retain(|path, _| paths.contains(path.as_path()));
         self.failed.retain(|path, _| paths.contains(path.as_path()));
-        let follows = project.tracks.iter().flat_map(daw_core::Track::media_clips)
-            .filter(|clip| clip.follow_tempo).map(|clip| clip.id).collect::<std::collections::HashSet<_>>();
+        let follows = project
+            .tracks
+            .iter()
+            .flat_map(daw_core::Track::media_clips)
+            .filter(|clip| clip.follow_tempo)
+            .map(|clip| clip.id)
+            .collect::<std::collections::HashSet<_>>();
         self.tempo_audio.retain(|id, _| follows.contains(id));
     }
 
@@ -418,7 +432,10 @@ impl AudioBufferCache {
     }
 
     /// Builds a schedule using only media already resolved by the loader.
-    pub fn build_cached_schedule(&mut self, project: &Project) -> (AudioClipSchedule, Vec<MissingMedia>) {
+    pub fn build_cached_schedule(
+        &mut self,
+        project: &Project,
+    ) -> (AudioClipSchedule, Vec<MissingMedia>) {
         self.build_schedule_for(project, |_, _| true, false)
     }
 
@@ -486,7 +503,10 @@ impl AudioBufferCache {
                         buffer,
                     }),
                     Err(error) => {
-                        if !warnings.iter().any(|w: &MissingMedia| w.path == clip.file_path) {
+                        if !warnings
+                            .iter()
+                            .any(|w: &MissingMedia| w.path == clip.file_path)
+                        {
                             warnings.push(MissingMedia {
                                 path: clip.file_path.clone(),
                                 reason: error.to_string(),
@@ -530,8 +550,8 @@ mod tests {
 
     #[test]
     fn tempo_following_clip_keeps_playing_while_its_new_stretch_renders() {
-        let path = std::env::temp_dir()
-            .join(format!("overdaw_follow_tempo_{}.wav", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("overdaw_follow_tempo_{}.wav", std::process::id()));
         std::fs::write(&path, make_test_wav_bytes(8_000, 8_000)).unwrap();
         let mut project = Project::demo_4bar();
         let track = project.tracks[0].id;
@@ -550,13 +570,17 @@ mod tests {
         let (during_drag, _) = cache.build_cached_schedule(&project);
         let _ = std::fs::remove_file(&path);
         assert_eq!(first.clips.len(), 1);
-        assert_eq!(during_drag.clips.len(), 1, "not silenced while re-stretching");
+        assert_eq!(
+            during_drag.clips.len(),
+            1,
+            "not silenced while re-stretching"
+        );
     }
 
     #[test]
     fn soloing_a_return_track_keeps_audio_clips_in_the_export() {
-        let path = std::env::temp_dir()
-            .join(format!("overdaw_return_solo_{}.wav", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("overdaw_return_solo_{}.wav", std::process::id()));
         std::fs::write(&path, make_test_wav_bytes(8_000, 800)).unwrap();
         let mut project = Project::demo_4bar();
         let track = project.tracks[0].id;
@@ -569,7 +593,11 @@ mod tests {
             AudioBufferCache::default().build_export_schedule(&project, 0, 3_840);
         let _ = std::fs::remove_file(&path);
         assert!(warnings.is_empty(), "{warnings:?}");
-        assert_eq!(schedule.clips.len(), 1, "a soloed return does not mute the tracks");
+        assert_eq!(
+            schedule.clips.len(),
+            1,
+            "a soloed return does not mute the tracks"
+        );
     }
 
     #[test]

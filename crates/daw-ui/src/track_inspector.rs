@@ -71,7 +71,8 @@ impl DawApp {
             let id = track.id;
             if ui.button("Unfreeze Track").clicked() {
                 *discrete_edited |= self.request_track_render(
-                    crate::track_render::TrackRenderAction::Unfreeze(id), ui_time,
+                    crate::track_render::TrackRenderAction::Unfreeze(id),
+                    ui_time,
                 );
             }
             return;

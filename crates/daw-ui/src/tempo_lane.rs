@@ -119,7 +119,11 @@ impl TempoLane {
             let above = at.y - plot.top() > plot.bottom() - at.y;
             painter.text(
                 at + egui::vec2(6.0, if above { -3.0 } else { 3.0 }),
-                if above { egui::Align2::LEFT_BOTTOM } else { egui::Align2::LEFT_TOP },
+                if above {
+                    egui::Align2::LEFT_BOTTOM
+                } else {
+                    egui::Align2::LEFT_TOP
+                },
                 format!("{bpm:.0}"),
                 egui::FontId::proportional(10.0),
                 palette::TEXT_MUTED,
@@ -131,7 +135,10 @@ impl TempoLane {
             painter.hline(prior.x..=at.x, prior.y, stroke);
             painter.vline(at.x, prior.y.min(at.y)..=prior.y.max(at.y), stroke);
             painter.circle_filled(at, 4.0, role::ACCENT);
-            if self.drag.is_none_or(|drag| drag.previous_tick != Some(point.tick)) {
+            if self
+                .drag
+                .is_none_or(|drag| drag.previous_tick != Some(point.tick))
+            {
                 label(at, point.bpm);
             }
             prior = at;
