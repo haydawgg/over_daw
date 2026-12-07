@@ -364,6 +364,9 @@ impl PianoRollView {
             return out;
         };
 
+        // On narrow editors (small windows, large display scaling) drop the captions so the
+        // toolbar stays on one row and the grid keeps its height.
+        let narrow = ui.available_width() < 980.0;
         ui.horizontal_wrapped(|ui| {
             if theme::editor_heading(ui, &clip_name, *editor_focus == EditorFocus::PianoRoll)
                 .on_hover_text(format!("{track_name} / {clip_name}"))
@@ -403,7 +406,9 @@ impl PianoRollView {
                 *editor_focus = EditorFocus::PianoRoll;
             }
             ui.add_space(10.0);
-            theme::caption(ui, "Snap");
+            if !narrow {
+                theme::caption(ui, "Snap");
+            }
             egui::ComboBox::from_id_salt("piano_roll_snap")
                 .selected_text(self.snap.label())
                 .width(56.0)
@@ -424,7 +429,9 @@ impl PianoRollView {
                     }
                 });
             ui.add_space(10.0);
-            theme::caption(ui, "Zoom");
+            if !narrow {
+                theme::caption(ui, "Zoom");
+            }
             if ui
                 .add(Button::icon(Icon::Minus).small().kind(Kind::Ghost).tooltip("Zoom out (Ctrl+scroll; add Shift for pitch)"))
                 .clicked()
@@ -445,14 +452,16 @@ impl PianoRollView {
                 self.row_height = 15.0;
             }
             ui.add_space(10.0);
-            theme::caption(ui, "Scale");
+            if !narrow {
+                theme::caption(ui, "Scale");
+            }
             let scale_text = self.scale.map_or_else(
                 || "Off".to_owned(),
                 |(root, kind)| format!("{} {}", KEY_NAMES[usize::from(root % 12)], kind.label()),
             );
             egui::ComboBox::from_id_salt("piano_roll_scale")
                 .selected_text(scale_text)
-                .width(132.0)
+                .width(if narrow { 92.0 } else { 132.0 })
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                 .show_ui(ui, |ui| {
                     ui.set_min_width(220.0);
@@ -500,8 +509,9 @@ impl PianoRollView {
             {
                 self.show_ghosts = !self.show_ghosts;
             }
-            ui.add_space(10.0);
-            let hint = ui.add(Button::new("Help").with_icon(Icon::Help).small().kind(Kind::Ghost)).on_hover_text(
+            ui.add_space(if narrow { 4.0 } else { 10.0 });
+            let help = if narrow { Button::icon(Icon::Help) } else { Button::new("Help").with_icon(Icon::Help) };
+            let hint = ui.add(help.small().kind(Kind::Ghost)).on_hover_text(
                 "Tools: 1 Edit · 2 Draw · 3 Erase\n\
                  Click empty grid: add a note · Shift-click: clear selection\n\
                  Drag empty grid: box-select · Shift adds\n\

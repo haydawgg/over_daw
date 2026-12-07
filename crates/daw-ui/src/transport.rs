@@ -641,7 +641,7 @@ impl TransportBar {
         let sig = transport.time_signature;
         let ticks_per_bar = sig.ticks_per_bar().max(1);
         let total_ticks = u64::from(total_display_bars.max(4)) * ticks_per_bar;
-        let desired_size = egui::vec2(ui.available_width().max(120.0), 22.0);
+        let desired_size = egui::vec2(ui.available_width().max(120.0), 20.0);
         let (rect, resp) = ui.allocate_exact_size(desired_size, egui::Sense::click_and_drag());
         let resp = resp.on_hover_text("Click to seek · drag the highlighted window to scroll the arrangement");
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Song overview"));
@@ -681,7 +681,9 @@ impl TransportBar {
         }
 
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 3.0, egui::Color32::from_rgb(24, 28, 35));
+        // A minimap, not a second ruler: quiet background, small labels, loop as a thin band.
+        painter.rect_filled(rect, 3.0, crate::theme::palette::BG1);
+        painter.rect_stroke(rect, 3.0, egui::Stroke::new(1.0, crate::theme::palette::BORDER), egui::StrokeKind::Inside);
 
         let total_f = total_ticks as f32;
 
@@ -694,18 +696,9 @@ impl TransportBar {
                 egui::pos2(rect.left() + rect.width() * end_frac, rect.bottom()),
             );
             painter.rect_filled(
-                loop_rect,
-                2.0,
-                egui::Color32::from_rgba_unmultiplied(250, 194, 72, 36),
-            );
-            painter.rect_stroke(
-                loop_rect,
-                2.0,
-                egui::Stroke::new(
-                    1.0,
-                    egui::Color32::from_rgba_unmultiplied(250, 194, 72, 140),
-                ),
-                egui::StrokeKind::Inside,
+                egui::Rect::from_min_max(loop_rect.left_top(), egui::pos2(loop_rect.right(), loop_rect.top() + 2.0)),
+                1.0,
+                crate::theme::role::LOOP.gamma_multiply(0.8),
             );
         }
 
@@ -727,9 +720,9 @@ impl TransportBar {
             let x = rect.left() + rect.width() * (beat as f32 / total_beats as f32);
             let is_bar = beat.is_multiple_of(beats_per_bar);
             let color = if is_bar {
-                egui::Color32::from_rgb(95, 110, 130)
+                crate::theme::palette::BORDER
             } else {
-                egui::Color32::from_rgb(46, 54, 68)
+                crate::theme::palette::BG2
             };
             painter.line_segment(
                 [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
@@ -740,9 +733,9 @@ impl TransportBar {
                 painter.text(
                     egui::pos2(x + 4.0, rect.top() + 8.0),
                     egui::Align2::LEFT_CENTER,
-                    format!("Bar {bar_num}"),
-                    egui::FontId::monospace(11.0),
-                    egui::Color32::from_rgb(170, 182, 198),
+                    bar_num.to_string(),
+                    egui::FontId::proportional(10.0),
+                    crate::theme::palette::TEXT_FAINT,
                 );
             }
         }

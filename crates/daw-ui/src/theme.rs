@@ -292,6 +292,10 @@ pub enum Icon {
     Help,
     Window,
     Alert,
+    /// Speaker: input monitoring.
+    Monitor,
+    /// Breakpoint curve: automation lanes.
+    Automation,
 }
 
 /// A themed button, toggle, or icon button.
@@ -1190,6 +1194,29 @@ pub fn paint_icon(painter: &egui::Painter, icon: Icon, center: Pos2, size: f32, 
                 ],
                 thin,
             );
+        }
+        Icon::Monitor => {
+            painter.add(egui::Shape::convex_polygon(
+                vec![p(-0.46, -0.14), p(-0.24, -0.14), p(0.02, -0.4), p(0.02, 0.4), p(-0.24, 0.14), p(-0.46, 0.14)],
+                color,
+                Stroke::NONE,
+            ));
+            for radius in [0.2, 0.38] {
+                let points = (0..=8)
+                    .map(|i| {
+                        let a = -0.9 + 1.8 * i as f32 / 8.0;
+                        p(0.08 + radius * a.cos(), radius * a.sin())
+                    })
+                    .collect();
+                painter.add(egui::Shape::line(points, thin));
+            }
+        }
+        Icon::Automation => {
+            let nodes = [p(-0.46, 0.3), p(-0.12, -0.3), p(0.14, 0.1), p(0.46, -0.22)];
+            painter.add(egui::Shape::line(nodes.to_vec(), thin));
+            for node in nodes {
+                painter.circle_filled(node, size * 0.1, color);
+            }
         }
         Icon::Alert => {
             painter.add(egui::Shape::convex_polygon(

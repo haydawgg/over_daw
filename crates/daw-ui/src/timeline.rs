@@ -451,7 +451,7 @@ impl TimelineView {
             }
             if ui
                 .add(
-                    Button::new(format!("Rows {}", ["S", "M", "L"][self.row_height_index]))
+                    Button::new(format!("Height: {}", ["Small", "Medium", "Large"][self.row_height_index]))
                         .small()
                         .tooltip("Track height: click to cycle small, medium, and large"),
                 )
@@ -843,7 +843,13 @@ Double-click or press F2 to rename · right-click for track options"
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = if compact_rows { 2.0 } else { 4.0 };
                                     let toggle = |text: &str, on: bool, color, style, tip: &str| {
-                                        let btn = Button::new(text)
+                                        // R / In / A read as icons; M and S stay letters (the DAW convention).
+                                        let btn = match text {
+                                            "R" => Button::icon(Icon::Record),
+                                            "In" => Button::icon(Icon::Monitor),
+                                            "A" => Button::icon(Icon::Automation),
+                                            _ => Button::new(text),
+                                        }
                                             .min_width(if compact_rows { 18.0 } else { 26.0 })
                                             .toggled(on, color, style)
                                             .accessible_label(tip)

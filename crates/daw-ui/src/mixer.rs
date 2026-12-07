@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use daw_core::{Command, MAX_TRACKS, Project, TelemetrySnapshot};
 use eframe::egui;
 
-use crate::theme::{self, Button, OnStyle, palette, role};
+use crate::theme::{self, Button, Icon, OnStyle, palette, role};
 
 const PEAK_HOLD_SECS: f32 = 1.2;
 const CLIP_THRESHOLD: f32 = 0.999;
@@ -426,7 +426,7 @@ impl MixerView {
                                                     ui.spacing_mut().item_spacing.x = 6.0;
                                                     if ui
                                                         .add(
-                                                            Button::new("R")
+                                                            Button::icon(Icon::Record)
                                                                 .min_width(btn_w)
                                                                 .toggled(track.armed, role::RECORD, OnStyle::Solid)
                                                                 .tooltip("Record arm: MIDI recording and live input go to this track"),
@@ -438,7 +438,7 @@ impl MixerView {
                                                     }
                                                     if ui
                                                         .add(
-                                                            Button::new("In")
+                                                            Button::icon(Icon::Monitor)
                                                                 .min_width(btn_w)
                                                                 .toggled(track.monitor_input, role::MONITOR, OnStyle::Tint)
                                                                 .tooltip("Input monitoring: hear live MIDI through this track"),
@@ -628,10 +628,10 @@ impl MixerView {
                                 }
 
                                 if project.tracks.len() < MAX_TRACKS {
-                                    let (rect, resp) = ui.allocate_exact_size(
-                                        egui::vec2(96.0, (strip_h - 18.0).max(190.0) + 12.0),
-                                        egui::Sense::click(),
-                                    );
+                                    // A compact tile at the top of the row, not a strip-sized placeholder.
+                                    let (rect, resp) = ui
+                                        .vertical(|ui| ui.allocate_exact_size(egui::vec2(96.0, 72.0), egui::Sense::click()))
+                                        .inner;
                                     resp.widget_info(|| {
                                         egui::WidgetInfo::labeled(egui::Role::Button, true, "Add Track")
                                     });

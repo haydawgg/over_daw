@@ -158,6 +158,8 @@ struct DawApp {
     /// The tip strip was closed (persisted in app settings).
     tips_dismissed: bool,
     tip_index: usize,
+    /// Arrangement height the user dragged to; `None` fits the tracks.
+    arrange_height: Option<f32>,
     last_window_title: String,
     /// Latest info message and when it was set; fades after a few seconds.
     status_info: Option<(String, f64)>,
@@ -306,6 +308,7 @@ impl DawApp {
             palette: Default::default(),
             tips_dismissed: settings.tips_dismissed,
             tip_index: 0,
+            arrange_height: None,
             layout_restored: false,
             ui_zoom: 1.0,
             inspector_width: settings.inspector_width,
@@ -2433,6 +2436,8 @@ impl DawApp {
                         .show(ui, |ui| {
                     if clap_instrument.is_some() {
                         ui.weak("The CLAP instrument below plays this track; these settings return if you remove it.");
+                        // Still editable, but visibly inactive.
+                        ui.multiply_opacity(0.45);
                     }
                     ui.horizontal(|ui| {
                         theme::caption_fixed(ui, "Wave");
@@ -2978,6 +2983,7 @@ impl eframe::App for DawApp {
                         let mut tips = !self.tips_dismissed;
                         if ui.checkbox(&mut tips, "Tips Strip").changed() {
                             self.tips_dismissed = !tips;
+                            self.save_settings();
                         }
                     });
                     ui.menu_button("Help", |ui| {
@@ -3181,23 +3187,6 @@ impl eframe::App for DawApp {
                 frame_discrete_edited |= transport_out.discrete_edited;
             });
 
-        if let Some(message) = self.status_errors.last().cloned().or_else(|| self.status_info.as_ref().map(|entry| entry.0.clone())) {
-            egui::Area::new(egui::Id::unique("status_snackbar"))
-                .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0,-32.0))
-                .order(egui::Order::Foreground).show(&ctx, |ui| {
-                    egui::Frame::popup(ui.style()).fill(theme::palette::BG3).show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.set_max_width(480.0);
-                            ui.label(&message);
-                            if message.starts_with("Exported ") && ui.button("Show in Folder").clicked() { self.show_export_folder(ui_time); }
-                            if message.starts_with("Deleted ") && self.history.can_undo() && ui.button("Undo").clicked() { self.perform_undo(ui_time); }
-                            if message.contains("missing") && ui.button("Locate…").clicked() { self.files.show_missing_media = true; }
-                            if self.audio_host.is_none() && ui.button("Set Up Audio").clicked() { self.show_audio_settings = true; }
-                            if ui.small_button("×").on_hover_text("Dismiss message").clicked() && self.status_errors.pop().is_none() { self.status_info = None; }
-                        });
-                    });
-                });
-        }
         // Status bar: messages on the left (errors stay until dismissed), audio on the right.
         egui::Panel::bottom("status_bar")
             .exact_size(24.0)
@@ -3209,6 +3198,23 @@ impl eframe::App for DawApp {
             .show(ui, |ui| {
                 use theme::{palette, role};
                 ui.horizontal_centered(|ui| {
+                    // Messages live in the status bar so they never cover the editor or mixer.
+                    let message = self.status_errors.last().cloned().or_else(|| self.status_info.as_ref().map(|entry| entry.0.clone()));
+                    if let Some(message) = message {
+                        let is_error = !self.status_errors.is_empty();
+                        ui.scope(|ui| {
+                            ui.spacing_mut().button_padding = egui::vec2(6.0, 0.0);
+                            ui.set_max_width((ui.available_width() * 0.6).max(200.0));
+                            theme::status_dot(ui, if is_error { role::DANGER } else { role::ACCENT });
+                            ui.add(egui::Label::new(egui::RichText::new(&message).size(11.5).color(if is_error { palette::TEXT } else { palette::TEXT_MUTED })).truncate())
+                                .on_hover_text(&message);
+                            if message.starts_with("Exported ") && ui.small_button("Show in Folder").clicked() { self.show_export_folder(ui_time); }
+                            if message.starts_with("Deleted ") && self.history.can_undo() && ui.small_button("Undo").clicked() { self.perform_undo(ui_time); }
+                            if message.contains("missing") && ui.small_button("Locate…").clicked() { self.files.show_missing_media = true; }
+                            if self.audio_host.is_none() && ui.small_button("Set Up Audio").clicked() { self.show_audio_settings = true; }
+                            if ui.small_button("×").on_hover_text("Dismiss message").clicked() && self.status_errors.pop().is_none() { self.status_info = None; }
+                        });
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let detail = self.audio_host.as_ref().map_or_else(
                             || "No audio output".to_owned(),
@@ -3380,7 +3386,10 @@ impl eframe::App for DawApp {
 
         // 4. Central Panel: Top ~32% Arrangement + Bottom ~68% tabbed Piano Roll | Mixer.
         egui::CentralPanel::default().show(ui, |ui| {
-            self.draw_tip_strip(ui);
+            // Tips are about arranging and editing; the mixer gets the full height.
+            if self.bottom_tab != BottomTab::Mixer {
+                self.draw_tip_strip(ui);
+            }
             let previous_tab = self.bottom_tab;
             theme::tabs(
                 ui,
@@ -3395,15 +3404,16 @@ impl eframe::App for DawApp {
                 }
             }
             let avail_h = ui.available_height();
+            // The arrangement fits its tracks (up to 8, then it scrolls) unless the user has
+            // dragged the divider; double-clicking the divider returns to fit-to-tracks.
             let rows = self.project.tracks.len().clamp(1, 8) as f32;
-            // Room for every track (up to 8) but never less than ~28% of a large window,
-            // always leaving at least 260 pt for the clip editor below.
-            let timeline_h = if compact { (avail_h * 0.41).clamp(92.0, 180.0) }
-                else {
-                    (104.0 + rows * self.timeline.row_height())
-                        .max(avail_h * 0.28)
-                        .min((avail_h - 260.0).max(92.0))
-                };
+            let min_editor = if compact { 136.0 } else { 240.0 };
+            let max_timeline_h = (avail_h - min_editor).max(92.0);
+            let fit_h = 112.0 + rows * self.timeline.row_height();
+            let timeline_h = self
+                .arrange_height
+                .unwrap_or(if compact { fit_h.min(180.0) } else { fit_h })
+                .clamp(92.0, max_timeline_h);
 
             let mut timeline_dirty = false;
             let mut audio_clips_dirty = false;
@@ -3414,13 +3424,13 @@ impl eframe::App for DawApp {
             let mut duplicated_track_id = None;
             let mut timeline_status = None;
 
-            if self.bottom_tab == BottomTab::PianoRoll { egui::Panel::top(if compact { "compact_arrangement" } else { "arrangement_split" })
-                .resizable(true)
-                .default_size(timeline_h)
-                .min_size(92.0)
-                .max_size((avail_h - if compact { 136.0 } else { 150.0 }).max(92.0))
-                .frame(egui::Frame::NONE)
-                .show(ui, |ui| {
+            if self.bottom_tab == BottomTab::PianoRoll {
+                let (arrange_rect, _) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), timeline_h),
+                    egui::Sense::hover(),
+                );
+                ui.scope_builder(egui::UiBuilder::new().max_rect(arrange_rect), |ui| {
+                    ui.set_clip_rect(arrange_rect.intersect(ui.clip_rect()));
                     let rec_preview = self.recording_preview();
                     self.timeline.track_levels = self
                         .project
@@ -3467,7 +3477,11 @@ impl eframe::App for DawApp {
                     }
                     frame_gesture_active |= t_out.gesture_active;
                     frame_discrete_edited |= t_out.discrete_edited;
-                }); }
+                });
+                if let Some(height) = arrange_divider(ui, timeline_h, 92.0, max_timeline_h) {
+                    self.arrange_height = height;
+                }
+            }
             else {
                 self.timeline.file_drop_target = None;
             }
@@ -3539,7 +3553,9 @@ impl eframe::App for DawApp {
                     .issue_seek_tick(tick, &mut self.project.transport, cmd_tx);
             }
 
-            ui.separator();
+            if self.bottom_tab == BottomTab::Mixer {
+                ui.separator();
+            }
 
             match self.bottom_tab {
                 BottomTab::PianoRoll => {
@@ -4290,6 +4306,29 @@ const fn qwerty_hint_for_offset(offset: u8) -> Option<&'static str> {
     }
 }
 
+/// Draggable divider between the arrangement and the clip editor. Returns `Some(Some(h))`
+/// after a drag and `Some(None)` after a double-click (back to fit-to-tracks).
+fn arrange_divider(ui: &mut egui::Ui, current: f32, min: f32, max: f32) -> Option<Option<f32>> {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 9.0), egui::Sense::click_and_drag());
+    let response = response.on_hover_text("Drag to resize · double-click to fit the tracks");
+    let active = response.hovered() || response.dragged();
+    if active {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+    }
+    let color = if active { theme::role::ACCENT } else { theme::palette::BORDER };
+    ui.painter().hline(rect.x_range(), rect.center().y, egui::Stroke::new(if active { 2.0 } else { 1.0 }, color));
+    let grip = egui::Rect::from_center_size(rect.center(), egui::vec2(28.0, 3.0));
+    ui.painter().rect_filled(grip, 1.5, if active { theme::role::ACCENT } else { theme::palette::BORDER_STRONG });
+    if response.double_clicked() {
+        Some(None)
+    } else if response.dragged() {
+        Some(Some((current + response.drag_delta().y).clamp(min, max)))
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4403,3 +4442,4 @@ mod tests {
         assert_eq!(undone.tracks[0].volume, 0.8);
     }
 }
+
