@@ -6,6 +6,7 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     process::Command,
+    time::{Duration, Instant},
 };
 
 #[derive(Deserialize, Serialize)]
@@ -27,14 +28,32 @@ enum RenderResult {
     Failed(String),
 }
 
-fn child(mode: &str, input: &Path, output: &Path) -> io::Result<()> {
+/// How long a plug-in bundle may take to be scanned before it counts as hung.
+const SCAN_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn child(mode: &str, input: &Path, output: &Path, timeout: Option<Duration>) -> io::Result<()> {
     let mut command = Command::new(std::env::current_exe()?);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x08000000);
     }
-    let status = command.arg(mode).arg(input).arg(output).status()?;
+    let mut process = command.arg(mode).arg(input).arg(output).spawn()?;
+    let deadline = timeout.map(|timeout| Instant::now() + timeout);
+    let status = loop {
+        if let Some(status) = process.try_wait()? {
+            break status;
+        }
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            let _ = process.kill();
+            let _ = process.wait();
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Plugin worker did not finish in time",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
     if status.success() {
         Ok(())
     } else {
@@ -129,7 +148,7 @@ fn run_render(job: Render) -> Result<ExportSummary, ExportError> {
     let input = dir.path().join("render.json");
     let output = dir.path().join("result.json");
     serde_json::to_writer(fs::File::create(&input)?, &job).map_err(io::Error::other)?;
-    child("--render-wav", &input, &output)?;
+    child("--render-wav", &input, &output, None)?;
     match serde_json::from_reader(fs::File::open(output)?).map_err(io::Error::other)? {
         RenderResult::Finished(summary) => Ok(summary),
         RenderResult::Missing(paths) => Err(ExportError::MissingMedia(paths)),
@@ -140,6 +159,7 @@ fn run_render(job: Render) -> Result<ExportSummary, ExportError> {
 pub fn scan() -> Vec<DiscoveredClapPlugin> {
     // Built-ins are our own code, so they are listed in-process instead of in a scan worker.
     let mut plugins = daw_engine::clap_host::builtin_clap_plugins();
+    let builtin_count = plugins.len();
     let Ok(dir) = tempfile::tempdir() else {
         return plugins;
     };
@@ -157,7 +177,10 @@ pub fn scan() -> Vec<DiscoveredClapPlugin> {
         if failed.get(&path) == Some(&modified) {
             continue;
         }
-        if child("--scan-clap", &path, &output).is_err() {
+        // A plug-in that exits early without writing must not leave the previous
+        // bundle's results behind to be read again.
+        let _ = fs::remove_file(&output);
+        if child("--scan-clap", &path, &output, Some(SCAN_TIMEOUT)).is_err() {
             failed.insert(path, modified);
         } else if let Ok(entries) = fs::File::open(&output).and_then(|f| {
             serde_json::from_reader::<_, Vec<DiscoveredClapPlugin>>(f).map_err(io::Error::other)
@@ -166,6 +189,8 @@ pub fn scan() -> Vec<DiscoveredClapPlugin> {
             plugins.extend(entries);
         }
     }
+    // Built-ins first, then everything found on disk by name (not by folder).
+    plugins[builtin_count..].sort_by_cached_key(|p| (p.name.to_lowercase(), p.id.clone()));
     if let Some(path) = blacklist
         && let Some(dir) = path.parent()
         && fs::create_dir_all(dir).is_ok()

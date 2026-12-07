@@ -1399,7 +1399,9 @@ impl AudioEngine {
         }
     }
 
-    fn retire_clap_garbage(&mut self, item: ClapPluginGarbage) {
+    fn retire_clap_garbage(&mut self, mut item: ClapPluginGarbage) {
+        let ClapPluginGarbage::Node(node) = &mut item;
+        node.stop_processing();
         if let Err(rtrb::PushError::Full(rejected)) = self.clap_garbage_tx.push(item) {
             for slot in &mut self.clap_garbage_overflow {
                 if slot.is_none() {
