@@ -22,6 +22,7 @@ pub struct MixerOutput {
     pub show_inspector: bool,
     /// Track to copy below itself.
     pub duplicate_track_id: Option<u64>,
+    pub track_render_action: Option<crate::track_render::TrackRenderAction>,
     /// Add a return track: `Some(true)` for a delay, `Some(false)` for a reverb.
     pub add_return: Option<bool>,
 }
@@ -318,6 +319,10 @@ impl MixerView {
                                                         ui.close();
                                                     }
                                                     ui.separator();
+                                                    if let Some(action) = crate::track_render::track_render_menu(ui, track, track_count) {
+                                                        out.track_render_action = Some(action);
+                                                        ui.close();
+                                                    }
                                                     if let Some(color) = crate::color_swatches(ui, track.color) {
                                                         track.color = Some(color);
                                                         out.discrete_edited = true;
@@ -385,6 +390,7 @@ impl MixerView {
                                                 ui.add_space(3.0);
 
                                                 // Pan slider (double-click resets to Center).
+                                                let frozen = track.is_frozen();
                                                 let pan_auto = track.pan_automation.is_active();
                                                 let pan_tip = if pan_auto {
                                                     "Pan is automated (Read) — switch the track's Pan lane to Off to control it here"
@@ -397,7 +403,9 @@ impl MixerView {
                                                     "Drag or type: L40, C, R25"
                                                 };
                                                 ui.horizontal(|ui| {
-                                                    let pan_resp = pan_slider(ui, &mut track.pan).on_hover_text(pan_tip);
+                                                    let pan_resp = ui.add_enabled_ui(!frozen, |ui| pan_slider(ui, &mut track.pan))
+                                                        .inner.on_hover_text(pan_tip)
+                                                        .on_disabled_hover_text("Unfreeze the track to edit pan");
                                                     if pan_resp.double_clicked() {
                                                         track.pan = 0.0;
                                                         out.commands.push(Command::SetTrackPan {
@@ -417,7 +425,7 @@ impl MixerView {
                                                     );
                                                     let mut percent = track.pan * 100.0;
                                                     let pan_value = ui
-                                                        .add(pan_drag_value(&mut percent))
+                                                        .add_enabled(!frozen, pan_drag_value(&mut percent))
                                                         .on_hover_text(pan_val_tip);
                                                     if pan_auto {
                                                         ui.painter().rect_stroke(
@@ -447,7 +455,7 @@ impl MixerView {
                                                 ui.horizontal(|ui| {
                                                     ui.spacing_mut().item_spacing.x = 6.0;
                                                     // Returns have no input: keep M / S where they sit on other strips.
-                                                    if track.is_return() {
+                                                    if !track.accepts_clips() {
                                                         ui.add_space(2.0 * btn_w + 6.0);
                                                     } else {
                                                     if ui
@@ -507,7 +515,8 @@ impl MixerView {
                                                     ui.add_space(6.0);
                                                     ui.style_mut().spacing.slider_width = fader_h;
                                                     let mut position = gain_to_fader(track.volume);
-                                                    let mut vol_resp = volume_slider(ui, &mut position, true);
+                                                    let mut vol_resp = ui.add_enabled_ui(!frozen, |ui| volume_slider(ui, &mut position, true))
+                                                        .inner.on_disabled_hover_text("Unfreeze the track to edit volume");
                                                     if vol_auto {
                                                         vol_resp = vol_resp.on_hover_text(
                                                             "Volume is automated (Read) — switch the track's Volume lane to Off to control it here",
@@ -554,7 +563,7 @@ impl MixerView {
                                                     "Drag or type a level in dB (\"-inf\" for silence)"
                                                 };
                                                 let db_value = ui
-                                                    .add(db_drag_value(&mut db))
+                                                    .add_enabled(!frozen, db_drag_value(&mut db))
                                                     .on_hover_text(db_tip);
                                                 if vol_auto {
                                                     ui.painter().rect_stroke(
