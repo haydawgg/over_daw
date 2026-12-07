@@ -79,6 +79,8 @@ pub(crate) struct ExportDialog {
     destination: Option<PathBuf>,
     overwrite: bool,
     state: ExportState,
+    /// Set to stop the render worker (e.g. a plug-in hangs).
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[derive(Default)]
@@ -337,6 +339,10 @@ impl DawApp {
         }
         if let ExportState::Rendering(rx) = &self.files.export.state {
             match rx.try_recv() {
+                Ok(Err(ExportError::Io(err))) if err.kind() == std::io::ErrorKind::Interrupted => {
+                    self.files.export.state = ExportState::Idle;
+                    self.set_status("Export cancelled", false, ui_time);
+                }
                 Ok(result) => {
                     self.files.export.state = ExportState::Finished(result);
                     if let ExportState::Finished(Ok(_)) = self.files.export.state
@@ -893,8 +899,22 @@ impl DawApp {
                 match &export.state {
                     ExportState::Idle => {}
                     ExportState::Rendering(_) => {
-                        ui.spinner();
-                        ui.label("Rendering audio…");
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Rendering audio…");
+                            if ui
+                                .add(
+                                    crate::theme::Button::new("Cancel")
+                                        .small()
+                                        .tooltip("Stop the export; nothing is written"),
+                                )
+                                .clicked()
+                            {
+                                export
+                                    .cancel
+                                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        });
                     }
                     ExportState::Finished(Ok(summary)) => {
                         ui.label(format!("Exported {:.2} s", summary.duration_secs));
@@ -1023,6 +1043,8 @@ impl DawApp {
         let overwrite = self.files.export.overwrite;
         let (tx, rx) = mpsc::channel();
         self.files.export.state = ExportState::Rendering(rx);
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.files.export.cancel = std::sync::Arc::clone(&cancel);
         std::thread::spawn(move || {
             let _ = tx.send(crate::plugin_worker::export(
                 project,
@@ -1031,6 +1053,7 @@ impl DawApp {
                 config,
                 overwrite,
                 allow_missing_media,
+                &cancel,
             ));
             ctx.request_repaint();
         });

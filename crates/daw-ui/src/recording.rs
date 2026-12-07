@@ -875,7 +875,11 @@ fn heard_tick(t: &TelemetrySnapshot, at_ns: u64, tempo: &TempoMap) -> Option<u64
     }
     let rate = f64::from(t.sample_rate.max(1));
     let elapsed_secs = (at_ns as f64 - t.published_at_ns as f64) / 1e9;
-    let heard = t.playhead_sample as f64 + elapsed_secs * rate - f64::from(t.block_frames);
+    // The block being rendered and the plug-in delay compensation both sit between the
+    // playhead and what reaches the speakers.
+    let heard = t.playhead_sample as f64 + elapsed_secs * rate
+        - f64::from(t.block_frames)
+        - f64::from(t.output_latency_frames);
     Some(tempo.sample_to_tick(heard.max(0.0) as u64, t.sample_rate))
 }
 
@@ -920,6 +924,12 @@ mod tests {
         assert_eq!(tick, expected);
         // Events stamped before the publish (common: MIDI arrives mid-frame) still map backwards.
         assert!(heard_tick(&t, 990_000_000, &tempo).unwrap() < tick);
+        // Plug-in latency delays what is heard by the same amount.
+        t.output_latency_frames = 1_000;
+        assert_eq!(
+            heard_tick(&t, 1_250_000_000, &tempo).unwrap(),
+            daw_core::sample_to_tick(96_000 + 12_000 - 480 - 1_000, 120.0, 48_000)
+        );
         t.playing = false;
         assert_eq!(heard_tick(&t, 1_250_000_000, &tempo), None);
     }

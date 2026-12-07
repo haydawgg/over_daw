@@ -1656,7 +1656,9 @@ impl DawApp {
         let mut redo_requested = false;
         let mut save_requested = false;
         let mut octave_delta: i8 = 0;
+        // Not mid-drag: the drag's undo step must not be split around the new track.
         if self.bottom_tab == BottomTab::Mixer
+            && !self.gesture_in_progress
             && self.project.tracks.len() < daw_core::MAX_TRACKS
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::T))
         {
