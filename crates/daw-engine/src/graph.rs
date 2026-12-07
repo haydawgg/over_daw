@@ -381,24 +381,57 @@ impl TrackMixer {
         }
     }
 
-    /// Points every channel at its automation value for `tick` (or back at its fader).
-    fn apply_automation(&mut self, lanes: &[daw_core::TrackAutomation], tick: u64) {
+    /// Points every channel at its automation value (or back at its fader).
+    ///
+    /// `tick_delayed_by(d)` gives the tick of the audio `d` samples behind the playhead.
+    /// Each stage reads its lane at the position of the audio passing through it: an
+    /// instrument at the playhead, an insert behind the plug-ins in front of it, a track
+    /// fader behind its compensated chain, and a return fader behind the whole mix.
+    fn apply_automation(
+        &mut self,
+        lanes: &[daw_core::TrackAutomation],
+        tick_delayed_by: impl Fn(u64) -> u64,
+    ) {
         for slot in &mut self.channels {
             slot.auto_volume = None;
             slot.auto_pan = None;
         }
+        let (track_latency, return_latency) = self.latencies();
         let mut sent_index = 0;
         for lane in lanes {
-            if let Some(slot) = self.find_slot_mut(lane.track_id) {
-                slot.auto_volume =
-                    daw_core::automation_value(&lane.volume, tick).map(sanitize_volume);
-                slot.auto_pan = daw_core::automation_value(&lane.pan, tick).map(sanitize_pan);
+            let is_return = self
+                .find_slot_mut(lane.track_id)
+                .is_some_and(|slot| slot.is_return);
+            let fader_delay = if is_return {
+                track_latency + return_latency
+            } else {
+                track_latency
+            };
+            if !lane.volume.is_empty() || !lane.pan.is_empty() {
+                let tick = tick_delayed_by(fader_delay as u64);
+                if let Some(slot) = self.find_slot_mut(lane.track_id) {
+                    slot.auto_volume =
+                        daw_core::automation_value(&lane.volume, tick).map(sanitize_volume);
+                    slot.auto_pan = daw_core::automation_value(&lane.pan, tick).map(sanitize_pan);
+                }
             }
             for param in &lane.params {
                 let Some(sent) = self.param_sent.get_mut(sent_index) else {
                     return;
                 };
                 sent_index += 1;
+                let stage_delay = match param.slot {
+                    0 => 0,
+                    n => {
+                        // Returns are fed after the tracks' compensation.
+                        let fed_at = if is_return { track_latency } else { 0 };
+                        fed_at
+                            + self
+                                .clap_rack
+                                .effect_input_latency(lane.track_id, usize::from(n - 1))
+                    }
+                };
+                let tick = tick_delayed_by(stage_delay as u64);
                 let Some(value) = param.value_at(tick).filter(|v| v.is_finite()) else {
                     continue;
                 };
@@ -843,10 +876,12 @@ impl AudioEngine {
             engine.mixer.set_routing(track.id, is_return, sends);
         }
         // Start on the automated values so the first block doesn't fade from the faders.
-        let tick = engine.sequencer.playhead_tick();
+        let sequencer = &engine.sequencer;
         engine
             .mixer
-            .apply_automation(engine.sequencer.automation(), tick);
+            .apply_automation(sequencer.automation(), |delay| {
+                sequencer.tick_delayed_by(delay)
+            });
         engine.mixer.snap_all_gains();
 
         engine.publish_telemetry(0.0, 0.0);
@@ -990,16 +1025,11 @@ impl AudioEngine {
         };
         while remaining > 0 {
             let chunk_frames = remaining.min(chunk_limit);
-            let automation_sample = self
-                .sequencer
-                .playhead_sample()
-                .saturating_sub(self.mixer.total_latency() as u64);
-            let tick = self
-                .sequencer
-                .tempo_map()
-                .sample_to_tick(automation_sample, self.sample_rate);
+            let sequencer = &self.sequencer;
             self.mixer
-                .apply_automation(self.sequencer.automation(), tick);
+                .apply_automation(sequencer.automation(), |delay| {
+                    sequencer.tick_delayed_by(delay)
+                });
             self.scratch_left[..chunk_frames].fill(0.0);
             self.scratch_right[..chunk_frames].fill(0.0);
             self.mixer.metronome.begin_block(chunk_frames);
@@ -1726,6 +1756,84 @@ mod tests {
     #[cfg(debug_assertions)]
     #[global_allocator]
     static A: AllocDisabler = AllocDisabler;
+
+    #[test]
+    fn automation_is_read_at_the_latency_of_each_stage() {
+        use crate::clap_host::LoadedClapPlugin;
+        use daw_core::{AutomationPoint, ParamAutomation, TrackAutomation};
+        use std::cell::RefCell;
+
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let ret = project.add_return_track("Return").unwrap();
+        let entry = crate::clap_host::tests::load_latency_entry();
+        let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+        let mut loaded = Vec::new();
+        for (track_id, role) in [
+            (track, ClapPluginRole::Effect(0)),
+            (track, ClapPluginRole::Effect(1)),
+            (ret, ClapPluginRole::Effect(0)),
+        ] {
+            let (plugin, node) = LoadedClapPlugin::load_from_entry(
+                &entry,
+                "/virtual/latency.clap",
+                "org.overdaw.test.latency",
+                "Test Delay",
+                role,
+                48_000,
+                MAX_BLOCK_FRAMES,
+                None,
+            )
+            .unwrap();
+            loaded.push(plugin);
+            channels
+                .clap_cmd_tx
+                .push(ClapTrackCommand::SetNode {
+                    track_id,
+                    role,
+                    node: Some(node),
+                })
+                .unwrap();
+        }
+        let mut output = vec![0.0; 256];
+        engine.render_interleaved_f32(&mut output, 2);
+
+        let point = vec![AutomationPoint {
+            tick: 0,
+            value: 0.5,
+            curve: 0.0,
+        }];
+        let param = |slot| ParamAutomation {
+            slot,
+            param_id: 0,
+            points: point.clone(),
+            ..Default::default()
+        };
+        let lanes = [
+            TrackAutomation {
+                track_id: track,
+                volume: point.clone(),
+                pan: Vec::new(),
+                params: vec![param(1), param(2)],
+            },
+            TrackAutomation {
+                track_id: ret,
+                volume: point.clone(),
+                pan: Vec::new(),
+                params: vec![param(1)],
+            },
+        ];
+        let delays = RefCell::new(Vec::new());
+        engine.mixer.apply_automation(&lanes, |delay| {
+            delays.borrow_mut().push(delay);
+            0
+        });
+        // Track: fader behind both inserts (74), insert 1 at 0, insert 2 behind insert 1.
+        // Return: fader behind the tracks and its own insert (74 + 37), insert at 74.
+        assert_eq!(*delays.borrow(), vec![74, 0, 37, 111, 74]);
+        drop(engine);
+        drop(loaded);
+    }
 
     #[test]
     fn tempo_map_swap_retires_the_old_map_and_updates_telemetry_and_automation() {

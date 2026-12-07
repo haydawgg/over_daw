@@ -1616,7 +1616,9 @@ impl DawApp {
         self.transport
             .sync_from_telemetry(&snap, &mut self.project.transport);
         let newly_capped = snap.latency_capped
-            && !self.latest_telemetry.is_some_and(|previous| previous.latency_capped);
+            && !self
+                .latest_telemetry
+                .is_some_and(|previous| previous.latency_capped);
         self.latest_telemetry = Some(snap);
         if newly_capped {
             self.set_status(
