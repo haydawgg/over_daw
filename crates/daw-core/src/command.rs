@@ -423,6 +423,8 @@ pub struct TelemetrySnapshot {
     /// Plug-in delay compensation applied to the whole mix: what is heard lags the
     /// playhead by this many frames.
     pub output_latency_frames: u32,
+    /// A plug-in chain is longer than the mixer compensates for, so it plays early.
+    pub latency_capped: bool,
     /// Highest audio-callback load since the previous UI read: render time divided by the
     /// time the buffer lasts (`1.0` means the engine only just kept up).
     pub dsp_load: f32,
@@ -488,6 +490,7 @@ pub struct SharedTelemetry {
     published_at_ns: AtomicU64,
     block_frames: AtomicU32,
     output_latency_frames: AtomicU32,
+    latency_capped: AtomicBool,
     dsp_load_bits: AtomicU32,
     overruns: AtomicU64,
 }
@@ -521,6 +524,7 @@ impl SharedTelemetry {
             published_at_ns: AtomicU64::new(0),
             block_frames: AtomicU32::new(0),
             output_latency_frames: AtomicU32::new(0),
+            latency_capped: AtomicBool::new(false),
             dsp_load_bits: AtomicU32::new(0),
             overruns: AtomicU64::new(0),
         }
@@ -597,8 +601,9 @@ impl SharedTelemetry {
 
     /// Publishes the mix's plug-in delay compensation (see
     /// [`TelemetrySnapshot::output_latency_frames`]).
-    pub fn publish_output_latency(&self, frames: u32) {
+    pub fn publish_output_latency(&self, frames: u32, capped: bool) {
         self.output_latency_frames.store(frames, Ordering::Relaxed);
+        self.latency_capped.store(capped, Ordering::Relaxed);
     }
 
     /// Publishes timing details used for count-in display and timestamped MIDI recording.
@@ -663,6 +668,7 @@ impl SharedTelemetry {
                 published_at_ns: self.published_at_ns.load(Ordering::Relaxed),
                 block_frames: self.block_frames.load(Ordering::Relaxed),
                 output_latency_frames: self.output_latency_frames.load(Ordering::Relaxed),
+                latency_capped: self.latency_capped.load(Ordering::Relaxed),
                 dsp_load,
                 overruns: self.overruns.load(Ordering::Relaxed),
             };
