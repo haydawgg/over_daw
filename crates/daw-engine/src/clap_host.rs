@@ -2242,8 +2242,8 @@ pub(crate) mod tests {
     struct TestGainEffectPlugin<const DELAY: usize = 0>;
     struct TestGainEffectMainThread<const DELAY: usize>;
     struct TestGainEffectProcessor<const DELAY: usize> {
-        left: [f32; DELAY],
-        right: [f32; DELAY],
+        left: Box<[f32]>,
+        right: Box<[f32]>,
         cursor: usize,
     }
 
@@ -2324,8 +2324,8 @@ pub(crate) mod tests {
             _audio_config: PluginAudioConfiguration,
         ) -> Result<Self, PluginError> {
             Ok(Self {
-                left: [0.0; DELAY],
-                right: [0.0; DELAY],
+                left: vec![0.0; DELAY].into_boxed_slice(),
+                right: vec![0.0; DELAY].into_boxed_slice(),
                 cursor: 0,
             })
         }
@@ -2383,6 +2383,14 @@ pub(crate) mod tests {
     static EFFECT_ENTRY: EntryDescriptor = clack_entry!(SinglePluginEntry<TestGainEffectPlugin>);
     static LATENCY_ENTRY: EntryDescriptor =
         clack_entry!(SinglePluginEntry<TestGainEffectPlugin<37>>);
+
+    static LONG_LATENCY_ENTRY: EntryDescriptor =
+        clack_entry!(SinglePluginEntry<TestGainEffectPlugin<60_000>>);
+
+    pub(crate) fn load_long_latency_entry() -> PluginEntry {
+        unsafe { PluginEntry::load_from_raw(&LONG_LATENCY_ENTRY, c"/virtual/long-latency.clap") }
+            .unwrap()
+    }
 
     pub(crate) fn load_latency_entry() -> PluginEntry {
         unsafe { PluginEntry::load_from_raw(&LATENCY_ENTRY, c"/virtual/latency.clap") }.unwrap()

@@ -87,6 +87,8 @@ impl DawApp {
         // empty "add" slot while there is room. Removing or reordering is applied after the
         // loop so plug-in states can be saved first (their slot indices change).
         let effect_count = track.clap_effects.len();
+        // Which plug-in sits in each automation slot before this frame's edits.
+        let slots_before = slot_plugin_ids(track);
         let mut effect_slots: Vec<Option<ClapPluginConfig>> =
             track.clap_effects.drain(..).map(Some).collect();
         if effect_slots.len() < daw_core::MAX_TRACK_EFFECTS {
@@ -281,7 +283,7 @@ impl DawApp {
 
         // Put the edited slots back on the track, then apply any remove / reorder.
         if let Some(track) = self.project.track_mut(track_id) {
-            let before = slot_plugin_ids(track);
+            let before = slots_before;
             track.clap_instrument = instrument_slot;
             track.clap_effects = effect_slots.into_iter().flatten().collect();
             // A lane automates one plug-in's parameter: drop it when that plug-in is swapped out.
@@ -644,5 +646,42 @@ fn plugin_slot_mut(
     match role {
         ClapPluginRole::Instrument => track.clap_instrument.as_mut(),
         ClapPluginRole::Effect(index) => track.clap_effects.get_mut(usize::from(index)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drawing_the_rack_keeps_plugin_automation_lanes() {
+        let mut app = DawApp::new();
+        app.project = daw_core::Project::demo_4bar();
+        let track_id = app.project.tracks[0].id;
+        app.selected_track_id = Some(track_id);
+        let track = app.project.track_mut(track_id).unwrap();
+        track.clap_instrument = Some(ClapPluginConfig {
+            bundle_path: "/nowhere/test.clap".to_owned(),
+            plugin_id: "test.instrument".to_owned(),
+            ..Default::default()
+        });
+        track.param_automation.push(daw_core::ParamLane {
+            slot: 0,
+            param_id: 7,
+            name: "Cutoff".to_owned(),
+            max: 1.0,
+            ..Default::default()
+        });
+
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                app.draw_clap_rack_section(ui, 0.0);
+            });
+            output.textures_delta.clear();
+        }
+        let track = app.project.track(track_id).unwrap();
+        assert_eq!(track.param_automation.len(), 1, "lane survives a redraw");
+        assert!(track.clap_instrument.is_some());
     }
 }
