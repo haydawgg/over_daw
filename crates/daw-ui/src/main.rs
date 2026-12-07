@@ -91,6 +91,9 @@ enum BottomTab {
 struct MountedClapRecord {
     instance_id: u64,
     config: ClapPluginConfig,
+    /// The plug-in's state right after loading, restored when undo returns to a config
+    /// with no saved state (instead of reloading the bundle from disk).
+    initial_state: Option<std::sync::Arc<[u8]>>,
 }
 
 type ClapSlot = (u64, ClapPluginRole);
@@ -1340,13 +1343,27 @@ impl DawApp {
         });
 
         let mut first_err: Option<String> = None;
+        let mut state_loaded = false;
         for ((track_id, role), cfg) in desired {
             let key = (track_id, role);
             if let Some(rec) = self.mounted_claps.get_mut(&key)
                 && rec.config.bundle_path == cfg.bundle_path
                 && rec.config.plugin_id == cfg.plugin_id
-                && (rec.config.state_blob == cfg.state_blob || (!cfg.state_blob.is_empty() &&
-                    self.clap_instances.get_mut(&rec.instance_id).is_some_and(|instance| instance.load_state(&cfg.state_blob).is_ok())))
+                && (rec.config.state_blob == cfg.state_blob || {
+                    let target = if cfg.state_blob.is_empty() {
+                        rec.initial_state.clone()
+                    } else {
+                        Some(cfg.state_blob.clone())
+                    };
+                    let loaded = target.is_some_and(|blob| {
+                        self.clap_instances
+                            .get_mut(&rec.instance_id)
+                            .is_some_and(|instance| instance.load_state(&blob).is_ok())
+                    });
+                    // Parameter values changed under the editor; re-read them.
+                    state_loaded |= loaded;
+                    loaded
+                })
             {
                 rec.config.state_blob = cfg.state_blob.clone();
                 if rec.config.bypassed != cfg.bypassed {
@@ -1370,9 +1387,10 @@ impl DawApp {
                 MAX_BLOCK_FRAMES,
                 state_opt,
             ) {
-                Ok((loaded, mut node)) => {
+                Ok((mut loaded, mut node)) => {
                     node.set_bypassed(cfg.bypassed);
                     let instance_id = loaded.instance_id();
+                    let initial_state = loaded.save_state().ok().map(Into::into);
                     send(ClapTrackCommand::SetNode {
                         track_id,
                         role,
@@ -1384,6 +1402,7 @@ impl DawApp {
                         MountedClapRecord {
                             instance_id,
                             config: cfg.clone(),
+                            initial_state,
                         },
                     );
                 }
@@ -1401,6 +1420,9 @@ impl DawApp {
             }
         }
 
+        if state_loaded {
+            self.clap_param_cache = None;
+        }
         if let Some(err) = first_err {
             self.clap_error = Some(err.clone());
             if let Some(t) = ui_time {

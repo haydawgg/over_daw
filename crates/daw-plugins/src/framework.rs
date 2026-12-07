@@ -448,22 +448,22 @@ impl<'a, K: Kernel> PluginAudioProcessor<'a, SharedParams, BuiltinMainThread<'a,
         let frames = channels
             .as_ref()
             .map_or(0, |channels| channels.frames_count() as usize);
-        let (left, right): (&mut [f32], &mut [f32]) = match channels {
+        let (left, right, mono): (&mut [f32], &mut [f32], bool) = match channels {
             Some(mut channels) => {
                 let left = channel_output(channels.channel_pair(0), K::INFO.instrument);
                 let right = channel_output(channels.channel_pair(1), K::INFO.instrument);
                 match (left, right) {
-                    (Some(left), Some(right)) => (left, right),
+                    (Some(left), Some(right)) => (left, right, false),
                     (Some(mono), None) | (None, Some(mono)) => {
                         let len = frames.min(self.scratch.len()).min(mono.len());
                         let scratch = &mut self.scratch[..len];
                         scratch.copy_from_slice(&mono[..len]);
-                        (mono, scratch)
+                        (mono, scratch, true)
                     }
-                    (None, None) => (Default::default(), Default::default()),
+                    (None, None) => (Default::default(), Default::default(), false),
                 }
             }
-            None => (Default::default(), Default::default()),
+            None => (Default::default(), Default::default(), false),
         };
         let frames = frames.min(left.len()).min(right.len());
 
@@ -486,6 +486,12 @@ impl<'a, K: Kernel> PluginAudioProcessor<'a, SharedParams, BuiltinMainThread<'a,
                 &mut left[cursor..frames],
                 &mut right[cursor..frames],
             );
+        }
+        if mono {
+            // A mono port hears both sides (ping-pong echoes, panned drums), not just the left.
+            for (l, r) in left[..frames].iter_mut().zip(&right[..frames]) {
+                *l = 0.5 * (*l + *r);
+            }
         }
         Ok(ProcessStatus::Continue)
     }

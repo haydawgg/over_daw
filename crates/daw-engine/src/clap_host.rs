@@ -217,11 +217,47 @@ pub fn clap_bundle_paths(search_paths: &[PathBuf]) -> Vec<PathBuf> {
         collect_clap_bundles(root, 0, &mut visited_files, &mut bundle_paths);
     }
 
-    let roots: Vec<_> = search_paths.iter().filter_map(|p| p.canonicalize().ok()).collect();
-    let mut bundles: Vec<_> = bundle_paths.into_iter().filter_map(|p| p.canonicalize().ok()).filter(|p| roots.iter().any(|root| p.starts_with(root))).collect();
+    let mut bundles: Vec<_> = bundle_paths
+        .into_iter()
+        .filter_map(|p| lexically_normalized(&p))
+        .filter(|p| is_inside_search_paths(p, search_paths))
+        .collect();
     bundles.sort();
-    bundles.dedup();
+    // Two links to one bundle are one plug-in.
+    let mut seen = HashSet::new();
+    bundles.retain(|p| seen.insert(p.canonicalize().unwrap_or_else(|_| p.clone())));
     bundles
+}
+
+/// Absolute form of `path` with `.` and `..` resolved by name, keeping symlinks as they are.
+fn lexically_normalized(path: &Path) -> Option<PathBuf> {
+    let absolute = std::path::absolute(path).ok()?;
+    let mut normalized = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !normalized.pop() {
+                    return None;
+                }
+            }
+            other => normalized.push(other),
+        }
+    }
+    Some(normalized)
+}
+
+/// Whether `path` (already normalized) sits in one of `roots`. A bundle placed in a CLAP
+/// folder as a symlink (Nix, Stow, Homebrew) counts by where the link is, and a bundle
+/// reached through a symlinked folder counts by where it really is.
+fn is_inside_search_paths(path: &Path, roots: &[PathBuf]) -> bool {
+    let canonical = path.canonicalize().ok();
+    roots.iter().any(|root| {
+        lexically_normalized(root).is_some_and(|root| path.starts_with(root))
+            || canonical.as_ref().is_some_and(|canonical| {
+                root.canonicalize().is_ok_and(|root| canonical.starts_with(root))
+            })
+    })
 }
 
 /// Pseudo bundle path under which OverDAW's built-in plugins are saved in projects.
@@ -685,10 +721,11 @@ impl LoadedClapPlugin {
             );
         }
         // SAFETY: Loading external `.clap` bundles invokes OS dynamic library entrypoints per CLAP spec.
-        let path = path.canonicalize().map_err(|e| ClapHostError::EntryLoad(e.to_string()))?;
+        let path = lexically_normalized(path)
+            .filter(|path| path.exists())
+            .ok_or_else(|| ClapHostError::EntryLoad(format!("{} not found", path.display())))?;
         let trusted = path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("clap"))
-            && default_clap_search_paths().iter().filter_map(|root| root.canonicalize().ok())
-                .any(|root| path.starts_with(root));
+            && is_inside_search_paths(&path, &default_clap_search_paths());
         if !trusted {
             return Err(ClapHostError::InvalidInput("Install the plugin in a configured CLAP directory before loading this project".into()));
         }
@@ -1059,7 +1096,11 @@ pub struct ClapAudioNode {
     supports_clap_notes: bool,
     supports_midi_notes: bool,
     max_frames: usize,
-    processor: StartedPluginAudioProcessor<OverDawClapHost>,
+    /// Started lazily on the audio thread (CLAP's `start_processing` is an audio-thread call)
+    /// and stopped there again before the node is handed back for deactivation.
+    processor: PluginAudioProcessor<OverDawClapHost>,
+    /// `start_processing` failed; the node outputs silence (or passes audio through).
+    start_failed: bool,
     input_ports: AudioPorts,
     output_ports: AudioPorts,
     in_bufs: Vec<Vec<Vec<f32>>>,
@@ -1119,9 +1160,7 @@ impl ClapAudioNode {
                 .store(false, Ordering::Release);
         });
 
-        let processor = stopped
-            .start_processing()
-            .map_err(|err| ClapHostError::StartProcessingFailed(err.to_string()))?;
+        let processor = PluginAudioProcessor::Stopped(stopped);
 
         let allocate = |ports: &[usize]| {
             ports.iter().map(|&count| vec![vec![0.0; max_frames]; count]).collect()
@@ -1147,6 +1186,7 @@ impl ClapAudioNode {
             supports_midi_notes: midi_notes,
             max_frames,
             processor,
+            start_failed: false,
             input_ports,
             output_ports,
             in_bufs,
@@ -1421,7 +1461,15 @@ impl ClapAudioNode {
             let mut output_audio = self.output_ports.with_output_buffers(self.out_bufs.iter_mut().map(|port|
                 AudioPortBuffer { latency: 0, channels: AudioPortBufferType::f32_output_only(
                     port.iter_mut().map(|b| &mut b[..frames])) }));
-            self.processor
+            !self.start_failed
+                && match self.processor.ensure_processing_started() {
+                    Ok(processor) => Some(processor),
+                    Err(_) => {
+                        self.start_failed = true;
+                        None
+                    }
+                }
+                .and_then(|processor| processor
                 .process(
                     &input_audio,
                     &mut output_audio,
@@ -1430,7 +1478,8 @@ impl ClapAudioNode {
                     Some(self.steady_time),
                     transport,
                 )
-                .is_ok()
+                .ok())
+                .is_some()
         };
 
         self.acknowledge_params();
@@ -1462,11 +1511,20 @@ impl ClapAudioNode {
         }
     }
 
-    /// Stops audio processing and converts back to [`StoppedPluginAudioProcessor`] so the
-    /// main thread can pass it to [`PluginInstance::deactivate`].
+    /// Stops audio processing. Call on the audio thread before retiring the node.
+    pub fn stop_processing(&mut self) {
+        let _ = self.processor.stop_processing();
+    }
+
+    /// Converts back to a [`StoppedPluginAudioProcessor`] so the main thread can pass it to
+    /// [`PluginInstance::deactivate`]. The audio thread normally stopped it already; a node
+    /// that never reached it (engine torn down first) is stopped here as a fallback.
     #[must_use]
     pub fn into_stopped(self) -> StoppedPluginAudioProcessor<OverDawClapHost> {
-        self.processor.stop_processing()
+        match self.processor {
+            PluginAudioProcessor::Started(started) => started.stop_processing(),
+            PluginAudioProcessor::Stopped(stopped) => stopped,
+        }
     }
 }
 
@@ -2419,6 +2477,30 @@ pub(crate) mod tests {
 
         let missing = [PathBuf::from("nonexistent_clap_folder_xyz_12345")];
         assert!(scan_clap_plugins_in(&missing).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scanner_accepts_bundles_symlinked_into_a_search_folder() {
+        let base = std::env::temp_dir().join(format!("overdaw_symlink_{}", std::process::id()));
+        let root = base.join("clap");
+        let store = base.join("store");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&store).unwrap();
+        fs::write(store.join("Real.clap"), b"not a real library").unwrap();
+        std::os::unix::fs::symlink(store.join("Real.clap"), root.join("Linked.clap")).unwrap();
+        // A `..` path out of the root is still outside it.
+        let escaping = root.join("..").join("store").join("Real.clap");
+
+        let found = clap_bundle_paths(std::slice::from_ref(&root));
+        let inside = is_inside_search_paths(
+            &lexically_normalized(&escaping).unwrap(),
+            std::slice::from_ref(&root),
+        );
+        fs::remove_dir_all(&base).unwrap();
+        assert_eq!(found.len(), 1);
+        assert!(found[0].ends_with("Linked.clap"), "{found:?}");
+        assert!(!inside);
     }
 
     #[cfg(not(target_os = "macos"))]
