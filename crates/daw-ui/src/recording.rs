@@ -437,23 +437,15 @@ impl DawApp {
         match daw_engine::AudioInput::start(host_id, self.input_device.as_deref()) {
             Ok(mut input) => {
                 let output_rate = self.audio_host.as_ref().map(|host| host.sample_rate);
-                if let Some(feed) = input.take_monitor_feed() {
-                    if output_rate == Some(input.sample_rate) {
-                        if let Some(ch) = &mut self.channels {
-                            ch.clap_cmd_tx.send(ClapTrackCommand::SetMonitor {
-                                feed: Some(Box::new(feed)),
-                            });
-                        }
-                    } else if self.monitor_audio {
-                        self.set_status(
-                            format!(
-                                "Can't monitor: the input runs at {} Hz and the output at {} Hz",
-                                input.sample_rate,
-                                output_rate.unwrap_or(0)
-                            ),
-                            true,
-                            ui_time,
-                        );
+                if let Some(mut feed) = input.take_monitor_feed()
+                    && let Some(output_rate) = output_rate
+                {
+                    // The feed resamples, so the input may run at a different rate.
+                    feed.set_output_rate(output_rate);
+                    if let Some(ch) = &mut self.channels {
+                        ch.clap_cmd_tx.send(ClapTrackCommand::SetMonitor {
+                            feed: Some(Box::new(feed)),
+                        });
                     }
                 }
                 self.monitor_sent_track = u64::MAX;
