@@ -608,7 +608,15 @@ impl DawApp {
         }
         let Some(picker) = &mut self.files.active_picker else { return };
         let waker = std::task::Waker::from(std::sync::Arc::new(PickerWake(ctx.clone())));
-        let std::task::Poll::Ready(picked) = picker.future.as_mut().poll(&mut std::task::Context::from_waker(&waker)) else { return };
+        let std::task::Poll::Ready(picked) = picker
+            .future
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(&waker))
+        else {
+            // Some dialog backends never wake the task; keep polling at a low rate as a fallback.
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            return;
+        };
         let request = self.files.active_picker.take().unwrap().request;
         let Some(mut path) = picked.map(|handle| handle.path().to_owned()) else { return };
         let save_name = matches!(request, FilePicker::SaveProject { .. } | FilePicker::ExportMidi | FilePicker::ExportWav);

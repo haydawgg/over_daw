@@ -853,13 +853,14 @@ impl MixerView {
     }
 }
 
-/// Volume controls accept both dragging and a double click to reset to unity.
+/// Pan controls accept both dragging and a double click to re-center.
 pub(crate) fn pan_slider(ui: &mut egui::Ui, pan: &mut f32) -> egui::Response {
     let response = ui.add(egui::Slider::new(pan, -1.0..=1.0).show_value(false));
     let clicks = response.interact(egui::Sense::click());
     response.union(clicks)
 }
 
+/// Volume controls accept both dragging and a double click to reset to unity.
 pub(crate) fn volume_slider(
     ui: &mut egui::Ui,
     position: &mut f32,

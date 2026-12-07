@@ -1470,6 +1470,94 @@ fn repair_unique_id(id: &mut u64, seen_ids: &mut HashSet<u64>, next_fresh: &mut 
 mod tests {
     use super::*;
 
+    fn trim_fixture() -> Clip {
+        let note = |id, pitch, start_tick, duration_ticks| MidiNote {
+            id,
+            pitch,
+            velocity: 100,
+            start_tick,
+            duration_ticks,
+        };
+        Clip {
+            id: 1,
+            name: "Trim".to_owned(),
+            start_tick: 1_920,
+            length_ticks: 3_840,
+            notes: vec![note(10, 60, 0, 1_920), note(11, 64, 1_920, 960)],
+            trimmed_notes: Vec::new(),
+            offset_ticks: 0,
+        }
+    }
+
+    fn sounding(clip: &Clip) -> Vec<(u8, u64, u64)> {
+        let mut notes: Vec<_> = clip
+            .notes
+            .iter()
+            .map(|n| (n.pitch, clip.start_tick + n.start_tick, n.duration_ticks))
+            .collect();
+        notes.sort_unstable();
+        notes
+    }
+
+    #[test]
+    fn midi_left_trim_is_non_destructive_and_reversible() {
+        let original = trim_fixture();
+        let mut clip = original.clone();
+
+        // Trim into the first note: it is cut at the new start, later notes keep song time.
+        clip.trim_left(2_880);
+        assert_eq!((clip.start_tick, clip.length_ticks, clip.offset_ticks), (2_880, 2_880, 960));
+        assert_eq!(sounding(&clip), vec![(60, 2_880, 960), (64, 3_840, 960)]);
+        assert_eq!(clip.trimmed_notes.len(), 1);
+
+        // Past the first note entirely.
+        clip.trim_left(4_320);
+        assert_eq!(sounding(&clip), vec![(64, 4_320, 480)]);
+
+        // Dragging back to the original start restores every note exactly.
+        clip.trim_left(1_920);
+        assert_eq!((clip.start_tick, clip.length_ticks, clip.offset_ticks), (1_920, 3_840, 0));
+        assert_eq!(sounding(&clip), sounding(&original));
+        assert!(clip.trimmed_notes.is_empty());
+        let mut ids: Vec<_> = clip.notes.iter().map(|n| n.id).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![10, 11]);
+    }
+
+    #[test]
+    fn midi_left_trim_extends_with_leading_silence() {
+        let original = trim_fixture();
+        let mut clip = original.clone();
+        clip.trim_left(960);
+        assert_eq!((clip.start_tick, clip.length_ticks, clip.offset_ticks), (960, 4_800, 0));
+        assert_eq!(sounding(&clip), sounding(&original));
+
+        // Trimming in after extending still splits relative to song time.
+        clip.trim_left(2_400);
+        assert_eq!(sounding(&clip), vec![(60, 2_400, 1_440), (64, 3_840, 960)]);
+        clip.trim_left(1_920);
+        assert_eq!(sounding(&clip), sounding(&original));
+    }
+
+    #[test]
+    fn sanitize_keeps_trimmed_note_halves_linked() {
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let mut clip = trim_fixture();
+        clip.trim_left(2_880);
+        // Collide every ID with the existing track to force repair.
+        clip.id = track;
+        for note in clip.notes.iter_mut().chain(&mut clip.trimmed_notes) {
+            note.id = if note.id == 10 { track } else { note.id };
+        }
+        project.tracks[0].clips = vec![clip];
+        let project = project.sanitized();
+        let clip = &project.tracks[0].clips[0];
+        let visible = clip.notes.iter().find(|n| n.pitch == 60).unwrap();
+        assert_ne!(visible.id, track);
+        assert_eq!(clip.trimmed_notes[0].id, visible.id);
+    }
+
     #[test]
     fn automation_interpolates_with_curves_and_compiles_only_read_lanes() {
         let point = |tick, value, curve| AutomationPoint { tick, value, curve };

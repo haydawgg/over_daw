@@ -64,6 +64,10 @@ pub struct StereoSvfFilter {
     ic2_l: f64,
     ic1_r: f64,
     ic2_r: f64,
+    /// Cutoff/resonance the cached `coefs` were computed for (`NAN` forces a recompute).
+    coef_cutoff: f64,
+    coef_res: f64,
+    coefs: (f64, f64, f64),
 }
 
 impl StereoSvfFilter {
@@ -83,6 +87,9 @@ impl StereoSvfFilter {
             ic2_l: 0.0,
             ic1_r: 0.0,
             ic2_r: 0.0,
+            coef_cutoff: f64::NAN,
+            coef_res: f64::NAN,
+            coefs: (1.0, 0.0, 0.0),
         }
     }
 
@@ -105,6 +112,7 @@ impl StereoSvfFilter {
         let sr = sample_rate.max(1);
         self.sample_rate = sr;
         self.smooth_coeff = compute_smooth_coeff(0.01, sr);
+        self.coef_cutoff = f64::NAN;
         self.reset();
     }
 
@@ -146,13 +154,21 @@ impl StereoSvfFilter {
             let cutoff = f64::from(self.current_cutoff).clamp(20.0, max_cutoff);
             let res = f64::from(self.current_resonance).clamp(0.0, 0.95);
 
-            // Cytomic trapezoidal ZDF SVF coefficients.
-            let g = (PI * cutoff / sr).tan();
-            let q = 0.707 + res * 9.3;
-            let k = 1.0 / q;
-            let a1 = 1.0 / (1.0 + g * (g + k));
-            let a2 = g * a1;
-            let a3 = g * a2;
+            // Cytomic trapezoidal ZDF SVF coefficients. The `tan` and divisions only run while
+            // the smoothed parameters are still moving; steady settings reuse the cached set.
+            if !((cutoff - self.coef_cutoff).abs() <= cutoff * 1e-6
+                && (res - self.coef_res).abs() <= 1e-6)
+            {
+                let g = (PI * cutoff / sr).tan();
+                let q = 0.707 + res * 9.3;
+                let k = 1.0 / q;
+                let a1 = 1.0 / (1.0 + g * (g + k));
+                let a2 = g * a1;
+                self.coefs = (a1, a2, g * a2);
+                self.coef_cutoff = cutoff;
+                self.coef_res = res;
+            }
+            let (a1, a2, a3) = self.coefs;
 
             let dry_l = sanitize_f32(left[i]);
             let dry_r = sanitize_f32(right[i]);

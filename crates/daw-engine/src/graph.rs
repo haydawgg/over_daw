@@ -826,12 +826,12 @@ impl AudioEngine {
                             if slot.in_use && (slot.track_id == armed_id || value < 64) { slot.synth.set_damper(value >= 64); }
                         }
                     }
-                    self.mixer.clap_rack.queue_live_midi(armed_id, [0xb1, cc, value]);
+                    self.mixer.clap_rack.queue_live_midi(armed_id, [0xB0, cc, value]);
                 }
                 LiveMidiEvent::PitchBend(bend) => {
                     if let Some(slot) = self.mixer.find_slot_mut(armed_id) { slot.synth.set_live_bend(bend); }
                     let raw = (i32::from(bend) + 8192).clamp(0,16383) as u16;
-                    self.mixer.clap_rack.queue_live_midi(armed_id, [0xe1, (raw & 127) as u8, (raw >> 7) as u8]);
+                    self.mixer.clap_rack.queue_live_midi(armed_id, [0xE0, (raw & 127) as u8, (raw >> 7) as u8]);
                 }
                 LiveMidiEvent::AllNotesOff => {
                     for slot in &mut self.mixer.channels { if slot.in_use { slot.synth.set_damper(false); } }
@@ -1738,6 +1738,39 @@ mod tests {
         assert_eq!(snap.track_peaks[1].track_id, t2);
         assert!(snap.track_peaks[1].peak_left > 0.01);
         assert!(snap.track_peak(t2).0 > 0.01);
+    }
+
+    #[test]
+    fn hardware_all_notes_off_releases_only_live_notes() {
+        // Controllers often send CC 123 when the last key is released; that must not cut
+        // sequenced notes that are still sounding.
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        project.tracks[0].clips.clear();
+        let clip = project.add_clip(track, "Drone", 0, 15_360).unwrap();
+        project.add_note(track, clip, 48, 110, 0, 15_360).unwrap();
+
+        let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+        channels.armed_track_id.store(track, Ordering::Relaxed);
+        let _ = channels.cmd_tx.push(Command::SetPlaying(true));
+        let mut buf = vec![0.0_f32; 512 * 2];
+        let _ = channels.midi_tx.push(LiveMidiEvent::NoteOn { pitch: 72, velocity: 120 });
+        for _ in 0..8 {
+            engine.render_interleaved_f32(&mut buf, 2);
+        }
+        let voices_before = engine.active_voice_count();
+        assert!(voices_before >= 2, "expected sequenced + live voices, got {voices_before}");
+
+        assert_no_alloc(|| {
+            let _ = channels.midi_tx.push(LiveMidiEvent::AllNotesOff);
+            // ~1 s: long enough for any released voice to finish its tail.
+            for _ in 0..100 {
+                engine.render_interleaved_f32(&mut buf, 2);
+            }
+        });
+        assert_eq!(engine.active_voice_count(), 1, "only the live voice should stop");
+        let peak = buf.iter().fold(0.0_f32, |p, s| p.max(s.abs()));
+        assert!(peak > 0.01, "sequenced note was cut off (peak {peak})");
     }
 
     #[test]

@@ -1155,7 +1155,7 @@ impl ClapAudioNode {
             );
             self.input_events.push(&ev);
         } else if self.supports_midi_notes {
-            let ev = MidiEvent::new(sample_offset, 0, [if note_id.is_some() { 0x90 } else { 0x91 }, pitch, vel_byte]);
+            let ev = MidiEvent::new(sample_offset, 0, [0x90, pitch, vel_byte]);
             self.input_events.push(&ev);
         }
         if let Some(nid) = note_id
@@ -1196,7 +1196,7 @@ impl ClapAudioNode {
             );
             self.input_events.push(&ev);
         } else if self.supports_midi_notes {
-            let ev = MidiEvent::new(sample_offset, 0, [if note_id.is_some() { 0x80 } else { 0x81 }, pitch, 0]);
+            let ev = MidiEvent::new(sample_offset, 0, [0x80, pitch, 0]);
             self.input_events.push(&ev);
         }
     }
@@ -1229,14 +1229,17 @@ impl ClapAudioNode {
     /// Queues an all-notes choke / MIDI all-notes-off event (allocation-free).
     pub fn queue_all_notes_off(&mut self) {
         self.held_seq_notes.fill(None);
-        self.input_events.clear();
+        // Keep queued parameter changes; only make room when the buffer is saturated, since a
+        // choke must always get through to avoid stuck notes.
+        if (self.input_events.len() as usize) >= CLAP_EVENT_CAPACITY {
+            self.input_events.clear();
+        }
         if self.supports_clap_notes {
             let choke = NoteChokeEvent::new(0, Pckn::match_all());
             self.input_events.push(&choke);
         } else if self.supports_midi_notes {
             let cc = MidiEvent::new(0, 0, [0xB0, 123, 0]);
             self.input_events.push(&cc);
-            self.input_events.push(&MidiEvent::new(0, 0, [0xB1, 123, 0]));
         }
     }
 

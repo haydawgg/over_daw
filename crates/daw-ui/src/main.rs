@@ -2893,7 +2893,11 @@ impl eframe::App for DawApp {
                         }
                     });
                     ui.menu_button("Edit", |ui| {
-                        if item(ui, "Find command…", Some("Ctrl+K".into())) { self.palette.open(); ui.close(); }
+                        let palette_keys = shortcut(ui.ctx(), egui::Key::K);
+                        if item(ui, "Find a Command…", Some(palette_keys)) {
+                            ui.close();
+                            self.palette.open();
+                        }
                         ui.set_min_width(220.0);
                         let ctx = ui.ctx().clone();
                         if ui
@@ -2976,7 +2980,16 @@ impl eframe::App for DawApp {
                             ui.close();
                             self.show_shortcuts = true;
                         }
-                        self.draw_tip_strip(ui);
+                        let palette_keys = shortcut(ui.ctx(), egui::Key::K);
+                        if item(ui, "Find a Command…", Some(palette_keys)) {
+                            ui.close();
+                            self.palette.open();
+                        }
+                        if self.tips_dismissed && item(ui, "Show Tips", None) {
+                            ui.close();
+                            self.tips_dismissed = false;
+                            self.save_settings();
+                        }
                     });
                     if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F1)) {
                         self.show_shortcuts = !self.show_shortcuts;
@@ -3361,7 +3374,7 @@ impl eframe::App for DawApp {
 
         // 4. Central Panel: Top ~32% Arrangement + Bottom ~68% tabbed Piano Roll | Mixer.
         egui::CentralPanel::default().show(ui, |ui| {
-
+            self.draw_tip_strip(ui);
             let previous_tab = self.bottom_tab;
             theme::tabs(
                 ui,
@@ -4225,6 +4238,7 @@ const TIPS: &[&str] = &[
     "Type into any value: 8 ms, 2.5 kHz, -6 dB, or L30 all work.",
     "Turn on Computer Keys to play notes with A W S E D…; Z and X change octave.",
     "Click the position readout to switch between bars and minutes:seconds.",
+    "Press Ctrl+K to search every command by name.",
 ];
 
 const QWERTY_PIANO_KEYS: &[(egui::Key, u8)] = &[
