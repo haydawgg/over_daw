@@ -339,7 +339,6 @@ impl Drop for DawApp {
         if !self.is_dirty { self.clear_recovery(); }
         self.audio_host = None;
         self.drain_clap_garbage();
-        // The monitor feed belongs to the old engine; the input reopens if still needed.
         self.close_live_input();
         self.channels = None;
         self.mounted_claps.clear();
@@ -805,11 +804,14 @@ impl DawApp {
         let Some(track_id) = target_track else {
             return;
         };
-        let audio = if self.record_audio {
-            if self.project.track(track_id).is_some_and(daw_core::Track::is_return) {
-                self.set_status("Return tracks can't record: arm an instrument or audio track", true, ui_time);
-                return;
+        if self.project.track(track_id).is_some_and(daw_core::Track::is_return) {
+            if let Some(track) = self.project.track_mut(track_id) {
+                track.armed = false;
             }
+            self.set_status("Return tracks can't record: select or arm an instrument track", true, ui_time);
+            return;
+        }
+        let audio = if self.record_audio {
             if !self.open_live_input(ui_time) {
                 return;
             }
@@ -1098,7 +1100,15 @@ impl DawApp {
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        let path = recordings_dir(self.current_project_path.as_deref()).join(format!("{} {stamp}.wav", safe.trim()));
+        let dir = recordings_dir(self.current_project_path.as_deref());
+        // Never overwrite an earlier take (two takes can start in the same second).
+        let path = (0..)
+            .map(|n| {
+                let suffix = if n == 0 { String::new() } else { format!("-{n}") };
+                dir.join(format!("{} {stamp}{suffix}.wav", safe.trim()))
+            })
+            .find(|path| !path.exists() && self.audio_cache.get_cached(path).is_none())
+            .unwrap_or_else(|| dir.join(format!("{} {stamp}.wav", safe.trim())));
         if let Err(err) = daw_engine::write_recording_wav(&path, sample_rate, &samples) {
             self.set_status(format!("Could not save the recording to {}: {err}", path.display()), true, ui_time);
             return false;
@@ -1221,6 +1231,9 @@ impl DawApp {
 
         self.audio_host = None;
         self.drain_clap_garbage();
+        // The monitor feed belongs to the old engine; the input reopens (and hands its new
+        // feed to the new engine) next frame if still needed.
+        self.close_live_input();
         self.channels = None;
         self.mounted_claps.clear();
         self.clap_instances.clear();
@@ -1334,11 +1347,16 @@ impl DawApp {
                 self.selected_clip = first_selected_clip(&self.project, Some(copy));
                 self.set_status(format!("Duplicated “{name}”"), false, ui_time);
             }
-            None => self.set_status(
-                format!("Can't duplicate: the project already has {} tracks", daw_core::MAX_TRACKS),
-                true,
-                ui_time,
-            ),
+            None => {
+                let returns_full = self.project.track(id).is_some_and(Track::is_return)
+                    && self.project.return_count() >= daw_core::MAX_RETURNS;
+                let reason = if returns_full {
+                    format!("the project already has {} return tracks", daw_core::MAX_RETURNS)
+                } else {
+                    format!("the project already has {} tracks", daw_core::MAX_TRACKS)
+                };
+                self.set_status(format!("Can't duplicate: {reason}"), true, ui_time);
+            }
         }
     }
 

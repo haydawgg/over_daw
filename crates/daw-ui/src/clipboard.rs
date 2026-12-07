@@ -194,7 +194,14 @@ pub(crate) fn paste_clips(
     let last = project.tracks.len() - 1;
     let mut pasted = Vec::with_capacity(clips.len());
     for entry in clips {
-        let index = (top + entry.track_offset).min(last);
+        // Return tracks take no clips: use the nearest instrument track instead.
+        let wanted = (top + entry.track_offset).min(last);
+        let Some(index) = (0..=last)
+            .filter(|&i| !project.tracks[i].is_return())
+            .min_by_key(|&i| (i.abs_diff(wanted), i < wanted))
+        else {
+            continue;
+        };
         let start = tick.saturating_add(entry.start_offset);
         let selected = match &entry.data {
             CopiedClipData::Midi(source) => {
@@ -261,7 +268,8 @@ pub(crate) fn delete_clips(project: &mut Project, clips: &[ClipRef]) -> usize {
 }
 
 /// Moves a group by `ticks` and `tracks`, keeping its shape. Returns the clips' new
-/// `(track, clip)` refs, or `None` if the move would leave the track list. Moves that
+/// `(track, clip)` refs, or `None` if the move would leave the track list or land on a
+/// return track. Moves that
 /// would start before tick 0 are clamped so the earliest clip lands on 0.
 pub(crate) fn move_clips(
     project: &mut Project,
@@ -274,7 +282,7 @@ pub(crate) fn move_clips(
     let mut plan = Vec::with_capacity(clips.len());
     for &(track, clip) in clips {
         let index = project.tracks.iter().position(|t| t.id == track)? as i64 + tracks;
-        let target = project.tracks.get(usize::try_from(index).ok()?)?.id;
+        let target = project.tracks.get(usize::try_from(index).ok()?).filter(|t| !t.is_return())?.id;
         let (start, _) = clip.bounds(project, track)?;
         plan.push((track, clip, target, (start as i64 + ticks) as u64));
     }
@@ -441,6 +449,26 @@ mod tests {
         assert_eq!(copy.start_tick, 3_840);
         assert_ne!(copy.id, clip);
         assert_ne!(copy.notes[0].id, note);
+    }
+
+    #[test]
+    fn clips_never_land_on_return_tracks() {
+        let mut project = crate::empty_project();
+        let t1 = project.tracks[0].id;
+        let ret = project.add_return_track("Reverb").unwrap();
+        let a = SelectedClip::Midi(project.add_clip(t1, "A", 0, 1_920).unwrap());
+        let Some(ClipboardItem::Clips(copied)) = ClipboardItem::from_clips(&project, &[(t1, a)]) else {
+            panic!("expected clips");
+        };
+        // Pasting with the return selected falls back to the instrument track.
+        let pasted = paste_clips(&mut project, ret, 3_840, &copied);
+        assert_eq!(pasted.len(), 1);
+        assert_eq!(pasted[0].0, t1);
+        assert!(project.track(ret).unwrap().clips.is_empty());
+        // Moving down onto the return is refused, as is a direct move.
+        assert!(move_clips(&mut project, &[(t1, a)], 0, 1).is_none());
+        assert!(!a.move_to(&mut project, t1, ret, 0));
+        assert!(project.track(ret).unwrap().clips.is_empty());
     }
 
     #[test]

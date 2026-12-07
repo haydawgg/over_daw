@@ -113,6 +113,20 @@ pub(crate) struct Recovery {
     writer: Option<std::thread::JoinHandle<std::io::Result<()>>>,
 }
 
+/// Deletes lock files left by sessions whose snapshot is gone (clean exits, discarded or
+/// restored snapshots). A lock another running session still holds is left alone.
+fn remove_orphaned_locks(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for path in entries.filter_map(Result::ok).map(|entry| entry.path()) {
+        let is_lock = path.extension().is_some_and(|ext| ext == "lock")
+            && path.file_name().is_some_and(|name| name.to_string_lossy().starts_with("session-"));
+        if is_lock && !path.with_extension("json").exists() && recovery_lock(&path).is_some() {
+            // The handle above was dropped, releasing the lock, before the delete.
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
 fn recovery_lock(snapshot: &Path) -> Option<std::fs::File> {
     let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).read(true).open(snapshot.with_extension("lock")).ok()?;
     file.try_lock().ok()?;
@@ -123,6 +137,7 @@ impl Recovery {
     pub fn discover() -> Option<Self> {
         let dir = crate::app_settings::data_dir()?.join("Recovery");
         std::fs::create_dir_all(&dir).ok()?;
+        remove_orphaned_locks(&dir);
         let previous = std::fs::read_dir(&dir)
             .ok()
             .into_iter()

@@ -90,8 +90,11 @@ impl DawApp {
                     self.inputs_listed = true;
                 }
                 let mut picked_input = self.input_device.clone();
+                // Switching devices mid-take would splice two streams into one file.
+                let recording_audio = self.record_session.as_ref().is_some_and(|session| session.audio.is_some());
                 ui.horizontal(|ui| {
                     crate::theme::caption_fixed(ui, "Input");
+                    ui.add_enabled_ui(!recording_audio, |ui| {
                     egui::ComboBox::from_id_salt("Input device")
                         .width(260.0)
                         .selected_text(picked_input.as_deref().unwrap_or("System default"))
@@ -101,6 +104,9 @@ impl DawApp {
                                 ui.selectable_value(&mut picked_input, Some(device.name.clone()), &device.name);
                             }
                         });
+                    })
+                    .response
+                    .on_disabled_hover_text("Stop recording to change the input");
                 });
                 if picked_input != self.input_device {
                     self.input_device = picked_input;

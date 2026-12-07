@@ -1827,10 +1827,12 @@ Double-click or press F2 to rename · right-click for track options"
                                             .map_or(0, |(start, _)| start);
                                         let tick_delta = (tick as i64 - old_start as i64)
                                             .max(-(earliest as i64));
+                                        // Return tracks take no clips (they play their sends).
                                         let fits = group.iter().all(|&(t, _)| {
                                             index_of(t).is_some_and(|i| {
-                                                (0..lane_rects.len() as i64)
-                                                    .contains(&(i as i64 + track_delta))
+                                                let to = i as i64 + track_delta;
+                                                (0..lane_rects.len() as i64).contains(&to)
+                                                    && !project.tracks[to as usize].is_return()
                                             })
                                         });
                                         if fits {

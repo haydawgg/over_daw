@@ -1194,13 +1194,25 @@ impl ClapAudioNode {
 
     /// Queues a real-time allocation-free parameter value change for the next `process_block`.
     pub fn queue_param_value(&mut self, param_id: u32, value: f64) {
-        if (self.input_events.len() as usize) >= CLAP_EVENT_CAPACITY {
-            return;
+        if self.push_param_event(param_id, value) {
+            // A user edit: the UI re-saves the plug-in's state into the project.
+            self.param_pending = true;
         }
-        let clap_id = ClapId::new(param_id);
-        self.param_pending = true;
-        let ev = ParamValueEvent::new(0, clap_id, Pckn::match_all(), value);
+    }
+
+    /// Like [`Self::queue_param_value`], for automation playback: the project's saved
+    /// state is left alone, so playing automation doesn't mark the project edited.
+    pub fn queue_automation_value(&mut self, param_id: u32, value: f64) {
+        self.push_param_event(param_id, value);
+    }
+
+    fn push_param_event(&mut self, param_id: u32, value: f64) -> bool {
+        if (self.input_events.len() as usize) >= CLAP_EVENT_CAPACITY {
+            return false;
+        }
+        let ev = ParamValueEvent::new(0, ClapId::new(param_id), Pckn::match_all(), value);
         self.input_events.push(&ev);
+        true
     }
 
     /// Queues a real-time allocation-free note-on event for the next `process_block` call.
@@ -1692,17 +1704,6 @@ impl ClapPluginRack {
         })
     }
 
-    pub(crate) fn max_latency(&self) -> usize {
-        self.slots
-            .iter()
-            .map(|slot| {
-                slot.instrument.as_ref().map_or(0, |node| node.latency())
-                    + slot.effect_latency()
-            })
-            .max()
-            .unwrap_or(0)
-    }
-
     fn ensure_slot_mut(&mut self, track_id: u64) -> Option<&mut ClapTrackSlot> {
         if track_id == 0 {
             return None;
@@ -1783,6 +1784,16 @@ impl ClapPluginRack {
             && let Some(Some(node)) = slot.node_mut(role)
         {
             node.queue_param_value(param_id, value);
+        }
+    }
+
+    /// Queues an automation value on `(track_id, role)` (zero allocation; see
+    /// [`ClapAudioNode::queue_automation_value`]).
+    pub fn queue_automation_value(&mut self, track_id: u64, role: ClapPluginRole, param_id: u32, value: f64) {
+        if let Some(slot) = self.find_slot_mut(track_id)
+            && let Some(Some(node)) = slot.node_mut(role)
+        {
+            node.queue_automation_value(param_id, value);
         }
     }
 

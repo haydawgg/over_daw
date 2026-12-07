@@ -27,7 +27,10 @@ impl SelectedClip {
                 Self::Audio(id) => project.move_audio_clip(source, id, tick),
             };
         }
-        let Some(destination) = project.tracks.iter().position(|track| track.id == target) else {
+        // Return tracks take no clips (they play their sends).
+        let Some(destination) =
+            project.tracks.iter().position(|track| track.id == target && !track.is_return())
+        else {
             return false;
         };
         let Some(origin) = project.track_mut(source) else {
