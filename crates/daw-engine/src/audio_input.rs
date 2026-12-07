@@ -30,12 +30,17 @@ pub struct AudioInput {
 }
 
 impl AudioInput {
-    /// Opens the default input device on `host_id` (the output's backend).
-    pub fn start(host_id: Option<HostId>) -> Result<Self, AudioHostError> {
+    /// Opens `device_name` (or the default input) on `host_id` (the output's backend).
+    pub fn start(host_id: Option<HostId>, device_name: Option<&str>) -> Result<Self, AudioHostError> {
         let host = resolve_host(host_id)?;
-        let device = host
-            .default_input_device()
-            .ok_or(AudioHostError::NoInputDevice)?;
+        let device = match device_name {
+            Some(target) => host
+                .input_devices()
+                .map_err(|e| AudioHostError::DeviceName(e.to_string()))?
+                .find(|dev| dev.description().is_ok_and(|d| d.name() == target))
+                .ok_or_else(|| AudioHostError::DeviceNotFound(target.to_owned()))?,
+            None => host.default_input_device().ok_or(AudioHostError::NoInputDevice)?,
+        };
         let device_name = device
             .description()
             .map(|d| d.name().to_owned())
@@ -262,7 +267,7 @@ mod tests {
     #[test]
     #[ignore = "opens the default audio input device"]
     fn live_input_captures_frames() {
-        let mut input = AudioInput::start(None).expect("an input device");
+        let mut input = AudioInput::start(None, None).expect("an input device");
         std::thread::sleep(std::time::Duration::from_millis(500));
         let mut take = Vec::new();
         input.drain_into(&mut take);

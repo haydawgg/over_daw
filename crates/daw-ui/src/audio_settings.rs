@@ -1,6 +1,6 @@
 use std::sync::atomic::Ordering;
 
-use daw_engine::{list_available_hosts, list_midi_input_ports, list_output_devices};
+use daw_engine::{list_available_hosts, list_input_devices, list_midi_input_ports, list_output_devices};
 use eframe::egui;
 
 use crate::DawApp;
@@ -61,6 +61,7 @@ impl DawApp {
                     if ui.add(crate::theme::Button::new("Refresh").small().tooltip("Look for new audio and MIDI devices")).clicked() {
                         self.available_hosts = list_available_hosts();
                         self.available_devices = list_output_devices(self.selected_host_id).unwrap_or_default();
+                        self.available_inputs = list_input_devices(self.selected_host_id).unwrap_or_default();
                         match list_midi_input_ports() {
                             Ok(ports) => { self.available_midi_ports = ports; self.midi_error = None; }
                             Err(err) => self.midi_error = Some(err.to_string()),
@@ -80,6 +81,67 @@ impl DawApp {
                 if let Some(host) = &self.audio_host {
                     ui.label(format!("{} Hz · {} channels · {}", host.sample_rate, host.channels, host.host_id.name()));
                 }
+
+                ui.separator();
+                ui.label(crate::theme::heading("Audio input"));
+                if !self.inputs_listed {
+                    let host_id = self.audio_host.as_ref().map(|host| host.host_id).or(self.selected_host_id);
+                    self.available_inputs = list_input_devices(host_id).unwrap_or_default();
+                    self.inputs_listed = true;
+                }
+                let mut picked_input = self.input_device.clone();
+                ui.horizontal(|ui| {
+                    crate::theme::caption_fixed(ui, "Input");
+                    egui::ComboBox::from_id_salt("Input device")
+                        .width(260.0)
+                        .selected_text(picked_input.as_deref().unwrap_or("System default"))
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut picked_input, None, "System default");
+                            for device in &self.available_inputs {
+                                ui.selectable_value(&mut picked_input, Some(device.name.clone()), &device.name);
+                            }
+                        });
+                });
+                if picked_input != self.input_device {
+                    self.input_device = picked_input;
+                    if self.input_test.is_some() {
+                        self.input_test = None;
+                        self.start_input_test(ui_time);
+                    }
+                }
+                ui.horizontal(|ui| {
+                    crate::theme::caption_fixed(ui, "Latency");
+                    ui.add(
+                        egui::Slider::new(&mut self.record_offset_ms, -100.0..=200.0)
+                            .suffix(" ms")
+                            .fixed_decimals(0),
+                    )
+                    .on_hover_text(
+                        "Moves recorded audio earlier by this much to cancel the interface's round-trip delay. \
+                         Record the metronome through a mic and raise this until the take lines up with the grid.",
+                    );
+                });
+                ui.horizontal(|ui| {
+                    let testing = self.input_test.is_some();
+                    if ui
+                        .add(
+                            crate::theme::Button::new(if testing { "Stop Test" } else { "Test Input" })
+                                .small()
+                                .toggled(testing, crate::theme::role::ONLINE, crate::theme::OnStyle::Tint)
+                                .tooltip("Open the input and show its level in the status bar"),
+                        )
+                        .clicked()
+                    {
+                        if testing {
+                            self.input_test = None;
+                        } else {
+                            self.start_input_test(ui_time);
+                        }
+                    }
+                    if let Some(input) = &self.input_test {
+                        ui.weak(format!("{} · {} Hz", input.device_name, input.sample_rate));
+                    }
+                });
 
                 ui.separator();
                 ui.label(crate::theme::heading("MIDI input"));
@@ -126,5 +188,19 @@ impl DawApp {
                 });
             });
         self.show_audio_settings = open;
+        if !open {
+            self.input_test = None;
+        } else if self.input_test.is_some() {
+            // Keep the level meter moving.
+            ctx.request_repaint_after(std::time::Duration::from_millis(33));
+        }
+    }
+
+    fn start_input_test(&mut self, ui_time: f64) {
+        let host_id = self.audio_host.as_ref().map(|host| host.host_id).or(self.selected_host_id);
+        match daw_engine::AudioInput::start(host_id, self.input_device.as_deref()) {
+            Ok(input) => self.input_test = Some(input),
+            Err(err) => self.set_status(format!("Can't open the audio input: {err}"), true, ui_time),
+        }
     }
 }

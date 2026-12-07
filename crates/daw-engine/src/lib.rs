@@ -28,7 +28,7 @@ pub use fx::{StereoDelay, StereoReverb, StereoSvfFilter};
 pub use graph::{AudioEngine, EngineChannels, MAX_BLOCK_FRAMES};
 pub use host::{
     AudioHost, AudioHostError, AudioHostInfo, HostId, OutputDeviceInfo, list_available_hosts,
-    list_output_devices,
+    list_input_devices, list_output_devices,
 };
 pub use midi_in::{
     MidiInputError, MidiInputHost, TimedMidiEvent, list_midi_input_ports, parse_midi_bytes,

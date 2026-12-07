@@ -108,6 +108,26 @@ pub fn list_output_devices(
     Ok(out)
 }
 
+/// Enumerates input devices (microphones, interfaces) on the CPAL host.
+pub fn list_input_devices(host_id: Option<HostId>) -> Result<Vec<OutputDeviceInfo>, AudioHostError> {
+    let host = resolve_host(host_id)?;
+    let default_name = host
+        .default_input_device()
+        .and_then(|d| d.description().ok().map(|desc| desc.name().to_owned()));
+    let devices = host
+        .input_devices()
+        .map_err(|e| AudioHostError::DeviceName(e.to_string()))?;
+    let mut out = Vec::new();
+    for device in devices {
+        if let Ok(desc) = device.description() {
+            let name = desc.name().to_owned();
+            let is_default = default_name.as_deref() == Some(name.as_str());
+            out.push(OutputDeviceInfo { name, is_default });
+        }
+    }
+    Ok(out)
+}
+
 /// Owns the running `cpal::Stream`. Dropping [`AudioHost`] stops the stream on the
 /// caller (UI) thread before any remaining engine state is dropped.
 pub struct AudioHost {

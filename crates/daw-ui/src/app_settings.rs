@@ -41,6 +41,10 @@ pub(crate) struct AppSettings {
     pub mixer_tab: bool,
     /// Record button captures the audio input instead of MIDI.
     pub record_audio: bool,
+    /// Audio input device for recording (`None` = system default).
+    pub input_device: Option<String>,
+    /// Shifts recorded audio earlier by this many milliseconds to cancel interface latency.
+    pub record_offset_ms: f32,
 }
 
 impl Default for AppSettings {
@@ -57,6 +61,8 @@ impl Default for AppSettings {
             keyboard_open: false,
             mixer_tab: false,
             record_audio: false,
+            input_device: None,
+            record_offset_ms: 0.0,
         }
     }
 }
@@ -92,6 +98,11 @@ impl AppSettings {
             settings.inspector_width.clamp(240.0, 420.0)
         } else {
             defaults.inspector_width
+        };
+        settings.record_offset_ms = if settings.record_offset_ms.is_finite() {
+            settings.record_offset_ms.clamp(-100.0, 200.0)
+        } else {
+            defaults.record_offset_ms
         };
         settings.recent_projects.dedup();
         settings.recent_projects.truncate(MAX_RECENT_PROJECTS);
@@ -132,6 +143,8 @@ mod tests {
             inspector_width: 360.0,
             keyboard_open: true,
             record_audio: true,
+            input_device: Some("Mic".to_owned()),
+            record_offset_ms: 12.0,
             mixer_tab: true,
         };
         saved.save_to(&path).unwrap();

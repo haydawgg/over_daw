@@ -242,6 +242,15 @@ struct DawApp {
 
     count_in_bars: u8,
     record_audio: bool,
+    input_device: Option<String>,
+    record_offset_ms: f32,
+    /// Open while Audio Settings' "Test input" is on.
+    input_test: Option<daw_engine::AudioInput>,
+    /// Smoothed input peak for the status-bar meter.
+    input_level: f32,
+    available_inputs: Vec<OutputDeviceInfo>,
+    /// Input devices were listed once (the list is fetched lazily; it can be slow).
+    inputs_listed: bool,
     record_session: Option<RecordSession>,
     metronome_enabled: bool,
     metronome_gain: f32,
@@ -286,6 +295,17 @@ struct AudioTake {
     samples: Vec<f32>,
     /// The first drain after the count-in has been trimmed to the recording start.
     started: bool,
+}
+
+/// Cancels interface latency in an interleaved stereo take: a positive offset drops the
+/// late start, a negative one pads silence in front.
+fn apply_record_offset(samples: &mut Vec<f32>, offset_ms: f32, sample_rate: u32) {
+    let offset = (f64::from(offset_ms) * f64::from(sample_rate) / 1000.0).round() as i64;
+    if offset > 0 {
+        samples.drain(..(offset as usize * 2).min(samples.len()));
+    } else if offset < 0 {
+        samples.splice(0..0, std::iter::repeat_n(0.0, offset.unsigned_abs() as usize * 2));
+    }
 }
 
 /// Where new takes are written: beside the saved project, else in the data directory.
@@ -400,6 +420,12 @@ impl DawApp {
             clap_sync_pending: false,
             count_in_bars: settings.count_in_bars,
             record_audio: settings.record_audio,
+            input_device: settings.input_device.clone(),
+            record_offset_ms: settings.record_offset_ms,
+            input_test: None,
+            input_level: 0.0,
+            available_inputs: Vec::new(),
+            inputs_listed: false,
             record_session: None,
             metronome_enabled: settings.metronome_enabled,
             metronome_gain: settings.metronome_gain,
@@ -635,6 +661,8 @@ impl DawApp {
             keyboard_open: self.show_keyboard_panel,
             mixer_tab: self.bottom_tab == BottomTab::Mixer,
             record_audio: self.record_audio,
+            input_device: self.input_device.clone(),
+            record_offset_ms: self.record_offset_ms,
         }
     }
 
@@ -751,7 +779,12 @@ impl DawApp {
                 self.set_status("Return tracks can't record: arm an instrument or audio track", true, ui_time);
                 return;
             }
-            match daw_engine::AudioInput::start(self.audio_host.as_ref().map(|host| host.host_id)) {
+            // The settings test stream would compete for the device.
+            self.input_test = None;
+            match daw_engine::AudioInput::start(
+                self.audio_host.as_ref().map(|host| host.host_id),
+                self.input_device.as_deref(),
+            ) {
                 Ok(input) => Some(AudioTake { input, samples: Vec::new(), started: false }),
                 Err(err) => {
                     self.set_status(format!("Can't record audio: {err}"), true, ui_time);
@@ -898,6 +931,19 @@ impl DawApp {
     fn capture_audio_input(&mut self) {
         let now_tick = self.tick_at_ns(monotonic_ns());
         let bpm = self.project.transport.bpm;
+        let peak = self
+            .record_session
+            .as_ref()
+            .and_then(|session| session.audio.as_ref())
+            .map(|take| take.input.take_peak())
+            .or_else(|| self.input_test.as_ref().map(daw_engine::AudioInput::take_peak));
+        self.input_level = match peak {
+            Some(peak) => peak.max(self.input_level * 0.85),
+            None => 0.0,
+        };
+        if let Some(test) = &mut self.input_test {
+            test.discard();
+        }
         let Some(session) = &mut self.record_session else { return };
         let Some(take) = &mut session.audio else { return };
         match &session.phase {
@@ -923,6 +969,7 @@ impl DawApp {
         let sample_rate = input.sample_rate;
         let dropped = input.dropped_frames();
         drop(input);
+        apply_record_offset(&mut samples, self.record_offset_ms, sample_rate);
         let frames = samples.len() / 2;
         if frames < sample_rate as usize / 20 {
             self.set_status("Recording stopped (no audio captured)", false, ui_time);
@@ -3659,6 +3706,12 @@ impl eframe::App for DawApp {
                                 self.overrun_baseline = self.seen_overruns;
                             }
                         }
+                        let input_active = self.input_test.is_some()
+                            || self.record_session.as_ref().is_some_and(|session| session.audio.is_some());
+                        if input_active {
+                            ui.add_space(10.0);
+                            input_meter(ui, self.input_level);
+                        }
                         if let Some(summary) = self.selection_summary() {
                             ui.add_space(14.0);
                             ui.label(
@@ -4317,6 +4370,23 @@ const TRACK_PALETTE: [(egui::Color32, &str); daw_core::TRACK_COLOR_COUNT as usiz
     (egui::Color32::from_rgb(150, 166, 192), "Steel"),
 ];
 
+/// Status-bar audio input level while recording audio or testing the input.
+fn input_meter(ui: &mut egui::Ui, peak: f32) {
+    use theme::{palette, role};
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(84.0, 16.0), egui::Sense::hover());
+    let db = 20.0 * peak.max(1e-6).log10();
+    response.on_hover_text(format!("Audio input peak {db:.1} dBFS"));
+    let painter = ui.painter();
+    let y = rect.center().y;
+    painter.text(egui::pos2(rect.left(), y), egui::Align2::LEFT_CENTER, "IN", egui::FontId::proportional(10.5), palette::TEXT_FAINT);
+    let bar = egui::Rect::from_min_size(egui::pos2(rect.left() + 18.0, y - 3.0), egui::vec2(62.0, 6.0));
+    painter.rect_filled(bar, 2.0, palette::BG3);
+    // −60..0 dBFS across the bar.
+    let fill = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
+    let color = if peak >= 0.99 { role::DANGER } else if db > -6.0 { role::SOLO } else { role::ONLINE };
+    painter.rect_filled(egui::Rect::from_min_size(bar.min, egui::vec2(bar.width() * fill, bar.height())), 2.0, color);
+}
+
 /// Status-bar audio engine load: a small bar with the percentage, plus an overload count.
 /// Clicking clears the count.
 fn dsp_meter(ui: &mut egui::Ui, load: f32, overloads: u64, flash: bool) -> egui::Response {
@@ -4759,6 +4829,25 @@ fn plugin_slot_mut(track: &mut daw_core::Track, role: ClapPluginRole) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn record_offset_trims_or_pads_whole_stereo_frames() {
+        let take: Vec<f32> = (0..20).map(|i| i as f32).collect();
+        let mut late = take.clone();
+        apply_record_offset(&mut late, 3.0, 1000);
+        assert_eq!(late[..2], [6.0, 7.0], "3 ms at 1 kHz drops 3 frames");
+        let mut early = take.clone();
+        apply_record_offset(&mut early, -2.0, 1000);
+        assert_eq!(early.len(), 24);
+        assert_eq!(early[..5], [0.0, 0.0, 0.0, 0.0, 0.0]);
+        let mut short = take;
+        apply_record_offset(&mut short, 500.0, 1000);
+        assert!(short.is_empty());
+        assert_eq!(
+            recordings_dir(Some(std::path::Path::new("/music/Song.overdaw"))),
+            std::path::PathBuf::from("/music/Song Recordings")
+        );
+    }
 
     #[test]
     fn alt_click_solo_isolates_and_alt_click_mute_clears() {
