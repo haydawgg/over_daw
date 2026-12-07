@@ -4,7 +4,7 @@ use core::fmt;
 use std::path::Path;
 
 use daw_core::file_io::{AtomicFile, paths_refer_to_same_file};
-use daw_core::{Command, MAX_TRACKS, Project, tick_to_sample};
+use daw_core::{Command, MAX_TRACKS, Project};
 
 use crate::audio_file::AudioBufferCache;
 use crate::clap_host::{
@@ -261,16 +261,15 @@ fn render_to_wav(
         return Err(ExportError::DestinationExists);
     }
     let sample_rate = config.sample_rate.clamp(8_000, 192_000);
-    let bpm = render_project.transport.bpm;
-
     let (start_tick, end_tick) = config.range.bounds(render_project);
 
     if end_tick <= start_tick {
         return Err(ExportError::EmptyRange);
     }
 
-    let start_sample = tick_to_sample(start_tick, bpm, sample_rate);
-    let end_sample = tick_to_sample(end_tick, bpm, sample_rate);
+    let tempo_map = render_project.tempo_map();
+    let start_sample = tempo_map.tick_to_sample(start_tick, sample_rate);
+    let end_sample = tempo_map.tick_to_sample(end_tick, sample_rate);
     let song_frames = end_sample.saturating_sub(start_sample);
     if song_frames == 0 {
         return Err(ExportError::EmptyRange);
@@ -556,7 +555,7 @@ fn render_frames_to_wav(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use daw_core::TimeSignature;
+    use daw_core::{TempoPoint, TimeSignature};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_wav_path(tag: &str) -> std::path::PathBuf {
@@ -602,7 +601,7 @@ mod tests {
     }
 
     #[test]
-    fn selected_track_export_matches_neutral_master_dry_solo() {
+    fn selected_track_export_across_a_tempo_change_matches_neutral_master_dry_solo() {
         let dry_path = temp_wav_path("dry_solo");
         let selected_path = temp_wav_path("selected_track");
         let source_path = temp_wav_path("selected_media");
@@ -612,6 +611,10 @@ mod tests {
         crate::audio_input::write_recording_wav(&source_path, sample_rate, &[0.15; 8_000]).unwrap();
 
         let mut project = Project::demo_4bar();
+        project.tempo_points.push(TempoPoint {
+            tick: 480,
+            bpm: 60.0,
+        });
         let track = &mut project.tracks[0];
         let selected_id = track.id;
         track.clips[0].length_ticks = end_tick;
@@ -696,7 +699,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(selected.frames_written, 4_000 + 2_000);
+        assert_eq!(selected.frames_written, 6_000 + 2_000);
         assert!(selected.peak_amplitude > 0.01);
         assert_eq!(selected, dry);
         assert_eq!(
@@ -755,10 +758,20 @@ mod tests {
     }
 
     #[test]
-    fn export_range_matches_the_full_mix_during_a_note_that_started_earlier() {
+    fn export_range_across_tempo_changes_matches_the_full_mix() {
         let full = temp_wav_path("held_note_full");
         let range = temp_wav_path("held_note_range");
         let mut project = Project::demo_4bar();
+        project.tempo_points = vec![
+            TempoPoint {
+                tick: 1_920,
+                bpm: 60.0,
+            },
+            TempoPoint {
+                tick: 5_760,
+                bpm: 120.0,
+            },
+        ];
         project.transport.loop_region.start_tick = 3840;
         project.transport.loop_region.end_tick = 7680;
         let track = &mut project.tracks[0];
@@ -777,8 +790,9 @@ mod tests {
         export_project_to_wav(&project, &full, configuration).unwrap();
         configuration.range = ExportRange::LoopRegion;
         let summary = export_project_to_wav(&project, &range, configuration).unwrap();
-        let start =
-            tick_to_sample(3840, project.transport.bpm, configuration.sample_rate) as usize * 2;
+        // The range starts 3 seconds into the song and runs for 3 more seconds.
+        let start = 24_000 * 2;
+        assert_eq!(summary.frames_written, 24_000);
         let count = summary.frames_written as usize * 2;
         let mut full_reader = hound::WavReader::open(&full).unwrap();
         let expected: Vec<_> = full_reader

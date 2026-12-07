@@ -3,21 +3,34 @@
 
 use daw_core::{
     DEFAULT_BPM, LoopRegion, NoteEvent, NoteEventKind, PPQ, PreparedSequence, SequenceData,
-    SequenceNoteIndex, clamp_bpm, next_loop_segment, sample_to_tick, sample_to_tick_floor,
-    tick_to_sample,
+    SequenceNoteIndex, TempoMap, clamp_bpm, next_loop_segment,
 };
 
 use crate::synth::NoteSource;
 
-/// Per-subchunk song-timeline context supplied to [`NoteSink::render_chunk`] for audio clips.
+/// Song-timeline context supplied to [`NoteSink::render_chunk`].
 #[derive(Debug, Clone, Copy)]
-pub struct AudioRenderContext {
+pub struct AudioRenderContext<'a> {
     pub start_sample: u64,
     pub playing: bool,
-    pub loop_start_sample: Option<u64>,
-    pub loop_end_sample: Option<u64>,
-    pub bpm: f64,
+    pub loop_region: LoopRegion,
+    pub tempo_map: &'a TempoMap,
     pub sample_rate: u32,
+}
+
+impl AudioRenderContext<'_> {
+    pub(crate) fn tick_to_sample(self, tick: u64) -> u64 {
+        self.tempo_map.tick_to_sample(tick, self.sample_rate)
+    }
+
+    pub(crate) fn loop_samples(self) -> Option<(u64, u64)> {
+        if !self.loop_region.enabled {
+            return None;
+        }
+        let start = self.tick_to_sample(self.loop_region.start_tick);
+        let end = self.tick_to_sample(self.loop_region.end_tick);
+        (end > start).then_some((start, end))
+    }
 }
 
 /// Real-time target receiving sample-accurate sequencer note events and rendering chunks.
@@ -42,7 +55,7 @@ pub trait NoteSink {
         left: &mut [f32],
         right: &mut [f32],
         frames: usize,
-        audio_ctx: Option<AudioRenderContext>,
+        audio_ctx: Option<AudioRenderContext<'_>>,
     );
 }
 
@@ -54,11 +67,9 @@ pub struct Sequencer {
     notes_indexed: bool,
     chase_pending: bool,
     playing: bool,
-    bpm: f64,
+    tempo_map: TempoMap,
     sample_rate: u32,
-    loop_enabled: bool,
-    loop_start_tick: u64,
-    loop_end_tick: u64,
+    loop_region: LoopRegion,
     playhead_sample: u64,
     next_event_idx: usize,
     applied_seek_generation: u64,
@@ -68,10 +79,11 @@ impl Sequencer {
     /// Creates a stopped sequencer loaded with `initial_sequence` and `loop_region`.
     #[must_use]
     pub fn new(sample_rate: u32, initial_sequence: SequenceData, loop_region: LoopRegion) -> Self {
-        let loop_start_tick = loop_region.start_tick;
-        let loop_end_tick = loop_region
-            .end_tick
-            .max(loop_start_tick.saturating_add(u64::from(PPQ)));
+        let loop_end_tick = if loop_region.is_valid() {
+            loop_region.end_tick
+        } else {
+            loop_region.start_tick.saturating_add(u64::from(PPQ))
+        };
 
         let PreparedSequence { sequence, notes } = PreparedSequence::new(initial_sequence);
         Self {
@@ -80,11 +92,12 @@ impl Sequencer {
             notes_indexed: true,
             chase_pending: false,
             playing: false,
-            bpm: DEFAULT_BPM,
+            tempo_map: TempoMap::constant(DEFAULT_BPM),
             sample_rate: sample_rate.max(1),
-            loop_enabled: loop_region.enabled,
-            loop_start_tick,
-            loop_end_tick,
+            loop_region: LoopRegion {
+                end_tick: loop_end_tick,
+                ..loop_region
+            },
             playhead_sample: 0,
             next_event_idx: 0,
             applied_seek_generation: 0,
@@ -109,27 +122,72 @@ impl Sequencer {
         self.clamp_playhead_below_loop_end();
     }
 
-    /// Smoothly scales `playhead_sample` when BPM changes without rounding to ticks or
-    /// rewinding `next_event_idx` (preventing double-triggers and dropped note-offs).
+    /// Changes a constant project's tempo while keeping the playhead's fractional tick.
     pub fn set_bpm(&mut self, bpm: f64) {
         let new_bpm = clamp_bpm(bpm);
-        if (new_bpm - self.bpm).abs() <= f64::EPSILON {
+        let old_bpm = self.tempo_map.base_bpm();
+        if !self.tempo_map.is_constant() || new_bpm == old_bpm {
             return;
         }
-        let scaled = (self.playhead_sample as f64) * (self.bpm / new_bpm);
-        self.bpm = new_bpm;
-        self.playhead_sample = if scaled.is_finite() && scaled >= 0.0 {
-            scaled.round() as u64
-        } else {
-            0
-        };
+        self.playhead_sample = (self.playhead_sample as f64 * (old_bpm / new_bpm)).round() as u64;
+        // Constant maps own no segment allocation.
+        self.tempo_map = TempoMap::constant(new_bpm);
         self.clamp_playhead_below_loop_end();
+    }
+
+    /// Replaces the song tempo map and returns the old map for off-thread disposal.
+    #[must_use]
+    pub fn swap_tempo_map(&mut self, tempo_map: TempoMap) -> TempoMap {
+        let old = std::mem::replace(&mut self.tempo_map, tempo_map);
+        let sample = self.playhead_sample;
+        let rate = self.sample_rate;
+        let within_loop_end = self.loop_region.enabled
+            && sample < old.tick_to_sample(self.loop_region.end_tick, rate);
+
+        // Keep the sub-tick offset from the same tick's rounded sample in both maps.
+        let tick = old.sample_to_tick(sample, rate);
+        let old_anchor = old.tick_to_sample(tick, rate);
+        let new_anchor = self.tick_to_sample(tick);
+        let before_anchor = sample < old_anchor;
+        let tempo_tick = tick.saturating_sub(u64::from(before_anchor));
+        let ratio = old.bpm_at_tick(tempo_tick) / self.tempo_map.bpm_at_tick(tempo_tick);
+        let offset = (sample.abs_diff(old_anchor) as f64 * ratio).round() as u64;
+        self.playhead_sample = if before_anchor {
+            new_anchor.saturating_sub(offset)
+        } else {
+            new_anchor.saturating_add(offset)
+        };
+
+        if self.playing && !self.chase_pending {
+            // Keep rounding from crossing an event when a sequence refresh follows the map edit.
+            if let Some(index) = self.next_event_idx.checked_sub(1) {
+                let previous = self.tick_to_sample(self.sequence.events[index].tick);
+                self.playhead_sample = self.playhead_sample.max(previous.saturating_add(1));
+            }
+            if let Some(next) = self.sequence.events.get(self.next_event_idx) {
+                self.playhead_sample = self.playhead_sample.min(self.tick_to_sample(next.tick));
+            }
+        }
+        if within_loop_end {
+            self.clamp_playhead_below_loop_end();
+        }
+        // A pending chase follows a seek, start, or wrap where voices have been released.
+        // Otherwise the cursor already records which events have sounded across rounding.
+        if self.chase_pending {
+            self.resync_event_idx(self.playhead_sample);
+        }
+        old
+    }
+
+    pub(crate) const fn tempo_map(&self) -> &TempoMap {
+        &self.tempo_map
     }
 
     /// Returns the active tempo in BPM.
     #[must_use]
-    pub const fn bpm(&self) -> f64 {
-        self.bpm
+    pub fn bpm(&self) -> f64 {
+        self.tempo_map
+            .bpm_at_sample(self.playhead_sample, self.sample_rate)
     }
 
     /// Starts or pauses playback at the current playhead.
@@ -151,12 +209,12 @@ impl Sequencer {
         self.playing = false;
         self.chase_pending = false;
         sink.release_source(NoteSource::Sequencer);
-        let target_tick = if self.loop_enabled {
-            self.loop_start_tick
+        let target_tick = if self.loop_region.enabled {
+            self.loop_region.start_tick
         } else {
             0
         };
-        self.playhead_sample = tick_to_sample(target_tick, self.bpm, self.sample_rate);
+        self.playhead_sample = self.tick_to_sample(target_tick);
         self.resync_event_idx(self.playhead_sample);
         self.applied_seek_generation = self.applied_seek_generation.max(generation);
     }
@@ -164,7 +222,7 @@ impl Sequencer {
     /// Seeks the playhead to `tick` and releases any sounding sequencer voices.
     pub fn seek_tick(&mut self, tick: u64, generation: u64, sink: &mut impl NoteSink) {
         sink.release_source(NoteSource::Sequencer);
-        self.playhead_sample = tick_to_sample(tick, self.bpm, self.sample_rate);
+        self.playhead_sample = self.tick_to_sample(tick);
         self.resync_event_idx(self.playhead_sample);
         self.chase_pending = self.playing;
         self.applied_seek_generation = self.applied_seek_generation.max(generation);
@@ -182,14 +240,14 @@ impl Sequencer {
 
     /// Enables or disables loop wrapping.
     pub fn set_loop_enabled(&mut self, enabled: bool) {
-        self.loop_enabled = enabled;
+        self.loop_region.enabled = enabled;
     }
 
     /// Updates loop bounds in PPQ ticks (ignores degenerate zero-length ranges).
     pub fn set_loop_range(&mut self, start_tick: u64, end_tick: u64) {
         if end_tick > start_tick {
-            self.loop_start_tick = start_tick;
-            self.loop_end_tick = end_tick;
+            self.loop_region.start_tick = start_tick;
+            self.loop_region.end_tick = end_tick;
         }
     }
 
@@ -204,12 +262,9 @@ impl Sequencer {
         sink: &mut impl NoteSink,
     ) -> Box<SequenceData> {
         let playhead_sample = self.playhead_sample;
-        let bpm = self.bpm;
-        let sr = self.sample_rate;
-
         let next_idx = new_sequence
             .events
-            .partition_point(|ev| tick_to_sample(ev.tick, bpm, sr) < playhead_sample);
+            .partition_point(|ev| self.tick_to_sample(ev.tick) < playhead_sample);
 
         sink.release_sequencer_voices_except(|track_id, note_id, pitch| {
             new_sequence.events[next_idx..]
@@ -231,7 +286,7 @@ impl Sequencer {
         sink: &mut impl NoteSink,
     ) -> PreparedSequence {
         let playhead_sample = self.playhead_sample;
-        let position = |tick| tick_to_sample(tick, self.bpm, self.sample_rate);
+        let position = |tick| self.tick_to_sample(tick);
         let next_idx = new_sequence
             .sequence
             .events
@@ -264,7 +319,7 @@ impl Sequencer {
     /// Returns whether loop mode is active.
     #[must_use]
     pub const fn is_loop_enabled(&self) -> bool {
-        self.loop_enabled
+        self.loop_region.enabled
     }
 
     /// Returns the current playhead sample index.
@@ -276,7 +331,8 @@ impl Sequencer {
     /// Returns the current playhead tick floored to avoid premature beat flicker.
     #[must_use]
     pub fn playhead_tick_display(&self) -> u64 {
-        sample_to_tick_floor(self.playhead_sample, self.bpm, self.sample_rate)
+        self.tempo_map
+            .sample_to_tick_floor(self.playhead_sample, self.sample_rate)
     }
 
     /// Active track automation from the current sequence.
@@ -288,7 +344,8 @@ impl Sequencer {
     /// Returns the nearest playhead tick.
     #[must_use]
     pub fn playhead_tick(&self) -> u64 {
-        sample_to_tick(self.playhead_sample, self.bpm, self.sample_rate)
+        self.tempo_map
+            .sample_to_tick(self.playhead_sample, self.sample_rate)
     }
 
     /// Advances sequencer playback by `frames` and renders audio through `sink`.
@@ -306,39 +363,39 @@ impl Sequencer {
             return;
         }
 
-        let loop_start_sample = tick_to_sample(self.loop_start_tick, self.bpm, self.sample_rate);
-        let loop_end_sample = tick_to_sample(self.loop_end_tick, self.bpm, self.sample_rate);
-        let active_loop_start = self.loop_enabled.then_some(loop_start_sample);
-        let active_loop_end = self.loop_enabled.then_some(loop_end_sample);
-
         if !self.playing {
             sink.render_chunk(
                 left,
                 right,
                 frames,
-                Some(AudioRenderContext {
-                    start_sample: self.playhead_sample,
-                    playing: false,
-                    loop_start_sample: active_loop_start,
-                    loop_end_sample: active_loop_end,
-                    bpm: self.bpm,
-                    sample_rate: self.sample_rate,
-                }),
+                Some(self.audio_context(self.playhead_sample)),
             );
             return;
         }
 
+        let loop_samples = self.audio_context(self.playhead_sample).loop_samples();
+        let (loop_start_sample, loop_end_sample) = loop_samples.unwrap_or_default();
         let mut remaining = frames;
         let mut out_offset = 0_usize;
 
         while remaining > 0 {
-            let step = next_loop_segment(
+            let mut step = next_loop_segment(
                 self.playhead_sample,
                 remaining as u64,
                 loop_start_sample,
                 loop_end_sample,
-                self.loop_enabled,
+                loop_samples.is_some(),
             );
+            if let Some(boundary) = self
+                .tempo_map
+                .next_change_sample(step.seg_start_sample, self.sample_rate)
+                && boundary - step.seg_start_sample < step.frames
+            {
+                // A tempo change inside the span ends this render without wrapping the loop.
+                step.frames = boundary - step.seg_start_sample;
+                step.next_cursor_sample = boundary;
+                step.hit_loop_end = false;
+            }
             let seg_frames = step.frames as usize;
             if seg_frames == 0 {
                 break;
@@ -353,7 +410,7 @@ impl Sequencer {
                 self.chase_at(step.seg_start_sample, None, sink);
             }
 
-            let seg_end_sample = step.seg_start_sample + step.frames;
+            let seg_end_sample = step.seg_start_sample.saturating_add(step.frames);
             let mut cursor = step.seg_start_sample;
             let mut rendered = 0_usize;
 
@@ -361,7 +418,7 @@ impl Sequencer {
                 let Some(ev) = self.sequence.events.get(self.next_event_idx).copied() else {
                     break;
                 };
-                let ev_sample = tick_to_sample(ev.tick, self.bpm, self.sample_rate);
+                let ev_sample = self.tick_to_sample(ev.tick);
                 if ev_sample >= seg_end_sample {
                     break;
                 }
@@ -373,14 +430,7 @@ impl Sequencer {
                         &mut left[start..],
                         &mut right[start..],
                         chunk,
-                        Some(AudioRenderContext {
-                            start_sample: cursor,
-                            playing: true,
-                            loop_start_sample: active_loop_start,
-                            loop_end_sample: active_loop_end,
-                            bpm: self.bpm,
-                            sample_rate: self.sample_rate,
-                        }),
+                        Some(self.audio_context(cursor)),
                     );
                     rendered += chunk;
                     cursor = ev_sample;
@@ -415,20 +465,13 @@ impl Sequencer {
                     &mut left[start..],
                     &mut right[start..],
                     tail,
-                    Some(AudioRenderContext {
-                        start_sample: cursor,
-                        playing: true,
-                        loop_start_sample: active_loop_start,
-                        loop_end_sample: active_loop_end,
-                        bpm: self.bpm,
-                        sample_rate: self.sample_rate,
-                    }),
+                    Some(self.audio_context(cursor)),
                 );
             }
 
             if step.hit_loop_end {
                 while let Some(ev) = self.sequence.events.get(self.next_event_idx).copied() {
-                    let ev_sample = tick_to_sample(ev.tick, self.bpm, self.sample_rate);
+                    let ev_sample = self.tick_to_sample(ev.tick);
                     if ev_sample > loop_end_sample {
                         break;
                     }
@@ -453,23 +496,31 @@ impl Sequencer {
         }
     }
 
+    fn audio_context(&self, start_sample: u64) -> AudioRenderContext<'_> {
+        AudioRenderContext {
+            start_sample,
+            playing: self.playing,
+            loop_region: self.loop_region,
+            tempo_map: &self.tempo_map,
+            sample_rate: self.sample_rate,
+        }
+    }
+
+    fn tick_to_sample(&self, tick: u64) -> u64 {
+        self.tempo_map.tick_to_sample(tick, self.sample_rate)
+    }
+
     fn clamp_playhead_below_loop_end(&mut self) {
-        if self.loop_enabled {
-            let loop_start = tick_to_sample(self.loop_start_tick, self.bpm, self.sample_rate);
-            let loop_end = tick_to_sample(self.loop_end_tick, self.bpm, self.sample_rate);
-            if loop_end > loop_start && self.playhead_sample >= loop_end {
-                self.playhead_sample = loop_end - 1;
-            }
+        if let Some((_, end)) = self.audio_context(self.playhead_sample).loop_samples() {
+            self.playhead_sample = self.playhead_sample.min(end - 1);
         }
     }
 
     fn resync_event_idx(&mut self, target_sample: u64) {
-        let bpm = self.bpm;
-        let sr = self.sample_rate;
         self.next_event_idx = self
             .sequence
             .events
-            .partition_point(|ev| tick_to_sample(ev.tick, bpm, sr) < target_sample);
+            .partition_point(|ev| self.tick_to_sample(ev.tick) < target_sample);
     }
 
     pub(crate) fn restore_track_notes(&self, track_id: u64, sink: &mut impl NoteSink) {
@@ -479,7 +530,7 @@ impl Sequencer {
     }
 
     fn chase_at(&self, target_sample: u64, track: Option<u64>, sink: &mut impl NoteSink) {
-        let position = |tick| tick_to_sample(tick, self.bpm, self.sample_rate);
+        let position = |tick| self.tick_to_sample(tick);
         let mut trigger = |event: NoteEvent, end_tick| {
             if track.is_none_or(|track| event.track_id == track)
                 && position(event.tick) < target_sample
@@ -496,7 +547,9 @@ impl Sequencer {
         };
 
         if self.notes_indexed {
-            let tick = sample_to_tick_floor(target_sample, self.bpm, self.sample_rate);
+            let tick = self
+                .tempo_map
+                .sample_to_tick_floor(target_sample, self.sample_rate);
             self.notes
                 .visit(tick.saturating_sub(1), tick.saturating_add(2), trigger);
         } else {
@@ -522,7 +575,7 @@ impl Sequencer {
 mod tests {
     use super::*;
     use crate::synth::Synth;
-    use daw_core::{AdsrParams, NoteEvent, TimeSignature};
+    use daw_core::{AdsrParams, NoteEvent, TempoPoint, TimeSignature};
 
     struct SingleSynthSink {
         track_id: u64,
@@ -573,10 +626,151 @@ mod tests {
             left: &mut [f32],
             right: &mut [f32],
             frames: usize,
-            _audio_ctx: Option<AudioRenderContext>,
+            _audio_ctx: Option<AudioRenderContext<'_>>,
         ) {
             self.synth.render_add(left, right, frames);
         }
+    }
+
+    #[derive(Default)]
+    struct RecordingSink {
+        rendered: usize,
+        notes: Vec<(usize, NoteEventKind)>,
+        chunks: Vec<(u64, usize, f64)>,
+    }
+
+    impl NoteSink for RecordingSink {
+        fn note_on(&mut self, _: u64, _: u8, _: u8, _: NoteSource, _: Option<u64>) {
+            self.notes.push((self.rendered, NoteEventKind::NoteOn));
+        }
+
+        fn note_off(&mut self, _: u64, _: u8, _: NoteSource, _: Option<u64>) {
+            self.notes.push((self.rendered, NoteEventKind::NoteOff));
+        }
+
+        fn release_source(&mut self, _: NoteSource) {}
+
+        fn release_sequencer_voices_except(&mut self, _: impl FnMut(u64, u64, u8) -> bool) {}
+
+        fn render_chunk(
+            &mut self,
+            _: &mut [f32],
+            _: &mut [f32],
+            frames: usize,
+            ctx: Option<AudioRenderContext<'_>>,
+        ) {
+            let ctx = ctx.unwrap();
+            let bpm = ctx
+                .tempo_map
+                .bpm_at_sample(ctx.start_sample, ctx.sample_rate);
+            self.chunks.push((ctx.start_sample, frames, bpm));
+            self.rendered += frames;
+        }
+    }
+
+    fn single_note(start_tick: u64, end_tick: u64) -> SequenceData {
+        let on = NoteEvent {
+            tick: start_tick,
+            kind: NoteEventKind::NoteOn,
+            track_id: 1,
+            note_id: 1,
+            pitch: 60,
+            velocity: 100,
+        };
+        SequenceData {
+            events: vec![
+                on,
+                NoteEvent {
+                    tick: end_tick,
+                    kind: NoteEventKind::NoteOff,
+                    velocity: 0,
+                    ..on
+                },
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn loop_crossing_a_tempo_change_splits_chunks_and_repeats_midi_on_exact_samples() {
+        let loop_region = LoopRegion {
+            enabled: true,
+            start_tick: 480,
+            end_tick: 1_320,
+        };
+        let mut sequencer = Sequencer::new(8_000, single_note(1_200, 1_320), loop_region);
+        let mut sink = RecordingSink::default();
+        let map = TempoMap::new(
+            120.0,
+            &[TempoPoint {
+                tick: 960,
+                bpm: 60.0,
+            }],
+        );
+        let _ = sequencer.swap_tempo_map(map);
+        sequencer.seek_tick(480, 1, &mut sink);
+        sequencer.set_playing(true, &mut sink);
+
+        let frames = 9_001;
+        let (mut left, mut right) = (vec![0.0; frames], vec![0.0; frames]);
+        sequencer.process_block(&mut sink, &mut left, &mut right, frames);
+
+        assert_eq!(sequencer.playhead_sample(), 6_001);
+        assert_eq!(
+            sink.notes,
+            [
+                (4_000, NoteEventKind::NoteOn),
+                (5_000, NoteEventKind::NoteOff),
+                (9_000, NoteEventKind::NoteOn),
+            ]
+        );
+        assert_eq!(
+            sink.chunks,
+            [
+                (2_000, 2_000, 120.0),
+                (4_000, 2_000, 60.0),
+                (6_000, 1_000, 60.0),
+                (2_000, 2_000, 120.0),
+                (4_000, 2_000, 60.0),
+                (6_000, 1, 60.0),
+            ]
+        );
+    }
+
+    #[test]
+    fn tempo_edit_retains_dispatched_notes_and_seek_chases_at_the_new_tempo() {
+        let region = LoopRegion::bars(0, 1, TimeSignature::FOUR_FOUR, false);
+        let mut sequencer = Sequencer::new(48_000, single_note(960, 1_200), region);
+        let mut sink = RecordingSink::default();
+        sequencer.set_playing(true, &mut sink);
+        let (mut left, mut right) = (vec![0.0; 24_001], vec![0.0; 24_001]);
+        sequencer.process_block(&mut sink, &mut left, &mut right, 24_001);
+
+        // The edit would round back onto the note-on, so retain the first sample after it.
+        let map = TempoMap::new(
+            120.0,
+            &[TempoPoint {
+                tick: 480,
+                bpm: 300.0,
+            }],
+        );
+        let _ = sequencer.swap_tempo_map(map);
+        assert_eq!(sequencer.playhead_sample(), 16_801);
+        assert_eq!(sequencer.playhead_tick(), 960);
+        let _ = sequencer
+            .swap_prepared_sequence(PreparedSequence::new(single_note(960, 1_200)), &mut sink);
+        sequencer.process_block(&mut sink, &mut left, &mut right, 2_401);
+        assert_eq!(
+            sink.notes,
+            [
+                (24_000, NoteEventKind::NoteOn),
+                (26_400, NoteEventKind::NoteOff)
+            ]
+        );
+
+        sequencer.seek_tick(1_100, 1, &mut sink);
+        sequencer.process_block(&mut sink, &mut left, &mut right, 1);
+        assert_eq!(sink.notes.last(), Some(&(26_402, NoteEventKind::NoteOn)));
     }
 
     #[test]
