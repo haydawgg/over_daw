@@ -10,5 +10,5 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-daw-plugins = { path = "../daw-plugins" }
+daw-plugins.workspace = true
 clack-plugin.workspace = true

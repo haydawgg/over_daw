@@ -27,6 +27,5 @@ clack-extensions.workspace = true
 
 [dev-dependencies]
 assert_no_alloc.workspace = true
-clack-host = { workspace = true, features = ["clack-plugin"] }
 clack-extensions = { workspace = true, features = ["clack-plugin"] }
 clack-plugin.workspace = true

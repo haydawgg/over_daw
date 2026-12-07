@@ -10,6 +10,8 @@ These ship inside OverDAW and appear in every track's **Plug-ins** list without 
 | OverDAW FM Keys | Instrument | Eight-voice two-operator FM synth for electric pianos and bells. Ratio, brightness, tine decay, ADSR, velocity, stereo detune. |
 | OverDAW Chorus | Effect | Stereo chorus with rate, depth, delay, width, feedback and mix. |
 | OverDAW Compressor | Effect | Stereo-linked soft-knee compressor with makeup gain and parallel mix. |
+| OverDAW Reverb | Effect | Stereo Freeverb-style room with size, damping, pre-delay, width and mix. |
+| OverDAW Delay | Effect | Stereo echo with time, feedback, ping-pong, a darkening tone filter and mix. |
 
 All parameters are automatable and saved with the project. The source is in `crates/daw-plugins`.
 They pass every applicable [clap-validator](https://github.com/free-audio/clap-validator) test.

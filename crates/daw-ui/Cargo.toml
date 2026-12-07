@@ -14,3 +14,12 @@ tempfile.workspace = true
 rfd.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+# Audio backends, forwarded to daw-engine (e.g. `cargo run -p daw-ui --features jack`).
+[features]
+default = []
+asio = ["daw-engine/asio"]
+jack = ["daw-engine/jack"]
+pipewire = ["daw-engine/pipewire"]
+realtime = ["daw-engine/realtime"]
+realtime-dbus = ["daw-engine/realtime-dbus"]
