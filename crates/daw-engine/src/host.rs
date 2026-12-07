@@ -32,6 +32,7 @@ pub struct OutputDeviceInfo {
 pub enum AudioHostError {
     HostUnavailable(String),
     NoOutputDevice,
+    NoInputDevice,
     DeviceNotFound(String),
     DeviceName(String),
     Config(String),
@@ -45,6 +46,7 @@ impl fmt::Display for AudioHostError {
         match self {
             Self::HostUnavailable(err) => write!(f, "audio backend unavailable: {err}"),
             Self::NoOutputDevice => write!(f, "no audio output device found"),
+            Self::NoInputDevice => write!(f, "no audio input device found (connect a microphone or interface)"),
             Self::DeviceNotFound(name) => write!(f, "audio output device not found: {name}"),
             Self::DeviceName(err) => write!(f, "failed to query audio devices: {err}"),
             Self::Config(err) => write!(f, "failed to get output stream config: {err}"),
@@ -73,7 +75,7 @@ pub fn list_available_hosts() -> Vec<AudioHostInfo> {
         .collect()
 }
 
-fn resolve_host(host_id: Option<HostId>) -> Result<cpal::Host, AudioHostError> {
+pub(crate) fn resolve_host(host_id: Option<HostId>) -> Result<cpal::Host, AudioHostError> {
     match host_id {
         Some(id) => {
             cpal::host_from_id(id).map_err(|e| AudioHostError::HostUnavailable(e.to_string()))

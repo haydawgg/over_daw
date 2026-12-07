@@ -241,6 +241,7 @@ struct DawApp {
     clap_sync_pending: bool,
 
     count_in_bars: u8,
+    record_audio: bool,
     record_session: Option<RecordSession>,
     metronome_enabled: bool,
     metronome_gain: f32,
@@ -274,6 +275,28 @@ enum RecordPhase {
 struct RecordSession {
     track_id: u64,
     phase: RecordPhase,
+    /// Set when recording the audio input instead of MIDI.
+    audio: Option<AudioTake>,
+}
+
+/// Audio captured from the input while recording.
+struct AudioTake {
+    input: daw_engine::AudioInput,
+    /// Interleaved stereo frames since the recording started.
+    samples: Vec<f32>,
+    /// The first drain after the count-in has been trimmed to the recording start.
+    started: bool,
+}
+
+/// Where new takes are written: beside the saved project, else in the data directory.
+fn recordings_dir(project_path: Option<&std::path::Path>) -> std::path::PathBuf {
+    if let Some(path) = project_path
+        && let Some(parent) = path.parent()
+    {
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Project");
+        return parent.join(format!("{stem} Recordings"));
+    }
+    app_settings::data_dir().unwrap_or_else(std::env::temp_dir).join("Recordings")
 }
 
 impl Drop for DawApp {
@@ -376,6 +399,7 @@ impl DawApp {
             clap_error: None,
             clap_sync_pending: false,
             count_in_bars: settings.count_in_bars,
+            record_audio: settings.record_audio,
             record_session: None,
             metronome_enabled: settings.metronome_enabled,
             metronome_gain: settings.metronome_gain,
@@ -610,6 +634,7 @@ impl DawApp {
             inspector_width: self.inspector_width,
             keyboard_open: self.show_keyboard_panel,
             mixer_tab: self.bottom_tab == BottomTab::Mixer,
+            record_audio: self.record_audio,
         }
     }
 
@@ -721,6 +746,22 @@ impl DawApp {
         let Some(track_id) = target_track else {
             return;
         };
+        let audio = if self.record_audio {
+            if self.project.track(track_id).is_some_and(daw_core::Track::is_return) {
+                self.set_status("Return tracks can't record: arm an instrument or audio track", true, ui_time);
+                return;
+            }
+            match daw_engine::AudioInput::start(self.audio_host.as_ref().map(|host| host.host_id)) {
+                Ok(input) => Some(AudioTake { input, samples: Vec::new(), started: false }),
+                Err(err) => {
+                    self.set_status(format!("Can't record audio: {err}"), true, ui_time);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let source = if audio.is_some() { "audio" } else { "MIDI" };
         self.sync_armed_track();
         self.send_command(Command::SetLoopEnabled(false));
 
@@ -735,6 +776,7 @@ impl DawApp {
             self.send_command(Command::StartCountIn { beats: total_beats });
             self.record_session = Some(RecordSession {
                 track_id,
+                audio,
                 phase: RecordPhase::CountIn {
                     started_at: ui_time,
                     total_beats,
@@ -756,13 +798,14 @@ impl DawApp {
             }
             self.record_session = Some(RecordSession {
                 track_id,
+                audio,
                 phase: RecordPhase::Recording {
                     start_tick,
                     active_notes: HashMap::new(),
                     notes: Vec::new(),
                 },
             });
-            self.set_status("Recording MIDI…", false, ui_time);
+            self.set_status(format!("Recording {source}…"), false, ui_time);
         }
     }
 
@@ -776,11 +819,12 @@ impl DawApp {
                 .toggle_play(&mut self.project.transport, cmd_tx);
         }
         self.send_command(Command::SetLoopEnabled(self.project.transport.loop_region.enabled));
+        let RecordSession { track_id, phase, audio } = session;
         let RecordPhase::Recording {
             start_tick,
             active_notes,
             mut notes,
-        } = session.phase
+        } = phase
         else {
             self.send_command(Command::CancelCountIn);
             self.set_status("Cancelled count-in", false, ui_time);
@@ -789,6 +833,9 @@ impl DawApp {
         if !commit {
             self.set_status("Recording cancelled", false, ui_time);
             return false;
+        }
+        if let Some(take) = audio {
+            return self.finish_audio_take(track_id, start_tick, take, ui_time);
         }
 
         let end_tick = self.tick_at_ns(monotonic_ns()).max(start_tick);
@@ -821,11 +868,11 @@ impl DawApp {
         let note_count = notes.len();
         if let Some(clip_id) =
             self.project
-                .add_clip(session.track_id, "Recorded MIDI", clip_start, clip_len)
+                .add_clip(track_id, "Recorded MIDI", clip_start, clip_len)
         {
             for note in notes {
                 let _ = self.project.add_note(
-                    session.track_id,
+                    track_id,
                     clip_id,
                     note.pitch,
                     note.velocity,
@@ -833,7 +880,7 @@ impl DawApp {
                     note.duration_ticks,
                 );
             }
-            self.selected_track_id = Some(session.track_id);
+            self.selected_track_id = Some(track_id);
             self.selected_clip = Some(SelectedClip::Midi(clip_id));
             self.sync_sequence_to_engine();
             self.set_status(
@@ -844,6 +891,82 @@ impl DawApp {
             return true;
         }
         false
+    }
+
+    /// Moves captured input into the take (dropped during a count-in). The first drain
+    /// after recording starts keeps only the audio since the start tick.
+    fn capture_audio_input(&mut self) {
+        let now_tick = self.tick_at_ns(monotonic_ns());
+        let bpm = self.project.transport.bpm;
+        let Some(session) = &mut self.record_session else { return };
+        let Some(take) = &mut session.audio else { return };
+        match &session.phase {
+            RecordPhase::CountIn { .. } => take.input.discard(),
+            RecordPhase::Recording { .. } if take.started => take.input.drain_into(&mut take.samples),
+            RecordPhase::Recording { start_tick, .. } => {
+                let mut fresh = Vec::new();
+                take.input.drain_into(&mut fresh);
+                let elapsed = daw_core::tick_to_sample(now_tick.saturating_sub(*start_tick), bpm, take.input.sample_rate);
+                let keep = (elapsed as usize * 2).min(fresh.len());
+                take.samples.extend_from_slice(&fresh[fresh.len() - keep..]);
+                take.started = true;
+            }
+        }
+    }
+
+    /// Writes the take to a WAV file and places it as an audio clip at `start_tick`.
+    fn finish_audio_take(&mut self, track_id: u64, start_tick: u64, take: AudioTake, ui_time: f64) -> bool {
+        let AudioTake { mut input, mut samples, started } = take;
+        if started {
+            input.drain_into(&mut samples);
+        }
+        let sample_rate = input.sample_rate;
+        let dropped = input.dropped_frames();
+        drop(input);
+        let frames = samples.len() / 2;
+        if frames < sample_rate as usize / 20 {
+            self.set_status("Recording stopped (no audio captured)", false, ui_time);
+            return false;
+        }
+        let track_name = self.project.track(track_id).map_or_else(|| "Track".to_owned(), |t| t.name.clone());
+        let safe: String = track_name
+            .chars()
+            .map(|c| if c.is_alphanumeric() || c == ' ' || c == '-' { c } else { '_' })
+            .collect();
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let path = recordings_dir(self.current_project_path.as_deref()).join(format!("{} {stamp}.wav", safe.trim()));
+        if let Err(err) = daw_engine::write_recording_wav(&path, sample_rate, &samples) {
+            self.set_status(format!("Could not save the recording to {}: {err}", path.display()), true, ui_time);
+            return false;
+        }
+        let decoded = daw_engine::recording_to_decoded(sample_rate, &samples);
+        let length_ticks = daw_core::sample_to_tick(frames as u64, self.project.transport.bpm, sample_rate).max(1);
+        let Some(clip_id) = self.project.add_audio_clip(
+            track_id,
+            format!("{track_name} Take"),
+            path.to_string_lossy(),
+            start_tick,
+            length_ticks,
+        ) else {
+            return false;
+        };
+        self.audio_cache.insert(path, decoded);
+        self.sync_audio_clips_to_engine();
+        self.selected_track_id = Some(track_id);
+        self.selected_clip = Some(SelectedClip::Audio(clip_id));
+        let secs = frames as f64 / f64::from(sample_rate);
+        if dropped > 0 {
+            self.set_status(
+                format!("Recorded {secs:.1} s of audio; {dropped} frames were lost (the interface was busy)"),
+                true,
+                ui_time,
+            );
+        } else {
+            self.set_status(format!("Recorded {secs:.1} s of audio onto “{track_name}”"), false, ui_time);
+        }
+        true
     }
 
     fn poll_recording(&mut self, ctx: &egui::Context, ui_time: f64) {
@@ -880,8 +1003,10 @@ impl DawApp {
                 active_notes: HashMap::new(),
                 notes: Vec::new(),
             };
-            self.set_status("Recording MIDI…", false, ui_time);
+            let source = if session.audio.is_some() { "audio" } else { "MIDI" };
+            self.set_status(format!("Recording {source}…"), false, ui_time);
         }
+        self.capture_audio_input();
 
         if self.is_recording() {
             for (ev, at_ns) in hw_events {
@@ -3410,6 +3535,7 @@ impl eframe::App for DawApp {
                         recording,
                         count_in_beats_left,
                         count_in_bars: &mut self.count_in_bars,
+                        record_audio: &mut self.record_audio,
                         metronome_enabled: &mut self.metronome_enabled,
                         metronome_gain: &mut self.metronome_gain,
                         count_in_flash,

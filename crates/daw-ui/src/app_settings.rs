@@ -39,6 +39,8 @@ pub(crate) struct AppSettings {
     pub inspector_width: f32,
     pub keyboard_open: bool,
     pub mixer_tab: bool,
+    /// Record button captures the audio input instead of MIDI.
+    pub record_audio: bool,
 }
 
 impl Default for AppSettings {
@@ -54,6 +56,7 @@ impl Default for AppSettings {
             inspector_width: 300.0,
             keyboard_open: false,
             mixer_tab: false,
+            record_audio: false,
         }
     }
 }
@@ -128,6 +131,7 @@ mod tests {
             inspector_open: false,
             inspector_width: 360.0,
             keyboard_open: true,
+            record_audio: true,
             mixer_tab: true,
         };
         saved.save_to(&path).unwrap();

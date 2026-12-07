@@ -1700,7 +1700,7 @@ Double-click or press F2 to rename · right-click for track options"
                                     lp.with_clip_rect(rec_rect).text(
                                         egui::pos2(rec_rect.left() + 6.0, rec_rect.top() + 3.0),
                                         egui::Align2::LEFT_TOP,
-                                        "● Recording MIDI…",
+                                        "● Recording…",
                                         egui::FontId::proportional(11.0),
                                         egui::Color32::WHITE,
                                     );

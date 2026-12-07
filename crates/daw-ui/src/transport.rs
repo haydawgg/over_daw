@@ -14,6 +14,8 @@ pub struct TransportRecordUi<'a> {
     pub recording: bool,
     pub count_in_beats_left: Option<u32>,
     pub count_in_bars: &'a mut u8,
+    /// Record the audio input (true) or MIDI (false).
+    pub record_audio: &'a mut bool,
     pub metronome_enabled: &'a mut bool,
     pub metronome_gain: &'a mut f32,
     /// 0..=1 flash at each count-in beat (1 right on the beat).
@@ -311,7 +313,7 @@ impl TransportBar {
                             Button::icon(Icon::ChevronDown)
                                 .large()
                                 .min_width(26.0)
-                                .tooltip("Recording options: count-in and metronome level"),
+                                .tooltip("Recording options: source, count-in, and metronome level"),
                         )
                     },
                 )
@@ -320,6 +322,23 @@ impl TransportBar {
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                 .show(|ui| {
                     ui.set_min_width(220.0);
+                    ui.label(theme::heading("Record"));
+                    let mut audio = *record.record_audio;
+                    if theme::segmented(
+                        ui,
+                        "record_source",
+                        &mut audio,
+                        &[(false, "MIDI"), (true, "Audio In")],
+                        Size::Small,
+                    ) {
+                        *record.record_audio = audio;
+                    }
+                    ui.weak(if audio {
+                        "Records the default audio input onto the armed track."
+                    } else {
+                        "Records MIDI notes onto the armed track."
+                    });
+                    ui.add_space(6.0);
                     ui.label(theme::heading("Count-in"));
                     let mut bars = *record.count_in_bars;
                     if theme::segmented(
@@ -963,6 +982,7 @@ mod tests {
                             recording,
                             count_in_beats_left,
                             count_in_bars: &mut count_in_bars,
+                            record_audio: &mut false,
                             metronome_enabled: &mut metronome_enabled,
                             metronome_gain: &mut metronome_gain,
                             count_in_flash: 1.0,
