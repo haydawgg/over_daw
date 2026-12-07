@@ -290,6 +290,8 @@ pub enum Command {
     CancelCountIn,
     /// Update tempo in BPM.
     SetBpm(f64),
+    /// Replaces the precomputed song tempo map.
+    SwapTempoMap(crate::TempoMap),
     SetTimeSignature(TimeSignature),
     /// Enable or disable transport looping.
     SetLoopEnabled(bool),
@@ -675,6 +677,7 @@ fn atomic_max_f32(atom: &AtomicU32, value: f32) {
 /// Heap-allocated objects retired by the audio thread for safe deallocation on the UI thread.
 #[derive(Debug)]
 pub enum Garbage {
+    TempoMap(crate::TempoMap),
     Sequence(Box<SequenceData>),
     PreparedSequence(PreparedSequence),
     AudioClips(Box<AudioClipSchedule>),

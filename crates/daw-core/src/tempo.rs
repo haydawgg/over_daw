@@ -142,6 +142,22 @@ impl TempoMap {
         }
     }
 
+    /// Converts elapsed song time to the nearest tick.
+    pub fn seconds_to_tick(&self, seconds: f64) -> u64 {
+        if !seconds.is_finite() || seconds <= 0.0 {
+            return 0;
+        }
+        let first = self.first_change_time(1.0);
+        let index = self
+            .changes
+            .partition_point(|change| first + change.elapsed_seconds <= seconds);
+        let (tick, bpm, start) = index.checked_sub(1).map_or((0, self.base_bpm, 0.0), |i| {
+            let change = &self.changes[i];
+            (change.tick, change.bpm, first + change.elapsed_seconds)
+        });
+        tick.saturating_add(((seconds - start) * bpm * f64::from(PPQ) / 60.0).round() as u64)
+    }
+
     /// Converts a song tick to the nearest sample offset.
     #[must_use]
     pub fn tick_to_sample(&self, tick: u64, sample_rate: u32) -> u64 {
