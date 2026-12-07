@@ -297,11 +297,9 @@ impl DawApp {
         let sig = self.project.transport.time_signature;
         let total_beats = u32::from(self.count_in_bars) * u32::from(sig.numerator.max(1));
         if total_beats > 0 {
-            if self.project.transport.playing {
-                let cmd_tx = self.channels.as_mut().map(|c| &mut c.cmd_tx);
-                self.transport
-                    .toggle_play(&mut self.project.transport, cmd_tx);
-            }
+            let cmd_tx = self.channels.as_mut().map(|c| &mut c.cmd_tx);
+            self.transport
+                .set_playing(&mut self.project.transport, false, cmd_tx);
             self.send_command(Command::StartCountIn { beats: total_beats });
             self.record_session = Some(RecordSession {
                 track_id,
@@ -320,11 +318,9 @@ impl DawApp {
             );
         } else {
             let start_tick = self.transport.playhead_tick;
-            if !self.project.transport.playing {
-                let cmd_tx = self.channels.as_mut().map(|c| &mut c.cmd_tx);
-                self.transport
-                    .toggle_play(&mut self.project.transport, cmd_tx);
-            }
+            let cmd_tx = self.channels.as_mut().map(|c| &mut c.cmd_tx);
+            self.transport
+                .set_playing(&mut self.project.transport, true, cmd_tx);
             self.record_session = Some(RecordSession {
                 track_id,
                 audio,
@@ -342,11 +338,9 @@ impl DawApp {
         let Some(session) = self.record_session.take() else {
             return false;
         };
-        if self.project.transport.playing {
-            let cmd_tx = self.channels.as_mut().map(|c| &mut c.cmd_tx);
-            self.transport
-                .toggle_play(&mut self.project.transport, cmd_tx);
-        }
+        let cmd_tx = self.channels.as_mut().map(|c| &mut c.cmd_tx);
+        self.transport
+            .set_playing(&mut self.project.transport, false, cmd_tx);
         self.send_command(Command::SetLoopEnabled(
             self.project.transport.loop_region.enabled,
         ));
@@ -526,6 +520,7 @@ impl DawApp {
     fn capture_audio_input(&mut self) {
         let now_tick = self.tick_at_ns(monotonic_ns());
         let tempo = self.project.tempo_map();
+        let engine_playing = self.latest_telemetry.as_ref().is_some_and(|t| t.playing);
         let Some(input) = &mut self.live_input else {
             self.input_level = 0.0;
             self.timeline.recording_peaks.clear();
@@ -545,6 +540,9 @@ impl DawApp {
         match phase {
             RecordPhase::CountIn { .. } => input.discard(),
             RecordPhase::Recording { .. } if take.started => input.drain_into(&mut take.samples),
+            // Playback was requested but the engine has not started yet: nothing is being
+            // recorded against the timeline, so don't start the take.
+            RecordPhase::Recording { .. } if !engine_playing => input.discard(),
             RecordPhase::Recording { start_tick, .. } => {
                 let mut fresh = Vec::new();
                 input.drain_into(&mut fresh);

@@ -705,10 +705,12 @@ Shift+drag: draw a new loop · right-click: add a marker (or press M)",
                             let solo = project.tracks[idx].solo;
                             // Silent because another track is soloed (not muted itself).
                             let solo_silenced =
-                                !solo && !muted && project.tracks.iter().any(|t| t.solo);
+                                !solo && !muted && !project.tracks[idx].is_return()
+                                    && project.tracks.iter().any(|t| t.solo && !t.is_return());
                             let armed = project.tracks[idx].armed;
                             let monitor = project.tracks[idx].monitor_input;
                             let accepts_clips = project.tracks[idx].accepts_clips();
+                            let is_return = project.tracks[idx].is_return();
                             let accent = crate::track_accent_color(&project.tracks[idx]);
                             let is_selected = *selected_track_id == Some(track_id);
 
@@ -971,12 +973,17 @@ Double-click or press F2 to rename · right-click for track options"
                                         if compact_rows { btn.small() } else { btn }
                                     };
                                     if !accepts_clips {
+                                        let (label, tip) = if is_return {
+                                            ("RETURN", "Return track: fed by other tracks' sends")
+                                        } else {
+                                            ("FROZEN", "Frozen track: plays its rendered audio; unfreeze to edit")
+                                        };
                                         ui.label(
-                                            egui::RichText::new("RETURN")
+                                            egui::RichText::new(label)
                                                 .size(10.0)
                                                 .color(theme::palette::TEXT_MUTED),
                                         )
-                                        .on_hover_text("Return track: fed by other tracks' sends");
+                                        .on_hover_text(tip);
                                     } else {
                                     if ui
                                         .add(toggle(
@@ -1014,7 +1021,8 @@ Double-click or press F2 to rename · right-click for track options"
                                         out.commands.extend(crate::click_mute(project, track_id, alt));
                                         out.discrete_edited = true;
                                     }
-                                    if ui
+                                    // Returns are not soloable: they follow the tracks feeding them.
+                                    if !is_return && ui
                                         .add(toggle("S", solo, role::SOLO, OnStyle::Solid, "Solo · Alt-click: solo only this track"))
                                         .clicked()
                                     {
@@ -1151,7 +1159,8 @@ Double-click or press F2 to rename · right-click for track options"
                                 // Muted, or silent because another track is soloed.
                                 let track_muted = project.tracks[track_idx].muted
                                     || (!project.tracks[track_idx].solo
-                                        && project.tracks.iter().any(|t| t.solo));
+                                        && !project.tracks[track_idx].is_return()
+                                        && project.tracks.iter().any(|t| t.solo && !t.is_return()));
 
                                 let (lane_rect, lane_resp) = ui.allocate_exact_size(
                                     egui::vec2(canvas_width, lane_height),

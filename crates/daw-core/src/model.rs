@@ -291,7 +291,12 @@ impl Clip {
                 prefix.duration_ticks = prefix.duration_ticks.saturating_add(note.duration_ticks);
                 prefix.pitch = note.pitch;
                 prefix.velocity = note.velocity;
-            } else { source.push(note); }
+            } else {
+                // The visible part was moved away from its hidden head: the two are no longer
+                // one note, and keeping both would duplicate the ID. The head goes.
+                source.retain(|p| p.id != note.id);
+                source.push(note);
+            }
         }
         for note in source {
             let note_end = note.end_tick();
@@ -1742,7 +1747,12 @@ impl Project {
         };
         let before = clip.notes.len();
         clip.notes.retain(|n| !note_ids.contains(&n.id));
-        before - clip.notes.len()
+        let removed = before - clip.notes.len();
+        if removed > 0 {
+            // Also drop the hidden heads of deleted notes, or untrimming would bring them back.
+            clip.trimmed_notes.retain(|n| !note_ids.contains(&n.id));
+        }
+        removed
     }
 
     /// Transposes every note in `(track_id, clip_id)` by `semitones` (clamped to `0..=127`).
@@ -1917,10 +1927,11 @@ impl Project {
         let Some(clip) = self.clip_mut(track_id, clip_id) else {
             return false;
         };
-        if clip.notes.is_empty() {
+        if clip.notes.is_empty() && clip.trimmed_notes.is_empty() {
             return false;
         }
         clip.notes.clear();
+        clip.trimmed_notes.clear();
         true
     }
 
@@ -2214,6 +2225,38 @@ mod tests {
         let mut ids: Vec<_> = clip.notes.iter().map(|n| n.id).collect();
         ids.sort_unstable();
         assert_eq!(ids, vec![10, 11]);
+    }
+
+    #[test]
+    fn editing_a_trimmed_note_keeps_its_hidden_head_consistent() {
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let mut clip = trim_fixture();
+        clip.trim_left(2_880);
+        project.tracks[0].clips = vec![clip];
+
+        // Deleting the visible half also removes the hidden head.
+        assert_eq!(project.delete_notes(track, 1, &[10]), 1);
+        let clip = &mut project.tracks[0].clips[0];
+        assert!(clip.trimmed_notes.is_empty());
+        clip.trim_left(1_920);
+        assert_eq!(sounding(clip), vec![(64, 3_840, 960)]);
+
+        // Moving the visible half detaches it: untrimming keeps one note per ID.
+        let mut clip = trim_fixture();
+        clip.trim_left(2_880);
+        clip.notes.iter_mut().find(|n| n.id == 10).unwrap().start_tick += 240;
+        clip.trim_left(1_920);
+        let mut ids: Vec<_> = clip.notes.iter().map(|n| n.id).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![10, 11]);
+
+        // Clearing the clip clears hidden notes too.
+        let mut clip = trim_fixture();
+        clip.trim_left(2_880);
+        project.tracks[0].clips = vec![clip];
+        assert!(project.clear_clip(track, 1));
+        assert!(project.tracks[0].clips[0].trimmed_notes.is_empty());
     }
 
     #[test]

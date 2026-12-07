@@ -636,14 +636,31 @@ impl DawApp {
         let Some(mut path) = picked.map(|handle| handle.path().to_owned()) else { return };
         let save_name = matches!(request, FilePicker::SaveProject { .. } | FilePicker::ExportMidi | FilePicker::ExportWav);
 
-        let mut overwrite = path.exists();
-        if save_name && path.extension().is_none() {
-            path.set_extension(if matches!(request, SaveProject { .. }) {
-                "overdaw.json"
-            } else {
-                if matches!(request, ExportMidi) { "mid" } else { "wav" }
-            });
-            overwrite = false;
+        let overwrite = path.exists();
+        if save_name {
+            let (suffix, accepted): (&str, &[&str]) = match request {
+                SaveProject { .. } => (".overdaw.json", &["json"]),
+                ExportMidi => (".mid", &["mid", "midi"]),
+                _ => (".wav", &["wav"]),
+            };
+            // Append (not replace) the extension, so "My.Song" becomes "My.Song.overdaw.json".
+            if !extension_is(&path, accepted) {
+                let mut name = path.file_name().unwrap_or_default().to_os_string();
+                name.push(suffix);
+                path.set_file_name(name);
+                // The save dialog only confirmed the name without the extension.
+                if path.exists() {
+                    self.set_status(
+                        format!(
+                            "{} already exists. Choose it in the save dialog to replace it.",
+                            path.display()
+                        ),
+                        true,
+                        ui_time,
+                    );
+                    return;
+                }
+            }
         }
         self.files.last_directory = path.parent().map(Path::to_path_buf);
         // The native save picker confirms replacement when the chosen path exists.
@@ -840,7 +857,7 @@ impl DawApp {
                                 .clicked();
                         }
                     }
-                    ExportState::Finished(Err(ExportError::MissingMedia(paths))) => {
+                    ExportState::Finished(Err(ExportError::MissingMedia(missing))) => {
                         ui.colored_label(
                             ui.visuals().error_fg_color,
                             "Some source audio is missing",
@@ -848,16 +865,17 @@ impl DawApp {
                         egui::ScrollArea::vertical()
                             .max_height(160.0)
                             .show(ui, |ui| {
-                                for path in paths {
+                                for item in missing {
                                     ui.horizontal_wrapped(|ui| {
                                         if ui
                                             .add(crate::theme::Button::new("Locate File…").small())
                                             .clicked()
                                         {
                                             self.files.picker =
-                                                Some(FilePicker::RelinkAudio(PathBuf::from(path)));
+                                                Some(FilePicker::RelinkAudio(PathBuf::from(&item.path)));
                                         }
-                                        ui.label(media_name(Path::new(path))).on_hover_text(path);
+                                        ui.label(media_name(Path::new(&item.path)))
+                                            .on_hover_text(item.to_string());
                                     });
                                 }
                             });

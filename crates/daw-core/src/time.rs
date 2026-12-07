@@ -138,7 +138,8 @@ impl GridDivision {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Bar => "Bar",
-            Self::Beat => "1/4",
+            // One beat of the time signature: a quarter in 4/4, an eighth in 6/8.
+            Self::Beat => "Beat",
             Self::Eighth => "1/8",
             Self::Sixteenth => "1/16",
             Self::ThirtySecond => "1/32",

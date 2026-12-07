@@ -126,7 +126,7 @@ pub enum ExportError {
     RangeTooLarge,
     ProtectedDestination,
     DestinationExists,
-    MissingMedia(Vec<String>),
+    MissingMedia(Vec<crate::MissingMedia>),
     LatencyChanged,
     Io(std::io::Error),
     Wav(hound::Error),
@@ -147,8 +147,9 @@ impl fmt::Display for ExportError {
                 "choose a destination outside the project files and source media"
             ),
             Self::DestinationExists => write!(f, "a file already exists at the export destination"),
-            Self::MissingMedia(paths) => {
-                write!(f, "audio media is unavailable: {}", paths.join("; "))
+            Self::MissingMedia(missing) => {
+                let list: Vec<String> = missing.iter().map(ToString::to_string).collect();
+                write!(f, "audio media is unavailable: {}", list.join("; "))
             }
             Self::LatencyChanged => write!(
                 f,

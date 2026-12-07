@@ -23,7 +23,7 @@ struct Render {
 #[derive(Deserialize, Serialize)]
 enum RenderResult {
     Finished(ExportSummary),
-    Missing(Vec<String>),
+    Missing(Vec<daw_engine::MissingMedia>),
     Failed(String),
 }
 

@@ -260,6 +260,21 @@ struct CachedTempoAudio {
     result: Result<Arc<DecodedAudio>, String>,
 }
 
+/// A clip's source file that could not be loaded.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MissingMedia {
+    /// The clip's file path exactly as the project stores it (for relinking).
+    pub path: String,
+    /// Why it could not be loaded.
+    pub reason: String,
+}
+
+impl std::fmt::Display for MissingMedia {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.path, self.reason)
+    }
+}
+
 /// UI/export cache mapping file paths on disk to shared immutable [`DecodedAudio`] buffers,
 /// and caching failed paths so `build_schedule` never probes missing files repeatedly at 60 fps.
 #[derive(Debug, Default)]
@@ -374,7 +389,7 @@ impl AudioBufferCache {
     /// returning `(schedule, warnings)` for any missing or unreadable files.
     ///
     /// Paths that already failed previously are served from `failed` without re-opening disk files.
-    pub fn build_schedule(&mut self, project: &Project) -> (AudioClipSchedule, Vec<String>) {
+    pub fn build_schedule(&mut self, project: &Project) -> (AudioClipSchedule, Vec<MissingMedia>) {
         self.build_schedule_for(project, |_, _| true, true)
     }
 
@@ -383,7 +398,7 @@ impl AudioBufferCache {
         project: &Project,
         start_tick: u64,
         end_tick: u64,
-    ) -> (AudioClipSchedule, Vec<String>) {
+    ) -> (AudioClipSchedule, Vec<MissingMedia>) {
         let any_solo = project
             .tracks
             .iter()
@@ -403,7 +418,7 @@ impl AudioBufferCache {
     }
 
     /// Builds a schedule using only media already resolved by the loader.
-    pub fn build_cached_schedule(&mut self, project: &Project) -> (AudioClipSchedule, Vec<String>) {
+    pub fn build_cached_schedule(&mut self, project: &Project) -> (AudioClipSchedule, Vec<MissingMedia>) {
         self.build_schedule_for(project, |_, _| true, false)
     }
 
@@ -412,7 +427,7 @@ impl AudioBufferCache {
         project: &Project,
         include: impl Fn(&daw_core::Track, &daw_core::AudioClip) -> bool,
         decode: bool,
-    ) -> (AudioClipSchedule, Vec<String>) {
+    ) -> (AudioClipSchedule, Vec<MissingMedia>) {
         let mut clips = Vec::new();
         let mut warnings = Vec::new();
         let tempo = project.tempo_map();
@@ -464,9 +479,11 @@ impl AudioBufferCache {
                         buffer,
                     }),
                     Err(error) => {
-                        let message = format!("{}: {error}", clip.file_path);
-                        if !warnings.contains(&message) {
-                            warnings.push(message);
+                        if !warnings.iter().any(|w: &MissingMedia| w.path == clip.file_path) {
+                            warnings.push(MissingMedia {
+                                path: clip.file_path.clone(),
+                                reason: error.to_string(),
+                            });
                         }
                     }
                 }

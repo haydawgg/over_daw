@@ -17,7 +17,9 @@ pub mod synth;
 mod tempo_clip;
 
 pub use audio_edit::{AudioEdit, AudioEditError, process_audio_window};
-pub use audio_file::{AudioBufferCache, AudioDecodeError, decode_audio_bytes, decode_audio_file};
+pub use audio_file::{
+    AudioBufferCache, AudioDecodeError, MissingMedia, decode_audio_bytes, decode_audio_file,
+};
 pub use audio_input::{AudioInput, MonitorFeed, recording_to_decoded, write_audio_buffer_wav, write_recording_wav};
 pub use clap_host::{
     ClapAudioNode, ClapHostError, ClapParamInfo, ClapPluginRack, DiscoveredClapPlugin,
