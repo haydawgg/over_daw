@@ -60,6 +60,7 @@ struct TrackChannel {
     auto_pan: Option<f32>,
     muted: bool,
     solo: bool,
+    frozen: bool,
     current_gain_l: f32,
     current_gain_r: f32,
     block_peak_l: f32,
@@ -81,6 +82,7 @@ struct ReturnInput {
 #[derive(Clone, Copy)]
 struct TrackParams {
     track_id: u64,
+    frozen: bool,
     patch: SynthPatch,
     volume: f32,
     pan: f32,
@@ -105,6 +107,7 @@ impl TrackChannel {
             auto_pan: None,
             muted: false,
             solo: false,
+            frozen: false,
             current_gain_l: 0.0,
             current_gain_r: 0.0,
             block_peak_l: 0.0,
@@ -136,6 +139,7 @@ impl TrackChannel {
         self.auto_pan = None;
         self.muted = params.muted;
         self.solo = params.solo;
+        self.frozen = params.frozen;
         let (gl, gr) = self.target_gains(any_solo);
         self.current_gain_l = gl;
         self.current_gain_r = gr;
@@ -153,6 +157,9 @@ impl TrackChannel {
         } else {
             0.0
         };
+        if self.frozen {
+            return (gate, gate);
+        }
         let pan_norm = (self.auto_pan.unwrap_or(self.pan) + 1.0) * 0.5;
         let angle = pan_norm * FRAC_PI_2;
         let mut pan_l = angle.cos();
@@ -233,7 +240,7 @@ impl TrackMixer {
     fn latencies(&self) -> (usize, usize) {
         let mut tracks = 0;
         let mut returns = 0;
-        for slot in self.channels.iter().filter(|slot| slot.in_use) {
+        for slot in self.channels.iter().filter(|slot| slot.in_use && !slot.frozen) {
             let (instrument, effects) = self.clap_rack.track_latencies(slot.track_id);
             if slot.is_return {
                 returns = returns.max(effects);
@@ -314,6 +321,14 @@ impl TrackMixer {
             return;
         }
         if let Some(slot) = self.find_slot_mut(params.track_id) {
+            if slot.frozen != params.frozen {
+                slot.synth.hard_reset();
+                slot.filter.reset();
+                slot.dry_compensation.reset();
+                slot.track_compensation.reset();
+                slot.return_alignment.reset();
+                slot.frozen = params.frozen;
+            }
             if immediate {
                 slot.synth.apply_patch_immediate(params.patch);
                 slot.filter.set_params_immediate(params.filter);
@@ -436,10 +451,15 @@ impl NoteSink for TrackMixer {
         source: NoteSource,
         note_id: Option<u64>,
     ) {
+        let Some(slot) = self.channels.iter_mut()
+            .find(|slot| slot.in_use && slot.track_id == track_id && !slot.frozen)
+        else {
+            return;
+        };
         if self.clap_rack.has_active_instrument(track_id) {
             self.clap_rack
                 .queue_note_on(track_id, 0, pitch, velocity, note_id);
-        } else if let Some(slot) = self.find_slot_mut(track_id) {
+        } else {
             slot.synth.note_on(pitch, velocity, source, note_id);
         }
     }
@@ -525,7 +545,8 @@ impl NoteSink for TrackMixer {
                 }
 
                 // Fast-path skip DSP work when track has no CLAP plugins and is completely silent & gated off.
-                let hears_input = !returns_pass && self.monitor.is_some() && slot.track_id == self.monitor_track;
+                let hears_input = !returns_pass && !slot.frozen
+                    && self.monitor.is_some() && slot.track_id == self.monitor_track;
                 if !returns_pass && !hears_input && max_latency == 0 && !self.clap_rack.has_any_plugin(slot.track_id)
                     && slot.synth.active_voice_count() == 0
                     && slot.current_gain_l < 1e-6
@@ -541,8 +562,11 @@ impl NoteSink for TrackMixer {
                     continue;
                 }
 
-                let (instrument_latency, effect_latency) =
-                    self.clap_rack.track_latencies(slot.track_id);
+                let (instrument_latency, effect_latency) = if slot.frozen {
+                    (0, 0)
+                } else {
+                    self.clap_rack.track_latencies(slot.track_id)
+                };
                 if let Some(index) = return_index {
                     let input = &self.returns[index];
                     self.scratch_l[..frames].copy_from_slice(&input.left[..frames]);
@@ -550,8 +574,10 @@ impl NoteSink for TrackMixer {
                 } else {
                     self.scratch_l[..frames].fill(0.0);
                     self.scratch_r[..frames].fill(0.0);
-                    slot.synth
-                        .render_add(&mut self.scratch_l, &mut self.scratch_r, frames);
+                    if !slot.frozen {
+                        slot.synth
+                            .render_add(&mut self.scratch_l, &mut self.scratch_r, frames);
+                    }
                     if let Some(ctx) = audio_ctx.filter(|ctx| ctx.playing) {
                         render_track_audio_clips(
                             &self.audio_clips,
@@ -566,12 +592,25 @@ impl NoteSink for TrackMixer {
                         feed.add_into(&mut self.scratch_l, &mut self.scratch_r, frames);
                         monitored = true;
                     }
-                    slot.dry_compensation.process(
-                        instrument_latency,
-                        &mut self.scratch_l[..frames],
-                        &mut self.scratch_r[..frames],
-                    );
-                    self.clap_rack.process_instrument_add(
+                    if !slot.frozen {
+                        slot.dry_compensation.process(
+                            instrument_latency,
+                            &mut self.scratch_l[..frames],
+                            &mut self.scratch_r[..frames],
+                        );
+                        self.clap_rack.process_instrument_add(
+                            slot.track_id,
+                            &mut self.scratch_l,
+                            &mut self.scratch_r,
+                            frames,
+                            transport.as_ref(),
+                        );
+                    }
+                }
+                if !slot.frozen {
+                    slot.filter
+                        .process_block(&mut self.scratch_l, &mut self.scratch_r, frames);
+                    self.clap_rack.process_effect_in_place(
                         slot.track_id,
                         &mut self.scratch_l,
                         &mut self.scratch_r,
@@ -579,15 +618,6 @@ impl NoteSink for TrackMixer {
                         transport.as_ref(),
                     );
                 }
-                slot.filter
-                    .process_block(&mut self.scratch_l, &mut self.scratch_r, frames);
-                self.clap_rack.process_effect_in_place(
-                    slot.track_id,
-                    &mut self.scratch_l,
-                    &mut self.scratch_r,
-                    frames,
-                    transport.as_ref(),
-                );
                 // Instrument tracks line up with the longest instrument chain (sends are
                 // tapped there); returns line up with the longest return chain.
                 let compensation = if returns_pass {
@@ -667,6 +697,7 @@ pub struct AudioEngine {
     sample_position: u64,
     current_master_gain: f32,
     target_master_gain: f32,
+    output_soft_clip: bool,
     gain_smooth_coeff: f32,
     scratch_left: Vec<f32>,
     scratch_right: Vec<f32>,
@@ -695,6 +726,7 @@ impl AudioEngine {
         let mut engine_and_ch = Self::create_empty(sample_rate, initial_sequence, loop_region);
         engine_and_ch.0.mixer.upsert_track_immediate(TrackParams {
             track_id: 1,
+            frozen: false,
             patch: SynthPatch::default(),
             volume: 0.8,
             pan: 0.0,
@@ -745,6 +777,7 @@ impl AudioEngine {
         for track in project.tracks.iter().take(MAX_TRACKS) {
             engine.mixer.upsert_track_immediate(TrackParams {
                 track_id: track.id,
+                frozen: track.is_frozen(),
                 patch: track.patch,
                 volume: track.volume,
                 pan: track.pan,
@@ -793,6 +826,7 @@ impl AudioEngine {
             sample_position: 0,
             current_master_gain: 0.8,
             target_master_gain: 0.8,
+            output_soft_clip: true,
             gain_smooth_coeff: compute_gain_smooth_coeff(sample_rate),
             scratch_left: vec![0.0; MAX_BLOCK_FRAMES],
             scratch_right: vec![0.0; MAX_BLOCK_FRAMES],
@@ -852,6 +886,11 @@ impl AudioEngine {
     /// zero locks, and zero logging.
     pub fn render_interleaved_f32(&mut self, output: &mut [f32], channels: usize) {
         self.render_interleaved_with(output, channels, |s| s);
+    }
+
+    /// Preserve pre-master headroom for floating-point track renders.
+    pub(crate) fn disable_output_soft_clip(&mut self) {
+        self.output_soft_clip = false;
     }
 
     /// Renders interleaved audio into an arbitrary sample type `T` using `convert`.
@@ -953,7 +992,7 @@ impl AudioEngine {
                 peak_left = peak_left.max(l.abs());
                 peak_right = peak_right.max(r.abs());
 
-                let (l, r) = (soft_clip(l), soft_clip(r));
+                let (l, r) = if self.output_soft_clip { (soft_clip(l), soft_clip(r)) } else { (l, r) };
                 let base = i * channels;
                 if channels == 1 {
                     out_slice[base] = convert(0.5 * (l + r));
@@ -1145,6 +1184,7 @@ impl AudioEngine {
                 }
                 Command::UpsertTrack {
                     track_id,
+                    frozen,
                     patch,
                     volume,
                     pan,
@@ -1154,6 +1194,7 @@ impl AudioEngine {
                 } => {
                     self.mixer.upsert_track(TrackParams {
                         track_id,
+                        frozen,
                         patch,
                         volume,
                         pan,
@@ -1728,6 +1769,7 @@ mod tests {
                         });
                         let _ = channels.cmd_tx.push(Command::UpsertTrack {
                             track_id: 99,
+                            frozen: false,
                             patch: SynthPatch::default(),
                             volume: 0.6,
                             pan: 0.0,
@@ -2216,6 +2258,7 @@ mod tests {
             .cmd_tx
             .push(Command::UpsertTrack {
                 track_id: 999,
+                frozen: false,
                 patch: SynthPatch::default(),
                 volume: 1.0,
                 pan: 0.0,

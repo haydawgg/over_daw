@@ -243,6 +243,7 @@ impl DawApp {
             self.files.export = ExportDialog::default();
         }
         self.media_loader.reset();
+        self.track_render = None;
         self.selected_track_id = self.project.tracks.first().map(|track| track.id);
         self.selected_clip = first_selected_clip(&self.project, self.selected_track_id);
         self.bottom_tab = crate::BottomTab::PianoRoll;
@@ -262,7 +263,7 @@ impl DawApp {
         let mut saved = self.project.clone();
         if let Some(folder) = path.parent().and_then(|dir| std::path::absolute(dir).ok()) {
             for track in &mut saved.tracks {
-                for reference in track.audio_clips.iter_mut().map(|clip| &mut clip.file_path)
+                for reference in track.audio_clips.iter_mut().chain(&mut track.frozen).map(|clip| &mut clip.file_path)
                     .chain(track.clap_instrument.iter_mut().chain(&mut track.clap_effects).map(|plugin| &mut plugin.bundle_path)) {
                     if let Ok(relative) = Path::new(reference).strip_prefix(&folder) {
                         *reference = relative.to_string_lossy().into_owned();
@@ -899,7 +900,7 @@ impl DawApp {
             .project
             .tracks
             .iter()
-            .flat_map(|track| &track.audio_clips)
+            .flat_map(daw_core::Track::media_clips)
             .map(|clip| PathBuf::from(&clip.file_path))
             .filter(|path| self.audio_cache.cached_failure(path).is_some())
             .collect::<Vec<_>>();
@@ -999,7 +1000,7 @@ fn resolve_project_paths(project: &mut Project, path: &Path) {
         }
     };
     for track in &mut project.tracks {
-        for clip in &mut track.audio_clips {
+        for clip in track.audio_clips.iter_mut().chain(&mut track.frozen) {
             resolve(&mut clip.file_path);
         }
         for plugin in track
@@ -1021,8 +1022,7 @@ fn check_destination(
         .into_iter()
         .chain(project.tracks.iter().flat_map(|track| {
             track
-                .audio_clips
-                .iter()
+                .media_clips()
                 .map(|clip| Path::new(&clip.file_path))
                 .chain(
                     track

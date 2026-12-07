@@ -22,7 +22,7 @@ pub use clap_host::{
 };
 pub use export::{
     ExportConfig, ExportError, ExportOptions, ExportRange, ExportSummary, WavFormat,
-    export_project_to_wav, export_project_to_wav_with_options,
+    export_project_to_wav, export_project_to_wav_with_options, export_tracks_to_wav,
 };
 pub use fx::{StereoDelay, StereoReverb, StereoSvfFilter};
 pub use graph::{AudioEngine, EngineChannels, MAX_BLOCK_FRAMES};

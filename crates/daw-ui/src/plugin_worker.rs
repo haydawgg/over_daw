@@ -16,6 +16,8 @@ struct Render {
     config: ExportConfig,
     overwrite: bool,
     allow_missing_media: bool,
+    #[serde(default)]
+    track_id: Option<u64>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -65,12 +67,15 @@ pub fn run_requested() -> Option<io::Result<()>> {
                 allow_missing_media: job.allow_missing_media,
                 project_path: job.origin.as_deref(),
             };
-            let result = match daw_engine::export_project_to_wav_with_options(
-                &job.project,
-                &job.path,
-                job.config,
-                options,
-            ) {
+            let rendered = match job.track_id {
+                Some(id) => daw_engine::export_tracks_to_wav(
+                    &job.project, &job.path, job.config, options, &[id],
+                ),
+                None => daw_engine::export_project_to_wav_with_options(
+                    &job.project, &job.path, job.config, options,
+                ),
+            };
+            let result = match rendered {
                 Ok(summary) => RenderResult::Finished(summary),
                 Err(ExportError::MissingMedia(paths)) => RenderResult::Missing(paths),
                 Err(error) => RenderResult::Failed(error.to_string()),
@@ -89,17 +94,40 @@ pub fn export(
     overwrite: bool,
     allow_missing_media: bool,
 ) -> Result<ExportSummary, ExportError> {
-    let dir = tempfile::tempdir()?;
-    let input = dir.path().join("render.json");
-    let output = dir.path().join("result.json");
-    let job = Render {
+    run_render(Render {
         project,
         path,
         origin,
         config,
         overwrite,
         allow_missing_media,
-    };
+        track_id: None,
+    })
+}
+
+pub fn render_track(
+    project: Project,
+    path: PathBuf,
+    origin: Option<PathBuf>,
+    config: ExportConfig,
+    track_id: u64,
+) -> Result<ExportSummary, ExportError> {
+    run_render(Render {
+        project,
+        path,
+        origin,
+        config,
+        // The caller reserved this unique path before starting the worker.
+        overwrite: true,
+        allow_missing_media: false,
+        track_id: Some(track_id),
+    })
+}
+
+fn run_render(job: Render) -> Result<ExportSummary, ExportError> {
+    let dir = tempfile::tempdir()?;
+    let input = dir.path().join("render.json");
+    let output = dir.path().join("result.json");
     serde_json::to_writer(fs::File::create(&input)?, &job).map_err(io::Error::other)?;
     child("--render-wav", &input, &output)?;
     match serde_json::from_reader(fs::File::open(output)?).map_err(io::Error::other)? {

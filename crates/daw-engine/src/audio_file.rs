@@ -319,7 +319,7 @@ impl AudioBufferCache {
         let paths: std::collections::HashSet<&Path> = project
             .tracks
             .iter()
-            .flat_map(|track| &track.audio_clips)
+            .flat_map(daw_core::Track::media_clips)
             .map(|clip| Path::new(&clip.file_path))
             .collect();
         self.entries
@@ -379,7 +379,7 @@ impl AudioBufferCache {
         let mut warnings = Vec::new();
 
         for track in project.tracks.iter().take(MAX_TRACKS) {
-            for ac in &track.audio_clips {
+            for ac in track.playback_audio_clips() {
                 if !include(track, ac) {
                     continue;
                 }

@@ -69,7 +69,7 @@ impl ExportRange {
                             .map(|clip| clip.start_tick.saturating_add(clip.length_ticks))
                             .chain(
                                 track
-                                    .audio_clips
+                                    .playback_audio_clips()
                                     .iter()
                                     .map(|clip| clip.start_tick.saturating_add(clip.length_ticks)),
                             )
@@ -83,7 +83,7 @@ impl ExportRange {
     }
 }
 
-/// Configuration for [`export_project_to_wav`].
+/// Configuration for [`export_project_to_wav`] and [`export_tracks_to_wav`].
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq)]
 pub struct ExportConfig {
     pub sample_rate: u32,
@@ -209,14 +209,61 @@ pub fn export_project_to_wav_with_options(
     config: ExportConfig,
     options: ExportOptions<'_>,
 ) -> Result<ExportSummary, ExportError> {
-    validate_destination(project, path, options.project_path)?;
+    render_to_wav(project, project, path, config, options, false)
+}
+
+/// Renders selected instrument and audio tracks together to a stereo WAV.
+///
+/// Selection overrides mute and solo. The render includes the track inserts,
+/// faders, pan, automation, and configured tail. Sends and returns are excluded,
+/// and the master effects are bypassed at unity master gain. Float32 track
+/// renders preserve headroom so they can be mixed again.
+///
+/// [`ExportRange::FullSong`] uses the selected tracks' clips. If no source tracks
+/// match `track_ids`, this returns [`ExportError::EmptyRange`].
+pub fn export_tracks_to_wav(
+    project: &Project,
+    path: &Path,
+    config: ExportConfig,
+    options: ExportOptions<'_>,
+    track_ids: &[u64],
+) -> Result<ExportSummary, ExportError> {
+    let mut render_project = project.clone();
+    render_project
+        .tracks
+        .retain(|track| !track.is_return() && track_ids.contains(&track.id));
+    if render_project.tracks.is_empty() {
+        return Err(ExportError::EmptyRange);
+    }
+
+    for track in &mut render_project.tracks {
+        track.muted = false;
+        track.solo = false;
+        track.sends.clear();
+    }
+    render_project.master_volume = 1.0;
+    render_project.master_delay.enabled = false;
+    render_project.master_reverb.enabled = false;
+
+    render_to_wav(&render_project, project, path, config, options, config.format == WavFormat::Float32)
+}
+
+fn render_to_wav(
+    render_project: &Project,
+    source_project: &Project,
+    path: &Path,
+    config: ExportConfig,
+    options: ExportOptions<'_>,
+    preserve_headroom: bool,
+) -> Result<ExportSummary, ExportError> {
+    validate_destination(source_project, path, options.project_path)?;
     if path.try_exists()? && !options.overwrite {
         return Err(ExportError::DestinationExists);
     }
     let sample_rate = config.sample_rate.clamp(8_000, 192_000);
-    let bpm = project.transport.bpm;
+    let bpm = render_project.transport.bpm;
 
-    let (start_tick, end_tick) = config.range.bounds(project);
+    let (start_tick, end_tick) = config.range.bounds(render_project);
 
     if end_tick <= start_tick {
         return Err(ExportError::EmptyRange);
@@ -253,21 +300,29 @@ pub fn export_project_to_wav_with_options(
 
     let mut buffer_cache = AudioBufferCache::default();
     // Include media before the range when pre-rolling effects and instruments.
-    let (audio_schedule, warnings) = buffer_cache.build_export_schedule(project, 0, end_tick);
+    let (audio_schedule, warnings) =
+        buffer_cache.build_export_schedule(render_project, 0, end_tick);
     if !warnings.is_empty() && !options.allow_missing_media {
         return Err(ExportError::MissingMedia(warnings));
     }
     // The plugin instances outlive the audio nodes, including during error unwinding.
     let mut mounted_claps = Vec::new();
     let (mut engine, mut channels) =
-        AudioEngine::from_project_with_audio(sample_rate, project, audio_schedule);
+        AudioEngine::from_project_with_audio(sample_rate, render_project, audio_schedule);
+    if preserve_headroom {
+        engine.disable_output_soft_clip();
+    }
 
-    let any_solo = project.tracks.iter().take(MAX_TRACKS).any(|track| track.solo && !track.is_return());
-    for track in project
+    let any_solo = render_project
         .tracks
         .iter()
         .take(MAX_TRACKS)
-        .filter(|track| !track.muted && (track.is_return() || !any_solo || track.solo))
+        .any(|track| track.solo && !track.is_return());
+    for track in render_project
+        .tracks
+        .iter()
+        .take(MAX_TRACKS)
+        .filter(|track| !track.is_frozen() && !track.muted && (track.is_return() || !any_solo || track.solo))
     {
         let effects = track
             .clap_effects
@@ -341,6 +396,7 @@ pub fn export_project_to_wav_with_options(
             &mut buffer,
             frames,
             config.format,
+            preserve_headroom,
             &mut peak_amplitude,
             &mut frames_written,
             &mut skip_frames,
@@ -352,7 +408,7 @@ pub fn export_project_to_wav_with_options(
     while channels.clap_garbage_rx.pop().is_ok() {}
     drop(mounted_claps);
     writer.finalize()?;
-    validate_destination(project, path, options.project_path)?;
+    validate_destination(source_project, path, options.project_path)?;
     output.commit(options.overwrite)?;
 
     Ok(ExportSummary {
@@ -433,8 +489,7 @@ fn validate_destination(
         .into_iter()
         .chain(project.tracks.iter().flat_map(|track| {
             track
-                .audio_clips
-                .iter()
+                .media_clips()
                 .map(|clip| Path::new(&clip.file_path))
                 .chain(
                     track
@@ -461,6 +516,7 @@ fn render_frames_to_wav(
     buffer: &mut [f32],
     total_frames: u64,
     format: WavFormat,
+    preserve_headroom: bool,
     peak_amplitude: &mut f32,
     frames_written: &mut u64,
     skip_frames: &mut u64,
@@ -475,7 +531,7 @@ fn render_frames_to_wav(
         *skip_frames -= skip;
         for &sample in &slice[skip as usize * 2..] {
             let clean = if sample.is_finite() {
-                sample.clamp(-1.0, 1.0)
+                if preserve_headroom { sample } else { sample.clamp(-1.0, 1.0) }
             } else {
                 0.0
             };
@@ -519,33 +575,137 @@ mod tests {
         std::fs::write(&source, original).unwrap();
         std::fs::hard_link(&source, &alias).unwrap();
         let mut project = Project::demo_4bar();
+        let selected_id = project.tracks[0].id;
+        let recording_id = project.add_track("Recording track").unwrap();
         project
-            .add_audio_clip(
-                project.tracks[0].id,
-                "Recording",
-                source.to_string_lossy(),
-                0,
-                960,
-            )
+            .add_audio_clip(recording_id, "Recording", source.to_string_lossy(), 0, 960)
             .unwrap();
+        let config = ExportConfig::default();
+        let options = ExportOptions {
+            overwrite: true,
+            allow_missing_media: true,
+            project_path: None,
+        };
         for path in [&source, &alias] {
             assert!(matches!(
-                export_project_to_wav_with_options(
-                    &project,
-                    path,
-                    ExportConfig::default(),
-                    ExportOptions {
-                        overwrite: true,
-                        allow_missing_media: true,
-                        project_path: None,
-                    }
-                ),
+                export_project_to_wav_with_options(&project, path, config, options),
+                Err(ExportError::ProtectedDestination)
+            ));
+            assert!(matches!(
+                export_tracks_to_wav(&project, path, config, options, &[selected_id]),
                 Err(ExportError::ProtectedDestination)
             ));
         }
         assert_eq!(std::fs::read(&source).unwrap(), original);
         std::fs::remove_file(alias).unwrap();
         std::fs::remove_file(source).unwrap();
+    }
+
+    #[test]
+    fn selected_track_export_matches_neutral_master_dry_solo() {
+        let dry_path = temp_wav_path("dry_solo");
+        let selected_path = temp_wav_path("selected_track");
+        let source_path = temp_wav_path("selected_media");
+        let missing_path = temp_wav_path("unselected_media");
+        let sample_rate = 8_000;
+        let end_tick = 960;
+        crate::audio_input::write_recording_wav(&source_path, sample_rate, &[0.15; 8_000]).unwrap();
+
+        let mut project = Project::demo_4bar();
+        let track = &mut project.tracks[0];
+        let selected_id = track.id;
+        track.clips[0].length_ticks = end_tick;
+        track.muted = true;
+        track.volume = 0.5;
+        track.pan_automation.enabled = true;
+        track.pan_automation.insert_point(0, -0.6);
+        track.pan_automation.insert_point(end_tick, 0.4);
+        track.clap_effects.push(daw_core::ClapPluginConfig {
+            bundle_path: crate::clap_host::BUILTIN_BUNDLE_PATH.to_owned(),
+            plugin_id: "org.overdaw.compressor".to_owned(),
+            ..Default::default()
+        });
+        project
+            .add_audio_clip(
+                selected_id,
+                "Take",
+                source_path.to_string_lossy(),
+                0,
+                end_tick,
+            )
+            .unwrap();
+
+        let other_id = project.add_track("Other track").unwrap();
+        project.track_mut(other_id).unwrap().solo = true;
+        project
+            .add_audio_clip(
+                other_id,
+                "Missing take",
+                missing_path.to_string_lossy(),
+                0,
+                4 * end_tick,
+            )
+            .unwrap();
+        let return_id = project.add_return_track("Return").unwrap();
+        assert!(project.set_send_level(selected_id, return_id, 1.0));
+        let return_track = project.track_mut(return_id).unwrap();
+        return_track.clap_effects.push(daw_core::ClapPluginConfig {
+            bundle_path: missing_path
+                .with_extension("clap")
+                .to_string_lossy()
+                .into_owned(),
+            plugin_id: "org.overdaw.test.missing".to_owned(),
+            ..Default::default()
+        });
+        project.master_volume = 0.0;
+        project.master_delay.enabled = true;
+        project.master_reverb.enabled = true;
+
+        let config = ExportConfig {
+            sample_rate,
+            format: WavFormat::Float32,
+            range: ExportRange::FullSong,
+            tail_secs: 0.25,
+        };
+        let selected = export_tracks_to_wav(
+            &project,
+            &selected_path,
+            config,
+            ExportOptions::default(),
+            &[selected_id, return_id],
+        )
+        .unwrap();
+
+        let track = project.track_mut(selected_id).unwrap();
+        track.muted = false;
+        track.solo = true;
+        track.sends.clear();
+        project.track_mut(other_id).unwrap().solo = false;
+        project.track_mut(return_id).unwrap().muted = true;
+        project.master_volume = 1.0;
+        project.master_delay.enabled = false;
+        project.master_reverb.enabled = false;
+        project.transport.loop_region.end_tick = end_tick;
+        let dry = export_project_to_wav(
+            &project,
+            &dry_path,
+            ExportConfig {
+                range: ExportRange::LoopRegion,
+                ..config
+            },
+        )
+        .unwrap();
+
+        assert_eq!(selected.frames_written, 4_000 + 2_000);
+        assert!(selected.peak_amplitude > 0.01);
+        assert_eq!(selected, dry);
+        assert_eq!(
+            std::fs::read(&selected_path).unwrap(),
+            std::fs::read(&dry_path).unwrap()
+        );
+        for path in [selected_path, dry_path, source_path] {
+            std::fs::remove_file(path).unwrap();
+        }
     }
 
     #[test]

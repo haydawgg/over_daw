@@ -420,6 +420,9 @@ pub struct Track {
     pub clips: Vec<Clip>,
     #[serde(default)]
     pub audio_clips: Vec<AudioClip>,
+    /// Post-fader render used while the original clips and plug-ins are frozen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frozen: Option<AudioClip>,
     #[serde(default)]
     pub clap_instrument: Option<ClapPluginConfig>,
     /// Insert effects, processed in order (at most [`MAX_TRACK_EFFECTS`]).
@@ -466,6 +469,7 @@ impl Track {
             filter: FilterParams::default(),
             clips: Vec::new(),
             audio_clips: Vec::new(),
+            frozen: None,
             clap_instrument: None,
             clap_effects: Vec::new(),
             legacy_clap_effect: None,
@@ -481,6 +485,26 @@ impl Track {
     #[must_use]
     pub fn is_return(&self) -> bool {
         self.kind == TrackKind::Return
+    }
+
+    #[must_use]
+    pub fn is_frozen(&self) -> bool {
+        self.frozen.is_some()
+    }
+
+    #[must_use]
+    pub fn accepts_clips(&self) -> bool {
+        !self.is_return() && !self.is_frozen()
+    }
+
+    /// Audio referenced by the project, including the frozen render and its source clips.
+    pub fn media_clips(&self) -> impl Iterator<Item = &AudioClip> {
+        self.audio_clips.iter().chain(&self.frozen)
+    }
+
+    /// Audio the engine plays in the current state.
+    pub fn playback_audio_clips(&self) -> &[AudioClip] {
+        self.frozen.as_ref().map_or(self.audio_clips.as_slice(), std::slice::from_ref)
     }
 
     /// Engine routing for this track: whether it is a return and its sends, padded with zeros.
@@ -735,7 +759,7 @@ impl Project {
                     max_id = max_id.max(note.id);
                 }
             }
-            for audio_clip in &track.audio_clips {
+            for audio_clip in track.media_clips() {
                 max_id = max_id.max(audio_clip.id);
             }
         }
@@ -813,6 +837,7 @@ impl Project {
                 filter: FilterParams::default(),
                 clips: Vec::new(),
                 audio_clips: Vec::new(),
+                frozen: None,
                 clap_instrument: None,
                 clap_effects: Vec::new(),
             legacy_clap_effect: None,
@@ -864,7 +889,7 @@ impl Project {
                     max_id = max_id.max(note.id);
                 }
             }
-            for audio_clip in &track.audio_clips {
+            for audio_clip in track.media_clips() {
                 max_id = max_id.max(audio_clip.id);
             }
         }
@@ -913,7 +938,7 @@ impl Project {
                     note.duration_ticks = note.duration_ticks.max(1);
                 }
             }
-            for audio_clip in &mut track.audio_clips {
+            for audio_clip in track.audio_clips.iter_mut().chain(&mut track.frozen) {
                 repair_unique_id(&mut audio_clip.id, &mut seen_ids, &mut next_fresh);
                 audio_clip.length_ticks = audio_clip.length_ticks.max(1);
                 audio_clip.offset_secs = sanitize_offset_secs(audio_clip.offset_secs);
@@ -946,10 +971,14 @@ impl Project {
             for param in &mut track.param_automation {
                 param.lane.sanitize(0.0..=1.0);
             }
+            if track.is_frozen() {
+                track.armed = false;
+            }
             if track.is_return() {
                 // Returns take their input from sends only.
                 track.clips.clear();
                 track.audio_clips.clear();
+                track.frozen = None;
                 track.clap_instrument = None;
                 track.armed = false;
                 track.sends.clear();
@@ -1121,6 +1150,7 @@ impl Project {
             filter: FilterParams::default(),
             clips: vec![clip],
             audio_clips: Vec::new(),
+            frozen: None,
             clap_instrument: None,
             clap_effects: Vec::new(),
             legacy_clap_effect: None,
@@ -1169,7 +1199,7 @@ impl Project {
 
     /// Looks up a mutable clip by `(track_id, clip_id)`.
     pub fn clip_mut(&mut self, track_id: u64, clip_id: u64) -> Option<&mut Clip> {
-        self.track_mut(track_id)?
+        self.track_mut(track_id).filter(|t| !t.is_frozen())?
             .clips
             .iter_mut()
             .find(|c| c.id == clip_id)
@@ -1193,6 +1223,7 @@ impl Project {
             filter: FilterParams::default(),
             clips: Vec::new(),
             audio_clips: Vec::new(),
+            frozen: None,
             clap_instrument: None,
             clap_effects: Vec::new(),
             legacy_clap_effect: None,
@@ -1302,7 +1333,7 @@ impl Project {
             clip.id = self.allocate_id();
             clip.reassign_note_ids(|| self.allocate_id());
         }
-        for clip in &mut copy.audio_clips {
+        for clip in copy.audio_clips.iter_mut().chain(&mut copy.frozen) {
             clip.id = self.allocate_id();
         }
         let id = copy.id;
@@ -1374,7 +1405,7 @@ impl Project {
         start_tick: u64,
         length_ticks: u64,
     ) -> Option<u64> {
-        if self.track(track_id)?.is_return() {
+        if !self.track(track_id)?.accepts_clips() {
             return None;
         }
         let clip_id = self.allocate_id();
@@ -1418,7 +1449,7 @@ impl Project {
 
     /// Deletes a clip by ID from `track_id`. Returns `true` if a clip was removed.
     pub fn delete_clip(&mut self, track_id: u64, clip_id: u64) -> bool {
-        let Some(track) = self.track_mut(track_id) else {
+        let Some(track) = self.track_mut(track_id).filter(|t| !t.is_frozen()) else {
             return false;
         };
         let before = track.clips.len();
@@ -1437,7 +1468,7 @@ impl Project {
 
     /// Looks up a mutable audio clip by `(track_id, clip_id)`.
     pub fn audio_clip_mut(&mut self, track_id: u64, clip_id: u64) -> Option<&mut AudioClip> {
-        self.track_mut(track_id)?
+        self.track_mut(track_id).filter(|t| !t.is_frozen())?
             .audio_clips
             .iter_mut()
             .find(|c| c.id == clip_id)
@@ -1452,7 +1483,7 @@ impl Project {
         start_tick: u64,
         length_ticks: u64,
     ) -> Option<u64> {
-        if self.track(track_id)?.is_return() {
+        if !self.track(track_id)?.accepts_clips() {
             return None;
         }
         let clip_id = self.allocate_id();
@@ -1512,7 +1543,7 @@ impl Project {
 
     /// Deletes an audio clip by ID from `track_id`. Returns `true` if removed.
     pub fn delete_audio_clip(&mut self, track_id: u64, clip_id: u64) -> bool {
-        let Some(track) = self.track_mut(track_id) else {
+        let Some(track) = self.track_mut(track_id).filter(|t| !t.is_frozen()) else {
             return false;
         };
         let before = track.audio_clips.len();
@@ -1812,7 +1843,7 @@ impl Project {
     pub fn compile_sequence(&self) -> SequenceData {
         let mut events = Vec::new();
 
-        for track in &self.tracks {
+        for track in self.tracks.iter().filter(|t| !t.is_frozen()) {
             for clip in &track.clips {
                 if clip.length_ticks == 0 {
                     continue;
@@ -1864,6 +1895,7 @@ impl Project {
         let automation = self
             .tracks
             .iter()
+            .filter(|track| !track.is_frozen())
             .filter_map(|track| {
                 let lane = |lane: &AutomationLane| {
                     if lane.is_active() { lane.points.clone() } else { Vec::new() }
@@ -2316,6 +2348,7 @@ mod tests {
             filter: FilterParams::default(),
             clips: vec![clip_ok, clip_empty],
             audio_clips: Vec::new(),
+            frozen: None,
             clap_instrument: None,
             clap_effects: Vec::new(),
             legacy_clap_effect: None,

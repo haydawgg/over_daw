@@ -306,6 +306,7 @@ pub enum Command {
     SetMasterReverb(MasterReverbParams),
     /// Create or synchronize a track DSP channel strip inside the engine mixer.
     UpsertTrack {
+        frozen: bool,
         track_id: u64,
         patch: SynthPatch,
         volume: f32,
