@@ -13,6 +13,7 @@ realtime = ["cpal/realtime"]
 realtime-dbus = ["cpal/realtime-dbus"]
 
 [dependencies]
+audio-stretch = { version = "0.1.0", default-features = false }
 daw-core.workspace = true
 cpal.workspace = true
 rtrb.workspace = true
