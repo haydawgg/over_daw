@@ -178,13 +178,9 @@ impl DawApp {
                     }
                     if self.gesture_in_progress { self.history.end_gesture(&self.project); self.gesture_in_progress = false; }
                     let before = self.project.clone();
-                    let bpm = self.project.transport.bpm;
-                    let length_ticks = daw_core::sample_to_tick(
-                        buffer.frame_count() as u64,
-                        bpm,
-                        buffer.sample_rate,
-                    )
-                    .max(1);
+                    let tempo = self.project.tempo_map();
+                    let end = tempo.seconds_to_tick(tempo.tick_to_seconds(tick) + buffer.duration_secs());
+                    let length_ticks = end.saturating_sub(tick).max(1);
                     let name = path
                         .file_stem()
                         .and_then(|stem| stem.to_str())
@@ -198,6 +194,9 @@ impl DawApp {
                     ) else {
                         continue;
                     };
+                    if let Some(clip) = self.project.audio_clip_mut(track_id, id) {
+                        clip.duration_secs = Some(buffer.duration_secs());
+                    }
                     self.history.record_snapshot(&before);
                     self.update_dirty_state();
                     self.selected_track_id = Some(track_id);

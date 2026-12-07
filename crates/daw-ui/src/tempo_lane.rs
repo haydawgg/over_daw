@@ -1,0 +1,254 @@
+//! Arrangement controls for step tempo changes.
+
+use daw_core::{MAX_BPM, MIN_BPM, Project, TempoPoint, normalize_tempo_points, snap_tick};
+use eframe::egui;
+
+use crate::theme::{palette, role};
+
+pub(crate) const HEIGHT: f32 = 60.0;
+
+#[derive(Default)]
+pub(crate) struct TempoLane {
+    pub visible: bool,
+    drag: Option<TempoEdit>,
+    editor: Option<TempoEdit>,
+    menu: Option<TempoEdit>,
+}
+
+#[derive(Clone, Copy)]
+struct TempoEdit {
+    previous_tick: Option<u64>,
+    point: TempoPoint,
+}
+
+pub(crate) struct LaneLayout {
+    pub origin_x: f32,
+    pub px_per_tick: f32,
+    pub end_tick: u64,
+    pub snap_step: u64,
+}
+
+impl TempoLane {
+    pub(crate) fn draw(
+        &mut self,
+        ui: &mut egui::Ui,
+        response: &egui::Response,
+        layout: LaneLayout,
+        project: &mut Project,
+    ) -> bool {
+        let rect = response.rect;
+        let plot = rect.shrink2(egui::vec2(0.0, 8.0));
+        let pos = |point: TempoPoint| {
+            let y = (point.bpm - MIN_BPM) / (MAX_BPM - MIN_BPM);
+            egui::pos2(
+                layout.origin_x + point.tick as f32 * layout.px_per_tick,
+                egui::lerp(plot.bottom()..=plot.top(), y as f32),
+            )
+        };
+        let tick_at = |x: f32| {
+            snap_tick(
+                ((x - layout.origin_x) / layout.px_per_tick).max(0.0) as u64,
+                layout.snap_step,
+            )
+            .clamp(
+                layout.snap_step.max(1).min(layout.end_tick),
+                layout.end_tick,
+            )
+        };
+        let hit = |at: egui::Pos2| {
+            project
+                .tempo_points
+                .iter()
+                .copied()
+                .filter(|&point| pos(point).distance(at) <= 9.0)
+                .min_by(|&a, &b| pos(a).distance_sq(at).total_cmp(&pos(b).distance_sq(at)))
+        };
+        let edit_at = |at| match hit(at) {
+            Some(point) => TempoEdit {
+                previous_tick: Some(point.tick),
+                point,
+            },
+            None => {
+                let tick = tick_at(at.x);
+                let tempo = project.tempo_map();
+                TempoEdit {
+                    previous_tick: None,
+                    point: TempoPoint {
+                        tick,
+                        bpm: tempo.bpm_at_tick(tick),
+                    },
+                }
+            }
+        };
+
+        if let Some(at) = response.interact_pointer_pos() {
+            if response.double_clicked() {
+                self.editor = Some(edit_at(at));
+            }
+            if response.secondary_clicked() {
+                self.menu = Some(edit_at(at));
+            }
+        }
+        if response.drag_started()
+            && let Some(at) = ui.input(|i| i.pointer.press_origin())
+            && let Some(point) = hit(at)
+        {
+            self.drag = Some(TempoEdit {
+                previous_tick: Some(point.tick),
+                point,
+            });
+        }
+        if let Some(drag) = &mut self.drag
+            && let Some(at) = ui.input(|i| i.pointer.interact_pos())
+        {
+            drag.point.tick = tick_at(at.x);
+            let norm = ((plot.bottom() - at.y) / plot.height()).clamp(0.0, 1.0);
+            let bpm = MIN_BPM + f64::from(norm) * (MAX_BPM - MIN_BPM);
+            drag.point.bpm = (bpm * 10.0).round() / 10.0;
+        }
+
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 0.0, palette::BG0);
+        let stroke = egui::Stroke::new(1.5, role::ACCENT);
+        let mut prior = pos(TempoPoint {
+            tick: 0,
+            bpm: project.transport.bpm,
+        });
+        // The full BPM range spans only a few dozen pixels, so each segment carries its value.
+        let label = |at: egui::Pos2, bpm: f64| {
+            let above = at.y - plot.top() > plot.bottom() - at.y;
+            painter.text(
+                at + egui::vec2(6.0, if above { -3.0 } else { 3.0 }),
+                if above { egui::Align2::LEFT_BOTTOM } else { egui::Align2::LEFT_TOP },
+                format!("{bpm:.0}"),
+                egui::FontId::proportional(10.0),
+                palette::TEXT_MUTED,
+            );
+        };
+        label(prior, project.transport.bpm);
+        for &point in &project.tempo_points {
+            let at = pos(point);
+            painter.hline(prior.x..=at.x, prior.y, stroke);
+            painter.vline(at.x, prior.y.min(at.y)..=prior.y.max(at.y), stroke);
+            painter.circle_filled(at, 4.0, role::ACCENT);
+            if self.drag.is_none_or(|drag| drag.previous_tick != Some(point.tick)) {
+                label(at, point.bpm);
+            }
+            prior = at;
+        }
+        painter.hline(prior.x..=rect.right().max(prior.x), prior.y, stroke);
+        if let Some(drag) = self.drag {
+            let at = pos(drag.point);
+            painter.circle_stroke(at, 5.0, egui::Stroke::new(2.0, egui::Color32::WHITE));
+            painter.text(
+                at + egui::vec2(7.0, 0.0),
+                egui::Align2::LEFT_CENTER,
+                format!("{:.1} BPM", drag.point.bpm),
+                egui::FontId::proportional(11.0),
+                palette::TEXT,
+            );
+        }
+
+        let mut changed = false;
+        if response.drag_stopped()
+            && let Some(edit) = self.drag.take()
+        {
+            changed |= apply_edit(project, edit, false);
+        } else if !ui.input(|i| i.pointer.primary_down()) {
+            self.drag = None;
+        }
+        response.context_menu(|ui| {
+            let Some(edit) = self.menu else { return };
+            let label = if edit.previous_tick.is_some() {
+                "Edit Tempo Change…"
+            } else {
+                "Add Tempo Change…"
+            };
+            if ui.button(label).clicked() {
+                self.editor = Some(edit);
+                ui.close();
+            }
+            if edit.previous_tick.is_some() && ui.button("Delete Tempo Change").clicked() {
+                changed |= apply_edit(project, edit, true);
+                ui.close();
+            }
+        });
+        if let Some(mut edit) = self.editor {
+            let mut open = true;
+            egui::Window::new("Tempo Change")
+                .id(egui::Id::unique("arrangement_tempo_change"))
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .show(ui.ctx(), |ui| {
+                    ui.label(
+                        daw_core::tick_to_musical_position(
+                            edit.point.tick,
+                            project.transport.time_signature,
+                        )
+                        .to_string(),
+                    );
+                    ui.add(
+                        egui::DragValue::new(&mut edit.point.bpm)
+                            .range(MIN_BPM..=MAX_BPM)
+                            .fixed_decimals(1)
+                            .speed(0.2)
+                            .suffix(" BPM"),
+                    );
+                    if ui.button("Apply").clicked() {
+                        changed |= apply_edit(project, edit, false);
+                        ui.close();
+                    }
+                });
+            self.editor = (open && !changed).then_some(edit);
+        }
+        changed
+    }
+}
+
+fn apply_edit(project: &mut Project, edit: TempoEdit, delete: bool) -> bool {
+    if !delete
+        && edit.previous_tick == Some(edit.point.tick)
+        && project.tempo_points.contains(&edit.point)
+    {
+        return false;
+    }
+    let before = project.tempo_map();
+    project
+        .tempo_points
+        .retain(|point| Some(point.tick) != edit.previous_tick);
+    if !delete {
+        project.tempo_points.push(edit.point);
+        normalize_tempo_points(&mut project.tempo_points);
+    }
+    project.retime_audio_for_tempo(&before);
+    true
+}
+
+pub(crate) fn ruler_marks(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    origin_x: f32,
+    px_per_tick: f32,
+    points: &[TempoPoint],
+) {
+    let y = rect.top() + 17.0;
+    let mut next_label = rect.left();
+    for point in points {
+        let x = origin_x + point.tick as f32 * px_per_tick;
+        if !rect.x_range().contains(x) {
+            continue;
+        }
+        painter.vline(x, y..=(y + 11.0), egui::Stroke::new(1.0, role::ACCENT));
+        if x >= next_label {
+            painter.text(
+                egui::pos2(x + 3.0, y),
+                egui::Align2::LEFT_TOP,
+                format!("{:.1} BPM", point.bpm),
+                egui::FontId::proportional(9.0),
+                role::ACCENT,
+            );
+            next_label = x + 58.0;
+        }
+    }
+}

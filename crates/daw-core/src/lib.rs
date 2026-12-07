@@ -11,6 +11,7 @@ pub mod history;
 mod intervals;
 pub mod midi;
 pub mod model;
+pub mod tempo;
 pub mod time;
 
 pub use command::{
@@ -28,6 +29,7 @@ pub use model::{Marker, AutomationLane, AutomationPoint, automation_curve, autom
     TRACK_COLOR_COUNT,
     MidiNote, Project, SynthPatch, Track, TransportState, Waveform,
 };
+pub use tempo::{TempoMap, TempoPoint, normalize_tempo_points};
 pub use time::{
     DEFAULT_BPM, GridDivision, LoopRegion, MAX_BPM, MIN_BPM, MusicalPosition, PPQ, SegmentStep,
     TimeSignature, clamp_bpm, next_loop_segment, sample_to_beat_f64, sample_to_musical_position,

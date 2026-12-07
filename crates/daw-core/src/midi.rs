@@ -8,7 +8,8 @@ use midly::num::{u4, u7, u15, u24, u28};
 use midly::{Format, Header, MetaMessage, MidiMessage, Smf, Timing, TrackEvent, TrackEventKind};
 
 use crate::model::{MidiNote, Project};
-use crate::time::{PPQ, clamp_bpm};
+use crate::tempo::{TempoPoint, normalize_tempo_points};
+use crate::time::{DEFAULT_BPM, PPQ, clamp_bpm};
 
 /// A parsed MIDI track ready to import into a [`Project`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,6 +23,7 @@ pub struct ImportedMidiTrack {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImportedMidi {
     pub bpm: Option<f64>,
+    pub tempo_points: Vec<TempoPoint>,
     pub tracks: Vec<ImportedMidiTrack>,
 }
 
@@ -71,6 +73,7 @@ pub fn import_midi_bytes(bytes: &[u8]) -> Result<ImportedMidi, MidiFileError> {
     };
 
     let mut bpm: Option<f64> = None;
+    let mut tempo_points = Vec::new();
     let mut tracks = Vec::new();
     let mut temp_note_id = 1_u64;
 
@@ -87,8 +90,13 @@ pub fn import_midi_bytes(bytes: &[u8]) -> Result<ImportedMidi, MidiFileError> {
             match ev.kind {
                 TrackEventKind::Meta(MetaMessage::Tempo(us_per_beat)) => {
                     let us = us_per_beat.as_int();
-                    if bpm.is_none() && us > 0 {
-                        bpm = Some(clamp_bpm(60_000_000.0 / f64::from(us)));
+                    if us > 0 {
+                        let tempo = clamp_bpm(60_000_000.0 / f64::from(us));
+                        if tick == 0 {
+                            bpm = Some(tempo);
+                        } else {
+                            tempo_points.push(TempoPoint { tick, bpm: tempo });
+                        }
                     }
                 }
                 TrackEventKind::Meta(MetaMessage::TrackName(name_bytes)) => {
@@ -157,7 +165,11 @@ pub fn import_midi_bytes(bytes: &[u8]) -> Result<ImportedMidi, MidiFileError> {
         }
     }
 
-    Ok(ImportedMidi { bpm, tracks })
+    normalize_tempo_points(&mut tempo_points);
+    if bpm.is_none() && !tempo_points.is_empty() {
+        bpm = Some(DEFAULT_BPM);
+    }
+    Ok(ImportedMidi { bpm, tempo_points, tracks })
 }
 
 /// Reads and parses a `.mid` file from disk.
@@ -177,7 +189,7 @@ pub fn export_project_to_midi_bytes(project: &Project) -> Result<Vec<u8>, MidiFi
     let sig = project.transport.time_signature;
     let denom_pow = (sig.denominator.max(1).trailing_zeros() as u8).min(7);
 
-    let conductor_track = vec![
+    let mut conductor_track = vec![
         TrackEvent {
             delta: u28::new(0),
             kind: TrackEventKind::Meta(MetaMessage::Tempo(u24::new(us_per_beat))),
@@ -191,11 +203,23 @@ pub fn export_project_to_midi_bytes(project: &Project) -> Result<Vec<u8>, MidiFi
                 8,
             )),
         },
-        TrackEvent {
-            delta: u28::new(0),
-            kind: TrackEventKind::Meta(MetaMessage::EndOfTrack),
-        },
     ];
+    let mut last_tick = 0;
+    let mut points = project.tempo_points.clone();
+    normalize_tempo_points(&mut points);
+    for point in points {
+        let delta = point.tick.saturating_sub(last_tick);
+        let us_per_beat = (60_000_000.0 / point.bpm).round() as u32;
+        conductor_track.push(TrackEvent {
+            delta: u28::new(delta.min(0x0fff_ffff) as u32),
+            kind: TrackEventKind::Meta(MetaMessage::Tempo(u24::new(us_per_beat))),
+        });
+        last_tick = point.tick;
+    }
+    conductor_track.push(TrackEvent {
+        delta: u28::new(0),
+        kind: TrackEventKind::Meta(MetaMessage::EndOfTrack),
+    });
     smf.tracks.push(conductor_track);
 
     // Track 1..N: One MIDI track per OverDAW track.
@@ -295,6 +319,10 @@ mod tests {
     fn midi_export_and_import_round_trip_preserves_bpm_tracks_and_notes() {
         let mut project = Project::demo_4bar();
         project.transport.bpm = 136.0;
+        project.tempo_points = vec![
+            TempoPoint { tick: 3_840, bpm: 125.0 },
+            TempoPoint { tick: 7_680, bpm: 150.0 },
+        ];
         let t2 = project.add_track("Counter Melody").unwrap();
         let c2 = project.add_clip(t2, "Melody", 960, 3_840).unwrap();
         project.add_note(t2, c2, 72, 112, 0, 480).unwrap();
@@ -305,6 +333,7 @@ mod tests {
 
         let imported_bpm = imported.bpm.expect("tempo extracted");
         assert!((imported_bpm - 136.0).abs() < 0.05, "bpm={imported_bpm}");
+        assert_eq!(imported.tempo_points, project.tempo_points);
         assert_eq!(imported.tracks.len(), 2);
         assert_eq!(imported.tracks[0].name, "Lead Synth");
         assert_eq!(imported.tracks[1].name, "Counter Melody");

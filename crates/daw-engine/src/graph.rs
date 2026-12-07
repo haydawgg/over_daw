@@ -6,9 +6,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use daw_core::{
-    AudioClipSchedule, Command, FilterParams, Garbage, LiveMidiEvent, LoopRegion, MAX_RETURNS, MAX_TRACKS,
-    PreparedAudioClips, Project, SequenceData, SharedTelemetry, SynthPatch, TimeSignature,
-    TrackPeakSnapshot, monotonic_ns, sample_to_tick_floor, tick_to_sample,
+    AudioClipSchedule, Command, FilterParams, Garbage, LiveMidiEvent, LoopRegion, MAX_RETURNS,
+    MAX_TRACKS, PreparedAudioClips, Project, SequenceData, SharedTelemetry, SynthPatch,
+    TimeSignature, TrackPeakSnapshot, monotonic_ns,
 };
 use rtrb::{Consumer, Producer, RingBuffer};
 
@@ -498,7 +498,7 @@ impl NoteSink for TrackMixer {
         left: &mut [f32],
         right: &mut [f32],
         frames: usize,
-        audio_ctx: Option<AudioRenderContext>,
+        audio_ctx: Option<AudioRenderContext<'_>>,
     ) {
         let frames = frames
             .min(left.len())
@@ -760,7 +760,7 @@ impl AudioEngine {
             .armed_track_id
             .store(initial_armed, Ordering::Relaxed);
 
-        engine.sequencer.set_bpm(project.transport.bpm);
+        let _ = engine.sequencer.swap_tempo_map(project.tempo_map());
         engine.mixer.signature = project.transport.time_signature;
         let mv = sanitize_volume(project.master_volume);
         engine.current_master_gain = mv;
@@ -934,7 +934,14 @@ impl AudioEngine {
         };
         while remaining > 0 {
             let chunk_frames = remaining.min(chunk_limit);
-            let tick = daw_core::sample_to_tick(self.sequencer.playhead_sample().saturating_sub(self.mixer.total_latency() as u64), self.sequencer.bpm(), self.sample_rate);
+            let automation_sample = self
+                .sequencer
+                .playhead_sample()
+                .saturating_sub(self.mixer.total_latency() as u64);
+            let tick = self
+                .sequencer
+                .tempo_map()
+                .sample_to_tick(automation_sample, self.sample_rate);
             self.mixer.apply_automation(self.sequencer.automation(), tick);
             self.scratch_left[..chunk_frames].fill(0.0);
             self.scratch_right[..chunk_frames].fill(0.0);
@@ -1158,6 +1165,10 @@ impl AudioEngine {
                 }
                 Command::SetBpm(bpm) => {
                     self.sequencer.set_bpm(bpm);
+                }
+                Command::SwapTempoMap(tempo_map) => {
+                    let old = self.sequencer.swap_tempo_map(tempo_map);
+                    self.retire_garbage(Garbage::TempoMap(old));
                 }
                 Command::SetTimeSignature(signature) => {
                     self.mixer.signature = signature;
@@ -1460,12 +1471,13 @@ fn render_track_audio_clips(
     out_l: &mut [f32],
     out_r: &mut [f32],
     frames: usize,
-    ctx: AudioRenderContext,
+    ctx: AudioRenderContext<'_>,
 ) {
     let eng_sr = ctx.sample_rate.max(1);
     let sub_start = ctx.start_sample;
     let sub_end = sub_start.saturating_add(frames as u64);
     let fade_len = ((0.002_f64 * f64::from(eng_sr)).round() as u64).max(1);
+    let loop_samples = ctx.loop_samples();
 
     let mut mix_clip = |clip: &daw_core::ScheduledAudioClip| {
         if clip.gain <= 0.0 {
@@ -1476,8 +1488,8 @@ fn render_track_audio_clips(
             return;
         }
 
-        let clip_start_sample = tick_to_sample(clip.start_tick, ctx.bpm, eng_sr);
-        let clip_end_sample = tick_to_sample(clip.end_tick, ctx.bpm, eng_sr);
+        let clip_start_sample = ctx.tick_to_sample(clip.start_tick);
+        let clip_end_sample = ctx.tick_to_sample(clip.end_tick);
         if clip_end_sample <= clip_start_sample {
             return;
         }
@@ -1490,19 +1502,29 @@ fn render_track_audio_clips(
 
         let clip_len = clip_end_sample - clip_start_sample;
         let eff_fade = fade_len.min((clip_len / 2).max(1));
-        let loop_start_fade = ctx
-            .loop_start_sample
+        let loop_start_fade = loop_samples
+            .map(|(start, _)| start)
             .filter(|&ls| ls > clip_start_sample && ls < clip_end_sample);
-        let loop_end_fade = ctx
-            .loop_end_sample
+        let loop_end_fade = loop_samples
+            .map(|(_, end)| end)
             .filter(|&le| le > clip_start_sample && le <= clip_end_sample);
 
         let buf_sr_f = f64::from(clip.buffer.sample_rate);
         let ratio = buf_sr_f / f64::from(eng_sr);
         let offset_samples = clip.offset_secs.max(0.0) * buf_sr_f;
         let gain = clip.gain;
-        let fade_in = tick_to_sample(clip.fade_in_ticks, ctx.bpm, eng_sr).min(clip_len);
-        let fade_out = tick_to_sample(clip.fade_out_ticks, ctx.bpm, eng_sr).min(clip_len);
+        let fade_in = if clip.fade_in_ticks > 0 {
+            let end_tick = clip.start_tick.saturating_add(clip.fade_in_ticks);
+            ctx.tick_to_sample(end_tick.min(clip.end_tick)) - clip_start_sample
+        } else {
+            0
+        };
+        let fade_out = if clip.fade_out_ticks > 0 {
+            let start_tick = clip.end_tick.saturating_sub(clip.fade_out_ticks);
+            clip_end_sample - ctx.tick_to_sample(start_tick.max(clip.start_tick))
+        } else {
+            0
+        };
 
         let start_idx = (overlap_start - sub_start) as usize;
         let count = (overlap_end - overlap_start) as usize;
@@ -1579,8 +1601,14 @@ fn render_track_audio_clips(
         }
         AudioClips::Prepared(schedule) => {
             // Include the neighboring tick on each side to account for sample rounding.
-            let first_tick = sample_to_tick_floor(sub_start, ctx.bpm, eng_sr).saturating_sub(1);
-            let last_tick = sample_to_tick_floor(sub_end, ctx.bpm, eng_sr).saturating_add(2);
+            let first_tick = ctx
+                .tempo_map
+                .sample_to_tick_floor(sub_start, eng_sr)
+                .saturating_sub(1);
+            let last_tick = ctx
+                .tempo_map
+                .sample_to_tick_floor(sub_end, eng_sr)
+                .saturating_add(2);
             schedule.visit(track_id, first_tick, last_tick, &mut mix_clip);
         }
     }
@@ -1590,11 +1618,69 @@ fn render_track_audio_clips(
 mod tests {
     use super::*;
     use assert_no_alloc::{AllocDisabler, assert_no_alloc, permit_alloc};
-    use daw_core::{MasterDelayParams, TimeSignature, tick_to_sample};
+    use daw_core::{MasterDelayParams, TempoMap, TempoPoint, TimeSignature, tick_to_sample};
 
     #[cfg(debug_assertions)]
     #[global_allocator]
     static A: AllocDisabler = AllocDisabler;
+
+    #[test]
+    fn tempo_map_swap_retires_the_old_map_and_updates_telemetry_and_automation() {
+        let mut project = Project::demo_4bar();
+        project.tempo_points.push(TempoPoint {
+            tick: 480,
+            bpm: 60.0,
+        });
+        let initial_map = project.tempo_map();
+        let track = &mut project.tracks[0];
+        let track_id = track.id;
+        track.volume_automation.enabled = true;
+        track.volume_automation.insert_point(0, 0.0);
+        track.volume_automation.insert_point(960, 0.75);
+
+        let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+        channels
+            .cmd_tx
+            .push(Command::SeekTick {
+                tick: 960,
+                generation: 1,
+            })
+            .unwrap();
+        let mut buffer = [0.0; 32];
+        engine.render_interleaved_f32(&mut buffer, 2);
+        let before = channels.telemetry.read_and_reset_peaks();
+        assert_eq!(
+            (before.playhead_sample, before.playhead_tick, before.bpm),
+            (36_000, 960, 60.0)
+        );
+
+        let new_map = TempoMap::new(
+            120.0,
+            &[TempoPoint {
+                tick: 480,
+                bpm: 90.0,
+            }],
+        );
+        channels
+            .cmd_tx
+            .push(Command::SwapTempoMap(new_map))
+            .unwrap();
+        assert_no_alloc(|| engine.render_interleaved_f32(&mut buffer, 2));
+
+        let after = channels.telemetry.read_and_reset_peaks();
+        assert_eq!(
+            (after.playhead_sample, after.playhead_tick, after.bpm),
+            (28_000, 960, 90.0)
+        );
+        assert_eq!(
+            engine.mixer.find_slot_mut(track_id).unwrap().auto_volume,
+            Some(0.75)
+        );
+        let Garbage::TempoMap(retired) = channels.garbage_rx.pop().unwrap() else {
+            panic!("expected retired tempo map");
+        };
+        assert_eq!(retired, initial_map);
+    }
 
     #[test]
     fn multitrack_pan_mute_and_solo_isolate_channels_click_free() {
@@ -1859,35 +1945,49 @@ mod tests {
     }
 
     #[test]
-    fn count_in_starts_playback_on_the_exact_frame_and_can_be_cancelled() {
-        let project = Project::demo_4bar();
+    fn count_in_uses_the_playhead_tempo_and_can_be_cancelled() {
+        let mut project = Project::demo_4bar();
+        project.tempo_points.push(TempoPoint {
+            tick: 960,
+            bpm: 60.0,
+        });
         let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
-        // 120 BPM in 4/4: one beat is 24_000 frames, so a 2-beat count-in is 48_000 frames.
+        // At tick 960 the tempo drops to 60 BPM, so the two-beat count-in takes 96_000 frames.
         let mut buf = vec![0.0_f32; 1_000 * 2];
+        channels
+            .cmd_tx
+            .push(Command::SeekTick {
+                tick: 960,
+                generation: 1,
+            })
+            .unwrap();
         channels
             .cmd_tx
             .push(Command::StartCountIn { beats: 2 })
             .unwrap();
         let mut heard_click = false;
-        for _ in 0..47 {
+        for _ in 0..95 {
             engine.render_interleaved_f32(&mut buf, 2);
             heard_click |= buf.iter().any(|s| s.abs() > 1e-4);
             let snap = channels.telemetry.read_and_reset_peaks();
             assert!(!snap.playing, "playback must wait for the count-in");
-            assert_eq!(snap.playhead_sample, 0);
+            assert_eq!(snap.playhead_sample, 24_000);
         }
         assert!(heard_click, "count-in must be audible");
-        // The 48th block plays the final count-in frames, then transport starts at frame 0.
+        // The final count-in block ends exactly at the start of playback.
         engine.render_interleaved_f32(&mut buf, 2);
         let snap = channels.telemetry.read_and_reset_peaks();
         assert!(snap.playing);
-        assert_eq!(snap.playhead_sample, 0);
+        assert_eq!(snap.playhead_sample, 24_000);
         engine.render_interleaved_f32(&mut buf, 2);
         let snap = channels.telemetry.read_and_reset_peaks();
         assert!(snap.playing);
-        assert_eq!(snap.playhead_sample, 1_000);
+        assert_eq!(snap.playhead_sample, 25_000);
 
-        channels.cmd_tx.push(Command::StopAndRewind { generation: 1 }).unwrap();
+        channels
+            .cmd_tx
+            .push(Command::StopAndRewind { generation: 2 })
+            .unwrap();
         channels
             .cmd_tx
             .push(Command::StartCountIn { beats: 4 })
@@ -2301,12 +2401,15 @@ mod tests {
         }));
         let frames = 48_000;
         let (mut l, mut r) = (vec![0.0_f32; frames], vec![0.0_f32; frames]);
+        let tempo_map = TempoMap::constant(120.0);
         let ctx = AudioRenderContext {
             start_sample: 0,
             playing: true,
-            loop_start_sample: None,
-            loop_end_sample: None,
-            bpm: 120.0,
+            loop_region: LoopRegion {
+                enabled: false,
+                ..LoopRegion::default()
+            },
+            tempo_map: &tempo_map,
             sample_rate: 48_000,
         };
         render_track_audio_clips(&schedule, 7, &mut l, &mut r, frames, ctx);
@@ -2318,6 +2421,72 @@ mod tests {
         assert!((l[frames - 6_000] - l[6_000]).abs() < 0.01);
         assert!(l[frames - 1].abs() < 1e-3);
         assert_eq!(l, r);
+    }
+
+    #[test]
+    fn audio_clip_fades_use_mapped_tick_spans_and_keep_source_speed_fixed() {
+        use daw_core::{DecodedAudio, ScheduledAudioClip};
+
+        let rate = 8_000;
+        let source: Vec<_> = (0..16_000).map(|sample| sample as f32 / 16_000.0).collect();
+        let schedule = AudioClips::Prepared(Box::new(PreparedAudioClips::new(AudioClipSchedule {
+            clips: vec![ScheduledAudioClip {
+                track_id: 7,
+                clip_id: 1,
+                start_tick: 480,
+                end_tick: 1_920,
+                offset_secs: 0.0,
+                gain: 1.0,
+                fade_in_ticks: 720,
+                fade_out_ticks: 480,
+                buffer: Arc::new(DecodedAudio {
+                    sample_rate: rate,
+                    left: source.clone(),
+                    right: source,
+                    peaks: vec![],
+                }),
+            }],
+        })));
+        let map = TempoMap::new(
+            120.0,
+            &[TempoPoint {
+                tick: 960,
+                bpm: 60.0,
+            }],
+        );
+        let ctx = AudioRenderContext {
+            start_sample: 0,
+            playing: true,
+            loop_region: LoopRegion {
+                enabled: false,
+                ..LoopRegion::default()
+            },
+            tempo_map: &map,
+            sample_rate: rate,
+        };
+        let frames = 12_200;
+        let (mut left, mut right) = (vec![0.0; frames], vec![0.0; frames]);
+        for (start, end) in [(0, 4_000), (4_000, frames)] {
+            render_track_audio_clips(
+                &schedule,
+                7,
+                &mut left[start..end],
+                &mut right[start..end],
+                end - start,
+                AudioRenderContext {
+                    start_sample: start as u64,
+                    ..ctx
+                },
+            );
+        }
+
+        // The clip occupies [2_000, 12_000), with fades spanning 4_000 frames each.
+        assert!(left[..2_000].iter().all(|sample| *sample == 0.0));
+        assert!((left[4_000] - 0.125 * fade_curve(0.5)).abs() < 1e-6);
+        assert!((left[6_000] - 0.25).abs() < 1e-6);
+        assert!((left[10_000] - 0.5 * fade_curve(1_999.0 / 4_000.0)).abs() < 1e-6);
+        assert!(left[12_000..].iter().all(|sample| *sample == 0.0));
+        assert_eq!(left, right);
     }
 
     #[test]

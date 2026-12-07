@@ -1,4 +1,4 @@
-use daw_core::{MidiNote, PPQ, Project};
+use daw_core::{MidiNote, Project};
 
 use crate::SelectedClip;
 
@@ -36,6 +36,7 @@ impl SelectedClip {
         else {
             return false;
         };
+        let tempo = project.tempo_map();
         let Some(origin) = project.track_mut(source).filter(|t| t.accepts_clips()) else {
             return false;
         };
@@ -53,7 +54,7 @@ impl SelectedClip {
                     return false;
                 };
                 let mut clip = origin.audio_clips.remove(index);
-                clip.start_tick = tick;
+                clip.retime(&tempo, &tempo, tick);
                 project.tracks[destination].audio_clips.push(clip);
             }
         }
@@ -89,15 +90,14 @@ impl SelectedClip {
                 let mut right = project.audio_clip(track, id)?.clone();
                 right.id = project.allocate_id();
                 right.start_tick = tick;
-                right.length_ticks = length - cut;
-                right.offset_secs += tick_seconds(cut, project);
+                let tempo = project.tempo_map();
+                right.offset_secs += tempo.tick_to_seconds(tick) - tempo.tick_to_seconds(start);
                 // Each half keeps only the fade at its outer edge.
                 right.fade_in_ticks = 0;
-                right.clamp_fades();
+                right.set_length_ticks(length - cut);
                 let left = project.audio_clip_mut(track, id)?;
-                left.length_ticks = cut;
                 left.fade_out_ticks = 0;
-                left.clamp_fades();
+                left.set_length_ticks(cut);
                 let selected = Self::Audio(right.id);
                 project.track_mut(track)?.audio_clips.push(right);
                 Some(selected)
@@ -115,10 +115,9 @@ impl SelectedClip {
         let earliest = match self {
             Self::Midi(_) => 0,
             Self::Audio(id) => {
-                let source_ticks = (project.audio_clip(track, id)?.offset_secs
-                    / tick_seconds(1, project))
-                .round() as u64;
-                start.saturating_sub(source_ticks)
+                let tempo = project.tempo_map();
+                let earliest_secs = tempo.tick_to_seconds(start) - project.audio_clip(track, id)?.offset_secs;
+                tempo.seconds_to_tick(earliest_secs)
             }
         };
         let end = start.saturating_add(length);
@@ -142,7 +141,8 @@ impl SelectedClip {
                 clip.trim_left(next);
             }
             Self::Audio(id) => {
-                let elapsed = tick_seconds(next.abs_diff(start), project);
+                let tempo = project.tempo_map();
+                let elapsed = (tempo.tick_to_seconds(next) - tempo.tick_to_seconds(start)).abs();
                 let clip = project.audio_clip_mut(track, id).unwrap();
                 clip.offset_secs = if next > start {
                     clip.offset_secs + elapsed
@@ -150,16 +150,11 @@ impl SelectedClip {
                     (clip.offset_secs - elapsed).max(0.0)
                 };
                 clip.start_tick = next;
-                clip.length_ticks = new_len;
-                clip.clamp_fades();
+                clip.set_length_ticks(new_len);
             }
         }
         true
     }
-}
-
-fn tick_seconds(tick: u64, project: &Project) -> f64 {
-    tick as f64 * 60.0 / (f64::from(PPQ) * project.transport.bpm)
 }
 
 fn notes_in_range(notes: &[MidiNote], start: u64, end: u64) -> Vec<MidiNote> {

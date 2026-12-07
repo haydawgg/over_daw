@@ -162,7 +162,7 @@ pub fn describe_change(before: &Project, after: &Project) -> String {
             .unwrap_or_else(|| "Edit Marker".to_owned());
     }
     let (bt, at) = (&before.transport, &after.transport);
-    let project_label = if bt.bpm != at.bpm {
+    let project_label = if bt.bpm != at.bpm || before.tempo_points != after.tempo_points {
         Some("Change Tempo")
     } else if bt.time_signature != at.time_signature {
         Some("Change Time Signature")
