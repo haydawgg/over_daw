@@ -12,6 +12,8 @@ use daw_core::{
 use eframe::egui;
 
 use crate::EditorFocus;
+use crate::clipboard::{self, ClipboardItem};
+use crate::theme::{self, Button, Icon, Kind, OnStyle, role};
 
 const MIN_PITCH: u8 = 0;
 const MAX_PITCH: u8 = 127;
@@ -26,6 +28,12 @@ pub struct PianoRollOutput {
     pub discrete_edited: bool,
     /// Live audition events `(track_id, is_note_on, pitch, velocity)` emitted for the synth.
     pub audition_events: Vec<(u64, bool, u8, u8)>,
+    /// Short confirmation for the status bar (e.g. "Copied 4 notes").
+    pub status: Option<String>,
+    /// Song tick to move the playhead to (ruler click or drag).
+    pub seek_tick: Option<u64>,
+    /// `project.transport.loop_region` was redrawn on the ruler (Shift+drag).
+    pub loop_changed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -53,10 +61,93 @@ enum PianoDrag {
         last_delta_pitch: i16,
         auditioned_pitch: u8,
     },
+    /// Resizes every selected note by the grabbed note's length change.
     Resizing {
         note_id: u64,
+        /// `(note_id, start_tick, original duration)` for each selected note.
+        initial: Vec<(u64, u64, u64)>,
     },
     EditingVelocity,
+    /// Rubber-band selection; positions are relative to the grid's top-left corner.
+    Marquee {
+        origin: egui::Vec2,
+        current: egui::Vec2,
+        base: Vec<u64>,
+    },
+    /// Erase tool held down; `erased` is set once a note was deleted.
+    Erasing { erased: bool },
+    /// Shift+drag in the velocity lane: a straight ramp between two lane points.
+    VelocityLine { from: egui::Pos2, to: egui::Pos2 },
+}
+
+/// What a plain click or drag on the note grid does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoteTool {
+    /// Click empty grid to add a note, drag empty grid to box-select, drag notes to move.
+    Edit,
+    /// Click or drag on empty grid draws a note; dragging sets its length.
+    Draw,
+    /// Click or drag across notes to delete them.
+    Erase,
+}
+
+/// Scale used to highlight piano-roll rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScaleKind {
+    Major,
+    NaturalMinor,
+    HarmonicMinor,
+    Dorian,
+    Mixolydian,
+    MajorPentatonic,
+    MinorPentatonic,
+}
+
+impl ScaleKind {
+    pub const ALL: [Self; 7] = [
+        Self::Major,
+        Self::NaturalMinor,
+        Self::HarmonicMinor,
+        Self::Dorian,
+        Self::Mixolydian,
+        Self::MajorPentatonic,
+        Self::MinorPentatonic,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Major => "Major",
+            Self::NaturalMinor => "Minor",
+            Self::HarmonicMinor => "Harmonic Minor",
+            Self::Dorian => "Dorian",
+            Self::Mixolydian => "Mixolydian",
+            Self::MajorPentatonic => "Major Pentatonic",
+            Self::MinorPentatonic => "Minor Pentatonic",
+        }
+    }
+
+    /// Semitones above the root that belong to the scale.
+    fn degrees(self) -> &'static [u8] {
+        match self {
+            Self::Major => &[0, 2, 4, 5, 7, 9, 11],
+            Self::NaturalMinor => &[0, 2, 3, 5, 7, 8, 10],
+            Self::HarmonicMinor => &[0, 2, 3, 5, 7, 8, 11],
+            Self::Dorian => &[0, 2, 3, 5, 7, 9, 10],
+            Self::Mixolydian => &[0, 2, 4, 5, 7, 9, 10],
+            Self::MajorPentatonic => &[0, 2, 4, 7, 9],
+            Self::MinorPentatonic => &[0, 3, 5, 7, 10],
+        }
+    }
+}
+
+const KEY_NAMES: [&str; 12] = [
+    "C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B",
+];
+
+/// Where `pitch` sits in a scale: `None` outside it, `Some(true)` on the root.
+fn scale_degree(pitch: u8, root: u8, kind: ScaleKind) -> Option<bool> {
+    let degree = (pitch % 12 + 12 - root % 12) % 12;
+    kind.degrees().contains(&degree).then_some(degree == 0)
 }
 
 /// Interactive Piano Roll editor state.
@@ -66,7 +157,11 @@ pub struct PianoRollView {
     pub row_height: f32,
     last_duration_ticks: u64,
     selected_notes: Vec<u64>,
+    /// Advances on every Humanize so repeating it gives fresh variation.
+    humanize_seed: u64,
     active_clip_key: Option<(u64, u64)>,
+    /// Last fitted viewport height, cleared when the user takes control of the view.
+    fitted_height: Option<f32>,
     pending_center_scroll: Option<f32>,
     show_note_editor: bool,
     show_raw_values: bool,
@@ -74,6 +169,18 @@ pub struct PianoRollView {
     handled_vel_press_as_drag: bool,
     pending_click_audition: Option<(u64, u8, f64)>,
     drag: PianoDrag,
+    /// Shift+drag on the ruler: the loop's anchor as a song tick.
+    ruler_loop_anchor: Option<u64>,
+    /// Absolute `(x, y)` scroll offsets to apply next frame (pointer-anchored zoom).
+    pending_scroll: (Option<f32>, Option<f32>),
+    /// Grid viewport and scroll offset from the previous frame, for zoom anchoring.
+    last_viewport: Option<(egui::Rect, egui::Vec2)>,
+    /// Active grid tool (keys 1, 2, 3).
+    pub tool: NoteTool,
+    /// Highlighted scale as `(root pitch class, kind)`; `None` shows plain keys.
+    pub scale: Option<(u8, ScaleKind)>,
+    /// Draw notes from other clips that play at the same time as faint outlines.
+    pub show_ghosts: bool,
 }
 
 impl Default for PianoRollView {
@@ -83,8 +190,10 @@ impl Default for PianoRollView {
             pixels_per_beat: 88.0,
             row_height: 15.0,
             last_duration_ticks: 240,
+            humanize_seed: 0,
             selected_notes: Vec::new(),
             active_clip_key: None,
+            fitted_height: None,
             pending_center_scroll: None,
             show_note_editor: false,
             show_raw_values: false,
@@ -92,11 +201,44 @@ impl Default for PianoRollView {
             handled_vel_press_as_drag: false,
             pending_click_audition: None,
             drag: PianoDrag::None,
+            ruler_loop_anchor: None,
+            pending_scroll: (None, None),
+            last_viewport: None,
+            tool: NoteTool::Edit,
+            scale: None,
+            show_ghosts: false,
         }
     }
 }
 
 impl PianoRollView {
+    /// Forget the open clip while preserving editor preferences for the next clip.
+    pub(crate) fn close_clip(&mut self) -> Option<(u64, u8)> {
+        self.active_clip_key = None;
+        self.selected_notes.clear();
+        self.cancel_active_drag()
+    }
+
+    /// Status-bar summary of the selected notes, e.g. "3 notes · C3–G4".
+    pub(crate) fn selection_summary(&self, project: &Project) -> Option<String> {
+        let (track_id, clip_id) = self.active_clip_key?;
+        let clip = project.clip(track_id, clip_id)?;
+        let pitches: Vec<u8> = clip
+            .notes
+            .iter()
+            .filter(|n| self.selected_notes.contains(&n.id))
+            .map(|n| n.pitch)
+            .collect();
+        let (low, high) = (*pitches.iter().min()?, *pitches.iter().max()?);
+        let count = pitches.len();
+        let noun = if count == 1 { "note" } else { "notes" };
+        Some(if low == high {
+            format!("{count} {noun} · {}", pitch_name(low))
+        } else {
+            format!("{count} {noun} · {}–{}", pitch_name(low), pitch_name(high))
+        })
+    }
+
     /// Cancels any active drag or pending click audition and returns the held `(track_id, pitch)`.
     pub fn cancel_active_drag(&mut self) -> Option<(u64, u8)> {
         self.handled_press_as_drag = false;
@@ -111,7 +253,12 @@ impl PianoRollView {
                 auditioned_pitch: pitch,
                 ..
             } => Some((track_id, pitch)),
-            PianoDrag::None | PianoDrag::Resizing { .. } | PianoDrag::EditingVelocity => None,
+            PianoDrag::None
+            | PianoDrag::Resizing { .. }
+            | PianoDrag::EditingVelocity
+            | PianoDrag::Marquee { .. }
+            | PianoDrag::Erasing { .. }
+            | PianoDrag::VelocityLine { .. } => None,
         };
         let click_audition = self
             .pending_click_audition
@@ -132,6 +279,7 @@ impl PianoRollView {
         playhead_tick: u64,
     ) -> PianoRollOutput {
         let mut out = PianoRollOutput::default();
+        let pane_top = ui.cursor().top();
         let sig = project.transport.time_signature;
         let ticks_per_beat = sig.ticks_per_beat().max(1);
         let ticks_per_bar = sig.ticks_per_bar().max(1);
@@ -162,31 +310,27 @@ impl PianoRollView {
                 } => {
                     out.audition_events.push((track_id, false, pitch, 0));
                 }
-                PianoDrag::None | PianoDrag::Resizing { .. } | PianoDrag::EditingVelocity => {}
+                PianoDrag::Erasing { erased } => out.discrete_edited |= erased,
+                // The velocity lane applies the ramp when it sees the release.
+                line @ PianoDrag::VelocityLine { .. } => self.drag = line,
+                PianoDrag::None
+                | PianoDrag::Resizing { .. }
+                | PianoDrag::EditingVelocity
+                | PianoDrag::Marquee { .. } => {}
             }
         }
 
         // Detect clip change to clear selection and center vertical scroll near notes or C4.
         let clip_key = selected_track_id.zip(selected_clip_id);
-        if clip_key != self.active_clip_key {
+        let clip_changed = clip_key != self.active_clip_key;
+        if clip_changed {
             if let Some((tid, pitch)) = self.cancel_active_drag() {
                 out.audition_events.push((tid, false, pitch, 0));
             }
             self.active_clip_key = clip_key;
             self.selected_notes.clear();
-            if let Some((tid, cid)) = clip_key
-                && let Some(clip) = project.clip(tid, cid)
-            {
-                let avg_pitch = if clip.notes.is_empty() {
-                    60.0
-                } else {
-                    let sum: u64 = clip.notes.iter().map(|n| u64::from(n.pitch)).sum();
-                    (sum as f32) / (clip.notes.len() as f32)
-                };
-                let target_row =
-                    (f32::from(MAX_PITCH) - avg_pitch).clamp(0.0, (NUM_PITCHES - 1) as f32);
-                self.pending_center_scroll = Some(target_row * self.row_height);
-            }
+            self.pending_center_scroll = None;
+            self.pending_scroll = (None, None);
         }
 
         let Some((track_id, clip_id)) = clip_key else {
@@ -220,14 +364,54 @@ impl PianoRollView {
             return out;
         };
 
+        // On narrow editors (small windows, large display scaling) drop the captions so the
+        // toolbar stays on one row and the grid keeps its height.
+        let narrow = ui.available_width() < 980.0;
         ui.horizontal_wrapped(|ui| {
-            ui.add(egui::Label::new(egui::RichText::new(&clip_name).strong()).truncate())
-                .on_hover_text(format!("{track_name} / {clip_name}"));
-            ui.separator();
-            ui.toggle_value(&mut self.show_note_editor, "Note Editor");
-            egui::ComboBox::from_label("Snap")
+            if theme::editor_heading(ui, &clip_name, *editor_focus == EditorFocus::PianoRoll)
+                .on_hover_text(format!("{track_name} / {clip_name}"))
+                .clicked()
+            {
+                *editor_focus = EditorFocus::PianoRoll;
+            }
+            ui.add_space(6.0);
+            if ui
+                .add(
+                    Button::new("Note Editor")
+                        .small()
+                        .toggled(self.show_note_editor, role::ACCENT, OnStyle::Tint)
+                        .tooltip("Edit the selected note's pitch, position, length, and velocity as numbers"),
+                )
+                .clicked()
+            {
+                self.show_note_editor = !self.show_note_editor;
+            }
+            ui.add_space(10.0);
+            if theme::segmented_with_tips(
+                ui,
+                "piano_roll_tool",
+                &mut self.tool,
+                &[
+                    (NoteTool::Edit, "Edit"),
+                    (NoteTool::Draw, "Draw"),
+                    (NoteTool::Erase, "Erase"),
+                ],
+                &[
+                    "Edit (1): click adds a note, drag empty grid to select, drag notes to move",
+                    "Draw (2): click or drag on empty grid draws a note; the drag sets its length",
+                    "Erase (3): click or drag across notes to delete them",
+                ],
+                theme::Size::Small,
+            ) {
+                *editor_focus = EditorFocus::PianoRoll;
+            }
+            ui.add_space(10.0);
+            if !narrow {
+                theme::caption(ui, "Snap");
+            }
+            egui::ComboBox::from_id_salt("piano_roll_snap")
                 .selected_text(self.snap.label())
-                .width(52.0)
+                .width(56.0)
                 .show_ui(ui, |ui| {
                     for div in [
                         GridDivision::Beat,
@@ -244,16 +428,102 @@ impl PianoRollView {
                         }
                     }
                 });
-            ui.menu_button("Zoom", |ui| {
-                ui.add(egui::Slider::new(&mut self.pixels_per_beat, 32.0..=240.0).text("Time"));
-                ui.add(egui::Slider::new(&mut self.row_height, 10.0..=26.0).text("Pitch rows"));
-                if ui.button("Reset Zoom").clicked() {
-                    self.pixels_per_beat = 88.0;
-                    self.row_height = 15.0;
-                    ui.close();
-                }
-            });
-            ui.menu_button("Notes", |ui| {
+            ui.add_space(10.0);
+            if !narrow {
+                theme::caption(ui, "Zoom");
+            }
+            if ui
+                .add(Button::icon(Icon::Minus).small().kind(Kind::Ghost).tooltip("Zoom out (Ctrl+scroll; add Shift for pitch)"))
+                .clicked()
+            {
+                self.pixels_per_beat = (self.pixels_per_beat / 1.25).clamp(32.0, 240.0);
+            }
+            if ui
+                .add(Button::icon(Icon::Plus).small().kind(Kind::Ghost).tooltip("Zoom in (Ctrl+scroll; add Shift for pitch)"))
+                .clicked()
+            {
+                self.pixels_per_beat = (self.pixels_per_beat * 1.25).clamp(32.0, 240.0);
+            }
+            if ui
+                .add(Button::icon(Icon::Fit).small().kind(Kind::Ghost).tooltip("Reset zoom"))
+                .clicked()
+            {
+                self.pixels_per_beat = 88.0;
+                self.row_height = 15.0;
+            }
+            ui.add_space(10.0);
+            if !narrow {
+                theme::caption(ui, "Scale");
+            }
+            let scale_text = self.scale.map_or_else(
+                || "Off".to_owned(),
+                |(root, kind)| format!("{} {}", KEY_NAMES[usize::from(root % 12)], kind.label()),
+            );
+            egui::ComboBox::from_id_salt("piano_roll_scale")
+                .selected_text(scale_text)
+                .width(if narrow { 92.0 } else { 132.0 })
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .show_ui(ui, |ui| {
+                    ui.set_min_width(220.0);
+                    if ui.selectable_label(self.scale.is_none(), "Off").clicked() {
+                        self.scale = None;
+                    }
+                    ui.separator();
+                    let (root, kind) = self.scale.unwrap_or((0, ScaleKind::Major));
+                    theme::caption(ui, "Root");
+                    egui::Grid::new("piano_roll_scale_roots")
+                        .spacing([2.0, 2.0])
+                        .show(ui, |ui| {
+                            for (index, name) in KEY_NAMES.iter().enumerate() {
+                                let pitch_class = index as u8;
+                                let on = self.scale.is_some() && root == pitch_class;
+                                if ui
+                                    .add_sized([30.0, 22.0], egui::Button::selectable(on, *name))
+                                    .clicked()
+                                {
+                                    self.scale = Some((pitch_class, kind));
+                                }
+                                if index == 5 {
+                                    ui.end_row();
+                                }
+                            }
+                        });
+                    ui.separator();
+                    for option in ScaleKind::ALL {
+                        let on = self.scale.is_some_and(|(_, current)| current == option);
+                        if ui.selectable_label(on, option.label()).clicked() {
+                            self.scale = Some((root, option));
+                        }
+                    }
+                })
+                .response
+                .on_hover_text("Highlight the rows of a scale; the root is marked on the keys");
+            if ui
+                .add(
+                    Button::new("Ghosts")
+                        .small()
+                        .toggled(self.show_ghosts, role::ACCENT, OnStyle::Tint)
+                        .tooltip("Show notes from other clips that play at the same time as faint outlines"),
+                )
+                .clicked()
+            {
+                self.show_ghosts = !self.show_ghosts;
+            }
+            ui.add_space(if narrow { 4.0 } else { 10.0 });
+            let help = if narrow { Button::icon(Icon::Help) } else { Button::new("Help").with_icon(Icon::Help) };
+            let hint = ui.add(help.small().kind(Kind::Ghost)).on_hover_text(
+                "Tools: 1 Edit · 2 Draw · 3 Erase\n\
+                 Click empty grid: add a note · Shift-click: clear selection\n\
+                 Drag empty grid: box-select · Shift adds\n\
+                 Alt+drag (or the Draw tool): draw a note with its length\n\
+                 Drag a note's right edge: resize every selected note\n\
+                 Velocity lane: drag the stems · Shift+drag draws a ramp\n\
+                 Q quantize · Ctrl+A/C/X/V/D · Delete\n\
+                 Ctrl+wheel: zoom time · Ctrl+Shift+wheel: zoom pitch",
+            );
+            let _ = hint;
+            theme::menu_button(ui, Button::new("Notes").small(), |ui| {
+                ui.set_min_width(240.0);
                 let has_selection = !self.selected_notes.is_empty();
                 if has_selection {
                     ui.weak(format!(
@@ -305,16 +575,64 @@ impl PianoRollView {
                     }
                 }
                 ui.separator();
-                if ui
-                    .add_enabled(has_selection, egui::Button::new("Delete Selected"))
-                    .clicked()
-                {
-                    *editor_focus = EditorFocus::PianoRoll;
-                    out.sequence_dirty |=
-                        project.delete_notes(track_id, clip_id, &self.selected_notes) > 0;
-                    out.discrete_edited |= out.sequence_dirty;
-                    self.selected_notes.clear();
-                    ui.close();
+                let ctx = ui.ctx().clone();
+                let shortcut = |key| clipboard::shortcut_text(&ctx, key);
+                let pasteable = clipboard::in_app(&ctx)
+                    .filter(|item| matches!(item, ClipboardItem::Notes(_)));
+                let entries = [
+                    ("Select All", shortcut(egui::Key::A), has_notes),
+                    ("Copy", shortcut(egui::Key::C), has_selection),
+                    ("Cut", shortcut(egui::Key::X), has_selection),
+                    ("Paste", shortcut(egui::Key::V), pasteable.is_some()),
+                    ("Duplicate", shortcut(egui::Key::D), has_selection),
+                    (
+                        if has_selection { "Quantize Selected" } else { "Quantize Clip" },
+                        "Q".to_owned(),
+                        has_notes,
+                    ),
+                    (
+                        if has_selection { "Legato Selected" } else { "Legato Clip" },
+                        String::new(),
+                        has_notes,
+                    ),
+                    (
+                        if has_selection { "Humanize Selected" } else { "Humanize Clip" },
+                        String::new(),
+                        has_notes,
+                    ),
+                    ("Delete Selected", "Del".to_owned(), has_selection),
+                ];
+                for (label, keys, enabled) in entries {
+                    if ui
+                        .add_enabled(enabled, egui::Button::new(label).shortcut_text(keys))
+                        .clicked()
+                    {
+                        *editor_focus = EditorFocus::PianoRoll;
+                        let action = match label {
+                            "Select All" => NoteAction::SelectAll,
+                            "Copy" => NoteAction::Copy,
+                            "Cut" => NoteAction::Cut,
+                            "Duplicate" => NoteAction::Duplicate,
+                            "Quantize Selected" | "Quantize Clip" => NoteAction::Quantize,
+                            "Legato Selected" | "Legato Clip" => NoteAction::Legato,
+                            "Humanize Selected" | "Humanize Clip" => NoteAction::Humanize,
+                            "Delete Selected" => NoteAction::Delete,
+                            _ => match pasteable.clone() {
+                                Some(item) => NoteAction::Paste(item),
+                                None => continue,
+                            },
+                        };
+                        let paste_at = paste_anchor(
+                            playhead_tick,
+                            clip_start_tick,
+                            clip_length_ticks,
+                            snap_step,
+                        );
+                        self.apply_note_action(
+                            &ctx, project, track_id, clip_id, action, paste_at, snap_step, &mut out,
+                        );
+                        ui.close();
+                    }
                 }
                 if ui
                     .add_enabled(has_notes, egui::Button::new("Clear Clip"))
@@ -330,25 +648,75 @@ impl PianoRollView {
         });
 
         if self.show_note_editor {
-            self.draw_note_editor(ui, project, track_id, clip_id, &mut out);
+            self.draw_note_editor(ui, project, track_id, clip_id, editor_focus, &mut out);
         }
         ui.add_space(4.0);
 
+        self.apply_wheel_zoom(ui, ticks_per_beat);
+        self.apply_edge_autoscroll(ui);
+
         // 2. Grid Dimensions & Layout.
         let px_per_tick = self.pixels_per_beat / (ticks_per_beat as f32);
+        // Fill the visible width even for short clips; the shading past the clip end
+        // shows where it stops.
+        let view_ticks = ((ui.available_width() - 64.0).max(0.0) / px_per_tick) as u64;
         let display_ticks = clip_length_ticks
             .max(ticks_per_bar)
-            .saturating_add(ticks_per_beat);
+            .saturating_add(ticks_per_beat)
+            .max(view_ticks);
         let canvas_width = ((display_ticks as f32) * px_per_tick).max(400.0);
-        let canvas_height = (NUM_PITCHES as f32) * self.row_height;
 
         let gutter_width = 52.0_f32;
         let avail_h = ui.available_height();
         let velocity_height = (avail_h * 0.18).clamp(20.0, 64.0);
-        let (ruler, _) =
-            ui.allocate_exact_size(egui::vec2(ui.available_width(), 20.0), egui::Sense::hover());
+        let (ruler, _) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), 20.0),
+            egui::Sense::hover(),
+        );
+        let mut active_ruler = ruler;
+        active_ruler.min.x = (active_ruler.min.x + gutter_width).min(active_ruler.max.x);
+        let ruler_resp = ui.interact(active_ruler, ui.scope_id().with("piano_time_ruler"), egui::Sense::click_and_drag())
+            .on_hover_text("Click or drag to move the playhead · Shift+drag to draw a loop");
         let grid_viewport_h = (ui.available_height() - velocity_height - 9.0).max(48.0);
 
+        let editing_view = ui.input(|input| {
+            let over_editor = input
+                .pointer
+                .hover_pos()
+                .is_some_and(|p| ui.max_rect().contains(p));
+            over_editor
+                && (input.pointer.any_pressed()
+                    || input
+                        .events
+                        .iter()
+                        .any(|e| matches!(e, egui::Event::MouseWheel { .. })))
+                || *editor_focus == EditorFocus::PianoRoll
+                    && input
+                        .events
+                        .iter()
+                        .any(|e| matches!(e, egui::Event::Key { pressed: true, .. }))
+        });
+        if !clip_changed && editing_view {
+            self.fitted_height = None;
+        }
+        let resize_before_edit = self
+            .fitted_height
+            .is_some_and(|height| (height - grid_viewport_h).abs() > 0.5);
+        if (clip_changed || resize_before_edit)
+            && let Some(clip) = project.clip(track_id, clip_id)
+        {
+            self.fitted_height = Some(grid_viewport_h);
+            let mut pitches = clip.notes.iter().map(|note| note.pitch);
+            let first = pitches.next().unwrap_or(60);
+            let (low, high) = pitches.fold((first, first), |(lo, hi), p| (lo.min(p), hi.max(p)));
+            let padded_rows = f32::from(high - low) + 3.0;
+            self.row_height = 15.0_f32.min(grid_viewport_h / padded_rows);
+            let mid_row = f32::from(MAX_PITCH) - (f32::from(low) + f32::from(high)) * 0.5 + 0.5;
+            self.pending_center_scroll = Some(mid_row * self.row_height);
+        }
+        let canvas_height = NUM_PITCHES as f32 * self.row_height;
+
+        let mut note_has_focus = false;
         let mut gutter_rect = egui::Rect::NOTHING;
         let mut gutter_resp_opt = None;
         let mut scroll_offset = egui::Vec2::ZERO;
@@ -372,6 +740,13 @@ impl PianoRollView {
                     scroll_area = scroll_area
                         .vertical_scroll_offset((target_y - grid_viewport_h * 0.5).max(0.0));
                 }
+                let (scroll_x, scroll_y) = std::mem::take(&mut self.pending_scroll);
+                if let Some(x) = scroll_x {
+                    scroll_area = scroll_area.horizontal_scroll_offset(x.max(0.0));
+                }
+                if let Some(y) = scroll_y {
+                    scroll_area = scroll_area.vertical_scroll_offset(y.max(0.0));
+                }
 
                 let scroll_out = scroll_area.show(ui, |ui| {
                     let (grid_rect, grid_resp) = ui.allocate_exact_size(
@@ -393,7 +768,7 @@ impl PianoRollView {
                         &mut out,
                     );
 
-                    self.paint_grid(
+                    note_has_focus = self.paint_grid(
                         ui,
                         project,
                         track_id,
@@ -406,11 +781,31 @@ impl PianoRollView {
                         playhead_tick,
                         sig,
                     );
+                    if note_has_focus {
+                        *editor_focus = EditorFocus::PianoRoll;
+                    }
                 });
 
                 scroll_offset = scroll_out.state.clamped_offset();
                 grid_viewport_rect = scroll_out.inner_rect;
+                self.last_viewport = Some((grid_viewport_rect, scroll_offset));
             });
+        });
+        let loop_preview = self.handle_ruler(
+            ui,
+            &ruler_resp,
+            project,
+            grid_viewport_rect,
+            scroll_offset.x,
+            px_per_tick,
+            clip_start_tick,
+            display_ticks,
+            snap_step,
+            &mut out,
+        );
+        let region = project.transport.loop_region;
+        let loop_band = loop_preview.or_else(|| {
+            (region.enabled && region.is_valid()).then_some((region.start_tick, region.end_tick))
         });
         paint_piano_ruler(
             ui,
@@ -419,6 +814,12 @@ impl PianoRollView {
             scroll_offset.x,
             px_per_tick,
             ticks_per_bar,
+            loop_band.map(|(start, end)| {
+                (
+                    start as f32 - clip_start_tick as f32,
+                    end as f32 - clip_start_tick as f32,
+                )
+            }),
         );
 
         // Reset `handled_press_as_drag` AFTER `handle_grid_interactions` ran for this frame.
@@ -480,18 +881,73 @@ impl PianoRollView {
             );
         });
 
-        // Delete selected notes on Delete / Backspace when piano roll has exclusive focus.
+        // Editing shortcuts when the piano roll has exclusive keyboard focus.
         if *editor_focus == EditorFocus::PianoRoll
             && crate::editor_shortcuts_allowed(ui.ctx())
-            && !ui.ctx().egui_wants_keyboard_input()
-            && (crate::key_pressed_once(ui, egui::Key::Delete)
-                || crate::key_pressed_once(ui, egui::Key::Backspace))
-            && !self.selected_notes.is_empty()
-            && project.delete_notes(track_id, clip_id, &self.selected_notes) > 0
+            && (note_has_focus || !ui.ctx().text_edit_focused())
         {
-            self.selected_notes.clear();
-            out.sequence_dirty = true;
-            out.discrete_edited = true;
+            if ui.input(|i| i.modifiers.is_none()) {
+                for (key, tool) in [
+                    (egui::Key::Num1, NoteTool::Edit),
+                    (egui::Key::Num2, NoteTool::Draw),
+                    (egui::Key::Num3, NoteTool::Erase),
+                ] {
+                    if crate::key_pressed_once(ui, key) {
+                        self.tool = tool;
+                    }
+                }
+            }
+            let modifiers = ui.input(|i| i.modifiers);
+            if !self.selected_notes.is_empty() && (modifiers.is_none() || modifiers == egui::Modifiers::SHIFT)
+                && let Some(key) = [egui::Key::ArrowUp, egui::Key::ArrowDown, egui::Key::ArrowLeft, egui::Key::ArrowRight]
+                    .into_iter().find(|&key| ui.input_mut(|i| i.consume_key(modifiers, key)))
+                && let Some(clip) = project.clip_mut(track_id, clip_id)
+            {
+                self.flush_pending_click_audition(&mut out);
+                let mut preview = None;
+                for note in clip.notes.iter_mut().filter(|n| self.selected_notes.contains(&n.id)) {
+                    let old = *note;
+                    let step = if modifiers.shift { 12 } else { 1 };
+                    match key {
+                        egui::Key::ArrowUp => note.pitch = note.pitch.saturating_add(step).min(127),
+                        egui::Key::ArrowDown => note.pitch = note.pitch.saturating_sub(step),
+                        egui::Key::ArrowLeft => note.start_tick = note.start_tick.saturating_sub(snap_step.max(1)),
+                        _ => note.start_tick = note.start_tick.saturating_add(snap_step.max(1)).min(clip.length_ticks.saturating_sub(note.duration_ticks)),
+                    }
+                    if old.pitch != note.pitch { preview = Some((note.pitch, note.velocity)); }
+                    out.sequence_dirty |= old != *note;
+                }
+                if let Some((pitch, vel)) = preview {
+                    out.audition_events.push((track_id, true, pitch, vel));
+                    self.pending_click_audition = Some((track_id, pitch, ui_time + 0.15));
+                    ui.ctx().request_repaint_after(Duration::from_millis(150));
+                }
+                out.discrete_edited |= out.sequence_dirty;
+            }
+            let edit = clipboard::edit_shortcuts(ui);
+            let delete = crate::key_pressed_once(ui, egui::Key::Delete)
+                || crate::key_pressed_once(ui, egui::Key::Backspace);
+            let action = if edit.select_all {
+                Some(NoteAction::SelectAll)
+            } else if edit.cut {
+                Some(NoteAction::Cut)
+            } else if edit.copy {
+                Some(NoteAction::Copy)
+            } else if delete {
+                Some(NoteAction::Delete)
+            } else if edit.duplicate {
+                Some(NoteAction::Duplicate)
+            } else if crate::key_pressed_once(ui, egui::Key::Q)
+                && ui.input(|i| i.modifiers.is_none())
+            {
+                Some(NoteAction::Quantize)
+            } else {
+                edit.paste.map(NoteAction::Paste)
+            };
+            if let Some(action) = action {
+                let paste_at = paste_anchor(playhead_tick, clip_start_tick, clip_length_ticks, snap_step);
+                self.apply_note_action(ui.ctx(), project, track_id, clip_id, action, paste_at, snap_step, &mut out);
+            }
         }
 
         out.gesture_active |= matches!(
@@ -500,8 +956,10 @@ impl PianoRollView {
                 | PianoDrag::Moving { .. }
                 | PianoDrag::Resizing { .. }
                 | PianoDrag::EditingVelocity
+                | PianoDrag::Erasing { .. }
         );
 
+        theme::pane_focus_frame(ui, pane_top, *editor_focus == EditorFocus::PianoRoll);
         out
     }
 
@@ -511,6 +969,7 @@ impl PianoRollView {
         project: &mut Project,
         track_id: u64,
         clip_id: u64,
+        editor_focus: &mut EditorFocus,
         out: &mut PianoRollOutput,
     ) {
         let sig = project.transport.time_signature;
@@ -556,6 +1015,7 @@ impl PianoRollView {
                 );
                 let note = clip.notes[index];
                 if change.changed() {
+                    focus_piano_roll(ui, editor_focus);
                     self.selected_notes.clear();
                     self.selected_notes.push(note.id);
                     self.pending_center_scroll = Some(pitch_to_y(0.0, note.pitch, self.row_height));
@@ -661,13 +1121,16 @@ impl PianoRollView {
                         edit = Some(value);
                     }
                 }
-                if ui.button("Delete Note").clicked() {
+                if ui.add(Button::danger("Delete Note").small()).clicked() {
                     remove = Some(note.id);
                 }
             }
-            add = ui.button("Add Note").clicked();
+            add = ui
+                .add(Button::new("Add Note").with_icon(Icon::Plus).small())
+                .clicked();
         });
         if let Some(value) = edit {
+            *editor_focus = EditorFocus::PianoRoll;
             self.selected_notes.clear();
             self.selected_notes.push(value.id);
             out.sequence_dirty |=
@@ -684,6 +1147,7 @@ impl PianoRollView {
                 project.set_note_velocity(track_id, clip_id, value.id, value.velocity);
         }
         if let Some(id) = remove {
+            focus_piano_roll(ui, editor_focus);
             out.sequence_dirty |= project.delete_notes(track_id, clip_id, &[id]) > 0;
             self.selected_notes.clear();
             out.discrete_edited = true;
@@ -698,12 +1162,249 @@ impl PianoRollView {
                 self.last_duration_ticks.min(length),
             )
         {
+            focus_piano_roll(ui, editor_focus);
             self.selected_notes.clear();
             self.selected_notes.push(id);
             self.pending_center_scroll = Some(pitch_to_y(0.0, 60, self.row_height));
             out.sequence_dirty = true;
             out.discrete_edited = true;
         }
+    }
+
+    /// Ctrl+wheel zooms time and Ctrl+Shift+wheel zooms pitch rows, keeping the
+    /// point under the mouse fixed.
+    fn apply_wheel_zoom(&mut self, ui: &egui::Ui, ticks_per_beat: u64) {
+        let Some((viewport, offset)) = self.last_viewport else {
+            return;
+        };
+        let (zoom, pointer, shift) = ui.input(|i| (i.zoom_delta(), i.pointer.hover_pos(), i.modifiers.shift));
+        let Some(pointer) = pointer.filter(|p| viewport.contains(*p)) else {
+            return;
+        };
+        if (zoom - 1.0).abs() < 1e-4 {
+            return;
+        }
+        let local = pointer - viewport.min;
+        if shift {
+            let row = (offset.y + local.y) / self.row_height;
+            self.row_height = (self.row_height * zoom).clamp(10.0, 26.0);
+            self.pending_scroll.1 = Some(row * self.row_height - local.y);
+        } else {
+            let tick = (offset.x + local.x) / (self.pixels_per_beat / ticks_per_beat as f32);
+            self.pixels_per_beat = (self.pixels_per_beat * zoom).clamp(32.0, 240.0);
+            let px_per_tick = self.pixels_per_beat / ticks_per_beat as f32;
+            self.pending_scroll.0 = Some(tick * px_per_tick - local.x);
+        }
+    }
+
+    /// Scrolls the grid while a selection box or note drag is held near its edges.
+    fn apply_edge_autoscroll(&mut self, ui: &egui::Ui) {
+        let dragging = matches!(
+            self.drag,
+            PianoDrag::Marquee { .. }
+                | PianoDrag::Moving { .. }
+                | PianoDrag::Creating { .. }
+                | PianoDrag::Resizing { .. }
+        );
+        let Some((viewport, offset)) = self.last_viewport.filter(|_| dragging) else {
+            return;
+        };
+        let Some(pointer) = ui.input(|i| i.pointer.interact_pos()) else {
+            return;
+        };
+        let dt = ui.input(|i| i.stable_dt).clamp(0.0, 0.05);
+        const EDGE: f32 = 28.0;
+        const SPEED: f32 = 900.0; // points per second at (and beyond) the edge
+        let push = |pos: f32, low: f32, high: f32| -> f32 {
+            if pos < low + EDGE {
+                -((low + EDGE - pos) / EDGE).min(2.0)
+            } else if pos > high - EDGE {
+                ((pos - (high - EDGE)) / EDGE).min(2.0)
+            } else {
+                0.0
+            }
+        };
+        let dx = push(pointer.x, viewport.left(), viewport.right()) * SPEED * dt;
+        let dy = push(pointer.y, viewport.top(), viewport.bottom()) * SPEED * dt;
+        if dx != 0.0 {
+            self.pending_scroll.0 = Some((offset.x + dx).max(0.0));
+        }
+        if dy != 0.0 {
+            self.pending_scroll.1 = Some((offset.y + dy).max(0.0));
+        }
+        if dx != 0.0 || dy != 0.0 {
+            ui.ctx().request_repaint();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_note_action(
+        &mut self,
+        ctx: &egui::Context,
+        project: &mut Project,
+        track_id: u64,
+        clip_id: u64,
+        action: NoteAction,
+        paste_at: u64,
+        snap_step: u64,
+        out: &mut PianoRollOutput,
+    ) {
+        match action {
+            NoteAction::SelectAll => {
+                self.selected_notes = project
+                    .clip(track_id, clip_id)
+                    .map(|clip| clip.notes.iter().map(|note| note.id).collect())
+                    .unwrap_or_default();
+            }
+            NoteAction::Copy | NoteAction::Cut => {
+                if let Some(item) =
+                    ClipboardItem::from_notes(project, track_id, clip_id, &self.selected_notes)
+                {
+                    let count = clipboard::count_label(self.selected_notes.len(), "note");
+                    clipboard::store(ctx, item);
+                    if matches!(action, NoteAction::Cut) {
+                        self.delete_selected(project, track_id, clip_id, out);
+                        out.status = Some(format!("Cut {count}"));
+                    } else {
+                        out.status = Some(format!("Copied {count}"));
+                    }
+                } else {
+                    out.status = Some("Select notes to copy".to_owned());
+                }
+            }
+            NoteAction::Delete => self.delete_selected(project, track_id, clip_id, out),
+            NoteAction::Quantize => {
+                // With snap off, quantize to 1/16 so the command still does something useful.
+                let step = if snap_step > 1 {
+                    snap_step
+                } else {
+                    GridDivision::Sixteenth.ticks(project.transport.time_signature)
+                };
+                let Some(clip) = project.clip(track_id, clip_id) else {
+                    return;
+                };
+                let length = clip.length_ticks;
+                let targets: Vec<(u64, u64, u8)> = clip
+                    .notes
+                    .iter()
+                    .filter(|n| self.selected_notes.is_empty() || self.selected_notes.contains(&n.id))
+                    .map(|n| (n.id, n.start_tick, n.pitch))
+                    .collect();
+                let mut moved = 0;
+                for (id, start, pitch) in &targets {
+                    let snapped = snap_tick(*start, step).min(length.saturating_sub(1));
+                    if project.move_note(track_id, clip_id, *id, snapped, *pitch) {
+                        moved += 1;
+                    }
+                }
+                let scope = if self.selected_notes.is_empty() { "clip" } else { "selection" };
+                out.status = Some(if moved == 0 {
+                    format!("Notes in the {scope} are already on the grid")
+                } else {
+                    format!("Quantized {} in the {scope}", clipboard::count_label(moved, "note"))
+                });
+                if moved > 0 {
+                    out.sequence_dirty = true;
+                    out.discrete_edited = true;
+                }
+            }
+            NoteAction::Legato | NoteAction::Humanize => {
+                let scope = if self.selected_notes.is_empty() { "clip" } else { "selection" };
+                let (changed, verb) = if matches!(action, NoteAction::Legato) {
+                    let changed = project.legato_notes(track_id, clip_id, &self.selected_notes);
+                    (changed, "Legato")
+                } else {
+                    self.humanize_seed = self.humanize_seed.wrapping_add(1);
+                    // About ±10 ms at 120 BPM, and a gentle velocity spread.
+                    let changed = project.humanize_notes(
+                        track_id,
+                        clip_id,
+                        &self.selected_notes,
+                        HUMANIZE_TIMING_TICKS,
+                        HUMANIZE_VELOCITY,
+                        self.humanize_seed,
+                    );
+                    (changed, "Humanized")
+                };
+                out.status = Some(if changed == 0 {
+                    format!("Nothing to change in the {scope}")
+                } else {
+                    format!("{verb}: {} in the {scope}", clipboard::count_label(changed, "note"))
+                });
+                if changed > 0 {
+                    out.sequence_dirty = true;
+                    out.discrete_edited = true;
+                }
+            }
+            NoteAction::Duplicate => {
+                let Some(clip) = project.clip(track_id, clip_id) else {
+                    return;
+                };
+                let picked = clip
+                    .notes
+                    .iter()
+                    .filter(|note| self.selected_notes.contains(&note.id));
+                let (start, end) = picked.fold((u64::MAX, 0), |(lo, hi), note| {
+                    (lo.min(note.start_tick), hi.max(note.end_tick()))
+                });
+                if start == u64::MAX {
+                    return;
+                }
+                let step = snap_step.max(1);
+                let offset = (end - start).div_ceil(step) * step;
+                if let Some(ClipboardItem::Notes(notes)) =
+                    ClipboardItem::from_notes(project, track_id, clip_id, &self.selected_notes)
+                {
+                    self.place_notes(project, track_id, clip_id, start + offset, &notes, "Duplicated", out);
+                }
+            }
+            NoteAction::Paste(ClipboardItem::Notes(notes)) => {
+                self.place_notes(project, track_id, clip_id, paste_at, &notes, "Pasted", out);
+            }
+            NoteAction::Paste(_) => {
+                out.status = Some("The clipboard holds a clip; paste it in the arrangement".to_owned());
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn place_notes(
+        &mut self,
+        project: &mut Project,
+        track_id: u64,
+        clip_id: u64,
+        tick: u64,
+        notes: &[MidiNote],
+        verb: &str,
+        out: &mut PianoRollOutput,
+    ) {
+        let pasted = clipboard::paste_notes(project, track_id, clip_id, tick, notes);
+        if pasted.ids.is_empty() {
+            return;
+        }
+        let mut message = format!("{verb} {}", clipboard::count_label(pasted.ids.len(), "note"));
+        if let Some(length) = pasted.extended_to {
+            let bars = length / project.transport.time_signature.ticks_per_bar().max(1);
+            message.push_str(&format!(" · clip extended to {}", clipboard::count_label(bars as usize, "bar")));
+        }
+        self.selected_notes = pasted.ids;
+        out.status = Some(message);
+        out.sequence_dirty = true;
+        out.discrete_edited = true;
+    }
+
+    fn delete_selected(
+        &mut self,
+        project: &mut Project,
+        track_id: u64,
+        clip_id: u64,
+        out: &mut PianoRollOutput,
+    ) {
+        if project.delete_notes(track_id, clip_id, &self.selected_notes) > 0 {
+            out.sequence_dirty = true;
+            out.discrete_edited = true;
+        }
+        self.selected_notes.clear();
     }
 
     fn flush_pending_click_audition(&mut self, out: &mut PianoRollOutput) {
@@ -732,29 +1433,47 @@ impl PianoRollView {
             .clip(track_id, clip_id)
             .map_or(0, |clip| clip.length_ticks);
 
-        // Hover cursor feedback.
+        // Hover feedback: the tool's cursor, and the note's name and velocity after a short rest.
         if let Some(hover_pos) = grid_resp.hover_pos()
             && let Some(clip) = project.clip(track_id, clip_id)
-            && let Some((_, is_resize)) = find_note_hit(
-                &clip.notes,
-                grid_rect,
-                px_per_tick,
-                self.row_height,
-                hover_pos,
-            )
         {
-            ui.ctx().set_cursor_icon(if is_resize {
-                egui::CursorIcon::ResizeHorizontal
-            } else {
-                egui::CursorIcon::Grab
-            });
+            let hit = find_note_hit(&clip.notes, grid_rect, px_per_tick, self.row_height, hover_pos);
+            let cursor = match (self.tool, hit) {
+                (NoteTool::Erase, _) => Some(egui::CursorIcon::NotAllowed),
+                (_, Some((_, true))) => Some(egui::CursorIcon::ResizeHorizontal),
+                (_, Some((_, false))) => Some(egui::CursorIcon::Grab),
+                (NoteTool::Draw, None) => Some(egui::CursorIcon::Crosshair),
+                (NoteTool::Edit, None) => None,
+            };
+            if let Some(cursor) = cursor {
+                ui.ctx().set_cursor_icon(cursor);
+            }
+            if let Some((note, _)) = hit
+                && matches!(self.drag, PianoDrag::None)
+                && !ui.input(|i| i.pointer.any_down())
+            {
+                if ui.input(|i| i.pointer.time_since_last_movement()) >= NOTE_TIP_DELAY {
+                    egui::Tooltip::always_open(
+                        ui.ctx().clone(),
+                        ui.layer_id(),
+                        egui::Id::unique("piano_note_hover_tip"),
+                        egui::PopupAnchor::Pointer,
+                    )
+                    .show(|ui| {
+                        ui.label(format!("{}  ·  velocity {}", pitch_name(note.pitch), note.velocity));
+                    });
+                } else {
+                    ui.ctx()
+                        .request_repaint_after(Duration::from_secs_f32(NOTE_TIP_DELAY));
+                }
+            }
         }
 
         // Right-click selects the note and opens its editing menu.
         if grid_resp.secondary_clicked()
             && let Some(pos) = grid_resp.interact_pointer_pos()
         {
-            *editor_focus = EditorFocus::PianoRoll;
+            focus_piano_roll(ui, editor_focus);
             if let Some(note_id) = project
                 .clip(track_id, clip_id)
                 .and_then(|c| find_note_hit(&c.notes, grid_rect, px_per_tick, self.row_height, pos))
@@ -781,6 +1500,32 @@ impl PianoRollView {
             }
         });
 
+        // Erase tool: every note the pointer touches while the button is held is deleted.
+        if self.tool == NoteTool::Erase {
+            let erasing = matches!(self.drag, PianoDrag::Erasing { .. });
+            let held = ui.input(|i| i.pointer.primary_down())
+                && (erasing || grid_resp.is_pointer_button_down_on());
+            if held && let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                focus_piano_roll(ui, editor_focus);
+                if !erasing {
+                    self.flush_pending_click_audition(out);
+                    self.selected_notes.clear();
+                    self.drag = PianoDrag::Erasing { erased: false };
+                }
+                let hit = project
+                    .clip(track_id, clip_id)
+                    .and_then(|c| find_note_hit(&c.notes, grid_rect, px_per_tick, self.row_height, pos))
+                    .map(|(note, _)| note.id);
+                if let Some(id) = hit
+                    && project.delete_notes(track_id, clip_id, &[id]) > 0
+                {
+                    out.sequence_dirty = true;
+                    self.drag = PianoDrag::Erasing { erased: true };
+                }
+            }
+            return;
+        }
+
         // Start click/drag gesture on drag start (skip subsequent clicked() on same press).
         if grid_resp.drag_started()
             && let Some(pos) = ui
@@ -788,7 +1533,7 @@ impl PianoRollView {
                 .or_else(|| grid_resp.interact_pointer_pos())
         {
             self.handled_press_as_drag = true;
-            *editor_focus = EditorFocus::PianoRoll;
+            focus_piano_roll(ui, editor_focus);
             self.flush_pending_click_audition(out);
 
             let shift = ui.input(|i| i.modifiers.shift);
@@ -810,7 +1555,20 @@ impl PianoRollView {
                 }
 
                 if is_resize && self.selected_notes.contains(&note.id) {
-                    self.drag = PianoDrag::Resizing { note_id: note.id };
+                    let initial = project
+                        .clip(track_id, clip_id)
+                        .map(|c| {
+                            c.notes
+                                .iter()
+                                .filter(|n| self.selected_notes.contains(&n.id))
+                                .map(|n| (n.id, n.start_tick, n.duration_ticks))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    self.drag = PianoDrag::Resizing {
+                        note_id: note.id,
+                        initial,
+                    };
                 } else if self.selected_notes.contains(&note.id) {
                     let initial_positions: Vec<(u64, u64, u8)> = project
                         .clip(track_id, clip_id)
@@ -854,10 +1612,22 @@ impl PianoRollView {
                         };
                     }
                 }
-            } else if shift {
-                self.selected_notes.clear();
+            } else if !ui.input(|i| i.modifiers.alt) && self.tool != NoteTool::Draw {
+                // Drag on empty space draws a selection box (Shift adds to the selection).
+                let base = if shift {
+                    self.selected_notes.clone()
+                } else {
+                    self.selected_notes.clear();
+                    Vec::new()
+                };
+                let origin = pos - grid_rect.min;
+                self.drag = PianoDrag::Marquee {
+                    origin,
+                    current: origin,
+                    base,
+                };
             } else {
-                // Click-and-drag on empty space creates a new snapped MIDI note.
+                // Alt+drag (or the Draw tool) on empty space draws a snapped note with its length.
                 self.selected_notes.clear();
                 let raw_tick = x_to_tick(grid_rect.left(), pos.x, px_per_tick);
                 if raw_tick >= clip_len {
@@ -891,7 +1661,7 @@ impl PianoRollView {
             && !self.handled_press_as_drag
             && let Some(pos) = grid_resp.interact_pointer_pos()
         {
-            *editor_focus = EditorFocus::PianoRoll;
+            focus_piano_roll(ui, editor_focus);
             self.flush_pending_click_audition(out);
             let shift = ui.input(|i| i.modifiers.shift);
             let hit = project.clip(track_id, clip_id).and_then(|c| {
@@ -911,8 +1681,11 @@ impl PianoRollView {
                     self.selected_notes.push(note.id);
                 }
             } else if shift {
+                // Shift-click on empty grid deselects without drawing.
                 self.selected_notes.clear();
             } else {
+                // A plain click on empty grid always draws (one click per note); the new
+                // note replaces the selection. Drag on empty grid to box-select instead.
                 self.selected_notes.clear();
                 let raw_tick = x_to_tick(grid_rect.left(), pos.x, px_per_tick);
                 if raw_tick >= clip_len {
@@ -961,21 +1734,24 @@ impl PianoRollView {
                         out.sequence_dirty = true;
                     }
                 }
-                PianoDrag::Resizing { note_id } => {
+                PianoDrag::Resizing { note_id, initial } => {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-                    if let Some(note_start) = project
-                        .clip(track_id, clip_id)
-                        .and_then(|c| c.notes.iter().find(|n| n.id == *note_id))
-                        .map(|n| n.start_tick)
+                    if let Some(&(_, note_start, original)) =
+                        initial.iter().find(|(id, _, _)| id == note_id)
                     {
                         let raw_dur = pointer_tick.saturating_sub(note_start);
                         let new_dur = snap_tick(raw_dur, snap_step)
                             .max(min_note_len)
                             .min(clip_len.saturating_sub(note_start).max(1));
-                        if project.resize_note(track_id, clip_id, *note_id, new_dur) {
-                            self.last_duration_ticks = new_dur;
-                            out.sequence_dirty = true;
+                        let delta = new_dur as i64 - original as i64;
+                        for &(id, start, duration) in initial.iter() {
+                            let resized = (duration as i64 + delta).max(min_note_len as i64) as u64;
+                            let resized = resized.min(clip_len.saturating_sub(start).max(1));
+                            if project.resize_note(track_id, clip_id, id, resized) {
+                                out.sequence_dirty = true;
+                            }
                         }
+                        self.last_duration_ticks = new_dur;
                     }
                 }
                 PianoDrag::Moving {
@@ -1039,10 +1815,95 @@ impl PianoRollView {
                         }
                     }
                 }
-                PianoDrag::None | PianoDrag::AuditioningKey { .. } | PianoDrag::EditingVelocity => {
+                PianoDrag::Marquee {
+                    origin,
+                    current,
+                    base,
+                } => {
+                    *current = pos - grid_rect.min;
+                    let band = egui::Rect::from_two_pos(
+                        grid_rect.min + *origin,
+                        grid_rect.min + *current,
+                    );
+                    let mut selection = base.clone();
+                    if let Some(clip) = project.clip(track_id, clip_id) {
+                        for note in &clip.notes {
+                            let hit = note_rect(note, grid_rect, px_per_tick, self.row_height)
+                                .intersects(band);
+                            if hit && !selection.contains(&note.id) {
+                                selection.push(note.id);
+                            }
+                        }
+                    }
+                    self.selected_notes = selection;
                 }
+                PianoDrag::None
+                | PianoDrag::AuditioningKey { .. }
+                | PianoDrag::EditingVelocity
+                | PianoDrag::Erasing { .. }
+                | PianoDrag::VelocityLine { .. } => {}
             }
         }
+    }
+
+    /// Ruler input: click or drag moves the playhead; Shift+drag draws a new loop.
+    /// Returns the in-progress loop (song ticks) to preview. It never takes editor
+    /// focus, so note shortcuts keep working after a seek.
+    #[allow(clippy::too_many_arguments)]
+    fn handle_ruler(
+        &mut self,
+        ui: &egui::Ui,
+        resp: &egui::Response,
+        project: &mut Project,
+        viewport: egui::Rect,
+        scroll_x: f32,
+        px_per_tick: f32,
+        clip_start_tick: u64,
+        display_ticks: u64,
+        snap_step: u64,
+        out: &mut PianoRollOutput,
+    ) -> Option<(u64, u64)> {
+        let song_tick = |x: f32| {
+            let local = ((x - viewport.left() + scroll_x).max(0.0) / px_per_tick).round() as u64;
+            clip_start_tick + local.min(display_ticks)
+        };
+        if resp.hovered() || resp.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if resp.drag_started() && ui.input(|i| i.modifiers.shift) {
+            self.ruler_loop_anchor = ui
+                .input(|i| i.pointer.press_origin())
+                .map(|pos| snap_tick(song_tick(pos.x), snap_step));
+        }
+        if let Some(anchor) = self.ruler_loop_anchor {
+            let pos = ui.input(|i| i.pointer.interact_pos())?;
+            let tick = snap_tick(song_tick(pos.x), snap_step);
+            let min_len = snap_step.max(1);
+            let (start, mut end) = (anchor.min(tick), anchor.max(tick));
+            if end - start < min_len {
+                end = start + min_len;
+            }
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+            if resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down()) {
+                self.ruler_loop_anchor = None;
+                let region = &mut project.transport.loop_region;
+                if (region.start_tick, region.end_tick, region.enabled) != (start, end, true) {
+                    region.start_tick = start;
+                    region.end_tick = end;
+                    region.enabled = true;
+                    out.loop_changed = true;
+                    out.discrete_edited = true;
+                }
+                return None;
+            }
+            return Some((start, end));
+        }
+        if (resp.clicked() || resp.dragged())
+            && let Some(pos) = resp.interact_pointer_pos()
+        {
+            out.seek_tick = Some(song_tick(pos.x));
+        }
+        None
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1059,12 +1920,13 @@ impl PianoRollView {
         display_ticks: u64,
         playhead_tick: u64,
         sig: daw_core::TimeSignature,
-    ) {
+    ) -> bool {
         let vis = ui.clip_rect().intersect(grid_rect);
         if !vis.is_positive() {
-            return;
+            return false;
         }
 
+        let mut note_has_focus = false;
         let painter = ui.painter_at(grid_rect);
         let snap_step = self.snap.ticks(sig);
         let ticks_per_beat = sig.ticks_per_beat().max(1);
@@ -1084,12 +1946,13 @@ impl PianoRollView {
                 egui::pos2(vis.right(), y0 + self.row_height),
             );
             let is_black = matches!(pitch % 12, 1 | 3 | 6 | 8 | 10);
-            let row_color = if is_black {
-                egui::Color32::from_rgb(20, 24, 31)
-            } else if pitch % 12 == 0 {
-                egui::Color32::from_rgb(29, 34, 44)
-            } else {
-                egui::Color32::from_rgb(25, 30, 38)
+            let row_color = match self.scale.map(|(root, kind)| scale_degree(pitch, root, kind)) {
+                Some(Some(true)) => egui::Color32::from_rgb(33, 42, 58),
+                Some(Some(false)) => egui::Color32::from_rgb(23, 28, 37),
+                Some(None) => egui::Color32::from_rgb(11, 13, 18),
+                None if is_black => egui::Color32::from_rgb(14, 17, 23),
+                None if pitch % 12 == 0 => egui::Color32::from_rgb(24, 29, 38),
+                None => egui::Color32::from_rgb(20, 24, 31),
             };
             painter.rect_filled(row_rect, 0.0, row_color);
             painter.line_segment(
@@ -1123,7 +1986,7 @@ impl PianoRollView {
         while tick <= vis_end_tick {
             let x = grid_rect.left() + (tick as f32) * px_per_tick;
             let (width, color) = if tick.is_multiple_of(ticks_per_bar) {
-                (1.5, egui::Color32::from_rgb(106, 121, 145))
+                (1.0, egui::Color32::from_rgb(84, 96, 118))
             } else if tick.is_multiple_of(ticks_per_beat) {
                 (1.0, egui::Color32::from_rgb(52, 60, 74))
             } else {
@@ -1161,7 +2024,24 @@ impl PianoRollView {
             }
         }
 
-        // Paint visible MIDI notes.
+        if self.show_ghosts {
+            paint_ghost_notes(
+                &painter,
+                project,
+                (track_id, clip_id),
+                grid_rect,
+                vis,
+                px_per_tick,
+                self.row_height,
+                clip_start_tick,
+                display_ticks,
+            );
+        }
+
+        // Paint visible MIDI notes, tinted with the track's color.
+        let note_accent = project
+            .track(track_id)
+            .map_or(theme::role::ACCENT_HOVER, crate::track_accent_color);
         if let Some(clip) = project.clip(track_id, clip_id) {
             for note in &clip.notes {
                 if note.pitch < vis_min_pitch || note.pitch > vis_max_pitch {
@@ -1177,11 +2057,13 @@ impl PianoRollView {
                     id,
                     egui::Sense::focusable_noninteractive(),
                 );
-                if note_response.has_focus()
+                note_has_focus |= note_response.has_focus();
+                if note_response.gained_focus()
                     || ui.input(|input| {
                         input.has_accesskit_action_request(id, egui::accesskit::Action::Click)
                     })
                 {
+                    note_has_focus = true;
                     if !self.selected_notes.contains(&note.id) {
                         self.selected_notes.clear();
                         self.selected_notes.push(note.id);
@@ -1212,15 +2094,17 @@ impl PianoRollView {
                 let fill = if out_of_bounds {
                     egui::Color32::from_rgb(76, 82, 92)
                 } else if selected {
-                    egui::Color32::from_rgb(122, 224, 255)
+                    note_accent.lerp_to_gamma(egui::Color32::WHITE, 0.55)
                 } else {
-                    egui::Color32::from_rgb(
-                        (62.0 * vel_factor) as u8,
-                        (168.0 * vel_factor) as u8,
-                        (236.0 * vel_factor) as u8,
-                    )
+                    let [r, g, b, _] = note_accent.to_array();
+                    let scale = |c: u8| (f32::from(c) * vel_factor) as u8;
+                    egui::Color32::from_rgb(scale(r), scale(g), scale(b))
                 };
 
+                if nr.height() < 5.0 {
+                    painter.rect_filled(nr, 0.0, fill);
+                    continue;
+                }
                 painter.rect_filled(nr, 2.5, fill);
                 painter.rect_stroke(
                     nr,
@@ -1235,6 +2119,22 @@ impl PianoRollView {
                     ),
                     egui::StrokeKind::Inside,
                 );
+                if nr.width() >= 30.0 && nr.height() >= 11.0 {
+                    let [r, g, b, _] = fill.to_array();
+                    let luma = 0.299 * f32::from(r) + 0.587 * f32::from(g) + 0.114 * f32::from(b);
+                    let text = if luma > 140.0 {
+                        egui::Color32::from_rgb(14, 18, 24)
+                    } else {
+                        egui::Color32::from_white_alpha(230)
+                    };
+                    painter.with_clip_rect(nr.shrink(1.0).intersect(vis)).text(
+                        egui::pos2(nr.left() + 4.0, nr.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        pitch_name(note.pitch),
+                        egui::FontId::proportional((nr.height() - 3.0).clamp(8.0, 11.0)),
+                        text,
+                    );
+                }
                 if selected {
                     let grip_x = nr.right() - 3.0;
                     painter.line_segment(
@@ -1246,6 +2146,24 @@ impl PianoRollView {
                     );
                 }
             }
+        }
+
+        if let PianoDrag::Marquee {
+            origin, current, ..
+        } = &self.drag
+        {
+            let band = egui::Rect::from_two_pos(grid_rect.min + *origin, grid_rect.min + *current);
+            painter.rect_filled(
+                band,
+                1.0,
+                egui::Color32::from_rgba_unmultiplied(122, 224, 255, 28),
+            );
+            painter.rect_stroke(
+                band,
+                1.0,
+                egui::Stroke::new(1.0, egui::Color32::from_rgb(122, 224, 255)),
+                egui::StrokeKind::Inside,
+            );
         }
 
         // Live playhead needle when inside clip range.
@@ -1260,6 +2178,7 @@ impl PianoRollView {
                 );
             }
         }
+        note_has_focus
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1281,7 +2200,7 @@ impl PianoRollView {
         let pointer_down = gutter_resp.is_pointer_button_down_on()
             || (gutter_resp.dragged() && ui.input(|i| i.pointer.primary_down()));
         if pointer_down && let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
-            *editor_focus = EditorFocus::PianoRoll;
+            focus_piano_roll(ui, editor_focus);
             self.flush_pending_click_audition(out);
             let pitch = y_to_pitch(grid_top, pos.y, self.row_height);
             match self.drag {
@@ -1341,21 +2260,48 @@ impl PianoRollView {
                 ],
                 egui::Stroke::new(0.6, egui::Color32::from_rgb(66, 74, 88)),
             );
-
-            if pitch % 12 == 0 {
-                let oct = (pitch / 12) as i8 - 1;
-                gp.text(
-                    egui::pos2(key_rect.right() - 5.0, key_rect.center().y),
-                    egui::Align2::RIGHT_CENTER,
-                    format!("C{oct}"),
-                    egui::FontId::monospace(10.0),
-                    if is_active || !is_black {
-                        egui::Color32::from_rgb(28, 34, 44)
+            if let Some((root, kind)) = self.scale
+                && let Some(is_root) = scale_degree(pitch, root, kind)
+            {
+                let width = if is_root { 5.0 } else { 3.0 };
+                gp.rect_filled(
+                    egui::Rect::from_min_max(
+                        key_rect.left_top(),
+                        egui::pos2(key_rect.left() + width, key_rect.bottom()),
+                    ),
+                    0.0,
+                    if is_root {
+                        theme::role::ACCENT
                     } else {
-                        egui::Color32::WHITE
+                        theme::role::ACCENT.gamma_multiply(0.45)
                     },
                 );
             }
+            // Name every key once rows are tall enough (C keeps its octave badge below).
+            if self.row_height >= 13.0 && pitch % 12 != 0 && !is_active {
+                gp.text(
+                    egui::pos2(key_rect.right() - 4.0, key_rect.center().y),
+                    egui::Align2::RIGHT_CENTER,
+                    pitch_name(pitch),
+                    egui::FontId::monospace(9.5),
+                    if is_black {
+                        egui::Color32::from_rgb(160, 170, 186)
+                    } else {
+                        egui::Color32::from_rgb(64, 72, 86)
+                    },
+                );
+            }
+        }
+        // Keep octave labels readable even when several pitch rows fit under one label.
+        for pitch in (MIN_PITCH..=MAX_PITCH).step_by(12) {
+            let y = pitch_to_y(grid_top, pitch, self.row_height) + self.row_height * 0.5;
+            if y < gutter_rect.top() || y > gutter_rect.bottom() || self.row_height * 12.0 < 13.0 {
+                continue;
+            }
+            let center = egui::pos2(gutter_rect.right() - 15.0, y);
+            gp.rect_filled(egui::Rect::from_center_size(center, egui::vec2(27.0, 13.0)), 2.0, theme::palette::BG2);
+            gp.text(center, egui::Align2::CENTER_CENTER, format!("C{}", pitch as i8 / 12 - 1),
+                egui::FontId::monospace(11.0), theme::palette::TEXT);
         }
     }
 
@@ -1387,15 +2333,42 @@ impl PianoRollView {
 
         if vel_resp.drag_started() {
             self.handled_vel_press_as_drag = true;
-            self.drag = PianoDrag::EditingVelocity;
-            *editor_focus = EditorFocus::PianoRoll;
+            focus_piano_roll(ui, editor_focus);
+            self.drag = match ui.input(|i| (i.modifiers.shift, i.pointer.press_origin())) {
+                (true, Some(from)) => PianoDrag::VelocityLine { from, to: from },
+                _ => PianoDrag::EditingVelocity,
+            };
+        }
+        if let PianoDrag::VelocityLine { from, to } = &mut self.drag {
+            if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                *to = egui::pos2(pos.x, pos.y.clamp(vel_rect.top(), vel_rect.bottom()));
+            }
+            if !ui.input(|i| i.pointer.primary_down()) {
+                let (from, to) = (*from, *to);
+                self.drag = PianoDrag::None;
+                let ramp = velocity_ramp(
+                    project.clip(track_id, clip_id).map_or(&[][..], |c| &c.notes[..]),
+                    &self.selected_notes,
+                    origin_x,
+                    px_per_tick,
+                    vel_rect,
+                    from,
+                    to,
+                );
+                for (id, velocity) in ramp {
+                    if project.set_note_velocity(track_id, clip_id, id, velocity) {
+                        out.sequence_dirty = true;
+                        out.discrete_edited = true;
+                    }
+                }
+            }
         }
         let pure_vel_click = vel_resp.clicked() && !self.handled_vel_press_as_drag;
         if (pure_vel_click
             || (vel_resp.dragged() && matches!(self.drag, PianoDrag::EditingVelocity)))
             && let Some(pos) = vel_resp.interact_pointer_pos()
         {
-            *editor_focus = EditorFocus::PianoRoll;
+            focus_piano_roll(ui, editor_focus);
             let norm =
                 (1.0 - (pos.y - vel_rect.top()) / vel_rect.height().max(1.0)).clamp(0.0, 1.0);
             let target_vel = (norm * 126.0).round() as u8 + 1;
@@ -1444,6 +2417,9 @@ impl PianoRollView {
             self.handled_vel_press_as_drag = false;
         }
 
+        let accent = project
+            .track(track_id)
+            .map_or(theme::role::ACCENT_HOVER, crate::track_accent_color);
         if let Some(clip) = project.clip(track_id, clip_id) {
             for note in &clip.notes {
                 let x = origin_x + (note.start_tick as f32) * px_per_tick;
@@ -1457,9 +2433,9 @@ impl PianoRollView {
                 let color = if out_of_bounds {
                     egui::Color32::from_rgb(80, 86, 96)
                 } else if selected {
-                    egui::Color32::from_rgb(132, 232, 255)
+                    accent.lerp_to_gamma(egui::Color32::WHITE, 0.55)
                 } else {
-                    egui::Color32::from_rgb(84, 186, 238)
+                    accent
                 };
 
                 vp.line_segment(
@@ -1469,7 +2445,132 @@ impl PianoRollView {
                 vp.circle_filled(egui::pos2(x, top_y), 3.5, color);
             }
         }
+        if let PianoDrag::VelocityLine { from, to } = self.drag {
+            vp.line_segment([from, to], egui::Stroke::new(2.0, egui::Color32::WHITE));
+            for point in [from, to] {
+                vp.circle_filled(point, 3.0, egui::Color32::WHITE);
+            }
+        }
     }
+}
+
+/// Gives the piano roll exclusive shortcut focus and clears any lingering widget text focus
+/// (e.g. from a `TextEdit`, `DragValue`, or timeline clip before a marquee drag).
+fn focus_piano_roll(ui: &egui::Ui, editor_focus: &mut EditorFocus) {
+    *editor_focus = EditorFocus::PianoRoll;
+    ui.ctx().memory_mut(|m| m.stop_text_input());
+}
+
+/// Seconds the pointer must rest on a note before its name and velocity appear.
+const NOTE_TIP_DELAY: f32 = 0.35;
+
+/// New velocities for a ramp drawn in the velocity lane from `from` to `to` (screen points).
+/// Only selected notes change when any selected note lies under the ramp.
+fn velocity_ramp(
+    notes: &[MidiNote],
+    selected: &[u64],
+    origin_x: f32,
+    px_per_tick: f32,
+    lane: egui::Rect,
+    from: egui::Pos2,
+    to: egui::Pos2,
+) -> Vec<(u64, u8)> {
+    let (a, b) = if from.x <= to.x { (from, to) } else { (to, from) };
+    let x_of = |note: &MidiNote| origin_x + note.start_tick as f32 * px_per_tick;
+    let under: Vec<&MidiNote> = notes
+        .iter()
+        .filter(|note| (a.x - 0.5..=b.x + 0.5).contains(&x_of(note)))
+        .collect();
+    let only_selected = under.iter().any(|note| selected.contains(&note.id));
+    under
+        .into_iter()
+        .filter(|note| !only_selected || selected.contains(&note.id))
+        .map(|note| {
+            let t = if b.x - a.x < 1.0 { 1.0 } else { ((x_of(note) - a.x) / (b.x - a.x)).clamp(0.0, 1.0) };
+            let y = a.y + (b.y - a.y) * t;
+            let norm = (1.0 - (y - lane.top()) / lane.height().max(1.0)).clamp(0.0, 1.0);
+            (note.id, (norm * 126.0).round() as u8 + 1)
+        })
+        .collect()
+}
+
+/// Draws notes of every other clip that overlaps the open clip's visible span as faint
+/// outlines in their track colors.
+#[allow(clippy::too_many_arguments)]
+fn paint_ghost_notes(
+    painter: &egui::Painter,
+    project: &Project,
+    (track_id, clip_id): (u64, u64),
+    grid_rect: egui::Rect,
+    vis: egui::Rect,
+    px_per_tick: f32,
+    row_height: f32,
+    clip_start_tick: u64,
+    display_ticks: u64,
+) {
+    let window_end = clip_start_tick.saturating_add(display_ticks);
+    let x_at = |tick: u64| grid_rect.left() + (tick as f32 - clip_start_tick as f32) * px_per_tick;
+    for track in &project.tracks {
+        let color = crate::track_accent_color(track);
+        for clip in &track.clips {
+            let clip_end = clip.start_tick.saturating_add(clip.length_ticks);
+            if (track.id == track_id && clip.id == clip_id)
+                || clip_end <= clip_start_tick
+                || clip.start_tick >= window_end
+            {
+                continue;
+            }
+            for note in clip.notes.iter().filter(|n| n.start_tick < clip.length_ticks) {
+                let start = clip.start_tick + note.start_tick;
+                let end = start.saturating_add(note.duration_ticks).min(clip_end);
+                if end <= clip_start_tick || start >= window_end {
+                    continue;
+                }
+                let y0 = pitch_to_y(grid_rect.top(), note.pitch, row_height);
+                let rect = egui::Rect::from_min_max(
+                    egui::pos2(x_at(start).max(grid_rect.left()), y0 + 1.0),
+                    egui::pos2(x_at(end).max(x_at(start) + 4.0), y0 + (row_height - 1.0).max(row_height * 0.8)),
+                );
+                if !rect.intersects(vis) {
+                    continue;
+                }
+                painter.rect_filled(rect, 2.0, color.gamma_multiply(0.14));
+                painter.rect_stroke(
+                    rect,
+                    2.0,
+                    egui::Stroke::new(1.0, color.gamma_multiply(0.6)),
+                    egui::StrokeKind::Inside,
+                );
+            }
+        }
+    }
+}
+
+const HUMANIZE_TIMING_TICKS: u64 = 20;
+const HUMANIZE_VELOCITY: u8 = 8;
+
+/// A note-editing command from the keyboard or the Notes menu.
+enum NoteAction {
+    SelectAll,
+    Copy,
+    Cut,
+    Delete,
+    Duplicate,
+    /// Snap note starts to the grid (selected notes, or the whole clip when none are selected).
+    Quantize,
+    /// Stretch each note to the next one so the line plays without gaps.
+    Legato,
+    /// Nudge timing and velocity slightly so the part sounds less mechanical.
+    Humanize,
+    Paste(ClipboardItem),
+}
+
+/// Clip-local paste position: the snapped playhead when it is inside the clip, else the clip start.
+fn paste_anchor(playhead: u64, clip_start: u64, clip_length: u64, snap_step: u64) -> u64 {
+    playhead
+        .checked_sub(clip_start)
+        .filter(|&local| local < clip_length)
+        .map_or(0, |local| snap_tick_floor(local, snap_step))
 }
 
 fn paint_piano_ruler(
@@ -1479,6 +2580,8 @@ fn paint_piano_ruler(
     scroll_x: f32,
     px_per_tick: f32,
     ticks_per_bar: u64,
+    // Loop range in clip-local ticks (may start before the clip).
+    loop_band: Option<(f32, f32)>,
 ) {
     if !viewport.is_positive() {
         return;
@@ -1489,6 +2592,22 @@ fn paint_piano_ruler(
     );
     let painter = ui.painter_at(ruler);
     painter.rect_filled(ruler, 3.0, egui::Color32::from_rgb(30, 38, 50));
+    if let Some((start, end)) = loop_band {
+        let x0 = ruler.left() + start * px_per_tick - scroll_x;
+        let x1 = ruler.left() + end * px_per_tick - scroll_x;
+        painter.rect_filled(
+            egui::Rect::from_x_y_ranges(x0..=x1, ruler.y_range()),
+            0.0,
+            egui::Color32::from_rgba_unmultiplied(250, 194, 72, 42),
+        );
+        painter.line_segment(
+            [egui::pos2(x0, ruler.top() + 1.0), egui::pos2(x1, ruler.top() + 1.0)],
+            egui::Stroke::new(3.0, egui::Color32::from_rgb(250, 194, 72)),
+        );
+        for x in [x0, x1] {
+            painter.vline(x, ruler.y_range(), egui::Stroke::new(2.0, egui::Color32::GOLD));
+        }
+    }
     let left_tick = (scroll_x / px_per_tick) as u64;
     let right_tick = ((scroll_x + ruler.width()) / px_per_tick).ceil() as u64;
     let label_step = (36.0 / (ticks_per_bar as f32 * px_per_tick))
@@ -1561,7 +2680,7 @@ fn pitch_to_y(grid_top: f32, pitch: u8, row_height: f32) -> f32 {
 }
 
 fn y_to_pitch(grid_top: f32, y: f32, row_height: f32) -> u8 {
-    let row = ((y - grid_top) / row_height.max(1.0))
+    let row = ((y - grid_top) / row_height.max(f32::EPSILON))
         .floor()
         .clamp(0.0, (NUM_PITCHES - 1) as f32) as u8;
     MAX_PITCH - row
@@ -1582,7 +2701,7 @@ fn note_rect(
     let y0 = pitch_to_y(grid_rect.top(), note.pitch, row_height);
     egui::Rect::from_min_max(
         egui::pos2(x0, y0 + 1.0),
-        egui::pos2(x0 + w, y0 + row_height - 1.0),
+        egui::pos2(x0 + w, y0 + (row_height - 1.0).max(row_height * 0.8)),
     )
 }
 
@@ -1638,12 +2757,20 @@ mod tests {
         }
 
         fn frame(&mut self, events: Vec<egui::Event>) -> (PianoRollOutput, egui::FullOutput) {
+            self.frame_at_height(events, 460.0)
+        }
+
+        fn frame_at_height(
+            &mut self,
+            events: Vec<egui::Event>,
+            height: f32,
+        ) -> (PianoRollOutput, egui::FullOutput) {
             let mut response = Default::default();
             let mut frame = self.ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
-                        egui::vec2(850.0, 460.0),
+                        egui::vec2(850.0, height),
                     )),
                     focused: true,
                     events,
@@ -1680,15 +2807,118 @@ mod tests {
     }
 
     #[test]
+    fn opening_or_resizing_a_clip_frames_both_extreme_notes() {
+        let mut editor = Editor::new();
+        for pitch in [24, 96] {
+            editor
+                .project
+                .add_note(editor.track, editor.clip, pitch, 100, 0, 240)
+                .unwrap();
+        }
+        for height in [460.0, 320.0] {
+            editor.frame_at_height(vec![], height);
+            let (viewport, offset) = editor.view.last_viewport.unwrap();
+            let row = editor.view.row_height;
+            let top = pitch_to_y(0.0, 96, row) - offset.y;
+            let bottom = pitch_to_y(0.0, 24, row) + row - offset.y;
+            assert!(
+                top >= row - 1.0 && bottom <= viewport.height() - row + 1.0,
+                "visible height {}, note bounds {top}..{bottom}, row {row}",
+                viewport.height()
+            );
+        }
+        let (viewport, _) = editor.view.last_viewport.unwrap();
+        editor.click(viewport.center());
+        assert!(editor.view.fitted_height.is_none());
+    }
+
+    #[test]
+    fn erase_tool_deletes_the_clicked_note_as_one_edit_and_keys_switch_tools() {
+        let mut editor = Editor::new();
+        editor.frame(vec![]);
+        let pos = egui::pos2(112.0, 160.0);
+        editor.click(pos);
+        assert_eq!(editor.project.tracks[0].clips[0].notes.len(), 1);
+
+        let key = |key| {
+            vec![
+                egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE },
+                egui::Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::NONE },
+            ]
+        };
+        editor.frame(key(egui::Key::Num3));
+        assert_eq!(editor.view.tool, NoteTool::Erase);
+        let released = editor.click(pos);
+        assert!(released.discrete_edited);
+        assert!(editor.project.tracks[0].clips[0].notes.is_empty());
+        // Clicking empty grid with the eraser draws nothing.
+        let released = editor.click(pos);
+        assert!(!released.discrete_edited);
+        assert!(editor.project.tracks[0].clips[0].notes.is_empty());
+
+        editor.frame(key(egui::Key::Num2));
+        assert_eq!(editor.view.tool, NoteTool::Draw);
+        editor.frame(key(egui::Key::Num1));
+        assert_eq!(editor.view.tool, NoteTool::Edit);
+    }
+
+    #[test]
+    fn scale_degrees_mark_roots_and_skip_outside_notes() {
+        // D Dorian: D E F G A B C.
+        assert_eq!(scale_degree(62, 2, ScaleKind::Dorian), Some(true));
+        assert_eq!(scale_degree(65, 2, ScaleKind::Dorian), Some(false));
+        assert_eq!(scale_degree(66, 2, ScaleKind::Dorian), None);
+        assert_eq!(scale_degree(0, 0, ScaleKind::Major), Some(true));
+        assert_eq!(scale_degree(127, 0, ScaleKind::Major), Some(false)); // G9
+        assert_eq!(scale_degree(61, 9, ScaleKind::MinorPentatonic), None); // C# in A minor pent.
+    }
+
+    #[test]
+    fn velocity_ramp_interpolates_across_notes_and_prefers_the_selection() {
+        let note = |id, start_tick| MidiNote { id, pitch: 60, velocity: 64, start_tick, duration_ticks: 120 };
+        let notes = [note(1, 0), note(2, 480), note(3, 960), note(4, 1_920)];
+        let lane = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(400.0, 100.0));
+        // 0.1 px per tick: notes at x = 0, 48, 96 (and 192, outside the ramp).
+        let ramp = velocity_ramp(&notes, &[], 0.0, 0.1, lane, egui::pos2(96.0, 0.0), egui::pos2(0.0, 100.0));
+        assert_eq!(ramp, vec![(1, 1), (2, 64), (3, 127)]);
+        let ramp = velocity_ramp(&notes, &[2], 0.0, 0.1, lane, egui::pos2(0.0, 100.0), egui::pos2(96.0, 0.0));
+        assert_eq!(ramp, vec![(2, 64)]);
+    }
+
+    #[test]
     fn click_inside_clip_marks_edit_and_click_outside_creates_no_note() {
         let mut editor = Editor::new();
         editor.frame(vec![]);
         let response = editor.click(egui::pos2(112.0, 160.0));
         assert!(response.sequence_dirty && response.discrete_edited);
         assert_eq!(editor.project.tracks[0].clips[0].notes.len(), 1);
+        editor.view.selected_notes.clear();
         let response = editor.click(egui::pos2(435.0, 160.0));
         assert!(!response.sequence_dirty && !response.discrete_edited);
         assert_eq!(editor.project.tracks[0].clips[0].notes.len(), 1);
+    }
+
+    #[test]
+    fn delete_after_clicking_a_note_preserves_its_clip_and_other_notes() {
+        let mut editor = Editor::new();
+        let (track, clip) = (editor.track, editor.clip);
+        editor.project.add_note(track, clip, 60, 100, 0, 240).unwrap();
+        let keep = editor.project.add_note(track, clip, 67, 100, 960, 240).unwrap();
+        let (_, frame) = editor.frame(vec![]);
+        let nodes = frame.platform_output.accesskit_update.unwrap().nodes;
+        let bounds = nodes.iter().find_map(|(_, n)| {
+            n.label().filter(|label| label.starts_with("C4 at tick 0,"))?;
+            n.bounds()
+        }).unwrap();
+        editor.click(egui::pos2(((bounds.x0 + bounds.x1) * 0.5) as f32,
+            ((bounds.y0 + bounds.y1) * 0.5) as f32));
+        editor.frame(vec![egui::Event::Key {
+            key: egui::Key::Delete, physical_key: None, pressed: true, repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        let notes = &editor.project.clip(track, clip).unwrap().notes;
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].id, keep);
     }
 
     #[test]
@@ -1713,6 +2943,276 @@ mod tests {
                 .iter()
                 .any(|label| label.contains("length 240, velocity 100"))
         );
+    }
+
+    fn key(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        }
+    }
+
+    #[test]
+    fn drag_on_empty_grid_box_selects_and_click_draws_without_extra_deselect_click() {
+        let mut editor = Editor::new();
+        let (track, clip) = (editor.track, editor.clip);
+        let _a = editor.project.add_note(track, clip, 60, 100, 0, 240).unwrap();
+        let b = editor.project.add_note(track, clip, 60, 100, 2_880, 240).unwrap();
+        editor.frame(vec![]);
+
+        let start = egui::pos2(150.0, 100.0);
+        let end = egui::pos2(400.0, 330.0);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        editor.frame(vec![egui::Event::PointerMoved(start)]);
+        editor.frame(vec![button(start, true)]);
+        editor.frame(vec![egui::Event::PointerMoved(egui::pos2(250.0, 200.0))]);
+        editor.frame(vec![egui::Event::PointerMoved(end)]);
+        let (out, _) = editor.frame(vec![button(end, false)]);
+        assert_eq!(editor.view.selected_notes, vec![b]);
+        assert!(!out.sequence_dirty, "box selection must not edit notes");
+        assert_eq!(editor.project.tracks[0].clips[0].notes.len(), 2);
+
+        // A plain click on empty grid with a selection draws straight away, and the
+        // new note becomes the only selected one.
+        let out = editor.click(egui::pos2(150.0, 100.0));
+        assert!(out.sequence_dirty, "the click must draw a note");
+        let notes = &editor.project.tracks[0].clips[0].notes;
+        assert_eq!(notes.len(), 3);
+        let drawn = notes.iter().find(|n| n.id != b && n.id != _a).unwrap().id;
+        assert_eq!(editor.view.selected_notes, vec![drawn]);
+    }
+
+    #[test]
+    fn delete_works_after_marquee_select_even_when_external_widget_or_text_edit_had_focus() {
+        let mut editor = Editor::new();
+        let (track, clip) = (editor.track, editor.clip);
+        let a = editor.project.add_note(track, clip, 60, 100, 0, 240).unwrap();
+        let b = editor.project.add_note(track, clip, 60, 100, 2_880, 240).unwrap();
+        editor.frame(vec![]);
+
+        // Simulate a non-text widget (like a timeline clip or button) holding egui focus,
+        // and verify Ctrl+A + Delete still deletes the selected notes.
+        let mut run_with_external = |focus_ext: bool, events: Vec<egui::Event>| {
+            let mut frame = editor.ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(850.0, 460.0))),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let (_, ext) = ui.allocate_exact_size(
+                        egui::vec2(20.0, 20.0),
+                        egui::Sense::focusable_noninteractive().union(egui::Sense::click()),
+                    );
+                    if focus_ext {
+                        ext.request_focus();
+                    }
+                    let _ = editor.view.ui(ui, &mut editor.project, Some(track), Some(clip), &mut EditorFocus::PianoRoll, 0);
+                },
+            );
+            frame.textures_delta.clear();
+        };
+        run_with_external(true, vec![]);
+        run_with_external(false, vec![]);
+        assert!(editor.ctx.egui_wants_keyboard_input());
+        run_with_external(false, vec![key(egui::Key::A)]);
+        assert_eq!(editor.view.selected_notes, vec![a, b]);
+
+        // Now focus a TextEdit, then marquee-drag over `b` (without clicking) and verify
+        // Delete removes `b` while leaving `a`.
+        let mut draft = "Track 1".to_owned();
+        let mut run_with_text = |editor: &mut Editor, focus_text: bool, events: Vec<egui::Event>| {
+            let mut frame = editor.ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(850.0, 460.0))),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let resp = ui.add(egui::TextEdit::singleline(&mut draft));
+                    if focus_text {
+                        resp.request_focus();
+                    }
+                    let _ = editor.view.ui(ui, &mut editor.project, Some(track), Some(clip), &mut EditorFocus::PianoRoll, 0);
+                },
+            );
+            frame.textures_delta.clear();
+        };
+        run_with_text(&mut editor, true, vec![]);
+        run_with_text(&mut editor, false, vec![]);
+        assert!(editor.ctx.text_edit_focused());
+
+        // Pressing Delete while TextEdit is actively focused must NOT delete notes.
+        let delete_event = |pressed| egui::Event::Key {
+            key: egui::Key::Delete,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        run_with_text(&mut editor, false, vec![delete_event(true)]);
+        run_with_text(&mut editor, false, vec![delete_event(false)]);
+        assert_eq!(editor.project.clip(track, clip).unwrap().notes.len(), 2);
+
+        // Drag a marquee box over note `b` in the piano roll, then press Delete.
+        let start = egui::pos2(150.0, 100.0);
+        let end = egui::pos2(400.0, 330.0);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        run_with_text(&mut editor, false, vec![egui::Event::PointerMoved(start)]);
+        run_with_text(&mut editor, false, vec![button(start, true)]);
+        run_with_text(&mut editor, false, vec![egui::Event::PointerMoved(egui::pos2(250.0, 200.0))]);
+        run_with_text(&mut editor, false, vec![egui::Event::PointerMoved(end)]);
+        run_with_text(&mut editor, false, vec![button(end, false)]);
+        assert_eq!(editor.view.selected_notes, vec![b]);
+        assert!(!editor.ctx.text_edit_focused());
+
+        run_with_text(&mut editor, false, vec![delete_event(true)]);
+        run_with_text(&mut editor, false, vec![delete_event(false)]);
+        let notes = &editor.project.clip(track, clip).unwrap().notes;
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].id, a);
+    }
+
+    #[test]
+    fn select_all_copy_paste_and_duplicate_shortcuts() {
+        let mut editor = Editor::new();
+        let (track, clip) = (editor.track, editor.clip);
+        editor.project.add_note(track, clip, 60, 100, 0, 240).unwrap();
+        editor.project.add_note(track, clip, 64, 100, 2_880, 240).unwrap();
+        editor.frame(vec![]);
+
+        editor.frame(vec![key(egui::Key::A)]);
+        assert_eq!(editor.view.selected_notes.len(), 2);
+
+        let (out, frame) = editor.frame(vec![egui::Event::Copy]);
+        assert_eq!(out.status.as_deref(), Some("Copied 2 notes"));
+        let copied = clipboard::copied_text(&frame).expect("copy writes the system clipboard");
+
+        // Text copied in another app pastes nothing.
+        let (out, _) = editor.frame(vec![egui::Event::Paste("not ours".to_owned())]);
+        assert!(!out.sequence_dirty);
+        assert_eq!(editor.project.tracks[0].clips[0].notes.len(), 2);
+
+        // Our clipboard text pastes at the clip start (playhead 0).
+        let (out, _) = editor.frame(vec![egui::Event::Paste(copied)]);
+        assert!(out.sequence_dirty && out.discrete_edited);
+        assert_eq!(out.status.as_deref(), Some("Pasted 2 notes"));
+        assert_eq!(editor.project.tracks[0].clips[0].notes.len(), 4);
+        assert_eq!(editor.view.selected_notes.len(), 2);
+
+        // Duplicate shifts by the selection length (3120 ticks, already on the 1/16 grid).
+        // The copy at 6000 runs past the 3840-tick clip, so the clip grows to 2 bars.
+        let (out, _) = editor.frame(vec![key(egui::Key::D)]);
+        let clip = &editor.project.tracks[0].clips[0];
+        assert_eq!(clip.notes.len(), 6);
+        assert_eq!(clip.length_ticks, 7_680);
+        assert!(clip.notes.iter().any(|n| n.start_tick == 3_120 && n.pitch == 60));
+        assert!(clip.notes.iter().any(|n| n.start_tick == 6_000 && n.pitch == 64));
+        assert_eq!(
+            out.status.as_deref(),
+            Some("Duplicated 2 notes · clip extended to 2 bars")
+        );
+
+        editor.frame(vec![egui::Event::Cut]);
+        assert_eq!(editor.project.tracks[0].clips[0].notes.len(), 4);
+    }
+
+    #[test]
+    fn ctrl_wheel_zooms_time_around_the_pointer() {
+        let mut editor = Editor::new();
+        editor.frame(vec![]);
+        let pointer = egui::pos2(300.0, 200.0);
+        editor.frame(vec![egui::Event::PointerMoved(pointer)]);
+        let before = editor.view.pixels_per_beat;
+        editor.frame(vec![egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, 3.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::COMMAND,
+        }]);
+        for _ in 0..30 {
+            editor.frame(vec![]);
+        }
+        assert!(editor.view.pixels_per_beat > before * 1.2, "{}", editor.view.pixels_per_beat);
+        assert_eq!(editor.view.row_height, 15.0, "plain Ctrl+wheel must not change row height");
+    }
+
+    #[test]
+    fn quantize_snaps_selected_note_starts_and_resize_moves_all_selected() {
+        let mut editor = Editor::new();
+        let (track, clip) = (editor.track, editor.clip);
+        let a = editor.project.add_note(track, clip, 60, 100, 250, 240).unwrap();
+        let b = editor.project.add_note(track, clip, 64, 100, 1_000, 480).unwrap();
+        editor.frame(vec![]);
+
+        // Q with nothing selected quantizes the whole clip to the 1/16 grid (240 ticks).
+        let (out, _) = editor.frame(vec![egui::Event::Key {
+            key: egui::Key::Q,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert!(out.sequence_dirty && out.discrete_edited);
+        let starts: Vec<_> = editor.project.tracks[0].clips[0]
+            .notes
+            .iter()
+            .map(|n| n.start_tick)
+            .collect();
+        assert_eq!(starts, vec![240, 960]);
+
+        // A resize drag applies the grabbed note's length change to every selected note.
+        editor.view.selected_notes = vec![a, b];
+        editor.view.drag = PianoDrag::Resizing {
+            note_id: a,
+            initial: vec![(a, 240, 240), (b, 960, 480)],
+        };
+        let px_per_tick = editor.view.pixels_per_beat / 960.0;
+        let (grid_left, top) = editor
+            .view
+            .last_viewport
+            .map(|(rect, offset)| (rect.left() - offset.x, rect.top() + 40.0))
+            .unwrap();
+        // Drag the end of note A from 480 to 960 (+480 ticks).
+        let to = egui::pos2(grid_left + 960.0 * px_per_tick, top);
+        let from = egui::pos2(grid_left + 470.0 * px_per_tick, top);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        editor.frame(vec![egui::Event::PointerMoved(from), button(from, true)]);
+        editor.view.drag = PianoDrag::Resizing {
+            note_id: a,
+            initial: vec![(a, 240, 240), (b, 960, 480)],
+        };
+        editor.frame(vec![egui::Event::PointerMoved(egui::pos2(from.x + 20.0, top))]);
+        editor.view.drag = PianoDrag::Resizing {
+            note_id: a,
+            initial: vec![(a, 240, 240), (b, 960, 480)],
+        };
+        editor.frame(vec![egui::Event::PointerMoved(to)]);
+        let notes = &editor.project.tracks[0].clips[0].notes;
+        let dur = |id| notes.iter().find(|n| n.id == id).unwrap().duration_ticks;
+        assert_eq!(dur(a), 720);
+        assert_eq!(dur(b), 960);
     }
 
     #[test]

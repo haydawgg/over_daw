@@ -3,15 +3,18 @@
 //! exporter, live MIDI input, and CPAL audio output host.
 
 pub mod audio_file;
+pub mod audio_input;
 pub mod clap_host;
 pub mod export;
 pub mod fx;
 pub mod graph;
 pub mod host;
+pub mod metronome;
 pub mod midi_in;
 pub mod sequencer;
 pub mod synth;
 
+pub use audio_input::{AudioInput, MonitorFeed, recording_to_decoded, write_recording_wav};
 pub use audio_file::{AudioBufferCache, AudioDecodeError, decode_audio_bytes, decode_audio_file};
 pub use clap_host::{
     ClapAudioNode, ClapHostError, ClapParamInfo, ClapPluginRack, DiscoveredClapPlugin,
@@ -21,12 +24,14 @@ pub use export::{
     ExportConfig, ExportError, ExportOptions, ExportRange, ExportSummary, WavFormat,
     export_project_to_wav, export_project_to_wav_with_options,
 };
-pub use fx::{StereoDelay, StereoSvfFilter};
+pub use fx::{StereoDelay, StereoReverb, StereoSvfFilter};
 pub use graph::{AudioEngine, EngineChannels, MAX_BLOCK_FRAMES};
 pub use host::{
     AudioHost, AudioHostError, AudioHostInfo, HostId, OutputDeviceInfo, list_available_hosts,
-    list_output_devices,
+    list_input_devices, list_output_devices,
 };
-pub use midi_in::{MidiInputError, MidiInputHost, list_midi_input_ports, parse_midi_bytes};
+pub use midi_in::{
+    MidiInputError, MidiInputHost, TimedMidiEvent, list_midi_input_ports, parse_midi_bytes,
+};
 pub use sequencer::{AudioRenderContext, NoteSink, Sequencer};
 pub use synth::{MAX_VOICES, NoteSource, Synth};

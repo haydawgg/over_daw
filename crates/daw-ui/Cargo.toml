@@ -10,6 +10,7 @@ daw-engine.workspace = true
 eframe.workspace = true
 egui.workspace = true
 rtrb.workspace = true
+tempfile.workspace = true
 rfd.workspace = true
 serde.workspace = true
 serde_json.workspace = true

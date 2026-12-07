@@ -1,0 +1,526 @@
+//! Copy / cut / paste / duplicate / select-all shortcuts shared by the Arrangement and
+//! Piano Roll.
+//!
+//! Copied items go to the system clipboard as tagged JSON (so Ctrl+V works across
+//! OverDAW windows) and to an in-app slot so menu "Paste" works without reading the
+//! OS clipboard (egui only delivers clipboard text through a Ctrl+V `Paste` event).
+
+use daw_core::{AudioClip, Clip, MidiNote, Project};
+use eframe::egui;
+use serde::{Deserialize, Serialize};
+
+use crate::SelectedClip;
+
+const HEADER: &str = "OverDAW clipboard v2\n";
+
+/// A clip's content inside a copied arrangement selection.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) enum CopiedClipData {
+    Midi(Clip),
+    Audio(AudioClip),
+}
+
+/// One clip of a copied arrangement selection, positioned relative to the selection's
+/// top track and earliest start so the group keeps its shape when pasted.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct CopiedClip {
+    pub track_offset: usize,
+    pub start_offset: u64,
+    pub data: CopiedClipData,
+}
+
+/// Something that can be pasted back into a project.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) enum ClipboardItem {
+    /// Notes with `start_tick` relative to the earliest copied note.
+    Notes(Vec<MidiNote>),
+    /// One or more arrangement clips.
+    Clips(Vec<CopiedClip>),
+}
+
+/// A clip in the arrangement selection: `(track_id, clip)`.
+pub(crate) type ClipRef = (u64, SelectedClip);
+
+impl ClipboardItem {
+    fn encode(&self) -> String {
+        format!(
+            "{HEADER}{}",
+            serde_json::to_string(self).unwrap_or_default()
+        )
+    }
+
+    fn decode(text: &str) -> Option<Self> {
+        let body = text.strip_prefix(HEADER)?;
+        serde_json::from_str(body).ok()
+    }
+
+    /// Copies arrangement clips (MIDI notes included), keeping their relative layout.
+    pub(crate) fn from_clips(project: &Project, clips: &[ClipRef]) -> Option<Self> {
+        let mut entries = Vec::with_capacity(clips.len());
+        for &(track, clip) in clips {
+            let index = project.tracks.iter().position(|t| t.id == track)?;
+            let (start, data) = match clip {
+                SelectedClip::Midi(id) => {
+                    let c = project.clip(track, id)?;
+                    (c.start_tick, CopiedClipData::Midi(c.clone()))
+                }
+                SelectedClip::Audio(id) => {
+                    let c = project.audio_clip(track, id)?;
+                    (c.start_tick, CopiedClipData::Audio(c.clone()))
+                }
+            };
+            entries.push((index, start, data));
+        }
+        let top = entries.iter().map(|e| e.0).min()?;
+        let first = entries.iter().map(|e| e.1).min()?;
+        Some(Self::Clips(
+            entries
+                .into_iter()
+                .map(|(index, start, data)| CopiedClip {
+                    track_offset: index - top,
+                    start_offset: start - first,
+                    data,
+                })
+                .collect(),
+        ))
+    }
+
+    /// Copies `ids` from a MIDI clip, rebased so the earliest note starts at tick 0.
+    pub(crate) fn from_notes(
+        project: &Project,
+        track: u64,
+        clip: u64,
+        ids: &[u64],
+    ) -> Option<Self> {
+        let mut notes: Vec<MidiNote> = project
+            .clip(track, clip)?
+            .notes
+            .iter()
+            .filter(|note| ids.contains(&note.id))
+            .copied()
+            .collect();
+        let first = notes.iter().map(|note| note.start_tick).min()?;
+        for note in &mut notes {
+            note.start_tick -= first;
+        }
+        notes.sort_by_key(|note| (note.start_tick, note.pitch));
+        Some(Self::Notes(notes))
+    }
+}
+
+fn memory_id() -> egui::Id {
+    egui::Id::NULL.with("overdaw in-app clipboard")
+}
+
+/// Puts `item` on the system clipboard and in the in-app slot.
+pub(crate) fn store(ctx: &egui::Context, item: ClipboardItem) {
+    ctx.copy_text(item.encode());
+    ctx.data_mut(|data| data.insert_temp(memory_id(), item));
+}
+
+/// The last item copied inside OverDAW (for menu "Paste").
+pub(crate) fn in_app(ctx: &egui::Context) -> Option<ClipboardItem> {
+    ctx.data(|data| data.get_temp::<ClipboardItem>(memory_id()))
+}
+
+/// Editing shortcuts pressed this frame. Read only when the pane owns the keyboard.
+#[derive(Debug, Default)]
+pub(crate) struct EditShortcuts {
+    pub copy: bool,
+    pub cut: bool,
+    pub paste: Option<ClipboardItem>,
+    pub duplicate: bool,
+    pub select_all: bool,
+    /// Ctrl+L: loop playback over the selection.
+    pub loop_selection: bool,
+    /// Ctrl+E: split at the playhead.
+    pub split: bool,
+}
+
+pub(crate) fn edit_shortcuts(ui: &egui::Ui) -> EditShortcuts {
+    let mut out = EditShortcuts::default();
+    let mut paste_text = None;
+    ui.input(|input| {
+        for event in &input.events {
+            match event {
+                egui::Event::Copy => out.copy = true,
+                egui::Event::Cut => out.cut = true,
+                egui::Event::Paste(text) => paste_text = Some(text.clone()),
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                    ..
+                } if modifiers.command_only() => match key {
+                    egui::Key::D => out.duplicate = true,
+                    egui::Key::A => out.select_all = true,
+                    egui::Key::L => out.loop_selection = true,
+                    egui::Key::E => out.split = true,
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+    });
+    // Text copied in another app means the clipboard no longer holds an OverDAW item:
+    // ignore the paste and forget the in-app copy so menus agree with Ctrl+V.
+    if let Some(text) = paste_text {
+        out.paste = ClipboardItem::decode(&text);
+        if out.paste.is_none() {
+            ui.ctx()
+                .data_mut(|data| data.remove::<ClipboardItem>(memory_id()));
+        }
+    }
+    out
+}
+
+/// Formats a menu shortcut label in the platform's style (e.g. `Ctrl+C`).
+pub(crate) fn shortcut_text(ctx: &egui::Context, key: egui::Key) -> String {
+    ctx.format_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, key))
+}
+
+/// Pastes copied clips with their top track on `track` and earliest start at `tick`,
+/// giving every clip and note fresh ids. Rows below the last track land on the last track.
+pub(crate) fn paste_clips(
+    project: &mut Project,
+    track: u64,
+    tick: u64,
+    clips: &[CopiedClip],
+) -> Vec<ClipRef> {
+    let Some(top) = project.tracks.iter().position(|t| t.id == track) else {
+        return Vec::new();
+    };
+    let last = project.tracks.len() - 1;
+    let mut pasted = Vec::with_capacity(clips.len());
+    for entry in clips {
+        // Return tracks take no clips: use the nearest instrument track instead.
+        let wanted = (top + entry.track_offset).min(last);
+        let Some(index) = (0..=last)
+            .filter(|&i| !project.tracks[i].is_return())
+            .min_by_key(|&i| (i.abs_diff(wanted), i < wanted))
+        else {
+            continue;
+        };
+        let start = tick.saturating_add(entry.start_offset);
+        let selected = match &entry.data {
+            CopiedClipData::Midi(source) => {
+                let mut clip = source.clone();
+                clip.id = project.allocate_id();
+                clip.start_tick = start;
+                clip.reassign_note_ids(|| project.allocate_id());
+                let selected = SelectedClip::Midi(clip.id);
+                project.tracks[index].clips.push(clip);
+                selected
+            }
+            CopiedClipData::Audio(source) => {
+                let mut clip = source.clone();
+                clip.id = project.allocate_id();
+                clip.start_tick = start;
+                let selected = SelectedClip::Audio(clip.id);
+                project.tracks[index].audio_clips.push(clip);
+                selected
+            }
+        };
+        pasted.push((project.tracks[index].id, selected));
+    }
+    pasted
+}
+
+/// Earliest start and latest end of a set of clips.
+pub(crate) fn group_span(project: &Project, clips: &[ClipRef]) -> Option<(u64, u64)> {
+    clips
+        .iter()
+        .filter_map(|&(track, clip)| clip.bounds(project, track))
+        .fold(None, |span, (start, length)| {
+            let end = start.saturating_add(length);
+            Some(span.map_or((start, end), |(lo, hi): (u64, u64)| {
+                (lo.min(start), hi.max(end))
+            }))
+        })
+}
+
+/// Duplicates a group of clips right after itself (same tracks, shifted by its span).
+pub(crate) fn duplicate_clips(project: &mut Project, clips: &[ClipRef]) -> Vec<ClipRef> {
+    let (Some((_, end)), Some(ClipboardItem::Clips(copied))) = (
+        group_span(project, clips),
+        ClipboardItem::from_clips(project, clips),
+    ) else {
+        return Vec::new();
+    };
+    let top = clips
+        .iter()
+        .filter_map(|&(track, _)| project.tracks.iter().position(|t| t.id == track))
+        .min()
+        .map(|index| project.tracks[index].id);
+    top.map_or_else(Vec::new, |track| paste_clips(project, track, end, &copied))
+}
+
+/// Deletes every clip in `clips`. Returns how many were removed.
+pub(crate) fn delete_clips(project: &mut Project, clips: &[ClipRef]) -> usize {
+    clips
+        .iter()
+        .filter(|&&(track, clip)| match clip {
+            SelectedClip::Midi(id) => project.delete_clip(track, id),
+            SelectedClip::Audio(id) => project.delete_audio_clip(track, id),
+        })
+        .count()
+}
+
+/// Moves a group by `ticks` and `tracks`, keeping its shape. Returns the clips' new
+/// `(track, clip)` refs, or `None` if the move would leave the track list or land on a
+/// return track. Moves that
+/// would start before tick 0 are clamped so the earliest clip lands on 0.
+pub(crate) fn move_clips(
+    project: &mut Project,
+    clips: &[ClipRef],
+    ticks: i64,
+    tracks: i64,
+) -> Option<Vec<ClipRef>> {
+    let (earliest, _) = group_span(project, clips)?;
+    let ticks = ticks.max(-(earliest as i64));
+    let mut plan = Vec::with_capacity(clips.len());
+    for &(track, clip) in clips {
+        let index = project.tracks.iter().position(|t| t.id == track)? as i64 + tracks;
+        let target = project.tracks.get(usize::try_from(index).ok()?).filter(|t| !t.is_return())?.id;
+        let (start, _) = clip.bounds(project, track)?;
+        plan.push((track, clip, target, (start as i64 + ticks) as u64));
+    }
+    for &(track, clip, target, start) in &plan {
+        clip.move_to(project, track, target, start);
+    }
+    Some(
+        plan.into_iter()
+            .map(|(_, clip, target, _)| (target, clip))
+            .collect(),
+    )
+}
+
+/// "Copied clip “Verse”" for one clip, "Copied 3 clips" for several.
+pub(crate) fn clips_label(project: &Project, clips: &[ClipRef]) -> String {
+    match clips {
+        [(track, clip)] => {
+            let name = match *clip {
+                SelectedClip::Midi(id) => project.clip(*track, id).map(|c| c.name.clone()),
+                SelectedClip::Audio(id) => project.audio_clip(*track, id).map(|c| c.name.clone()),
+            };
+            name.map_or_else(|| "1 clip".to_owned(), |name| format!("clip “{name}”"))
+        }
+        _ => count_label(clips.len(), "clip"),
+    }
+}
+
+/// Result of [`paste_notes`].
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct PastedNotes {
+    pub ids: Vec<u64>,
+    /// New clip length when the clip had to grow to fit the notes.
+    pub extended_to: Option<u64>,
+}
+
+/// Pastes notes into a MIDI clip at clip-local `tick`, giving them fresh ids. If any
+/// note would end past the clip, the clip grows to the next bar line so nothing is lost.
+pub(crate) fn paste_notes(
+    project: &mut Project,
+    track: u64,
+    clip: u64,
+    tick: u64,
+    notes: &[MidiNote],
+) -> PastedNotes {
+    let Some(length) = project.clip(track, clip).map(|c| c.length_ticks) else {
+        return PastedNotes::default();
+    };
+    let end = notes
+        .iter()
+        .map(|note| tick.saturating_add(note.end_tick()))
+        .max()
+        .unwrap_or(0);
+    let mut extended_to = None;
+    if end > length {
+        let bar = project.transport.time_signature.ticks_per_bar().max(1);
+        let new_length = end.div_ceil(bar) * bar;
+        if project.resize_clip(track, clip, new_length) {
+            extended_to = Some(new_length);
+        }
+    }
+    let ids = notes
+        .iter()
+        .filter_map(|note| {
+            let start = tick.checked_add(note.start_tick)?;
+            project.add_note(
+                track,
+                clip,
+                note.pitch,
+                note.velocity,
+                start,
+                note.duration_ticks,
+            )
+        })
+        .collect();
+    PastedNotes { ids, extended_to }
+}
+
+/// "1 note" / "4 notes".
+pub(crate) fn count_label(count: usize, noun: &str) -> String {
+    if count == 1 {
+        format!("1 {noun}")
+    } else {
+        format!("{count} {noun}s")
+    }
+}
+
+/// Text an egui frame put on the system clipboard (test helper).
+#[cfg(test)]
+pub(crate) fn copied_text(output: &egui::FullOutput) -> Option<String> {
+    output
+        .platform_output
+        .commands
+        .iter()
+        .find_map(|command| match command {
+            egui::OutputCommand::CopyText(text) => Some(text.clone()),
+            _ => None,
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clipboard_text_round_trips_and_rejects_foreign_text() {
+        let item = ClipboardItem::Notes(vec![MidiNote {
+            id: 7,
+            pitch: 60,
+            velocity: 90,
+            start_tick: 0,
+            duration_ticks: 240,
+        }]);
+        assert_eq!(ClipboardItem::decode(&item.encode()), Some(item));
+        assert_eq!(ClipboardItem::decode("hello"), None);
+    }
+
+    #[test]
+    fn pasted_notes_get_new_ids_and_fit_inside_the_clip() {
+        let mut project = crate::empty_project();
+        let track = project.tracks[0].id;
+        let clip = project.add_clip(track, "A", 0, 1_920).unwrap();
+        let a = project.add_note(track, clip, 60, 100, 480, 480).unwrap();
+        let b = project.add_note(track, clip, 64, 100, 960, 480).unwrap();
+        let Some(ClipboardItem::Notes(notes)) =
+            ClipboardItem::from_notes(&project, track, clip, &[a, b])
+        else {
+            panic!("expected notes");
+        };
+        assert_eq!(notes[0].start_tick, 0);
+        assert_eq!(notes[1].start_tick, 480);
+
+        // Pasting at 1_440 runs past the 1_920-tick clip: it grows to the next bar (3_840).
+        let pasted = paste_notes(&mut project, track, clip, 1_440, &notes);
+        assert_eq!(pasted.ids.len(), 2);
+        assert_eq!(pasted.extended_to, Some(3_840));
+        assert_eq!(project.clip(track, clip).unwrap().length_ticks, 3_840);
+        let second = project
+            .clip(track, clip)
+            .unwrap()
+            .notes
+            .iter()
+            .find(|n| n.id == pasted.ids[1])
+            .unwrap();
+        assert_eq!((second.start_tick, second.duration_ticks), (1_920, 480));
+        assert!(!pasted.ids.contains(&a) && !pasted.ids.contains(&b));
+    }
+
+    #[test]
+    fn pasted_clip_is_an_independent_copy() {
+        let mut project = crate::empty_project();
+        let track = project.tracks[0].id;
+        let clip = project.add_clip(track, "A", 0, 1_920).unwrap();
+        let note = project.add_note(track, clip, 60, 100, 0, 480).unwrap();
+        let Some(ClipboardItem::Clips(copied)) =
+            ClipboardItem::from_clips(&project, &[(track, SelectedClip::Midi(clip))])
+        else {
+            panic!("expected clips");
+        };
+        let pasted = paste_clips(&mut project, track, 3_840, &copied);
+        let [(_, SelectedClip::Midi(copy))] = pasted[..] else {
+            panic!("expected one MIDI clip");
+        };
+        let copy = project.clip(track, copy).unwrap();
+        assert_eq!(copy.start_tick, 3_840);
+        assert_ne!(copy.id, clip);
+        assert_ne!(copy.notes[0].id, note);
+    }
+
+    #[test]
+    fn clips_never_land_on_return_tracks() {
+        let mut project = crate::empty_project();
+        let t1 = project.tracks[0].id;
+        let ret = project.add_return_track("Reverb").unwrap();
+        let a = SelectedClip::Midi(project.add_clip(t1, "A", 0, 1_920).unwrap());
+        let Some(ClipboardItem::Clips(copied)) = ClipboardItem::from_clips(&project, &[(t1, a)]) else {
+            panic!("expected clips");
+        };
+        // Pasting with the return selected falls back to the instrument track.
+        let pasted = paste_clips(&mut project, ret, 3_840, &copied);
+        assert_eq!(pasted.len(), 1);
+        assert_eq!(pasted[0].0, t1);
+        assert!(project.track(ret).unwrap().clips.is_empty());
+        // Moving down onto the return is refused, as is a direct move.
+        assert!(move_clips(&mut project, &[(t1, a)], 0, 1).is_none());
+        assert!(!a.move_to(&mut project, t1, ret, 0));
+        assert!(project.track(ret).unwrap().clips.is_empty());
+    }
+
+    #[test]
+    fn clip_groups_keep_their_shape_through_copy_duplicate_and_move() {
+        let mut project = crate::empty_project();
+        let t1 = project.tracks[0].id;
+        let t2 = project.add_track("Bass").unwrap();
+        let t3 = project.add_track("Keys").unwrap();
+        let a = SelectedClip::Midi(project.add_clip(t1, "A", 1_920, 1_920).unwrap());
+        let b = SelectedClip::Midi(project.add_clip(t2, "B", 3_840, 3_840).unwrap());
+        let group = [(t1, a), (t2, b)];
+        assert_eq!(group_span(&project, &group), Some((1_920, 7_680)));
+
+        // Paste onto track 2 at tick 0: A lands on t2 at 0, B on t3 at 1_920.
+        let Some(ClipboardItem::Clips(copied)) = ClipboardItem::from_clips(&project, &group) else {
+            panic!("expected clips");
+        };
+        let pasted = paste_clips(&mut project, t2, 0, &copied);
+        let starts: Vec<_> = pasted
+            .iter()
+            .map(|&(track, clip)| (track, clip.bounds(&project, track).unwrap().0))
+            .collect();
+        assert_eq!(starts, vec![(t2, 0), (t3, 1_920)]);
+        // Pasting at the last track clamps lower rows onto it.
+        let pasted = paste_clips(&mut project, t3, 0, &copied);
+        assert!(pasted.iter().all(|&(track, _)| track == t3));
+
+        // Duplicate shifts the group by its span (7_680 - 1_920 = 5_760).
+        let dup = duplicate_clips(&mut project, &group);
+        assert_eq!(dup[0].1.bounds(&project, dup[0].0).unwrap().0, 7_680);
+        assert_eq!(dup[1].1.bounds(&project, dup[1].0).unwrap().0, 9_600);
+
+        // Move down one track and left past zero: clamped so A starts at 0.
+        let moved = move_clips(&mut project, &group, -10_000, 1).unwrap();
+        assert_eq!(moved, vec![(t2, a), (t3, b)]);
+        assert_eq!(a.bounds(&project, t2).unwrap().0, 0);
+        assert_eq!(b.bounds(&project, t3).unwrap().0, 1_920);
+        // Moving below the last track is refused and leaves clips in place.
+        assert!(move_clips(&mut project, &moved, 0, 1).is_none());
+        assert_eq!(a.bounds(&project, t2).unwrap().0, 0);
+
+        assert_eq!(delete_clips(&mut project, &moved), 2);
+        assert!(
+            project
+                .clip(
+                    t2,
+                    match a {
+                        SelectedClip::Midi(id) => id,
+                        _ => 0,
+                    }
+                )
+                .is_none()
+        );
+    }
+}

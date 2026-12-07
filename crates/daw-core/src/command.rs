@@ -3,13 +3,27 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
 use crate::intervals::Intervals;
-use crate::model::{AdsrParams, FilterParams, MAX_TRACKS, MasterDelayParams, SynthPatch, Waveform};
+use crate::model::{
+    AdsrParams, AutomationPoint, FilterParams, MAX_TRACKS, MasterDelayParams, MasterReverbParams, SynthPatch, Waveform,
+};
 use crate::time::{DEFAULT_BPM, TimeSignature};
+
+/// Nanoseconds on a process-wide monotonic clock shared by the UI, MIDI, and audio threads.
+///
+/// Used to place timestamped MIDI input on the engine timeline. Call once from the UI
+/// thread at startup so the real-time thread never initializes the epoch.
+#[must_use]
+pub fn monotonic_ns() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    u64::try_from(EPOCH.get_or_init(Instant::now).elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
 
 /// Sequencer event type. `NoteOff` sorts before `NoteOn` at identical ticks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,9 +55,45 @@ pub struct NoteEvent {
 }
 
 /// Immutable sequence snapshot allocated on the UI thread and swapped into the engine.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SequenceData {
     pub events: Vec<NoteEvent>,
+    /// Volume / pan automation for tracks whose lanes are in Read.
+    #[serde(default)]
+    pub automation: Vec<TrackAutomation>,
+}
+
+/// One track's active automation (an empty list leaves that parameter on its fader).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TrackAutomation {
+    pub track_id: u64,
+    pub volume: Vec<AutomationPoint>,
+    pub pan: Vec<AutomationPoint>,
+    /// Plug-in parameter lanes in Read.
+    #[serde(default)]
+    pub params: Vec<ParamAutomation>,
+}
+
+/// One plug-in parameter's automation as the engine plays it (points normalized `0..=1`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ParamAutomation {
+    /// `0` = instrument, `n` = insert effect `n - 1`.
+    pub slot: u8,
+    pub param_id: u32,
+    pub min: f64,
+    pub max: f64,
+    pub stepped: bool,
+    pub points: Vec<AutomationPoint>,
+}
+
+impl ParamAutomation {
+    /// The plug-in value at `tick`, or `None` without points.
+    #[must_use]
+    pub fn value_at(&self, tick: u64) -> Option<f64> {
+        let norm = crate::automation_value(&self.points, tick)?;
+        let value = self.min + f64::from(norm.clamp(0.0, 1.0)) * (self.max - self.min);
+        Some(if self.stepped { value.round() } else { value })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -137,6 +187,9 @@ pub struct ScheduledAudioClip {
     pub end_tick: u64,
     pub offset_secs: f64,
     pub gain: f32,
+    /// Fade lengths in ticks (equal-power curve).
+    pub fade_in_ticks: u64,
+    pub fade_out_ticks: u64,
     pub buffer: Arc<DecodedAudio>,
 }
 
@@ -187,6 +240,8 @@ impl PreparedAudioClips {
 pub enum LiveMidiEvent {
     NoteOn { pitch: u8, velocity: u8 },
     NoteOff { pitch: u8 },
+    ControlChange { cc: u8, value: u8 },
+    PitchBend(i16),
     AllNotesOff,
 }
 
@@ -221,6 +276,18 @@ pub enum Command {
         tick: u64,
         generation: u64,
     },
+    /// Enable the playback metronome click and set its linear level (`0.0..=1.0`).
+    SetMetronome {
+        enabled: bool,
+        gain: f32,
+    },
+    /// Play `beats` metronome clicks while stopped, then start playback on the exact
+    /// frame the count-in ends (`0` starts playback immediately).
+    StartCountIn {
+        beats: u32,
+    },
+    /// Abort a pending count-in without starting playback.
+    CancelCountIn,
     /// Update tempo in BPM.
     SetBpm(f64),
     SetTimeSignature(TimeSignature),
@@ -235,6 +302,8 @@ pub enum Command {
     SetMasterVolume(f32),
     /// Update master bus stereo delay parameters.
     SetMasterDelay(MasterDelayParams),
+    /// Update master bus reverb parameters.
+    SetMasterReverb(MasterReverbParams),
     /// Create or synchronize a track DSP channel strip inside the engine mixer.
     UpsertTrack {
         track_id: u64,
@@ -244,6 +313,13 @@ pub enum Command {
         muted: bool,
         solo: bool,
         filter: FilterParams,
+    },
+    /// Marks a track as a return bus and sets its post-fader sends (`(return_id, level)`,
+    /// zero ids are unused slots). Fixed-size so the audio thread never allocates.
+    SetTrackRouting {
+        track_id: u64,
+        is_return: bool,
+        sends: [(u64, f32); crate::model::MAX_RETURNS],
     },
     /// Remove a track DSP channel strip from the engine mixer.
     RemoveTrack {
@@ -334,6 +410,17 @@ pub struct TelemetrySnapshot {
     pub applied_seek_generation: u64,
     /// Post-fader stereo peaks per track slot (`track_id == 0` when unused).
     pub track_peaks: [TrackPeakSnapshot; MAX_TRACKS],
+    /// Metronome count-in beats still to play (`0` when no count-in is running).
+    pub count_in_beats_left: u32,
+    /// [`monotonic_ns`] when `playhead_sample` was published.
+    pub published_at_ns: u64,
+    /// Frames in the most recently rendered audio callback (approximate output delay).
+    pub block_frames: u32,
+    /// Highest audio-callback load since the previous UI read: render time divided by the
+    /// time the buffer lasts (`1.0` means the engine only just kept up).
+    pub dsp_load: f32,
+    /// Callbacks that took longer to render than their buffer lasts (likely audible dropouts).
+    pub overruns: u64,
 }
 
 impl TelemetrySnapshot {
@@ -376,6 +463,7 @@ impl AtomicTrackPeak {
 /// reads the latest snapshot and atomically resets peaks with `swap(0)`.
 #[derive(Debug)]
 pub struct SharedTelemetry {
+    publication: AtomicU64,
     sample_position: AtomicU64,
     playhead_sample: AtomicU64,
     playhead_tick: AtomicU64,
@@ -389,6 +477,11 @@ pub struct SharedTelemetry {
     leaked_garbage_count: AtomicU64,
     applied_seek_generation: AtomicU64,
     track_peaks: [AtomicTrackPeak; MAX_TRACKS],
+    count_in_beats_left: AtomicU32,
+    published_at_ns: AtomicU64,
+    block_frames: AtomicU32,
+    dsp_load_bits: AtomicU32,
+    overruns: AtomicU64,
 }
 
 impl Default for SharedTelemetry {
@@ -402,6 +495,7 @@ impl SharedTelemetry {
     #[must_use]
     pub fn new(sample_rate: u32, bpm: f64, loop_enabled: bool) -> Self {
         Self {
+            publication: AtomicU64::new(0),
             sample_position: AtomicU64::new(0),
             playhead_sample: AtomicU64::new(0),
             playhead_tick: AtomicU64::new(0),
@@ -415,6 +509,22 @@ impl SharedTelemetry {
             leaked_garbage_count: AtomicU64::new(0),
             applied_seek_generation: AtomicU64::new(0),
             track_peaks: std::array::from_fn(|_| AtomicTrackPeak::new()),
+            count_in_beats_left: AtomicU32::new(0),
+            published_at_ns: AtomicU64::new(0),
+            block_frames: AtomicU32::new(0),
+            dsp_load_bits: AtomicU32::new(0),
+            overruns: AtomicU64::new(0),
+        }
+    }
+
+    /// Records one audio callback's load (render time / buffer duration).
+    pub fn record_dsp_load(&self, load: f32) {
+        if !load.is_finite() {
+            return;
+        }
+        atomic_max_f32(&self.dsp_load_bits, load.max(0.0));
+        if load > 1.0 {
+            self.overruns.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -434,7 +544,10 @@ impl SharedTelemetry {
         active_voices: u16,
         applied_seek_generation: u64,
         track_peaks: &[TrackPeakSnapshot],
+        timing: (u32, u64, u32),
     ) {
+        self.publication.fetch_add(1, Ordering::AcqRel);
+        self.publish_timing(timing.0, timing.1, timing.2);
         self.playhead_sample
             .store(playhead_sample, Ordering::Relaxed);
         self.playhead_tick.store(playhead_tick, Ordering::Relaxed);
@@ -468,6 +581,15 @@ impl SharedTelemetry {
 
         self.sample_position
             .store(sample_position, Ordering::Release);
+        self.publication.fetch_add(1, Ordering::Release);
+    }
+
+    /// Publishes timing details used for count-in display and timestamped MIDI recording.
+    fn publish_timing(&self, count_in_beats_left: u32, published_at_ns: u64, block_frames: u32) {
+        self.count_in_beats_left
+            .store(count_in_beats_left, Ordering::Relaxed);
+        self.published_at_ns.store(published_at_ns, Ordering::Relaxed);
+        self.block_frames.store(block_frames, Ordering::Relaxed);
     }
 
     /// Increments the atomic leak counter when overflow fallback cannot retain a retired item.
@@ -478,7 +600,7 @@ impl SharedTelemetry {
     /// Reads the newest state snapshot and atomically resets master + track peak holds to `0.0`.
     #[must_use]
     pub fn read_and_reset_peaks(&self) -> TelemetrySnapshot {
-        let sample_position = self.sample_position.load(Ordering::Acquire);
+
         let peak_left = f32::from_bits(self.peak_left_bits.swap(0, Ordering::AcqRel));
         let peak_right = f32::from_bits(self.peak_right_bits.swap(0, Ordering::AcqRel));
 
@@ -494,8 +616,12 @@ impl SharedTelemetry {
             }
         }
 
-        TelemetrySnapshot {
-            sample_position,
+        let dsp_load = f32::from_bits(self.dsp_load_bits.swap(0, Ordering::AcqRel));
+        loop {
+        let generation = self.publication.load(Ordering::Acquire);
+        if generation & 1 != 0 { std::hint::spin_loop(); continue; }
+        let snapshot = TelemetrySnapshot {
+            sample_position: self.sample_position.load(Ordering::Relaxed),
             playhead_sample: self.playhead_sample.load(Ordering::Relaxed),
             playhead_tick: self.playhead_tick.load(Ordering::Relaxed),
             playing: self.playing.load(Ordering::Relaxed),
@@ -508,6 +634,14 @@ impl SharedTelemetry {
             leaked_garbage_count: self.leaked_garbage_count.load(Ordering::Relaxed),
             applied_seek_generation: self.applied_seek_generation.load(Ordering::Relaxed),
             track_peaks,
+            count_in_beats_left: self.count_in_beats_left.load(Ordering::Relaxed),
+            published_at_ns: self.published_at_ns.load(Ordering::Relaxed),
+            block_frames: self.block_frames.load(Ordering::Relaxed),
+            dsp_load,
+            overruns: self.overruns.load(Ordering::Relaxed),
+        };
+        std::sync::atomic::fence(Ordering::Acquire);
+        if self.publication.load(Ordering::Relaxed) == generation { return snapshot; }
         }
     }
 }
@@ -551,6 +685,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dsp_load_keeps_the_peak_until_read_and_counts_overruns() {
+        let telemetry = SharedTelemetry::default();
+        telemetry.record_dsp_load(0.4);
+        telemetry.record_dsp_load(1.3);
+        telemetry.record_dsp_load(0.2);
+        telemetry.record_dsp_load(f32::NAN);
+        let snap = telemetry.read_and_reset_peaks();
+        assert!((snap.dsp_load - 1.3).abs() < 1e-6);
+        assert_eq!(snap.overruns, 1);
+        let snap = telemetry.read_and_reset_peaks();
+        assert_eq!(snap.dsp_load, 0.0);
+        assert_eq!(snap.overruns, 1);
+    }
+
+    #[test]
     fn shared_telemetry_tracks_max_peaks_and_resets_atomically() {
         let telemetry = SharedTelemetry::new(48_000, 120.0, true);
         let t_peaks_1 = [
@@ -579,10 +728,10 @@ mod tests {
         ];
 
         telemetry.publish(
-            512, 512, 20, true, true, 124.5, 48_000, 0.25, 0.80, 3, 1, &t_peaks_1,
+            512, 512, 20, true, true, 124.5, 48_000, 0.25, 0.80, 3, 1, &t_peaks_1, (0,0,0),
         );
         telemetry.publish(
-            1024, 1024, 40, true, true, 124.5, 48_000, 0.65, 0.40, 2, 2, &t_peaks_2,
+            1024, 1024, 40, true, true, 124.5, 48_000, 0.65, 0.40, 2, 2, &t_peaks_2, (0,0,0),
         );
 
         let snap = telemetry.read_and_reset_peaks();

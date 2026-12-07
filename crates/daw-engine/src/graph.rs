@@ -6,9 +6,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use daw_core::{
-    AudioClipSchedule, Command, FilterParams, Garbage, LiveMidiEvent, LoopRegion, MAX_TRACKS,
+    AudioClipSchedule, Command, FilterParams, Garbage, LiveMidiEvent, LoopRegion, MAX_RETURNS, MAX_TRACKS,
     PreparedAudioClips, Project, SequenceData, SharedTelemetry, SynthPatch, TimeSignature,
-    TrackPeakSnapshot, sample_to_tick_floor, tick_to_sample,
+    TrackPeakSnapshot, monotonic_ns, sample_to_tick_floor, tick_to_sample,
 };
 use rtrb::{Consumer, Producer, RingBuffer};
 
@@ -16,12 +16,16 @@ use crate::clap_host::{
     ClapPluginGarbage, ClapPluginRack, ClapPluginRole, ClapTrackCommand, MAX_PLUGIN_LATENCY,
     transport_event,
 };
-use crate::fx::{CompensationDelay, StereoDelay, StereoSvfFilter};
+use crate::audio_input::MonitorFeed;
+use crate::fx::{CompensationDelay, StereoDelay, StereoReverb, StereoSvfFilter};
+use crate::metronome::Metronome;
 use crate::sequencer::{AudioRenderContext, NoteSink, Sequencer};
 use crate::synth::{NoteSource, Synth};
 
 /// Maximum frames processed per internal DSP sub-block (pre-allocated scratch size).
 pub const MAX_BLOCK_FRAMES: usize = 8192;
+/// Render chunk while automation is active (about 5 ms at 48 kHz).
+const AUTOMATION_BLOCK_FRAMES: usize = 256;
 
 const RING_CAPACITY: usize = 512;
 const GARBAGE_OVERFLOW_SLOTS: usize = 16;
@@ -35,6 +39,8 @@ pub struct EngineChannels {
     pub garbage_rx: Consumer<Garbage>,
     pub clap_cmd_tx: Producer<ClapTrackCommand>,
     pub clap_garbage_rx: Consumer<ClapPluginGarbage>,
+    /// Monitor feeds the engine replaced, to drop on this (non-audio) thread.
+    pub monitor_garbage_rx: Consumer<Box<MonitorFeed>>,
 }
 
 struct TrackChannel {
@@ -44,14 +50,32 @@ struct TrackChannel {
     filter: StereoSvfFilter,
     dry_compensation: CompensationDelay,
     track_compensation: CompensationDelay,
+    /// Delays an instrument track's dry output by the longest return chain, after its sends
+    /// are tapped, so the dry signal lines up with the wet returns.
+    return_alignment: CompensationDelay,
     volume: f32,
     pan: f32,
+    /// Automation overrides for `volume` / `pan` (set per render chunk).
+    auto_volume: Option<f32>,
+    auto_pan: Option<f32>,
     muted: bool,
     solo: bool,
     current_gain_l: f32,
     current_gain_r: f32,
     block_peak_l: f32,
     block_peak_r: f32,
+    /// Return buses take their input from sends instead of the synth, clips and instrument.
+    is_return: bool,
+    /// Post-fader sends `(return_id, target level)`; id 0 is an unused slot.
+    sends: [(u64, f32); MAX_RETURNS],
+    send_current: [f32; MAX_RETURNS],
+}
+
+/// Summed send input for one return bus during a block.
+struct ReturnInput {
+    track_id: u64,
+    left: Vec<f32>,
+    right: Vec<f32>,
 }
 
 #[derive(Clone, Copy)]
@@ -74,14 +98,20 @@ impl TrackChannel {
             filter: StereoSvfFilter::new(sample_rate),
             dry_compensation: CompensationDelay::new(MAX_PLUGIN_LATENCY),
             track_compensation: CompensationDelay::new(MAX_PLUGIN_LATENCY * 2),
+            return_alignment: CompensationDelay::new(MAX_PLUGIN_LATENCY * 2),
             volume: 0.8,
             pan: 0.0,
+            auto_volume: None,
+            auto_pan: None,
             muted: false,
             solo: false,
             current_gain_l: 0.0,
             current_gain_r: 0.0,
             block_peak_l: 0.0,
             block_peak_r: 0.0,
+            is_return: false,
+            sends: [(0, 0.0); MAX_RETURNS],
+            send_current: [0.0; MAX_RETURNS],
         }
     }
 
@@ -91,6 +121,7 @@ impl TrackChannel {
         self.synth.hard_reset();
         self.dry_compensation.reset();
         self.track_compensation.reset();
+        self.return_alignment.reset();
         if immediate {
             self.synth.apply_patch_immediate(params.patch);
             self.filter.set_params_immediate(params.filter);
@@ -101,6 +132,8 @@ impl TrackChannel {
         }
         self.volume = sanitize_volume(params.volume);
         self.pan = sanitize_pan(params.pan);
+        self.auto_volume = None;
+        self.auto_pan = None;
         self.muted = params.muted;
         self.solo = params.solo;
         let (gl, gr) = self.target_gains(any_solo);
@@ -108,15 +141,19 @@ impl TrackChannel {
         self.current_gain_r = gr;
         self.block_peak_l = 0.0;
         self.block_peak_r = 0.0;
+        self.is_return = false;
+        self.sends = [(0, 0.0); MAX_RETURNS];
+        self.send_current = [0.0; MAX_RETURNS];
     }
 
     fn target_gains(&self, any_solo: bool) -> (f32, f32) {
-        let gate = if !self.muted && (!any_solo || self.solo) {
+        // Returns are solo-safe: soloing a track keeps its reverb / delay audible.
+        let gate = if !self.muted && (self.is_return || !any_solo || self.solo) {
             1.0
         } else {
             0.0
         };
-        let pan_norm = (self.pan + 1.0) * 0.5;
+        let pan_norm = (self.auto_pan.unwrap_or(self.pan) + 1.0) * 0.5;
         let angle = pan_norm * FRAC_PI_2;
         let mut pan_l = angle.cos();
         let mut pan_r = angle.sin();
@@ -126,7 +163,7 @@ impl TrackChannel {
         if pan_r < 1e-6 {
             pan_r = 0.0;
         }
-        let g = self.volume * gate;
+        let g = self.auto_volume.unwrap_or(self.volume) * gate;
         (g * pan_l, g * pan_r)
     }
 }
@@ -134,12 +171,20 @@ impl TrackChannel {
 /// Pre-allocated multi-track synth + filter + mixer rack receiving events from [`Sequencer`].
 struct TrackMixer {
     channels: Vec<TrackChannel>,
+    returns: Vec<ReturnInput>,
     clap_rack: ClapPluginRack,
     audio_clips: AudioClips,
     scratch_l: Vec<f32>,
     scratch_r: Vec<f32>,
     gain_smooth_coeff: f32,
     signature: TimeSignature,
+    metronome: Metronome,
+    /// Last value sent for each plug-in parameter lane, `(track, slot, param, value)`,
+    /// so automation only sends events when the value moves.
+    param_sent: Vec<(u64, u8, u32, f64)>,
+    /// Live audio input heard on `monitor_track` (`0` = nobody).
+    monitor: Option<Box<MonitorFeed>>,
+    monitor_track: u64,
 }
 
 enum AudioClips {
@@ -163,23 +208,90 @@ impl TrackMixer {
             .collect();
         Self {
             channels,
+            returns: (0..MAX_RETURNS)
+                .map(|_| ReturnInput {
+                    track_id: 0,
+                    left: vec![0.0; MAX_BLOCK_FRAMES],
+                    right: vec![0.0; MAX_BLOCK_FRAMES],
+                })
+                .collect(),
             clap_rack: ClapPluginRack::new(MAX_BLOCK_FRAMES),
             audio_clips: AudioClips::Prepared(Box::default()),
             scratch_l: vec![0.0; MAX_BLOCK_FRAMES],
             scratch_r: vec![0.0; MAX_BLOCK_FRAMES],
             gain_smooth_coeff: compute_gain_smooth_coeff(sample_rate),
             signature: TimeSignature::FOUR_FOUR,
+            metronome: Metronome::new(sample_rate, MAX_BLOCK_FRAMES, MAX_PLUGIN_LATENCY * 2),
+            param_sent: vec![(u64::MAX, 0, 0, f64::NAN); MAX_TRACKS * daw_core::MAX_PARAM_LANES],
+            monitor: None,
+            monitor_track: 0,
+        }
+    }
+
+    /// `(longest instrument-track chain, longest return chain)` in samples. Output is
+    /// delayed by their sum.
+    fn latencies(&self) -> (usize, usize) {
+        let mut tracks = 0;
+        let mut returns = 0;
+        for slot in self.channels.iter().filter(|slot| slot.in_use) {
+            let (instrument, effects) = self.clap_rack.track_latencies(slot.track_id);
+            if slot.is_return {
+                returns = returns.max(effects);
+            } else {
+                tracks = tracks.max(instrument + effects);
+            }
+        }
+        (tracks, returns)
+    }
+
+    /// Total plug-in latency of the mix (see [`Self::latencies`]).
+    fn total_latency(&self) -> usize {
+        let (tracks, returns) = self.latencies();
+        tracks + returns
+    }
+
+    /// Makes the next automation pass resend every parameter lane.
+    fn forget_all_sent_params(&mut self) {
+        for sent in &mut self.param_sent {
+            sent.0 = u64::MAX;
+        }
+    }
+
+    /// Makes the next automation pass resend every parameter lane on `track_id`.
+    fn forget_sent_params(&mut self, track_id: u64) {
+        for sent in &mut self.param_sent {
+            if sent.0 == track_id {
+                sent.0 = u64::MAX;
+            }
         }
     }
 
     fn any_solo(&self) -> bool {
-        self.channels.iter().any(|c| c.in_use && c.solo)
+        self.channels.iter().any(|c| c.in_use && c.solo && !c.is_return)
+    }
+
+    fn set_routing(&mut self, track_id: u64, is_return: bool, sends: [(u64, f32); MAX_RETURNS]) {
+        if let Some(slot) = self.find_slot_mut(track_id) {
+            if slot.is_return != is_return {
+                slot.synth.hard_reset();
+            }
+            slot.is_return = is_return;
+            for (index, (current, (id, level))) in slot.sends.iter_mut().zip(sends).enumerate() {
+                let level = if level.is_finite() { level.clamp(0.0, 1.0) } else { 0.0 };
+                if current.0 != id {
+                    // A different bus in this slot starts from silence rather than gliding.
+                    slot.send_current[index] = 0.0;
+                }
+                *current = (id, level);
+            }
+        }
     }
 
     fn reset_compensation(&mut self) {
         for channel in &mut self.channels {
             channel.dry_compensation.reset();
             channel.track_compensation.reset();
+            channel.return_alignment.reset();
         }
     }
 
@@ -219,6 +331,36 @@ impl TrackMixer {
         let any_solo = self.any_solo() || params.solo;
         if let Some(empty) = self.channels.iter_mut().find(|c| !c.in_use) {
             empty.activate(params, any_solo, immediate);
+        }
+    }
+
+    /// Points every channel at its automation value for `tick` (or back at its fader).
+    fn apply_automation(&mut self, lanes: &[daw_core::TrackAutomation], tick: u64) {
+        for slot in &mut self.channels {
+            slot.auto_volume = None;
+            slot.auto_pan = None;
+        }
+        let mut sent_index = 0;
+        for lane in lanes {
+            if let Some(slot) = self.find_slot_mut(lane.track_id) {
+                slot.auto_volume = daw_core::automation_value(&lane.volume, tick).map(sanitize_volume);
+                slot.auto_pan = daw_core::automation_value(&lane.pan, tick).map(sanitize_pan);
+            }
+            for param in &lane.params {
+                let Some(sent) = self.param_sent.get_mut(sent_index) else { return };
+                sent_index += 1;
+                let Some(value) = param.value_at(tick).filter(|v| v.is_finite()) else { continue };
+                let key = (lane.track_id, param.slot, param.param_id);
+                if (sent.0, sent.1, sent.2) == key && (sent.3 - value).abs() < 1e-9 {
+                    continue;
+                }
+                *sent = (key.0, key.1, key.2, value);
+                let role = match param.slot {
+                    0 => ClapPluginRole::Instrument,
+                    n => ClapPluginRole::Effect(n - 1),
+                };
+                self.clap_rack.queue_automation_value(lane.track_id, role, param.param_id, value);
+            }
         }
     }
 
@@ -345,89 +487,172 @@ impl NoteSink for TrackMixer {
         if frames == 0 {
             return;
         }
+        self.metronome.render(frames, audio_ctx, self.signature);
 
         let any_solo = self.any_solo();
         let coeff = self.gain_smooth_coeff;
-        let max_latency = self.clap_rack.max_latency();
+        let (track_latency, return_latency) = self.latencies();
+        let max_latency = track_latency + return_latency;
         let transport = audio_ctx.map(|ctx| transport_event(ctx, self.signature));
 
-        for slot in &mut self.channels {
-            if !slot.in_use {
-                continue;
+        // Bind each in-use return bus to an input buffer for this block.
+        let mut bound = 0;
+        for input in &mut self.returns {
+            input.track_id = 0;
+        }
+        for slot in self.channels.iter().filter(|slot| slot.in_use && slot.is_return) {
+            if let Some(input) = self.returns.get_mut(bound) {
+                input.track_id = slot.track_id;
+                input.left[..frames].fill(0.0);
+                input.right[..frames].fill(0.0);
+                bound += 1;
             }
-            let (target_gl, target_gr) = slot.target_gains(any_solo);
+        }
 
-            // Fast-path skip DSP work when track has no CLAP plugins and is completely silent & gated off.
-            if !self.clap_rack.has_any_plugin(slot.track_id)
-                && slot.synth.active_voice_count() == 0
-                && slot.current_gain_l < 1e-6
-                && slot.current_gain_r < 1e-6
-                && target_gl == 0.0
-                && target_gr == 0.0
-            {
-                slot.current_gain_l = 0.0;
-                slot.current_gain_r = 0.0;
-                slot.track_compensation.reset();
-                continue;
-            }
+        let mut monitored = false;
+        // Instrument tracks first (they feed the returns' inputs), then the returns.
+        for returns_pass in [false, true] {
+            for slot in &mut self.channels {
+                if !slot.in_use || slot.is_return != returns_pass {
+                    continue;
+                }
+                let (target_gl, target_gr) = slot.target_gains(any_solo);
+                let return_index = returns_pass
+                    .then(|| self.returns.iter().position(|input| input.track_id == slot.track_id))
+                    .flatten();
+                if returns_pass && return_index.is_none() {
+                    continue;
+                }
 
-            self.scratch_l[..frames].fill(0.0);
-            self.scratch_r[..frames].fill(0.0);
+                // Fast-path skip DSP work when track has no CLAP plugins and is completely silent & gated off.
+                let hears_input = !returns_pass && self.monitor.is_some() && slot.track_id == self.monitor_track;
+                if !returns_pass && !hears_input && max_latency == 0 && !self.clap_rack.has_any_plugin(slot.track_id)
+                    && slot.synth.active_voice_count() == 0
+                    && slot.current_gain_l < 1e-6
+                    && slot.current_gain_r < 1e-6
+                    && target_gl == 0.0
+                    && target_gr == 0.0
+                {
+                    slot.current_gain_l = 0.0;
+                    slot.current_gain_r = 0.0;
+                    slot.send_current = [0.0; MAX_RETURNS];
+                    slot.track_compensation.reset();
+                    slot.return_alignment.reset();
+                    continue;
+                }
 
-            slot.synth
-                .render_add(&mut self.scratch_l, &mut self.scratch_r, frames);
-            if let Some(ctx) = audio_ctx.filter(|ctx| ctx.playing) {
-                render_track_audio_clips(
-                    &self.audio_clips,
+                let (instrument_latency, effect_latency) =
+                    self.clap_rack.track_latencies(slot.track_id);
+                if let Some(index) = return_index {
+                    let input = &self.returns[index];
+                    self.scratch_l[..frames].copy_from_slice(&input.left[..frames]);
+                    self.scratch_r[..frames].copy_from_slice(&input.right[..frames]);
+                } else {
+                    self.scratch_l[..frames].fill(0.0);
+                    self.scratch_r[..frames].fill(0.0);
+                    slot.synth
+                        .render_add(&mut self.scratch_l, &mut self.scratch_r, frames);
+                    if let Some(ctx) = audio_ctx.filter(|ctx| ctx.playing) {
+                        render_track_audio_clips(
+                            &self.audio_clips,
+                            slot.track_id,
+                            &mut self.scratch_l,
+                            &mut self.scratch_r,
+                            frames,
+                            ctx,
+                        );
+                    }
+                    if hears_input && let Some(feed) = &mut self.monitor {
+                        feed.add_into(&mut self.scratch_l, &mut self.scratch_r, frames);
+                        monitored = true;
+                    }
+                    slot.dry_compensation.process(
+                        instrument_latency,
+                        &mut self.scratch_l[..frames],
+                        &mut self.scratch_r[..frames],
+                    );
+                    self.clap_rack.process_instrument_add(
+                        slot.track_id,
+                        &mut self.scratch_l,
+                        &mut self.scratch_r,
+                        frames,
+                        transport.as_ref(),
+                    );
+                }
+                slot.filter
+                    .process_block(&mut self.scratch_l, &mut self.scratch_r, frames);
+                self.clap_rack.process_effect_in_place(
                     slot.track_id,
                     &mut self.scratch_l,
                     &mut self.scratch_r,
                     frames,
-                    ctx,
+                    transport.as_ref(),
                 );
+                // Instrument tracks line up with the longest instrument chain (sends are
+                // tapped there); returns line up with the longest return chain.
+                let compensation = if returns_pass {
+                    return_latency.saturating_sub(effect_latency)
+                } else {
+                    track_latency.saturating_sub(instrument_latency + effect_latency)
+                };
+                slot.track_compensation.process(
+                    compensation,
+                    &mut self.scratch_l[..frames],
+                    &mut self.scratch_r[..frames],
+                );
+
+                // Where each send goes this block (index into `returns`) and its target level.
+                let mut send_targets = [(usize::MAX, 0.0_f32); MAX_RETURNS];
+                if !returns_pass {
+                    for (target, &(id, level)) in send_targets.iter_mut().zip(&slot.sends) {
+                        if id != 0
+                            && let Some(index) = self.returns.iter().position(|input| input.track_id == id)
+                        {
+                            *target = (index, level);
+                        }
+                    }
+                }
+                let has_sends = send_targets.iter().any(|&(index, _)| index != usize::MAX);
+
+                for i in 0..frames {
+                    slot.current_gain_l += (target_gl - slot.current_gain_l) * coeff;
+                    slot.current_gain_r += (target_gr - slot.current_gain_r) * coeff;
+
+                    let l = self.scratch_l[i] * slot.current_gain_l;
+                    let r = self.scratch_r[i] * slot.current_gain_r;
+                    // Post-fader signal; the dry output is delayed below, after the sends.
+                    self.scratch_l[i] = l;
+                    self.scratch_r[i] = r;
+
+                    if has_sends {
+                        for (send, &(index, level)) in send_targets.iter().enumerate() {
+                            let current = &mut slot.send_current[send];
+                            *current += (level - *current) * coeff;
+                            if let Some(input) = self.returns.get_mut(index) {
+                                input.left[i] += l * *current;
+                                input.right[i] += r * *current;
+                            }
+                        }
+                    }
+                }
+                if !returns_pass {
+                    slot.return_alignment.process(
+                        return_latency,
+                        &mut self.scratch_l[..frames],
+                        &mut self.scratch_r[..frames],
+                    );
+                }
+                for i in 0..frames {
+                    let (l, r) = (self.scratch_l[i], self.scratch_r[i]);
+                    slot.block_peak_l = slot.block_peak_l.max(l.abs());
+                    slot.block_peak_r = slot.block_peak_r.max(r.abs());
+                    left[i] += l;
+                    right[i] += r;
+                }
             }
-            let (instrument_latency, effect_latency) =
-                self.clap_rack.track_latencies(slot.track_id);
-            slot.dry_compensation.process(
-                instrument_latency,
-                &mut self.scratch_l[..frames],
-                &mut self.scratch_r[..frames],
-            );
-            self.clap_rack.process_instrument_add(
-                slot.track_id,
-                &mut self.scratch_l,
-                &mut self.scratch_r,
-                frames,
-                transport.as_ref(),
-            );
-            slot.filter
-                .process_block(&mut self.scratch_l, &mut self.scratch_r, frames);
-            self.clap_rack.process_effect_in_place(
-                slot.track_id,
-                &mut self.scratch_l,
-                &mut self.scratch_r,
-                frames,
-                transport.as_ref(),
-            );
-            slot.track_compensation.process(
-                max_latency - instrument_latency - effect_latency,
-                &mut self.scratch_l[..frames],
-                &mut self.scratch_r[..frames],
-            );
-
-            for i in 0..frames {
-                slot.current_gain_l += (target_gl - slot.current_gain_l) * coeff;
-                slot.current_gain_r += (target_gr - slot.current_gain_r) * coeff;
-
-                let l = self.scratch_l[i] * slot.current_gain_l;
-                let r = self.scratch_r[i] * slot.current_gain_r;
-
-                slot.block_peak_l = slot.block_peak_l.max(l.abs());
-                slot.block_peak_r = slot.block_peak_r.max(r.abs());
-
-                left[i] += l;
-                right[i] += r;
-            }
+        }
+        if !monitored && let Some(feed) = &mut self.monitor {
+            feed.discard();
         }
     }
 }
@@ -437,6 +662,7 @@ pub struct AudioEngine {
     sequencer: Sequencer,
     mixer: TrackMixer,
     master_delay: StereoDelay,
+    master_reverb: StereoReverb,
     sample_rate: u32,
     sample_position: u64,
     current_master_gain: f32,
@@ -454,6 +680,8 @@ pub struct AudioEngine {
     clap_cmd_rx: Consumer<ClapTrackCommand>,
     clap_garbage_tx: Producer<ClapPluginGarbage>,
     clap_garbage_overflow: [Option<ClapPluginGarbage>; GARBAGE_OVERFLOW_SLOTS],
+    monitor_garbage_tx: Producer<Box<MonitorFeed>>,
+    last_block_frames: u32,
 }
 
 impl AudioEngine {
@@ -508,6 +736,9 @@ impl AudioEngine {
         engine
             .master_delay
             .set_params_immediate(project.master_delay);
+        engine
+            .master_reverb
+            .set_params_immediate(project.master_reverb);
         engine.mixer.audio_clips =
             AudioClips::Prepared(Box::new(PreparedAudioClips::new(audio_schedule)));
 
@@ -521,7 +752,12 @@ impl AudioEngine {
                 solo: track.solo,
                 filter: track.filter,
             });
+            let (is_return, sends) = track.routing();
+            engine.mixer.set_routing(track.id, is_return, sends);
         }
+        // Start on the automated values so the first block doesn't fade from the faders.
+        let tick = engine.sequencer.playhead_tick();
+        engine.mixer.apply_automation(engine.sequencer.automation(), tick);
         engine.mixer.snap_all_gains();
 
         engine.publish_telemetry(0.0, 0.0);
@@ -539,6 +775,7 @@ impl AudioEngine {
         let (garbage_tx, garbage_rx) = RingBuffer::new(RING_CAPACITY);
         let (clap_cmd_tx, clap_cmd_rx) = RingBuffer::new(RING_CAPACITY);
         let (clap_garbage_tx, clap_garbage_rx) = RingBuffer::new(RING_CAPACITY);
+        let (monitor_garbage_tx, monitor_garbage_rx) = RingBuffer::new(8);
         let armed_track_id = Arc::new(AtomicU64::new(1));
         let sequencer = Sequencer::new(sample_rate, initial_sequence, loop_region);
         let telemetry = Arc::new(SharedTelemetry::new(
@@ -551,6 +788,7 @@ impl AudioEngine {
             sequencer,
             mixer: TrackMixer::new(sample_rate),
             master_delay: StereoDelay::new(sample_rate),
+            master_reverb: StereoReverb::new(sample_rate),
             sample_rate,
             sample_position: 0,
             current_master_gain: 0.8,
@@ -568,6 +806,8 @@ impl AudioEngine {
             clap_cmd_rx,
             clap_garbage_tx,
             clap_garbage_overflow: std::array::from_fn(|_| None),
+            monitor_garbage_tx,
+            last_block_frames: 0,
         };
 
         let channels = EngineChannels {
@@ -578,6 +818,7 @@ impl AudioEngine {
             garbage_rx,
             clap_cmd_tx,
             clap_garbage_rx,
+            monitor_garbage_rx,
         };
         (engine, channels)
     }
@@ -596,7 +837,7 @@ impl AudioEngine {
 
     /// Longest active plug-in chain in samples, including the compensation on other tracks.
     pub fn output_latency_frames(&self) -> usize {
-        self.mixer.clap_rack.max_latency()
+        self.mixer.total_latency()
     }
 
     /// Total active synth voices across all track channels.
@@ -623,6 +864,7 @@ impl AudioEngine {
         channels: usize,
         mut convert: impl FnMut(f32) -> T,
     ) {
+        let started_ns = monotonic_ns();
         self.flush_garbage_overflow();
         self.drain_commands();
         self.drain_clap_commands();
@@ -645,22 +887,57 @@ impl AudioEngine {
         let mut frame_offset = 0_usize;
         let mut remaining = total_frames;
 
+        // Automation is evaluated per chunk, so keep chunks short while any lane is active.
+        let chunk_limit = if self.sequencer.automation().is_empty() {
+            MAX_BLOCK_FRAMES
+        } else {
+            AUTOMATION_BLOCK_FRAMES
+        };
         while remaining > 0 {
-            let chunk_frames = remaining.min(MAX_BLOCK_FRAMES);
+            let chunk_frames = remaining.min(chunk_limit);
+            let tick = daw_core::sample_to_tick(self.sequencer.playhead_sample().saturating_sub(self.mixer.total_latency() as u64), self.sequencer.bpm(), self.sample_rate);
+            self.mixer.apply_automation(self.sequencer.automation(), tick);
             self.scratch_left[..chunk_frames].fill(0.0);
             self.scratch_right[..chunk_frames].fill(0.0);
+            self.mixer.metronome.begin_block(chunk_frames);
 
-            self.sequencer.process_block(
-                &mut self.mixer,
-                &mut self.scratch_left,
-                &mut self.scratch_right,
-                chunk_frames,
-            );
+            // A count-in ends on an exact frame: split the chunk there and start playback.
+            let mut rendered = 0_usize;
+            while rendered < chunk_frames {
+                let todo = chunk_frames - rendered;
+                let frames = self
+                    .mixer
+                    .metronome
+                    .count_in_remaining()
+                    .map_or(todo, |left| (left as usize).clamp(1, todo));
+                self.sequencer.process_block(
+                    &mut self.mixer,
+                    &mut self.scratch_left[rendered..],
+                    &mut self.scratch_right[rendered..],
+                    frames,
+                );
+                rendered += frames;
+                if self.mixer.metronome.take_count_in_finished() {
+                    self.sequencer.set_playing(true, &mut self.mixer);
+                }
+            }
 
             self.master_delay.process_block(
                 &mut self.scratch_left,
                 &mut self.scratch_right,
                 chunk_frames,
+            );
+            self.master_reverb.process_block(
+                &mut self.scratch_left,
+                &mut self.scratch_right,
+                chunk_frames,
+            );
+            let latency = self.mixer.total_latency().min(MAX_PLUGIN_LATENCY * 2);
+            self.mixer.metronome.mix_into(
+                &mut self.scratch_left,
+                &mut self.scratch_right,
+                chunk_frames,
+                latency,
             );
 
             let out_slice =
@@ -670,12 +947,13 @@ impl AudioEngine {
                 self.current_master_gain +=
                     (self.target_master_gain - self.current_master_gain) * self.gain_smooth_coeff;
 
-                let l = soft_clip(self.scratch_left[i] * self.current_master_gain);
-                let r = soft_clip(self.scratch_right[i] * self.current_master_gain);
+                let l = self.scratch_left[i] * self.current_master_gain;
+                let r = self.scratch_right[i] * self.current_master_gain;
 
                 peak_left = peak_left.max(l.abs());
                 peak_right = peak_right.max(r.abs());
 
+                let (l, r) = (soft_clip(l), soft_clip(r));
                 let base = i * channels;
                 if channels == 1 {
                     out_slice[base] = convert(0.5 * (l + r));
@@ -693,10 +971,19 @@ impl AudioEngine {
             remaining -= chunk_frames;
         }
 
+        self.last_block_frames = u32::try_from(total_frames).unwrap_or(u32::MAX);
+        let budget_ns = total_frames as f64 * 1e9 / f64::from(self.sample_rate.max(1));
+        let used_ns = monotonic_ns().saturating_sub(started_ns) as f64;
+        self.telemetry.record_dsp_load((used_ns / budget_ns) as f32);
         self.publish_telemetry(peak_left, peak_right);
     }
 
     fn publish_telemetry(&self, peak_left: f32, peak_right: f32) {
+        let timing = (
+            self.mixer.metronome.count_in_beats_left(),
+            monotonic_ns(),
+            self.last_block_frames,
+        );
         let mut track_peaks = [TrackPeakSnapshot::default(); MAX_TRACKS];
         self.mixer.collect_track_peaks(&mut track_peaks);
         self.telemetry.publish(
@@ -712,6 +999,7 @@ impl AudioEngine {
             self.mixer.active_voice_count(),
             self.sequencer.applied_seek_generation(),
             &track_peaks,
+            timing,
         );
     }
 
@@ -746,9 +1034,27 @@ impl AudioEngine {
                     self.midi_held_track[idx] = 0;
                     self.mixer.note_off(target, pitch, NoteSource::Live, None);
                 }
+                LiveMidiEvent::ControlChange { cc, value } => {
+                    if cc == 64 {
+                        for slot in &mut self.mixer.channels {
+                            if slot.in_use && (slot.track_id == armed_id || value < 64) { slot.synth.set_damper(value >= 64); }
+                        }
+                    }
+                    self.mixer.clap_rack.queue_live_midi(armed_id, [0xB0, cc, value]);
+                }
+                LiveMidiEvent::PitchBend(bend) => {
+                    if let Some(slot) = self.mixer.find_slot_mut(armed_id) { slot.synth.set_live_bend(bend); }
+                    let raw = (i32::from(bend) + 8192).clamp(0,16383) as u16;
+                    self.mixer.clap_rack.queue_live_midi(armed_id, [0xE0, (raw & 127) as u8, (raw >> 7) as u8]);
+                }
                 LiveMidiEvent::AllNotesOff => {
-                    self.midi_held_track.fill(0);
-                    self.mixer.all_notes_off();
+                    for slot in &mut self.mixer.channels { if slot.in_use { slot.synth.set_damper(false); } }
+                    for (pitch, track) in self.midi_held_track.iter_mut().enumerate() {
+                        let track_id = std::mem::take(track);
+                        if track_id != 0 {
+                            self.mixer.note_off(track_id, pitch as u8, NoteSource::Live, None);
+                        }
+                    }
                 }
             }
         }
@@ -773,16 +1079,37 @@ impl AudioEngine {
                     self.mixer.all_notes_off();
                 }
                 Command::SetPlaying(playing) => {
+                    self.mixer.metronome.cancel_count_in();
                     self.sequencer.set_playing(playing, &mut self.mixer);
                 }
                 Command::SetPlayingAcknowledged {
                     playing,
                     generation,
                 } => {
+                    self.mixer.metronome.cancel_count_in();
                     self.sequencer.set_playing(playing, &mut self.mixer);
                     self.sequencer.acknowledge_transport(generation);
                 }
+                Command::SetMetronome { enabled, gain } => {
+                    self.mixer.metronome.set_params(enabled, gain);
+                }
+                Command::StartCountIn { beats } => {
+                    if beats == 0 {
+                        self.sequencer.set_playing(true, &mut self.mixer);
+                    } else {
+                        self.sequencer.set_playing(false, &mut self.mixer);
+                        self.mixer.metronome.start_count_in(
+                            beats,
+                            self.sequencer.bpm(),
+                            self.mixer.signature,
+                        );
+                    }
+                }
+                Command::CancelCountIn => {
+                    self.mixer.metronome.cancel_count_in();
+                }
                 Command::StopAndRewind { generation } => {
+                    self.mixer.metronome.cancel_count_in();
                     self.sequencer.stop_and_rewind(generation, &mut self.mixer);
                     self.mixer.reset_compensation();
                 }
@@ -813,6 +1140,9 @@ impl AudioEngine {
                 Command::SetMasterDelay(delay) => {
                     self.master_delay.set_params(delay);
                 }
+                Command::SetMasterReverb(reverb) => {
+                    self.master_reverb.set_params(reverb);
+                }
                 Command::UpsertTrack {
                     track_id,
                     patch,
@@ -832,6 +1162,13 @@ impl AudioEngine {
                         filter,
                     });
                 }
+                Command::SetTrackRouting {
+                    track_id,
+                    is_return,
+                    sends,
+                } => {
+                    self.mixer.set_routing(track_id, is_return, sends);
+                }
                 Command::RemoveTrack { track_id } => {
                     for held in &mut self.midi_held_track {
                         if *held == track_id {
@@ -840,10 +1177,7 @@ impl AudioEngine {
                     }
                     self.mixer.remove_track(track_id);
                     let (old_inst, old_fx) = self.mixer.clap_rack.take_track(track_id);
-                    if let Some(node) = old_inst {
-                        self.retire_clap_garbage(ClapPluginGarbage::Node(node));
-                    }
-                    if let Some(node) = old_fx {
+                    for node in old_inst.into_iter().chain(old_fx.into_iter().flatten()) {
                         self.retire_clap_garbage(ClapPluginGarbage::Node(node));
                     }
                 }
@@ -890,12 +1224,15 @@ impl AudioEngine {
                 Command::SwapSequence(new_seq) => {
                     let old = self.sequencer.swap_sequence(new_seq, &mut self.mixer);
                     self.retire_garbage(Garbage::Sequence(old));
+                    // Lanes may have been re-enabled or edited: send every value again.
+                    self.mixer.forget_all_sent_params();
                 }
                 Command::SwapPreparedSequence(new_seq) => {
                     let old = self
                         .sequencer
                         .swap_prepared_sequence(new_seq, &mut self.mixer);
                     self.retire_garbage(Garbage::PreparedSequence(old));
+                    self.mixer.forget_all_sent_params();
                 }
                 Command::SwapAudioClips(new_schedule) => {
                     let old = std::mem::replace(
@@ -940,6 +1277,8 @@ impl AudioEngine {
                     if let Ok(Some(retired)) | Err(retired) = result {
                         self.retire_clap_garbage(ClapPluginGarbage::Node(retired));
                     }
+                    // A freshly mounted plug-in starts from its saved state: resend automation.
+                    self.mixer.forget_sent_params(track_id);
                 }
                 ClapTrackCommand::SetBypassed {
                     track_id,
@@ -962,7 +1301,19 @@ impl AudioEngine {
                     self.mixer
                         .clap_rack
                         .queue_param_value(track_id, role, param_id, value);
+                    // A hand edit moved the plug-in away from its lane; the lane wins again.
+                    self.mixer.forget_sent_params(track_id);
                 }
+                ClapTrackCommand::SetMonitor { feed } => {
+                    if let Some(old) = std::mem::replace(&mut self.mixer.monitor, feed)
+                        && let Err(rtrb::PushError::Full(old)) = self.monitor_garbage_tx.push(old)
+                    {
+                        // Only happens if the UI stops draining; never free on this thread.
+                        self.telemetry.record_leaked_garbage();
+                        std::mem::forget(old);
+                    }
+                }
+                ClapTrackCommand::SetMonitorTrack { track_id } => self.mixer.monitor_track = track_id,
             }
         }
     }
@@ -1057,6 +1408,11 @@ fn compute_gain_smooth_coeff(sample_rate: u32) -> f32 {
     1.0 - (-1.0 / tau_samples).exp()
 }
 
+/// Equal-power fade gain for position `x` in `0..=1` across the fade.
+fn fade_curve(x: f32) -> f32 {
+    (x.clamp(0.0, 1.0) * std::f32::consts::FRAC_PI_2).sin()
+}
+
 fn render_track_audio_clips(
     schedule: &AudioClips,
     track_id: u64,
@@ -1104,6 +1460,8 @@ fn render_track_audio_clips(
         let ratio = buf_sr_f / f64::from(eng_sr);
         let offset_samples = clip.offset_secs.max(0.0) * buf_sr_f;
         let gain = clip.gain;
+        let fade_in = tick_to_sample(clip.fade_in_ticks, ctx.bpm, eng_sr).min(clip_len);
+        let fade_out = tick_to_sample(clip.fade_out_ticks, ctx.bpm, eng_sr).min(clip_len);
 
         let start_idx = (overlap_start - sub_start) as usize;
         let count = (overlap_end - overlap_start) as usize;
@@ -1158,6 +1516,13 @@ fn render_track_audio_clips(
                 }
             }
 
+            // User fades: equal-power curves from the clip edges.
+            if fade_in > 0 && from_start < fade_in {
+                env *= fade_curve(from_start as f32 / fade_in as f32);
+            }
+            if fade_out > 0 && before_end <= fade_out {
+                env *= fade_curve(before_end.saturating_sub(1) as f32 / fade_out as f32);
+            }
             let amp = gain * env.clamp(0.0, 1.0);
             out_l[i] += interp_l * amp;
             out_r[i] += interp_r * amp;
@@ -1194,7 +1559,7 @@ mod tests {
     fn multitrack_pan_mute_and_solo_isolate_channels_click_free() {
         let mut project = Project::demo_4bar();
         project.tracks[0].pan = -1.0; // Track 1 hard left
-        let t2 = project.add_track("Right Track");
+        let t2 = project.add_track("Right Track").unwrap();
         let c2 = project.add_clip(t2, "Right Clip", 0, 3_840).unwrap();
         project.add_note(t2, c2, 72, 110, 0, 1_920).unwrap();
         project.track_mut(t2).unwrap().pan = 1.0; // Track 2 hard right
@@ -1264,7 +1629,7 @@ mod tests {
     #[test]
     fn headless_multi_track_render_is_allocation_free_and_non_silent() {
         let mut project = Project::demo_4bar();
-        let t2 = project.add_track("Counter Harmony");
+        let t2 = project.add_track("Counter Harmony").unwrap();
         let c2 = project.add_clip(t2, "Harmony", 0, 15_360).unwrap();
         project.add_note(t2, c2, 72, 100, 0, 3_840).unwrap();
 
@@ -1452,11 +1817,85 @@ mod tests {
     }
 
     #[test]
+    fn count_in_starts_playback_on_the_exact_frame_and_can_be_cancelled() {
+        let project = Project::demo_4bar();
+        let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+        // 120 BPM in 4/4: one beat is 24_000 frames, so a 2-beat count-in is 48_000 frames.
+        let mut buf = vec![0.0_f32; 1_000 * 2];
+        channels
+            .cmd_tx
+            .push(Command::StartCountIn { beats: 2 })
+            .unwrap();
+        let mut heard_click = false;
+        for _ in 0..47 {
+            engine.render_interleaved_f32(&mut buf, 2);
+            heard_click |= buf.iter().any(|s| s.abs() > 1e-4);
+            let snap = channels.telemetry.read_and_reset_peaks();
+            assert!(!snap.playing, "playback must wait for the count-in");
+            assert_eq!(snap.playhead_sample, 0);
+        }
+        assert!(heard_click, "count-in must be audible");
+        // The 48th block plays the final count-in frames, then transport starts at frame 0.
+        engine.render_interleaved_f32(&mut buf, 2);
+        let snap = channels.telemetry.read_and_reset_peaks();
+        assert!(snap.playing);
+        assert_eq!(snap.playhead_sample, 0);
+        engine.render_interleaved_f32(&mut buf, 2);
+        let snap = channels.telemetry.read_and_reset_peaks();
+        assert!(snap.playing);
+        assert_eq!(snap.playhead_sample, 1_000);
+
+        channels.cmd_tx.push(Command::StopAndRewind { generation: 1 }).unwrap();
+        channels
+            .cmd_tx
+            .push(Command::StartCountIn { beats: 4 })
+            .unwrap();
+        channels.cmd_tx.push(Command::CancelCountIn).unwrap();
+        for _ in 0..200 {
+            engine.render_interleaved_f32(&mut buf, 2);
+        }
+        assert!(!channels.telemetry.read_and_reset_peaks().playing);
+    }
+
+    #[test]
+    fn volume_and_pan_automation_override_the_faders_while_in_read() {
+        use daw_core::{AutomationLane, AutomationPoint};
+        let render = |project: &Project| {
+            let (mut engine, mut channels) = AudioEngine::from_project(48_000, project);
+            channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+            let mut buffer = vec![0.0_f32; 2_048 * 2];
+            engine.render_interleaved_f32(&mut buffer, 2);
+            let peak = |offset: usize| buffer.iter().skip(offset).step_by(2).fold(0.0_f32, |a, &x| a.max(x.abs()));
+            (peak(0), peak(1))
+        };
+        let point = |value| AutomationPoint { tick: 0, value, curve: 0.0 };
+        let project = Project::demo_4bar();
+        let (left, right) = render(&project);
+        assert!(left > 0.01 && right > 0.01, "the demo plays: {left} {right}");
+
+        // Volume automated to silence.
+        let mut muted = project.clone();
+        muted.tracks[0].volume_automation = AutomationLane { enabled: true, points: vec![point(0.0)] };
+        let (left, right) = render(&muted);
+        assert!(left < 1e-4 && right < 1e-4, "automation silences the track: {left} {right}");
+
+        // The same lane switched Off leaves the fader in charge.
+        muted.tracks[0].volume_automation.enabled = false;
+        assert!(render(&muted).0 > 0.01);
+
+        // Pan automated hard left empties the right channel.
+        let mut panned = project.clone();
+        panned.tracks[0].pan_automation = AutomationLane { enabled: true, points: vec![point(-1.0)] };
+        let (left, right) = render(&panned);
+        assert!(left > 0.01 && right < 1e-4, "hard left: {left} {right}");
+    }
+
+    #[test]
     fn from_project_prevents_block0_solo_bleed_and_filter_transient() {
         // 1. Solo bleed check: Track 1 has a note at tick 0, Track 2 is soloed.
         // Block 0 must emit zero sound from Track 1 immediately at startup.
         let mut solo_proj = Project::demo_4bar();
-        let t2 = solo_proj.add_track("Soloed Track");
+        let t2 = solo_proj.add_track("Soloed Track").unwrap();
         solo_proj.track_mut(t2).unwrap().solo = true;
 
         let (mut solo_engine, mut solo_ch) = AudioEngine::from_project(48_000, &solo_proj);
@@ -1517,8 +1956,8 @@ mod tests {
     #[test]
     fn collect_track_peaks_preserves_slot_indices_after_earlier_track_removal() {
         let mut project = Project::demo_4bar();
-        let t2 = project.add_track("Track Two");
-        let _t3 = project.add_track("Track Three");
+        let t2 = project.add_track("Track Two").unwrap();
+        let _t3 = project.add_track("Track Three").unwrap();
         let c2 = project.add_clip(t2, "C2", 0, 3_840).unwrap();
         project.add_note(t2, c2, 72, 120, 0, 1_920).unwrap();
 
@@ -1540,10 +1979,138 @@ mod tests {
     }
 
     #[test]
+    fn master_reverb_command_extends_the_tail_after_notes_end() {
+        let tail_peak = |reverb_on: bool| {
+            let mut project = Project::demo_4bar();
+            let track = project.tracks[0].id;
+            project.tracks[0].clips.clear();
+            let clip = project.add_clip(track, "Hit", 0, 15_360).unwrap();
+            project.add_note(track, clip, 60, 120, 0, 120).unwrap();
+            let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+            let _ = channels.cmd_tx.push(Command::SetMasterReverb(daw_core::MasterReverbParams {
+                enabled: reverb_on,
+                size: 0.9,
+                ..Default::default()
+            }));
+            let _ = channels.cmd_tx.push(Command::SetPlaying(true));
+            let mut buf = vec![0.0_f32; 512 * 2];
+            // ~0.85 s: the 1/32 note and its 180 ms release are long over.
+            assert_no_alloc(|| {
+                for _ in 0..80 {
+                    engine.render_interleaved_f32(&mut buf, 2);
+                }
+            });
+            buf.iter().fold(0.0_f32, |p, s| p.max(s.abs()))
+        };
+        assert!(tail_peak(false) < 1e-6);
+        assert!(tail_peak(true) > 1e-4);
+    }
+
+    #[test]
+    fn input_monitor_plays_through_the_chosen_track_only() {
+        let project = Project::demo_4bar();
+        let track_id = project.tracks[0].id;
+        let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+        let (feed, producer) = MonitorFeed::for_test(4096, 0.25);
+        channels.clap_cmd_tx.push(ClapTrackCommand::SetMonitor { feed: Some(Box::new(feed)) }).unwrap();
+        channels.clap_cmd_tx.push(ClapTrackCommand::SetMonitorTrack { track_id }).unwrap();
+        let mut buf = vec![0.0_f32; 256 * 2];
+        engine.render_interleaved_f32(&mut buf, 2);
+        // A long backlog is cut to a short cushion, so only the newest input is heard.
+        let heard = buf.iter().fold(0.0_f32, |a, &b| a.max(b.abs()));
+        assert!(heard > 0.05, "monitored input reaches the output ({heard})");
+        engine.render_interleaved_f32(&mut buf, 2);
+        assert!(buf.iter().all(|s| s.abs() < 1e-6), "an underrun waits for a new cushion instead of crackling");
+
+        channels.clap_cmd_tx.push(ClapTrackCommand::SetMonitorTrack { track_id: 0 }).unwrap();
+        for _ in 0..40 {
+            engine.render_interleaved_f32(&mut buf, 2);
+        }
+        let silent = buf.iter().fold(0.0_f32, |a, &b| a.max(b.abs()));
+        assert!(silent < 1e-3, "no track, no monitor ({silent})");
+        // Unheard input is discarded, so the ring keeps room for new frames.
+        assert!(producer.slots() > 8000 * 2);
+
+        channels.clap_cmd_tx.push(ClapTrackCommand::SetMonitor { feed: None }).unwrap();
+        engine.render_interleaved_f32(&mut buf, 2);
+        assert!(channels.monitor_garbage_rx.pop().is_ok(), "the old feed is handed back");
+    }
+
+    #[test]
+    fn sends_feed_return_tracks_post_fader_and_returns_are_solo_safe() {
+        // Returns the (return track peak, master peak) after a sustained note.
+        let render = |send: f32, solo_lead: bool, mute_lead: bool| {
+            let mut project = Project::demo_4bar();
+            let lead = project.tracks[0].id;
+            let bus = project.add_return_track("Bus").unwrap();
+            project.set_send_level(lead, bus, send);
+            project.tracks[0].solo = solo_lead;
+            project.tracks[0].muted = mute_lead;
+            let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+            let _ = channels.cmd_tx.push(Command::SetPlaying(true));
+            let mut buf = vec![0.0_f32; 512 * 2];
+            let mut return_peak = 0.0_f32;
+            let mut master_peak = 0.0_f32;
+            assert_no_alloc(|| {
+                for _ in 0..20 {
+                    engine.mixer.reset_block_peaks();
+                    engine.render_interleaved_f32(&mut buf, 2);
+                    let slot = engine.mixer.channels.iter().find(|c| c.in_use && c.track_id == bus).unwrap();
+                    return_peak = return_peak.max(slot.block_peak_l.max(slot.block_peak_r));
+                    master_peak = buf.iter().fold(master_peak, |p, s| p.max(s.abs()));
+                }
+            });
+            (return_peak, master_peak)
+        };
+        let (dry_bus, dry_master) = render(0.0, false, false);
+        assert_eq!(dry_bus, 0.0, "nothing reaches the bus without a send");
+        let (wet_bus, wet_master) = render(1.0, false, false);
+        assert!(wet_bus > 0.01, "the send feeds the return ({wet_bus})");
+        assert!(wet_master > dry_master, "the return adds to the mix");
+        let (solo_bus, _) = render(1.0, true, false);
+        assert!(solo_bus > 0.01, "soloing a track keeps its return audible");
+        let (muted_bus, _) = render(1.0, false, true);
+        assert_eq!(muted_bus, 0.0, "sends are post-fader");
+    }
+
+    #[test]
+    fn hardware_all_notes_off_releases_only_live_notes() {
+        // Controllers often send CC 123 when the last key is released; that must not cut
+        // sequenced notes that are still sounding.
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        project.tracks[0].clips.clear();
+        let clip = project.add_clip(track, "Drone", 0, 15_360).unwrap();
+        project.add_note(track, clip, 48, 110, 0, 15_360).unwrap();
+
+        let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+        channels.armed_track_id.store(track, Ordering::Relaxed);
+        let _ = channels.cmd_tx.push(Command::SetPlaying(true));
+        let mut buf = vec![0.0_f32; 512 * 2];
+        let _ = channels.midi_tx.push(LiveMidiEvent::NoteOn { pitch: 72, velocity: 120 });
+        for _ in 0..8 {
+            engine.render_interleaved_f32(&mut buf, 2);
+        }
+        let voices_before = engine.active_voice_count();
+        assert!(voices_before >= 2, "expected sequenced + live voices, got {voices_before}");
+
+        assert_no_alloc(|| {
+            let _ = channels.midi_tx.push(LiveMidiEvent::AllNotesOff);
+            // ~1 s: long enough for any released voice to finish its tail.
+            for _ in 0..100 {
+                engine.render_interleaved_f32(&mut buf, 2);
+            }
+        });
+        assert_eq!(engine.active_voice_count(), 1, "only the live voice should stop");
+        let peak = buf.iter().fold(0.0_f32, |p, s| p.max(s.abs()));
+        assert!(peak > 0.01, "sequenced note was cut off (peak {peak})");
+    }
+
+    #[test]
     fn live_midi_events_route_to_armed_track_allocation_free() {
         let mut project = Project::demo_4bar();
         project.tracks[0].pan = -1.0; // Track 1 hard left
-        let t2 = project.add_track("Track Two");
+        let t2 = project.add_track("Track Two").unwrap();
         project.track_mut(t2).unwrap().pan = 1.0; // Track 2 hard right
 
         let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
@@ -1592,7 +2159,7 @@ mod tests {
     #[test]
     fn hardware_midi_note_tracks_originating_armed_track_on_note_off() {
         let mut project = Project::demo_4bar();
-        let t2 = project.add_track("Second Track");
+        let t2 = project.add_track("Second Track").unwrap();
         let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
 
         // Hold MIDI note on Track 1, then switch armed track to Track 2 before NoteOff arrives.
@@ -1667,6 +2234,50 @@ mod tests {
     }
 
     #[test]
+    fn audio_clip_fades_ramp_from_silence_with_an_equal_power_curve() {
+        use daw_core::{DecodedAudio, ScheduledAudioClip};
+        // Constant 0.5 DC source, 1 s at 48 kHz; clip is 1 s long @ 120 BPM (1_920 ticks).
+        let decoded = Arc::new(DecodedAudio {
+            sample_rate: 48_000,
+            left: vec![0.5; 48_000],
+            right: vec![0.5; 48_000],
+            peaks: vec![(0.0, 0.5); 8],
+        });
+        let schedule = AudioClips::Legacy(Box::new(AudioClipSchedule {
+            clips: vec![ScheduledAudioClip {
+                track_id: 7,
+                clip_id: 1,
+                start_tick: 0,
+                end_tick: 1_920,
+                offset_secs: 0.0,
+                gain: 1.0,
+                fade_in_ticks: 480,  // 0.25 s
+                fade_out_ticks: 480, // 0.25 s
+                buffer: decoded,
+            }],
+        }));
+        let frames = 48_000;
+        let (mut l, mut r) = (vec![0.0_f32; frames], vec![0.0_f32; frames]);
+        let ctx = AudioRenderContext {
+            start_sample: 0,
+            playing: true,
+            loop_start_sample: None,
+            loop_end_sample: None,
+            bpm: 120.0,
+            sample_rate: 48_000,
+        };
+        render_track_audio_clips(&schedule, 7, &mut l, &mut r, frames, ctx);
+        // Silent at the start, half-way up the curve is sin(pi/4) ~ 0.707, full in the middle.
+        assert!(l[0].abs() < 1e-3);
+        assert!((l[6_000] - 0.5 * fade_curve(0.5)).abs() < 0.01, "{}", l[6_000]);
+        assert!((l[24_000] - 0.5).abs() < 1e-3);
+        // The fade-out mirrors the fade-in and ends silent.
+        assert!((l[frames - 6_000] - l[6_000]).abs() < 0.01);
+        assert!(l[frames - 1].abs() < 1e-3);
+        assert_eq!(l, r);
+    }
+
+    #[test]
     fn audio_clip_pitch_resampling_and_swap_are_allocation_free() {
         use core::f32::consts::TAU;
         use daw_core::{DecodedAudio, LoopRegion, ScheduledAudioClip};
@@ -1693,7 +2304,7 @@ mod tests {
         let mut project = Project::demo_4bar();
         project.tracks[0].clips.clear();
         project.tracks[0].pan = -1.0; // Hard left -> audio clip must obey track pan!
-        let t2 = project.add_track("Empty Track 2");
+        let t2 = project.add_track("Empty Track 2").unwrap();
         project.transport.loop_region = LoopRegion::bars(0, 1, TimeSignature::FOUR_FOUR, true);
 
         let initial_schedule = AudioClipSchedule {
@@ -1704,6 +2315,8 @@ mod tests {
                 end_tick: 1_920, // 1.0 s @ 120 BPM
                 offset_secs: 0.0,
                 gain: 1.0,
+                fade_in_ticks: 0,
+                fade_out_ticks: 0,
                 buffer: Arc::clone(&decoded),
             }],
         };
@@ -1715,6 +2328,8 @@ mod tests {
                 end_tick: 3_840,
                 offset_secs: 0.0,
                 gain: 0.9,
+                fade_in_ticks: 0,
+                fade_out_ticks: 0,
                 buffer: Arc::clone(&decoded),
             }],
         });
@@ -1864,7 +2479,7 @@ mod tests {
             "/virtual/fx.clap",
             "org.overdaw.test.halfgain",
             "Test Half Gain FX",
-            ClapPluginRole::Effect,
+            ClapPluginRole::Effect(0),
             48_000,
             MAX_BLOCK_FRAMES,
             None,
@@ -1883,7 +2498,7 @@ mod tests {
             .clap_cmd_tx
             .push(ClapTrackCommand::SetNode {
                 track_id,
-                role: ClapPluginRole::Effect,
+                role: ClapPluginRole::Effect(0),
                 node: Some(fx_node),
             })
             .unwrap();
@@ -1914,7 +2529,7 @@ mod tests {
             });
             let _ = channels.clap_cmd_tx.push(ClapTrackCommand::SetNode {
                 track_id,
-                role: ClapPluginRole::Effect,
+                role: ClapPluginRole::Effect(0),
                 node: None,
             });
             engine.render_interleaved_f32(&mut buf, 2);
@@ -1973,6 +2588,74 @@ mod tests {
     }
 
     #[test]
+    fn latent_return_effects_stay_in_time_with_the_dry_tracks() {
+        use crate::clap_host::LoadedClapPlugin;
+        use daw_core::{DecodedAudio, ScheduledAudioClip};
+
+        let mut project = Project::demo_4bar();
+        project.transport.loop_region.enabled = false;
+        project.master_volume = 1.0;
+        project.tracks[0].clips.clear();
+        project.tracks[0].volume = 1.0;
+        let dry = project.tracks[0].id;
+        let wet = project.add_return_track("Return").unwrap();
+        assert!(project.set_send_level(dry, wet, 1.0));
+
+        let mut samples = vec![0.0; 512];
+        samples[256] = 0.5;
+        let buffer = Arc::new(DecodedAudio { sample_rate: 48_000, left: samples.clone(), right: samples, peaks: Vec::new() });
+        let schedule = AudioClipSchedule {
+            clips: vec![ScheduledAudioClip {
+                track_id: dry,
+                clip_id: 1,
+                start_tick: 0,
+                end_tick: 960,
+                offset_secs: 0.0,
+                gain: 1.0,
+                fade_in_ticks: 0,
+                fade_out_ticks: 0,
+                buffer,
+            }],
+        };
+        let entry = crate::clap_host::tests::load_latency_entry();
+        let (loaded, node) = LoadedClapPlugin::load_from_entry(
+            &entry,
+            "/virtual/latency.clap",
+            "org.overdaw.test.latency",
+            "Test Delay",
+            ClapPluginRole::Effect(0),
+            48_000,
+            MAX_BLOCK_FRAMES,
+            None,
+        )
+        .unwrap();
+        let (mut engine, mut channels) = AudioEngine::from_project_with_audio(48_000, &project, schedule);
+        channels
+            .clap_cmd_tx
+            .push(ClapTrackCommand::SetNode { track_id: wet, role: ClapPluginRole::Effect(0), node: Some(node) })
+            .unwrap();
+        channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+        let mut output = vec![0.0; 1024];
+        assert_no_alloc(|| {
+            for block in output.chunks_mut(194) {
+                engine.render_interleaved_f32(block, 2);
+            }
+        });
+        assert_eq!(engine.output_latency_frames(), 37);
+        let nonzero: Vec<usize> = output
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(_, frame)| frame.iter().any(|&sample| sample.abs() > 0.001))
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(nonzero, vec![256 + 37], "dry and wet arrive on the same frame");
+        drop(engine);
+        drop(loaded);
+    }
+
+    #[test]
     fn clap_effect_latency_is_compensated_across_tracks() {
         use crate::clap_host::LoadedClapPlugin;
         use daw_core::{DecodedAudio, ScheduledAudioClip};
@@ -1984,7 +2667,7 @@ mod tests {
         project.tracks[0].pan = -1.0;
         project.tracks[0].volume = 1.0;
         let left = project.tracks[0].id;
-        let right = project.add_track("With plug-in");
+        let right = project.add_track("With plug-in").unwrap();
         let track = project.track_mut(right).unwrap();
         track.pan = 1.0;
         track.volume = 1.0;
@@ -2007,6 +2690,8 @@ mod tests {
                     end_tick: 960,
                     offset_secs: 0.0,
                     gain: 1.0,
+                    fade_in_ticks: 0,
+                    fade_out_ticks: 0,
                     buffer: Arc::clone(&buffer),
                 })
                 .collect(),
@@ -2017,7 +2702,7 @@ mod tests {
             "/virtual/latency.clap",
             "org.overdaw.test.latency",
             "Test Delay",
-            ClapPluginRole::Effect,
+            ClapPluginRole::Effect(0),
             48_000,
             MAX_BLOCK_FRAMES,
             None,
@@ -2029,7 +2714,7 @@ mod tests {
             .clap_cmd_tx
             .push(ClapTrackCommand::SetNode {
                 track_id: right,
-                role: ClapPluginRole::Effect,
+                role: ClapPluginRole::Effect(0),
                 node: Some(node),
             })
             .unwrap();
