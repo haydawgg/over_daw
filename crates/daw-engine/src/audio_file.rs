@@ -254,15 +254,50 @@ pub(crate) fn compute_waveform_peaks(left: &[f32], right: &[f32]) -> Vec<(f32, f
     peaks
 }
 
+#[derive(Debug)]
+struct CachedTempoAudio {
+    request: crate::TempoClipRender,
+    result: Result<Arc<DecodedAudio>, String>,
+}
+
 /// UI/export cache mapping file paths on disk to shared immutable [`DecodedAudio`] buffers,
 /// and caching failed paths so `build_schedule` never probes missing files repeatedly at 60 fps.
 #[derive(Debug, Default)]
 pub struct AudioBufferCache {
     entries: HashMap<PathBuf, Arc<DecodedAudio>>,
     failed: HashMap<PathBuf, String>,
+    tempo_audio: HashMap<u64, CachedTempoAudio>,
 }
 
 impl AudioBufferCache {
+    /// Returns the current render job if the cache has no matching result.
+    pub fn pending_tempo_render(
+        &self,
+        clip: &daw_core::AudioClip,
+        tempo: &daw_core::TempoMap,
+    ) -> Option<crate::TempoClipRender> {
+        let source = self.entries.get(Path::new(&clip.file_path))?;
+        let request = crate::TempoClipRender::new(clip, tempo, source)?;
+        self.cached_tempo_audio(&request).is_none().then_some(request)
+    }
+
+    fn cached_tempo_audio(
+        &self,
+        request: &crate::TempoClipRender,
+    ) -> Option<&Result<Arc<DecodedAudio>, String>> {
+        self.tempo_audio.get(&request.clip_id)
+            .filter(|entry| entry.request.matches(request))
+            .map(|entry| &entry.result)
+    }
+
+    pub fn cache_tempo_audio(
+        &mut self,
+        request: crate::TempoClipRender,
+        result: Result<Arc<DecodedAudio>, String>,
+    ) {
+        self.tempo_audio.insert(request.clip_id, CachedTempoAudio { request, result });
+    }
+
     /// Returns a cached buffer if already loaded (never performs disk I/O).
     #[must_use]
     pub fn get_cached(&self, path: &Path) -> Option<&Arc<DecodedAudio>> {
@@ -325,6 +360,9 @@ impl AudioBufferCache {
         self.entries
             .retain(|path, _| paths.contains(path.as_path()));
         self.failed.retain(|path, _| paths.contains(path.as_path()));
+        let follows = project.tracks.iter().flat_map(daw_core::Track::media_clips)
+            .filter(|clip| clip.follow_tempo).map(|clip| clip.id).collect::<std::collections::HashSet<_>>();
+        self.tempo_audio.retain(|id, _| follows.contains(id));
     }
 
     /// Clears all cached missing/failed path entries (e.g., when opening a project).
@@ -377,56 +415,58 @@ impl AudioBufferCache {
     ) -> (AudioClipSchedule, Vec<String>) {
         let mut clips = Vec::new();
         let mut warnings = Vec::new();
+        let tempo = project.tempo_map();
 
         for track in project.tracks.iter().take(MAX_TRACKS) {
-            for ac in track.playback_audio_clips() {
-                if !include(track, ac) {
+            for clip in track.playback_audio_clips() {
+                if !include(track, clip) {
                     continue;
                 }
-                let path = Path::new(&ac.file_path);
-                if let Some(buffer) = self.entries.get(path) {
-                    clips.push(ScheduledAudioClip {
+                let path = Path::new(&clip.file_path);
+                let source = if let Some(source) = self.entries.get(path) {
+                    Ok(Arc::clone(source))
+                } else if let Some(error) = self.failed.get(path) {
+                    Err(error.clone())
+                } else if decode {
+                    self.load_or_get(path).map_err(|error| error.to_string())
+                } else {
+                    continue;
+                };
+                let (buffer, offset_secs) = match source {
+                    Ok(source) => {
+                        if let Some(request) = crate::TempoClipRender::new(clip, &tempo, &source) {
+                            let rendered = if let Some(cached) = self.cached_tempo_audio(&request) {
+                                cached.clone()
+                            } else if decode {
+                                let result = request.render().map_err(|error| error.to_string());
+                                self.cache_tempo_audio(request, result.clone());
+                                result
+                            } else {
+                                continue;
+                            };
+                            (rendered, 0.0)
+                        } else {
+                            (Ok(source), clip.offset_secs)
+                        }
+                    }
+                    Err(error) => (Err(error), 0.0),
+                };
+                match buffer {
+                    Ok(buffer) => clips.push(ScheduledAudioClip {
                         track_id: track.id,
-                        clip_id: ac.id,
-                        start_tick: ac.start_tick,
-                        end_tick: ac.start_tick.saturating_add(ac.length_ticks),
-                        offset_secs: ac.offset_secs,
-                        gain: ac.gain,
-                        fade_in_ticks: ac.fade_in_ticks,
-                        fade_out_ticks: ac.fade_out_ticks,
-                        buffer: Arc::clone(buffer),
-                    });
-                    continue;
-                }
-                if let Some(cached_err) = self.failed.get(path) {
-                    let msg = format!("{}: {cached_err}", ac.file_path);
-                    if !warnings.contains(&msg) {
-                        warnings.push(msg);
-                    }
-                    continue;
-                }
-                if !decode {
-                    continue;
-                }
-
-                match self.load_or_get(path) {
-                    Ok(buffer) => {
-                        clips.push(ScheduledAudioClip {
-                            track_id: track.id,
-                            clip_id: ac.id,
-                            start_tick: ac.start_tick,
-                            end_tick: ac.start_tick.saturating_add(ac.length_ticks),
-                            offset_secs: ac.offset_secs,
-                            gain: ac.gain,
-                            fade_in_ticks: ac.fade_in_ticks,
-                            fade_out_ticks: ac.fade_out_ticks,
-                            buffer,
-                        });
-                    }
-                    Err(err) => {
-                        let msg = format!("{}: {err}", ac.file_path);
-                        if !warnings.contains(&msg) {
-                            warnings.push(msg);
+                        clip_id: clip.id,
+                        start_tick: clip.start_tick,
+                        end_tick: clip.end_tick(),
+                        offset_secs,
+                        gain: clip.gain,
+                        fade_in_ticks: clip.fade_in_ticks,
+                        fade_out_ticks: clip.fade_out_ticks,
+                        buffer,
+                    }),
+                    Err(error) => {
+                        let message = format!("{}: {error}", clip.file_path);
+                        if !warnings.contains(&message) {
+                            warnings.push(message);
                         }
                     }
                 }

@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use daw_core::{DecodedAudio, PreparedAudioClips, Project, snap_tick_floor};
-use daw_engine::decode_audio_file;
+use daw_engine::{TempoClipRender, decode_audio_file};
 
 use crate::{DawApp, SelectedClip};
 
@@ -13,6 +13,7 @@ pub(crate) enum MediaUse {
     Session,
     Import { track_id: u64, tick: u64 },
     Relink { previous: PathBuf },
+    Tempo(TempoClipRender),
 }
 
 struct Request {
@@ -31,6 +32,7 @@ pub(crate) struct MediaLoader {
     requests: Sender<Request>,
     replies: Receiver<Reply>,
     pending: HashSet<PathBuf>,
+    pending_tempo: HashSet<u64>,
     jobs: usize,
 }
 
@@ -45,7 +47,10 @@ impl MediaLoader {
                 if request.session != active_session.load(Ordering::Relaxed) {
                     continue;
                 }
-                let decoded = decode_audio_file(&request.path).map_err(|err| err.to_string());
+                let decoded = match &request.usage {
+                    MediaUse::Tempo(render) => render.render().map_err(|err| err.to_string()),
+                    _ => decode_audio_file(&request.path).map_err(|err| err.to_string()),
+                };
                 if output.send(Reply { request, decoded }).is_err() {
                     break;
                 }
@@ -56,6 +61,7 @@ impl MediaLoader {
             requests,
             replies,
             pending: HashSet::new(),
+            pending_tempo: HashSet::new(),
             jobs: 0,
         }
     }
@@ -63,6 +69,7 @@ impl MediaLoader {
     pub(crate) fn reset(&mut self) {
         self.session.fetch_add(1, Ordering::Relaxed);
         self.pending.clear();
+        self.pending_tempo.clear();
         self.jobs = 0;
     }
 
@@ -70,7 +77,7 @@ impl MediaLoader {
         self.jobs > 0
     }
 
-    fn request(&mut self, path: PathBuf, usage: MediaUse) {
+    fn request(&mut self, path: PathBuf, usage: MediaUse) -> bool {
         if self
             .requests
             .send(Request {
@@ -81,6 +88,9 @@ impl MediaLoader {
             .is_ok()
         {
             self.jobs += 1;
+            true
+        } else {
+            false
         }
     }
 }
@@ -101,6 +111,15 @@ impl DawApp {
             {
                 self.media_loader
                     .request(path.to_path_buf(), MediaUse::Session);
+            }
+        }
+        let tempo = self.project.tempo_map();
+        for clip in self.project.tracks.iter().flat_map(daw_core::Track::playback_audio_clips) {
+            if !self.media_loader.pending_tempo.contains(&clip.id)
+                && let Some(render) = self.audio_cache.pending_tempo_render(clip, &tempo)
+                && self.media_loader.request(PathBuf::from(&clip.file_path), MediaUse::Tempo(render))
+            {
+                self.media_loader.pending_tempo.insert(clip.id);
             }
         }
         let (schedule, _) = self.audio_cache.build_cached_schedule(&self.project);
@@ -149,6 +168,17 @@ impl DawApp {
                 continue;
             }
             self.media_loader.jobs -= 1;
+            if let MediaUse::Tempo(render) = usage {
+                self.media_loader.pending_tempo.remove(&render.clip_id);
+                if references(&self.project, &path) {
+                    if let Err(error) = &decoded {
+                        self.set_status(format!("Could not stretch audio to the project tempo: {error}"), true, ui_time);
+                    }
+                    self.audio_cache.cache_tempo_audio(render, decoded);
+                }
+                changed = true;
+                continue;
+            }
             if matches!(usage, MediaUse::Session) {
                 self.media_loader.pending.remove(&path);
                 if !references(&self.project, &path) {
@@ -172,6 +202,7 @@ impl DawApp {
 
             match usage {
                 MediaUse::Session => {}
+                MediaUse::Tempo(_) => unreachable!("tempo render handled before media import"),
                 MediaUse::Import { track_id, tick } => {
                     if !self.project.track(track_id).is_some_and(daw_core::Track::accepts_clips) {
                         continue;
