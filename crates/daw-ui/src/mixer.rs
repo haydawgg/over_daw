@@ -85,6 +85,8 @@ pub struct MixerView {
     /// `show_fx`. A guess drifts whenever a control or font changes and clips the
     /// strip's bottom controls, so it is measured from the last frame instead.
     strip_overhead: [Option<f32>; 2],
+    /// Same measurement for the master strip, whose effects section is taller.
+    master_overhead: [Option<f32>; 2],
     /// Inline strip rename: `(track_id, draft, focus already requested)`.
     renaming: Option<(u64, String, bool)>,
 }
@@ -185,6 +187,13 @@ impl MixerView {
             .unwrap_or(if show_fx { 205.0 } else { 142.0 })
             + 30.0;
         let fader_h = (strip_h - fader_overhead).clamp(64.0, 560.0);
+        // The master strip sits in a frame with 6 px margins and a scroll area 10 px
+        // shorter than the strip; size its fader so all of its controls fit unscrolled.
+        let master_fader_h = (strip_h
+            - 24.0
+            - self.master_overhead[usize::from(show_fx)]
+                .unwrap_or(if show_fx { 330.0 } else { 120.0 }))
+        .clamp(64.0, 560.0);
         let mut measured_overhead: Option<f32> = None;
         // Arming touches every track, so it is applied after the strip loop.
         let mut arm_request: Option<(u64, bool)> = None;
@@ -721,6 +730,7 @@ impl MixerView {
                             .max_height((strip_h - 24.0).max(170.0))
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
+                                let content_top = ui.cursor().top();
                                 ui.label(theme::heading("Master"));
                                 let pk = self.master_meter.peak_l.max(self.master_meter.peak_r);
                                 ui.label(
@@ -737,7 +747,7 @@ impl MixerView {
                                 ui.add_space(4.0);
                                 ui.horizontal(|ui| {
                                     ui.add_space(12.0);
-                                    ui.style_mut().spacing.slider_width = fader_h;
+                                    ui.style_mut().spacing.slider_width = master_fader_h;
                                     let mut position = gain_to_fader(project.master_volume);
                                     let mv_resp = volume_slider(ui, &mut position, true);
                                     if mv_resp.changed() {
@@ -761,7 +771,7 @@ impl MixerView {
                                     draw_vertical_stereo_meter(
                                         ui,
                                         &mut self.master_meter,
-                                        egui::vec2(28.0, fader_h),
+                                        egui::vec2(28.0, master_fader_h),
                                     );
                                 });
 
@@ -886,6 +896,12 @@ impl MixerView {
                                         out.commands
                                             .push(Command::SetMasterReverb(project.master_reverb));
                                     }
+                                }
+                                let overhead = ui.cursor().top() - content_top - master_fader_h;
+                                let slot = &mut self.master_overhead[usize::from(show_fx)];
+                                if slot.is_none_or(|old| (old - overhead).abs() > 0.5) {
+                                    *slot = Some(overhead);
+                                    ui.ctx().request_repaint();
                                 }
                             });
                     });

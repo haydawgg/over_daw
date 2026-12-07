@@ -1676,6 +1676,7 @@ impl DawApp {
                     (key(egui::Key::D), "Duplicate clips"),
                     (key(egui::Key::L), "Loop the selection"),
                     (key(egui::Key::E), "Split at the playhead"),
+                    (key(egui::Key::J), "Join selected MIDI clips"),
                     ("← / →".into(), "Previous / next clip"),
                     ("↑ / ↓".into(), "Previous / next track"),
                     ("Alt+← / →".into(), "Nudge clips"),

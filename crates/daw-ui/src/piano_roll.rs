@@ -157,6 +157,8 @@ pub struct PianoRollView {
     pub row_height: f32,
     last_duration_ticks: u64,
     selected_notes: Vec<u64>,
+    /// Advances on every Humanize so repeating it gives fresh variation.
+    humanize_seed: u64,
     active_clip_key: Option<(u64, u64)>,
     /// Last fitted viewport height, cleared when the user takes control of the view.
     fitted_height: Option<f32>,
@@ -188,6 +190,7 @@ impl Default for PianoRollView {
             pixels_per_beat: 88.0,
             row_height: 15.0,
             last_duration_ticks: 240,
+            humanize_seed: 0,
             selected_notes: Vec::new(),
             active_clip_key: None,
             fitted_height: None,
@@ -577,6 +580,16 @@ impl PianoRollView {
                         "Q".to_owned(),
                         has_notes,
                     ),
+                    (
+                        if has_selection { "Legato Selected" } else { "Legato Clip" },
+                        String::new(),
+                        has_notes,
+                    ),
+                    (
+                        if has_selection { "Humanize Selected" } else { "Humanize Clip" },
+                        String::new(),
+                        has_notes,
+                    ),
                     ("Delete Selected", "Del".to_owned(), has_selection),
                 ];
                 for (label, keys, enabled) in entries {
@@ -591,6 +604,8 @@ impl PianoRollView {
                             "Cut" => NoteAction::Cut,
                             "Duplicate" => NoteAction::Duplicate,
                             "Quantize Selected" | "Quantize Clip" => NoteAction::Quantize,
+                            "Legato Selected" | "Legato Clip" => NoteAction::Legato,
+                            "Humanize Selected" | "Humanize Clip" => NoteAction::Humanize,
                             "Delete Selected" => NoteAction::Delete,
                             _ => match pasteable.clone() {
                                 Some(item) => NoteAction::Paste(item),
@@ -1279,6 +1294,34 @@ impl PianoRollView {
                     format!("Quantized {} in the {scope}", clipboard::count_label(moved, "note"))
                 });
                 if moved > 0 {
+                    out.sequence_dirty = true;
+                    out.discrete_edited = true;
+                }
+            }
+            NoteAction::Legato | NoteAction::Humanize => {
+                let scope = if self.selected_notes.is_empty() { "clip" } else { "selection" };
+                let (changed, verb) = if matches!(action, NoteAction::Legato) {
+                    let changed = project.legato_notes(track_id, clip_id, &self.selected_notes);
+                    (changed, "Legato")
+                } else {
+                    self.humanize_seed = self.humanize_seed.wrapping_add(1);
+                    // About ±10 ms at 120 BPM, and a gentle velocity spread.
+                    let changed = project.humanize_notes(
+                        track_id,
+                        clip_id,
+                        &self.selected_notes,
+                        HUMANIZE_TIMING_TICKS,
+                        HUMANIZE_VELOCITY,
+                        self.humanize_seed,
+                    );
+                    (changed, "Humanized")
+                };
+                out.status = Some(if changed == 0 {
+                    format!("Nothing to change in the {scope}")
+                } else {
+                    format!("{verb}: {} in the {scope}", clipboard::count_label(changed, "note"))
+                });
+                if changed > 0 {
                     out.sequence_dirty = true;
                     out.discrete_edited = true;
                 }
@@ -2493,6 +2536,9 @@ fn paint_ghost_notes(
     }
 }
 
+const HUMANIZE_TIMING_TICKS: u64 = 20;
+const HUMANIZE_VELOCITY: u8 = 8;
+
 /// A note-editing command from the keyboard or the Notes menu.
 enum NoteAction {
     SelectAll,
@@ -2502,6 +2548,10 @@ enum NoteAction {
     Duplicate,
     /// Snap note starts to the grid (selected notes, or the whole clip when none are selected).
     Quantize,
+    /// Stretch each note to the next one so the line plays without gaps.
+    Legato,
+    /// Nudge timing and velocity slightly so the part sounds less mechanical.
+    Humanize,
     Paste(ClipboardItem),
 }
 

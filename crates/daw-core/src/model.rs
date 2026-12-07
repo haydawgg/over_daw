@@ -1416,6 +1416,124 @@ impl Project {
         changed
     }
 
+    /// Merges two or more MIDI clips on one track into a single clip spanning all of them,
+    /// keeping exactly what was audible: notes past a clip's end are dropped and notes
+    /// that overrun it are shortened. The earliest clip keeps its ID and name.
+    /// Returns the joined clip's ID, or `None` if fewer than two of `clip_ids` are found.
+    pub fn join_clips(&mut self, track_id: u64, clip_ids: &[u64]) -> Option<u64> {
+        let track = self.track_mut(track_id)?;
+        let mut picked: Vec<Clip> = track
+            .clips
+            .iter()
+            .filter(|clip| clip_ids.contains(&clip.id))
+            .cloned()
+            .collect();
+        if picked.len() < 2 {
+            return None;
+        }
+        picked.sort_by_key(|clip| (clip.start_tick, clip.id));
+        let start = picked[0].start_tick;
+        let end = picked
+            .iter()
+            .map(|clip| clip.start_tick.saturating_add(clip.length_ticks))
+            .max()
+            .unwrap_or(start);
+        let mut notes = Vec::new();
+        for clip in &picked {
+            let shift = clip.start_tick - start;
+            for note in clip.notes.iter().filter(|n| n.start_tick < clip.length_ticks) {
+                notes.push(MidiNote {
+                    start_tick: note.start_tick + shift,
+                    duration_ticks: note
+                        .duration_ticks
+                        .min(clip.length_ticks - note.start_tick)
+                        .max(1),
+                    ..*note
+                });
+            }
+        }
+        notes.sort_by_key(|note| (note.start_tick, note.pitch));
+        let keep = picked[0].id;
+        track.clips.retain(|clip| clip.id == keep || !clip_ids.contains(&clip.id));
+        let joined = track.clips.iter_mut().find(|clip| clip.id == keep)?;
+        joined.length_ticks = (end - start).max(1);
+        joined.notes = notes;
+        joined.trimmed_notes.clear();
+        joined.offset_ticks = 0;
+        Some(keep)
+    }
+
+    /// Makes notes play back-to-back: each targeted note ends where the next targeted note
+    /// (of any pitch) begins. Chord notes share an end. The last notes keep their length.
+    /// Targets `note_ids`, or every note in the clip when it is empty.
+    /// Returns how many notes changed.
+    pub fn legato_notes(&mut self, track_id: u64, clip_id: u64, note_ids: &[u64]) -> usize {
+        let Some(clip) = self.clip_mut(track_id, clip_id) else {
+            return 0;
+        };
+        let targeted = |note: &MidiNote| note_ids.is_empty() || note_ids.contains(&note.id);
+        let mut starts: Vec<u64> =
+            clip.notes.iter().filter(|n| targeted(n)).map(|n| n.start_tick).collect();
+        starts.sort_unstable();
+        starts.dedup();
+        let mut changed = 0;
+        for note in clip.notes.iter_mut().filter(|n| targeted(n)) {
+            let next = starts.partition_point(|&start| start <= note.start_tick);
+            let Some(&next_start) = starts.get(next) else {
+                continue;
+            };
+            let duration = next_start - note.start_tick;
+            if note.duration_ticks != duration {
+                note.duration_ticks = duration;
+                changed += 1;
+            }
+        }
+        changed
+    }
+
+    /// Adds small, repeatable variation so programmed parts sound less mechanical: starts move
+    /// by up to `±timing_ticks` (kept inside the clip) and velocities by up to `±velocity`.
+    /// `seed` picks the variation, so the same seed gives the same result.
+    /// Targets `note_ids`, or every note in the clip when it is empty.
+    /// Returns how many notes changed.
+    pub fn humanize_notes(
+        &mut self,
+        track_id: u64,
+        clip_id: u64,
+        note_ids: &[u64],
+        timing_ticks: u64,
+        velocity: u8,
+        seed: u64,
+    ) -> usize {
+        let Some(clip) = self.clip_mut(track_id, clip_id) else {
+            return 0;
+        };
+        let last_start = clip.length_ticks.saturating_sub(1);
+        let mut changed = 0;
+        for note in &mut clip.notes {
+            if !note_ids.is_empty() && !note_ids.contains(&note.id) {
+                continue;
+            }
+            let mut rng = splitmix64(seed ^ note.id.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let mut offset = |range: u64| -> i64 {
+                rng = splitmix64(rng);
+                let span = range.saturating_mul(2).saturating_add(1);
+                (rng % span) as i64 - range as i64
+            };
+            let start = note
+                .start_tick
+                .saturating_add_signed(offset(timing_ticks))
+                .min(last_start);
+            let vel = (i64::from(note.velocity) + offset(u64::from(velocity))).clamp(1, 127) as u8;
+            if (start, vel) != (note.start_tick, note.velocity) {
+                note.start_tick = start;
+                note.velocity = vel;
+                changed += 1;
+            }
+        }
+        changed
+    }
+
     /// Removes all notes inside `(track_id, clip_id)`. Returns `true` if the clip was non-empty.
     pub fn clear_clip(&mut self, track_id: u64, clip_id: u64) -> bool {
         let Some(clip) = self.clip_mut(track_id, clip_id) else {
@@ -1506,6 +1624,14 @@ impl Project {
     }
 }
 
+/// Small, fast, deterministic mixing function used to derive per-note variation.
+const fn splitmix64(state: u64) -> u64 {
+    let mut z = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
 fn repair_unique_id(id: &mut u64, seen_ids: &mut HashSet<u64>, next_fresh: &mut u64) {
     if *id == 0 || !seen_ids.insert(*id) {
         let assigned = *next_fresh;
@@ -1546,6 +1672,92 @@ mod tests {
             .collect();
         notes.sort_unstable();
         notes
+    }
+
+    #[test]
+    fn join_clips_preserves_what_was_audible() {
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        project.tracks[0].clips.clear();
+        let a = project.add_clip(track, "A", 960, 960).unwrap();
+        let b = project.add_clip(track, "B", 3_840, 960).unwrap();
+        let other = project.add_clip(track, "Untouched", 7_680, 960).unwrap();
+        project.add_note(track, a, 60, 100, 0, 1_920).unwrap(); // overruns A's end
+        project.add_note(track, b, 64, 90, 480, 240).unwrap();
+        let hidden = project.add_note(track, b, 67, 90, 0, 240).unwrap();
+        project.clip_mut(track, b).unwrap().notes.iter_mut().find(|n| n.id == hidden).unwrap().start_tick = 2_000;
+        let before = project.compile_sequence();
+
+        assert_eq!(project.join_clips(track, &[b, a]), Some(a));
+        let clips = &project.tracks[0].clips;
+        assert_eq!(clips.len(), 2);
+        let joined = project.clip(track, a).unwrap();
+        assert_eq!((joined.name.as_str(), joined.start_tick, joined.length_ticks), ("A", 960, 3_840));
+        let notes: Vec<_> = joined.notes.iter().map(|n| (n.pitch, n.start_tick, n.duration_ticks)).collect();
+        assert_eq!(notes, vec![(60, 0, 960), (64, 3_360, 240)]);
+        assert!(project.clip(track, other).is_some());
+        assert_eq!(project.compile_sequence(), before, "joining must not change playback");
+
+        assert_eq!(project.join_clips(track, &[a]), None);
+    }
+
+    #[test]
+    fn legato_joins_notes_and_keeps_chords_together() {
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        project.tracks[0].clips.clear();
+        let clip = project.add_clip(track, "Legato", 0, 3_840).unwrap();
+        let a = project.add_note(track, clip, 60, 100, 0, 120).unwrap();
+        let a2 = project.add_note(track, clip, 64, 100, 0, 960).unwrap(); // chord, too long
+        let b = project.add_note(track, clip, 67, 100, 480, 60).unwrap();
+        let c = project.add_note(track, clip, 72, 100, 1_920, 240).unwrap();
+
+        assert_eq!(project.legato_notes(track, clip, &[]), 3);
+        let duration = |p: &Project, id| {
+            p.clip(track, clip).unwrap().notes.iter().find(|n| n.id == id).unwrap().duration_ticks
+        };
+        assert_eq!(duration(&project, a), 480);
+        assert_eq!(duration(&project, a2), 480);
+        assert_eq!(duration(&project, b), 1_440);
+        assert_eq!(duration(&project, c), 240, "the last note keeps its length");
+        assert_eq!(project.legato_notes(track, clip, &[]), 0, "already legato");
+
+        // With a selection, the next note is the next *selected* one.
+        assert_eq!(project.legato_notes(track, clip, &[a, c]), 1);
+        assert_eq!(duration(&project, a), 1_920);
+    }
+
+    #[test]
+    fn humanize_is_bounded_repeatable_and_seed_dependent() {
+        let mut base = Project::demo_4bar();
+        let track = base.tracks[0].id;
+        let clip = base.tracks[0].clips[0].id;
+        let original = base.clip(track, clip).unwrap().notes.clone();
+
+        let run = |seed| {
+            let mut p = base.clone();
+            let changed = p.humanize_notes(track, clip, &[], 20, 10, seed);
+            (changed, p.clip(track, clip).unwrap().notes.clone())
+        };
+        let (changed, notes) = run(1);
+        assert!(changed > original.len() / 2);
+        for (before, after) in original.iter().zip(&notes) {
+            assert_eq!(before.id, after.id);
+            assert_eq!(before.duration_ticks, after.duration_ticks);
+            assert!(before.start_tick.abs_diff(after.start_tick) <= 20);
+            assert!(before.velocity.abs_diff(after.velocity) <= 10);
+            assert!((1..=127).contains(&after.velocity));
+        }
+        assert_eq!(run(1).1, notes, "same seed, same result");
+        assert_ne!(run(2).1, notes, "a new seed varies differently");
+
+        // Only selected notes move.
+        let picked = original[0].id;
+        let mut p = base.clone();
+        p.humanize_notes(track, clip, &[picked], 20, 10, 3);
+        let after = &p.clip(track, clip).unwrap().notes;
+        assert_eq!(after[1..], original[1..]);
+        assert!(base.humanize_notes(track, clip, &[], 0, 0, 9) == 0);
     }
 
     #[test]

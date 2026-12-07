@@ -461,6 +461,7 @@ impl TimelineView {
             }
             ui.add_space(10.0);
             let group_len = self.selection.len();
+            let group = self.selection.clone();
             let label = if group_len > 1 {
                 format!("Clip actions ({group_len})")
             } else {
@@ -478,7 +479,7 @@ impl TimelineView {
                         clip,
                         playhead_tick,
                         snap_step,
-                        group_len,
+                        &group,
                     )
                 } else {
                     ui.weak("Select a clip to edit it.");
@@ -1237,7 +1238,7 @@ Double-click or press F2 to rename · right-click for track options"
                                     && owner == track_id
                                     && !automating
                                 {
-                                    let group_len = self.selection.len();
+                                    let group = self.selection.clone();
                                     lane_resp.context_menu(|ui| {
                                         if let Some(action) = clip_menu(
                                             ui,
@@ -1247,7 +1248,7 @@ Double-click or press F2 to rename · right-click for track options"
                                             clip,
                                             playhead_tick,
                                             snap_step,
-                                            group_len,
+                                            &group,
                                         ) {
                                             actions.push(action);
                                         }
@@ -2343,6 +2344,10 @@ Double-click or press F2 to rename · right-click for track options"
                 actions.push(ClipAction::LoopSelection);
             } else if self.selection.len() == 1 && edit.split {
                 actions.push(ClipAction::Split);
+            } else if self.selection.len() > 1
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::J))
+            {
+                actions.push(ClipAction::Join);
             } else if crate::key_pressed_once(ui, egui::Key::F2) {
                 // F2 renames the one selected clip, otherwise the selected track.
                 if self.selection.len() == 1 {
@@ -2841,6 +2846,21 @@ Double-click or press F2 to rename · right-click for track options"
                     out.status = Some("Move the playhead inside the clip to split it".to_owned());
                 }
             }
+            ClipAction::Join => {
+                if let Some((track, ids)) = joinable_midi_clips(&self.selection)
+                    && let Some(joined) = project.join_clips(track, &ids)
+                {
+                    let clip = SelectedClip::Midi(joined);
+                    mark_clip_edit(out, clip);
+                    *selected_track = Some(track);
+                    *selected_clip = Some(clip);
+                    self.selection = vec![(track, clip)];
+                    out.status = Some(format!("Joined {} clips", ids.len()));
+                } else {
+                    out.status =
+                        Some("Select two or more MIDI clips on the same track to join them".to_owned());
+                }
+            }
             ClipAction::Locate(path) => out.relink_path = Some(path),
             ClipAction::NewClip { track, tick } => {
                 let number = project.track(track).map_or(0, |t| t.clips.len()) + 1;
@@ -2897,6 +2917,7 @@ enum ClipAction {
     Duplicate,
     LoopSelection,
     Split,
+    Join,
     Delete,
     Locate(std::path::PathBuf),
     NewClip {
@@ -2904,6 +2925,19 @@ enum ClipAction {
         tick: u64,
     },
     SelectAll,
+}
+
+/// The shared track and clip IDs when `group` is two or more MIDI clips on one track.
+fn joinable_midi_clips(group: &[ClipRef]) -> Option<(u64, Vec<u64>)> {
+    let (track, _) = *group.first()?;
+    let ids = group
+        .iter()
+        .map(|&(owner, clip)| match clip {
+            SelectedClip::Midi(id) if owner == track => Some(id),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    (ids.len() >= 2).then_some((track, ids))
 }
 
 fn mark_group_edit(out: &mut TimelineOutput, clips: &[ClipRef]) {
@@ -3644,8 +3678,9 @@ fn clip_menu(
     clip: SelectedClip,
     playhead: u64,
     snap_step: u64,
-    group_len: usize,
+    group: &[ClipRef],
 ) -> Option<ClipAction> {
+    let group_len = group.len();
     let ctx = ui.ctx().clone();
     let shortcut = |key| clipboard::shortcut_text(&ctx, key);
     let label = |verb: &str| {
@@ -3719,6 +3754,20 @@ fn clip_menu(
     {
         action = Some(ClipAction::Split);
     }
+    if group_len > 1 {
+        let joinable = joinable_midi_clips(group).is_some();
+        if ui
+            .add_enabled(
+                joinable,
+                egui::Button::new(format!("Join {group_len} Clips")).shortcut_text(shortcut(egui::Key::J)),
+            )
+            .on_hover_text("Merge the selected MIDI clips into one clip")
+            .on_disabled_hover_text("Select two or more MIDI clips on the same track to join them")
+            .clicked()
+        {
+            action = Some(ClipAction::Join);
+        }
+    }
     if let SelectedClip::Audio(id) = clip
         && let Some(audio) = project.audio_clip(track, id)
         && cache.cached_failure(Path::new(&audio.file_path)).is_some()
@@ -3780,6 +3829,57 @@ mod tests {
         );
         frame.textures_delta.clear();
         (out, frame)
+    }
+
+    #[test]
+    fn ctrl_j_joins_selected_midi_clips_on_one_track() {
+        let ctx = egui::Context::default();
+        let mut view = TimelineView::default();
+        let mut project = crate::empty_project();
+        let t1 = project.tracks[0].id;
+        let a = project.add_clip(t1, "A", 0, 1_920).unwrap();
+        let b = project.add_clip(t1, "B", 3_840, 1_920).unwrap();
+        project.add_note(t1, b, 62, 100, 0, 480).unwrap();
+        let mut selected_track = Some(t1);
+        let mut selected_clip = Some(SelectedClip::Midi(a));
+        let mut focus = EditorFocus::Timeline;
+        let chord = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        };
+        let mut frame = |project: &mut Project, events| {
+            let out = run_timeline_frame(
+                &ctx,
+                &mut view,
+                project,
+                &mut selected_track,
+                &mut selected_clip,
+                &mut focus,
+                events,
+            )
+            .0;
+            (out, selected_clip)
+        };
+
+        frame(&mut project, vec![]);
+        frame(&mut project, vec![chord(egui::Key::A)]);
+        let (out, selected) = frame(&mut project, vec![chord(egui::Key::J)]);
+        assert!(out.sequence_dirty && out.discrete_edited);
+        assert_eq!(project.tracks[0].clips.len(), 1);
+        let joined = &project.tracks[0].clips[0];
+        assert_eq!((joined.id, joined.start_tick, joined.length_ticks), (a, 0, 5_760));
+        assert_eq!(joined.notes[0].start_tick, 3_840);
+        assert_eq!(selected, Some(SelectedClip::Midi(a)));
+
+        // Clips on different tracks can't be joined.
+        let t2 = project.add_track("Bass").unwrap();
+        project.add_clip(t2, "C", 0, 1_920).unwrap();
+        frame(&mut project, vec![chord(egui::Key::A)]);
+        frame(&mut project, vec![chord(egui::Key::J)]);
+        assert_eq!(project.tracks[0].clips.len() + project.tracks[1].clips.len(), 2);
     }
 
     #[test]
