@@ -108,6 +108,7 @@ struct MidiCallbackState {
     record_tx: Option<Producer<TimedMidiEvent>>,
     record_handoff: Arc<Mutex<Option<Producer<TimedMidiEvent>>>>,
     activity_count: Arc<AtomicU64>,
+    dropped_count: Arc<AtomicU64>,
 }
 
 impl MidiCallbackState {
@@ -137,6 +138,8 @@ pub struct MidiInputHost {
     record_consumer: Consumer<TimedMidiEvent>,
     connected_port_name: Option<String>,
     activity_count: Arc<AtomicU64>,
+    /// Events lost because the engine or recording ring was full.
+    dropped_count: Arc<AtomicU64>,
 }
 
 impl MidiInputHost {
@@ -151,6 +154,7 @@ impl MidiInputHost {
             record_consumer,
             connected_port_name: None,
             activity_count: Arc::new(AtomicU64::new(0)),
+            dropped_count: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -186,6 +190,12 @@ impl MidiInputHost {
     #[must_use]
     pub fn activity_count(&self) -> u64 {
         self.activity_count.load(Ordering::Relaxed)
+    }
+
+    /// Incoming events dropped because a ring buffer was full.
+    #[must_use]
+    pub fn dropped_count(&self) -> u64 {
+        self.dropped_count.load(Ordering::Relaxed)
     }
 
     /// Connects to the first available OS MIDI input port matching `port_name`.
@@ -225,6 +235,7 @@ impl MidiInputHost {
             record_tx: None,
             record_handoff: Arc::clone(&record_handoff),
             activity_count: Arc::clone(&self.activity_count),
+            dropped_count: Arc::clone(&self.dropped_count),
         };
 
         match midi_in.connect(
@@ -242,13 +253,19 @@ impl MidiInputHost {
                     state.record_tx = guard.take();
                 }
                 if let Some(ev) = parse_midi_bytes(bytes) {
+                    let mut dropped = false;
                     if let Some(rec) = state.record_tx.as_mut() {
-                        let _ = rec.push((ev, monotonic_ns()));
+                        dropped |= rec.push((ev, monotonic_ns())).is_err();
                     }
-                    if let Some(tx) = state.tx.as_mut()
-                        && tx.push(ev).is_ok()
-                    {
-                        state.activity_count.fetch_add(1, Ordering::Relaxed);
+                    if let Some(tx) = state.tx.as_mut() {
+                        if tx.push(ev).is_ok() {
+                            state.activity_count.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            dropped = true;
+                        }
+                    }
+                    if dropped {
+                        state.dropped_count.fetch_add(1, Ordering::Relaxed);
                     }
                 }
             },

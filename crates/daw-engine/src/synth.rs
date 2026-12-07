@@ -343,6 +343,9 @@ impl Synth {
 
     /// Releases every active voice regardless of source.
     pub fn all_notes_off(&mut self) {
+        // Release the sustain pedal too, or later note-offs would stay latched.
+        self.damper = false;
+        self.sustained.fill(false);
         for v in &mut self.voices {
             if v.active && v.stage != EnvStage::Release && v.stage != EnvStage::Idle {
                 v.release_start_level = v.env_level.max(1e-5);
@@ -511,6 +514,27 @@ fn compute_decay_factor(tau_secs: f32, sample_rate: u32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn all_notes_off_releases_the_sustain_pedal() {
+        let mut synth = Synth::new(48_000);
+        synth.set_adsr(AdsrParams {
+            attack_secs: 0.001,
+            decay_secs: 0.001,
+            sustain_level: 0.8,
+            release_secs: 0.001,
+        });
+        synth.set_damper(true);
+        synth.all_notes_off();
+        // With the pedal still latched this note-off would be held back.
+        synth.note_on(60, 100, NoteSource::Live, None);
+        synth.note_off(60, NoteSource::Live, None);
+        let (mut left, mut right) = ([0.0_f32; 512], [0.0_f32; 512]);
+        for _ in 0..4 {
+            synth.render_add(&mut left, &mut right, 512);
+        }
+        assert_eq!(synth.active_voice_count(), 0);
+    }
 
     #[test]
     fn polyphonic_synth_produces_audio_and_clears_after_release() {

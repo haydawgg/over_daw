@@ -549,7 +549,9 @@ impl SharedTelemetry {
         track_peaks: &[TrackPeakSnapshot],
         timing: (u32, u64, u32),
     ) {
-        self.publication.fetch_add(1, Ordering::AcqRel);
+        self.publication.fetch_add(1, Ordering::Relaxed);
+        // Seqlock writer: the odd generation must be visible before any payload store.
+        std::sync::atomic::fence(Ordering::Release);
         self.publish_timing(timing.0, timing.1, timing.2);
         self.playhead_sample
             .store(playhead_sample, Ordering::Relaxed);
@@ -609,13 +611,14 @@ impl SharedTelemetry {
 
         let mut track_peaks = [TrackPeakSnapshot::default(); MAX_TRACKS];
         for (i, slot) in self.track_peaks.iter().enumerate() {
-            let track_id = slot.track_id.load(Ordering::Relaxed);
+            let track_id = slot.track_id.load(Ordering::Acquire);
             if track_id != 0 {
-                track_peaks[i] = TrackPeakSnapshot {
-                    track_id,
-                    peak_left: f32::from_bits(slot.peak_left_bits.swap(0, Ordering::AcqRel)),
-                    peak_right: f32::from_bits(slot.peak_right_bits.swap(0, Ordering::AcqRel)),
-                };
+                let peak_left = f32::from_bits(slot.peak_left_bits.swap(0, Ordering::AcqRel));
+                let peak_right = f32::from_bits(slot.peak_right_bits.swap(0, Ordering::AcqRel));
+                // The slot was reassigned mid-read: these peaks may belong to the new track.
+                if slot.track_id.load(Ordering::Acquire) == track_id {
+                    track_peaks[i] = TrackPeakSnapshot { track_id, peak_left, peak_right };
+                }
             }
         }
 

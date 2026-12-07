@@ -113,7 +113,8 @@ impl AudioInput {
 
     /// Throws away everything captured so far (e.g. during a count-in).
     pub fn discard(&mut self) {
-        let available = self.consumer.slots();
+        // Whole frames only: the writer may have pushed a left sample without its right yet.
+        let available = self.consumer.slots() & !1;
         if let Ok(chunk) = self.consumer.read_chunk(available) {
             chunk.commit_all();
         }

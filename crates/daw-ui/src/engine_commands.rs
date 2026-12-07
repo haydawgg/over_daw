@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 
 use daw_core::Command;
+use daw_engine::clap_host::ClapTrackCommand;
 use rtrb::{Producer, PushError};
 
 /// Keeps pending UI commands in order until the audio callback can consume them.
@@ -63,6 +64,71 @@ fn coalesces(previous: &Command, next: &Command) -> bool {
     }
 }
 
+/// The CLAP command ring plus a UI-side backlog, so parameter and monitor commands wait for
+/// room instead of being dropped when the ring is full.
+pub(crate) struct ClapCommands {
+    producer: Producer<ClapTrackCommand>,
+    pending: VecDeque<ClapTrackCommand>,
+}
+
+impl ClapCommands {
+    pub(crate) fn new(producer: Producer<ClapTrackCommand>) -> Self {
+        Self {
+            producer,
+            pending: VecDeque::new(),
+        }
+    }
+
+    /// Free ring slots right now, for callers that reserve room before pushing nodes.
+    pub(crate) fn slots(&mut self) -> usize {
+        self.flush();
+        self.producer.slots()
+    }
+
+    /// Pushes straight into the ring (for node swaps whose room was reserved with
+    /// [`Self::slots`]); fails instead of queueing.
+    pub(crate) fn push(
+        &mut self,
+        command: ClapTrackCommand,
+    ) -> Result<(), PushError<ClapTrackCommand>> {
+        self.flush();
+        self.producer.push(command)
+    }
+
+    /// Queues `command` behind any backlog; a newer value for the same parameter or monitor
+    /// target replaces the queued one.
+    pub(crate) fn send(&mut self, command: ClapTrackCommand) {
+        self.flush();
+        if let Some(index) = self.pending.iter().rposition(|queued| clap_coalesces(queued, &command)) {
+            self.pending.remove(index);
+        }
+        self.pending.push_back(command);
+        self.flush();
+    }
+
+    pub(crate) fn flush(&mut self) {
+        while let Some(command) = self.pending.pop_front() {
+            if let Err(PushError::Full(command)) = self.producer.push(command) {
+                self.pending.push_front(command);
+                break;
+            }
+        }
+    }
+}
+
+fn clap_coalesces(previous: &ClapTrackCommand, next: &ClapTrackCommand) -> bool {
+    use ClapTrackCommand::*;
+
+    match (previous, next) {
+        (
+            SetParam { track_id: a, role: ra, param_id: pa, .. },
+            SetParam { track_id: b, role: rb, param_id: pb, .. },
+        ) => a == b && ra == rb && pa == pb,
+        (SetMonitorTrack { .. }, SetMonitorTrack { .. }) => true,
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -104,5 +170,20 @@ mod tests {
             consumer.pop(),
             Ok(Command::StopAndRewind { generation: 3 })
         ));
+    }
+
+    #[test]
+    fn full_clap_ring_keeps_the_latest_parameter_value() {
+        let (producer, mut consumer) = rtrb::RingBuffer::new(1);
+        let mut commands = ClapCommands::new(producer);
+        let role = daw_engine::clap_host::ClapPluginRole::Instrument;
+        for value in [0.1, 0.2, 0.3] {
+            commands.send(ClapTrackCommand::SetParam { track_id: 1, role, param_id: 4, value });
+        }
+        assert!(matches!(consumer.pop(), Ok(ClapTrackCommand::SetParam { value, .. }) if value == 0.1));
+        commands.flush();
+        assert!(matches!(consumer.pop(), Ok(ClapTrackCommand::SetParam { value, .. }) if value == 0.3));
+        commands.flush();
+        assert!(consumer.pop().is_err());
     }
 }

@@ -828,7 +828,9 @@ impl LoadedClapPlugin {
         self.instance
             .access_shared_handler(OverDawSharedHandler::take_restart_requested)
             | self.instance.access_handler(|handler| {
+                // A new latency only takes effect on re-activation, which a restart does.
                 handler.ports_rescan_requested.swap(false, Ordering::AcqRel)
+                    | handler.latency_changed.swap(false, Ordering::AcqRel)
             })
     }
 
@@ -1318,7 +1320,8 @@ impl ClapAudioNode {
         self.held_seq_notes.fill(None);
         // Keep queued parameter changes; only make room when the buffer is saturated, since a
         // choke must always get through to avoid stuck notes.
-        if (self.input_events.len() as usize) >= CLAP_EVENT_CAPACITY {
+        // Room for the choke plus a sustain-pedal release.
+        if (self.input_events.len() as usize) + 2 > CLAP_EVENT_CAPACITY {
             self.input_events.clear();
         }
         if self.supports_clap_notes {
@@ -1327,6 +1330,11 @@ impl ClapAudioNode {
         } else if self.supports_midi_notes {
             let cc = MidiEvent::new(0, 0, [0xB0, 123, 0]);
             self.input_events.push(&cc);
+        }
+        if self.supports_midi_notes {
+            // A held sustain pedal would keep the released notes ringing.
+            let damper_up = MidiEvent::new(0, 0, [0xB0, 64, 0]);
+            self.input_events.push(&damper_up);
         }
     }
 

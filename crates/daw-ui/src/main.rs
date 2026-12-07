@@ -53,7 +53,7 @@ use mixer::MixerView;
 use piano_roll::PianoRollView;
 use project_files::{FilePicker, FileWorkflow, ProjectAction, Recovery};
 use recording::RecordSession;
-use rtrb::{Consumer, Producer};
+use rtrb::Consumer;
 use status_bar::StatusBar;
 use timeline::{TimelineView, draw_waveform_peaks};
 use transport::{TransportBar, TransportRecordUi};
@@ -100,7 +100,7 @@ struct ActiveEngine {
     armed_track_id: Arc<AtomicU64>,
     telemetry: Arc<SharedTelemetry>,
     garbage_rx: Consumer<Garbage>,
-    clap_cmd_tx: Producer<ClapTrackCommand>,
+    clap_cmd_tx: engine_commands::ClapCommands,
     clap_garbage_rx: Consumer<ClapPluginGarbage>,
     monitor_garbage_rx: Consumer<Box<daw_engine::MonitorFeed>>,
 }
@@ -189,6 +189,7 @@ struct DawApp {
     selected_midi_port: Option<String>,
     midi_error: Option<String>,
     last_midi_activity_count: u64,
+    last_midi_dropped_count: u64,
     last_midi_activity_time: Option<f64>,
 
     transport: TransportBar,
@@ -327,6 +328,7 @@ impl DawApp {
             selected_midi_port: None,
             midi_error: None,
             last_midi_activity_count: 0,
+            last_midi_dropped_count: 0,
             last_midi_activity_time: None,
             transport: TransportBar::default(),
             timeline: TimelineView::default(),
@@ -678,7 +680,7 @@ impl DawApp {
             armed_track_id,
             telemetry,
             garbage_rx,
-            clap_cmd_tx,
+            clap_cmd_tx: engine_commands::ClapCommands::new(clap_cmd_tx),
             clap_garbage_rx,
             monitor_garbage_rx,
         });
@@ -1409,6 +1411,7 @@ impl DawApp {
                 return;
             };
             ch.cmd_tx.flush();
+            ch.clap_cmd_tx.flush();
 
             let mut retired = 0_u64;
             while let Ok(garbage) = ch.garbage_rx.pop() {
@@ -1750,6 +1753,16 @@ impl eframe::App for DawApp {
             if count != self.last_midi_activity_count {
                 self.last_midi_activity_count = count;
                 self.last_midi_activity_time = Some(ui_time);
+            }
+            let dropped = midi_host.dropped_count();
+            let increased = dropped > self.last_midi_dropped_count;
+            self.last_midi_dropped_count = dropped;
+            if increased {
+                self.set_status(
+                    "MIDI input overflowed; some notes were lost",
+                    true,
+                    ui_time,
+                );
             }
         }
         self.status_bar.expire_info(ui_time);

@@ -91,6 +91,11 @@ impl Metronome {
         });
     }
 
+    /// Drops clicks still waiting in the latency-alignment delay (e.g. after a stop).
+    pub fn clear_delay(&mut self) {
+        self.delay_line.fill(0.0);
+    }
+
     /// Aborts a pending count-in without starting playback.
     pub fn cancel_count_in(&mut self) {
         self.count_in = None;
