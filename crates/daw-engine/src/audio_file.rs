@@ -456,6 +456,13 @@ impl AudioBufferCache {
                                 let result = request.render().map_err(|error| error.to_string());
                                 self.cache_tempo_audio(request, result.clone());
                                 result
+                            } else if let Some(Ok(stale)) =
+                                self.tempo_audio.get(&clip.id).map(|entry| &entry.result)
+                            {
+                                // The stretch for the new tempo is still rendering (e.g. while
+                                // the tempo is dragged): keep playing the previous stretch
+                                // rather than dropping the clip to silence.
+                                Ok(Arc::clone(stale))
                             } else {
                                 continue;
                             };
@@ -519,6 +526,31 @@ mod tests {
         }
         writer.finalize().unwrap();
         wav_bytes
+    }
+
+    #[test]
+    fn tempo_following_clip_keeps_playing_while_its_new_stretch_renders() {
+        let path = std::env::temp_dir()
+            .join(format!("overdaw_follow_tempo_{}.wav", std::process::id()));
+        std::fs::write(&path, make_test_wav_bytes(8_000, 8_000)).unwrap();
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let clip = project
+            .add_audio_clip(track, "clip", path.to_string_lossy(), 0, 1_920)
+            .unwrap();
+        let tempo = project.tempo_map();
+        project
+            .audio_clip_mut(track, clip)
+            .unwrap()
+            .set_follow_tempo(true, &tempo);
+        project.transport.bpm += 10.0;
+        let mut cache = AudioBufferCache::default();
+        let (first, _) = cache.build_schedule(&project);
+        project.transport.bpm += 20.0;
+        let (during_drag, _) = cache.build_cached_schedule(&project);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(first.clips.len(), 1);
+        assert_eq!(during_drag.clips.len(), 1, "not silenced while re-stretching");
     }
 
     #[test]

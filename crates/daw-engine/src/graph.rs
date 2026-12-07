@@ -1551,16 +1551,8 @@ fn render_track_audio_clips(
                 continue;
             }
             let frac = (src_pos - (idx0 as f64)) as f32;
-            let idx1 = idx0 + 1;
-            let l0 = clip.buffer.left[idx0];
-            let r0 = clip.buffer.right[idx0];
-            let (l1, r1) = if idx1 < buf_frames {
-                (clip.buffer.left[idx1], clip.buffer.right[idx1])
-            } else {
-                (0.0, 0.0)
-            };
-            let interp_l = l0 + (l1 - l0) * frac;
-            let interp_r = r0 + (r1 - r0) * frac;
+            let interp_l = hermite_at(&clip.buffer.left, idx0, frac);
+            let interp_r = hermite_at(&clip.buffer.right, idx0, frac);
 
             // ~2 ms de-click envelope at clip boundaries and active loop edges.
             let mut env = 1.0_f32;
@@ -1624,9 +1616,38 @@ fn render_track_audio_clips(
     }
 }
 
+/// 4-point Catmull-Rom (cubic Hermite) interpolation of `samples` at `index + frac`,
+/// treating samples outside the buffer as silence. Much less aliasing than linear
+/// interpolation when a clip's sample rate differs from the engine's.
+#[inline]
+fn hermite_at(samples: &[f32], index: usize, frac: f32) -> f32 {
+    let at = |i: Option<usize>| i.and_then(|i| samples.get(i)).copied().unwrap_or(0.0);
+    let y1 = at(Some(index));
+    if frac == 0.0 {
+        return y1;
+    }
+    let y0 = at(index.checked_sub(1));
+    let y2 = at(index.checked_add(1));
+    let y3 = at(index.checked_add(2));
+    let c1 = 0.5 * (y2 - y0);
+    let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+    let c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
+    ((c3 * frac + c2) * frac + c1) * frac + y1
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hermite_interpolation_hits_samples_and_follows_a_line() {
+        let ramp = [0.0, 1.0, 2.0, 3.0, 4.0];
+        assert_eq!(hermite_at(&ramp, 2, 0.0), 2.0);
+        assert!((hermite_at(&ramp, 1, 0.5) - 1.5).abs() < 1e-6);
+        // Past the end counts as silence, so the last sample fades rather than reading out
+        // of bounds.
+        assert!(hermite_at(&ramp, 4, 0.5).is_finite());
+    }
     use assert_no_alloc::{AllocDisabler, assert_no_alloc, permit_alloc};
     use daw_core::{MasterDelayParams, TempoMap, TempoPoint, TimeSignature, tick_to_sample};
 

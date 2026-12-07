@@ -1516,6 +1516,15 @@ Double-click or press F2 to rename · right-click for track options"
                                         editor_focus,
                                         &mut clip_has_focus,
                                     );
+                                    // Off-screen clips stay registered (keyboard focus, screen
+                                    // readers) but are not painted.
+                                    if !cr.intersects(lp.clip_rect())
+                                        && !self.clip_renaming.as_ref().is_some_and(|r| {
+                                            (r.0, r.1) == (track_id, SelectedClip::Midi(clip.id))
+                                        })
+                                    {
+                                        continue;
+                                    }
                                     let fill = if track_muted {
                                         egui::Color32::from_rgb(66, 72, 82)
                                     } else {
@@ -1650,6 +1659,15 @@ Double-click or press F2 to rename · right-click for track options"
                                         editor_focus,
                                         &mut clip_has_focus,
                                     );
+                                    // Off-screen clips stay registered (keyboard focus, screen
+                                    // readers) but are not painted.
+                                    if !cr.intersects(lp.clip_rect())
+                                        && !self.clip_renaming.as_ref().is_some_and(|r| {
+                                            (r.0, r.1) == (track_id, SelectedClip::Audio(ac.id))
+                                        })
+                                    {
+                                        continue;
+                                    }
                                     let decoded = audio_cache.get_cached(Path::new(&ac.file_path));
                                     let missing = decoded.is_none();
 
@@ -2602,6 +2620,12 @@ Double-click or press F2 to rename · right-click for track options"
             );
         }
 
+        // Clip moves and trims only change the project on release. Holding them as a gesture
+        // takes the undo snapshot once at the start instead of cloning the project every
+        // frame of the drag.
+        if !release && matches!(self.drag, TimelineDrag::Moving { .. } | TimelineDrag::Trimming { .. }) {
+            out.gesture_active = true;
+        }
         if release {
             self.drag = TimelineDrag::None;
         }
