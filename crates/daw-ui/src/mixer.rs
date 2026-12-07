@@ -357,13 +357,13 @@ impl MixerView {
                                                     track
                                                         .clap_instrument
                                                         .as_ref()
-                                                        .map_or("Built-in Synth", crate::plugin_label)
+                                                        .map_or("Built-in Synth", crate::clap_ui::plugin_label)
                                                 };
                                                 let effect = match track.clap_effects.as_slice() {
                                                     [] => None,
-                                                    [only] => Some(crate::plugin_label(only).to_owned()),
+                                                    [only] => Some(crate::clap_ui::plugin_label(only).to_owned()),
                                                     [first, rest @ ..] => {
-                                                        Some(format!("{} +{}", crate::plugin_label(first), rest.len()))
+                                                        Some(format!("{} +{}", crate::clap_ui::plugin_label(first), rest.len()))
                                                     }
                                                 };
                                                 ui.add_space(2.0);
@@ -768,7 +768,7 @@ impl MixerView {
             );
 
             if let Some((track_id, armed)) = arm_request {
-                crate::set_track_armed(project, track_id, armed);
+                crate::recording::set_track_armed(project, track_id, armed);
             }
             if let Some((track_id, alt)) = mute_request {
                 out.commands.extend(crate::click_mute(project, track_id, alt));

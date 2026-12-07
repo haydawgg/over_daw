@@ -228,7 +228,7 @@ impl DawApp {
         self.gesture_in_progress = false;
         self.project_title_draft = None;
         self.project = project;
-        crate::normalize_armed_tracks(&mut self.project);
+        crate::recording::normalize_armed_tracks(&mut self.project);
         let _ = self.piano_roll.close_clip();
         self.timeline.reset_project_state();
         self.mixer = Default::default();
