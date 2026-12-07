@@ -2,6 +2,7 @@
 //! DSP effects, pure-Rust audio file decoding, CLAP plugin hosting, offline WAV
 //! exporter, live MIDI input, and CPAL audio output host.
 
+pub mod audio_edit;
 pub mod audio_file;
 pub mod audio_input;
 pub mod clap_host;
@@ -14,8 +15,9 @@ pub mod midi_in;
 pub mod sequencer;
 pub mod synth;
 
-pub use audio_input::{AudioInput, MonitorFeed, recording_to_decoded, write_recording_wav};
+pub use audio_edit::{AudioEdit, AudioEditError, process_audio_window};
 pub use audio_file::{AudioBufferCache, AudioDecodeError, decode_audio_bytes, decode_audio_file};
+pub use audio_input::{AudioInput, MonitorFeed, recording_to_decoded, write_recording_wav};
 pub use clap_host::{
     ClapAudioNode, ClapHostError, ClapParamInfo, ClapPluginRack, DiscoveredClapPlugin,
     OverDawClapHost, default_clap_search_paths, scan_clap_plugins,
