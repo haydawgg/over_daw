@@ -1615,7 +1615,16 @@ impl DawApp {
         self.status_bar.update_engine_load(&snap, dt_secs);
         self.transport
             .sync_from_telemetry(&snap, &mut self.project.transport);
+        let newly_capped = snap.latency_capped
+            && !self.latest_telemetry.is_some_and(|previous| previous.latency_capped);
         self.latest_telemetry = Some(snap);
+        if newly_capped {
+            self.set_status(
+                "A plug-in chain's latency is too long to compensate fully; that track plays early",
+                true,
+                self.last_ui_time,
+            );
+        }
     }
 
     /// Space / Play-Pause: ends an active recording (keeping the take), else toggles play.

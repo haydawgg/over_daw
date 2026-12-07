@@ -243,6 +243,22 @@ impl TrackMixer {
     /// `(longest instrument-track chain, longest return chain)` in samples. Output is
     /// delayed by their sum.
     fn latencies(&self) -> (usize, usize) {
+        let (tracks, returns) = self.uncapped_latencies();
+        // A chain longer than the compensation buffers is clamped: it plays slightly early
+        // instead of overrunning a buffer on the audio thread.
+        (
+            tracks.min(MAX_CHAIN_LATENCY),
+            returns.min(MAX_CHAIN_LATENCY),
+        )
+    }
+
+    /// Whether some plug-in chain is longer than the mixer can compensate for.
+    fn latency_capped(&self) -> bool {
+        let (tracks, returns) = self.uncapped_latencies();
+        tracks > MAX_CHAIN_LATENCY || returns > MAX_CHAIN_LATENCY
+    }
+
+    fn uncapped_latencies(&self) -> (usize, usize) {
         let mut tracks = 0;
         let mut returns = 0;
         for slot in self
@@ -257,12 +273,7 @@ impl TrackMixer {
                 tracks = tracks.max(instrument + effects);
             }
         }
-        // A chain longer than the compensation buffers is clamped: it plays slightly early
-        // instead of overrunning a buffer on the audio thread.
-        (
-            tracks.min(MAX_CHAIN_LATENCY),
-            returns.min(MAX_CHAIN_LATENCY),
-        )
+        (tracks, returns)
     }
 
     /// Total plug-in latency of the mix (see [`Self::latencies`]).
@@ -1097,8 +1108,10 @@ impl AudioEngine {
             &track_peaks,
             timing,
         );
-        self.telemetry
-            .publish_output_latency(u32::try_from(self.mixer.total_latency()).unwrap_or(u32::MAX));
+        self.telemetry.publish_output_latency(
+            u32::try_from(self.mixer.total_latency()).unwrap_or(u32::MAX),
+            self.mixer.latency_capped(),
+        );
     }
 
     fn drain_midi_events(&mut self) {
@@ -3073,6 +3086,7 @@ mod tests {
         }
         // 4 x 60 000 frames is past what the delay lines hold; it is clamped, not overrun.
         assert_eq!(engine.output_latency_frames(), MAX_CHAIN_LATENCY);
+        assert!(channels.telemetry.read_and_reset_peaks().latency_capped);
         drop(engine);
         drop(loaded);
     }
