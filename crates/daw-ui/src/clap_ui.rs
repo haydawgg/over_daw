@@ -1,14 +1,16 @@
 //! CLAP plug-in rack, discovery, and parameter editor.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::mpsc;
 use std::time::Duration;
 
 use daw_core::ClapPluginConfig;
-use daw_engine::clap_host::{ClapPluginRole, ClapTrackCommand};
+use daw_engine::DiscoveredClapPlugin;
+use daw_engine::clap_host::{ClapPluginRole, ClapTrackCommand, LoadedClapPlugin};
 use eframe::egui;
 
-use crate::{DawApp, plugin_worker, theme, timeline};
+use crate::{ClapSlot, DawApp, MountedClapRecord, plugin_worker, theme, timeline};
 
 /// A structural edit to a track's insert chain, applied after plug-in states are saved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,16 +20,56 @@ enum ChainEdit {
     MoveDown,
 }
 
+/// Everything the app tracks about hosted CLAP plug-ins: the scanned catalog, live
+/// instances and the track slots they are mounted in, and the open editor's state.
+pub(crate) struct ClapHosting {
+    pub(crate) discovered: Vec<DiscoveredClapPlugin>,
+    pub(crate) scan_rx: Option<mpsc::Receiver<Vec<DiscoveredClapPlugin>>>,
+    pub(crate) editor_slot: Option<(u64, ClapPluginRole)>,
+    pub(crate) param_filter: String,
+    /// A CLAP editor parameter slider is held; one drag is one undo step.
+    pub(crate) param_gesture: bool,
+    /// `(instance_id, fetched_at, params)` for the open CLAP editor. Listing parameters
+    /// crosses the plugin ABI and allocates per parameter, so it is refreshed a few times
+    /// a second instead of every frame.
+    pub(crate) param_cache: Option<(u64, f64, Vec<daw_engine::ClapParamInfo>)>,
+    pub(crate) instances: HashMap<u64, LoadedClapPlugin>,
+    pub(crate) mounted: HashMap<ClapSlot, MountedClapRecord>,
+    pub(crate) restarting: HashMap<u64, ClapSlot>,
+    pub(crate) inactive: Vec<(ClapSlot, LoadedClapPlugin)>,
+    pub(crate) error: Option<String>,
+    pub(crate) sync_pending: bool,
+}
+
+impl Default for ClapHosting {
+    fn default() -> Self {
+        Self {
+            discovered: daw_engine::clap_host::builtin_clap_plugins(),
+            scan_rx: None,
+            editor_slot: None,
+            param_filter: String::new(),
+            param_gesture: false,
+            param_cache: None,
+            instances: HashMap::new(),
+            mounted: HashMap::new(),
+            restarting: HashMap::new(),
+            inactive: Vec::new(),
+            error: None,
+            sync_pending: false,
+        }
+    }
+}
+
 impl DawApp {
     pub(super) fn poll_clap_scan(&mut self, ctx: &egui::Context, ui_time: f64) {
-        let Some(rx) = &self.clap_scan_rx else {
+        let Some(rx) = &self.clap.scan_rx else {
             return;
         };
         match rx.try_recv() {
             Ok(found) => {
                 let count = found.len();
-                self.discovered_claps = found;
-                self.clap_scan_rx = None;
+                self.clap.discovered = found;
+                self.clap.scan_rx = None;
                 self.set_status(
                     format!("Scanned CLAP plugins: found {count}"),
                     false,
@@ -38,7 +80,7 @@ impl DawApp {
                 ctx.request_repaint_after(Duration::from_millis(50));
             }
             Err(mpsc::TryRecvError::Disconnected) => {
-                self.clap_scan_rx = None;
+                self.clap.scan_rx = None;
             }
         }
     }
@@ -53,7 +95,7 @@ impl DawApp {
 
         ui.separator();
         let mut retry = false;
-        let scanning = self.clap_scan_rx.is_some();
+        let scanning = self.clap.scan_rx.is_some();
         ui.horizontal_wrapped(|ui| {
             ui.label(theme::heading("Plug-ins"));
             if scanning {
@@ -68,12 +110,12 @@ impl DawApp {
                 .clicked()
             {
                 let (tx, rx) = mpsc::channel();
-                self.clap_scan_rx = Some(rx);
+                self.clap.scan_rx = Some(rx);
                 std::thread::spawn(move || {
                     let _ = tx.send(plugin_worker::scan());
                 });
             }
-            if self.clap_error.is_some() && ui.add(theme::Button::new("Retry").small()).clicked() {
+            if self.clap.error.is_some() && ui.add(theme::Button::new("Retry").small()).clicked() {
                 retry = true;
             }
         });
@@ -179,7 +221,8 @@ impl DawApp {
                         replacement = Some(None);
                     }
                     let mut plugins = self
-                        .discovered_claps
+                        .clap
+                        .discovered
                         .iter()
                         .filter(|plugin| match role {
                             ClapPluginRole::Instrument => plugin.is_instrument,
@@ -222,13 +265,14 @@ impl DawApp {
                 changed = true;
             }
             if let Some(cfg) = slot {
-                let mounted = self.mounted_claps.contains_key(&(track_id, role));
+                let mounted = self.clap.mounted.contains_key(&(track_id, role));
                 let instance_id = self
-                    .mounted_claps
+                    .clap
+                    .mounted
                     .get(&(track_id, role))
                     .map(|record| record.instance_id);
                 let window = instance_id
-                    .and_then(|id| self.clap_instances.get_mut(&id))
+                    .and_then(|id| self.clap.instances.get_mut(&id))
                     .map(|loaded| (loaded.has_editor(), loaded.editor_open()));
                 ui.horizontal(|ui| {
                     use theme::{Button, Icon, OnStyle, palette};
@@ -337,16 +381,16 @@ impl DawApp {
             }
         }
         if let Some(slot) = open_editor {
-            self.clap_editor_slot = Some(slot);
+            self.clap.editor_slot = Some(slot);
         }
         if let Some((id, title)) = toggle_window
-            && let Some(loaded) = self.clap_instances.get_mut(&id)
+            && let Some(loaded) = self.clap.instances.get_mut(&id)
         {
             if loaded.editor_open() {
                 loaded.close_editor();
             } else if let Err(err) = loaded.open_editor(&title) {
                 let message = format!("{}: {err}", loaded.plugin_name);
-                self.clap_error = Some(message.clone());
+                self.clap.error = Some(message.clone());
                 self.set_status(message, true, ui_time);
             }
         }
@@ -357,14 +401,14 @@ impl DawApp {
             // Parameter lanes follow their plug-ins through the chain.
             self.sync_sequence_to_engine();
         }
-        if let Some(err) = &self.clap_error {
+        if let Some(err) = &self.clap.error {
             ui.colored_label(ui.visuals().error_fg_color, err);
         }
         changed
     }
 
     pub(super) fn draw_clap_editor_window(&mut self, ctx: &egui::Context, ui_time: f64) {
-        let Some((track_id, role)) = self.clap_editor_slot else {
+        let Some((track_id, role)) = self.clap.editor_slot else {
             return;
         };
         if self
@@ -372,11 +416,11 @@ impl DawApp {
             .track(track_id)
             .is_some_and(daw_core::Track::is_frozen)
         {
-            self.clap_editor_slot = None;
+            self.clap.editor_slot = None;
             return;
         }
-        let Some(rec) = self.mounted_claps.get(&(track_id, role)) else {
-            self.clap_editor_slot = None;
+        let Some(rec) = self.clap.mounted.get(&(track_id, role)) else {
+            self.clap.editor_slot = None;
             return;
         };
         let instance_id = rec.instance_id;
@@ -396,24 +440,27 @@ impl DawApp {
         };
         const PARAM_REFRESH_SECS: f64 = 0.25;
         let stale = self
-            .clap_param_cache
+            .clap
+            .param_cache
             .as_ref()
             .is_none_or(|(id, fetched, _)| {
                 // Mid-drag, a fresh read could return the value before the audio thread
                 // applied the edit and make the slider jump back.
                 *id != instance_id
-                    || (!self.clap_param_gesture && ui_time - fetched >= PARAM_REFRESH_SECS)
+                    || (!self.clap.param_gesture && ui_time - fetched >= PARAM_REFRESH_SECS)
             });
         if stale {
             let fresh = self
-                .clap_instances
+                .clap
+                .instances
                 .get_mut(&instance_id)
                 .map(|loaded| loaded.list_params())
                 .unwrap_or_default();
-            self.clap_param_cache = Some((instance_id, ui_time, fresh));
+            self.clap.param_cache = Some((instance_id, ui_time, fresh));
         }
         let (fetched_at, mut params) = self
-            .clap_param_cache
+            .clap
+            .param_cache
             .take()
             .map_or((ui_time, Vec::new()), |(_, fetched, params)| {
                 (fetched, params)
@@ -455,14 +502,14 @@ impl DawApp {
                     }
                     ui.separator();
                     ui.label("Filter:");
-                    ui.text_edit_singleline(&mut self.clap_param_filter);
+                    ui.text_edit_singleline(&mut self.clap.param_filter);
                 });
                 ui.separator();
 
                 if params.is_empty() {
                     ui.weak("This CLAP plugin exposes no editable parameters.");
                 } else {
-                    let needle = self.clap_param_filter.trim().to_ascii_lowercase();
+                    let needle = self.clap.param_filter.trim().to_ascii_lowercase();
                     egui::ScrollArea::vertical()
                         .id_salt("clap_param_editor_scroll")
                         .show(ui, |ui| {
@@ -547,9 +594,9 @@ impl DawApp {
             });
 
         if open {
-            self.clap_param_cache = Some((instance_id, fetched_at, params));
+            self.clap.param_cache = Some((instance_id, fetched_at, params));
         } else {
-            self.clap_editor_slot = None;
+            self.clap.editor_slot = None;
         }
         // This window draws after the frame's undo bookkeeping, so it records its own steps.
         if bypass_changed {
@@ -602,7 +649,7 @@ impl DawApp {
                 );
             }
         }
-        if (param_held || !edited_params.is_empty()) && !self.clap_param_gesture {
+        if (param_held || !edited_params.is_empty()) && !self.clap.param_gesture {
             // The project still holds the pre-edit state; refresh it from the plugin
             // first so undo returns to exactly what was heard.
             self.snapshot_clap_states_into_project();
@@ -621,7 +668,7 @@ impl DawApp {
             }
             self.is_dirty = true;
         }
-        self.clap_param_gesture = param_held;
+        self.clap.param_gesture = param_held;
     }
 }
 

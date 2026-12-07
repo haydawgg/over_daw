@@ -9,13 +9,16 @@
 mod app_settings;
 mod audio_settings;
 mod capture;
+mod clap_sync;
 mod clap_ui;
 mod clip_edit;
 mod clip_process;
 mod clipboard;
 mod command_palette;
 mod engine_commands;
+mod keyboard_input;
 mod media;
+mod midi_input;
 mod mixer;
 mod piano_roll;
 mod plugin_worker;
@@ -33,7 +36,6 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc;
 use std::time::Duration;
 
 use daw_core::{
@@ -41,18 +43,17 @@ use daw_core::{
     UndoHistory, monotonic_ns, tick_to_musical_position,
 };
 use daw_engine::{
-    AudioBufferCache, AudioHost, AudioHostInfo, DiscoveredClapPlugin, EngineChannels, HostId,
-    MAX_BLOCK_FRAMES, MidiInputHost, OutputDeviceInfo,
-    clap_host::{ClapPluginGarbage, ClapPluginRole, ClapTrackCommand, LoadedClapPlugin},
+    AudioBufferCache, AudioHost, AudioHostInfo, EngineChannels, HostId, OutputDeviceInfo,
+    clap_host::{ClapPluginGarbage, ClapPluginRole},
     list_available_hosts, list_midi_input_ports, list_output_devices,
 };
 use eframe::egui;
 use engine_commands::EngineCommands;
 use media::MediaLoader;
+use midi_input::MidiInput;
 use mixer::MixerView;
 use piano_roll::PianoRollView;
 use project_files::{FilePicker, FileWorkflow, ProjectAction, Recovery};
-use recording::RecordSession;
 use rtrb::Consumer;
 use status_bar::StatusBar;
 use timeline::{TimelineView, draw_waveform_peaks};
@@ -190,13 +191,7 @@ struct DawApp {
     selected_device: Option<String>,
     audio_error: Option<String>,
 
-    midi_host: Option<MidiInputHost>,
-    available_midi_ports: Vec<String>,
-    selected_midi_port: Option<String>,
-    midi_error: Option<String>,
-    last_midi_activity_count: u64,
-    last_midi_dropped_count: u64,
-    last_midi_activity_time: Option<f64>,
+    midi: MidiInput,
 
     transport: TransportBar,
     timeline: TimelineView,
@@ -220,42 +215,9 @@ struct DawApp {
     meter_peak_right: f32,
     retired_garbage_count: u64,
 
-    discovered_claps: Vec<DiscoveredClapPlugin>,
-    clap_scan_rx: Option<mpsc::Receiver<Vec<DiscoveredClapPlugin>>>,
-    clap_editor_slot: Option<(u64, ClapPluginRole)>,
-    clap_param_filter: String,
-    /// A CLAP editor parameter slider is held; one drag is one undo step.
-    clap_param_gesture: bool,
-    /// `(instance_id, fetched_at, params)` for the open CLAP editor. Listing parameters
-    /// crosses the plugin ABI and allocates per parameter, so it is refreshed a few times
-    /// a second instead of every frame.
-    clap_param_cache: Option<(u64, f64, Vec<daw_engine::ClapParamInfo>)>,
-    clap_instances: HashMap<u64, LoadedClapPlugin>,
-    mounted_claps: HashMap<(u64, ClapPluginRole), MountedClapRecord>,
-    clap_restarting: HashMap<u64, ClapSlot>,
-    clap_inactive: Vec<(ClapSlot, LoadedClapPlugin)>,
-    clap_error: Option<String>,
-    clap_sync_pending: bool,
+    clap: clap_ui::ClapHosting,
 
-    count_in_bars: u8,
-    record_audio: bool,
-    input_device: Option<String>,
-    record_offset_ms: f32,
-    /// The one open audio input, shared by recording, monitoring, and the settings test;
-    /// opened while any of them needs it (see `update_live_input`).
-    live_input: Option<daw_engine::AudioInput>,
-    /// Audio Settings' "Test Input" is on.
-    input_testing: bool,
-    /// Hear the input through the armed track (not saved: it can feed back on speakers).
-    monitor_audio: bool,
-    /// Track the engine was last told to monitor on (`u64::MAX` = resend).
-    monitor_sent_track: u64,
-    /// Smoothed input peak for the status-bar meter.
-    input_level: f32,
-    available_inputs: Vec<OutputDeviceInfo>,
-    /// Input devices were listed once (the list is fetched lazily; it can be slow).
-    inputs_listed: bool,
-    record_session: Option<RecordSession>,
+    recording: recording::RecordingState,
     metronome_enabled: bool,
     metronome_gain: f32,
     /// `ui_time` of the latest frame, for status messages raised outside `ui`.
@@ -279,8 +241,8 @@ impl Drop for DawApp {
         self.drain_clap_garbage();
         self.close_live_input();
         self.channels = None;
-        self.mounted_claps.clear();
-        self.clap_instances.clear();
+        self.clap.mounted.clear();
+        self.clap.instances.clear();
     }
 }
 
@@ -331,13 +293,7 @@ impl DawApp {
             available_devices,
             selected_device: None,
             audio_error: None,
-            midi_host: None,
-            available_midi_ports,
-            selected_midi_port: None,
-            midi_error: None,
-            last_midi_activity_count: 0,
-            last_midi_dropped_count: 0,
-            last_midi_activity_time: None,
+            midi: MidiInput::new(available_midi_ports),
             transport: TransportBar::default(),
             timeline: TimelineView::default(),
             piano_roll: PianoRollView::default(),
@@ -356,30 +312,8 @@ impl DawApp {
             master_clipped: false,
             meter_peak_right: 0.0,
             retired_garbage_count: 0,
-            discovered_claps: daw_engine::clap_host::builtin_clap_plugins(),
-            clap_scan_rx: None,
-            clap_editor_slot: None,
-            clap_param_filter: String::new(),
-            clap_param_gesture: false,
-            clap_param_cache: None,
-            clap_instances: HashMap::new(),
-            mounted_claps: HashMap::new(),
-            clap_restarting: HashMap::new(),
-            clap_inactive: Vec::new(),
-            clap_error: None,
-            clap_sync_pending: false,
-            count_in_bars: settings.count_in_bars,
-            record_audio: settings.record_audio,
-            input_device: settings.input_device.clone(),
-            record_offset_ms: settings.record_offset_ms,
-            live_input: None,
-            input_testing: false,
-            monitor_audio: false,
-            monitor_sent_track: 0,
-            input_level: 0.0,
-            available_inputs: Vec::new(),
-            inputs_listed: false,
-            record_session: None,
+            clap: clap_ui::ClapHosting::default(),
+            recording: recording::RecordingState::new(&settings),
             metronome_enabled: settings.metronome_enabled,
             metronome_gain: settings.metronome_gain,
             last_ui_time: 0.0,
@@ -495,10 +429,10 @@ impl DawApp {
                     self.current_project_path =
                         Some(std::path::PathBuf::from(dir).join("Capture.json"));
                 }
-                self.record_audio = true;
+                self.recording.record_audio = true;
                 // The live take also exercises monitoring (this scenario's input is usually silent).
-                self.monitor_audio = scenario == Scenario::Recording;
-                self.count_in_bars = 0;
+                self.recording.monitor_audio = scenario == Scenario::Recording;
+                self.recording.count_in_bars = 0;
                 self.start_recording(0.0);
             }
             Scenario::Tempo => {
@@ -617,7 +551,7 @@ impl DawApp {
         app_settings::AppSettings {
             metronome_enabled: self.metronome_enabled,
             metronome_gain: self.metronome_gain,
-            count_in_bars: self.count_in_bars,
+            count_in_bars: self.recording.count_in_bars,
             tips_dismissed: self.tips_dismissed,
             ui_zoom: self.ui_zoom,
             recent_projects: self.recent_projects.clone(),
@@ -625,9 +559,9 @@ impl DawApp {
             inspector_width: self.inspector_width,
             keyboard_open: self.show_keyboard_panel,
             mixer_tab: self.bottom_tab == BottomTab::Mixer,
-            record_audio: self.record_audio,
-            input_device: self.input_device.clone(),
-            record_offset_ms: self.record_offset_ms,
+            record_audio: self.recording.record_audio,
+            input_device: self.recording.input_device.clone(),
+            record_offset_ms: self.recording.offset_ms,
         }
     }
 
@@ -683,12 +617,12 @@ impl DawApp {
         // feed to the new engine) next frame if still needed.
         self.close_live_input();
         self.channels = None;
-        self.mounted_claps.clear();
-        self.clap_instances.clear();
-        self.clap_restarting.clear();
-        self.clap_inactive.clear();
-        self.clap_sync_pending = false;
-        self.clap_error = None;
+        self.clap.mounted.clear();
+        self.clap.instances.clear();
+        self.clap.restarting.clear();
+        self.clap.inactive.clear();
+        self.clap.sync_pending = false;
+        self.clap.error = None;
         self.audio_error = None;
         self.latest_telemetry = None;
         self.status_bar.reset_engine_load();
@@ -719,29 +653,7 @@ impl DawApp {
 
         armed_track_id.store(0, Ordering::Relaxed);
 
-        if let Some(midi_host) = &mut self.midi_host {
-            if let Err(err) = midi_host.replace_producer(midi_tx) {
-                self.midi_error = Some(err.to_string());
-            } else {
-                self.midi_error = None;
-            }
-        } else {
-            let mut midi_host = MidiInputHost::new(midi_tx);
-            if let Some(port_name) = self.selected_midi_port.clone() {
-                if let Err(err) = midi_host.connect(&port_name) {
-                    self.midi_error = Some(err.to_string());
-                } else {
-                    self.midi_error = None;
-                }
-            }
-            self.midi_host = Some(midi_host);
-        }
-
-        self.selected_midi_port = self
-            .midi_host
-            .as_ref()
-            .and_then(|host| host.connected_port_name())
-            .map(str::to_owned);
+        self.midi.attach(midi_tx);
         self.audio_host = Some(host);
         self.channels = Some(ActiveEngine {
             cmd_tx: EngineCommands::new(cmd_tx),
@@ -1103,154 +1015,6 @@ impl DawApp {
         jump
     }
 
-    fn drain_clap_garbage(&mut self) {
-        let mut retired = Vec::new();
-        if let Some(ch) = &mut self.channels {
-            while ch.monitor_garbage_rx.pop().is_ok() {}
-            while let Ok(ClapPluginGarbage::Node(node)) = ch.clap_garbage_rx.pop() {
-                retired.push(node);
-            }
-        }
-        for node in retired {
-            self.retired_garbage_count += 1;
-            let id = node.instance_id();
-            let restarting = self.clap_restarting.remove(&id);
-            if let Some(mut instance) = self.clap_instances.remove(&id) {
-                instance.deactivate_node(node);
-                if let Some(slot) = restarting
-                    && self
-                        .mounted_claps
-                        .get(&slot)
-                        .is_some_and(|record| record.instance_id == id)
-                {
-                    self.clap_inactive.push((slot, instance));
-                    continue;
-                }
-            }
-            self.mounted_claps.retain(|_, rec| rec.instance_id != id);
-        }
-    }
-
-    fn service_clap_instances(&mut self) {
-        let (Some(host), Some(ch)) = (&self.audio_host, &mut self.channels) else {
-            return;
-        };
-        let mut state_dirty = false;
-        for loaded in self.clap_instances.values_mut() {
-            loaded.poll_main_thread();
-            loaded.poll_editor();
-            if loaded.take_params_rescan() {
-                self.clap_param_cache = None;
-            }
-            state_dirty |= loaded.take_state_dirty();
-        }
-        for (&(track_id, role), rec) in &self.mounted_claps {
-            if ch.clap_cmd_tx.slots() == 0 {
-                break;
-            }
-            if !self.clap_restarting.contains_key(&rec.instance_id)
-                && self
-                    .clap_instances
-                    .get(&rec.instance_id)
-                    .is_some_and(|loaded| loaded.take_restart_requested())
-            {
-                ch.clap_cmd_tx
-                    .push(ClapTrackCommand::SetNode {
-                        track_id,
-                        role,
-                        node: None,
-                    })
-                    .expect("reserved a command slot for the restart");
-                self.clap_restarting
-                    .insert(rec.instance_id, (track_id, role));
-            }
-        }
-
-        let mut remaining = Vec::new();
-        for (slot, mut loaded) in std::mem::take(&mut self.clap_inactive) {
-            let Some(record) = self.mounted_claps.get_mut(&slot) else {
-                continue;
-            };
-            if record.instance_id != loaded.instance_id() {
-                continue;
-            }
-            if ch.clap_cmd_tx.slots() == 0 {
-                remaining.push((slot, loaded));
-                continue;
-            }
-            match loaded.reactivate(host.sample_rate, MAX_BLOCK_FRAMES) {
-                Ok(mut node) => {
-                    node.set_bypassed(record.config.bypassed);
-                    let id = loaded.instance_id();
-                    ch.clap_cmd_tx
-                        .push(ClapTrackCommand::SetNode {
-                            track_id: slot.0,
-                            role: slot.1,
-                            node: Some(node),
-                        })
-                        .expect("reserved a command slot for the reactivated plug-in");
-                    record.instance_id = id;
-                    self.clap_instances.insert(id, loaded);
-                }
-                Err(err) => {
-                    self.clap_error =
-                        Some(format!("Could not restart {}: {err}", loaded.plugin_name));
-                    self.mounted_claps.remove(&slot);
-                }
-            }
-        }
-        self.clap_inactive = remaining;
-        if state_dirty {
-            self.snapshot_clap_states_into_project();
-            self.update_dirty_state();
-        }
-    }
-
-    fn snapshot_clap_states_into_project(&mut self) {
-        // Read every slot first and write back only the blobs that changed, so tracks
-        // still shared with undo snapshots are not copied for nothing.
-        let mut changes = Vec::new();
-        for (track_index, track) in self.project.tracks.iter().enumerate() {
-            if track.is_frozen() {
-                continue;
-            }
-            let effects = track
-                .clap_effects
-                .iter()
-                .enumerate()
-                .map(|(index, cfg)| (ClapPluginRole::Effect(index as u8), cfg));
-            for (role, cfg) in track
-                .clap_instrument
-                .as_ref()
-                .map(|cfg| (ClapPluginRole::Instrument, cfg))
-                .into_iter()
-                .chain(effects)
-            {
-                if let Some(rec) = self.mounted_claps.get_mut(&(track.id, role))
-                    && rec.config.bundle_path == cfg.bundle_path
-                    && rec.config.plugin_id == cfg.plugin_id
-                    && rec.config.state_blob == cfg.state_blob
-                    && let Some(loaded) = self.clap_instances.get_mut(&rec.instance_id)
-                    && let Ok(blob) = loaded.save_state()
-                    && cfg.state_blob.as_ref() != blob.as_slice()
-                {
-                    rec.config.state_blob = blob.into();
-                    changes.push((track_index, role, rec.config.state_blob.clone()));
-                }
-            }
-        }
-        for (track_index, role, blob) in changes {
-            let track = &mut self.project.tracks[track_index];
-            let cfg = match role {
-                ClapPluginRole::Instrument => track.clap_instrument.as_mut(),
-                ClapPluginRole::Effect(index) => track.clap_effects.get_mut(usize::from(index)),
-            };
-            if let Some(cfg) = cfg {
-                cfg.state_blob = blob;
-            }
-        }
-    }
-
     /// A slim, dismissible strip of tips for new users.
     fn draw_tip_strip(&mut self, ui: &mut egui::Ui) {
         if self.tips_dismissed {
@@ -1454,147 +1218,6 @@ impl DawApp {
         }
     }
 
-    fn sync_clap_plugins_to_engine(&mut self, ui_time: Option<f64>) {
-        self.drain_clap_garbage();
-        self.clap_sync_pending = false;
-        let (Some(host), Some(ch)) = (&self.audio_host, &mut self.channels) else {
-            return;
-        };
-
-        let mut desired = HashMap::new();
-        for track in self
-            .project
-            .tracks
-            .iter()
-            .filter(|track| !track.is_frozen())
-        {
-            if let Some(cfg) = &track.clap_instrument {
-                desired.insert((track.id, ClapPluginRole::Instrument), cfg);
-            }
-            for (index, cfg) in track
-                .clap_effects
-                .iter()
-                .take(daw_core::MAX_TRACK_EFFECTS)
-                .enumerate()
-            {
-                desired.insert((track.id, ClapPluginRole::Effect(index as u8)), cfg);
-            }
-        }
-
-        // Allow one command per existing and desired slot. The audio thread only frees slots.
-        if ch.clap_cmd_tx.slots() < self.mounted_claps.len() + desired.len() {
-            self.clap_sync_pending = true;
-            return;
-        }
-        let mut send = |cmd| {
-            ch.clap_cmd_tx
-                .push(cmd)
-                .expect("reserved space for CLAP sync")
-        };
-
-        self.mounted_claps.retain(|&(track_id, role), _| {
-            if desired.contains_key(&(track_id, role)) {
-                return true;
-            }
-            send(ClapTrackCommand::SetNode {
-                track_id,
-                role,
-                node: None,
-            });
-            false
-        });
-
-        let mut first_err: Option<String> = None;
-        let mut state_loaded = false;
-        for ((track_id, role), cfg) in desired {
-            let key = (track_id, role);
-            if let Some(rec) = self.mounted_claps.get_mut(&key)
-                && rec.config.bundle_path == cfg.bundle_path
-                && rec.config.plugin_id == cfg.plugin_id
-                && (rec.config.state_blob == cfg.state_blob || {
-                    let target = if cfg.state_blob.is_empty() {
-                        rec.initial_state.clone()
-                    } else {
-                        Some(cfg.state_blob.clone())
-                    };
-                    let loaded = target.is_some_and(|blob| {
-                        self.clap_instances
-                            .get_mut(&rec.instance_id)
-                            .is_some_and(|instance| instance.load_state(&blob).is_ok())
-                    });
-                    // Parameter values changed under the editor; re-read them.
-                    state_loaded |= loaded;
-                    loaded
-                })
-            {
-                rec.config.state_blob = cfg.state_blob.clone();
-                if rec.config.bypassed != cfg.bypassed {
-                    send(ClapTrackCommand::SetBypassed {
-                        track_id,
-                        role,
-                        bypassed: cfg.bypassed,
-                    });
-                    rec.config.bypassed = cfg.bypassed;
-                }
-                continue;
-            }
-
-            let state_opt = (!cfg.state_blob.is_empty()).then_some(cfg.state_blob.as_ref());
-            match LoadedClapPlugin::load_from_path(
-                Path::new(&cfg.bundle_path),
-                &cfg.plugin_id,
-                &cfg.plugin_name,
-                role,
-                host.sample_rate,
-                MAX_BLOCK_FRAMES,
-                state_opt,
-            ) {
-                Ok((mut loaded, mut node)) => {
-                    node.set_bypassed(cfg.bypassed);
-                    let instance_id = loaded.instance_id();
-                    let initial_state = loaded.save_state().ok().map(Into::into);
-                    send(ClapTrackCommand::SetNode {
-                        track_id,
-                        role,
-                        node: Some(node),
-                    });
-                    self.clap_instances.insert(instance_id, loaded);
-                    self.mounted_claps.insert(
-                        key,
-                        MountedClapRecord {
-                            instance_id,
-                            config: cfg.clone(),
-                            initial_state,
-                        },
-                    );
-                }
-                Err(err) => {
-                    first_err
-                        .get_or_insert_with(|| format!("Could not load {}: {err}", cfg.plugin_id));
-                    if self.mounted_claps.remove(&key).is_some() {
-                        send(ClapTrackCommand::SetNode {
-                            track_id,
-                            role,
-                            node: None,
-                        });
-                    }
-                }
-            }
-        }
-
-        if state_loaded {
-            self.clap_param_cache = None;
-        }
-        if let Some(err) = first_err {
-            self.clap_error = Some(err.clone());
-            if let Some(t) = ui_time {
-                self.set_status(err, true, t);
-            }
-        } else {
-            self.clap_error = None;
-        }
-    }
-
     fn drain_engine_queues(&mut self, dt_secs: f32) {
         self.drain_clap_garbage();
         self.service_clap_instances();
@@ -1643,7 +1266,7 @@ impl DawApp {
 
     /// Space / Play-Pause: ends an active recording (keeping the take), else toggles play.
     pub(crate) fn toggle_play_or_finish_recording(&mut self, ui_time: f64) {
-        if self.record_session.is_some() {
+        if self.recording.session.is_some() {
             let before = self.project.clone();
             if self.finish_recording(ui_time, true) {
                 self.history.record_snapshot(&before);
@@ -1655,290 +1278,6 @@ impl DawApp {
                 .toggle_play(&mut self.project.transport, cmd_tx);
         }
     }
-
-    fn handle_keyboard_input(&mut self, ctx: &egui::Context, ui_time: f64) {
-        if !editor_shortcuts_allowed(ctx)
-            || ctx.text_edit_focused()
-            || self.files.blocks_editor_keys()
-            || self.show_audio_settings
-        {
-            self.release_all_live_inputs();
-            return;
-        }
-
-        // Without a target (e.g. the selected track is frozen) keys play no notes, but the
-        // global shortcuts below still work.
-        let target = self.live_input_target();
-
-        let mut pending_cmds: Vec<Command> = Vec::new();
-        let mut recorded_on: Vec<(u8, u8)> = Vec::new();
-        let mut recorded_off: Vec<u8> = Vec::new();
-        let mut toggle_play = false;
-        let mut panic_all = false;
-        let mut undo_requested = false;
-        let mut redo_requested = false;
-        let mut save_requested = false;
-        let mut octave_delta: i8 = 0;
-        // Not mid-drag: the drag's undo step must not be split around the new track.
-        if self.bottom_tab == BottomTab::Mixer
-            && !self.gesture_in_progress
-            && self.project.tracks.len() < daw_core::MAX_TRACKS
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::T))
-        {
-            self.history.record_snapshot(&self.project);
-            let (id, cmd) = append_track(&mut self.project);
-            self.send_command(cmd);
-            self.selected_track_id = Some(id);
-            self.selected_clip = None;
-            self.update_dirty_state();
-        }
-
-        ctx.input_mut(|input| {
-            // Check Ctrl/Cmd chords FIRST so Z/Y/S shortcuts never trigger QWERTY piano or octave shifts.
-            if input.consume_key(
-                egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
-                egui::Key::Z,
-            ) || input.consume_key(egui::Modifiers::COMMAND, egui::Key::Y)
-            {
-                redo_requested = true;
-            } else if input.consume_key(egui::Modifiers::COMMAND, egui::Key::Z) {
-                undo_requested = true;
-            } else if input.consume_key(egui::Modifiers::COMMAND, egui::Key::S) {
-                save_requested = true;
-            }
-
-            let no_cmd_mod = !input.modifiers.command
-                && !input.modifiers.ctrl
-                && !input.modifiers.alt
-                && !input.modifiers.mac_cmd;
-
-            if no_cmd_mod && input.consume_key(egui::Modifiers::NONE, egui::Key::Space) {
-                toggle_play = true;
-            }
-            if input.key_pressed(egui::Key::Escape) {
-                panic_all = true;
-            }
-            if self.computer_keyboard_enabled && no_cmd_mod {
-                if input.key_pressed(egui::Key::Z) {
-                    octave_delta -= 1;
-                }
-                if input.key_pressed(egui::Key::X) {
-                    octave_delta += 1;
-                }
-            }
-
-            for &(key, semitone_offset) in QWERTY_PIANO_KEYS {
-                if let Some((active_tid, monitor_input)) = target
-                    && self.computer_keyboard_enabled
-                    && no_cmd_mod
-                    && input.key_pressed(key)
-                    && !self.qwerty_held.contains_key(&key)
-                {
-                    let pitch = ((i16::from(self.base_octave) + 1) * 12
-                        + i16::from(semitone_offset))
-                    .clamp(0, 127) as u8;
-                    self.qwerty_held.insert(key, (active_tid, pitch));
-                    recorded_on.push((pitch, 105));
-                    if monitor_input {
-                        pending_cmds.push(Command::NoteOn {
-                            track_id: active_tid,
-                            pitch,
-                            velocity: 105,
-                        });
-                    }
-                }
-                if input.key_released(key)
-                    && let Some((tid, pitch)) = self.qwerty_held.remove(&key)
-                {
-                    recorded_off.push(pitch);
-                    pending_cmds.push(Command::NoteOff {
-                        track_id: tid,
-                        pitch,
-                    });
-                }
-            }
-        });
-
-        let now_ns = monotonic_ns();
-        for (pitch, vel) in recorded_on {
-            self.record_note_on(pitch, vel, now_ns);
-        }
-        for pitch in recorded_off {
-            self.record_note_off(pitch, now_ns);
-        }
-        if octave_delta != 0 {
-            self.base_octave = (self.base_octave + octave_delta).clamp(1, 7);
-        }
-        if toggle_play {
-            self.toggle_play_or_finish_recording(ui_time);
-        }
-        if panic_all {
-            self.panic_all_notes();
-        } else {
-            for cmd in pending_cmds {
-                self.send_command(cmd);
-            }
-        }
-        if undo_requested {
-            self.perform_undo(ui_time);
-        } else if redo_requested {
-            self.perform_redo(ui_time);
-        }
-        if save_requested {
-            self.save_project_or_pick(false, ui_time);
-        }
-    }
-
-    fn draw_piano_keyboard(&mut self, ui: &mut egui::Ui) {
-        let Some((active_tid, monitor_input)) = self.live_input_target() else {
-            return;
-        };
-        // Same octave the QWERTY keys play; 25 keys from C8 still end below MIDI 127.
-        let start_midi = ((i16::from(self.base_octave) + 1) * 12).clamp(0, 127 - 24) as u8;
-        let num_semitones = 25_u8;
-        let end_midi = start_midi + num_semitones - 1;
-
-        let white_notes: Vec<u8> = (start_midi..=end_midi)
-            .filter(|&n| !is_black_key(n))
-            .collect();
-        let black_notes: Vec<u8> = (start_midi..=end_midi)
-            .filter(|&n| is_black_key(n))
-            .collect();
-
-        let available = ui.available_size();
-        let kb_size = egui::vec2(available.x.max(240.0), available.y.clamp(48.0, 138.0));
-        let (rect, response) = ui.allocate_exact_size(kb_size, egui::Sense::click_and_drag());
-        response
-            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Group, true, "Piano keyboard"));
-        let painter = ui.painter_at(rect);
-
-        let white_w = rect.width() / (white_notes.len() as f32);
-        let black_w = white_w * 0.62;
-        let black_h = rect.height() * 0.62;
-
-        let mut white_rects = Vec::with_capacity(white_notes.len());
-        for (i, &midi) in white_notes.iter().enumerate() {
-            let x0 = rect.left() + (i as f32) * white_w;
-            let key_rect = egui::Rect::from_min_max(
-                egui::pos2(x0, rect.top()),
-                egui::pos2(x0 + white_w - 1.0, rect.bottom()),
-            );
-            white_rects.push((midi, key_rect));
-        }
-
-        let mut black_rects = Vec::with_capacity(black_notes.len());
-        for &midi in &black_notes {
-            let prev_white_idx = white_notes.iter().position(|&w| w == midi - 1).unwrap_or(0);
-            let center_x = rect.left() + ((prev_white_idx + 1) as f32) * white_w;
-            let key_rect = egui::Rect::from_min_max(
-                egui::pos2(center_x - black_w * 0.5, rect.top()),
-                egui::pos2(center_x + black_w * 0.5, rect.top() + black_h),
-            );
-            black_rects.push((midi, key_rect));
-        }
-
-        let pointer_down = response.is_pointer_button_down_on()
-            || (response.dragged() && ui.input(|i| i.pointer.primary_down()));
-        let hovered_pitch = if pointer_down {
-            ui.input(|i| i.pointer.interact_pos()).and_then(|pos| {
-                black_rects
-                    .iter()
-                    .find(|(_, r)| r.contains(pos))
-                    .or_else(|| white_rects.iter().find(|(_, r)| r.contains(pos)))
-                    .map(|(midi, _)| *midi)
-            })
-        } else {
-            None
-        };
-
-        let next_note = hovered_pitch.map(|p| (active_tid, p));
-        if next_note != self.mouse_held_note {
-            if let Some((old_tid, old_pitch)) = self.mouse_held_note {
-                self.record_note_off(old_pitch, monotonic_ns());
-                self.send_command(Command::NoteOff {
-                    track_id: old_tid,
-                    pitch: old_pitch,
-                });
-            }
-            if let Some((new_tid, new_pitch)) = next_note {
-                self.record_note_on(new_pitch, 108, monotonic_ns());
-                if monitor_input {
-                    self.send_command(Command::NoteOn {
-                        track_id: new_tid,
-                        pitch: new_pitch,
-                        velocity: 108,
-                    });
-                }
-            }
-            self.mouse_held_note = next_note;
-        }
-
-        let is_pitch_active = |midi: u8| -> bool {
-            self.mouse_held_note.is_some_and(|(_, p)| p == midi)
-                || self.qwerty_held.values().any(|&(_, p)| p == midi)
-        };
-
-        for &(midi, key_rect) in &white_rects {
-            let active = is_pitch_active(midi);
-            let fill = if active {
-                egui::Color32::from_rgb(104, 212, 255)
-            } else {
-                egui::Color32::from_rgb(238, 241, 246)
-            };
-            painter.rect_filled(key_rect, 3.0, fill);
-            painter.rect_stroke(
-                key_rect,
-                3.0,
-                egui::Stroke::new(1.0, egui::Color32::from_rgb(70, 78, 92)),
-                egui::StrokeKind::Inside,
-            );
-
-            if midi % 12 == 0 {
-                let oct = (midi / 12) as i8 - 1;
-                painter.text(
-                    egui::pos2(key_rect.center().x, key_rect.bottom() - 10.0),
-                    egui::Align2::CENTER_CENTER,
-                    format!("C{oct}"),
-                    egui::FontId::proportional(11.0),
-                    egui::Color32::from_rgb(48, 56, 68),
-                );
-            }
-            if let Some(hint) = qwerty_hint_for_offset(midi.saturating_sub(start_midi)) {
-                painter.text(
-                    egui::pos2(key_rect.center().x, key_rect.bottom() - 25.0),
-                    egui::Align2::CENTER_CENTER,
-                    hint,
-                    egui::FontId::monospace(11.0),
-                    egui::Color32::from_rgb(110, 120, 136),
-                );
-            }
-        }
-
-        for &(midi, key_rect) in &black_rects {
-            let active = is_pitch_active(midi);
-            let fill = if active {
-                egui::Color32::from_rgb(66, 178, 238)
-            } else {
-                egui::Color32::from_rgb(28, 32, 40)
-            };
-            painter.rect_filled(key_rect, 3.0, fill);
-            painter.rect_stroke(
-                key_rect,
-                3.0,
-                egui::Stroke::new(1.0, egui::Color32::from_rgb(12, 15, 20)),
-                egui::StrokeKind::Inside,
-            );
-            if let Some(hint) = qwerty_hint_for_offset(midi.saturating_sub(start_midi)) {
-                painter.text(
-                    egui::pos2(key_rect.center().x, key_rect.bottom() - 12.0),
-                    egui::Align2::CENTER_CENTER,
-                    hint,
-                    egui::FontId::monospace(11.0),
-                    egui::Color32::from_rgb(200, 210, 224),
-                );
-            }
-        }
-    }
 }
 
 impl eframe::App for DawApp {
@@ -1947,7 +1286,7 @@ impl eframe::App for DawApp {
         let ui_time = ctx.input(|i| i.time);
         self.last_ui_time = ui_time;
         self.drain_engine_queues(dt);
-        if self.clap_sync_pending {
+        if self.clap.sync_pending {
             self.sync_clap_plugins_to_engine(None);
         }
         self.poll_file_jobs(ctx, ui_time);
@@ -1961,18 +1300,8 @@ impl eframe::App for DawApp {
         self.poll_clap_scan(ctx, ui_time);
         self.poll_recording(ctx, ui_time);
 
-        if let Some(midi_host) = &self.midi_host {
-            let count = midi_host.activity_count();
-            if count != self.last_midi_activity_count {
-                self.last_midi_activity_count = count;
-                self.last_midi_activity_time = Some(ui_time);
-            }
-            let dropped = midi_host.dropped_count();
-            let increased = dropped > self.last_midi_dropped_count;
-            self.last_midi_dropped_count = dropped;
-            if increased {
-                self.set_status("MIDI input overflowed; some notes were lost", true, ui_time);
-            }
+        if self.midi.poll_activity(ui_time) {
+            self.set_status("MIDI input overflowed; some notes were lost", true, ui_time);
         }
         self.status_bar.expire_info(ui_time);
         self.ui_zoom = ctx.zoom_factor();
@@ -1999,7 +1328,8 @@ impl eframe::App for DawApp {
         let active_voices = self.latest_telemetry.map_or(0, |t| t.active_voices);
         let export_running = self.files.export.is_running() || self.media_loader.is_loading();
         let midi_recent = self
-            .last_midi_activity_time
+            .midi
+            .last_activity_time
             .is_some_and(|t| (ui_time - t) < 0.25);
         if self.project.transport.playing
             || active_voices > 0
@@ -2389,7 +1719,7 @@ impl eframe::App for DawApp {
                 ui.add_space(5.0);
                 let recording = self.is_recording();
                 let count_in_beats_left = self.count_in_beats_left(ui_time);
-                let count_in_before = self.count_in_bars;
+                let count_in_before = self.recording.count_in_bars;
                 let count_in_flash = self.count_in_flash(ui_time);
                 let cmd_tx = self.channels.as_mut().map(|c| &mut c.cmd_tx);
                 self.transport.marker_ticks.clear();
@@ -2407,9 +1737,9 @@ impl eframe::App for DawApp {
                     TransportRecordUi {
                         recording,
                         count_in_beats_left,
-                        count_in_bars: &mut self.count_in_bars,
-                        record_audio: &mut self.record_audio,
-                        monitor_audio: &mut self.monitor_audio,
+                        count_in_bars: &mut self.recording.count_in_bars,
+                        record_audio: &mut self.recording.record_audio,
+                        monitor_audio: &mut self.recording.monitor_audio,
                         metronome_enabled: &mut self.metronome_enabled,
                         metronome_gain: &mut self.metronome_gain,
                         count_in_flash,
@@ -2433,11 +1763,13 @@ impl eframe::App for DawApp {
                 if transport_out.metronome_changed {
                     self.send_metronome_params();
                 }
-                if transport_out.metronome_changed || count_in_before != self.count_in_bars {
+                if transport_out.metronome_changed
+                    || count_in_before != self.recording.count_in_bars
+                {
                     self.save_settings();
                 }
                 if transport_out.record_toggled {
-                    if self.record_session.is_some() {
+                    if self.recording.session.is_some() {
                         if self.finish_recording(ui_time, true) {
                             frame_discrete_edited = true;
                         }
@@ -2446,7 +1778,7 @@ impl eframe::App for DawApp {
                     }
                 }
                 if transport_out.stopped {
-                    if self.record_session.is_some() && self.finish_recording(ui_time, true) {
+                    if self.recording.session.is_some() && self.finish_recording(ui_time, true) {
                         frame_discrete_edited = true;
                     }
                     self.transport.stop_and_rewind(
@@ -2668,7 +2000,7 @@ impl eframe::App for DawApp {
                 frame_discrete_edited = true;
             }
             if let Some(del_tid) = deleted_track_id
-                && self.record_session.as_ref().is_some_and(|session| session.track_id == del_tid)
+                && self.recording.session.as_ref().is_some_and(|session| session.track_id == del_tid)
             {
                 self.set_status("Finish recording before deleting this track", true, ui_time);
             } else if let Some(del_tid) = deleted_track_id
@@ -2708,7 +2040,7 @@ impl eframe::App for DawApp {
             }
 
             // Seeking mid-take would misplace the recording against the timeline.
-            if let Some(tick) = timeline_seek.filter(|_| self.record_session.is_none()) {
+            if let Some(tick) = timeline_seek.filter(|_| self.recording.session.is_none()) {
                 let cmd_tx = self.channels.as_mut().map(|c| &mut c.cmd_tx);
                 self.transport
                     .issue_seek_tick(tick, &mut self.project.transport, cmd_tx);
@@ -2950,7 +2282,7 @@ impl eframe::App for DawApp {
                         if p_out.open_shortcuts {
                             self.show_shortcuts = true;
                         }
-                        if let Some(tick) = p_out.seek_tick.filter(|_| self.record_session.is_none()) {
+                        if let Some(tick) = p_out.seek_tick.filter(|_| self.recording.session.is_none()) {
                             let cmd_tx = self.channels.as_mut().map(|c| &mut c.cmd_tx);
                             self.transport
                                 .issue_seek_tick(tick, &mut self.project.transport, cmd_tx);
@@ -3369,10 +2701,6 @@ fn project_total_bars(project: &Project) -> u32 {
     (max_tick.div_ceil(bar_ticks) as u32).max(4)
 }
 
-const fn is_black_key(midi: u8) -> bool {
-    matches!(midi % 12, 1 | 3 | 6 | 8 | 10)
-}
-
 /// First-run tips, shown one at a time above the editors.
 const TIPS: &[&str] = &[
     "Double-click an empty lane to add a MIDI clip, or drop audio files onto a track.",
@@ -3385,49 +2713,6 @@ const TIPS: &[&str] = &[
     "Click the position readout to switch between bars and minutes:seconds.",
     "Press Ctrl+K to search every command by name.",
 ];
-
-const QWERTY_PIANO_KEYS: &[(egui::Key, u8)] = &[
-    (egui::Key::A, 0),
-    (egui::Key::W, 1),
-    (egui::Key::S, 2),
-    (egui::Key::E, 3),
-    (egui::Key::D, 4),
-    (egui::Key::F, 5),
-    (egui::Key::T, 6),
-    (egui::Key::G, 7),
-    (egui::Key::Y, 8),
-    (egui::Key::H, 9),
-    (egui::Key::U, 10),
-    (egui::Key::J, 11),
-    (egui::Key::K, 12),
-    (egui::Key::O, 13),
-    (egui::Key::L, 14),
-    (egui::Key::P, 15),
-    (egui::Key::Semicolon, 16),
-];
-
-const fn qwerty_hint_for_offset(offset: u8) -> Option<&'static str> {
-    match offset {
-        0 => Some("A"),
-        1 => Some("W"),
-        2 => Some("S"),
-        3 => Some("E"),
-        4 => Some("D"),
-        5 => Some("F"),
-        6 => Some("T"),
-        7 => Some("G"),
-        8 => Some("Y"),
-        9 => Some("H"),
-        10 => Some("U"),
-        11 => Some("J"),
-        12 => Some("K"),
-        13 => Some("O"),
-        14 => Some("L"),
-        15 => Some("P"),
-        16 => Some(";"),
-        _ => None,
-    }
-}
 
 /// Draggable divider between the arrangement and the clip editor. Returns `Some(Some(h))`
 /// after a drag and `Some(None)` after a double-click (back to fit-to-tracks).

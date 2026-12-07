@@ -131,7 +131,7 @@ impl DawApp {
                 );
             }
             "Record MIDI" => {
-                if self.record_session.is_some() {
+                if self.recording.session.is_some() {
                     let before = self.project.clone();
                     if self.finish_recording(time, true) {
                         self.history.record_snapshot(&before);
@@ -212,7 +212,7 @@ impl DawApp {
             }
             "Open instrument parameters" | "Open effect parameters" => {
                 if let Some(id) = track {
-                    self.clap_editor_slot = Some((
+                    self.clap.editor_slot = Some((
                         id,
                         if action == "Open instrument parameters" {
                             ClapPluginRole::Instrument

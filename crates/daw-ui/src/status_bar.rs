@@ -180,9 +180,9 @@ impl DawApp {
                                 self.status_bar.overrun_baseline = self.status_bar.seen_overruns;
                             }
                         }
-                        if self.live_input.is_some() {
+                        if self.recording.live_input.is_some() {
                             ui.add_space(10.0);
-                            input_meter(ui, self.input_level);
+                            input_meter(ui, self.recording.input_level);
                         }
                         if let Some(summary) = self.selection_summary() {
                             ui.add_space(14.0);

@@ -63,10 +63,10 @@ impl DawApp {
                     if ui.add(crate::theme::Button::new("Refresh").small().tooltip("Look for new audio and MIDI devices")).clicked() {
                         self.available_hosts = list_available_hosts();
                         self.available_devices = list_output_devices(self.selected_host_id).unwrap_or_default();
-                        self.available_inputs = list_input_devices(self.selected_host_id).unwrap_or_default();
+                        self.recording.available_inputs = list_input_devices(self.selected_host_id).unwrap_or_default();
                         match list_midi_input_ports() {
-                            Ok(ports) => { self.available_midi_ports = ports; self.midi_error = None; }
-                            Err(err) => self.midi_error = Some(err.to_string()),
+                            Ok(ports) => { self.midi.available_ports = ports; self.midi.error = None; }
+                            Err(err) => self.midi.error = Some(err.to_string()),
                         }
                     }
                     if ui.add(crate::theme::Button::new("Reconnect").small().tooltip("Restart the audio output")).clicked() {
@@ -86,12 +86,12 @@ impl DawApp {
 
                 ui.separator();
                 ui.label(crate::theme::heading("Audio input"));
-                if !self.inputs_listed {
+                if !self.recording.inputs_listed {
                     let host_id = self.audio_host.as_ref().map(|host| host.host_id).or(self.selected_host_id);
-                    self.available_inputs = list_input_devices(host_id).unwrap_or_default();
-                    self.inputs_listed = true;
+                    self.recording.available_inputs = list_input_devices(host_id).unwrap_or_default();
+                    self.recording.inputs_listed = true;
                 }
-                let mut picked_input = self.input_device.clone();
+                let mut picked_input = self.recording.input_device.clone();
                 // Switching devices mid-take would splice two streams into one file.
                 let recording_audio = self.is_recording_audio();
                 ui.horizontal(|ui| {
@@ -102,7 +102,7 @@ impl DawApp {
                         .selected_text(picked_input.as_deref().unwrap_or("System default"))
                         .show_ui(ui, |ui| {
                             ui.selectable_value(&mut picked_input, None, "System default");
-                            for device in &self.available_inputs {
+                            for device in &self.recording.available_inputs {
                                 ui.selectable_value(&mut picked_input, Some(device.name.clone()), &device.name);
                             }
                         });
@@ -110,15 +110,15 @@ impl DawApp {
                     .response
                     .on_disabled_hover_text("Stop recording to change the input");
                 });
-                if picked_input != self.input_device {
-                    self.input_device = picked_input;
+                if picked_input != self.recording.input_device {
+                    self.recording.input_device = picked_input;
                     // Reopens on the new device next frame if anything still needs it.
                     self.close_live_input();
                 }
                 ui.horizontal(|ui| {
                     crate::theme::caption_fixed(ui, "Latency");
                     ui.add(
-                        egui::Slider::new(&mut self.record_offset_ms, -100.0..=200.0)
+                        egui::Slider::new(&mut self.recording.offset_ms, -100.0..=200.0)
                             .suffix(" ms")
                             .fixed_decimals(0),
                     )
@@ -128,7 +128,7 @@ impl DawApp {
                     );
                 });
                 ui.horizontal(|ui| {
-                    let testing = self.input_testing;
+                    let testing = self.recording.input_testing;
                     if ui
                         .add(
                             crate::theme::Button::new(if testing { "Stop Test" } else { "Test Input" })
@@ -138,16 +138,16 @@ impl DawApp {
                         )
                         .clicked()
                     {
-                        self.input_testing = !testing;
+                        self.recording.input_testing = !testing;
                     }
-                    if let Some(input) = &self.live_input {
+                    if let Some(input) = &self.recording.live_input {
                         ui.weak(format!("{} · {} Hz", input.device_name, input.sample_rate));
                     }
                 });
 
                 ui.separator();
                 ui.label(crate::theme::heading("MIDI input"));
-                let mut picked_midi = self.selected_midi_port.clone();
+                let mut picked_midi = self.midi.selected_port.clone();
                 ui.horizontal(|ui| {
                     crate::theme::caption_fixed(ui, "Port");
                     egui::ComboBox::from_id_salt("Input port")
@@ -155,30 +155,30 @@ impl DawApp {
                         .selected_text(picked_midi.as_deref().unwrap_or("None"))
                         .show_ui(ui, |ui| {
                             ui.selectable_value(&mut picked_midi, None, "None");
-                            for port in &self.available_midi_ports {
+                            for port in &self.midi.available_ports {
                                 ui.selectable_value(&mut picked_midi, Some(port.clone()), port);
                             }
                         });
                 });
-                if picked_midi != self.selected_midi_port {
+                if picked_midi != self.midi.selected_port {
                     self.panic_all_notes();
-                    self.selected_midi_port = picked_midi;
-                    self.midi_error = None;
-                    if let Some(host) = &mut self.midi_host {
-                        if let Some(port) = &self.selected_midi_port {
+                    self.midi.selected_port = picked_midi;
+                    self.midi.error = None;
+                    if let Some(host) = &mut self.midi.host {
+                        if let Some(port) = &self.midi.selected_port {
                             if let Err(err) = host.connect(port) {
-                                self.midi_error = Some(err.to_string());
-                                self.selected_midi_port = None;
+                                self.midi.error = Some(err.to_string());
+                                self.midi.selected_port = None;
                             }
                         } else {
                             host.disconnect();
                         }
                     }
                 }
-                if let Some(err) = &self.midi_error {
+                if let Some(err) = &self.midi.error {
                     ui.colored_label(ui.visuals().error_fg_color, err);
                 }
-                if self.last_midi_activity_time.is_some_and(|t| ui_time - t < 0.5) {
+                if self.midi.last_activity_time.is_some_and(|t| ui_time - t < 0.5) {
                     ui.label("MIDI activity");
                 }
 
@@ -191,7 +191,7 @@ impl DawApp {
             });
         self.show_audio_settings = open;
         if !open {
-            self.input_testing = false;
+            self.recording.input_testing = false;
         }
     }
 }
