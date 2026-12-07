@@ -782,8 +782,10 @@ pub(crate) fn set_track_armed(project: &mut Project, track_id: u64, armed: bool)
             .is_some_and(daw_core::Track::accepts_clips);
     for track in &mut project.tracks {
         if track.id == track_id {
-            track.armed = armed;
-        } else if armed {
+            if track.armed != armed {
+                track.armed = armed;
+            }
+        } else if armed && track.armed {
             track.armed = false;
         }
     }

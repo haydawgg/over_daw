@@ -378,7 +378,7 @@ impl AudioBufferCache {
         let paths: std::collections::HashSet<&Path> = project
             .tracks
             .iter()
-            .flat_map(daw_core::Track::media_clips)
+            .flat_map(|t| t.media_clips())
             .map(|clip| Path::new(&clip.file_path))
             .collect();
         self.entries
@@ -387,7 +387,7 @@ impl AudioBufferCache {
         let follows = project
             .tracks
             .iter()
-            .flat_map(daw_core::Track::media_clips)
+            .flat_map(|t| t.media_clips())
             .filter(|clip| clip.follow_tempo)
             .map(|clip| clip.id)
             .collect::<std::collections::HashSet<_>>();

@@ -423,9 +423,14 @@ impl MixerView {
                                                     "Drag or type: L40, C, R25"
                                                 };
                                                 ui.horizontal(|ui| {
-                                                    let pan_resp = ui.add_enabled_ui(!frozen, |ui| pan_slider(ui, &mut track.pan))
+                                                    // Edit a copy so drawing never unshares the track from undo snapshots.
+                                                    let mut pan = track.pan;
+                                                    let pan_resp = ui.add_enabled_ui(!frozen, |ui| pan_slider(ui, &mut pan))
                                                         .inner.on_hover_text(pan_tip)
                                                         .on_disabled_hover_text("Unfreeze the track to edit pan");
+                                                    if pan != track.pan {
+                                                        track.pan = pan;
+                                                    }
                                                     if pan_resp.double_clicked() {
                                                         track.pan = 0.0;
                                                         out.commands.push(Command::SetTrackPan {
@@ -628,9 +633,11 @@ impl MixerView {
                                                         filter_changed = true;
                                                         out.discrete_edited = true;
                                                     }
+                                                    let mut cutoff_hz = track.filter.cutoff_hz;
+                                                    let mut resonance = track.filter.resonance;
                                                     let cutoff_resp = ui.add(
                                                         egui::Slider::new(
-                                                            &mut track.filter.cutoff_hz,
+                                                            &mut cutoff_hz,
                                                             40.0..=18_000.0,
                                                         )
                                                         .logarithmic(true)
@@ -645,7 +652,7 @@ impl MixerView {
                                                     );
                                                     let res_resp = ui.add(
                                                         egui::Slider::new(
-                                                            &mut track.filter.resonance,
+                                                            &mut resonance,
                                                             0.0..=0.9,
                                                         )
                                                         .custom_formatter(|v, _| theme::format_unit(v, theme::Unit::Percent))
@@ -653,6 +660,10 @@ impl MixerView {
                                                         .text("Res"),
                                                     );
                                                     filter_changed |= res_resp.changed();
+                                                    if cutoff_hz != track.filter.cutoff_hz || resonance != track.filter.resonance {
+                                                        track.filter.cutoff_hz = cutoff_hz;
+                                                        track.filter.resonance = resonance;
+                                                    }
                                                     track_continuous_undo(
                                                         &res_resp,
                                                         &mut out.gesture_active,
