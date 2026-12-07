@@ -232,6 +232,10 @@ pub struct TimelineView {
     pub(crate) selection: Vec<ClipRef>,
     /// Tracks showing an automation lane over their clips, and which parameter.
     pub(crate) automation_view: HashMap<u64, AutoParam>,
+    /// Peaks of the audio take being recorded (drawn in the recording box).
+    pub(crate) recording_peaks: Vec<f32>,
+    /// Song ticks covered by each entry of `recording_peaks`.
+    pub(crate) recording_peak_ticks: f64,
     auto_drag: Option<AutoDrag>,
     /// Automation right-click target: `(track_id, point index under the pointer)`.
     auto_menu: Option<(u64, Option<usize>)>,
@@ -269,6 +273,8 @@ impl Default for TimelineView {
             menu_lane: None,
             selection: Vec::new(),
             automation_view: HashMap::new(),
+            recording_peaks: Vec::new(),
+            recording_peak_ticks: 0.0,
             auto_drag: None,
             auto_menu: None,
             renaming: None,
@@ -1686,7 +1692,7 @@ Double-click or press F2 to rename · right-click for track options"
                                     lp.rect_filled(
                                         rec_rect,
                                         4.0,
-                                        egui::Color32::from_rgba_unmultiplied(210, 48, 56, 150),
+                                        egui::Color32::from_rgb(150, 38, 46),
                                     );
                                     lp.rect_stroke(
                                         rec_rect,
@@ -1697,6 +1703,23 @@ Double-click or press F2 to rename · right-click for track options"
                                         ),
                                         egui::StrokeKind::Inside,
                                     );
+                                    if !self.recording_peaks.is_empty() {
+                                        let wave = lp.with_clip_rect(rec_rect.shrink(2.0));
+                                        let mid = rec_rect.center().y + 6.0;
+                                        let half = (rec_rect.height() - 20.0).max(4.0) * 0.5;
+                                        let step_px = self.recording_peak_ticks as f32 * px_per_tick;
+                                        // Merge peaks so each drawn column is at least a pixel wide.
+                                        let per_px = (1.0 / step_px.max(1e-3)).ceil().max(1.0) as usize;
+                                        for (column, chunk) in self.recording_peaks.chunks(per_px).enumerate() {
+                                            let peak = chunk.iter().fold(0.0_f32, |a, &b| a.max(b)).min(1.0);
+                                            let x = rec_rect.left() + column as f32 * per_px as f32 * step_px;
+                                            if x > rec_rect.right() {
+                                                break;
+                                            }
+                                            let h = (peak * half).max(0.5);
+                                            wave.vline(x, (mid - h)..=(mid + h), egui::Stroke::new(1.0, egui::Color32::from_rgb(255, 214, 214)));
+                                        }
+                                    }
                                     lp.with_clip_rect(rec_rect).text(
                                         egui::pos2(rec_rect.left() + 6.0, rec_rect.top() + 3.0),
                                         egui::Align2::LEFT_TOP,

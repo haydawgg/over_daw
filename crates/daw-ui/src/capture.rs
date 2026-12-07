@@ -24,6 +24,8 @@ pub(crate) enum Scenario {
     Mixer,
     /// The demo with the keyboard, Export WAV, and Audio & MIDI panels open.
     Panels,
+    /// An audio take recording from the default input (needs an input device).
+    Recording,
 }
 
 pub(crate) struct Capture {
@@ -42,6 +44,7 @@ impl Capture {
             Ok("tracks") => Scenario::Tracks,
             Ok("mixer") => Scenario::Mixer,
             Ok("panels") => Scenario::Panels,
+            Ok("recording") => Scenario::Recording,
             _ => Scenario::Demo,
         };
         Some(Self {
@@ -69,7 +72,9 @@ impl Capture {
         if self.done.load(Ordering::Acquire) {
             std::process::exit(0);
         }
-        if !self.requested && self.frames >= 30 {
+        // A recording needs a couple of seconds of input to show.
+        let settle = if self.scenario == Scenario::Recording { 150 } else { 30 };
+        if !self.requested && self.frames >= settle {
             self.requested = true;
             let path = self.path.clone();
             let done = Arc::clone(&self.done);

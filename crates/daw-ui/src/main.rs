@@ -308,6 +308,9 @@ fn apply_record_offset(samples: &mut Vec<f32>, offset_ms: f32, sample_rate: u32)
     }
 }
 
+/// Frames per peak in the live recording waveform.
+const RECORDING_PEAK_FRAMES: usize = 512;
+
 /// Where new takes are written: beside the saved project, else in the data directory.
 fn recordings_dir(project_path: Option<&std::path::Path>) -> std::path::PathBuf {
     if let Some(path) = project_path
@@ -509,6 +512,11 @@ impl DawApp {
                     self.selected_clip = Some(clip);
                 }
                 self.timeline.selection = picked;
+            }
+            Scenario::Recording => {
+                self.record_audio = true;
+                self.count_in_bars = 0;
+                self.start_recording(0.0);
             }
             Scenario::Empty | Scenario::Demo => {}
         }
@@ -944,6 +952,10 @@ impl DawApp {
         if let Some(test) = &mut self.input_test {
             test.discard();
         }
+        if self.record_session.as_ref().is_none_or(|session| session.audio.is_none()) {
+            self.timeline.recording_peaks.clear();
+            return;
+        }
         let Some(session) = &mut self.record_session else { return };
         let Some(take) = &mut session.audio else { return };
         match &session.phase {
@@ -958,6 +970,16 @@ impl DawApp {
                 take.started = true;
             }
         }
+        // Live waveform: one peak per RECORDING_PEAK_FRAMES frames.
+        let peaks = &mut self.timeline.recording_peaks;
+        let complete = take.samples.len() / 2 / RECORDING_PEAK_FRAMES;
+        for bucket in peaks.len()..complete {
+            let start = bucket * RECORDING_PEAK_FRAMES * 2;
+            let slice = &take.samples[start..start + RECORDING_PEAK_FRAMES * 2];
+            peaks.push(slice.iter().fold(0.0_f32, |peak, s| peak.max(s.abs())));
+        }
+        self.timeline.recording_peak_ticks =
+            RECORDING_PEAK_FRAMES as f64 / daw_core::samples_per_tick(bpm, take.input.sample_rate).max(1e-9);
     }
 
     /// Writes the take to a WAV file and places it as an audio clip at `start_tick`.
