@@ -1555,7 +1555,7 @@ Double-click or press F2 to rename · right-click for track options"
                                                 1.0
                                             },
                                             if focused {
-                                                egui::Color32::from_rgb(255, 224, 102)
+                                                theme::role::FOCUS
                                             } else {
                                                 clip_outline(track_accent, selected)
                                             },
@@ -1702,7 +1702,7 @@ Double-click or press F2 to rename · right-click for track options"
                                                 1.0
                                             },
                                             if focused {
-                                                egui::Color32::from_rgb(255, 224, 102)
+                                                theme::role::FOCUS
                                             } else if missing {
                                                 egui::Color32::from_rgb(220, 108, 108)
                                             } else {
@@ -1871,7 +1871,7 @@ Double-click or press F2 to rename · right-click for track options"
                                     ui.painter().vline(
                                         x,
                                         rect.y_range(),
-                                        egui::Stroke::new(2.0, egui::Color32::LIGHT_GREEN),
+                                        egui::Stroke::new(2.0, theme::role::DROP_TARGET),
                                     );
                                     ui.painter().text(
                                         egui::pos2(x + 5.0, rect.center().y),
@@ -1882,7 +1882,7 @@ Double-click or press F2 to rename · right-click for track options"
                                             daw_core::tick_to_musical_position(tick, sig)
                                         ),
                                         egui::FontId::proportional(12.0),
-                                        egui::Color32::LIGHT_GREEN,
+                                        theme::role::DROP_TARGET,
                                     );
                                 }
                             }
@@ -2394,7 +2394,7 @@ Double-click or press F2 to rename · right-click for track options"
                 rp.rect_stroke(
                     ruler_viewport_rect,
                     2.0,
-                    egui::Stroke::new(2.0, egui::Color32::from_rgb(255, 224, 102)),
+                    egui::Stroke::new(2.0, theme::role::FOCUS),
                     egui::StrokeKind::Inside,
                 );
             }
@@ -2423,7 +2423,7 @@ Double-click or press F2 to rename · right-click for track options"
                     rp.vline(
                         x,
                         ruler_viewport_rect.y_range(),
-                        egui::Stroke::new(2.0, egui::Color32::GOLD),
+                        egui::Stroke::new(2.0, theme::role::LOOP),
                     );
                 }
             }
@@ -2432,14 +2432,14 @@ Double-click or press F2 to rename · right-click for track options"
                 let band = egui::Rect::from_x_y_ranges(x0..=x1, ruler_viewport_rect.y_range());
                 rp.rect_filled(band, 0.0, egui::Color32::from_rgba_unmultiplied(250, 194, 72, 60));
                 for x in [x0, x1] {
-                    rp.vline(x, ruler_viewport_rect.y_range(), egui::Stroke::new(2.0, egui::Color32::GOLD));
+                    rp.vline(x, ruler_viewport_rect.y_range(), egui::Stroke::new(2.0, theme::role::LOOP));
                 }
             }
             if let Some(x) = loop_edge_preview_x {
                 rp.vline(
                     x,
                     ruler_viewport_rect.y_range(),
-                    egui::Stroke::new(2.0, egui::Color32::GOLD),
+                    egui::Stroke::new(2.0, theme::role::LOOP),
                 );
             }
 
@@ -3963,7 +3963,7 @@ fn paint_placement(ui: &egui::Ui, rect: egui::Rect, label: &str) {
     painter.rect_stroke(
         rect,
         4.0,
-        egui::Stroke::new(1.0, egui::Color32::LIGHT_BLUE),
+        egui::Stroke::new(1.0, theme::role::ACCENT_HOVER),
         egui::StrokeKind::Inside,
     );
     ui.painter().text(

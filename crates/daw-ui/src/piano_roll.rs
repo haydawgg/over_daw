@@ -34,6 +34,8 @@ pub struct PianoRollOutput {
     pub seek_tick: Option<u64>,
     /// `project.transport.loop_region` was redrawn on the ruler (Shift+drag).
     pub loop_changed: bool,
+    /// The Help button was clicked: open the Keyboard Shortcuts window.
+    pub open_shortcuts: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -519,9 +521,12 @@ impl PianoRollView {
                  Drag a note's right edge: resize every selected note\n\
                  Velocity lane: drag the stems · Shift+drag draws a ramp\n\
                  Q quantize · Ctrl+A/C/X/V/D · Delete\n\
-                 Ctrl+wheel: zoom time · Ctrl+Shift+wheel: zoom pitch",
+                 Ctrl+wheel: zoom time · Ctrl+Shift+wheel: zoom pitch\n\
+                 Click for every shortcut",
             );
-            let _ = hint;
+            if hint.clicked() {
+                out.open_shortcuts = true;
+            }
             theme::menu_button(ui, Button::new("Notes").small(), |ui| {
                 ui.set_min_width(240.0);
                 let has_selection = !self.selected_notes.is_empty();
@@ -2605,7 +2610,7 @@ fn paint_piano_ruler(
             egui::Stroke::new(3.0, egui::Color32::from_rgb(250, 194, 72)),
         );
         for x in [x0, x1] {
-            painter.vline(x, ruler.y_range(), egui::Stroke::new(2.0, egui::Color32::GOLD));
+            painter.vline(x, ruler.y_range(), egui::Stroke::new(2.0, theme::role::LOOP));
         }
     }
     let left_tick = (scroll_x / px_per_tick) as u64;

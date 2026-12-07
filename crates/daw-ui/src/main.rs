@@ -1856,6 +1856,8 @@ impl eframe::App for DawApp {
             )
         });
         self.sync_selection_bounds();
+        // The tab can change in the command palette or the menu bar before the editors draw.
+        let previous_tab = self.bottom_tab;
         self.draw_command_palette(&ctx, ui_time);
         self.handle_keyboard_input(&ctx, ui_time);
 
@@ -2070,6 +2072,15 @@ impl eframe::App for DawApp {
                         self.show_shortcuts = !self.show_shortcuts;
                     }
 
+                    // The workspace switcher lives in the menu bar rather than in a row of
+                    // its own, leaving that height to the editors.
+                    ui.add_space(10.0);
+                    theme::tabs(
+                        ui,
+                        &mut self.bottom_tab,
+                        &[(BottomTab::PianoRoll, "Arrange"), (BottomTab::Mixer, "Mixer")],
+                    );
+
                     ui.add_space(10.0);
                     if let Some(draft) = &mut self.project_title_draft {
                         let edit = ui.add(egui::TextEdit::singleline(draft).desired_width(130.0));
@@ -2130,7 +2141,9 @@ impl eframe::App for DawApp {
                         theme::status_dot(ui, if online { role::ONLINE } else { role::DANGER });
                         if ui
                             .add(
-                                Button::primary("Export").small()
+                                // Exporting is an end-of-session task, not what the main view
+                                // is for, so it doesn't take the one Primary button.
+                                Button::new("Export").small()
                                     .tooltip("Render the song to a WAV file"),
                             )
                             .clicked()
@@ -2334,12 +2347,6 @@ impl eframe::App for DawApp {
             if self.bottom_tab != BottomTab::Mixer {
                 self.draw_tip_strip(ui);
             }
-            let previous_tab = self.bottom_tab;
-            theme::tabs(
-                ui,
-                &mut self.bottom_tab,
-                &[(BottomTab::PianoRoll, "Arrange"), (BottomTab::Mixer, "Mixer")],
-            );
             if previous_tab != self.bottom_tab {
                 self.editor_focus = if self.bottom_tab == BottomTab::Mixer { EditorFocus::Mixer }
                     else { EditorFocus::Timeline };
@@ -2739,6 +2746,9 @@ impl eframe::App for DawApp {
                         frame_discrete_edited |= p_out.discrete_edited;
                         if let Some(message) = p_out.status {
                             self.set_status(message, false, ui_time);
+                        }
+                        if p_out.open_shortcuts {
+                            self.show_shortcuts = true;
                         }
                         if let Some(tick) = p_out.seek_tick.filter(|_| self.record_session.is_none()) {
                             let cmd_tx = self.channels.as_mut().map(|c| &mut c.cmd_tx);

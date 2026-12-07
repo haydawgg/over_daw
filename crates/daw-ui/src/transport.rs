@@ -291,7 +291,8 @@ impl TransportBar {
             let rec = Button::new(rec_text)
                 .with_icon(Icon::Record)
                 .large()
-                .min_width(60.0)
+                // Wide enough for the dot plus a two-digit count-in, so it never resizes.
+                .min_width(72.0)
                 .toggled(active, role::RECORD, OnStyle::Solid)
                 .glow(glow)
                 .accessible_label(match counting {
@@ -433,7 +434,7 @@ impl TransportBar {
                                 egui::RichText::new(readout)
                                     .monospace()
                                     .size(17.0)
-                                    .color(egui::Color32::from_rgb(132, 226, 255)),
+                                    .color(theme::role::DISPLAY),
                             )
                             .sense(egui::Sense::click()),
                         )
