@@ -307,6 +307,7 @@ impl TrackMixer {
             channel.track_compensation.reset();
             channel.return_alignment.reset();
         }
+        self.metronome.clear_delay();
     }
 
     fn find_slot_mut(&mut self, track_id: u64) -> Option<&mut TrackChannel> {

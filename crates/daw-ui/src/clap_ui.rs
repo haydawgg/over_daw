@@ -607,7 +607,7 @@ impl DawApp {
         if !edited_params.is_empty() {
             if let Some(ch) = &mut self.channels {
                 for (param_id, value) in edited_params {
-                    let _ = ch.clap_cmd_tx.push(ClapTrackCommand::SetParam {
+                    ch.clap_cmd_tx.send(ClapTrackCommand::SetParam {
                         track_id,
                         role,
                         param_id,

@@ -446,7 +446,7 @@ impl DawApp {
                 if let Some(feed) = input.take_monitor_feed() {
                     if output_rate == Some(input.sample_rate) {
                         if let Some(ch) = &mut self.channels {
-                            let _ = ch.clap_cmd_tx.push(ClapTrackCommand::SetMonitor {
+                            ch.clap_cmd_tx.send(ClapTrackCommand::SetMonitor {
                                 feed: Some(Box::new(feed)),
                             });
                         }
@@ -478,12 +478,10 @@ impl DawApp {
         if self.live_input.take().is_some()
             && let Some(ch) = &mut self.channels
         {
-            let _ = ch
-                .clap_cmd_tx
-                .push(ClapTrackCommand::SetMonitor { feed: None });
-            let _ = ch
-                .clap_cmd_tx
-                .push(ClapTrackCommand::SetMonitorTrack { track_id: 0 });
+            ch.clap_cmd_tx
+                .send(ClapTrackCommand::SetMonitor { feed: None });
+            ch.clap_cmd_tx
+                .send(ClapTrackCommand::SetMonitorTrack { track_id: 0 });
         }
         self.monitor_sent_track = 0;
     }
@@ -514,13 +512,10 @@ impl DawApp {
         }
         if monitor_track != self.monitor_sent_track
             && let Some(ch) = &mut self.channels
-            && ch
-                .clap_cmd_tx
-                .push(ClapTrackCommand::SetMonitorTrack {
-                    track_id: monitor_track,
-                })
-                .is_ok()
         {
+            ch.clap_cmd_tx.send(ClapTrackCommand::SetMonitorTrack {
+                track_id: monitor_track,
+            });
             self.monitor_sent_track = monitor_track;
         }
     }

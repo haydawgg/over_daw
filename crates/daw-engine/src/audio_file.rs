@@ -388,12 +388,12 @@ impl AudioBufferCache {
             .tracks
             .iter()
             .take(MAX_TRACKS)
-            .any(|track| track.solo);
+            .any(|track| track.solo && !track.is_return());
         self.build_schedule_for(
             project,
             |track, clip| {
                 !track.muted
-                    && (!any_solo || track.solo)
+                    && (!any_solo || track.solo || track.is_return())
                     && clip.gain > 0.0
                     && clip.start_tick < end_tick
                     && clip.start_tick.saturating_add(clip.length_ticks) > start_tick
@@ -502,6 +502,25 @@ mod tests {
         }
         writer.finalize().unwrap();
         wav_bytes
+    }
+
+    #[test]
+    fn soloing_a_return_track_keeps_audio_clips_in_the_export() {
+        let path = std::env::temp_dir()
+            .join(format!("overdaw_return_solo_{}.wav", std::process::id()));
+        std::fs::write(&path, make_test_wav_bytes(8_000, 800)).unwrap();
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        project
+            .add_audio_clip(track, "clip", path.to_string_lossy(), 0, 480)
+            .unwrap();
+        let ret = project.add_return_track("Return").unwrap();
+        project.track_mut(ret).unwrap().solo = true;
+        let (schedule, warnings) =
+            AudioBufferCache::default().build_export_schedule(&project, 0, 3_840);
+        let _ = std::fs::remove_file(&path);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(schedule.clips.len(), 1, "a soloed return does not mute the tracks");
     }
 
     #[test]
