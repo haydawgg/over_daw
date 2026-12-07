@@ -1,0 +1,299 @@
+//! Offline audio clip processing: reverse, normalize, and pitch shift.
+//!
+//! Each edit renders the clip's source window to a new WAV beside the project's
+//! recordings and points the clip at it, so undo simply restores the old file.
+
+use std::sync::{Arc, mpsc};
+
+use daw_core::{AudioClip, DecodedAudio};
+use daw_engine::{AudioEdit, process_audio_window, write_recording_wav};
+use tempfile::TempPath;
+
+use crate::{DawApp, recording::reserve_render_path};
+
+/// An offline edit applied to the selected audio clips.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum ClipProcess {
+    Reverse,
+    Normalize,
+    Pitch(i8),
+}
+
+impl ClipProcess {
+    fn edit(self) -> AudioEdit {
+        match self {
+            Self::Reverse => AudioEdit {
+                reverse: true,
+                ..AudioEdit::default()
+            },
+            Self::Normalize => AudioEdit {
+                normalize: true,
+                ..AudioEdit::default()
+            },
+            Self::Pitch(semitones) => AudioEdit {
+                pitch_semitones: f32::from(semitones),
+                ..AudioEdit::default()
+            },
+        }
+    }
+
+    fn file_tag(self) -> String {
+        match self {
+            Self::Reverse => "Reverse".to_owned(),
+            Self::Normalize => "Normalize".to_owned(),
+            Self::Pitch(semitones) => format!("Pitch {semitones:+}"),
+        }
+    }
+
+    pub(crate) fn verb(self) -> String {
+        match self {
+            Self::Reverse => "Reversed".to_owned(),
+            Self::Normalize => "Normalized".to_owned(),
+            Self::Pitch(semitones) => format!("Pitch shifted ({semitones:+} st)"),
+        }
+    }
+}
+
+/// One clip to process, snapshotted so a later edit can be detected.
+struct ClipInput {
+    track_id: u64,
+    clip: AudioClip,
+    source: Arc<DecodedAudio>,
+    start_frame: usize,
+    frames: usize,
+}
+
+struct ClipOutput {
+    track_id: u64,
+    clip: AudioClip,
+    file: TempPath,
+    audio: Arc<DecodedAudio>,
+}
+
+pub(crate) struct ClipProcessJob {
+    process: ClipProcess,
+    result: mpsc::Receiver<Vec<Result<ClipOutput, String>>>,
+}
+
+/// The source frames a clip plays: from its offset for its current duration.
+fn source_window(clip: &AudioClip, tempo: &daw_core::TempoMap, rate: u32) -> (usize, usize) {
+    let rate = f64::from(rate);
+    let start = (clip.offset_secs.max(0.0) * rate).round() as usize;
+    let frames = (clip.source_duration_secs(tempo) * rate).round().max(1.0) as usize;
+    (start, frames)
+}
+
+fn process_clip(
+    input: ClipInput,
+    process: ClipProcess,
+    origin: Option<&std::path::Path>,
+) -> Result<ClipOutput, String> {
+    let audio = process_audio_window(
+        &input.source,
+        input.start_frame,
+        input.frames,
+        input.frames,
+        process.edit(),
+    )
+    .map_err(|error| error.to_string())?;
+    let file = reserve_render_path(origin, &input.clip.name, &process.file_tag())
+        .map_err(|error| error.to_string())?;
+    let interleaved: Vec<f32> = audio
+        .left
+        .iter()
+        .zip(&audio.right)
+        .flat_map(|(&l, &r)| [l, r])
+        .collect();
+    write_recording_wav(&file, audio.sample_rate, &interleaved).map_err(|error| error.to_string())?;
+    Ok(ClipOutput {
+        track_id: input.track_id,
+        clip: input.clip,
+        file,
+        audio,
+    })
+}
+
+impl DawApp {
+    /// Starts processing the given audio clips on a worker thread.
+    pub(super) fn request_clip_process(
+        &mut self,
+        process: ClipProcess,
+        clips: &[(u64, u64)],
+        ui_time: f64,
+    ) {
+        if self.clip_process.is_some() {
+            self.set_status("An audio edit is already running", true, ui_time);
+            return;
+        }
+        let tempo = self.project.tempo_map();
+        let mut inputs = Vec::new();
+        for &(track_id, clip_id) in clips {
+            let Some(clip) = self.project.audio_clip(track_id, clip_id) else {
+                continue;
+            };
+            let Some(source) = self
+                .audio_cache
+                .get_cached(std::path::Path::new(&clip.file_path))
+            else {
+                self.set_status(
+                    format!("“{}” is missing or still loading", clip.name),
+                    true,
+                    ui_time,
+                );
+                return;
+            };
+            let (start_frame, frames) = source_window(clip, &tempo, source.sample_rate);
+            inputs.push(ClipInput {
+                track_id,
+                clip: clip.clone(),
+                source: Arc::clone(source),
+                start_frame,
+                frames,
+            });
+        }
+        if inputs.is_empty() {
+            self.set_status("Select audio clips to process", true, ui_time);
+            return;
+        }
+        let origin = self.current_project_path.clone();
+        let (send, result) = mpsc::channel();
+        std::thread::spawn(move || {
+            let outputs = inputs
+                .into_iter()
+                .map(|input| process_clip(input, process, origin.as_deref()))
+                .collect();
+            let _ = send.send(outputs);
+        });
+        self.clip_process = Some(ClipProcessJob { process, result });
+        self.set_status("Processing audio…", false, ui_time);
+    }
+
+    /// Applies finished clip edits as one undo step.
+    pub(super) fn poll_clip_process(&mut self, ui_time: f64) {
+        let Some(job) = &self.clip_process else {
+            return;
+        };
+        let outputs = match job.result.try_recv() {
+            Ok(outputs) => outputs,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                vec![Err("the audio worker stopped".to_owned())]
+            }
+        };
+        let process = self.clip_process.take().expect("checked job").process;
+        if self.gesture_in_progress {
+            self.history.end_gesture(&self.project);
+            self.gesture_in_progress = false;
+        }
+        let before = self.project.clone();
+        let (mut applied, mut stale, mut errors) = (0, 0, Vec::new());
+        for output in outputs {
+            let output = match output {
+                Ok(output) => output,
+                Err(error) => {
+                    errors.push(error);
+                    continue;
+                }
+            };
+            if self.project.audio_clip(output.track_id, output.clip.id) != Some(&output.clip) {
+                stale += 1;
+                continue;
+            }
+            let path = match output.file.keep() {
+                Ok(path) => path,
+                Err(error) => {
+                    errors.push(error.to_string());
+                    continue;
+                }
+            };
+            let duration = output.audio.duration_secs();
+            let clip = self
+                .project
+                .audio_clip_mut(output.track_id, output.clip.id)
+                .expect("checked clip");
+            clip.file_path = path.to_string_lossy().into_owned();
+            clip.offset_secs = 0.0;
+            clip.duration_secs = Some(duration);
+            self.audio_cache.insert(path, output.audio);
+            applied += 1;
+        }
+        if applied > 0 {
+            self.history.record_snapshot(&before);
+            self.sync_audio_clips_to_engine();
+            self.update_dirty_state();
+        }
+        let message = if let Some(error) = errors.first() {
+            format!("Audio edit failed: {error}")
+        } else if stale > 0 {
+            "A clip changed during processing. Apply the edit again.".to_owned()
+        } else {
+            let noun = if applied == 1 { "clip" } else { "clips" };
+            format!("{} {applied} audio {noun}", process.verb())
+        };
+        self.set_status(message, !errors.is_empty() || stale > 0, ui_time);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn source(frames: usize) -> Arc<DecodedAudio> {
+        let left: Vec<f32> = (0..frames).map(|i| i as f32 / frames as f32 * 0.5).collect();
+        let right = left.iter().map(|s| -s).collect();
+        Arc::new(DecodedAudio {
+            sample_rate: 1_000,
+            left,
+            right,
+            peaks: Vec::new(),
+        })
+    }
+
+    fn clip(offset_secs: f64, duration_secs: f64) -> AudioClip {
+        let mut project = crate::empty_project();
+        let track = project.tracks[0].id;
+        let id = project
+            .add_audio_clip(track, "Take", "take.wav".to_owned(), 0, 960)
+            .unwrap();
+        let mut clip = project.audio_clip(track, id).unwrap().clone();
+        clip.offset_secs = offset_secs;
+        clip.duration_secs = Some(duration_secs);
+        clip
+    }
+
+    #[test]
+    fn reverse_and_normalize_render_the_clip_window_to_a_wav() {
+        let dir = tempfile::tempdir().unwrap();
+        let project_path = dir.path().join("Song.json");
+        let source = source(2_000);
+        let clip = clip(0.5, 1.0);
+        let (start_frame, frames) =
+            source_window(&clip, &daw_core::TempoMap::constant(120.0), 1_000);
+        assert_eq!((start_frame, frames), (500, 1_000));
+
+        let input = |clip: &AudioClip| ClipInput {
+            track_id: 1,
+            clip: clip.clone(),
+            source: Arc::clone(&source),
+            start_frame,
+            frames,
+        };
+        let reversed = process_clip(input(&clip), ClipProcess::Reverse, Some(&project_path)).unwrap();
+        assert_eq!(reversed.audio.left.len(), 1_000);
+        assert_eq!(reversed.audio.left[0], source.left[1_499]);
+        assert_eq!(reversed.audio.right[999], source.right[500]);
+        let decoded = daw_engine::decode_audio_file(&reversed.file).unwrap();
+        assert_eq!(decoded.left.len(), 1_000);
+        assert_eq!(decoded.left[0], source.left[1_499]);
+
+        let normalized =
+            process_clip(input(&clip), ClipProcess::Normalize, Some(&project_path)).unwrap();
+        let peak = normalized
+            .audio
+            .left
+            .iter()
+            .chain(&normalized.audio.right)
+            .fold(0.0_f32, |peak, s| peak.max(s.abs()));
+        assert!((peak - 1.0).abs() < 1e-6, "peak {peak}");
+    }
+}

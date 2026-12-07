@@ -848,6 +848,24 @@ pub(super) fn recordings_dir(project_path: Option<&std::path::Path>) -> std::pat
         .join("Recordings")
 }
 
+/// Reserves a unique path for generated audio. Dropping it discards an unused render.
+pub(super) fn reserve_render_path(
+    project_path: Option<&std::path::Path>,
+    name: &str,
+    kind: &str,
+) -> std::io::Result<tempfile::TempPath> {
+    let dir = std::path::absolute(recordings_dir(project_path))?;
+    std::fs::create_dir_all(&dir)?;
+    let safe: String = name.chars().take(40)
+        .map(|c| if c.is_alphanumeric() || c == ' ' || c == '-' { c } else { '_' })
+        .collect();
+    Ok(tempfile::Builder::new()
+        .prefix(&format!("{} {kind} ", safe.trim()))
+        .suffix(".wav")
+        .tempfile_in(dir)?
+        .into_temp_path())
+}
+
 /// Maps a [`monotonic_ns`] timestamp to the song tick heard at that moment, or `None`
 /// when the transport isn't playing.
 fn heard_tick(t: &TelemetrySnapshot, at_ns: u64, tempo: &TempoMap) -> Option<u64> {

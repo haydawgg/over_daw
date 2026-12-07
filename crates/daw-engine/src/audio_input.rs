@@ -307,6 +307,20 @@ pub fn write_recording_wav(
     sample_rate: u32,
     interleaved: &[f32],
 ) -> Result<(), hound::Error> {
+    write_stereo_wav(path, sample_rate, interleaved.iter().copied())
+}
+
+/// Writes processed stereo PCM as a floating-point WAV.
+pub fn write_audio_buffer_wav(path: &Path, audio: &daw_core::DecodedAudio) -> Result<(), hound::Error> {
+    let samples = audio.left.iter().zip(&audio.right).flat_map(|(&left, &right)| [left, right]);
+    write_stereo_wav(path, audio.sample_rate, samples)
+}
+
+fn write_stereo_wav(
+    path: &Path,
+    sample_rate: u32,
+    samples: impl Iterator<Item = f32>,
+) -> Result<(), hound::Error> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -317,7 +331,7 @@ pub fn write_recording_wav(
         sample_format: hound::SampleFormat::Float,
     };
     let mut writer = hound::WavWriter::create(path, spec)?;
-    for &sample in interleaved {
+    for sample in samples {
         writer.write_sample(sample)?;
     }
     writer.finalize()

@@ -30,6 +30,8 @@ pub(crate) enum Scenario {
     Recorded,
     /// The demo with tempo changes and the tempo lane open.
     Tempo,
+    /// A generated audio clip that follows a tempo change and is then reversed.
+    Stretch,
 }
 
 pub(crate) struct Capture {
@@ -51,6 +53,7 @@ impl Capture {
             Ok("recording") => Scenario::Recording,
             Ok("recorded") => Scenario::Recorded,
             Ok("tempo") => Scenario::Tempo,
+            Ok("stretch") => Scenario::Stretch,
             _ => Scenario::Demo,
         };
         Some(Self {
@@ -87,6 +90,7 @@ impl Capture {
         let settle = match self.scenario {
             Scenario::Recording => 150,
             Scenario::Recorded => 190,
+            Scenario::Stretch => 90,
             _ => 30,
         };
         if !self.requested && self.frames >= settle {
