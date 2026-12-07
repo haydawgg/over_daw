@@ -37,7 +37,7 @@ use daw_engine::{
     MAX_BLOCK_FRAMES, MidiInputHost, OutputDeviceInfo,
     clap_host::{ClapPluginGarbage, ClapPluginRole, ClapTrackCommand, LoadedClapPlugin},
     TimedMidiEvent, list_available_hosts, list_midi_input_ports, list_output_devices,
-    scan_clap_plugins,
+
 };
 use eframe::egui;
 use engine_commands::EngineCommands;
@@ -95,7 +95,14 @@ struct ActiveEngine {
     clap_garbage_rx: Consumer<ClapPluginGarbage>,
 }
 
+mod command_palette;
+mod plugin_worker;
+
 fn main() -> eframe::Result {
+    if let Some(result) = plugin_worker::run_requested() {
+        if let Err(error) = result { eprintln!("{error}"); std::process::exit(1); }
+        return Ok(());
+    }
     let capture = capture::Capture::from_env();
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1340.0, 880.0])
@@ -138,7 +145,9 @@ struct DawApp {
     saved_project: Option<Project>,
     is_dirty: bool,
     /// Keyboard Shortcuts window (F1).
+    project_title_draft: Option<String>,
     show_shortcuts: bool,
+    palette: command_palette::Palette,
     /// Settings as last written to disk; layout changes are saved when they differ.
     persisted_settings: app_settings::AppSettings,
     /// Layout autosave is on (off in screenshot mode so captures never touch settings).
@@ -261,6 +270,7 @@ impl Drop for DawApp {
     fn drop(&mut self) {
         // Always stop the audio stream and release StartedPluginAudioProcessor handles
         // before dropping UI-owned PluginInstance handles.
+        if !self.is_dirty { self.clear_recovery(); }
         self.audio_host = None;
         self.drain_clap_garbage();
         self.channels = None;
@@ -291,7 +301,9 @@ impl DawApp {
             gesture_in_progress: false,
             current_project_path: None,
             is_dirty: false,
+            project_title_draft: None,
             show_shortcuts: false,
+            palette: Default::default(),
             tips_dismissed: settings.tips_dismissed,
             tip_index: 0,
             layout_restored: false,
@@ -387,7 +399,7 @@ impl DawApp {
                 for (index, (name, start, pitch)) in
                     [("Bass", 0, 36_u8), ("Keys", 2, 60), ("Drums", 1, 38)].into_iter().enumerate()
                 {
-                    let track = self.project.add_track(name);
+                    let Some(track) = self.project.add_track(name) else { break };
                     if let Some(clip) = self.project.add_clip(track, format!("{name} A"), start * bar, 2 * bar) {
                         for step in 0..8_u64 {
                             let _ = self.project.add_note(track, clip, pitch + (step % 3) as u8 * 2, 100, step * bar / 4, bar / 8);
@@ -493,7 +505,7 @@ impl DawApp {
         let remaining = if engine_left > 0 {
             engine_left
         } else {
-            let beat_secs = 60.0 / self.project.transport.bpm.max(20.0);
+            let beat_secs = self.project.transport.time_signature.ticks_per_beat() as f64 / f64::from(daw_core::PPQ) * 60.0 / self.project.transport.bpm.max(20.0);
             let elapsed = ((ui_time - *started_at).max(0.0) / beat_secs).floor() as u32;
             total_beats.saturating_sub(elapsed).max(1)
         };
@@ -507,7 +519,7 @@ impl DawApp {
         else {
             return 0.0;
         };
-        let beat_secs = 60.0 / self.project.transport.bpm.max(20.0);
+        let beat_secs = self.project.transport.time_signature.ticks_per_beat() as f64 / f64::from(daw_core::PPQ) * 60.0 / self.project.transport.bpm.max(20.0);
         let phase = ((ui_time - started_at).max(0.0) / beat_secs).fract() as f32;
         (1.0 - phase).powi(3)
     }
@@ -666,6 +678,7 @@ impl DawApp {
             return;
         };
         self.sync_armed_track();
+        self.send_command(Command::SetLoopEnabled(false));
 
         let sig = self.project.transport.time_signature;
         let total_beats = u32::from(self.count_in_bars) * u32::from(sig.numerator.max(1));
@@ -718,6 +731,7 @@ impl DawApp {
             self.transport
                 .toggle_play(&mut self.project.transport, cmd_tx);
         }
+        self.send_command(Command::SetLoopEnabled(self.project.transport.loop_region.enabled));
         let RecordPhase::Recording {
             start_tick,
             active_notes,
@@ -834,6 +848,7 @@ impl DawApp {
                     LiveMidiEvent::NoteOff { pitch } => {
                         self.record_note_off(pitch, at_ns);
                     }
+                    LiveMidiEvent::ControlChange { .. } | LiveMidiEvent::PitchBend(_) => {}
                     LiveMidiEvent::AllNotesOff => {
                         let now_tick = self.tick_at_ns(at_ns);
                         if let Some(session) = &mut self.record_session
@@ -861,13 +876,6 @@ impl DawApp {
     }
 
     fn start_audio_device(&mut self, host_id: Option<HostId>, device_name: Option<&str>) {
-        let (host, ch) = match AudioHost::start(host_id, device_name, &self.project) {
-            Ok(connected) => connected,
-            Err(err) => {
-                self.audio_error = Some(err.to_string());
-                return;
-            }
-        };
         self.end_recording_for_engine_restart();
         let position = self.transport.playhead_tick;
         let was_playing = self.project.transport.playing;
@@ -890,6 +898,13 @@ impl DawApp {
         self.seen_overruns = 0;
         self.overrun_baseline = 0;
         self.overrun_flash = 0.0;
+        let (host, ch) = match AudioHost::start(host_id, device_name, &self.project) {
+            Ok(connected) => connected,
+            Err(err) => {
+                self.audio_error = Some(err.to_string());
+                return;
+            }
+        };
         let EngineChannels {
             cmd_tx,
             midi_tx,
@@ -907,8 +922,7 @@ impl DawApp {
 
         self.engine_track_ids = self.project.tracks.iter().map(|t| t.id).collect();
 
-        let armed = self.active_track_id().unwrap_or(1);
-        armed_track_id.store(armed, Ordering::Relaxed);
+        armed_track_id.store(0, Ordering::Relaxed);
 
         if let Some(midi_host) = &mut self.midi_host {
             if let Err(err) = midi_host.replace_producer(midi_tx) {
@@ -928,6 +942,7 @@ impl DawApp {
             self.midi_host = Some(midi_host);
         }
 
+        self.selected_midi_port = self.midi_host.as_ref().and_then(|host| host.connected_port_name()).map(str::to_owned);
         self.audio_host = Some(host);
         self.channels = Some(ActiveEngine {
             cmd_tx: EngineCommands::new(cmd_tx),
@@ -937,6 +952,8 @@ impl DawApp {
             clap_cmd_tx,
             clap_garbage_rx,
         });
+        self.sync_armed_track();
+        self.sync_sequence_to_engine();
         self.sync_audio_clips_to_engine();
         self.sync_clap_plugins_to_engine(None);
         self.send_metronome_params();
@@ -970,6 +987,7 @@ impl DawApp {
 
     /// Copies a track (clips, notes, plug-ins) below itself and selects the copy.
     fn duplicate_track(&mut self, id: u64, ui_time: f64) {
+        self.snapshot_clap_states_into_project();
         let name = self.project.track(id).map(|t| t.name.clone()).unwrap_or_default();
         match self.project.duplicate_track(id) {
             Some(copy) => {
@@ -1079,10 +1097,12 @@ impl DawApp {
     }
 
     fn update_dirty_state(&mut self) {
+        let was_dirty = self.is_dirty;
         self.is_dirty = self
             .saved_project
             .as_ref()
             .is_none_or(|saved| projects_differ_ignoring_runtime(saved, &self.project));
+        if was_dirty && !self.is_dirty { self.clear_recovery(); }
     }
 
     fn perform_undo(&mut self, ui_time: f64) {
@@ -1282,6 +1302,7 @@ impl DawApp {
         for loaded in self.clap_instances.values_mut() {
             loaded.poll_main_thread();
             loaded.poll_editor();
+            if loaded.take_params_rescan() { self.clap_param_cache = None; }
             state_dirty |= loaded.take_state_dirty();
         }
         for (&(track_id, role), rec) in &self.mounted_claps {
@@ -1361,10 +1382,10 @@ impl DawApp {
                     && rec.config.state_blob == cfg.state_blob
                     && let Some(loaded) = self.clap_instances.get_mut(&rec.instance_id)
                     && let Ok(blob) = loaded.save_state()
-                {
-                    rec.config.state_blob.clone_from(&blob);
-                    cfg.state_blob = blob;
-                }
+                    && cfg.state_blob.as_ref() != blob.as_slice() {
+                        cfg.state_blob = blob.into();
+                        rec.config.state_blob = cfg.state_blob.clone();
+                    }
             }
         }
     }
@@ -1420,7 +1441,7 @@ impl DawApp {
                 let (tx, rx) = mpsc::channel();
                 self.clap_scan_rx = Some(rx);
                 std::thread::spawn(move || {
-                    let _ = tx.send(scan_clap_plugins());
+                    let _ = tx.send(plugin_worker::scan());
                 });
             }
             if self.clap_error.is_some() && ui.add(theme::Button::new("Retry").small()).clicked() {
@@ -1890,13 +1911,13 @@ impl DawApp {
             self.sync_clap_plugins_to_engine(Some(ui_time));
             self.update_dirty_state();
         }
-        if !edited_params.is_empty() {
-            if !self.clap_param_gesture {
+        if (param_held || !edited_params.is_empty()) && !self.clap_param_gesture {
                 // The project still holds the pre-edit state; refresh it from the plugin
                 // first so undo returns to exactly what was heard.
                 self.snapshot_clap_states_into_project();
                 self.history.record_snapshot(&self.project);
-            }
+        }
+        if !edited_params.is_empty() {
             if let Some(ch) = &mut self.channels {
                 for (param_id, value) in edited_params {
                     let _ = ch.clap_cmd_tx.push(ClapTrackCommand::SetParam {
@@ -1907,8 +1928,7 @@ impl DawApp {
                     });
                 }
             }
-            self.snapshot_clap_states_into_project();
-            self.update_dirty_state();
+            self.is_dirty = true;
         }
         self.clap_param_gesture = param_held;
     }
@@ -1959,8 +1979,10 @@ impl DawApp {
             if let Some(rec) = self.mounted_claps.get_mut(&key)
                 && rec.config.bundle_path == cfg.bundle_path
                 && rec.config.plugin_id == cfg.plugin_id
-                && rec.config.state_blob == cfg.state_blob
+                && (rec.config.state_blob == cfg.state_blob || (!cfg.state_blob.is_empty() &&
+                    self.clap_instances.get_mut(&rec.instance_id).is_some_and(|instance| instance.load_state(&cfg.state_blob).is_ok())))
             {
+                rec.config.state_blob = cfg.state_blob.clone();
                 if rec.config.bypassed != cfg.bypassed {
                     send(ClapTrackCommand::SetBypassed {
                         track_id,
@@ -1972,7 +1994,7 @@ impl DawApp {
                 continue;
             }
 
-            let state_opt = (!cfg.state_blob.is_empty()).then_some(cfg.state_blob.as_slice());
+            let state_opt = (!cfg.state_blob.is_empty()).then_some(cfg.state_blob.as_ref());
             match LoadedClapPlugin::load_from_path(
                 Path::new(&cfg.bundle_path),
                 &cfg.plugin_id,
@@ -2085,7 +2107,15 @@ impl DawApp {
         let mut redo_requested = false;
         let mut save_requested = false;
         let mut octave_delta: i8 = 0;
-        let focused_widget = ctx.egui_wants_keyboard_input();
+        if self.bottom_tab == BottomTab::Mixer && self.project.tracks.len() < daw_core::MAX_TRACKS
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::T)) {
+            self.history.record_snapshot(&self.project);
+            let (id, cmd) = append_track(&mut self.project);
+            self.send_command(cmd);
+            self.selected_track_id = Some(id);
+            self.selected_clip = None;
+            self.update_dirty_state();
+        }
 
         ctx.input_mut(|input| {
             // Check Ctrl/Cmd chords FIRST so Z/Y/S shortcuts never trigger QWERTY piano or octave shifts.
@@ -2107,7 +2137,6 @@ impl DawApp {
                 && !input.modifiers.mac_cmd;
 
             if no_cmd_mod
-                && !focused_widget
                 && input.consume_key(egui::Modifiers::NONE, egui::Key::Space)
             {
                 toggle_play = true;
@@ -2115,7 +2144,7 @@ impl DawApp {
             if input.key_pressed(egui::Key::Escape) {
                 panic_all = true;
             }
-            if self.computer_keyboard_enabled && !focused_widget && no_cmd_mod {
+            if self.computer_keyboard_enabled && no_cmd_mod {
                 if input.key_pressed(egui::Key::Z) {
                     octave_delta -= 1;
                 }
@@ -2126,8 +2155,7 @@ impl DawApp {
 
             for &(key, semitone_offset) in QWERTY_PIANO_KEYS {
                 if self.computer_keyboard_enabled
-                    && !focused_widget
-                    && no_cmd_mod
+                        && no_cmd_mod
                     && input.key_pressed(key)
                     && !self.qwerty_held.contains_key(&key)
                 {
@@ -2288,8 +2316,7 @@ impl DawApp {
                         ui.spacing_mut().slider_width =
                             (ui.available_width() - value_w - 2.0 * ui.spacing().item_spacing.x).max(48.0);
                         let mut position = mixer::gain_to_fader(track.volume);
-                        let slider = ui
-                            .add(egui::Slider::new(&mut position, 0.0..=1.0).show_value(false))
+                        let slider = mixer::volume_slider(ui, &mut position, false)
                             .on_hover_text(if vol_auto {
                                 "Volume is automated (Read) — switch the track's Volume lane to Off to control it here"
                             } else {
@@ -2341,8 +2368,7 @@ impl DawApp {
                         let value_w = 64.0;
                         ui.spacing_mut().slider_width =
                             (ui.available_width() - value_w - 2.0 * ui.spacing().item_spacing.x).max(48.0);
-                        let slider = ui
-                            .add(egui::Slider::new(&mut track.pan, -1.0..=1.0).show_value(false))
+                        let slider = mixer::pan_slider(ui, &mut track.pan)
                             .on_hover_text(if pan_auto {
                                 "Pan is automated (Read) — switch the track's Pan lane to Off to control it here"
                             } else {
@@ -2756,12 +2782,13 @@ impl eframe::App for DawApp {
             )
         });
         self.sync_selection_bounds();
+        self.draw_command_palette(&ctx, ui_time);
         self.handle_keyboard_input(&ctx, ui_time);
 
         // Undo needs the pre-edit project, but cloning it every frame is costly for big
         // sessions. Edits only come from input, so skip the copy on hover-only frames
         // (idle, playback) and while an already-started drag is just moving.
-        let frame_before = frame_may_edit(&ctx, self.gesture_in_progress)
+        let frame_before = (frame_may_edit(&ctx, self.gesture_in_progress) || self.timeline.is_renaming() || self.project_title_draft.is_some())
             .then(|| self.project.clone());
         let mut frame_gesture_active = false;
         let mut frame_discrete_edited = false;
@@ -2866,6 +2893,7 @@ impl eframe::App for DawApp {
                         }
                     });
                     ui.menu_button("Edit", |ui| {
+                        if item(ui, "Find command…", Some("Ctrl+K".into())) { self.palette.open(); ui.close(); }
                         ui.set_min_width(220.0);
                         let ctx = ui.ctx().clone();
                         if ui
@@ -2935,6 +2963,7 @@ impl eframe::App for DawApp {
                         }
                         ui.separator();
                         ui.checkbox(&mut self.show_synth_panel, "Track Inspector");
+                        ui.checkbox(&mut self.transport.show_overview, "Song overview");
                         ui.checkbox(&mut self.show_keyboard_panel, "Keyboard Panel");
                         let mut tips = !self.tips_dismissed;
                         if ui.checkbox(&mut tips, "Tips Strip").changed() {
@@ -2947,40 +2976,29 @@ impl eframe::App for DawApp {
                             ui.close();
                             self.show_shortcuts = true;
                         }
-                        if item(ui, "Show Tips", None) {
-                            ui.close();
-                            self.tips_dismissed = false;
-                            self.save_settings();
-                        }
+                        self.draw_tip_strip(ui);
                     });
                     if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F1)) {
                         self.show_shortcuts = !self.show_shortcuts;
                     }
 
-                    let file_name = self
-                        .current_project_path
-                        .as_ref()
-                        .and_then(|p| p.file_name())
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("Untitled");
                     ui.add_space(10.0);
-                    ui.scope(|ui| {
-                        ui.set_max_width((ui.available_width() * 0.32).min(360.0));
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(file_name)
-                                    .size(12.0)
-                                    .color(theme::palette::TEXT_MUTED),
-                            )
-                            .truncate(),
-                        )
-                        .on_hover_text(
-                            self.current_project_path.as_ref().map_or_else(
-                                || "Not saved yet".to_owned(),
-                                |p| p.display().to_string(),
-                            ),
-                        );
-                    });
+                    if let Some(draft) = &mut self.project_title_draft {
+                        let edit = ui.add(egui::TextEdit::singleline(draft).desired_width(130.0));
+                        if !edit.has_focus() && !edit.lost_focus() { edit.request_focus(); }
+                        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            self.project_title_draft = None;
+                        } else if edit.lost_focus() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            let name = draft.trim();
+                            if !name.is_empty() && self.project.name != name {
+                                self.project.name = name.to_owned();
+                                frame_discrete_edited = true;
+                            }
+                            self.project_title_draft = None;
+                        }
+                    } else if ui.button(&self.project.name).on_hover_text("Rename project").clicked() {
+                        self.project_title_draft = Some(self.project.name.clone());
+                    }
                     if self.is_dirty {
                         let save_hint = format!(
                             "Unsaved changes. Click to save ({}).",
@@ -2989,7 +3007,7 @@ impl eframe::App for DawApp {
                         if ui
                             .add(
                                 egui::Label::new(
-                                    egui::RichText::new("●  Edited")
+                                    egui::RichText::new("Unsaved · Ctrl+S")
                                         .size(11.0)
                                         .color(theme::role::SOLO),
                                 )
@@ -3001,7 +3019,7 @@ impl eframe::App for DawApp {
                         {
                             self.save_project_or_pick(false, ui_time);
                         }
-                    }
+                    } else if self.current_project_path.is_some() { ui.weak("Saved"); }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         use theme::{Button, Icon, OnStyle, palette, role};
@@ -3024,9 +3042,7 @@ impl eframe::App for DawApp {
                         theme::status_dot(ui, if online { role::ONLINE } else { role::DANGER });
                         if ui
                             .add(
-                                Button::new("Export WAV…")
-                                    .small()
-                                    .toggled(self.files.export.open, role::ACCENT, OnStyle::Tint)
+                                Button::primary("Export").small()
                                     .tooltip("Render the song to a WAV file"),
                             )
                             .clicked()
@@ -3079,6 +3095,7 @@ impl eframe::App for DawApp {
                 self.transport
                     .marker_ticks
                     .extend(self.project.markers.iter().map(|m| m.tick));
+                let previous_bpm = self.project.transport.bpm;
                 let transport_out = self.transport.ui(
                     ui,
                     &mut self.project.transport,
@@ -3101,6 +3118,16 @@ impl eframe::App for DawApp {
                     },
                     cmd_tx,
                 );
+                if previous_bpm != self.project.transport.bpm {
+                    let ratio = self.project.transport.bpm / previous_bpm;
+                    for clip in self.project.tracks.iter_mut().flat_map(|t| &mut t.audio_clips) {
+                        clip.length_ticks = ((clip.length_ticks as f64 * ratio).round() as u64).max(1);
+                        clip.fade_in_ticks = (clip.fade_in_ticks as f64 * ratio).round() as u64;
+                        clip.fade_out_ticks = (clip.fade_out_ticks as f64 * ratio).round() as u64;
+                        clip.clamp_fades();
+                    }
+                    self.sync_audio_clips_to_engine();
+                }
                 if transport_out.open_audio_settings {
                     self.show_audio_settings = true;
                 }
@@ -3135,6 +3162,23 @@ impl eframe::App for DawApp {
                 frame_discrete_edited |= transport_out.discrete_edited;
             });
 
+        if let Some(message) = self.status_errors.last().cloned().or_else(|| self.status_info.as_ref().map(|entry| entry.0.clone())) {
+            egui::Area::new(egui::Id::unique("status_snackbar"))
+                .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0,-32.0))
+                .order(egui::Order::Foreground).show(&ctx, |ui| {
+                    egui::Frame::popup(ui.style()).fill(theme::palette::BG3).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.set_max_width(480.0);
+                            ui.label(&message);
+                            if message.starts_with("Exported ") && ui.button("Show in Folder").clicked() { self.show_export_folder(ui_time); }
+                            if message.starts_with("Deleted ") && self.history.can_undo() && ui.button("Undo").clicked() { self.perform_undo(ui_time); }
+                            if message.contains("missing") && ui.button("Locate…").clicked() { self.files.show_missing_media = true; }
+                            if self.audio_host.is_none() && ui.button("Set Up Audio").clicked() { self.show_audio_settings = true; }
+                            if ui.small_button("×").on_hover_text("Dismiss message").clicked() && self.status_errors.pop().is_none() { self.status_info = None; }
+                        });
+                    });
+                });
+        }
         // Status bar: messages on the left (errors stay until dismissed), audio on the right.
         egui::Panel::bottom("status_bar")
             .exact_size(24.0)
@@ -3144,71 +3188,8 @@ impl eframe::App for DawApp {
                     .inner_margin(egui::Margin::symmetric(10, 0)),
             )
             .show(ui, |ui| {
-                use theme::{Button, Icon, palette, role};
+                use theme::{palette, role};
                 ui.horizontal_centered(|ui| {
-                    let mut dismiss = false;
-                    let mut dismiss_all = false;
-                    if let Some(msg) = self.status_errors.last() {
-                        let (rect, _) =
-                            ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
-                        theme::paint_icon(ui.painter(), Icon::Alert, rect.center(), 12.0, role::SOLO);
-                        let count = self.status_errors.len();
-                        let all = self.status_errors.join("
-");
-                        ui.scope(|ui| {
-                            ui.set_max_width(ui.available_width() * 0.45);
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(msg)
-                                        .size(12.0)
-                                        .color(egui::Color32::from_rgb(255, 170, 170)),
-                                )
-                                .truncate(),
-                            )
-                            .on_hover_text(&all);
-                        });
-                        if count > 1 {
-                            ui.label(
-                                egui::RichText::new(format!("+{} more", count - 1))
-                                    .size(11.0)
-                                    .color(palette::TEXT_FAINT),
-                            )
-                            .on_hover_text(&all);
-                        }
-                        dismiss = ui
-                            .add(
-                                Button::icon(Icon::Close)
-                                    .small()
-                                    .kind(theme::Kind::Ghost)
-                                    .tooltip(if count > 1 {
-                                        "Dismiss this error (Shift-click: dismiss all)"
-                                    } else {
-                                        "Dismiss"
-                                    }),
-                            )
-                            .clicked();
-                        dismiss_all = dismiss && ui.input(|i| i.modifiers.shift);
-                    }
-                    if let Some((msg, _)) = &self.status_info {
-                        if !self.status_errors.is_empty() {
-                            ui.add_space(8.0);
-                        }
-                        ui.scope(|ui| {
-                            ui.set_max_width(ui.available_width() * 0.5);
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(msg).size(12.0).color(palette::TEXT_MUTED),
-                                )
-                                .truncate(),
-                            )
-                            .on_hover_text(msg);
-                        });
-                    }
-                    if dismiss_all {
-                        self.status_errors.clear();
-                    } else if dismiss {
-                        self.status_errors.pop();
-                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let detail = self.audio_host.as_ref().map_or_else(
                             || "No audio output".to_owned(),
@@ -3380,7 +3361,7 @@ impl eframe::App for DawApp {
 
         // 4. Central Panel: Top ~32% Arrangement + Bottom ~68% tabbed Piano Roll | Mixer.
         egui::CentralPanel::default().show(ui, |ui| {
-            self.draw_tip_strip(ui);
+
             let previous_tab = self.bottom_tab;
             theme::tabs(
                 ui,
@@ -3448,6 +3429,7 @@ impl eframe::App for DawApp {
                     duplicated_track_id = t_out.duplicate_track_id;
                     if t_out.open_clip_editor {
                         self.editor_focus = EditorFocus::PianoRoll;
+                        ui.ctx().memory_mut(|m| m.stop_text_input());
                     }
                     if let Some(path) = t_out.relink_path {
                         self.files.picker = Some(FilePicker::RelinkAudio(path));
@@ -3492,6 +3474,10 @@ impl eframe::App for DawApp {
                 frame_discrete_edited = true;
             }
             if let Some(del_tid) = deleted_track_id
+                && self.record_session.as_ref().is_some_and(|session| session.track_id == del_tid)
+            {
+                self.set_status("Finish recording before deleting this track", true, ui_time);
+            } else if let Some(del_tid) = deleted_track_id
                 && self.project.delete_track(del_tid)
             {
                 let mut released = Vec::new();
@@ -3723,10 +3709,10 @@ impl eframe::App for DawApp {
                                     timeline_dirty = true;
                                     frame_discrete_edited = true;
                                 }
-                                if ui.add(theme::Button::new("Import Audio…").large()).clicked() {
-                                    self.files.picker = Some(FilePicker::ImportAudio);
+                                if ui.add(theme::Button::new("Import Audio or MIDI").large()).clicked() {
+                                    self.files.picker = Some(FilePicker::ImportMedia);
                                 }
-                                if ui.add(theme::Button::new("Open Demo").large()).clicked() {
+                                if ui.add(theme::Button::new("Open 4-Bar Demo").large()).clicked() {
                                     self.request_project_action(ProjectAction::Demo, ui_time);
                                     skip_frame_undo = true;
                                 }
@@ -3799,8 +3785,6 @@ impl eframe::App for DawApp {
                         ui,
                         &mut self.project,
                         &mut self.selected_track_id,
-                        self.meter_peak_left,
-                        self.meter_peak_right,
                         compact,
                     );
                     for cmd in m_out.commands {
@@ -4114,7 +4098,7 @@ fn blank_project() -> Project {
 /// that registers it.
 pub(crate) fn append_track(project: &mut Project) -> (u64, Command) {
     let idx = project.tracks.len() + 1;
-    let id = project.add_track(format!("Track {idx}"));
+    let id = project.add_track(format!("Track {idx}")).unwrap();
     let t = project.track(id).expect("track was just added");
     let cmd = Command::UpsertTrack {
         track_id: t.id,
@@ -4294,8 +4278,8 @@ mod tests {
     fn alt_click_solo_isolates_and_alt_click_mute_clears() {
         let mut project = empty_project();
         let a = project.tracks[0].id;
-        let b = project.add_track("B");
-        let c = project.add_track("C");
+        let b = project.add_track("B").unwrap();
+        let c = project.add_track("C").unwrap();
         let solos = |p: &Project| p.tracks.iter().map(|t| t.solo).collect::<Vec<_>>();
         click_solo(&mut project, a, false);
         click_solo(&mut project, c, false);

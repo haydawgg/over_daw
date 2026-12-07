@@ -1019,11 +1019,9 @@ pub fn editor_heading(ui: &mut Ui, text: &str, active: bool) -> Response {
 pub fn pane_focus_frame(ui: &Ui, top: f32, active: bool) {
     if active {
         let used = ui.min_rect();
-        ui.painter().rect_stroke(
-            egui::Rect::from_min_max(egui::pos2(used.left(), top), used.max),
-            CornerRadius::same(4),
-            Stroke::new(1.5, role::ACCENT_HOVER.gamma_multiply(0.6)),
-            StrokeKind::Inside,
+        ui.painter().line_segment(
+            [egui::pos2(used.left(), top), egui::pos2(used.right(), top)],
+            Stroke::new(2.0, role::ACCENT_HOVER),
         );
     }
 }

@@ -15,7 +15,7 @@ use crate::graph::{AudioEngine, EngineChannels, MAX_BLOCK_FRAMES};
 const EXPORT_CHUNK_FRAMES: usize = 512;
 
 /// Target sample encoding for exported WAV files.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WavFormat {
     #[default]
     Pcm16,
@@ -34,7 +34,7 @@ impl WavFormat {
 }
 
 /// Song span rendered during offline WAV export.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ExportRange {
     LoopRegion,
     #[default]
@@ -84,7 +84,7 @@ impl ExportRange {
 }
 
 /// Configuration for [`export_project_to_wav`].
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq)]
 pub struct ExportConfig {
     pub sample_rate: u32,
     pub format: WavFormat,
@@ -104,7 +104,7 @@ impl Default for ExportConfig {
 }
 
 /// Summary returned when an offline WAV export succeeds.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq)]
 pub struct ExportSummary {
     pub frames_written: u64,
     pub duration_secs: f64,
@@ -262,7 +262,8 @@ pub fn export_project_to_wav_with_options(
     let (mut engine, mut channels) =
         AudioEngine::from_project_with_audio(sample_rate, project, audio_schedule);
 
-    for track in project.tracks.iter().take(MAX_TRACKS) {
+    let any_solo = project.tracks.iter().take(MAX_TRACKS).any(|track| track.solo);
+    for track in project.tracks.iter().take(MAX_TRACKS).filter(|track| !track.muted && (!any_solo || track.solo)) {
         for (role, cfg_opt) in [
             (ClapPluginRole::Instrument, track.clap_instrument.as_ref()),
             (ClapPluginRole::Effect, track.clap_effect.as_ref()),
@@ -275,7 +276,7 @@ pub fn export_project_to_wav_with_options(
                 plugin_id: cfg.plugin_id.clone(),
                 source,
             };
-            let state_opt = (!cfg.state_blob.is_empty()).then_some(cfg.state_blob.as_slice());
+            let state_opt = (!cfg.state_blob.is_empty()).then_some(cfg.state_blob.as_ref());
             let (loaded, node) = LoadedClapPlugin::load_from_path(
                 Path::new(&cfg.bundle_path),
                 &cfg.plugin_id,

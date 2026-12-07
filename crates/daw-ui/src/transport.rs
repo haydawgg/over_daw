@@ -55,6 +55,7 @@ pub struct TransportBar {
     show_clock: bool,
     /// Marker positions to draw on the overview (set by the app each frame).
     pub marker_ticks: Vec<u64>,
+    pub show_overview: bool,
     /// Overview drag: ticks between the visible window's left edge and the pointer.
     overview_grab: Option<u64>,
 }
@@ -71,6 +72,7 @@ impl Default for TransportBar {
             taps: Vec::new(),
             show_clock: false,
             marker_ticks: Vec::new(),
+            show_overview: true,
             overview_grab: None,
         }
     }
@@ -260,7 +262,6 @@ impl TransportBar {
             let glow = if record.recording {
                 0.35 + 0.65 * theme::pulse(ui.ctx(), 1.0)
             } else if counting.is_some() {
-                ui.ctx().request_repaint();
                 record.count_in_flash
             } else {
                 0.0
@@ -509,7 +510,7 @@ impl TransportBar {
             // so a beat-level loop set on the ruler shows exactly and can be typed.
             let ticks_per_beat = sig.ticks_per_beat().max(1);
             let beats_per_bar = (ticks_per_bar / ticks_per_beat).max(1);
-            let max_beats = u64::from(max_bars) * beats_per_bar;
+            let max_beats = (u64::from(max_bars) + 16) * beats_per_bar;
             let region = transport.loop_region;
             let mut start_beat = (region.start_tick / ticks_per_beat).min(max_beats - 1);
             let mut end_beat = region
@@ -612,6 +613,7 @@ impl TransportBar {
 
         // Interactive bar progress & click-to-seek strip.
         ui.add_space(4.0);
+        if !self.show_overview { return out; }
         out.overview_tick = self.draw_bar_progress(
             ui,
             transport,
@@ -639,7 +641,7 @@ impl TransportBar {
         let sig = transport.time_signature;
         let ticks_per_bar = sig.ticks_per_bar().max(1);
         let total_ticks = u64::from(total_display_bars.max(4)) * ticks_per_bar;
-        let desired_size = egui::vec2(ui.available_width().max(120.0), 36.0);
+        let desired_size = egui::vec2(ui.available_width().max(120.0), 22.0);
         let (rect, resp) = ui.allocate_exact_size(desired_size, egui::Sense::click_and_drag());
         let resp = resp.on_hover_text("Click to seek · drag the highlighted window to scroll the arrangement");
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Song overview"));
@@ -667,7 +669,7 @@ impl TransportBar {
             let target = seek_tick.saturating_sub(self.overview_grab.unwrap_or(0));
             if resp.clicked() || resp.drag_started() || self.last_seek_tick != Some(target) {
                 self.last_seek_tick = Some(target);
-                navigate_to = Some(target);
+                navigate_to = resp.dragged().then_some(target);
                 // A plain click seeks. Dragging the overview pans the arranger.
                 if resp.clicked() {
                     self.issue_seek_tick(seek_tick, transport, cmd_tx);
@@ -776,7 +778,7 @@ impl TransportBar {
 
         // Playhead needle: only wrap when loop is enabled; clamp past end otherwise.
         let (needle_tick, past_end) = if transport.loop_region.enabled {
-            (self.playhead_tick % total_ticks.max(1), false)
+            (self.playhead_tick.min(total_ticks), false)
         } else {
             (
                 self.playhead_tick.min(total_ticks),

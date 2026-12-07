@@ -80,6 +80,8 @@ pub fn parse_midi_bytes(data: &[u8]) -> Option<LiveMidiEvent> {
         0x80 => Some(LiveMidiEvent::NoteOff { pitch: d1 }),
         // CC 120 (All Sound Off) and CC 123 (All Notes Off)
         0xB0 if d1 == 120 || d1 == 123 => Some(LiveMidiEvent::AllNotesOff),
+        0xB0 => Some(LiveMidiEvent::ControlChange { cc: d1, value: d2 }),
+        0xE0 => Some(LiveMidiEvent::PitchBend((i16::from(d2) << 7 | i16::from(d1)) - 8192)),
         _ => None,
     }
 }
@@ -330,8 +332,8 @@ mod tests {
         assert_eq!(parse_midi_bytes(&[]), None);
         assert_eq!(parse_midi_bytes(&[0x90, 60]), None);
         assert_eq!(parse_midi_bytes(&[0xF8]), None);
-        assert_eq!(parse_midi_bytes(&[0xB0, 64, 127]), None);
-        assert_eq!(parse_midi_bytes(&[0xE0, 0, 64]), None);
+        assert_eq!(parse_midi_bytes(&[0xB0, 64, 127]), Some(LiveMidiEvent::ControlChange { cc: 64, value: 127 }));
+        assert_eq!(parse_midi_bytes(&[0xE0, 0, 64]), Some(LiveMidiEvent::PitchBend(0)));
         assert_eq!(parse_midi_bytes(&[0xF0, 0x7E, 0x7F, 0xF7]), None);
     }
 }

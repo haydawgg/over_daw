@@ -224,6 +224,10 @@ impl Default for TimelineView {
 }
 
 impl TimelineView {
+    pub fn is_renaming(&self) -> bool {
+        self.renaming.is_some() || self.clip_renaming.is_some() || self.marker_renaming.is_some()
+    }
+
     /// Clears per-track UI state (open automation lanes, active drags/menus) for a deleted track.
     pub(crate) fn clear_track_ui_state(&mut self, track_id: u64) {
         self.automation_view.remove(&track_id);
@@ -304,6 +308,7 @@ impl TimelineView {
             // Ctrl+T works from any pane; the piano keys ignore Ctrl chords.
             let add_track_shortcut = can_add_track
                 && crate::editor_shortcuts_allowed(ui.ctx())
+                && !ui.ctx().text_edit_focused()
                 && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::T));
             if ui
                 .add_enabled(
@@ -1068,6 +1073,7 @@ Double-click or press F2 to rename · right-click for track options"
                                         .or_else(|| lane_resp.interact_pointer_pos())
                                 {
                                     *editor_focus = EditorFocus::Timeline;
+                                    ui.ctx().memory_mut(|m| m.stop_text_input());
                                     *selected_track_id = Some(track_id);
                                     if let Some((clip_id, fade_out)) = fade_handle_hit(
                                         &project.tracks[track_idx],
@@ -1117,6 +1123,7 @@ Double-click or press F2 to rename · right-click for track options"
                                     && let Some(pos) = lane_resp.interact_pointer_pos()
                                 {
                                     *editor_focus = EditorFocus::Timeline;
+                                    ui.ctx().memory_mut(|m| m.stop_text_input());
                                     *selected_track_id = Some(track_id);
                                     if let Some((hit, _, _)) = find_any_clip_hit(
                                         &project.tracks[track_idx],
@@ -1161,6 +1168,7 @@ Double-click or press F2 to rename · right-click for track options"
                                     && let Some(pos) = lane_resp.interact_pointer_pos()
                                 {
                                     *editor_focus = EditorFocus::Timeline;
+                                    ui.ctx().memory_mut(|m| m.stop_text_input());
                                     let hit = find_any_clip_hit(
                                         &project.tracks[track_idx],
                                         lane_rect,
@@ -1201,6 +1209,7 @@ Double-click or press F2 to rename · right-click for track options"
                                     && let Some(pos) = lane_resp.interact_pointer_pos()
                                 {
                                     *editor_focus = EditorFocus::Timeline;
+                                    ui.ctx().memory_mut(|m| m.stop_text_input());
                                     *selected_track_id = Some(track_id);
                                     self.menu_clip = find_any_clip_hit(
                                         &project.tracks[track_idx],
@@ -1273,21 +1282,6 @@ Double-click or press F2 to rename · right-click for track options"
                                     LANE_BG
                                 };
                                 lp.rect_filled(lane_rect, 0.0, lane_bg);
-                                // An empty lane says how to fill it.
-                                let lane_track = &project.tracks[track_idx];
-                                if lane_track.clips.is_empty()
-                                    && lane_track.audio_clips.is_empty()
-                                    && lane_rect.height() >= 24.0
-                                {
-                                    lp.text(
-                                        egui::pos2(lp.clip_rect().left() + 12.0, lane_rect.center().y),
-                                        egui::Align2::LEFT_CENTER,
-                                        "Double-click to add a MIDI clip · drop audio files here · right-click for more",
-                                        egui::FontId::proportional(11.0),
-                                        theme::palette::TEXT_FAINT,
-                                    );
-                                }
-
                                 for beat in visible_beats(
                                     lane_rect.left(),
                                     lp.clip_rect(),
@@ -1659,6 +1653,7 @@ Double-click or press F2 to rename · right-click for track options"
                                 );
                                 self.file_drop_target = Some((track, tick));
                                 if ui.input(|input| !input.raw.hovered_files.is_empty()) {
+                                    ui.painter().rect_filled(rect, 2.0, theme::role::ACCENT.gamma_multiply(0.18));
                                     let x = rect.left() + tick as f32 * px_per_tick;
                                     ui.painter().vline(
                                         x,
@@ -1810,7 +1805,7 @@ Double-click or press F2 to rename · right-click for track options"
                                         let min_len = snap_step.max(60);
                                         let (next_start, next_length) = if start {
                                             let next = clip
-                                                .trim_start_tick(project, track_id, tick)
+                                                .trim_start_tick(project, track_id, tick.min(end.saturating_sub(min_len.min(length))))
                                                 .unwrap_or(old_start);
                                             (next, end.saturating_sub(next).max(1))
                                         } else {
@@ -1857,6 +1852,7 @@ Double-click or press F2 to rename · right-click for track options"
                                     {
                                         let tick = pointer_tick(pos, *rect, px_per_tick);
                                         let end = ac.start_tick.saturating_add(ac.length_ticks);
+                                        let previous = (ac.fade_in_ticks, ac.fade_out_ticks);
                                         if fade_out {
                                             ac.fade_out_ticks = end
                                                 .saturating_sub(tick)
@@ -1866,6 +1862,7 @@ Double-click or press F2 to rename · right-click for track options"
                                                 .saturating_sub(ac.start_tick)
                                                 .min(ac.length_ticks.saturating_sub(ac.fade_out_ticks));
                                         }
+                                        out.audio_clips_dirty |= previous != (ac.fade_in_ticks, ac.fade_out_ticks);
                                         let fade = if fade_out { ac.fade_out_ticks } else { ac.fade_in_ticks };
                                         let secs = fade as f64 / f64::from(PPQ) * 60.0
                                             / project.transport.bpm.max(1.0);
@@ -2308,7 +2305,7 @@ Double-click or press F2 to rename · right-click for track options"
         // Delete selected MIDI or audio clip on Delete/Backspace when timeline has exclusive focus.
         let owns_shortcuts = *editor_focus == EditorFocus::Timeline
             && crate::editor_shortcuts_allowed(ui.ctx())
-            && (clip_has_focus || !ui.ctx().egui_wants_keyboard_input());
+            && (clip_has_focus || !ui.ctx().text_edit_focused());
         if owns_shortcuts {
             if ui.input_mut(|i| {
                 i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::D)
@@ -3567,6 +3564,7 @@ fn pointer_tick(pos: egui::Pos2, lane: egui::Rect, pixels_per_tick: f32) -> u64 
 }
 
 fn paint_placement(ui: &egui::Ui, rect: egui::Rect, label: &str) {
+    ui.painter().vline(rect.left(), ui.clip_rect().y_range(), egui::Stroke::new(1.0, theme::role::ACCENT));
     let painter = ui.painter_at(rect.intersect(ui.clip_rect()));
     painter.rect_filled(
         rect,
@@ -4189,7 +4187,7 @@ mod tests {
         let mut view = TimelineView::default();
         let mut project = crate::empty_project();
         let t1 = project.tracks[0].id;
-        let t2 = project.add_track("Bass");
+        let t2 = project.add_track("Bass").unwrap();
         let a = project.add_clip(t1, "A", 0, 1_920).unwrap();
         let _b = project.add_clip(t2, "B", 1_920, 1_920).unwrap();
         let mut selected_track = Some(t1);
@@ -4254,7 +4252,7 @@ mod tests {
         let mut view = TimelineView::default();
         let mut project = crate::empty_project();
         let t1 = project.tracks[0].id;
-        let t2 = project.add_track("Bass");
+        let t2 = project.add_track("Bass").unwrap();
         let a = SelectedClip::Midi(project.add_clip(t1, "A", 0, 1_920).unwrap());
         let b = SelectedClip::Midi(project.add_clip(t2, "B", 1_920, 1_920).unwrap());
         let mut selected_track = Some(t1);
@@ -4313,7 +4311,7 @@ mod tests {
         let mut view = TimelineView::default();
         let mut project = crate::empty_project();
         let t1 = project.tracks[0].id;
-        let t2 = project.add_track("Bass");
+        let t2 = project.add_track("Bass").unwrap();
         let clip = project.add_clip(t1, "A", 0, 1_920).unwrap();
         let mut selected_track = Some(t1);
         let mut selected_clip = None;
@@ -4450,7 +4448,7 @@ mod tests {
         let mut view = TimelineView::default();
         let mut project = crate::empty_project();
         let t1 = project.tracks[0].id;
-        let t2 = project.add_track("Bass");
+        let t2 = project.add_track("Bass").unwrap();
         let c1 = project.add_clip(t1, "Hook", 0, 1_920).unwrap();
         let mut selected_track = Some(t1);
         let mut selected_clip = Some(SelectedClip::Midi(c1));
@@ -4506,7 +4504,7 @@ mod tests {
         ctx.enable_accesskit();
         let mut project = crate::empty_project();
         for index in 0..3 {
-            let track = project.add_track(format!("Track {index} check"));
+            let track = project.add_track(format!("Track {index} check")).unwrap();
             project
                 .add_clip(track, format!("Clip {index} check"), 0, 1_920)
                 .unwrap();

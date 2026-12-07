@@ -137,12 +137,10 @@ impl MixerView {
         ui: &mut egui::Ui,
         project: &mut Project,
         selected_track_id: &mut Option<u64>,
-        master_peak_left: f32,
-        master_peak_right: f32,
         compact: bool,
     ) -> MixerOutput {
         let mut out = MixerOutput::default();
-        self.master_meter.push(master_peak_left, master_peak_right);
+        self.track_meters.retain(|id, _| project.track(*id).is_some());
 
         let show_fx = !compact || self.show_fx_in_compact;
         let any_clipped =
@@ -368,15 +366,7 @@ impl MixerView {
                                                     "Drag or type: L40, C, R25"
                                                 };
                                                 ui.horizontal(|ui| {
-                                                    let pan_resp = ui
-                                                        .add(
-                                                            egui::Slider::new(
-                                                                &mut track.pan,
-                                                                -1.0..=1.0,
-                                                            )
-                                                            .show_value(false),
-                                                        )
-                                                        .on_hover_text(pan_tip);
+                                                    let pan_resp = pan_slider(ui, &mut track.pan).on_hover_text(pan_tip);
                                                     if pan_resp.double_clicked() {
                                                         track.pan = 0.0;
                                                         out.commands.push(Command::SetTrackPan {
@@ -864,6 +854,12 @@ impl MixerView {
 }
 
 /// Volume controls accept both dragging and a double click to reset to unity.
+pub(crate) fn pan_slider(ui: &mut egui::Ui, pan: &mut f32) -> egui::Response {
+    let response = ui.add(egui::Slider::new(pan, -1.0..=1.0).show_value(false));
+    let clicks = response.interact(egui::Sense::click());
+    response.union(clicks)
+}
+
 pub(crate) fn volume_slider(
     ui: &mut egui::Ui,
     position: &mut f32,
@@ -1255,7 +1251,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    changes = mixer.ui(ui, &mut project, &mut selected, 0.0, 0.0, false);
+                    changes = mixer.ui(ui, &mut project, &mut selected, false);
                 },
             );
             output.textures_delta.clear();

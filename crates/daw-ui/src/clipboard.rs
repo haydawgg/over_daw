@@ -201,9 +201,7 @@ pub(crate) fn paste_clips(
                 let mut clip = source.clone();
                 clip.id = project.allocate_id();
                 clip.start_tick = start;
-                for note in &mut clip.notes {
-                    note.id = project.allocate_id();
-                }
+                clip.reassign_note_ids(|| project.allocate_id());
                 let selected = SelectedClip::Midi(clip.id);
                 project.tracks[index].clips.push(clip);
                 selected
@@ -449,8 +447,8 @@ mod tests {
     fn clip_groups_keep_their_shape_through_copy_duplicate_and_move() {
         let mut project = crate::empty_project();
         let t1 = project.tracks[0].id;
-        let t2 = project.add_track("Bass");
-        let t3 = project.add_track("Keys");
+        let t2 = project.add_track("Bass").unwrap();
+        let t3 = project.add_track("Keys").unwrap();
         let a = SelectedClip::Midi(project.add_clip(t1, "A", 1_920, 1_920).unwrap());
         let b = SelectedClip::Midi(project.add_clip(t2, "B", 3_840, 3_840).unwrap());
         let group = [(t1, a), (t2, b)];

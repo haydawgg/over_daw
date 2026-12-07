@@ -1041,6 +1041,7 @@ dependencies = [
  "hound",
  "midir",
  "rtrb",
+ "serde",
  "symphonia",
 ]
 
@@ -1056,6 +1057,7 @@ dependencies = [
  "rtrb",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

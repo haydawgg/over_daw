@@ -295,7 +295,7 @@ mod tests {
     fn midi_export_and_import_round_trip_preserves_bpm_tracks_and_notes() {
         let mut project = Project::demo_4bar();
         project.transport.bpm = 136.0;
-        let t2 = project.add_track("Counter Melody");
+        let t2 = project.add_track("Counter Melody").unwrap();
         let c2 = project.add_clip(t2, "Melody", 960, 3_840).unwrap();
         project.add_note(t2, c2, 72, 112, 0, 480).unwrap();
         project.add_note(t2, c2, 76, 98, 480, 960).unwrap();

@@ -66,6 +66,8 @@ impl SelectedClip {
                 right.id = project.allocate_id();
                 right.start_tick = tick;
                 right.length_ticks = length - cut;
+                right.trimmed_notes.clear();
+                right.offset_ticks = 0;
                 right.notes = notes_in_range(&right.notes, cut, length);
                 for note in &mut right.notes {
                     note.id = project.allocate_id();
@@ -131,16 +133,7 @@ impl SelectedClip {
         match self {
             Self::Midi(id) => {
                 let clip = project.clip_mut(track, id).unwrap();
-                if next > start {
-                    clip.notes = notes_in_range(&clip.notes, next - start, length);
-                } else {
-                    let shift = start - next;
-                    for note in &mut clip.notes {
-                        note.start_tick = note.start_tick.saturating_add(shift);
-                    }
-                }
-                clip.start_tick = next;
-                clip.length_ticks = new_len;
+                clip.trim_left(next);
             }
             Self::Audio(id) => {
                 let elapsed = tick_seconds(next.abs_diff(start), project);
@@ -186,7 +179,7 @@ mod tests {
     fn clip_move_cross_track_duplicate_split_and_left_trim() {
         let mut project = crate::empty_project();
         let t1 = project.tracks[0].id;
-        let t2 = project.add_track("Track 2");
+        let t2 = project.add_track("Track 2").unwrap();
         let c1 = project.add_clip(t1, "Verse", 1_920, 3_840).unwrap();
         let _ = project.add_note(t1, c1, 60, 100, 0, 1_920).unwrap();
         let _ = project.add_note(t1, c1, 64, 100, 1_920, 960).unwrap();
@@ -228,6 +221,7 @@ mod tests {
             480
         );
         assert!(SelectedClip::Midi(right).trim_start(&mut project, t2, 3_840 + 1_920));
-        assert_eq!(project.clip(t2, right).unwrap().notes[0].start_tick, 480);
+        assert_eq!(project.clip(t2, right).unwrap().notes[0].start_tick, 0);
+        assert_eq!(project.clip(t2, right).unwrap().notes[0].duration_ticks, 960);
     }
 }

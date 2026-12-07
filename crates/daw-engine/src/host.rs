@@ -157,6 +157,18 @@ impl AudioHost {
             .default_output_config()
             .map_err(|e| AudioHostError::Config(e.to_string()))?;
 
+        let supported = match supported.sample_format() {
+            SampleFormat::F32 | SampleFormat::I16 | SampleFormat::U16 | SampleFormat::I32 |
+            SampleFormat::I24 | SampleFormat::U24 | SampleFormat::U32 | SampleFormat::F64 => supported,
+            unsupported => device.supported_output_configs().map_err(|e| AudioHostError::Config(e.to_string()))?
+                .filter(|range| matches!(range.sample_format(), SampleFormat::F32 | SampleFormat::I32 | SampleFormat::I16))
+                .map(|range| {
+                    let rate = 48_000u32.clamp(range.min_sample_rate(), range.max_sample_rate());
+                    range.with_sample_rate(rate)
+                })
+                .min_by_key(|cfg| (cfg.channels() != 2, cfg.sample_rate().abs_diff(48_000)))
+                .ok_or(AudioHostError::UnsupportedSampleFormat(unsupported))?,
+        };
         let sample_format = supported.sample_format();
         let config: StreamConfig = supported.into();
         let sample_rate = config.sample_rate;
@@ -178,6 +190,9 @@ impl AudioHost {
             SampleFormat::I32 => {
                 build_stream::<i32>(&device, config, engine, Arc::clone(&error_count))?
             }
+            SampleFormat::I24 => build_stream::<cpal::I24>(&device, config, engine, Arc::clone(&error_count))?,
+            SampleFormat::U24 => build_stream::<cpal::U24>(&device, config, engine, Arc::clone(&error_count))?,
+            SampleFormat::U32 => build_stream::<u32>(&device, config, engine, Arc::clone(&error_count))?,
             SampleFormat::F64 => {
                 build_stream::<f64>(&device, config, engine, Arc::clone(&error_count))?
             }

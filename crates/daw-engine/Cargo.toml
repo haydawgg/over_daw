@@ -16,6 +16,7 @@ realtime-dbus = ["cpal/realtime-dbus"]
 daw-core.workspace = true
 cpal.workspace = true
 rtrb.workspace = true
+serde.workspace = true
 hound.workspace = true
 midir.workspace = true
 symphonia.workspace = true

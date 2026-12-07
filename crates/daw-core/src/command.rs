@@ -215,6 +215,8 @@ impl PreparedAudioClips {
 pub enum LiveMidiEvent {
     NoteOn { pitch: u8, velocity: u8 },
     NoteOff { pitch: u8 },
+    ControlChange { cc: u8, value: u8 },
+    PitchBend(i16),
     AllNotesOff,
 }
 
@@ -427,6 +429,7 @@ impl AtomicTrackPeak {
 /// reads the latest snapshot and atomically resets peaks with `swap(0)`.
 #[derive(Debug)]
 pub struct SharedTelemetry {
+    publication: AtomicU64,
     sample_position: AtomicU64,
     playhead_sample: AtomicU64,
     playhead_tick: AtomicU64,
@@ -458,6 +461,7 @@ impl SharedTelemetry {
     #[must_use]
     pub fn new(sample_rate: u32, bpm: f64, loop_enabled: bool) -> Self {
         Self {
+            publication: AtomicU64::new(0),
             sample_position: AtomicU64::new(0),
             playhead_sample: AtomicU64::new(0),
             playhead_tick: AtomicU64::new(0),
@@ -506,7 +510,10 @@ impl SharedTelemetry {
         active_voices: u16,
         applied_seek_generation: u64,
         track_peaks: &[TrackPeakSnapshot],
+        timing: (u32, u64, u32),
     ) {
+        self.publication.fetch_add(1, Ordering::AcqRel);
+        self.publish_timing(timing.0, timing.1, timing.2);
         self.playhead_sample
             .store(playhead_sample, Ordering::Relaxed);
         self.playhead_tick.store(playhead_tick, Ordering::Relaxed);
@@ -540,10 +547,11 @@ impl SharedTelemetry {
 
         self.sample_position
             .store(sample_position, Ordering::Release);
+        self.publication.fetch_add(1, Ordering::Release);
     }
 
     /// Publishes timing details used for count-in display and timestamped MIDI recording.
-    pub fn publish_timing(&self, count_in_beats_left: u32, published_at_ns: u64, block_frames: u32) {
+    fn publish_timing(&self, count_in_beats_left: u32, published_at_ns: u64, block_frames: u32) {
         self.count_in_beats_left
             .store(count_in_beats_left, Ordering::Relaxed);
         self.published_at_ns.store(published_at_ns, Ordering::Relaxed);
@@ -558,7 +566,7 @@ impl SharedTelemetry {
     /// Reads the newest state snapshot and atomically resets master + track peak holds to `0.0`.
     #[must_use]
     pub fn read_and_reset_peaks(&self) -> TelemetrySnapshot {
-        let sample_position = self.sample_position.load(Ordering::Acquire);
+
         let peak_left = f32::from_bits(self.peak_left_bits.swap(0, Ordering::AcqRel));
         let peak_right = f32::from_bits(self.peak_right_bits.swap(0, Ordering::AcqRel));
 
@@ -574,8 +582,12 @@ impl SharedTelemetry {
             }
         }
 
-        TelemetrySnapshot {
-            sample_position,
+        let dsp_load = f32::from_bits(self.dsp_load_bits.swap(0, Ordering::AcqRel));
+        loop {
+        let generation = self.publication.load(Ordering::Acquire);
+        if generation & 1 != 0 { std::hint::spin_loop(); continue; }
+        let snapshot = TelemetrySnapshot {
+            sample_position: self.sample_position.load(Ordering::Relaxed),
             playhead_sample: self.playhead_sample.load(Ordering::Relaxed),
             playhead_tick: self.playhead_tick.load(Ordering::Relaxed),
             playing: self.playing.load(Ordering::Relaxed),
@@ -591,8 +603,11 @@ impl SharedTelemetry {
             count_in_beats_left: self.count_in_beats_left.load(Ordering::Relaxed),
             published_at_ns: self.published_at_ns.load(Ordering::Relaxed),
             block_frames: self.block_frames.load(Ordering::Relaxed),
-            dsp_load: f32::from_bits(self.dsp_load_bits.swap(0, Ordering::AcqRel)),
+            dsp_load,
             overruns: self.overruns.load(Ordering::Relaxed),
+        };
+        std::sync::atomic::fence(Ordering::Acquire);
+        if self.publication.load(Ordering::Relaxed) == generation { return snapshot; }
         }
     }
 }
@@ -679,10 +694,10 @@ mod tests {
         ];
 
         telemetry.publish(
-            512, 512, 20, true, true, 124.5, 48_000, 0.25, 0.80, 3, 1, &t_peaks_1,
+            512, 512, 20, true, true, 124.5, 48_000, 0.25, 0.80, 3, 1, &t_peaks_1, (0,0,0),
         );
         telemetry.publish(
-            1024, 1024, 40, true, true, 124.5, 48_000, 0.65, 0.40, 2, 2, &t_peaks_2,
+            1024, 1024, 40, true, true, 124.5, 48_000, 0.65, 0.40, 2, 2, &t_peaks_2, (0,0,0),
         );
 
         let snap = telemetry.read_and_reset_peaks();

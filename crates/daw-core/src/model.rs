@@ -210,6 +210,49 @@ pub struct Clip {
     pub start_tick: u64,
     pub length_ticks: u64,
     pub notes: Vec<MidiNote>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trimmed_notes: Vec<MidiNote>,
+    #[serde(default)]
+    pub offset_ticks: u64,
+}
+
+impl Clip {
+    /// Assigns fresh IDs while keeping the two pieces of a note crossing the trim boundary linked.
+    pub fn reassign_note_ids(&mut self, mut allocate: impl FnMut() -> u64) {
+        let mut ids = std::collections::HashMap::new();
+        for note in self.notes.iter_mut().chain(&mut self.trimmed_notes) {
+            note.id = *ids.entry(note.id).or_insert_with(&mut allocate);
+        }
+    }
+
+    pub fn trim_left(&mut self, next: u64) {
+        let end = self.start_tick.saturating_add(self.length_ticks);
+        let shift = self.start_tick.saturating_sub(next);
+        let leading_silence = shift.saturating_sub(self.offset_ticks);
+        let offset = self.offset_ticks.saturating_add(next.saturating_sub(self.start_tick)).saturating_sub(shift);
+        let mut source = std::mem::take(&mut self.trimmed_notes);
+        for note in &mut source { note.start_tick = note.start_tick.saturating_add(leading_silence); }
+        for mut note in self.notes.drain(..) {
+            note.start_tick = note.start_tick.saturating_add(self.offset_ticks).saturating_add(leading_silence);
+            if let Some(prefix) = source.iter_mut().find(|p| p.id == note.id && p.end_tick() == note.start_tick) {
+                prefix.duration_ticks = prefix.duration_ticks.saturating_add(note.duration_ticks);
+                prefix.pitch = note.pitch;
+                prefix.velocity = note.velocity;
+            } else { source.push(note); }
+        }
+        for note in source {
+            let note_end = note.end_tick();
+            if note.start_tick < offset {
+                self.trimmed_notes.push(MidiNote { duration_ticks: note_end.min(offset) - note.start_tick, ..note });
+            }
+            if note_end > offset {
+                self.notes.push(MidiNote { start_tick: note.start_tick.saturating_sub(offset), duration_ticks: note_end - note.start_tick.max(offset), ..note });
+            }
+        }
+        self.offset_ticks = offset;
+        self.start_tick = next;
+        self.length_ticks = end.saturating_sub(next).max(1);
+    }
 }
 
 const fn default_audio_clip_gain() -> f32 {
@@ -277,7 +320,7 @@ pub struct ClapPluginConfig {
     pub bypassed: bool,
     /// Opaque CLAP `state` extension binary preset blob.
     #[serde(default)]
-    pub state_blob: Vec<u8>,
+    pub state_blob: std::sync::Arc<[u8]>,
 }
 
 impl ClapPluginConfig {
@@ -487,7 +530,7 @@ impl Project {
             max_id = max_id.max(track.id);
             for clip in &track.clips {
                 max_id = max_id.max(clip.id);
-                for note in &clip.notes {
+                for note in clip.notes.iter().chain(&clip.trimmed_notes) {
                     max_id = max_id.max(note.id);
                 }
             }
@@ -611,7 +654,7 @@ impl Project {
             max_id = max_id.max(track.id);
             for clip in &track.clips {
                 max_id = max_id.max(clip.id);
-                for note in &clip.notes {
+                for note in clip.notes.iter().chain(&clip.trimmed_notes) {
                     max_id = max_id.max(note.id);
                 }
             }
@@ -619,6 +662,7 @@ impl Project {
                 max_id = max_id.max(audio_clip.id);
             }
         }
+        for marker in &self.markers { max_id = max_id.max(marker.id); }
         let mut next_fresh = max_id.saturating_add(1).max(1);
         let mut seen_ids = HashSet::new();
 
@@ -646,10 +690,20 @@ impl Project {
             for clip in &mut track.clips {
                 repair_unique_id(&mut clip.id, &mut seen_ids, &mut next_fresh);
                 clip.length_ticks = clip.length_ticks.max(1);
+                let mut repaired = std::collections::HashMap::new();
                 for note in &mut clip.notes {
+                    let old = note.id;
                     repair_unique_id(&mut note.id, &mut seen_ids, &mut next_fresh);
+                    repaired.insert(old,note.id);
                     note.pitch = note.pitch.min(127);
                     note.velocity = note.velocity.clamp(1, 127);
+                    note.duration_ticks = note.duration_ticks.max(1);
+                }
+                for note in &mut clip.trimmed_notes {
+                    if let Some(id) = repaired.remove(&note.id) { note.id = id; }
+                    else { repair_unique_id(&mut note.id,&mut seen_ids,&mut next_fresh); }
+                    note.pitch = note.pitch.min(127);
+                    note.velocity = note.velocity.clamp(1,127);
                     note.duration_ticks = note.duration_ticks.max(1);
                 }
             }
@@ -672,6 +726,11 @@ impl Project {
             }
         }
 
+        for marker in &mut self.markers {
+            repair_unique_id(&mut marker.id, &mut seen_ids, &mut next_fresh);
+            if marker.name.trim().is_empty() { marker.name = "Marker".into(); }
+        }
+        self.markers.sort_by_key(|m| m.tick);
         self.ensure_valid_next_id();
         self
     }
@@ -788,6 +847,8 @@ impl Project {
         }
 
         let clip = Clip {
+            trimmed_notes: Vec::new(),
+            offset_ticks: 0,
             id: clip_id,
             name: "4-Bar Synth Groove".to_owned(),
             start_tick: 0,
@@ -858,7 +919,8 @@ impl Project {
     }
 
     /// Appends a new instrument track and returns its unique ID.
-    pub fn add_track(&mut self, name: impl Into<String>) -> u64 {
+    pub fn add_track(&mut self, name: impl Into<String>) -> Option<u64> {
+        if self.tracks.len() >= MAX_TRACKS { return None; }
         let id = self.allocate_id();
         let color = self.next_track_color();
         self.tracks.push(Track {
@@ -880,7 +942,7 @@ impl Project {
             volume_automation: AutomationLane::default(),
             pan_automation: AutomationLane::default(),
         });
-        id
+        Some(id)
     }
 
     /// The least-used palette slot (lowest first), so new tracks step through the palette
@@ -942,9 +1004,7 @@ impl Project {
         copy.armed = false;
         for clip in &mut copy.clips {
             clip.id = self.allocate_id();
-            for note in &mut clip.notes {
-                note.id = self.allocate_id();
-            }
+            clip.reassign_note_ids(|| self.allocate_id());
         }
         for clip in &mut copy.audio_clips {
             clip.id = self.allocate_id();
@@ -986,7 +1046,7 @@ impl Project {
             if self.tracks.len() >= MAX_TRACKS {
                 break;
             }
-            let tid = self.add_track(imp_track.name);
+            let Some(tid) = self.add_track(imp_track.name) else { break };
             let bars = imp_track.length_ticks.div_ceil(bar_ticks).max(1);
             let clip_len = bars * bar_ticks;
             if let Some(cid) = self.add_clip(tid, "MIDI Import", 0, clip_len) {
@@ -1018,6 +1078,8 @@ impl Project {
         let clip_id = self.allocate_id();
         let track = self.track_mut(track_id)?;
         track.clips.push(Clip {
+            trimmed_notes: Vec::new(),
+            offset_ticks: 0,
             id: clip_id,
             name: name.into(),
             start_tick,
@@ -1470,8 +1532,8 @@ mod tests {
     fn tracks_move_and_duplicate_with_fresh_ids() {
         let mut project = Project::default();
         let a = project.tracks[0].id;
-        let b = project.add_track("B");
-        let c = project.add_track("C");
+        let b = project.add_track("B").unwrap();
+        let c = project.add_track("C").unwrap();
         let order = |p: &Project| p.tracks.iter().map(|t| t.id).collect::<Vec<_>>();
         assert!(project.move_track(c, 0));
         assert_eq!(order(&project), vec![c, a, b]);
@@ -1494,7 +1556,7 @@ mod tests {
         assert_eq!(dup.clips[0].notes[0].pitch, 60);
         assert_eq!(dup.color, original.color);
         while project.tracks.len() < MAX_TRACKS {
-            project.add_track("filler");
+            project.add_track("filler").unwrap();
         }
         assert_eq!(project.duplicate_track(a), None);
     }
@@ -1502,19 +1564,19 @@ mod tests {
     #[test]
     fn new_tracks_step_through_colors_and_fill_gaps() {
         let mut project = Project::demo_4bar();
-        let ids: Vec<u64> = (0..3).map(|i| project.add_track(format!("T{i}"))).collect();
+        let ids: Vec<u64> = (0..3).map(|i| project.add_track(format!("T{i}")).unwrap()).collect();
         let colors = |p: &Project| p.tracks.iter().map(|t| t.color).collect::<Vec<_>>();
         // Clip IDs share the allocator, but colors still step one slot per track.
         assert_eq!(colors(&project), [Some(0), Some(1), Some(2), Some(3)]);
         assert!(project.delete_track(ids[0]));
-        assert_eq!(project.add_track("Refill"), ids[2] + 1);
+        assert_eq!(project.add_track("Refill").unwrap(), ids[2] + 1);
         assert_eq!(project.tracks.last().unwrap().color, Some(1));
     }
 
     #[test]
     fn sanitize_assigns_colors_to_older_projects() {
         let mut project = Project::demo_4bar();
-        project.add_track("Second");
+        project.add_track("Second").unwrap();
         for track in &mut project.tracks {
             track.color = None;
         }
@@ -1558,6 +1620,8 @@ mod tests {
     #[test]
     fn compile_sequence_enforces_clip_bounds_and_tags_ids() {
         let clip_ok = Clip {
+            trimmed_notes: Vec::new(),
+            offset_ticks: 0,
             id: 10,
             name: "Bounded".to_owned(),
             start_tick: 960,
@@ -1590,6 +1654,8 @@ mod tests {
             ],
         };
         let clip_empty = Clip {
+            trimmed_notes: Vec::new(),
+            offset_ticks: 0,
             id: 11,
             name: "Zero".to_owned(),
             start_tick: 0,
@@ -1666,7 +1732,7 @@ mod tests {
             }
         }
 
-        let t2 = project.add_track("Bassline");
+        let t2 = project.add_track("Bassline").unwrap();
         assert!(seen_ids.insert(t2));
         let c2 = project.add_clip(t2, "Verse Clip", 960, 3_840).unwrap();
         assert!(seen_ids.insert(c2));
@@ -1762,7 +1828,7 @@ mod tests {
         assert_eq!(project.tracks[0].name, "Warm Pad");
         assert!(!project.rename_track(t1, "   ")); // Ignores blank rename.
 
-        let t2 = project.add_track("Bass");
+        let t2 = project.add_track("Bass").unwrap();
         assert_eq!(project.tracks.len(), 2);
         assert!(project.delete_track(t1));
         assert_eq!(project.tracks.len(), 1);
@@ -1782,7 +1848,7 @@ mod tests {
 
         // Corrupt track/clip/note/audio-clip IDs with zeros and duplicates.
         let mut corrupt = Project::demo_4bar();
-        let t2 = corrupt.add_track("Dup Track");
+        let t2 = corrupt.add_track("Dup Track").unwrap();
         let ac1 = corrupt
             .add_audio_clip(t2, "Sample", "kick.wav", 0, 0)
             .unwrap();
@@ -1894,14 +1960,14 @@ mod tests {
             plugin_id: "org.example.synth".to_owned(),
             plugin_name: "Example Synth".to_owned(),
             bypassed: false,
-            state_blob: vec![1, 2, 3, 4],
+            state_blob: vec![1, 2, 3, 4].into(),
         });
         project.tracks[0].clap_effect = Some(ClapPluginConfig {
             bundle_path: "   ".to_owned(),
             plugin_id: "invalid".to_owned(),
             plugin_name: "Invalid".to_owned(),
             bypassed: true,
-            state_blob: Vec::new(),
+            state_blob: Default::default(),
         });
 
         let json = project.to_json_pretty().unwrap();
@@ -1912,8 +1978,8 @@ mod tests {
                 .clap_instrument
                 .as_ref()
                 .unwrap()
-                .state_blob,
-            vec![1, 2, 3, 4]
+                .state_blob.as_ref(),
+            &[1, 2, 3, 4]
         );
         assert!(parsed.tracks[0].clap_effect.is_none());
     }

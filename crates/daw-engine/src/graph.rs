@@ -385,7 +385,7 @@ impl NoteSink for TrackMixer {
             let (target_gl, target_gr) = slot.target_gains(any_solo);
 
             // Fast-path skip DSP work when track has no CLAP plugins and is completely silent & gated off.
-            if !self.clap_rack.has_any_plugin(slot.track_id)
+            if max_latency == 0 && !self.clap_rack.has_any_plugin(slot.track_id)
                 && slot.synth.active_voice_count() == 0
                 && slot.current_gain_l < 1e-6
                 && slot.current_gain_r < 1e-6
@@ -686,7 +686,7 @@ impl AudioEngine {
         };
         while remaining > 0 {
             let chunk_frames = remaining.min(chunk_limit);
-            let tick = self.sequencer.playhead_tick();
+            let tick = daw_core::sample_to_tick(self.sequencer.playhead_sample().saturating_sub(self.mixer.clap_rack.max_latency() as u64), self.sequencer.bpm(), self.sample_rate);
             self.mixer.apply_automation(self.sequencer.automation(), tick);
             self.scratch_left[..chunk_frames].fill(0.0);
             self.scratch_right[..chunk_frames].fill(0.0);
@@ -733,12 +733,13 @@ impl AudioEngine {
                 self.current_master_gain +=
                     (self.target_master_gain - self.current_master_gain) * self.gain_smooth_coeff;
 
-                let l = soft_clip(self.scratch_left[i] * self.current_master_gain);
-                let r = soft_clip(self.scratch_right[i] * self.current_master_gain);
+                let l = self.scratch_left[i] * self.current_master_gain;
+                let r = self.scratch_right[i] * self.current_master_gain;
 
                 peak_left = peak_left.max(l.abs());
                 peak_right = peak_right.max(r.abs());
 
+                let (l, r) = (soft_clip(l), soft_clip(r));
                 let base = i * channels;
                 if channels == 1 {
                     out_slice[base] = convert(0.5 * (l + r));
@@ -764,7 +765,7 @@ impl AudioEngine {
     }
 
     fn publish_telemetry(&self, peak_left: f32, peak_right: f32) {
-        self.telemetry.publish_timing(
+        let timing = (
             self.mixer.metronome.count_in_beats_left(),
             monotonic_ns(),
             self.last_block_frames,
@@ -784,6 +785,7 @@ impl AudioEngine {
             self.mixer.active_voice_count(),
             self.sequencer.applied_seek_generation(),
             &track_peaks,
+            timing,
         );
     }
 
@@ -818,9 +820,27 @@ impl AudioEngine {
                     self.midi_held_track[idx] = 0;
                     self.mixer.note_off(target, pitch, NoteSource::Live, None);
                 }
+                LiveMidiEvent::ControlChange { cc, value } => {
+                    if cc == 64 {
+                        for slot in &mut self.mixer.channels {
+                            if slot.in_use && (slot.track_id == armed_id || value < 64) { slot.synth.set_damper(value >= 64); }
+                        }
+                    }
+                    self.mixer.clap_rack.queue_live_midi(armed_id, [0xb1, cc, value]);
+                }
+                LiveMidiEvent::PitchBend(bend) => {
+                    if let Some(slot) = self.mixer.find_slot_mut(armed_id) { slot.synth.set_live_bend(bend); }
+                    let raw = (i32::from(bend) + 8192).clamp(0,16383) as u16;
+                    self.mixer.clap_rack.queue_live_midi(armed_id, [0xe1, (raw & 127) as u8, (raw >> 7) as u8]);
+                }
                 LiveMidiEvent::AllNotesOff => {
-                    self.midi_held_track.fill(0);
-                    self.mixer.all_notes_off();
+                    for slot in &mut self.mixer.channels { if slot.in_use { slot.synth.set_damper(false); } }
+                    for (pitch, track) in self.midi_held_track.iter_mut().enumerate() {
+                        let track_id = std::mem::take(track);
+                        if track_id != 0 {
+                            self.mixer.note_off(track_id, pitch as u8, NoteSource::Live, None);
+                        }
+                    }
                 }
             }
         }
@@ -1301,7 +1321,7 @@ mod tests {
     fn multitrack_pan_mute_and_solo_isolate_channels_click_free() {
         let mut project = Project::demo_4bar();
         project.tracks[0].pan = -1.0; // Track 1 hard left
-        let t2 = project.add_track("Right Track");
+        let t2 = project.add_track("Right Track").unwrap();
         let c2 = project.add_clip(t2, "Right Clip", 0, 3_840).unwrap();
         project.add_note(t2, c2, 72, 110, 0, 1_920).unwrap();
         project.track_mut(t2).unwrap().pan = 1.0; // Track 2 hard right
@@ -1371,7 +1391,7 @@ mod tests {
     #[test]
     fn headless_multi_track_render_is_allocation_free_and_non_silent() {
         let mut project = Project::demo_4bar();
-        let t2 = project.add_track("Counter Harmony");
+        let t2 = project.add_track("Counter Harmony").unwrap();
         let c2 = project.add_clip(t2, "Harmony", 0, 15_360).unwrap();
         project.add_note(t2, c2, 72, 100, 0, 3_840).unwrap();
 
@@ -1637,7 +1657,7 @@ mod tests {
         // 1. Solo bleed check: Track 1 has a note at tick 0, Track 2 is soloed.
         // Block 0 must emit zero sound from Track 1 immediately at startup.
         let mut solo_proj = Project::demo_4bar();
-        let t2 = solo_proj.add_track("Soloed Track");
+        let t2 = solo_proj.add_track("Soloed Track").unwrap();
         solo_proj.track_mut(t2).unwrap().solo = true;
 
         let (mut solo_engine, mut solo_ch) = AudioEngine::from_project(48_000, &solo_proj);
@@ -1698,8 +1718,8 @@ mod tests {
     #[test]
     fn collect_track_peaks_preserves_slot_indices_after_earlier_track_removal() {
         let mut project = Project::demo_4bar();
-        let t2 = project.add_track("Track Two");
-        let _t3 = project.add_track("Track Three");
+        let t2 = project.add_track("Track Two").unwrap();
+        let _t3 = project.add_track("Track Three").unwrap();
         let c2 = project.add_clip(t2, "C2", 0, 3_840).unwrap();
         project.add_note(t2, c2, 72, 120, 0, 1_920).unwrap();
 
@@ -1724,7 +1744,7 @@ mod tests {
     fn live_midi_events_route_to_armed_track_allocation_free() {
         let mut project = Project::demo_4bar();
         project.tracks[0].pan = -1.0; // Track 1 hard left
-        let t2 = project.add_track("Track Two");
+        let t2 = project.add_track("Track Two").unwrap();
         project.track_mut(t2).unwrap().pan = 1.0; // Track 2 hard right
 
         let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
@@ -1773,7 +1793,7 @@ mod tests {
     #[test]
     fn hardware_midi_note_tracks_originating_armed_track_on_note_off() {
         let mut project = Project::demo_4bar();
-        let t2 = project.add_track("Second Track");
+        let t2 = project.add_track("Second Track").unwrap();
         let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
 
         // Hold MIDI note on Track 1, then switch armed track to Track 2 before NoteOff arrives.
@@ -1918,7 +1938,7 @@ mod tests {
         let mut project = Project::demo_4bar();
         project.tracks[0].clips.clear();
         project.tracks[0].pan = -1.0; // Hard left -> audio clip must obey track pan!
-        let t2 = project.add_track("Empty Track 2");
+        let t2 = project.add_track("Empty Track 2").unwrap();
         project.transport.loop_region = LoopRegion::bars(0, 1, TimeSignature::FOUR_FOUR, true);
 
         let initial_schedule = AudioClipSchedule {
@@ -2213,7 +2233,7 @@ mod tests {
         project.tracks[0].pan = -1.0;
         project.tracks[0].volume = 1.0;
         let left = project.tracks[0].id;
-        let right = project.add_track("With plug-in");
+        let right = project.add_track("With plug-in").unwrap();
         let track = project.track_mut(right).unwrap();
         track.pan = 1.0;
         track.volume = 1.0;
