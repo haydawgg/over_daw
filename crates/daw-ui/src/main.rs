@@ -463,6 +463,15 @@ impl DawApp {
                 self.count_in_bars = 0;
                 self.start_recording(0.0);
             }
+            Scenario::Tempo => {
+                let bar = self.project.transport.time_signature.ticks_per_bar();
+                self.project.tempo_points = vec![
+                    daw_core::TempoPoint { tick: 2 * bar, bpm: 90.0 },
+                    daw_core::TempoPoint { tick: 4 * bar, bpm: 140.0 },
+                ];
+                self.timeline.tempo_lane.visible = true;
+                self.sync_project_to_engine(false, None);
+            }
             Scenario::Empty | Scenario::Demo => {}
         }
     }
