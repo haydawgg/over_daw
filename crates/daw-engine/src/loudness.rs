@@ -98,7 +98,9 @@ pub struct LoudnessMeter {
     /// Per-filter (shelf, high-pass) × per-channel state.
     states: [[BiquadState; 2]; 2],
     /// Ring of per-frame summed squares (L²+R² after K-weighting), 3 s long.
-    ring: Box<[f32]>,
+    /// f64 throughout: subtracting f32-truncated values from f64 running
+    /// sums drifts over long sessions.
+    ring: Box<[f64]>,
     momentary_len: usize,
     short_term_len: usize,
     hop_len: usize,
@@ -125,7 +127,7 @@ impl LoudnessMeter {
             shelf: Biquad::shelf(rate),
             high_pass: Biquad::high_pass(rate),
             states: [[BiquadState::default(); 2]; 2],
-            ring: vec![0.0_f32; short_term_len].into_boxed_slice(),
+            ring: vec![0.0_f64; short_term_len].into_boxed_slice(),
             momentary_len,
             short_term_len,
             hop_len,
@@ -164,12 +166,15 @@ impl LoudnessMeter {
         let len = self.short_term_len;
         if self.frames >= self.momentary_len as u64 {
             let out_pos = (self.pos + len - self.momentary_len) % len;
-            self.sum_momentary -= f64::from(self.ring[out_pos]);
+            self.sum_momentary -= self.ring[out_pos];
         }
         if self.frames >= self.short_term_len as u64 {
-            self.sum_short_term -= f64::from(self.ring[self.pos]);
+            self.sum_short_term -= self.ring[self.pos];
         }
-        self.ring[self.pos] = z as f32;
+        // Guard against any residual float drift going negative.
+        self.sum_momentary = self.sum_momentary.max(0.0);
+        self.sum_short_term = self.sum_short_term.max(0.0);
+        self.ring[self.pos] = z;
         self.sum_momentary += z;
         self.sum_short_term += z;
         self.pos = (self.pos + 1) % len;
@@ -297,14 +302,10 @@ mod tests {
 
     #[test]
     fn integrated_loudness_reads_minus_14_lufs_without_allocating() {
-        // Calibrate a 1 kHz stereo tone, then verify a fresh meter reads it
-        // back as −14 LUFS ±0.5 — exercising filters, windows, and gating.
-        let probe = sine_frames(6.0, 0.25);
-        let measured = measure(&probe).integrated_lufs();
-        assert!(measured.is_finite(), "probe should measure: {measured}");
-        println!("1 kHz stereo @0.25 amplitude measures {measured:.2} LUFS");
-        let gain = 10f32.powf((-14.0 - measured) / 20.0);
-        let frames = sine_frames(6.0, 0.25 * gain);
+        // Direct BS.1770 calibration (not a self-calibrating round-trip):
+        // a 1 kHz stereo sine at amplitude 10^(-14/20) must read −14 LUFS
+        // ±0.5 through filters, windows, and gating.
+        let frames = sine_frames(6.0, 10f32.powf(-14.0 / 20.0));
 
         let mut meter = LoudnessMeter::new(48_000);
         assert_no_alloc(|| {

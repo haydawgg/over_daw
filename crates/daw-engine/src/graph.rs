@@ -58,6 +58,14 @@ struct TrackChannel {
     /// Delays an instrument track's dry output by the longest return chain, after its sends
     /// are tapped, so the dry signal lines up with the wet returns.
     return_alignment: CompensationDelay,
+    /// Send taps for instrument tracks are delayed by the group latency
+    /// (when groups are in use) so sends arrive at returns aligned with the
+    /// dry path, which traverses group + return alignment. Pre/post-fader
+    /// copies live in `out_*` (pre, transiently) and `send_post_*`.
+    send_pre_delay: CompensationDelay,
+    send_post_delay: CompensationDelay,
+    send_post_l: Vec<f32>,
+    send_post_r: Vec<f32>,
     volume: f32,
     pan: f32,
     /// Automation overrides for `volume` / `pan` (set per render chunk).
@@ -113,6 +121,10 @@ impl TrackChannel {
             dry_compensation: CompensationDelay::new(MAX_PLUGIN_LATENCY),
             track_compensation: CompensationDelay::new(MAX_CHAIN_LATENCY),
             return_alignment: CompensationDelay::new(MAX_CHAIN_LATENCY),
+            send_pre_delay: CompensationDelay::new(MAX_CHAIN_LATENCY),
+            send_post_delay: CompensationDelay::new(MAX_CHAIN_LATENCY),
+            send_post_l: vec![0.0; MAX_BLOCK_FRAMES],
+            send_post_r: vec![0.0; MAX_BLOCK_FRAMES],
             volume: 0.8,
             pan: 0.0,
             auto_volume: None,
@@ -141,6 +153,8 @@ impl TrackChannel {
         self.dry_compensation.reset();
         self.track_compensation.reset();
         self.return_alignment.reset();
+        self.send_pre_delay.reset();
+        self.send_post_delay.reset();
         if immediate {
             self.synth.apply_patch_immediate(params.patch);
             self.filter.set_params_immediate(params.filter);
@@ -264,7 +278,9 @@ impl TrackMixer {
             scratch_r: vec![0.0; MAX_BLOCK_FRAMES],
             gain_smooth_coeff: compute_gain_smooth_coeff(sample_rate),
             signature: TimeSignature::FOUR_FOUR,
-            metronome: Metronome::new(sample_rate, MAX_BLOCK_FRAMES, MAX_CHAIN_LATENCY * 3),
+            // Four latency stages (instrument + group + return + master)
+            // can each contribute up to MAX_CHAIN_LATENCY.
+            metronome: Metronome::new(sample_rate, MAX_BLOCK_FRAMES, MAX_CHAIN_LATENCY * 4),
             param_sent: vec![(u64::MAX, 0, 0, f64::NAN); MAX_TRACKS * daw_core::MAX_PARAM_LANES],
             monitor: None,
             monitor_track: 0,
@@ -788,9 +804,7 @@ impl NoteSink for TrackMixer {
                     }
                     if !progressed {
                         // Cycle: break it by taking the first remaining slot.
-                        for (idx, &is_eligible) in
-                            eligible.iter().enumerate().take(slot_count)
-                        {
+                        for (idx, &is_eligible) in eligible.iter().enumerate().take(slot_count) {
                             if is_eligible && visited & (1_u64 << idx) == 0 {
                                 order[order_len] = idx;
                                 order_len += 1;
@@ -868,6 +882,8 @@ impl NoteSink for TrackMixer {
                         slot.send_current = [0.0; MAX_RETURNS];
                         slot.track_compensation.reset();
                         slot.return_alignment.reset();
+                        slot.send_pre_delay.reset();
+                        slot.send_post_delay.reset();
                         continue;
                     }
                 }
@@ -1002,8 +1018,19 @@ impl NoteSink for TrackMixer {
                 } else {
                     None
                 };
+                // Instrument sends tap before the group/return alignment the
+                // dry path receives, so with groups in use they would arrive
+                // at returns group_latency early. Delay the taps by the
+                // group latency to re-align (group-track sends already sit
+                // past that point and are not delayed).
+                let align_sends = pass == 0 && group_latency > 0 && has_sends;
                 {
                     let slot = &mut self.channels[slot_index];
+                    if align_sends {
+                        // Transiently park the pre-fader signal in out_*.
+                        slot.out_l[..frames].copy_from_slice(&self.scratch_l[..frames]);
+                        slot.out_r[..frames].copy_from_slice(&self.scratch_r[..frames]);
+                    }
                     for i in 0..frames {
                         slot.current_gain_l += (target_gl - slot.current_gain_l) * coeff;
                         slot.current_gain_r += (target_gr - slot.current_gain_r) * coeff;
@@ -1014,7 +1041,7 @@ impl NoteSink for TrackMixer {
                         self.scratch_l[i] = l;
                         self.scratch_r[i] = r;
 
-                        if has_sends {
+                        if has_sends && !align_sends {
                             for (send, &(index, level, pre_fader)) in
                                 send_targets.iter().enumerate()
                             {
@@ -1024,6 +1051,40 @@ impl NoteSink for TrackMixer {
                                 let current = &mut slot.send_current[send];
                                 *current += (level - *current) * coeff;
                                 let (sl, sr) = if pre_fader { (pre_l, pre_r) } else { (l, r) };
+                                if let Some(input) = self.returns.get_mut(index) {
+                                    input.left[i] += sl * *current;
+                                    input.right[i] += sr * *current;
+                                }
+                            }
+                        }
+                    }
+                    if align_sends {
+                        slot.send_post_l[..frames].copy_from_slice(&self.scratch_l[..frames]);
+                        slot.send_post_r[..frames].copy_from_slice(&self.scratch_r[..frames]);
+                        slot.send_pre_delay.process(
+                            group_latency,
+                            &mut slot.out_l[..frames],
+                            &mut slot.out_r[..frames],
+                        );
+                        slot.send_post_delay.process(
+                            group_latency,
+                            &mut slot.send_post_l[..frames],
+                            &mut slot.send_post_r[..frames],
+                        );
+                        for i in 0..frames {
+                            for (send, &(index, level, pre_fader)) in
+                                send_targets.iter().enumerate()
+                            {
+                                if index == usize::MAX {
+                                    continue;
+                                }
+                                let current = &mut slot.send_current[send];
+                                *current += (level - *current) * coeff;
+                                let (sl, sr) = if pre_fader {
+                                    (slot.out_l[i], slot.out_r[i])
+                                } else {
+                                    (slot.send_post_l[i], slot.send_post_r[i])
+                                };
                                 if let Some(input) = self.returns.get_mut(index) {
                                     input.left[i] += sl * *current;
                                     input.right[i] += sr * *current;
@@ -1362,6 +1423,9 @@ impl AudioEngine {
             self.scratch_left[..chunk_frames].fill(0.0);
             self.scratch_right[..chunk_frames].fill(0.0);
             self.mixer.metronome.begin_block(chunk_frames);
+            // Chunk-start transport for master inserts (whole-chunk stage).
+            let master_transport =
+                transport_event(self.sequencer.render_context(), self.mixer.signature);
 
             // A count-in ends on an exact frame: split the chunk there and start playback.
             let mut rendered = 0_usize;
@@ -1402,7 +1466,7 @@ impl AudioEngine {
                 &mut self.scratch_left,
                 &mut self.scratch_right,
                 chunk_frames,
-                None,
+                Some(&master_transport),
             );
             let latency = self.output_latency_frames();
             self.mixer.metronome.mix_into(

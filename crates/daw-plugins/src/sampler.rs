@@ -264,7 +264,9 @@ impl Kernel for Sampler {
             .iter()
             .zip(pcm.iter_mut())
         {
-            *out = f32::from_le_bytes(*chunk);
+            // Crafted/corrupt blobs must not poison voice filters forever.
+            let value = f32::from_le_bytes(*chunk);
+            *out = if value.is_finite() { value } else { 0.0 };
         }
         self.pcm = pcm.into_boxed_slice();
         self.pcm_rate = rate;

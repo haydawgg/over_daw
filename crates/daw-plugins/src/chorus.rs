@@ -95,14 +95,19 @@ impl Kernel for Chorus {
             let delay_r = base + depth * (0.5 + 0.5 * (self.lfo * TAU + offset).sin());
             let wet_l = read(&self.buffer_l, self.write, delay_l.max(1.0));
             let wet_r = read(&self.buffer_r, self.write, delay_r.max(1.0));
-            self.buffer_l[self.write] = *l + wet_l * feedback;
-            self.buffer_r[self.write] = *r + wet_r * feedback;
+            // Non-finite input must never enter the feedback delay line
+            // (one NaN would poison the line until reset); writes are
+            // clamped like the Delay kernel's.
+            let dry_l = if l.is_finite() { *l } else { 0.0 };
+            let dry_r = if r.is_finite() { *r } else { 0.0 };
+            self.buffer_l[self.write] = (dry_l + wet_l * feedback).clamp(-4.0, 4.0);
+            self.buffer_r[self.write] = (dry_r + wet_r * feedback).clamp(-4.0, 4.0);
             self.write = (self.write + 1) % len;
             // Equal-power crossfade keeps loudness steady across the mix range.
             let dry = (mix * PI * 0.5).cos();
             let wet = (mix * PI * 0.5).sin();
-            *l = *l * dry + wet_l * wet;
-            *r = *r * dry + wet_r * wet;
+            *l = dry_l * dry + wet_l * wet;
+            *r = dry_r * dry + wet_r * wet;
         }
     }
 }

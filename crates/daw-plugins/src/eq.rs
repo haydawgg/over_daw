@@ -278,7 +278,12 @@ impl Kernel for Eq {
                 };
             }
 
-            let mut sample = (*l, *r);
+            // One non-finite sample would poison every band's DF2T state
+            // until reset; sanitize at the input.
+            let mut sample = (
+                if l.is_finite() { *l } else { 0.0 },
+                if r.is_finite() { *r } else { 0.0 },
+            );
             if hp_on {
                 sample = self.high_pass.process(sample.0, sample.1);
             }

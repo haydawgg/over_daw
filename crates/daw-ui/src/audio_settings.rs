@@ -87,10 +87,28 @@ impl DawApp {
                     self.start_audio_device(self.selected_host_id, picked_device.as_deref());
                 }
 
-                let caps = daw_engine::query_output_capabilities(
-                    self.selected_host_id,
-                    self.selected_device.as_deref(),
-                );
+                // Cached per (host, device): enumerating CPAL capabilities
+                // every frame the window is open is wasteful.
+                let caps = match &self.caps_cache {
+                    Some((host_id, device, caps))
+                        if *host_id == self.selected_host_id
+                            && *device == self.selected_device =>
+                    {
+                        caps.clone()
+                    }
+                    _ => {
+                        let caps = daw_engine::query_output_capabilities(
+                            self.selected_host_id,
+                            self.selected_device.as_deref(),
+                        );
+                        self.caps_cache = Some((
+                            self.selected_host_id,
+                            self.selected_device.clone(),
+                            caps.clone(),
+                        ));
+                        caps
+                    }
+                };
                 let mut picked_rate = self.output_sample_rate;
                 ui.horizontal(|ui| {
                     crate::theme::caption_fixed(ui, "Sample rate");
@@ -101,9 +119,19 @@ impl DawApp {
                     )
                     .width(260.0)
                     .show(ui, |ui| {
-                        ui.selectable_value(&mut picked_rate, None, "Device default");
+                        if ui
+                            .selectable_value(&mut picked_rate, None, "Device default")
+                            .clicked()
+                        {
+                            ui.close();
+                        }
                         for rate in &caps.supported_rates {
-                            ui.selectable_value(&mut picked_rate, Some(*rate), format!("{rate} Hz"));
+                            if ui
+                                .selectable_value(&mut picked_rate, Some(*rate), format!("{rate} Hz"))
+                                .clicked()
+                            {
+                                ui.close();
+                            }
                         }
                     });
                 });
@@ -135,18 +163,28 @@ impl DawApp {
                     )
                     .width(260.0)
                     .show(ui, |ui| {
-                        ui.selectable_value(&mut picked_buffer, None, "Driver default");
+                        if ui
+                            .selectable_value(&mut picked_buffer, None, "Driver default")
+                            .clicked()
+                        {
+                            ui.close();
+                        }
                         for frames in [64_u32, 128, 256, 512, 1024, 2048] {
                             if caps.min_buffer_size.is_some_and(|min| frames < min)
                                 || caps.max_buffer_size.is_some_and(|max| frames > max)
                             {
                                 continue;
                             }
-                            ui.selectable_value(
-                                &mut picked_buffer,
-                                Some(frames),
-                                buffer_label(frames),
-                            );
+                            if ui
+                                .selectable_value(
+                                    &mut picked_buffer,
+                                    Some(frames),
+                                    buffer_label(frames),
+                                )
+                                .clicked()
+                            {
+                                ui.close();
+                            }
                         }
                     });
                 });
@@ -159,6 +197,7 @@ impl DawApp {
 
                 ui.horizontal(|ui| {
                     if ui.add(crate::theme::Button::new("Refresh").small().tooltip("Look for new audio and MIDI devices")).clicked() {
+                        self.caps_cache = None;
                         self.available_hosts = list_available_hosts();
                         self.available_devices = list_output_devices(self.selected_host_id).unwrap_or_default();
                         self.recording.available_inputs = list_input_devices(self.selected_host_id).unwrap_or_default();
@@ -251,21 +290,30 @@ impl DawApp {
                             .width(260.0)
                             .show(ui, |ui| {
                                 for channel in (0..device_channels).step_by(2) {
-                                    if channel + 1 < device_channels {
-                                        ui.selectable_value(
-                                            &mut picked_map,
-                                            daw_engine::InputChannelMap::StereoPair(channel),
-                                            daw_engine::InputChannelMap::StereoPair(channel)
-                                                .label(),
-                                        );
+                                    if channel + 1 < device_channels
+                                        && ui
+                                            .selectable_value(
+                                                &mut picked_map,
+                                                daw_engine::InputChannelMap::StereoPair(channel),
+                                                daw_engine::InputChannelMap::StereoPair(channel)
+                                                    .label(),
+                                            )
+                                            .clicked()
+                                    {
+                                        ui.close();
                                     }
                                 }
                                 for channel in 0..device_channels {
-                                    ui.selectable_value(
-                                        &mut picked_map,
-                                        daw_engine::InputChannelMap::Mono(channel),
-                                        daw_engine::InputChannelMap::Mono(channel).label(),
-                                    );
+                                    if ui
+                                        .selectable_value(
+                                            &mut picked_map,
+                                            daw_engine::InputChannelMap::Mono(channel),
+                                            daw_engine::InputChannelMap::Mono(channel).label(),
+                                        )
+                                        .clicked()
+                                    {
+                                        ui.close();
+                                    }
                                 }
                             });
                     })

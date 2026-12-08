@@ -105,6 +105,8 @@ pub(crate) struct ExportDialog {
     pub(crate) progress_done: std::sync::Arc<std::sync::atomic::AtomicU64>,
     pub(crate) progress_total: std::sync::Arc<std::sync::atomic::AtomicU64>,
     mode: ExportMode,
+    /// Project generation the running/last export started under.
+    bound_generation: u64,
     /// Track ids included in a stem export (seeded with all non-returns).
     stem_selection: std::collections::HashSet<u64>,
     include_returns: bool,
@@ -311,6 +313,7 @@ impl DawApp {
         dirty: bool,
         ui_time: f64,
     ) {
+        self.project_generation = self.project_generation.wrapping_add(1);
         self.clear_recovery();
         self.release_all_live_inputs();
         self.history.clear();
@@ -332,6 +335,12 @@ impl DawApp {
         self.files.show_missing_media = false;
         if !self.files.export.is_running() {
             self.files.export = ExportDialog::default();
+        } else {
+            // The render itself is bound to its origin project (cloned at
+            // launch); drop the dialog's destination/overwrite so the new
+            // project can't inherit them when the render finishes.
+            self.files.export.destination = None;
+            self.files.export.overwrite = false;
         }
         self.media_loader.reset();
         self.track_render = None;
@@ -536,14 +545,26 @@ impl DawApp {
                         Err(err) => Some(format!("Export failed: {err}")),
                     };
                     let missing_media = matches!(result, Err(ExportError::MissingMedia(_)));
+                    let stale_origin =
+                        self.files.export.bound_generation != self.project_generation;
                     self.files.export.state = ExportState::Finished(result);
                     if let ExportState::Finished(Ok(_)) = self.files.export.state
-                        && let Some(path) = self.files.export.destination.as_ref()
+                        && let Some(path_text) = self
+                            .files
+                            .export
+                            .destination
+                            .as_ref()
+                            .map(|path| path.display().to_string())
                     {
-                        self.files.export.overwrite = true;
-                        self.set_status(format!("Exported {}", path.display()), false, ui_time);
+                        if stale_origin {
+                            self.files.export.destination = None;
+                            self.files.export.overwrite = false;
+                        } else {
+                            self.files.export.overwrite = true;
+                        }
+                        self.set_status(format!("Exported {path_text}"), false, ui_time);
                     } else if let Some(message) = failure {
-                        if missing_media {
+                        if missing_media && !stale_origin {
                             // Surface the dialog (with its per-file Locate
                             // actions) even if it was closed while rendering.
                             self.files.export.open = true;
@@ -1165,7 +1186,7 @@ impl DawApp {
                             });
                         };
                             row(ui, "Target", &mut |ui| {
-                                crate::theme::segmented(
+                                let changed = crate::theme::segmented(
                                     ui,
                                     "export_mode",
                                     &mut export.mode,
@@ -1174,7 +1195,14 @@ impl DawApp {
                                         (ExportMode::Stems, "Stems"),
                                     ],
                                     crate::theme::Size::Small,
-                                )
+                                );
+                                if changed {
+                                    // A destination picked for one mode (file
+                                    // vs folder) is stale for the other.
+                                    export.destination = None;
+                                    export.state = ExportState::Idle;
+                                }
+                                changed
                             });
                             if export.mode == ExportMode::Stems {
                                 if export.stem_selection.is_empty() {
@@ -1489,13 +1517,20 @@ impl DawApp {
     }
 
     pub(crate) fn show_export_folder(&mut self, time: f64) {
-        if let Some(folder) = self
-            .files
-            .export
-            .destination
-            .as_deref()
-            .and_then(Path::parent)
-            && let Err(err) = open_folder(folder)
+        // In Stems mode the destination IS the folder; in Master Mix mode it
+        // is the exported file, so open its parent.
+        let folder = match self.files.export.mode {
+            ExportMode::Stems => self.files.export.destination.clone(),
+            ExportMode::MasterMix => self
+                .files
+                .export
+                .destination
+                .as_deref()
+                .and_then(Path::parent)
+                .map(Path::to_path_buf),
+        };
+        if let Some(folder) = folder
+            && let Err(err) = open_folder(&folder)
         {
             self.set_status(err.to_string(), true, time);
         }
@@ -1528,6 +1563,7 @@ impl DawApp {
         let origin = self.current_project_path.clone();
         let config = self.files.export.config;
         let overwrite = self.files.export.overwrite;
+        self.files.export.bound_generation = self.project_generation;
         let (tx, rx) = mpsc::channel();
         self.files.export.state = ExportState::Rendering(rx);
         self.files

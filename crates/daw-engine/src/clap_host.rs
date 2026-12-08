@@ -1093,7 +1093,9 @@ impl LoadedClapPlugin {
             return Vec::new();
         };
         let handle = self.instance.plugin_handle();
-        let count = params_ext.count(&handle);
+        // A buggy/malformed plug-in can report an absurd count: clamp it
+        // before allocating (the unclamped capacity overflow panicked).
+        let count = params_ext.count(&handle).min(MAX_PARAM_COUNT);
         let mut out = Vec::with_capacity(count as usize);
         let mut info_buf = ParamInfoBuffer::new();
         let mut text_buf = [0_u8; 128];
@@ -1104,9 +1106,26 @@ impl LoadedClapPlugin {
             if info.flags.contains(ParamInfoFlags::IS_HIDDEN) {
                 continue;
             }
-            let value = params_ext
+            // Validate the descriptor range before it reaches UI sliders.
+            if !info.min_value.is_finite()
+                || !info.max_value.is_finite()
+                || info.min_value > info.max_value
+            {
+                continue;
+            }
+            let default_value = if info.default_value.is_finite() {
+                info.default_value.clamp(info.min_value, info.max_value)
+            } else {
+                info.min_value
+            };
+            let raw_value = params_ext
                 .get_value(&handle, info.id)
-                .unwrap_or(info.default_value);
+                .unwrap_or(default_value);
+            let value = if raw_value.is_finite() {
+                raw_value.clamp(info.min_value, info.max_value)
+            } else {
+                default_value
+            };
             let display = params_ext
                 .value_to_text(&handle, info.id, value, &mut text_buf)
                 .ok()
@@ -1118,7 +1137,7 @@ impl LoadedClapPlugin {
                 module: String::from_utf8_lossy(info.module).into_owned(),
                 min_value: info.min_value,
                 max_value: info.max_value,
-                default_value: info.default_value,
+                default_value,
                 value,
                 display,
                 is_stepped: info.flags.contains(ParamInfoFlags::IS_STEPPED),
@@ -1165,6 +1184,52 @@ fn try_load_instance_state(
         .map_err(|err| ClapHostError::State(err.to_string()))
 }
 
+/// Upper bound on parameters collected from a plug-in descriptor: a buggy
+/// plug-in reporting a huge count must not panic the host by allocation.
+const MAX_PARAM_COUNT: u32 = 4096;
+
+/// Captures (id, min, max, default, stepped) at activation for RT clamping.
+/// Descriptors with non-finite or inverted ranges are skipped; the result
+/// is sorted by id for binary search.
+fn collect_param_specs(
+    instance: &mut PluginInstance<OverDawClapHost>,
+) -> Vec<(u32, f64, f64, f64, bool)> {
+    let Some(params_ext) = instance.access_shared_handler(|h| h.params.get().copied().flatten())
+    else {
+        return Vec::new();
+    };
+    let handle = instance.plugin_handle();
+    let count = params_ext.count(&handle).min(MAX_PARAM_COUNT);
+    let mut info_buf = ParamInfoBuffer::new();
+    let mut specs = Vec::new();
+    for idx in 0..count {
+        let Some(info) = params_ext.get_info(&handle, idx, &mut info_buf) else {
+            continue;
+        };
+        if !info.min_value.is_finite()
+            || !info.max_value.is_finite()
+            || info.min_value > info.max_value
+        {
+            continue;
+        }
+        let default = if info.default_value.is_finite() {
+            info.default_value.clamp(info.min_value, info.max_value)
+        } else {
+            info.min_value
+        };
+        specs.push((
+            info.id.get(),
+            info.min_value,
+            info.max_value,
+            default,
+            info.flags.contains(ParamInfoFlags::IS_STEPPED),
+        ));
+    }
+    specs.sort_by_key(|(id, ..)| *id);
+    specs.dedup_by_key(|(id, ..)| *id);
+    specs
+}
+
 /// Real-time audio-thread DSP node wrapping a started CLAP audio processor and pre-allocated
 /// audio/event buffers (`assert_no_alloc`-clean during processing).
 pub struct ClapAudioNode {
@@ -1174,6 +1239,11 @@ pub struct ClapAudioNode {
     role: ClapPluginRole,
     bypassed: bool,
     latency_samples: usize,
+    /// Parameter ranges (id, min, max, default, stepped) captured at
+    /// activation, sorted by id for binary-search clamping on the audio
+    /// thread. Plugins that rescan parameters dynamically can make this
+    /// stale; unknown ids are then dropped rather than sent unclamped.
+    param_specs: Vec<(u32, f64, f64, f64, bool)>,
     params: Option<PluginParams>,
     param_pending: bool,
     supports_clap_notes: bool,
@@ -1242,6 +1312,7 @@ impl ClapAudioNode {
                 .ports_rescan_requested
                 .store(false, Ordering::Release);
         });
+        let param_specs = collect_param_specs(instance);
 
         let processor = PluginAudioProcessor::Stopped(stopped);
 
@@ -1267,6 +1338,7 @@ impl ClapAudioNode {
             role,
             bypassed: false,
             latency_samples: latency_samples as usize,
+            param_specs,
             params,
             param_pending: false,
             supports_clap_notes: clap_notes,
@@ -1339,6 +1411,27 @@ impl ClapAudioNode {
         if (self.input_events.len() as usize) >= CLAP_EVENT_CAPACITY {
             return false;
         }
+        if !value.is_finite() {
+            return false;
+        }
+        // Clamp to the activation-time spec range (sorted for binary
+        // search); unknown ids are dropped instead of reaching native
+        // plug-in code with unvalidated values.
+        let value = match self
+            .param_specs
+            .binary_search_by_key(&param_id, |(id, ..)| *id)
+        {
+            Ok(index) => {
+                let (_, min, max, _, stepped) = self.param_specs[index];
+                let clamped = value.clamp(min, max);
+                if stepped {
+                    clamped.round().clamp(min, max)
+                } else {
+                    clamped
+                }
+            }
+            Err(_) => return false,
+        };
         let ev = ParamValueEvent::new(0, ClapId::new(param_id), Pckn::match_all(), value);
         self.input_events.push(&ev);
         true
