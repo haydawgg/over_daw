@@ -364,6 +364,13 @@ impl DawApp {
                         *reference = relative.to_string_lossy().into_owned();
                     }
                 }
+                for clip in track.audio_clips.iter_mut().chain(&mut track.frozen) {
+                    for take in &mut clip.takes {
+                        if let Ok(relative) = Path::new(&take.file_path).strip_prefix(&folder) {
+                            take.file_path = relative.to_string_lossy().into_owned();
+                        }
+                    }
+                }
             }
             for plugin in &mut saved.master_effects {
                 if let Ok(relative) = Path::new(&plugin.bundle_path).strip_prefix(&folder) {
@@ -1438,6 +1445,9 @@ fn resolve_project_paths(project: &mut Project, path: &Path) {
         let track = &mut **track;
         for clip in track.audio_clips.iter_mut().chain(&mut track.frozen) {
             resolve(&mut clip.file_path);
+            for take in &mut clip.takes {
+                resolve(&mut take.file_path);
+            }
         }
         for plugin in track
             .clap_instrument

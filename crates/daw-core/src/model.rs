@@ -306,6 +306,24 @@ pub struct MidiControlPoint {
     pub value: i16,
 }
 
+/// One alternate recorded pass of a MIDI clip (comping lane).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MidiTake {
+    pub name: String,
+    pub notes: Vec<MidiNote>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub control_events: Vec<MidiControlPoint>,
+}
+
+/// One alternate recorded pass of an audio clip: a window into a source file
+/// (loop passes share one continuous WAV with different offsets).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioTake {
+    pub name: String,
+    pub file_path: String,
+    pub offset_secs: f64,
+}
+
 /// A MIDI clip placed on a track timeline.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Clip {
@@ -327,6 +345,11 @@ pub struct Clip {
     /// Length of one loop cycle in ticks when `looped == true`. `None` uses `length_ticks`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loop_length_ticks: Option<u64>,
+    /// Alternate loop-recording passes; `clip.notes` mirrors `takes[active_take]`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub takes: Vec<MidiTake>,
+    #[serde(default)]
+    pub active_take: usize,
 }
 
 impl Clip {
@@ -348,6 +371,14 @@ impl Clip {
         }
         for point in &mut self.control_events {
             point.id = *ids.entry(point.id).or_insert_with(&mut allocate);
+        }
+        for take in &mut self.takes {
+            for note in &mut take.notes {
+                note.id = *ids.entry(note.id).or_insert_with(&mut allocate);
+            }
+            for point in &mut take.control_events {
+                point.id = *ids.entry(point.id).or_insert_with(&mut allocate);
+            }
         }
     }
 
@@ -414,6 +445,10 @@ impl Clip {
         }
         kept_controls.sort_by_key(|p| (p.tick, p.kind.order_key()));
         self.control_events = kept_controls;
+        // Alternate takes are full-pattern snapshots; a left trim would leave
+        // them describing pre-trim content, so they are discarded.
+        self.takes.clear();
+        self.active_take = 0;
         self.offset_ticks = offset;
         self.start_tick = next;
         self.length_ticks = end.saturating_sub(next).max(1);
@@ -500,6 +535,11 @@ pub struct AudioClip {
     /// Length of one loop cycle in ticks when `looped == true`. `None` uses `length_ticks`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loop_length_ticks: Option<u64>,
+    /// Alternate loop-recording passes; `file_path`/`offset_secs` mirror `takes[active_take]`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub takes: Vec<AudioTake>,
+    #[serde(default)]
+    pub active_take: usize,
 }
 
 impl AudioClip {
@@ -1045,6 +1085,14 @@ impl Project {
                 for point in &clip.control_events {
                     max_id = max_id.max(point.id);
                 }
+                for take in &clip.takes {
+                    for note in &take.notes {
+                        max_id = max_id.max(note.id);
+                    }
+                    for point in &take.control_events {
+                        max_id = max_id.max(point.id);
+                    }
+                }
             }
             for audio_clip in track.media_clips() {
                 max_id = max_id.max(audio_clip.id);
@@ -1182,6 +1230,14 @@ impl Project {
                 for point in &clip.control_events {
                     max_id = max_id.max(point.id);
                 }
+                for take in &clip.takes {
+                    for note in &take.notes {
+                        max_id = max_id.max(note.id);
+                    }
+                    for point in &take.control_events {
+                        max_id = max_id.max(point.id);
+                    }
+                }
             }
             for audio_clip in track.media_clips() {
                 max_id = max_id.max(audio_clip.id);
@@ -1246,6 +1302,30 @@ impl Project {
                 }
                 clip.control_events
                     .sort_by_key(|point| (point.tick, point.kind.order_key()));
+                for take in &mut clip.takes {
+                    for note in &mut take.notes {
+                        repair_unique_id(&mut note.id, &mut seen_ids, &mut next_fresh);
+                        note.pitch = note.pitch.min(127);
+                        note.velocity = note.velocity.clamp(1, 127);
+                        note.duration_ticks = note.duration_ticks.max(1);
+                    }
+                    take.control_events
+                        .retain(|point| point.kind.is_persistable());
+                    for point in &mut take.control_events {
+                        repair_unique_id(&mut point.id, &mut seen_ids, &mut next_fresh);
+                        point.value = point.kind.clamp_value(point.value);
+                    }
+                    take.control_events
+                        .sort_by_key(|point| (point.tick, point.kind.order_key()));
+                }
+                if clip.takes.is_empty() {
+                    clip.active_take = 0;
+                } else {
+                    clip.active_take = clip.active_take.min(clip.takes.len() - 1);
+                    let take = clip.takes[clip.active_take].clone();
+                    clip.notes = take.notes;
+                    clip.control_events = take.control_events;
+                }
             }
             for audio_clip in track.audio_clips.iter_mut().chain(&mut track.frozen) {
                 repair_unique_id(&mut audio_clip.id, &mut seen_ids, &mut next_fresh);
@@ -1261,6 +1341,20 @@ impl Project {
                 audio_clip.offset_secs = sanitize_offset_secs(audio_clip.offset_secs);
                 audio_clip.gain = sanitize_audio_clip_gain(audio_clip.gain);
                 audio_clip.clamp_fades();
+                audio_clip
+                    .takes
+                    .retain(|take| !take.file_path.trim().is_empty());
+                for take in &mut audio_clip.takes {
+                    take.offset_secs = sanitize_offset_secs(take.offset_secs);
+                }
+                if audio_clip.takes.is_empty() {
+                    audio_clip.active_take = 0;
+                } else {
+                    audio_clip.active_take = audio_clip.active_take.min(audio_clip.takes.len() - 1);
+                    let take = audio_clip.takes[audio_clip.active_take].clone();
+                    audio_clip.file_path = take.file_path;
+                    audio_clip.offset_secs = take.offset_secs;
+                }
             }
             if track
                 .clap_instrument
@@ -1474,6 +1568,8 @@ impl Project {
             control_events: Vec::new(),
             looped: false,
             loop_length_ticks: None,
+            takes: Vec::new(),
+            active_take: 0,
         };
 
         let track = Track {
@@ -1786,6 +1882,8 @@ impl Project {
             control_events: Vec::new(),
             looped: false,
             loop_length_ticks: None,
+            takes: Vec::new(),
+            active_take: 0,
         });
         Some(clip_id)
     }
@@ -1873,6 +1971,8 @@ impl Project {
             fade_out_curve: FadeCurve::EqualPower,
             looped: false,
             loop_length_ticks: None,
+            takes: Vec::new(),
+            active_take: 0,
         });
         Some(clip_id)
     }
@@ -1944,6 +2044,37 @@ impl Project {
         if looped && clip.loop_length_ticks.is_none() {
             clip.loop_length_ticks = Some(clip.length_ticks.max(1));
         }
+        true
+    }
+
+    /// Activates MIDI take `index`, mirroring its notes/control events onto
+    /// the clip. Returns `true` if the active take changed.
+    pub fn set_midi_clip_take(&mut self, track_id: u64, clip_id: u64, index: usize) -> bool {
+        let Some(clip) = self.clip_mut(track_id, clip_id) else {
+            return false;
+        };
+        if index >= clip.takes.len() || clip.active_take == index {
+            return false;
+        }
+        clip.active_take = index;
+        let take = clip.takes[index].clone();
+        clip.notes = take.notes;
+        clip.control_events = take.control_events;
+        true
+    }
+
+    /// Activates audio take `index`, mirroring its file/offset onto the clip.
+    /// Returns `true` if the active take changed.
+    pub fn set_audio_clip_take(&mut self, track_id: u64, clip_id: u64, index: usize) -> bool {
+        let Some(clip) = self.audio_clip_mut(track_id, clip_id) else {
+            return false;
+        };
+        if index >= clip.takes.len() || clip.active_take == index {
+            return false;
+        }
+        clip.active_take = index;
+        clip.file_path.clone_from(&clip.takes[index].file_path);
+        clip.offset_secs = clip.takes[index].offset_secs;
         true
     }
 
@@ -2272,6 +2403,8 @@ impl Project {
         joined.length_ticks = (end - start).max(1);
         joined.notes = notes;
         joined.control_events = control_events;
+        joined.takes.clear();
+        joined.active_take = 0;
         joined.trimmed_notes.clear();
         joined.offset_ticks = 0;
         Some(keep)
@@ -3081,6 +3214,8 @@ mod tests {
             control_events: Vec::new(),
             looped: false,
             loop_length_ticks: None,
+            takes: Vec::new(),
+            active_take: 0,
         }
     }
 
@@ -3328,6 +3463,52 @@ mod tests {
             clean.next_id > 9003,
             "control point IDs stay in the global space"
         );
+    }
+
+    #[test]
+    fn audio_take_switch_mirrors_file_and_offset_and_sanitizes() {
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let clip = project
+            .add_audio_clip(track, "Take", "a.wav", 0, 1_920)
+            .unwrap();
+        project.audio_clip_mut(track, clip).unwrap().takes = vec![
+            AudioTake {
+                name: "Take 1".to_owned(),
+                file_path: "a.wav".to_owned(),
+                offset_secs: 0.0,
+            },
+            AudioTake {
+                name: "Take 2".to_owned(),
+                file_path: "b.wav".to_owned(),
+                offset_secs: 1.5,
+            },
+        ];
+        assert!(project.set_audio_clip_take(track, clip, 1));
+        let ac = project.audio_clip(track, clip).unwrap();
+        assert_eq!((ac.file_path.as_str(), ac.offset_secs), ("b.wav", 1.5));
+        assert!(
+            !project.set_audio_clip_take(track, clip, 1),
+            "already active"
+        );
+        assert!(!project.set_audio_clip_take(track, clip, 9), "out of range");
+        assert!(project.set_audio_clip_take(track, clip, 0));
+        let ac = project.audio_clip(track, clip).unwrap();
+        assert_eq!((ac.file_path.as_str(), ac.offset_secs), ("a.wav", 0.0));
+
+        // Sanitizing clamps a wild active_take and drops file-less takes.
+        let ac = project.audio_clip_mut(track, clip).unwrap();
+        ac.active_take = 99;
+        ac.takes.push(AudioTake {
+            name: "Broken".to_owned(),
+            file_path: "  ".to_owned(),
+            offset_secs: -3.0,
+        });
+        let clean = project.sanitized();
+        let ac = clean.audio_clip(track, clip).unwrap();
+        assert_eq!(ac.takes.len(), 2);
+        assert_eq!(ac.active_take, 1);
+        assert_eq!((ac.file_path.as_str(), ac.offset_secs), ("b.wav", 1.5));
     }
 
     #[test]
@@ -3962,6 +4143,8 @@ mod tests {
             ],
             looped: false,
             loop_length_ticks: None,
+            takes: Vec::new(),
+            active_take: 0,
         };
         let clip_empty = Clip {
             trimmed_notes: Vec::new(),
@@ -3980,6 +4163,8 @@ mod tests {
             control_events: Vec::new(),
             looped: false,
             loop_length_ticks: None,
+            takes: Vec::new(),
+            active_take: 0,
         };
 
         let mut project = Project::demo_4bar();
