@@ -861,6 +861,43 @@ impl DawApp {
         }
     }
 
+    /// Adds a group (submix) bus track and selects it. The caller records undo history.
+    fn add_group(&mut self, ui_time: f64) {
+        let base = "Group";
+        let taken = |name: &str| self.project.tracks.iter().any(|t| t.name == name);
+        let name = (1..)
+            .map(|n| {
+                if n == 1 {
+                    base.to_owned()
+                } else {
+                    format!("{base} {n}")
+                }
+            })
+            .find(|name| !taken(name))
+            .unwrap_or_else(|| base.to_owned());
+        match self.project.add_group_track(name.clone()) {
+            Some(id) => {
+                self.sync_project_to_engine(false, Some(ui_time));
+                self.selected_track_id = Some(id);
+                self.selected_clip = None;
+                self.set_status(
+                    format!("Added group “{name}”: route tracks into it with their Output menu"),
+                    false,
+                    ui_time,
+                );
+            }
+            None => self.set_status(
+                format!(
+                    "Can't add a group: the limit is {} groups and {} tracks",
+                    daw_core::MAX_GROUPS,
+                    daw_core::MAX_TRACKS
+                ),
+                true,
+                ui_time,
+            ),
+        }
+    }
+
     fn sync_project_to_engine(&mut self, stop_and_rewind: bool, ui_time: Option<f64>) {
         self.project.ensure_valid_next_id();
         self.sync_selection_bounds();
@@ -896,10 +933,11 @@ impl DawApp {
             .tracks
             .iter()
             .map(|t| {
-                let (is_return, sends) = t.routing();
+                let (kind, output_bus, sends) = t.routing();
                 Command::SetTrackRouting {
                     track_id: t.id,
-                    is_return,
+                    kind,
+                    output_bus,
                     sends,
                 }
             })
@@ -2448,6 +2486,10 @@ impl eframe::App for DawApp {
                     }
                     if let Some(delay) = m_out.add_return {
                         self.add_return(delay, ui_time);
+                        frame_discrete_edited = true;
+                    }
+                    if m_out.add_group {
+                        self.add_group(ui_time);
                         frame_discrete_edited = true;
                     }
                     if m_out.master_effects_changed {

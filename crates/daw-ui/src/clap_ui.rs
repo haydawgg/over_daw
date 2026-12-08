@@ -89,6 +89,13 @@ impl DawApp {
         let Some(track_id) = self.active_track_id() else {
             return false;
         };
+        let sc_tracks: Vec<(u64, String)> = self
+            .project
+            .tracks
+            .iter()
+            .filter(|t| t.id != track_id && !t.is_return())
+            .map(|t| (t.id, t.name.clone()))
+            .collect();
         let Some(track) = self.project.track_mut(track_id) else {
             return false;
         };
@@ -242,6 +249,56 @@ impl DawApp {
                                             }
                                         },
                                     );
+                                    let has_sidechain = cfg.plugin_id == "org.overdaw.compressor"
+                                        || self.clap.discovered.iter().any(|plugin| {
+                                            plugin.id == cfg.plugin_id
+                                                && plugin.has_sidechain
+                                        });
+                                    if has_sidechain {
+                                        let current_name = cfg
+                                            .sidechain_track_id
+                                            .and_then(|sid| {
+                                                sc_tracks
+                                                    .iter()
+                                                    .find(|(id, _)| *id == sid)
+                                                    .map(|(_, name)| name.clone())
+                                            })
+                                            .unwrap_or_else(|| "None".to_owned());
+                                        theme::menu_button(
+                                            ui,
+                                            theme::Button::new(format!(
+                                                "Sidechain Input ▸ {current_name}"
+                                            ))
+                                            .small(),
+                                            |ui| {
+                                                ui.set_min_width(190.0);
+                                                if ui
+                                                    .selectable_label(
+                                                        cfg.sidechain_track_id.is_none(),
+                                                        "None",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    cfg.sidechain_track_id = None;
+                                                    changed = true;
+                                                    ui.close();
+                                                }
+                                                for (sid, sname) in &sc_tracks {
+                                                    if ui
+                                                        .selectable_label(
+                                                            cfg.sidechain_track_id == Some(*sid),
+                                                            sname,
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        cfg.sidechain_track_id = Some(*sid);
+                                                        changed = true;
+                                                        ui.close();
+                                                    }
+                                                }
+                                            },
+                                        );
+                                    }
                                     if ui
                                         .add_enabled(
                                             index > 0,

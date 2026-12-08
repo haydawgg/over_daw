@@ -224,8 +224,9 @@ impl DawApp {
             );
         }
 
-        // Allow one command per existing and desired slot. The audio thread only frees slots.
-        if ch.clap_cmd_tx.slots() < self.clap.mounted.len() + desired.len() {
+        // Allow one command per existing and desired slot, plus one sidechain
+        // command per mounted effect. The audio thread only frees slots.
+        if ch.clap_cmd_tx.slots() < self.clap.mounted.len() * 2 + desired.len() {
             self.clap.sync_pending = true;
             return;
         }
@@ -323,6 +324,17 @@ impl DawApp {
                         });
                     }
                 }
+            }
+        }
+
+        // Route sidechain sources for every mounted effect (idempotent).
+        for (&(track_id, role), rec) in &self.clap.mounted {
+            if matches!(role, ClapPluginRole::Effect(_)) {
+                send(ClapTrackCommand::SetSidechain {
+                    track_id,
+                    role,
+                    source_track_id: rec.config.sidechain_track_id,
+                });
             }
         }
 

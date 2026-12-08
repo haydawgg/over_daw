@@ -81,6 +81,7 @@ impl Kernel for Reverb {
         description: "Stereo room reverb with pre-delay and width; set Mix to 100 % on a return track",
         features: &[AUDIO_EFFECT, REVERB, STEREO],
         instrument: false,
+        has_sidechain: false,
         params: PARAMS,
     };
 

@@ -137,6 +137,9 @@ pub struct DiscoveredClapPlugin {
     pub features: Vec<String>,
     pub is_instrument: bool,
     pub is_effect: bool,
+    /// Declares a second (sidechain) input port.
+    #[serde(default)]
+    pub has_sidechain: bool,
 }
 
 /// Returns standard OS-specific CLAP search directories (plus `CLAP_PATH` overrides).
@@ -290,6 +293,7 @@ pub fn builtin_return_effect(delay: bool) -> daw_core::ClapPluginConfig {
         plugin_name: name.to_owned(),
         bypassed: false,
         state_blob: daw_plugins::fully_wet_state(id).unwrap_or_default().into(),
+        sidechain_track_id: None,
     }
 }
 
@@ -386,6 +390,7 @@ fn describe_entry(
                 .any(|feat| feat.eq_ignore_ascii_case("audio-effect"))
                 || !is_instrument;
 
+            let has_sidechain = id == "org.overdaw.compressor";
             discovered.push(DiscoveredClapPlugin {
                 path: bundle_path.to_path_buf(),
                 id,
@@ -396,6 +401,7 @@ fn describe_entry(
                 features,
                 is_instrument,
                 is_effect,
+                has_sidechain,
             });
         }
     }
@@ -1493,6 +1499,28 @@ impl ClapAudioNode {
         frames: usize,
         transport: Option<&TransportEvent>,
     ) {
+        self.process_block_sc(in_l, in_r, None, out_l, out_r, frames, transport);
+    }
+
+    /// Whether the plugin declared a second (sidechain) input port.
+    #[must_use]
+    pub fn has_sidechain(&self) -> bool {
+        self.in_bufs.len() > 1
+    }
+
+    /// Like [`Self::process_block`], additionally feeding `sidechain` into
+    /// the plugin's second input port when it has one (silence otherwise).
+    #[allow(clippy::too_many_arguments)]
+    pub fn process_block_sc(
+        &mut self,
+        in_l: &[f32],
+        in_r: &[f32],
+        sidechain: Option<(&[f32], &[f32])>,
+        out_l: &mut [f32],
+        out_r: &mut [f32],
+        frames: usize,
+        transport: Option<&TransportEvent>,
+    ) {
         let frames = frames
             .min(out_l.len())
             .min(out_r.len())
@@ -1520,6 +1548,16 @@ impl ClapAudioNode {
 
         if let Some(main) = self.in_bufs.first_mut() {
             for (buffer, input) in main.iter_mut().zip([in_l, in_r]) {
+                let n = frames.min(input.len());
+                buffer[..n].copy_from_slice(&input[..n]);
+                buffer[n..frames].fill(0.0);
+            }
+        }
+        if let Some(second) = self.in_bufs.get_mut(1) {
+            // Sidechain port: feed the routed source, or silence (never stale).
+            let empty: &[f32] = &[];
+            let (sc_l, sc_r) = sidechain.map_or((empty, empty), |(l, r)| (l, r));
+            for (buffer, input) in second.iter_mut().zip([sc_l, sc_r]) {
                 let n = frames.min(input.len());
                 buffer[..n].copy_from_slice(&input[..n]);
                 buffer[n..frames].fill(0.0);
@@ -1764,6 +1802,12 @@ pub enum ClapTrackCommand {
         param_id: u32,
         value: f64,
     },
+    /// Route (or clear, with `None`) a sidechain source track into an effect.
+    SetSidechain {
+        track_id: u64,
+        role: ClapPluginRole,
+        source_track_id: Option<u64>,
+    },
     /// Install (or with `None`, remove) the live audio input monitor feed. The previous
     /// feed comes back through `EngineChannels::monitor_garbage_rx`.
     SetMonitor {
@@ -1808,6 +1852,16 @@ impl fmt::Debug for ClapTrackCommand {
                 .field("param_id", param_id)
                 .field("value", value)
                 .finish(),
+            Self::SetSidechain {
+                track_id,
+                role,
+                source_track_id,
+            } => f
+                .debug_struct("SetSidechain")
+                .field("track_id", track_id)
+                .field("role", role)
+                .field("source_track_id", source_track_id)
+                .finish(),
             Self::SetMonitor { feed } => f
                 .debug_struct("SetMonitor")
                 .field("has_feed", &feed.is_some())
@@ -1832,6 +1886,8 @@ pub struct ClapTrackSlot {
     pub track_id: u64,
     pub instrument: Option<Box<ClapAudioNode>>,
     pub effects: [Option<Box<ClapAudioNode>>; MAX_TRACK_EFFECTS],
+    /// Sidechain source track per effect index (0 = none).
+    pub sidechain_sources: [u64; MAX_TRACK_EFFECTS],
 }
 
 impl ClapTrackSlot {
@@ -1877,6 +1933,7 @@ impl ClapPluginRack {
                 track_id: daw_core::MASTER_BUS_ID,
                 instrument: None,
                 effects: Default::default(),
+                sidechain_sources: [0; MAX_TRACK_EFFECTS],
             },
             scratch_l: vec![0.0_f32; frames],
             scratch_r: vec![0.0_f32; frames],
@@ -2209,6 +2266,24 @@ impl ClapPluginRack {
         frames: usize,
         transport: Option<&TransportEvent>,
     ) {
+        for index in 0..MAX_TRACK_EFFECTS {
+            self.process_effect_at(track_id, index, io_l, io_r, frames, transport, None);
+        }
+    }
+
+    /// Processes one insert effect in place, optionally feeding a sidechain
+    /// signal into its second input port.
+    #[allow(clippy::too_many_arguments)]
+    pub fn process_effect_at(
+        &mut self,
+        track_id: u64,
+        effect_index: usize,
+        io_l: &mut [f32],
+        io_r: &mut [f32],
+        frames: usize,
+        transport: Option<&TransportEvent>,
+        sidechain: Option<(&[f32], &[f32])>,
+    ) {
         let frames = frames
             .min(io_l.len())
             .min(io_r.len())
@@ -2225,23 +2300,47 @@ impl ClapPluginRack {
             };
             &mut self.slots[idx]
         };
-        for fx in slot.effects.iter_mut().flatten() {
-            if fx.is_bypassed() {
-                fx.flush_bypassed();
-                continue;
-            }
-            let frames = frames.min(fx.max_frames);
-            fx.process_block(
-                &io_l[..frames],
-                &io_r[..frames],
-                &mut self.scratch_l[..frames],
-                &mut self.scratch_r[..frames],
-                frames,
-                transport,
-            );
-            io_l[..frames].copy_from_slice(&self.scratch_l[..frames]);
-            io_r[..frames].copy_from_slice(&self.scratch_r[..frames]);
+        let Some(Some(fx)) = slot.effects.get_mut(effect_index) else {
+            return;
+        };
+        if fx.is_bypassed() {
+            fx.flush_bypassed();
+            return;
         }
+        let frames = frames.min(fx.max_frames);
+        fx.process_block_sc(
+            &io_l[..frames],
+            &io_r[..frames],
+            sidechain,
+            &mut self.scratch_l[..frames],
+            &mut self.scratch_r[..frames],
+            frames,
+            transport,
+        );
+        io_l[..frames].copy_from_slice(&self.scratch_l[..frames]);
+        io_r[..frames].copy_from_slice(&self.scratch_r[..frames]);
+    }
+
+    /// Sets the sidechain source track for one effect slot (0 clears).
+    pub fn set_sidechain_source(&mut self, track_id: u64, effect_index: usize, source: u64) {
+        if let Some(slot) = self.find_slot_mut(track_id)
+            && let Some(slot_source) = slot.sidechain_sources.get_mut(effect_index)
+        {
+            *slot_source = source;
+        }
+    }
+
+    /// Sidechain source track configured for one effect slot (0 = none).
+    #[must_use]
+    pub fn sidechain_source(&self, track_id: u64, effect_index: usize) -> u64 {
+        self.find_slot(track_id)
+            .and_then(|slot| {
+                slot.sidechain_sources
+                    .get(effect_index)
+                    .copied()
+                    .filter(|source| *source != 0)
+            })
+            .unwrap_or(0)
     }
 }
 

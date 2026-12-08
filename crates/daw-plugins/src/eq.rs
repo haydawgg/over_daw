@@ -111,6 +111,7 @@ impl Kernel for Eq {
         description: "5-band parametric equalizer with high/low-pass filters",
         features: &[AUDIO_EFFECT, EQUALIZER, MIXING, STEREO],
         instrument: false,
+        has_sidechain: false,
         params: PARAMS,
     };
 

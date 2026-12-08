@@ -117,6 +117,7 @@ impl Kernel for FmKeys {
         description: "Eight-voice FM electric piano and bell synth",
         features: &[INSTRUMENT, SYNTHESIZER, STEREO],
         instrument: true,
+        has_sidechain: false,
         params: PARAMS,
     };
 

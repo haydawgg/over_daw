@@ -88,6 +88,8 @@ impl DawApp {
 
                 let inspector_returns: Vec<(u64, String)> =
                     self.project.tracks.iter().filter(|t| t.is_return()).map(|t| (t.id, t.name.clone())).collect();
+                let inspector_groups: Vec<(u64, String)> =
+                    self.project.tracks.iter().filter(|t| t.is_group()).map(|t| (t.id, t.name.clone())).collect();
                 // CLAP instrument state is snapshotted before borrowing the track
                 // mutably, and applied after that borrow ends.
                 let mut clap_sync_needed = false;
@@ -586,10 +588,58 @@ impl DawApp {
                         });
                     }
                     });
-                    if !track.is_return() && !inspector_returns.is_empty() {
+                    if !track.is_return()
+                        && (!inspector_returns.is_empty() || !inspector_groups.is_empty())
+                    {
                         theme::card(ui, |ui| {
                         ui.label(theme::micro_heading("Sends"));
                         let mut routing_changed = false;
+                        if !track.is_group() {
+                            let current = track
+                                .output_bus
+                                .and_then(|gid| {
+                                    inspector_groups
+                                        .iter()
+                                        .find(|(id, _)| *id == gid)
+                                        .map(|(_, name)| name.clone())
+                                })
+                                .unwrap_or_else(|| "Master".to_owned());
+                            let mut chosen: Option<Option<u64>> = None;
+                            theme::Dropdown::new(
+                                format!("inspector_output_{tid}"),
+                                format!("Output: {current}"),
+                            )
+                            .small()
+                            .width(160.0)
+                            .tooltip(
+                                "Send this track's output to the Master bus or a group bus",
+                            )
+                            .show(ui, |ui| {
+                                if ui
+                                    .selectable_label(track.output_bus.is_none(), "Master")
+                                    .clicked()
+                                {
+                                    chosen = Some(None);
+                                    ui.close();
+                                }
+                                for (gid, gname) in &inspector_groups {
+                                    if ui
+                                        .selectable_label(track.output_bus == Some(*gid), gname)
+                                        .clicked()
+                                    {
+                                        chosen = Some(Some(*gid));
+                                        ui.close();
+                                    }
+                                }
+                            });
+                            if let Some(new_bus) = chosen
+                                && track.output_bus != new_bus
+                            {
+                                track.output_bus = new_bus;
+                                routing_changed = true;
+                                synth_discrete = true;
+                            }
+                        }
                         for (return_id, return_name) in &inspector_returns {
                             let mut level = track.send_level(*return_id);
                             let resp = theme::param_with_reset(
@@ -612,10 +662,41 @@ impl DawApp {
                                 routing_changed = true;
                             }
                             track_slider_undo(&resp, &mut synth_gesture, &mut synth_discrete);
+                            if let Some(send) = track
+                                .sends
+                                .iter_mut()
+                                .find(|s| s.return_id == *return_id)
+                            {
+                                let pre = send.pre_fader;
+                                if ui
+                                    .add(
+                                        theme::Button::new(if pre { "Pre" } else { "Post" })
+                                            .small()
+                                            .toggled(
+                                                pre,
+                                                theme::role::ACCENT,
+                                                theme::OnStyle::Tint,
+                                            )
+                                            .tooltip(
+                                                "Tap this send before (Pre) or after (Post) the track fader",
+                                            ),
+                                    )
+                                    .clicked()
+                                {
+                                    send.pre_fader = !pre;
+                                    routing_changed = true;
+                                    synth_discrete = true;
+                                }
+                            }
                         }
                         if routing_changed {
-                            let (is_return, sends) = track.routing();
-                            pending_cmds.push(Command::SetTrackRouting { track_id: tid, is_return, sends });
+                            let (kind, output_bus, sends) = track.routing();
+                            pending_cmds.push(Command::SetTrackRouting {
+                                track_id: tid,
+                                kind,
+                                output_bus,
+                                sends,
+                            });
                         }
                         });
                         ui.add_space(2.0);

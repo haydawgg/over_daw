@@ -29,6 +29,9 @@ pub struct Compressor {
     reduction: f32,
     makeup: Smoothed,
     mix: Smoothed,
+    /// Per-sample sidechain peak levels for the current span (empty = none).
+    sidechain_peak: Box<[f32]>,
+    sidechain_active: bool,
 }
 
 /// Static gain curve: how many dB to reduce a signal at `level_db`.
@@ -58,15 +61,18 @@ impl Kernel for Compressor {
         description: "Stereo-linked compressor with soft knee, makeup gain and parallel mix",
         features: &[AUDIO_EFFECT, COMPRESSOR, MIXING, STEREO],
         instrument: false,
+        has_sidechain: true,
         params: PARAMS,
     };
 
-    fn new(sample_rate: f32, _max_frames: usize) -> Self {
+    fn new(sample_rate: f32, max_frames: usize) -> Self {
         Self {
             sample_rate,
             reduction: 0.0,
             makeup: Smoothed::new(0.02, sample_rate),
             mix: Smoothed::new(0.02, sample_rate),
+            sidechain_peak: vec![0.0; max_frames.max(1)].into_boxed_slice(),
+            sidechain_active: false,
         }
     }
 
@@ -74,13 +80,32 @@ impl Kernel for Compressor {
         self.reduction = 0.0;
         self.makeup.reset();
         self.mix.reset();
+        self.sidechain_peak.fill(0.0);
+        self.sidechain_active = false;
+    }
+
+    fn set_sidechain(&mut self, left: &[f32], right: &[f32]) {
+        let n = left.len().min(right.len()).min(self.sidechain_peak.len());
+        self.sidechain_active = false;
+        for index in 0..n {
+            let peak = left[index].abs().max(right[index].abs());
+            self.sidechain_peak[index] = peak;
+            self.sidechain_active |= peak > 1e-6;
+        }
     }
 
     fn render(&mut self, params: &[f32], left: &mut [f32], right: &mut [f32]) {
         let attack = smoothing_coefficient(params[ATTACK] * 0.001, self.sample_rate);
         let release = smoothing_coefficient(params[RELEASE] * 0.001, self.sample_rate);
-        for (l, r) in left.iter_mut().zip(right.iter_mut()) {
-            let level = gain_to_db(l.abs().max(r.abs()));
+        for (index, (l, r)) in left.iter_mut().zip(right.iter_mut()).enumerate() {
+            // A connected, non-silent sidechain drives the detector instead
+            // of the effect's own input (the input is never passed through).
+            let detector = if self.sidechain_active {
+                self.sidechain_peak[index.min(self.sidechain_peak.len() - 1)]
+            } else {
+                l.abs().max(r.abs())
+            };
+            let level = gain_to_db(detector);
             let target = gain_reduction(level, params[THRESHOLD], params[RATIO], params[KNEE]);
             let coefficient = if target > self.reduction {
                 attack
