@@ -7,8 +7,8 @@
 use std::time::Duration;
 
 use daw_core::{
-    GridDivision, MidiNote, Project, snap_tick, snap_tick_floor, snap_tick_with_swing,
-    tick_to_musical_position,
+    GridDivision, MidiControlKind, MidiNote, Project, snap_tick, snap_tick_floor,
+    snap_tick_with_swing, tick_to_musical_position,
 };
 use eframe::egui;
 
@@ -71,6 +71,10 @@ enum PianoDrag {
         initial: Vec<(u64, u64, u64)>,
     },
     EditingVelocity,
+    /// Dragging (or pressing) a point in a controller lane.
+    EditingController {
+        point_id: u64,
+    },
     /// Rubber-band selection; positions are relative to the grid's top-left corner.
     Marquee {
         origin: egui::Vec2,
@@ -86,6 +90,93 @@ enum PianoDrag {
         from: egui::Pos2,
         to: egui::Pos2,
     },
+}
+
+/// Bottom lane content: velocity stems or one editable MIDI controller lane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ControllerLane {
+    #[default]
+    Velocity,
+    Sustain,
+    ModWheel,
+    PitchBend,
+    Expression,
+}
+
+impl ControllerLane {
+    pub const ALL: [Self; 5] = [
+        Self::Velocity,
+        Self::Sustain,
+        Self::ModWheel,
+        Self::PitchBend,
+        Self::Expression,
+    ];
+
+    /// Full name for the lane-picker menu.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Velocity => "Velocity",
+            Self::Sustain => "Sustain (CC 64)",
+            Self::ModWheel => "Mod Wheel (CC 1)",
+            Self::PitchBend => "Pitch Bend",
+            Self::Expression => "Expression (CC 11)",
+        }
+    }
+
+    /// Compact gutter label.
+    #[must_use]
+    pub const fn short(self) -> &'static str {
+        match self {
+            Self::Velocity => "Vel",
+            Self::Sustain => "CC64",
+            Self::ModWheel => "Mod",
+            Self::PitchBend => "Bend",
+            Self::Expression => "Expr",
+        }
+    }
+
+    /// The persisted controller kind edited by this lane (`None` = velocity stems).
+    #[must_use]
+    pub const fn kind(self) -> Option<MidiControlKind> {
+        match self {
+            Self::Velocity => None,
+            Self::Sustain => Some(MidiControlKind::ControlChange(64)),
+            Self::ModWheel => Some(MidiControlKind::ControlChange(1)),
+            Self::PitchBend => Some(MidiControlKind::PitchBend),
+            Self::Expression => Some(MidiControlKind::ControlChange(11)),
+        }
+    }
+
+    /// Normalized `0.0..=1.0` lane position of a controller value (pitch bend is bipolar).
+    #[must_use]
+    pub fn fraction_of(self, value: i16) -> f32 {
+        match self.kind() {
+            Some(MidiControlKind::PitchBend) => {
+                (f32::from(value.clamp(-8192, 8191)) + 8192.0) / 16383.0
+            }
+            _ => f32::from(value.clamp(0, 127)) / 127.0,
+        }
+    }
+
+    /// Controller value at a normalized lane position (sustain is stepped at mid-height).
+    #[must_use]
+    pub fn value_at_fraction(self, fraction: f32) -> i16 {
+        let fraction = fraction.clamp(0.0, 1.0);
+        match self {
+            Self::PitchBend => {
+                ((fraction * 16383.0).round() as i32 - 8192).clamp(-8192, 8191) as i16
+            }
+            Self::Sustain => {
+                if fraction >= 0.5 {
+                    127
+                } else {
+                    0
+                }
+            }
+            _ => (fraction * 127.0).round() as i16,
+        }
+    }
 }
 
 /// What a plain click or drag on the note grid does.
@@ -191,6 +282,8 @@ pub struct PianoRollView {
     pub scale: Option<(u8, ScaleKind)>,
     /// Draw notes from other clips that play at the same time as faint outlines.
     pub show_ghosts: bool,
+    /// Bottom lane content (velocity stems or a controller lane).
+    pub controller_lane: ControllerLane,
 }
 
 impl Default for PianoRollView {
@@ -218,6 +311,7 @@ impl Default for PianoRollView {
             tool: NoteTool::Edit,
             scale: None,
             show_ghosts: false,
+            controller_lane: ControllerLane::Velocity,
         }
     }
 }
@@ -267,6 +361,7 @@ impl PianoRollView {
             PianoDrag::None
             | PianoDrag::Resizing { .. }
             | PianoDrag::EditingVelocity
+            | PianoDrag::EditingController { .. }
             | PianoDrag::Marquee { .. }
             | PianoDrag::Erasing { .. }
             | PianoDrag::VelocityLine { .. } => None,
@@ -327,6 +422,7 @@ impl PianoRollView {
                 PianoDrag::None
                 | PianoDrag::Resizing { .. }
                 | PianoDrag::EditingVelocity
+                | PianoDrag::EditingController { .. }
                 | PianoDrag::Marquee { .. } => {}
             }
         }
@@ -721,21 +817,42 @@ impl PianoRollView {
 
         ui.add_space(4.0);
 
-        // 3. Bottom Velocity Lane aligned horizontally with `grid_viewport_rect` & `scroll_offset.x`.
+        // 3. Bottom lane (velocity stems or a MIDI controller lane) aligned
+        // horizontally with `grid_viewport_rect` & `scroll_offset.x`.
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
-            let (vel_label_rect, _) = ui.allocate_exact_size(
+            let label_rect = egui::Rect::from_min_size(
+                ui.cursor().min,
                 egui::vec2(gutter_width, velocity_height),
-                egui::Sense::hover(),
             );
-            let lp = ui.painter_at(vel_label_rect);
-            lp.rect_filled(vel_label_rect, 0.0, egui::Color32::from_rgb(24, 28, 35));
-            lp.text(
-                vel_label_rect.center(),
-                egui::Align2::CENTER_CENTER,
-                "Vel",
-                egui::FontId::proportional(11.0),
-                egui::Color32::from_rgb(155, 168, 185),
+            let lp = ui.painter_at(label_rect);
+            lp.rect_filled(label_rect, 0.0, egui::Color32::from_rgb(24, 28, 35));
+            ui.allocate_ui_with_layout(
+                egui::vec2(gutter_width, velocity_height),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    theme::Dropdown::new(
+                        "piano_roll_controller_lane",
+                        self.controller_lane.short(),
+                    )
+                    .small()
+                    .width(gutter_width)
+                    .tooltip("Bottom lane: velocity stems or an editable MIDI controller lane")
+                    .show(ui, |ui| {
+                        ui.set_min_width(190.0);
+                        for lane in ControllerLane::ALL {
+                            if ui
+                                .selectable_label(self.controller_lane == lane, lane.label())
+                                .clicked()
+                            {
+                                self.controller_lane = lane;
+                                *editor_focus = EditorFocus::PianoRoll;
+                                ui.close();
+                            }
+                        }
+                    });
+                },
             );
 
             let vel_w = grid_viewport_rect
@@ -746,19 +863,35 @@ impl PianoRollView {
                 egui::vec2(vel_w, velocity_height),
                 egui::Sense::click_and_drag(),
             );
-            self.paint_and_handle_velocity_lane(
-                ui,
-                project,
-                track_id,
-                clip_id,
-                editor_focus,
-                vel_rect,
-                &vel_resp,
-                scroll_offset.x,
-                px_per_tick,
-                clip_length_ticks,
-                &mut out,
-            );
+            if self.controller_lane == ControllerLane::Velocity {
+                self.paint_and_handle_velocity_lane(
+                    ui,
+                    project,
+                    track_id,
+                    clip_id,
+                    editor_focus,
+                    vel_rect,
+                    &vel_resp,
+                    scroll_offset.x,
+                    px_per_tick,
+                    clip_length_ticks,
+                    &mut out,
+                );
+            } else {
+                self.paint_and_handle_controller_lane(
+                    ui,
+                    project,
+                    track_id,
+                    clip_id,
+                    editor_focus,
+                    vel_rect,
+                    &vel_resp,
+                    scroll_offset.x,
+                    px_per_tick,
+                    snap_step,
+                    &mut out,
+                );
+            }
         });
 
         // Editing shortcuts when the piano roll has exclusive keyboard focus.
@@ -867,6 +1000,7 @@ impl PianoRollView {
                 | PianoDrag::Moving { .. }
                 | PianoDrag::Resizing { .. }
                 | PianoDrag::EditingVelocity
+                | PianoDrag::EditingController { .. }
                 | PianoDrag::Erasing { .. }
         );
 
@@ -1988,6 +2122,7 @@ impl PianoRollView {
                 PianoDrag::None
                 | PianoDrag::AuditioningKey { .. }
                 | PianoDrag::EditingVelocity
+                | PianoDrag::EditingController { .. }
                 | PianoDrag::Erasing { .. }
                 | PianoDrag::VelocityLine { .. } => {}
             }
@@ -2598,6 +2733,162 @@ impl PianoRollView {
             vp.line_segment([from, to], egui::Stroke::new(2.0, egui::Color32::WHITE));
             for point in [from, to] {
                 vp.circle_filled(point, 3.0, egui::Color32::WHITE);
+            }
+        }
+    }
+
+    /// Editable controller lane: sustain steps, mod/expression breakpoints, or
+    /// a bipolar pitch-bend curve. Click empty lane to add a point, drag a
+    /// point to move it, right-click a point to delete it.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_and_handle_controller_lane(
+        &mut self,
+        ui: &egui::Ui,
+        project: &mut Project,
+        track_id: u64,
+        clip_id: u64,
+        editor_focus: &mut EditorFocus,
+        lane_rect: egui::Rect,
+        lane_resp: &egui::Response,
+        scroll_x: f32,
+        px_per_tick: f32,
+        snap_step: u64,
+        out: &mut PianoRollOutput,
+    ) {
+        let lane = self.controller_lane;
+        let Some(kind) = lane.kind() else {
+            return;
+        };
+        let vp = ui.painter_at(lane_rect);
+        vp.rect_filled(lane_rect, 2.0, egui::Color32::from_rgb(18, 22, 28));
+        vp.rect_stroke(
+            lane_rect,
+            2.0,
+            egui::Stroke::new(1.0, egui::Color32::from_rgb(42, 48, 60)),
+            egui::StrokeKind::Inside,
+        );
+
+        let origin_x = lane_rect.left() - scroll_x;
+        let y_of = |value: i16| {
+            lane_rect.bottom()
+                - 4.0
+                - lane.fraction_of(value) * (lane_rect.height() - 10.0).max(1.0)
+        };
+        let value_at = |pos: egui::Pos2| {
+            let fraction =
+                (lane_rect.bottom() - 4.0 - pos.y) / (lane_rect.height() - 10.0).max(1.0);
+            lane.value_at_fraction(fraction)
+        };
+        let tick_at =
+            |pos: egui::Pos2| snap_tick_floor(x_to_tick(origin_x, pos.x, px_per_tick), snap_step);
+        let x_of = |tick: u64| origin_x + tick as f32 * px_per_tick;
+        let nearest_point = |project: &Project, pos: egui::Pos2| -> Option<u64> {
+            let clip = project.clip(track_id, clip_id)?;
+            clip.control_events
+                .iter()
+                .filter(|p| p.kind == kind)
+                .map(|p| ((x_of(p.tick) - pos.x).abs(), p.id))
+                .filter(|(dist, _)| *dist <= 10.0)
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .map(|(_, id)| id)
+        };
+
+        // `drag_started` misses pure clicks (press+release without moving),
+        // so pressed-or-clicked both count as a press, mirroring the velocity lane.
+        let press_pos = if lane_resp.drag_started()
+            || (lane_resp.clicked() && !matches!(self.drag, PianoDrag::EditingController { .. }))
+        {
+            lane_resp.interact_pointer_pos()
+        } else {
+            None
+        };
+        if let Some(pos) = press_pos {
+            focus_piano_roll(ui, editor_focus);
+            if let Some(point_id) = nearest_point(project, pos) {
+                self.drag = PianoDrag::EditingController { point_id };
+            } else if let Some(point_id) =
+                project.add_control_point(track_id, clip_id, kind, tick_at(pos), value_at(pos))
+            {
+                self.drag = PianoDrag::EditingController { point_id };
+                out.sequence_dirty = true;
+                out.discrete_edited = true;
+            }
+        }
+        if lane_resp.secondary_clicked()
+            && let Some(pos) = lane_resp.interact_pointer_pos()
+            && let Some(point_id) = nearest_point(project, pos)
+            && project.delete_control_points(track_id, clip_id, &[point_id]) > 0
+        {
+            out.sequence_dirty = true;
+            out.discrete_edited = true;
+        }
+        if matches!(self.drag, PianoDrag::EditingController { .. })
+            && lane_resp.dragged()
+            && let Some(pos) = lane_resp.interact_pointer_pos()
+            && let PianoDrag::EditingController { point_id } = self.drag
+            && project.move_control_point(track_id, clip_id, point_id, tick_at(pos), value_at(pos))
+        {
+            out.sequence_dirty = true;
+            out.gesture_active = true;
+        }
+
+        let accent = project
+            .track(track_id)
+            .map_or(theme::role::ACCENT_HOVER, crate::track_accent_color);
+        if lane == ControllerLane::PitchBend {
+            // Center-zero line.
+            let center_y = y_of(0);
+            vp.line_segment(
+                [
+                    egui::pos2(lane_rect.left(), center_y),
+                    egui::pos2(lane_rect.right(), center_y),
+                ],
+                egui::Stroke::new(1.0, egui::Color32::from_rgb(64, 72, 86)),
+            );
+        }
+        if let Some(clip) = project.clip(track_id, clip_id) {
+            let points: Vec<&daw_core::MidiControlPoint> = clip
+                .control_events
+                .iter()
+                .filter(|p| p.kind == kind)
+                .collect();
+            // Step segments between consecutive points (sustain reads as blocks).
+            for pair in points.windows(2) {
+                let (a, b) = (pair[0], pair[1]);
+                let (ax, bx, ay) = (x_of(a.tick), x_of(b.tick), y_of(a.value));
+                if bx < lane_rect.left() - 8.0 || ax > lane_rect.right() + 8.0 {
+                    continue;
+                }
+                vp.line_segment(
+                    [egui::pos2(ax, ay), egui::pos2(bx.max(ax), ay)],
+                    egui::Stroke::new(1.5, accent.gamma_multiply(0.55)),
+                );
+            }
+            let baseline = if lane == ControllerLane::PitchBend {
+                y_of(0)
+            } else {
+                lane_rect.bottom() - 2.0
+            };
+            for point in points {
+                let x = x_of(point.tick);
+                if x < lane_rect.left() - 8.0 || x > lane_rect.right() + 8.0 {
+                    continue;
+                }
+                let y = y_of(point.value);
+                let grabbed = matches!(
+                    self.drag,
+                    PianoDrag::EditingController { point_id } if point_id == point.id
+                );
+                let color = if grabbed {
+                    accent.lerp_to_gamma(egui::Color32::WHITE, 0.55)
+                } else {
+                    accent
+                };
+                vp.line_segment(
+                    [egui::pos2(x, baseline), egui::pos2(x, y)],
+                    egui::Stroke::new(2.0, color),
+                );
+                vp.circle_filled(egui::pos2(x, y), 3.5, color);
             }
         }
     }
@@ -3578,5 +3869,62 @@ mod tests {
         assert_eq!(parse_pitch_name("60"), Some(60));
         assert_eq!(parse_pitch_name("128"), None);
         assert_eq!(parse_pitch_name("H4"), None);
+    }
+
+    #[test]
+    fn controller_lane_mappings_round_trip_and_step_sustain() {
+        assert_eq!(ControllerLane::Velocity.kind(), None);
+        assert_eq!(
+            ControllerLane::Sustain.kind(),
+            Some(MidiControlKind::ControlChange(64))
+        );
+        assert_eq!(
+            ControllerLane::ModWheel.kind(),
+            Some(MidiControlKind::ControlChange(1))
+        );
+        assert_eq!(
+            ControllerLane::PitchBend.kind(),
+            Some(MidiControlKind::PitchBend)
+        );
+        assert_eq!(
+            ControllerLane::Expression.kind(),
+            Some(MidiControlKind::ControlChange(11))
+        );
+
+        for lane in [ControllerLane::ModWheel, ControllerLane::Expression] {
+            for value in [0, 1, 64, 127] {
+                assert_eq!(lane.value_at_fraction(lane.fraction_of(value)), value);
+            }
+        }
+        // Bipolar bend: center is 0, extremes saturate.
+        assert_eq!(ControllerLane::PitchBend.fraction_of(0), 8192.0 / 16383.0);
+        assert_eq!(ControllerLane::PitchBend.value_at_fraction(0.5), 0);
+        assert_eq!(ControllerLane::PitchBend.value_at_fraction(1.0), 8191);
+        assert_eq!(ControllerLane::PitchBend.value_at_fraction(0.0), -8192);
+        // Sustain is stepped at mid-height.
+        assert_eq!(ControllerLane::Sustain.value_at_fraction(0.49), 0);
+        assert_eq!(ControllerLane::Sustain.value_at_fraction(0.5), 127);
+    }
+
+    #[test]
+    fn clicking_the_sustain_lane_creates_a_pedal_point() {
+        let mut editor = Editor::new();
+        editor.view.controller_lane = ControllerLane::Sustain;
+        editor.view.snap = GridDivision::Sixteenth;
+        editor.frame(vec![]);
+        let (rect, offset) = editor.view.last_viewport.unwrap();
+        let px_per_tick = editor.view.pixels_per_beat / 960.0;
+        // Lane top sits 4px below the grid viewport; near its top = pedal down.
+        let pos = egui::pos2(
+            rect.left() - offset.x + 480.0 * px_per_tick,
+            rect.bottom() + 4.0 + 6.0,
+        );
+        editor.click(pos);
+        let points: Vec<_> = editor.project.tracks[0].clips[0]
+            .control_events
+            .iter()
+            .map(|p| (p.tick, p.kind, p.value))
+            .collect();
+        assert_eq!(points, vec![(480, MidiControlKind::ControlChange(64), 127)]);
     }
 }

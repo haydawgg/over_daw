@@ -7,7 +7,7 @@ use std::path::Path;
 use midly::num::{u4, u7, u15, u24, u28};
 use midly::{Format, Header, MetaMessage, MidiMessage, Smf, Timing, TrackEvent, TrackEventKind};
 
-use crate::model::{MidiNote, Project};
+use crate::model::{MidiControlKind, MidiControlPoint, MidiNote, Project};
 use crate::tempo::{TempoPoint, normalize_tempo_points};
 use crate::time::{DEFAULT_BPM, PPQ, clamp_bpm};
 
@@ -16,6 +16,7 @@ use crate::time::{DEFAULT_BPM, PPQ, clamp_bpm};
 pub struct ImportedMidiTrack {
     pub name: String,
     pub notes: Vec<MidiNote>,
+    pub control_events: Vec<MidiControlPoint>,
     pub length_ticks: u64,
 }
 
@@ -82,6 +83,7 @@ pub fn import_midi_bytes(bytes: &[u8]) -> Result<ImportedMidi, MidiFileError> {
         let mut track_name: Option<String> = None;
         let mut open_notes: HashMap<(u8, u8), VecDeque<(u64, u8)>> = HashMap::new();
         let mut notes = Vec::new();
+        let mut control_events = Vec::new();
 
         for ev in raw_track {
             abs_src_tick = abs_src_tick.saturating_add(u64::from(ev.delta.as_int()));
@@ -130,6 +132,29 @@ pub fn import_midi_bytes(bytes: &[u8]) -> Result<ImportedMidi, MidiFileError> {
                                 temp_note_id += 1;
                             }
                         }
+                        MidiMessage::Controller { controller, value } => {
+                            let cc = controller.as_int();
+                            // Retain expressive CCs; drop channel-mode messages (120+).
+                            if cc <= 119 {
+                                control_events.push(MidiControlPoint {
+                                    id: temp_note_id,
+                                    tick,
+                                    kind: MidiControlKind::ControlChange(cc),
+                                    value: i16::from(value.as_int()),
+                                });
+                                temp_note_id += 1;
+                            }
+                        }
+                        MidiMessage::PitchBend { bend } => {
+                            let bend = bend.as_int().clamp(-8192, 8191);
+                            control_events.push(MidiControlPoint {
+                                id: temp_note_id,
+                                tick,
+                                kind: MidiControlKind::PitchBend,
+                                value: bend,
+                            });
+                            temp_note_id += 1;
+                        }
                         _ => {}
                     }
                 }
@@ -153,13 +178,20 @@ pub fn import_midi_bytes(bytes: &[u8]) -> Result<ImportedMidi, MidiFileError> {
             }
         }
 
-        if !notes.is_empty() {
+        if !notes.is_empty() || !control_events.is_empty() {
             notes.sort_by_key(|n| (n.start_tick, n.pitch));
+            control_events.sort_by_key(|p| (p.tick, p.kind.order_key()));
             let max_note_end = notes.iter().map(|n| n.end_tick()).max().unwrap_or(0);
-            let length_ticks = track_end_tick.max(max_note_end).max(1);
+            let max_control_end = control_events
+                .iter()
+                .map(|p| p.tick.saturating_add(1))
+                .max()
+                .unwrap_or(0);
+            let length_ticks = track_end_tick.max(max_note_end).max(max_control_end).max(1);
             tracks.push(ImportedMidiTrack {
                 name: track_name.unwrap_or_else(|| format!("MIDI Track {}", track_idx + 1)),
                 notes,
+                control_events,
                 length_ticks,
             });
         }
@@ -229,13 +261,33 @@ pub fn export_project_to_midi_bytes(project: &Project) -> Result<Vec<u8>, MidiFi
     // Track 1..N: One MIDI track per OverDAW track.
     for (idx, track) in project.tracks.iter().enumerate() {
         let midi_channel = u4::new((idx % 16) as u8);
-        let mut events: Vec<(u64, u8, u8, u8)> = Vec::new(); // (tick, order, pitch, vel_or_0)
+        #[derive(Clone, Copy)]
+        enum ExportEvent {
+            NoteOn { pitch: u8, vel: u8 },
+            NoteOff { pitch: u8 },
+            Control { kind: MidiControlKind, value: i16 },
+        }
+        // (tick, order, event): controllers first at a tick (sustain down /
+        // bend before the note it shapes), then NoteOff, then NoteOn.
+        let mut events: Vec<(u64, u8, ExportEvent)> = Vec::new();
 
         for clip in &track.clips {
             if clip.length_ticks == 0 {
                 continue;
             }
             let clip_end = clip.start_tick.saturating_add(clip.length_ticks);
+            for point in &clip.control_events {
+                if point.tick < clip.length_ticks && point.kind.is_persistable() {
+                    events.push((
+                        clip.start_tick.saturating_add(point.tick),
+                        0,
+                        ExportEvent::Control {
+                            kind: point.kind,
+                            value: point.kind.clamp_value(point.value),
+                        },
+                    ));
+                }
+            }
             for note in &clip.notes {
                 if note.start_tick >= clip.length_ticks {
                     continue;
@@ -249,12 +301,12 @@ pub fn export_project_to_midi_bytes(project: &Project) -> Result<Vec<u8>, MidiFi
                 }
                 let pitch = note.pitch.min(127);
                 let vel = note.velocity.clamp(1, 127);
-                events.push((start, 1, pitch, vel));
-                events.push((end, 0, pitch, 0));
+                events.push((start, 2, ExportEvent::NoteOn { pitch, vel }));
+                events.push((end, 1, ExportEvent::NoteOff { pitch }));
             }
         }
 
-        events.sort_by_key(|&(tick, order, pitch, _)| (tick, order, pitch));
+        events.sort_by_key(|&(tick, order, _)| (tick, order));
 
         let mut midi_track = Vec::with_capacity(events.len() + 2);
         midi_track.push(TrackEvent {
@@ -263,21 +315,33 @@ pub fn export_project_to_midi_bytes(project: &Project) -> Result<Vec<u8>, MidiFi
         });
 
         let mut prev_tick = 0_u64;
-        for (tick, order, pitch, vel) in events {
+        for (tick, _order, event) in events {
             let delta_ticks = tick
                 .saturating_sub(prev_tick)
                 .min(u64::from(u28::max_value().as_int()));
             prev_tick = tick;
-            let message = if order == 1 {
-                MidiMessage::NoteOn {
+            let message = match event {
+                ExportEvent::NoteOn { pitch, vel } => MidiMessage::NoteOn {
                     key: u7::new(pitch),
                     vel: u7::new(vel),
-                }
-            } else {
-                MidiMessage::NoteOff {
+                },
+                ExportEvent::NoteOff { pitch } => MidiMessage::NoteOff {
                     key: u7::new(pitch),
                     vel: u7::new(0),
-                }
+                },
+                ExportEvent::Control {
+                    kind: MidiControlKind::ControlChange(cc),
+                    value,
+                } => MidiMessage::Controller {
+                    controller: u7::new(cc.min(127)),
+                    value: u7::new(value.clamp(0, 127) as u8),
+                },
+                ExportEvent::Control {
+                    kind: MidiControlKind::PitchBend,
+                    value,
+                } => MidiMessage::PitchBend {
+                    bend: midly::PitchBend::from_int(value.clamp(-8192, 8191)),
+                },
             };
             midi_track.push(TrackEvent {
                 delta: u28::new(delta_ticks as u32),
@@ -403,5 +467,102 @@ mod tests {
         assert_eq!(n.velocity, 90);
         assert_eq!(n.start_tick, 480);
         assert_eq!(n.duration_ticks, 960);
+    }
+
+    #[test]
+    fn midi_round_trip_preserves_sustain_mod_and_pitch_bend() {
+        let mut project = Project::demo_4bar();
+        let t2 = project.add_track("Expressive").unwrap();
+        let c2 = project.add_clip(t2, "Wiggle", 0, 3_840).unwrap();
+        project.add_note(t2, c2, 60, 100, 0, 960).unwrap();
+        for (kind, tick, value) in [
+            (MidiControlKind::ControlChange(64), 0_u64, 127),
+            (MidiControlKind::PitchBend, 120, 4096),
+            (MidiControlKind::ControlChange(1), 240, 90),
+            (MidiControlKind::ControlChange(64), 480, 0),
+            (MidiControlKind::PitchBend, 960, -8192),
+            (MidiControlKind::ControlChange(11), 1_440, 77),
+        ] {
+            project
+                .add_control_point(t2, c2, kind, tick, value)
+                .unwrap();
+        }
+
+        let bytes = export_project_to_midi_bytes(&project).expect("export MIDI");
+        let imported = import_midi_bytes(&bytes).expect("import MIDI");
+        let track = imported
+            .tracks
+            .iter()
+            .find(|t| t.name == "Expressive")
+            .expect("expressive track imported");
+        let got: Vec<_> = track
+            .control_events
+            .iter()
+            .map(|p| (p.tick, p.kind, p.value))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (0, MidiControlKind::ControlChange(64), 127),
+                (120, MidiControlKind::PitchBend, 4096),
+                (240, MidiControlKind::ControlChange(1), 90),
+                (480, MidiControlKind::ControlChange(64), 0),
+                (960, MidiControlKind::PitchBend, -8192),
+                (1_440, MidiControlKind::ControlChange(11), 77),
+            ]
+        );
+        assert_eq!(track.notes.len(), 1);
+    }
+
+    #[test]
+    fn midi_import_drops_channel_mode_controllers() {
+        let header = Header::new(Format::SingleTrack, Timing::Metrical(u15::new(480)));
+        let mut smf = Smf::new(header);
+        smf.tracks.push(vec![
+            TrackEvent {
+                delta: u28::new(0),
+                kind: TrackEventKind::Midi {
+                    channel: u4::new(0),
+                    message: MidiMessage::Controller {
+                        controller: u7::new(64),
+                        value: u7::new(127),
+                    },
+                },
+            },
+            TrackEvent {
+                delta: u28::new(0),
+                kind: TrackEventKind::Midi {
+                    channel: u4::new(0),
+                    message: MidiMessage::Controller {
+                        controller: u7::new(123),
+                        value: u7::new(0),
+                    },
+                },
+            },
+            TrackEvent {
+                delta: u28::new(480),
+                kind: TrackEventKind::Midi {
+                    channel: u4::new(0),
+                    message: MidiMessage::NoteOn {
+                        key: u7::new(60),
+                        vel: u7::new(90),
+                    },
+                },
+            },
+            TrackEvent {
+                delta: u28::new(0),
+                kind: TrackEventKind::Meta(MetaMessage::EndOfTrack),
+            },
+        ]);
+        let mut bytes = Vec::new();
+        smf.write_std(&mut bytes).unwrap();
+        let imported = import_midi_bytes(&bytes).unwrap();
+        assert_eq!(imported.tracks.len(), 1);
+        let got: Vec<_> = imported.tracks[0]
+            .control_events
+            .iter()
+            .map(|p| (p.kind, p.value))
+            .collect();
+        assert_eq!(got, vec![(MidiControlKind::ControlChange(64), 127)]);
     }
 }

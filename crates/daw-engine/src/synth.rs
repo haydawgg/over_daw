@@ -95,9 +95,12 @@ pub struct Synth {
     sustain_smooth_coeff: f32,
     declick_decay: f32,
     voice_gain: f32,
-    damper: bool,
-    sustained: [bool; 128],
-    bend_ratio: f64,
+    live_damper: bool,
+    live_sustained: [bool; 128],
+    live_bend_ratio: f64,
+    seq_damper: bool,
+    seq_sustained: [bool; 128],
+    seq_bend_ratio: f64,
     trigger_counter: u64,
 }
 
@@ -116,9 +119,12 @@ impl Synth {
             sustain_smooth_coeff: compute_smooth_coeff(0.01, sr),
             declick_decay: compute_decay_factor(0.003, sr),
             voice_gain: 0.25,
-            damper: false,
-            sustained: [false; 128],
-            bend_ratio: 1.0,
+            live_damper: false,
+            live_sustained: [false; 128],
+            live_bend_ratio: 1.0,
+            seq_damper: false,
+            seq_sustained: [false; 128],
+            seq_bend_ratio: 1.0,
             trigger_counter: 0,
         }
     }
@@ -132,7 +138,11 @@ impl Synth {
         let inv_sr = 1.0 / f64::from(sr);
         for voice in &mut self.voices {
             if voice.active {
-                voice.phase_inc = midi_note_to_freq(voice.pitch) * inv_sr;
+                let ratio = match voice.source {
+                    NoteSource::Live => self.live_bend_ratio,
+                    NoteSource::Sequencer => self.seq_bend_ratio,
+                };
+                voice.phase_inc = midi_note_to_freq(voice.pitch) * ratio * inv_sr;
             }
         }
     }
@@ -193,9 +203,15 @@ impl Synth {
         let vel = velocity.clamp(1, 127);
         let velocity_gain = f32::from(vel) / 127.0;
         let mut phase_inc = midi_note_to_freq(pitch) / f64::from(self.sample_rate);
-        if source == NoteSource::Live {
-            self.sustained[pitch as usize] = false;
-            phase_inc *= self.bend_ratio;
+        match source {
+            NoteSource::Live => {
+                self.live_sustained[pitch as usize] = false;
+                phase_inc *= self.live_bend_ratio;
+            }
+            NoteSource::Sequencer => {
+                self.seq_sustained[pitch as usize] = false;
+                phase_inc *= self.seq_bend_ratio;
+            }
         }
         self.trigger_counter = self.trigger_counter.saturating_add(1);
         let age = self.trigger_counter;
@@ -281,9 +297,16 @@ impl Synth {
     /// Releases active voices matching `(source, note_id)` for sequencer or `(source, pitch)` for live.
     pub fn note_off(&mut self, pitch: u8, source: NoteSource, note_id: Option<u64>) {
         let pitch = pitch.min(127);
-        if self.damper && source == NoteSource::Live {
-            self.sustained[pitch as usize] = true;
-            return;
+        match source {
+            NoteSource::Live if self.live_damper => {
+                self.live_sustained[pitch as usize] = true;
+                return;
+            }
+            NoteSource::Sequencer if self.seq_damper => {
+                self.seq_sustained[pitch as usize] = true;
+                return;
+            }
+            _ => {}
         }
         for v in &mut self.voices {
             if !v.active
@@ -316,6 +339,13 @@ impl Synth {
                 v.stage = EnvStage::Release;
             }
         }
+        if source == NoteSource::Sequencer {
+            // Transport stop / loop wrap must never leave a sequencer pedal or
+            // bend latched — and must not touch the live player's state.
+            self.seq_damper = false;
+            self.seq_sustained.fill(false);
+            self.seq_bend_ratio = 1.0;
+        }
     }
 
     /// Releases active sequencer voices unless `keep(voice.note_id, voice.pitch)` returns `true`.
@@ -333,32 +363,83 @@ impl Synth {
         }
     }
 
+    /// Live sustain pedal (CC 64 from a keyboard): only live voices are held.
     pub fn set_damper(&mut self, pressed: bool) {
-        self.damper = pressed;
+        self.live_damper = pressed;
         if !pressed {
             for pitch in 0..128 {
-                if std::mem::take(&mut self.sustained[pitch]) {
+                if std::mem::take(&mut self.live_sustained[pitch]) {
                     self.note_off(pitch as u8, NoteSource::Live, None);
                 }
             }
         }
     }
 
+    /// Sequencer sustain pedal (CC 64 from clip automation): only sequencer
+    /// voices are held, so stopping playback never strands a live key.
+    pub fn set_sequencer_damper(&mut self, pressed: bool) {
+        self.seq_damper = pressed;
+        if !pressed {
+            for pitch in 0..128 {
+                if std::mem::take(&mut self.seq_sustained[pitch]) {
+                    self.note_off(pitch as u8, NoteSource::Sequencer, None);
+                }
+            }
+        }
+    }
+
+    fn bend_ratio(bend: i16) -> f64 {
+        2.0_f64.powf(f64::from(bend) / (8192.0 * 6.0))
+    }
+
     pub fn set_live_bend(&mut self, bend: i16) {
-        self.bend_ratio = 2.0_f64.powf(f64::from(bend) / (8192.0 * 6.0));
+        self.live_bend_ratio = Self::bend_ratio(bend);
         for v in &mut self.voices {
             if v.active && v.source == NoteSource::Live {
                 v.phase_inc =
-                    midi_note_to_freq(v.pitch) * self.bend_ratio / f64::from(self.sample_rate);
+                    midi_note_to_freq(v.pitch) * self.live_bend_ratio / f64::from(self.sample_rate);
             }
+        }
+    }
+
+    /// Sequencer pitch bend: retunes sounding sequencer voices, leaves live alone.
+    pub fn set_sequencer_bend(&mut self, bend: i16) {
+        self.seq_bend_ratio = Self::bend_ratio(bend);
+        for v in &mut self.voices {
+            if v.active && v.source == NoteSource::Sequencer {
+                v.phase_inc =
+                    midi_note_to_freq(v.pitch) * self.seq_bend_ratio / f64::from(self.sample_rate);
+            }
+        }
+    }
+
+    /// Applies a controller change for `source` (only CC 64 shapes the synth).
+    pub fn control_change(&mut self, cc: u8, value: u8, source: NoteSource) {
+        if cc == 64 {
+            match source {
+                NoteSource::Live => self.set_damper(value >= 64),
+                NoteSource::Sequencer => self.set_sequencer_damper(value >= 64),
+            }
+        }
+    }
+
+    /// Applies pitch bend (`-8192..=8191`) for `source`.
+    pub fn pitch_bend(&mut self, bend: i16, source: NoteSource) {
+        match source {
+            NoteSource::Live => self.set_live_bend(bend),
+            NoteSource::Sequencer => self.set_sequencer_bend(bend),
         }
     }
 
     /// Releases every active voice regardless of source.
     pub fn all_notes_off(&mut self) {
-        // Release the sustain pedal too, or later note-offs would stay latched.
-        self.damper = false;
-        self.sustained.fill(false);
+        // Release the sustain pedals too, or later note-offs would stay latched.
+        self.live_damper = false;
+        self.live_sustained.fill(false);
+        self.seq_damper = false;
+        self.seq_sustained.fill(false);
+        self.live_bend_ratio = 1.0;
+        self.seq_bend_ratio = 1.0;
         for v in &mut self.voices {
             if v.active && v.stage != EnvStage::Release && v.stage != EnvStage::Idle {
                 v.release_start_level = v.env_level.max(1e-5);
@@ -372,9 +453,12 @@ impl Synth {
     /// Used when resetting or reassigning a channel strip so stale release tails never bleed
     /// onto a new track reusing the slot.
     pub fn hard_reset(&mut self) {
-        self.damper = false;
-        self.sustained.fill(false);
-        self.bend_ratio = 1.0;
+        self.live_damper = false;
+        self.live_sustained.fill(false);
+        self.seq_damper = false;
+        self.seq_sustained.fill(false);
+        self.live_bend_ratio = 1.0;
+        self.seq_bend_ratio = 1.0;
         self.voices = [Voice::empty(); MAX_VOICES];
         self.trigger_counter = 0;
         self.smoothed_sustain = self.adsr.sustain_level;

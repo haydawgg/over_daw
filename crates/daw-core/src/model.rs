@@ -258,6 +258,54 @@ impl MidiNote {
     }
 }
 
+/// A persisted expressive MIDI controller event inside a [`Clip`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MidiControlKind {
+    /// Standard MIDI CC (e.g., 1 = Mod Wheel, 11 = Expression, 64 = Sustain Pedal).
+    ControlChange(u8),
+    /// 14-bit signed pitch bend (`-8192..=8191`).
+    PitchBend,
+}
+
+impl MidiControlKind {
+    /// Deterministic ordering key: CC numbers ascending, pitch bend last.
+    #[must_use]
+    pub fn order_key(self) -> u16 {
+        match self {
+            Self::ControlChange(cc) => u16::from(cc.min(119)),
+            Self::PitchBend => 120,
+        }
+    }
+
+    /// Clamps `value` into this kind's valid range (CC `0..=127`, bend `-8192..=8191`).
+    #[must_use]
+    pub fn clamp_value(self, value: i16) -> i16 {
+        match self {
+            Self::ControlChange(_) => value.clamp(0, 127),
+            Self::PitchBend => value.clamp(-8192, 8191),
+        }
+    }
+
+    /// Whether this kind survives sanitization (channel-mode CCs `120..=127` do not).
+    #[must_use]
+    pub const fn is_persistable(self) -> bool {
+        match self {
+            Self::ControlChange(cc) => cc <= 119,
+            Self::PitchBend => true,
+        }
+    }
+}
+
+/// One timestamped controller point in a clip, at a clip-local tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MidiControlPoint {
+    pub id: u64,
+    pub tick: u64, // clip-local tick
+    pub kind: MidiControlKind,
+    /// `0..=127` for CC, `-8192..=8191` for PitchBend.
+    pub value: i16,
+}
+
 /// A MIDI clip placed on a track timeline.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Clip {
@@ -270,14 +318,21 @@ pub struct Clip {
     pub trimmed_notes: Vec<MidiNote>,
     #[serde(default)]
     pub offset_ticks: u64,
+    /// Expressive controller events (sustain, mod wheel, pitch bend, …) in clip-local ticks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub control_events: Vec<MidiControlPoint>,
 }
 
 impl Clip {
     /// Assigns fresh IDs while keeping the two pieces of a note crossing the trim boundary linked.
+    /// Controller points get fresh IDs from the same allocation.
     pub fn reassign_note_ids(&mut self, mut allocate: impl FnMut() -> u64) {
         let mut ids = std::collections::HashMap::new();
         for note in self.notes.iter_mut().chain(&mut self.trimmed_notes) {
             note.id = *ids.entry(note.id).or_insert_with(&mut allocate);
+        }
+        for point in &mut self.control_events {
+            point.id = *ids.entry(point.id).or_insert_with(&mut allocate);
         }
     }
 
@@ -289,6 +344,7 @@ impl Clip {
             .offset_ticks
             .saturating_add(next.saturating_sub(self.start_tick))
             .saturating_sub(shift);
+        let old_offset = self.offset_ticks;
         let mut source = std::mem::take(&mut self.trimmed_notes);
         for note in &mut source {
             note.start_tick = note.start_tick.saturating_add(leading_silence);
@@ -328,6 +384,21 @@ impl Clip {
                 });
             }
         }
+        // Controller points ride the same content-space shift as visible notes:
+        // points falling into the newly hidden region are dropped.
+        let mut kept_controls = Vec::new();
+        for mut point in std::mem::take(&mut self.control_events) {
+            let content_tick = point
+                .tick
+                .saturating_add(old_offset)
+                .saturating_add(leading_silence);
+            if content_tick >= offset {
+                point.tick = content_tick - offset;
+                kept_controls.push(point);
+            }
+        }
+        kept_controls.sort_by_key(|p| (p.tick, p.kind.order_key()));
+        self.control_events = kept_controls;
         self.offset_ticks = offset;
         self.start_tick = next;
         self.length_ticks = end.saturating_sub(next).max(1);
@@ -910,6 +981,9 @@ impl Project {
                 for note in clip.notes.iter().chain(&clip.trimmed_notes) {
                     max_id = max_id.max(note.id);
                 }
+                for point in &clip.control_events {
+                    max_id = max_id.max(point.id);
+                }
             }
             for audio_clip in track.media_clips() {
                 max_id = max_id.max(audio_clip.id);
@@ -1044,6 +1118,9 @@ impl Project {
                 for note in clip.notes.iter().chain(&clip.trimmed_notes) {
                     max_id = max_id.max(note.id);
                 }
+                for point in &clip.control_events {
+                    max_id = max_id.max(point.id);
+                }
             }
             for audio_clip in track.media_clips() {
                 max_id = max_id.max(audio_clip.id);
@@ -1099,6 +1176,14 @@ impl Project {
                     note.velocity = note.velocity.clamp(1, 127);
                     note.duration_ticks = note.duration_ticks.max(1);
                 }
+                clip.control_events
+                    .retain(|point| point.kind.is_persistable());
+                for point in &mut clip.control_events {
+                    repair_unique_id(&mut point.id, &mut seen_ids, &mut next_fresh);
+                    point.value = point.kind.clamp_value(point.value);
+                }
+                clip.control_events
+                    .sort_by_key(|point| (point.tick, point.kind.order_key()));
             }
             for audio_clip in track.audio_clips.iter_mut().chain(&mut track.frozen) {
                 repair_unique_id(&mut audio_clip.id, &mut seen_ids, &mut next_fresh);
@@ -1322,6 +1407,7 @@ impl Project {
             start_tick: 0,
             length_ticks: total_ticks,
             notes,
+            control_events: Vec::new(),
         };
 
         let track = Track {
@@ -1600,6 +1686,9 @@ impl Project {
                         note.duration_ticks,
                     );
                 }
+                for point in imp_track.control_events {
+                    let _ = self.add_control_point(tid, cid, point.kind, point.tick, point.value);
+                }
             }
             created_tracks.push(tid);
         }
@@ -1628,6 +1717,7 @@ impl Project {
             start_tick,
             length_ticks: length_ticks.max(1),
             notes: Vec::new(),
+            control_events: Vec::new(),
         });
         Some(clip_id)
     }
@@ -1872,6 +1962,103 @@ impl Project {
         removed
     }
 
+    /// Adds (or updates, when a point of the same `kind` already sits at `tick`) a
+    /// controller point in `(track_id, clip_id)` and returns its ID.
+    pub fn add_control_point(
+        &mut self,
+        track_id: u64,
+        clip_id: u64,
+        kind: MidiControlKind,
+        tick: u64,
+        value: i16,
+    ) -> Option<u64> {
+        if !kind.is_persistable() {
+            return None;
+        }
+        let value = kind.clamp_value(value);
+        {
+            let clip = self.clip_mut(track_id, clip_id)?;
+            if let Some(point) = clip
+                .control_events
+                .iter_mut()
+                .find(|p| p.kind == kind && p.tick == tick)
+            {
+                point.value = value;
+                return Some(point.id);
+            }
+        }
+        let id = self.allocate_id();
+        let clip = self.clip_mut(track_id, clip_id)?;
+        clip.control_events.push(MidiControlPoint {
+            id,
+            tick,
+            kind,
+            value,
+        });
+        clip.control_events
+            .sort_by_key(|p| (p.tick, p.kind.order_key()));
+        Some(id)
+    }
+
+    /// Moves a controller point to `(tick, value)`. If another point of the same
+    /// kind already occupies `tick`, that point is replaced (the moved point keeps
+    /// its ID). Returns `true` if changed.
+    pub fn move_control_point(
+        &mut self,
+        track_id: u64,
+        clip_id: u64,
+        point_id: u64,
+        tick: u64,
+        value: i16,
+    ) -> bool {
+        let Some(clip) = self.clip_mut(track_id, clip_id) else {
+            return false;
+        };
+        let Some(index) = clip.control_events.iter().position(|p| p.id == point_id) else {
+            return false;
+        };
+        let kind = clip.control_events[index].kind;
+        let value = kind.clamp_value(value);
+        if clip.control_events[index].tick == tick && clip.control_events[index].value == value {
+            return false;
+        }
+        if let Some(other) = clip
+            .control_events
+            .iter()
+            .position(|p| p.id != point_id && p.kind == kind && p.tick == tick)
+        {
+            clip.control_events.remove(other);
+        }
+        let index = clip
+            .control_events
+            .iter()
+            .position(|p| p.id == point_id)
+            .unwrap_or(0);
+        clip.control_events[index].tick = tick;
+        clip.control_events[index].value = value;
+        clip.control_events
+            .sort_by_key(|p| (p.tick, p.kind.order_key()));
+        true
+    }
+
+    /// Deletes controller points in `point_ids` from `(track_id, clip_id)`. Returns count removed.
+    pub fn delete_control_points(
+        &mut self,
+        track_id: u64,
+        clip_id: u64,
+        point_ids: &[u64],
+    ) -> usize {
+        if point_ids.is_empty() {
+            return 0;
+        }
+        let Some(clip) = self.clip_mut(track_id, clip_id) else {
+            return 0;
+        };
+        let before = clip.control_events.len();
+        clip.control_events.retain(|p| !point_ids.contains(&p.id));
+        before - clip.control_events.len()
+    }
+
     /// Transposes every note in `(track_id, clip_id)` by `semitones` (clamped to `0..=127`).
     pub fn transpose_clip(&mut self, track_id: u64, clip_id: u64, semitones: i8) -> bool {
         if semitones == 0 {
@@ -1944,8 +2131,19 @@ impl Project {
             .max()
             .unwrap_or(start);
         let mut notes = Vec::new();
+        let mut control_events = Vec::new();
         for clip in &picked {
             let shift = clip.start_tick - start;
+            for point in clip
+                .control_events
+                .iter()
+                .filter(|p| p.tick < clip.length_ticks)
+            {
+                control_events.push(MidiControlPoint {
+                    tick: point.tick + shift,
+                    ..*point
+                });
+            }
             for note in clip
                 .notes
                 .iter()
@@ -1962,6 +2160,7 @@ impl Project {
             }
         }
         notes.sort_by_key(|note| (note.start_tick, note.pitch));
+        control_events.sort_by_key(|p| (p.tick, p.kind.order_key()));
         let keep = picked[0].id;
         track
             .clips
@@ -1969,6 +2168,7 @@ impl Project {
         let joined = track.clips.iter_mut().find(|clip| clip.id == keep)?;
         joined.length_ticks = (end - start).max(1);
         joined.notes = notes;
+        joined.control_events = control_events;
         joined.trimmed_notes.clear();
         joined.offset_ticks = 0;
         Some(keep)
@@ -2054,11 +2254,13 @@ impl Project {
         let Some(clip) = self.clip_mut(track_id, clip_id) else {
             return false;
         };
-        if clip.notes.is_empty() && clip.trimmed_notes.is_empty() {
+        if clip.notes.is_empty() && clip.trimmed_notes.is_empty() && clip.control_events.is_empty()
+        {
             return false;
         }
         clip.notes.clear();
         clip.trimmed_notes.clear();
+        clip.control_events.clear();
         true
     }
 
@@ -2071,6 +2273,7 @@ impl Project {
     #[must_use]
     pub fn compile_sequence(&self) -> SequenceData {
         let mut events = Vec::new();
+        let mut control_events = Vec::new();
 
         for track in self.tracks.iter().filter(|t| !t.is_frozen()) {
             for clip in &track.clips {
@@ -2078,6 +2281,16 @@ impl Project {
                     continue;
                 }
                 let clip_end = clip.start_tick.saturating_add(clip.length_ticks);
+                for point in &clip.control_events {
+                    if point.tick < clip.length_ticks && point.kind.is_persistable() {
+                        control_events.push(crate::command::ControlEvent {
+                            tick: clip.start_tick.saturating_add(point.tick),
+                            track_id: track.id,
+                            kind: point.kind,
+                            value: point.kind.clamp_value(point.value),
+                        });
+                    }
+                }
                 for note in &clip.notes {
                     if note.start_tick >= clip.length_ticks {
                         continue;
@@ -2121,6 +2334,8 @@ impl Project {
             )
         });
 
+        control_events.sort_by_key(|ev| (ev.tick, ev.track_id, ev.kind.order_key()));
+
         let automation = self
             .tracks
             .iter()
@@ -2157,7 +2372,11 @@ impl Project {
                 )
             })
             .collect();
-        SequenceData { events, automation }
+        SequenceData {
+            events,
+            control_events,
+            automation,
+        }
     }
 }
 
@@ -2230,6 +2449,7 @@ mod tests {
             notes: vec![note(10, 60, 0, 1_920), note(11, 64, 1_920, 960)],
             trimmed_notes: Vec::new(),
             offset_ticks: 0,
+            control_events: Vec::new(),
         }
     }
 
@@ -2351,6 +2571,132 @@ mod tests {
         let after = &p.clip(track, clip).unwrap().notes;
         assert_eq!(after[1..], original[1..]);
         assert!(base.humanize_notes(track, clip, &[], 0, 0, 9) == 0);
+    }
+
+    #[test]
+    fn control_points_trim_join_and_sanitize_with_notes() {
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let clip = project.add_clip(track, "Ctrl", 960, 3_840).unwrap();
+        let bend = project
+            .add_control_point(track, clip, MidiControlKind::PitchBend, 0, 4096)
+            .unwrap();
+        let sustain = project
+            .add_control_point(track, clip, MidiControlKind::ControlChange(64), 960, 127)
+            .unwrap();
+        project
+            .add_control_point(track, clip, MidiControlKind::ControlChange(1), 1_920, 90)
+            .unwrap();
+        // Upsert: same kind+tick updates the value and keeps the ID.
+        assert_eq!(
+            project.add_control_point(track, clip, MidiControlKind::PitchBend, 0, -4096),
+            Some(bend)
+        );
+        let points = |p: &Project| {
+            p.clip(track, clip)
+                .unwrap()
+                .control_events
+                .iter()
+                .map(|pt| (pt.tick, pt.kind, pt.value))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            points(&project),
+            vec![
+                (0, MidiControlKind::PitchBend, -4096),
+                (960, MidiControlKind::ControlChange(64), 127),
+                (1_920, MidiControlKind::ControlChange(1), 90),
+            ]
+        );
+
+        // Inward left trim drops points before the cut and shifts the rest.
+        project.clip_mut(track, clip).unwrap().trim_left(960 + 960);
+        assert_eq!(
+            points(&project),
+            vec![
+                (0, MidiControlKind::ControlChange(64), 127),
+                (960, MidiControlKind::ControlChange(1), 90),
+            ]
+        );
+        // Extending left shifts points right, staying aligned with notes.
+        project.clip_mut(track, clip).unwrap().trim_left(960);
+        assert_eq!(
+            points(&project),
+            vec![
+                (960, MidiControlKind::ControlChange(64), 127),
+                (1_920, MidiControlKind::ControlChange(1), 90),
+            ]
+        );
+        assert!(project.move_control_point(track, clip, sustain, 480, 0));
+        assert_eq!(
+            points(&project)[0],
+            (480, MidiControlKind::ControlChange(64), 0)
+        );
+        assert_eq!(project.delete_control_points(track, clip, &[sustain]), 1);
+
+        // Joining clips shifts control points with their clips.
+        let other = project.add_clip(track, "Ctrl B", 4_800, 960).unwrap();
+        project
+            .add_control_point(track, other, MidiControlKind::PitchBend, 240, 8191)
+            .unwrap();
+        let joined = project.join_clips(track, &[clip, other]).unwrap();
+        let joined_points: Vec<_> = project
+            .clip(track, joined)
+            .unwrap()
+            .control_events
+            .iter()
+            .map(|pt| (pt.tick, pt.kind, pt.value))
+            .collect();
+        assert_eq!(
+            joined_points,
+            vec![
+                (1_920, MidiControlKind::ControlChange(1), 90),
+                (4_080, MidiControlKind::PitchBend, 8191),
+            ]
+        );
+
+        // Sanitizing clamps values and drops channel-mode CCs.
+        let mut wild = Project::demo_4bar();
+        let t = wild.tracks[0].id;
+        let c = wild.tracks[0].clips[0].id;
+        wild.clip_mut(t, c).unwrap().control_events = vec![
+            MidiControlPoint {
+                id: 9001,
+                tick: 0,
+                kind: MidiControlKind::ControlChange(64),
+                value: 999,
+            },
+            MidiControlPoint {
+                id: 9002,
+                tick: 10,
+                kind: MidiControlKind::ControlChange(123),
+                value: 127,
+            },
+            MidiControlPoint {
+                id: 9003,
+                tick: 20,
+                kind: MidiControlKind::PitchBend,
+                value: 30_000,
+            },
+        ];
+        let mut clean = wild.sanitized();
+        let kept: Vec<_> = clean.tracks[0].clips[0]
+            .control_events
+            .iter()
+            .map(|p| (p.kind, p.value))
+            .collect();
+        assert_eq!(
+            kept,
+            vec![
+                (MidiControlKind::ControlChange(64), 127),
+                (MidiControlKind::PitchBend, 8191),
+            ]
+        );
+        clean.ensure_valid_next_id();
+        assert!(
+            clean.next_id > 9003,
+            "control point IDs stay in the global space"
+        );
     }
 
     #[test]
@@ -2713,6 +3059,21 @@ mod tests {
                     duration_ticks: 480,
                 },
             ],
+            control_events: vec![
+                MidiControlPoint {
+                    id: 201,
+                    tick: 240,
+                    kind: MidiControlKind::ControlChange(64),
+                    value: 127,
+                },
+                // At clip length: dropped by compile (window is [0, length)).
+                MidiControlPoint {
+                    id: 202,
+                    tick: 960,
+                    kind: MidiControlKind::PitchBend,
+                    value: 4096,
+                },
+            ],
         };
         let clip_empty = Clip {
             trimmed_notes: Vec::new(),
@@ -2728,6 +3089,7 @@ mod tests {
                 start_tick: 0,
                 duration_ticks: 480,
             }],
+            control_events: Vec::new(),
         };
 
         let mut project = Project::demo_4bar();
@@ -2779,6 +3141,17 @@ mod tests {
                 pitch: 60,
                 velocity: 0,
             }
+        );
+        // Only the in-range sustain point compiles, offset by the clip start;
+        // the bend at exactly clip length is dropped.
+        assert_eq!(
+            seq.control_events,
+            vec![crate::ControlEvent {
+                tick: 1_200,
+                track_id: 42,
+                kind: MidiControlKind::ControlChange(64),
+                value: 127,
+            }]
         );
     }
 
@@ -2925,6 +3298,7 @@ mod tests {
             tracks: vec![ImportedMidiTrack {
                 name: "Imported".to_owned(),
                 notes: Vec::new(),
+                control_events: Vec::new(),
                 length_ticks: 3_840,
             }],
         };

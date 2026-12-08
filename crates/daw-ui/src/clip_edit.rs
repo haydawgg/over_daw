@@ -1,4 +1,4 @@
-use daw_core::{MidiNote, Project};
+use daw_core::{MidiControlPoint, MidiNote, Project};
 
 use crate::SelectedClip;
 
@@ -81,9 +81,14 @@ impl SelectedClip {
                 for note in &mut right.notes {
                     note.id = project.allocate_id();
                 }
+                right.control_events = control_points_in_range(&right.control_events, cut, length);
+                for point in &mut right.control_events {
+                    point.id = project.allocate_id();
+                }
                 let left = project.clip_mut(track, id)?;
                 left.length_ticks = cut;
                 left.notes = notes_in_range(&left.notes, 0, cut);
+                left.control_events.retain(|p| p.tick < cut);
                 let selected = Self::Midi(right.id);
                 project.track_mut(track)?.clips.push(right);
                 Some(selected)
@@ -177,6 +182,21 @@ fn source_seconds(
     }
 }
 
+fn control_points_in_range(
+    points: &[MidiControlPoint],
+    start: u64,
+    end: u64,
+) -> Vec<MidiControlPoint> {
+    points
+        .iter()
+        .filter(|point| point.tick >= start && point.tick < end)
+        .map(|point| MidiControlPoint {
+            tick: point.tick - start,
+            ..*point
+        })
+        .collect()
+}
+
 fn notes_in_range(notes: &[MidiNote], start: u64, end: u64) -> Vec<MidiNote> {
     notes
         .iter()
@@ -246,6 +266,53 @@ mod tests {
         assert_eq!(
             project.clip(t2, right).unwrap().notes[0].duration_ticks,
             960
+        );
+    }
+
+    #[test]
+    fn split_keeps_control_points_aligned_with_notes() {
+        use daw_core::MidiControlKind;
+
+        let mut project = crate::empty_project();
+        let track = project.tracks[0].id;
+        let clip = project.add_clip(track, "Ctrl", 0, 3_840).unwrap();
+        project.add_note(track, clip, 60, 100, 0, 960).unwrap();
+        project
+            .add_control_point(track, clip, MidiControlKind::ControlChange(64), 480, 127)
+            .unwrap();
+        project
+            .add_control_point(track, clip, MidiControlKind::PitchBend, 2_400, 4096)
+            .unwrap();
+
+        let SelectedClip::Midi(right) = SelectedClip::Midi(clip)
+            .split(&mut project, track, 1_920)
+            .unwrap()
+        else {
+            panic!("expected MIDI clip");
+        };
+        let left_points: Vec<_> = project
+            .clip(track, clip)
+            .unwrap()
+            .control_events
+            .iter()
+            .map(|p| (p.tick, p.kind, p.value))
+            .collect();
+        assert_eq!(
+            left_points,
+            vec![(480, MidiControlKind::ControlChange(64), 127)]
+        );
+        let right_points: Vec<_> = project
+            .clip(track, right)
+            .unwrap()
+            .control_events
+            .iter()
+            .map(|p| (p.tick, p.kind, p.value))
+            .collect();
+        assert_eq!(right_points, vec![(480, MidiControlKind::PitchBend, 4096)]);
+        // Right-half points carry fresh IDs.
+        assert_ne!(
+            project.clip(track, right).unwrap().control_events[0].id,
+            project.clip(track, clip).unwrap().control_events[0].id
         );
     }
 }
