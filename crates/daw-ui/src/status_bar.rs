@@ -83,7 +83,6 @@ impl DawApp {
                         .or_else(|| self.status_bar.info.as_ref().map(|entry| entry.0.clone()));
                     if let Some(message) = message {
                         let is_error = !self.status_bar.errors.is_empty();
-                        ui.set_max_width((ui.available_width() * 0.55).max(200.0));
                         egui::Frame::new()
                             .fill(if is_error {
                                 role::DANGER_CONTAINER
@@ -98,6 +97,13 @@ impl DawApp {
                             .corner_radius(egui::CornerRadius::same(9))
                             .inner_margin(egui::Margin::symmetric(8, 1))
                             .show(ui, |ui| {
+                                // Reserve room for the DSP/device readout on the
+                                // right so a long message truncates instead of
+                                // overlapping it. Set on the frame's child ui so
+                                // it cannot shrink the outer row's layout area.
+                                ui.set_max_width(
+                                    (ui.available_width() - 380.0).clamp(160.0, 560.0),
+                                );
                                 ui.spacing_mut().button_padding = egui::vec2(6.0, 0.0);
                                 theme::status_dot(
                                     ui,
@@ -166,7 +172,11 @@ impl DawApp {
                                 )
                             },
                         );
-                        ui.add(
+                        // Fixed budget: in a right-to-left layout an unsized
+                        // truncating label claims the whole row width and pushes
+                        // the DSP meter left over the message pill.
+                        ui.add_sized(
+                            [240.0, ui.spacing().interact_size.y],
                             egui::Label::new(
                                 egui::RichText::new(&detail)
                                     .size(11.0)

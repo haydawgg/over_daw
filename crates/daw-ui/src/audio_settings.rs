@@ -25,7 +25,7 @@ impl DawApp {
             .max_height((content.height() - 70.0).max(300.0))
             .show(ctx, |ui| {
             egui::ScrollArea::vertical()
-                .max_height((ui.available_height() - 8.0).max(200.0))
+                .max_height((content.height() - 160.0).max(180.0))
                 .show(ui, |ui| {
                 ui.label(crate::theme::heading("Audio output"));
                 if self.available_hosts.len() > 1 {

@@ -1197,7 +1197,7 @@ impl DawApp {
             .max_height((ctx.content_rect().height() - 80.0).max(300.0))
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()
-                    .max_height((ui.available_height() - 8.0).max(200.0))
+                    .max_height((ui.ctx().content_rect().height() - 140.0).max(180.0))
                     .show(ui, |ui| {
                         ui.columns(3, |cols| {
                             for (index, (title, rows)) in groups.iter().enumerate() {
