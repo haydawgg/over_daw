@@ -505,7 +505,7 @@ impl DawApp {
                         }
                     });
 
-                    let gain_resp = theme::param(ui, "Level", &mut track.patch.gain, 0.0..=1.0, theme::Unit::Percent, false);
+                    let gain_resp = theme::param_with_reset(ui, "Level", &mut track.patch.gain, 0.0..=1.0, theme::Unit::Percent, false, Some(0.25));
                     if gain_resp.changed() {
                         pending_cmds.push(Command::SetTrackGain {
                             track_id: tid,
@@ -516,18 +516,18 @@ impl DawApp {
 
                     ui.add_space(4.0);
                     let mut adsr_dirty = false;
-                    let atk_resp = theme::param(ui, "Attack", &mut track.patch.adsr.attack_secs, 0.002..=1.0, theme::Unit::Seconds, true);
+                    let atk_resp = theme::param_with_reset(ui, "Attack", &mut track.patch.adsr.attack_secs, 0.002..=1.0, theme::Unit::Seconds, true, Some(0.008));
                     adsr_dirty |= atk_resp.changed();
                     track_slider_undo(&atk_resp, &mut synth_gesture, &mut synth_discrete);
 
-                    let dec_resp = theme::param(ui, "Decay", &mut track.patch.adsr.decay_secs, 0.005..=2.0, theme::Unit::Seconds, true);
+                    let dec_resp = theme::param_with_reset(ui, "Decay", &mut track.patch.adsr.decay_secs, 0.005..=2.0, theme::Unit::Seconds, true, Some(0.16));
                     adsr_dirty |= dec_resp.changed();
                     track_slider_undo(&dec_resp, &mut synth_gesture, &mut synth_discrete);
-                    let sus_resp = theme::param(ui, "Sustain", &mut track.patch.adsr.sustain_level, 0.0..=1.0, theme::Unit::Percent, false);
+                    let sus_resp = theme::param_with_reset(ui, "Sustain", &mut track.patch.adsr.sustain_level, 0.0..=1.0, theme::Unit::Percent, false, Some(0.65));
                     adsr_dirty |= sus_resp.changed();
                     track_slider_undo(&sus_resp, &mut synth_gesture, &mut synth_discrete);
 
-                    let rel_resp = theme::param(ui, "Release", &mut track.patch.adsr.release_secs, 0.005..=2.5, theme::Unit::Seconds, true);
+                    let rel_resp = theme::param_with_reset(ui, "Release", &mut track.patch.adsr.release_secs, 0.005..=2.5, theme::Unit::Seconds, true, Some(0.18));
                     adsr_dirty |= rel_resp.changed();
                     track_slider_undo(&rel_resp, &mut synth_gesture, &mut synth_discrete);
 
@@ -571,10 +571,10 @@ impl DawApp {
                     });
                     // Collapsed to the header row when off; settings are preserved.
                     if track.filter.enabled {
-                        let cutoff_resp = theme::param(ui, "Cutoff", &mut track.filter.cutoff_hz, 40.0..=18_000.0, theme::Unit::Hertz, true);
+                        let cutoff_resp = theme::param_with_reset(ui, "Cutoff", &mut track.filter.cutoff_hz, 40.0..=18_000.0, theme::Unit::Hertz, true, Some(8_000.0));
                         filter_dirty |= cutoff_resp.changed();
                         track_slider_undo(&cutoff_resp, &mut synth_gesture, &mut synth_discrete);
-                        let res_resp = theme::param(ui, "Resonance", &mut track.filter.resonance, 0.0..=0.9, theme::Unit::Percent, false);
+                        let res_resp = theme::param_with_reset(ui, "Resonance", &mut track.filter.resonance, 0.0..=0.9, theme::Unit::Percent, false, Some(0.15));
                         filter_dirty |= res_resp.changed();
                         track_slider_undo(&res_resp, &mut synth_gesture, &mut synth_discrete);
                     }

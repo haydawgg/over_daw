@@ -196,6 +196,30 @@ impl DawApp {
                         if self.media_loader.is_loading() {
                             ui.spinner().on_hover_text("Loading audio");
                         }
+                        if self.files.export.is_running() {
+                            let total = self
+                                .files
+                                .export
+                                .progress_total
+                                .load(std::sync::atomic::Ordering::Relaxed);
+                            if total > 0 {
+                                ui.add_space(10.0);
+                                let done = self
+                                    .files
+                                    .export
+                                    .progress_done
+                                    .load(std::sync::atomic::Ordering::Relaxed);
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Export {:.0}%",
+                                        done as f64 * 100.0 / total as f64
+                                    ))
+                                    .size(11.0)
+                                    .color(palette::TEXT_MUTED),
+                                )
+                                .on_hover_text("WAV export in progress");
+                            }
+                        }
                         if self.audio_host.is_some() {
                             ui.add_space(10.0);
                             let overloads = self
