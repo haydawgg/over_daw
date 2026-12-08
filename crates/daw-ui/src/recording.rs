@@ -66,6 +66,8 @@ pub(super) struct UnsavedTake {
 pub(crate) struct RecordingState {
     pub(crate) count_in_bars: u8,
     pub(crate) record_audio: bool,
+    /// MIDI takes merge into an existing overlapping clip (overdub) instead of a new clip.
+    pub(crate) midi_overdub: bool,
     pub(crate) input_device: Option<String>,
     /// Which device channels feed the stereo take.
     pub(crate) input_channel_map: daw_engine::InputChannelMap,
@@ -99,6 +101,7 @@ impl RecordingState {
         Self {
             count_in_bars: settings.count_in_bars,
             record_audio: settings.record_audio,
+            midi_overdub: settings.midi_overdub,
             input_device: settings.input_device.clone(),
             input_channel_map: settings.input_channels,
             offset_ms: settings.record_offset_ms,
@@ -505,6 +508,83 @@ impl DawApp {
         let bars = max_note_end.div_ceil(bar_ticks).max(1);
         let clip_len = bars * bar_ticks;
         let note_count = notes.len();
+        // Overdub: merge into the existing clip overlapping the take window
+        // (committed at take end) instead of creating an overlapping duplicate.
+        if self.recording.midi_overdub {
+            let take_end = clip_start.saturating_add(clip_len);
+            let existing = self.project.track(track_id).and_then(|track| {
+                track
+                    .clips
+                    .iter()
+                    .filter(|clip| {
+                        clip.start_tick < take_end
+                            && clip.start_tick.saturating_add(clip.length_ticks) > clip_start
+                    })
+                    .min_by_key(|clip| clip.start_tick)
+                    .map(|clip| {
+                        (
+                            clip.id,
+                            clip.start_tick,
+                            clip.start_tick.saturating_add(clip.length_ticks),
+                        )
+                    })
+            });
+            if let Some((existing_id, existing_start, existing_end)) = existing {
+                let delta = i64::try_from(clip_start).unwrap_or(0)
+                    - i64::try_from(existing_start).unwrap_or(0);
+                let mut merged = 0_usize;
+                for note in &notes {
+                    let local = i64::try_from(note.start_tick).unwrap_or(0) + delta;
+                    if local >= 0
+                        && self
+                            .project
+                            .add_note(
+                                track_id,
+                                existing_id,
+                                note.pitch,
+                                note.velocity,
+                                local as u64,
+                                note.duration_ticks,
+                            )
+                            .is_some()
+                    {
+                        merged += 1;
+                    }
+                }
+                for point in &control_events {
+                    let local = i64::try_from(point.tick).unwrap_or(0) + delta;
+                    if local >= 0 {
+                        let _ = self.project.add_control_point(
+                            track_id,
+                            existing_id,
+                            point.kind,
+                            local as u64,
+                            point.value,
+                        );
+                    }
+                }
+                let needed_end = existing_end.max(take_end);
+                if needed_end > existing_end {
+                    let _ = self.project.resize_clip(
+                        track_id,
+                        existing_id,
+                        needed_end - existing_start,
+                    );
+                }
+                if let Some(clip) = self.project.clip_mut(track_id, existing_id) {
+                    clip.notes.sort_by_key(|n| (n.start_tick, n.pitch));
+                }
+                self.selected_track_id = Some(track_id);
+                self.selected_clip = Some(SelectedClip::Midi(existing_id));
+                self.sync_sequence_to_engine();
+                self.set_status(
+                    format!("Overdubbed {merged} MIDI note(s) into clip"),
+                    false,
+                    ui_time,
+                );
+                return true;
+            }
+        }
         if let Some(clip_id) =
             self.project
                 .add_clip(track_id, "Recorded MIDI", clip_start, clip_len)
@@ -1229,6 +1309,60 @@ mod tests {
         assert_eq!(app.project.track(track_id).unwrap().audio_clips.len(), 1);
         assert_eq!(app.history.undo_len(), undo_before + 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn midi_overdub_merges_into_existing_clip_as_one_undo_step() {
+        let mut app = DawApp::new();
+        let track_id = app.project.tracks[0].id;
+        let existing = app.project.add_clip(track_id, "Verse", 0, 3_840).unwrap();
+        app.project
+            .add_note(track_id, existing, 60, 100, 0, 480)
+            .unwrap();
+        app.recording.midi_overdub = true;
+        app.recording.session = Some(RecordSession {
+            track_id,
+            phase: RecordPhase::Recording {
+                start_tick: 0,
+                active_notes: HashMap::new(),
+                notes: vec![MidiNote {
+                    id: 0,
+                    pitch: 38,
+                    velocity: 100,
+                    start_tick: 960,
+                    duration_ticks: 240,
+                }],
+                control_events: vec![MidiControlPoint {
+                    id: 0,
+                    tick: 480,
+                    kind: MidiControlKind::ControlChange(64),
+                    value: 127,
+                }],
+            },
+            audio: None,
+        });
+        app.transport.playhead_tick = 4_800;
+
+        let before = app.project.clone();
+        let undo_before = app.history.undo_len();
+        assert!(app.finish_recording(0.0, true));
+        app.history.record_snapshot(&before);
+
+        assert_eq!(app.history.undo_len(), undo_before + 1, "one undo step");
+        let clips = &app.project.track(track_id).unwrap().clips;
+        assert_eq!(clips.len(), 1, "no duplicate overlapping clip");
+        let clip = &clips[0];
+        assert_eq!(clip.id, existing);
+        assert_eq!(clip.length_ticks, 7_680, "clip extends past the take end");
+        let starts: Vec<_> = clip.notes.iter().map(|n| (n.start_tick, n.pitch)).collect();
+        assert_eq!(starts, vec![(0, 60), (960, 38)], "existing note survives");
+        assert_eq!(clip.control_events.len(), 1);
+        assert_eq!(clip.control_events[0].tick, 480);
+        assert_eq!(
+            app.selected_clip,
+            Some(SelectedClip::Midi(existing)),
+            "merged clip stays selected"
+        );
     }
 
     #[test]

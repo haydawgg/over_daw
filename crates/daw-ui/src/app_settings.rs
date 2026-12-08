@@ -41,6 +41,9 @@ pub(crate) struct AppSettings {
     pub mixer_tab: bool,
     /// Record button captures the audio input instead of MIDI.
     pub record_audio: bool,
+    /// MIDI recording merges into an existing overlapping clip instead of replacing it.
+    #[serde(default)]
+    pub midi_overdub: bool,
     /// Audio input device for recording (`None` = system default).
     pub input_device: Option<String>,
     /// Which of the input device's channels feed the stereo take.
@@ -68,6 +71,7 @@ impl Default for AppSettings {
             keyboard_open: false,
             mixer_tab: false,
             record_audio: false,
+            midi_overdub: false,
             input_device: None,
             input_channels: daw_engine::InputChannelMap::default(),
             output_sample_rate: None,
@@ -162,6 +166,7 @@ mod tests {
             inspector_width: 360.0,
             keyboard_open: true,
             record_audio: true,
+            midi_overdub: true,
             input_device: Some("Mic".to_owned()),
             input_channels: daw_engine::InputChannelMap::Mono(2),
             output_sample_rate: Some(48_000),
@@ -192,6 +197,7 @@ mod tests {
         );
         assert_eq!(loaded.output_sample_rate, None, "unknown rates are dropped");
         assert_eq!(loaded.output_buffer_size, Some(8192), "buffers clamp");
+        assert!(!loaded.midi_overdub, "older settings default to Replace");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

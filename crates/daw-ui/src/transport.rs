@@ -16,6 +16,8 @@ pub struct TransportRecordUi<'a> {
     pub count_in_bars: &'a mut u8,
     /// Record the audio input (true) or MIDI (false).
     pub record_audio: &'a mut bool,
+    /// MIDI recording overdubs into an existing overlapping clip (true) or replaces (false).
+    pub midi_overdub: &'a mut bool,
     /// Hear the audio input through the armed track.
     pub monitor_audio: &'a mut bool,
     pub metronome_enabled: &'a mut bool,
@@ -414,6 +416,19 @@ impl TransportBar {
                         }
                     } else {
                         ui.weak(format!("Records MIDI notes onto {armed}."));
+                        let mut overdub = *record.midi_overdub;
+                        if theme::segmented(
+                            ui,
+                            "record_midi_mode",
+                            &mut overdub,
+                            &[(false, "Replace"), (true, "Overdub")],
+                            Size::Small,
+                        ) {
+                            *record.midi_overdub = overdub;
+                        }
+                        ui.weak(
+                            "Overdub merges the take into the clip under the playhead instead of making a new one.",
+                        );
                     }
                     ui.add_space(6.0);
                     ui.label(theme::heading("Count-in"));
@@ -1164,6 +1179,7 @@ mod tests {
                             count_in_beats_left,
                             count_in_bars: &mut count_in_bars,
                             record_audio: &mut false,
+                            midi_overdub: &mut false,
                             monitor_audio: &mut false,
                             metronome_enabled: &mut metronome_enabled,
                             metronome_gain: &mut metronome_gain,
