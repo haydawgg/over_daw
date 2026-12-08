@@ -297,6 +297,32 @@ pub fn builtin_return_effect(delay: bool) -> daw_core::ClapPluginConfig {
     }
 }
 
+/// Packs decoded stereo PCM into the sampler's extra-state payload (see
+/// `daw_plugins::sampler::pack_sample_state`).
+#[must_use]
+pub fn pack_sampler_state(sample_rate: u32, left: &[f32], right: &[f32]) -> Vec<u8> {
+    daw_plugins::sampler::pack_sample_state(sample_rate, left, right)
+}
+
+/// One factory preset ready to apply: display name plus a full state blob.
+pub struct FactoryPresetInfo {
+    pub name: String,
+    pub state_blob: Vec<u8>,
+}
+
+/// Factory presets for a built-in plug-in (empty for third-party plug-ins).
+#[must_use]
+pub fn factory_presets(plugin_id: &str) -> Vec<FactoryPresetInfo> {
+    daw_plugins::presets::factory_presets_for(plugin_id)
+        .iter()
+        .map(|preset| FactoryPresetInfo {
+            name: preset.name.to_owned(),
+            state_blob: daw_plugins::preset_state(preset.plugin_id, preset.params)
+                .unwrap_or_default(),
+        })
+        .collect()
+}
+
 /// Descriptors for OverDAW's built-in instruments and effects (always available, no scan needed).
 #[must_use]
 pub fn builtin_clap_plugins() -> Vec<DiscoveredClapPlugin> {
