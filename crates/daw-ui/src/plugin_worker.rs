@@ -6,7 +6,7 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     process::Command,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 
@@ -234,6 +234,7 @@ pub fn run_requested() -> Option<io::Result<()>> {
     })())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn export(
     project: Project,
     path: PathBuf,
@@ -242,6 +243,7 @@ pub fn export(
     overwrite: bool,
     allow_missing_media: bool,
     cancel: &AtomicBool,
+    progress: Option<(&AtomicU64, &AtomicU64)>,
 ) -> Result<ExportSummary, ExportError> {
     run_render(
         Render {
@@ -254,6 +256,7 @@ pub fn export(
             track_id: None,
         },
         Some(cancel),
+        progress,
     )
 }
 
@@ -276,23 +279,28 @@ pub fn render_track(
             track_id: Some(track_id),
         },
         None,
+        None,
     )
 }
 
-fn run_render(job: Render, cancel: Option<&AtomicBool>) -> Result<ExportSummary, ExportError> {
+fn run_render(
+    job: Render,
+    cancel: Option<&AtomicBool>,
+    progress: Option<(&AtomicU64, &AtomicU64)>,
+) -> Result<ExportSummary, ExportError> {
     let dir = tempfile::tempdir()?;
     let input = dir.path().join("render.json");
     let output = dir.path().join("result.json");
-    let progress = dir.path().join("progress.txt");
+    let progress_path = dir.path().join("progress.txt");
     serde_json::to_writer(fs::File::create(&input)?, &job).map_err(io::Error::other)?;
     child(
         "--render-wav",
         &input,
         &output,
-        Some(&progress),
+        Some(&progress_path),
         None,
         Some(EXPORT_IDLE_TIMEOUT),
-        None,
+        progress,
         cancel,
     )?;
     match serde_json::from_reader(fs::File::open(output)?).map_err(io::Error::other)? {

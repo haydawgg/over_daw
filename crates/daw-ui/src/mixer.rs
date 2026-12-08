@@ -685,7 +685,7 @@ impl MixerView {
                                                             &mut cutoff_hz,
                                                             40.0..=18_000.0,
                                                             true,
-                                                            None,
+                                                            Some(8_000.0),
                                                             |v, _| theme::format_unit(v, theme::Unit::Hertz),
                                                             |t| theme::parse_unit(t, theme::Unit::Hertz),
                                                         )
@@ -701,7 +701,7 @@ impl MixerView {
                                                             "Resonance",
                                                             &mut resonance,
                                                             0.9,
-                                                            None,
+                                                            Some(0.15),
                                                         )
                                                         .on_hover_text("Filter resonance");
                                                         filter_changed |= res_resp.changed();
@@ -1048,7 +1048,7 @@ impl MixerView {
                                             &mut project.master_delay.time_ms,
                                             10.0..=1_500.0,
                                             false,
-                                            None,
+                                            Some(375.0),
                                             |v, _| theme::format_unit(v / 1000.0, theme::Unit::Seconds),
                                             |t| theme::parse_unit(t, theme::Unit::Seconds).map(|s| s * 1000.0),
                                         )
@@ -1064,7 +1064,7 @@ impl MixerView {
                                             "Feedback",
                                             &mut project.master_delay.feedback,
                                             0.9,
-                                            None,
+                                            Some(0.35),
                                         )
                                         .on_hover_text("Delay feedback");
                                         delay_changed |= fb_resp.changed();
@@ -1078,7 +1078,7 @@ impl MixerView {
                                             "Mix",
                                             &mut project.master_delay.mix,
                                             1.0,
-                                            None,
+                                            Some(0.25),
                                         )
                                         .on_hover_text("Delay mix");
                                         delay_changed |= mix_resp.changed();
@@ -1113,12 +1113,27 @@ impl MixerView {
                                     // Collapsed to the toggle pill when bypassed.
                                     if project.master_reverb.enabled {
                                         let reverb = &mut project.master_reverb;
-                                        for (value, label, tip) in [
-                                            (&mut reverb.size, "Size", "Room size: small room to large hall"),
-                                            (&mut reverb.damping, "Damping", "Darkens the tail by absorbing high frequencies"),
-                                            (&mut reverb.mix, "Mix", "Reverb level added to the dry signal"),
+                                        for (value, label, tip, reset) in [
+                                            (
+                                                &mut reverb.size,
+                                                "Size",
+                                                "Room size: small room to large hall",
+                                                0.6,
+                                            ),
+                                            (
+                                                &mut reverb.damping,
+                                                "Damping",
+                                                "Darkens the tail by absorbing high frequencies",
+                                                0.45,
+                                            ),
+                                            (
+                                                &mut reverb.mix,
+                                                "Mix",
+                                                "Reverb level added to the dry signal",
+                                                0.2,
+                                            ),
                                         ] {
-                                            let resp = percent_slider_2row(ui, label, value, 1.0, None)
+                                            let resp = percent_slider_2row(ui, label, value, 1.0, Some(reset))
                                                 .on_hover_text(tip);
                                             reverb_changed |= resp.changed();
                                             track_continuous_undo(

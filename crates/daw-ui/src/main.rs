@@ -120,7 +120,7 @@ fn main() -> eframe::Result {
     let capture = capture::Capture::from_env();
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1340.0, 880.0])
-        .with_min_inner_size([800.0, 480.0]);
+        .with_min_inner_size([960.0, 540.0]);
     if capture.is_some() {
         // Screenshot mode: fullscreen-sized (or `OVERDAW_CAPTURE_SIZE=WxH`), and never steal
         // focus from other windows.

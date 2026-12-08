@@ -85,6 +85,9 @@ pub(crate) struct ExportDialog {
     state: ExportState,
     /// Set to stop the render worker (e.g. a plug-in hangs).
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Render progress counters published by the worker while an export runs.
+    pub(crate) progress_done: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    pub(crate) progress_total: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 #[derive(Default)]
@@ -1045,6 +1048,15 @@ impl DawApp {
                                             .store(true, std::sync::atomic::Ordering::Relaxed);
                                     }
                                 });
+                                let total = export
+                                    .progress_total
+                                    .load(std::sync::atomic::Ordering::Relaxed);
+                                if total > 0 {
+                                    let done = export
+                                        .progress_done
+                                        .load(std::sync::atomic::Ordering::Relaxed);
+                                    crate::theme::linear_progress(ui, done as f32 / total as f32);
+                                }
                             }
                             ExportState::Finished(Ok(summary)) => {
                                 ui.label(format!("Exported {:.2} s", summary.duration_secs));
@@ -1180,8 +1192,18 @@ impl DawApp {
         let overwrite = self.files.export.overwrite;
         let (tx, rx) = mpsc::channel();
         self.files.export.state = ExportState::Rendering(rx);
+        self.files
+            .export
+            .progress_done
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        self.files
+            .export
+            .progress_total
+            .store(0, std::sync::atomic::Ordering::Relaxed);
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.files.export.cancel = std::sync::Arc::clone(&cancel);
+        let progress_done = std::sync::Arc::clone(&self.files.export.progress_done);
+        let progress_total = std::sync::Arc::clone(&self.files.export.progress_total);
         std::thread::spawn(move || {
             let _ = tx.send(crate::plugin_worker::export(
                 project,
@@ -1191,6 +1213,7 @@ impl DawApp {
                 overwrite,
                 allow_missing_media,
                 &cancel,
+                Some((&progress_done, &progress_total)),
             ));
             ctx.request_repaint();
         });
