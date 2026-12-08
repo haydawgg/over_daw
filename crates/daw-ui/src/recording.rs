@@ -83,6 +83,10 @@ pub(crate) struct RecordingState {
     pub(crate) session: Option<RecordSession>,
     /// A finished take that failed to save; parked until retried or discarded.
     pub(crate) unsaved_take: Option<UnsavedTake>,
+    /// `(device, host, output rate)` of the last failed input open. While the
+    /// key still matches, `update_live_input` does not retry every frame;
+    /// toggling monitoring/testing or changing device/backend clears it.
+    pub(crate) input_failure: Option<(Option<String>, Option<daw_engine::HostId>, Option<u32>)>,
 }
 
 impl RecordingState {
@@ -102,6 +106,7 @@ impl RecordingState {
             inputs_listed: false,
             session: None,
             unsaved_take: None,
+            input_failure: None,
         }
     }
 }
@@ -519,9 +524,18 @@ impl DawApp {
                 }
                 self.recording.monitor_sent_track = u64::MAX;
                 self.recording.live_input = Some(input);
+                self.recording.input_failure = None;
                 true
             }
             Err(err) => {
+                // Remember what failed so `update_live_input` does not hammer
+                // the device (and the status bar) every frame; the cache key
+                // clears itself when device, backend, or rate changes.
+                self.recording.input_failure = Some((
+                    self.recording.input_device.clone(),
+                    self.selected_host_id,
+                    self.audio_host.as_ref().map(|host| host.sample_rate),
+                ));
                 self.set_status(format!("Can't open the audio input: {err}"), true, ui_time);
                 false
             }
@@ -559,6 +573,17 @@ impl DawApp {
         };
         if !(self.recording.input_testing || recording_audio || monitor_track != 0) {
             self.close_live_input();
+            return;
+        }
+        // The same device/host/rate already failed to open: don't retry (and
+        // re-report) every frame. Re-toggling monitoring/testing, changing
+        // the input device, or switching backend clears the cached failure.
+        let failure_key = (
+            self.recording.input_device.clone(),
+            self.selected_host_id,
+            self.audio_host.as_ref().map(|host| host.sample_rate),
+        );
+        if self.recording.input_failure.as_ref() == Some(&failure_key) {
             return;
         }
         if !self.open_live_input(ui_time) {
@@ -1143,6 +1168,61 @@ mod tests {
         assert_eq!(app.project.track(track_id).unwrap().audio_clips.len(), 1);
         assert_eq!(app.history.undo_len(), undo_before + 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn escape_cancels_count_in_unless_a_dialog_owns_escape() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let escape = |app: &mut DawApp, ctx: &egui::Context| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 480.0),
+                    )),
+                    events: vec![egui::Event::Key {
+                        key: egui::Key::Escape,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                    ..Default::default()
+                },
+                |ui| app.handle_keyboard_input(ui.ctx(), 0.0),
+            );
+            output.textures_delta.clear();
+        };
+        let mut app = DawApp::new();
+        let track_id = app.project.tracks[0].id;
+        let count_in = || RecordSession {
+            track_id,
+            phase: RecordPhase::CountIn {
+                started_at: 0.0,
+                total_beats: 4,
+                start_tick: 0,
+                seen_stopped: false,
+            },
+            audio: None,
+        };
+
+        app.recording.session = Some(count_in());
+        escape(&mut app, &ctx);
+        assert!(
+            app.recording.session.is_none(),
+            "Escape cancelled the count-in"
+        );
+
+        // With the shortcuts window open, Escape belongs to the dialog: the
+        // count-in is left alone (the window closes on the same keypress).
+        app.recording.session = Some(count_in());
+        app.show_shortcuts = true;
+        escape(&mut app, &ctx);
+        assert!(
+            app.recording.session.is_some(),
+            "dialog-owned Escape leaves the count-in alone"
+        );
     }
 
     #[test]
