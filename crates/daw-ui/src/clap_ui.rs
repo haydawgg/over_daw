@@ -243,7 +243,18 @@ impl DawApp {
                                         },
                                     );
                                     if ui
-                                        .add_enabled(index > 0, egui::Button::new("Move Earlier"))
+                                        .add_enabled(
+                                            index > 0,
+                                            egui::Button::new(
+                                                egui::RichText::new("Move Earlier").color(
+                                                    if index > 0 {
+                                                        theme::palette::TEXT
+                                                    } else {
+                                                        theme::palette::TEXT_FAINT
+                                                    },
+                                                ),
+                                            ),
+                                        )
                                         .clicked()
                                     {
                                         chain_edit = Some((index, ChainEdit::MoveUp));
@@ -252,7 +263,15 @@ impl DawApp {
                                     if ui
                                         .add_enabled(
                                             index + 1 < effect_count,
-                                            egui::Button::new("Move Later"),
+                                            egui::Button::new(
+                                                egui::RichText::new("Move Later").color(
+                                                    if index + 1 < effect_count {
+                                                        theme::palette::TEXT
+                                                    } else {
+                                                        theme::palette::TEXT_FAINT
+                                                    },
+                                                ),
+                                            ),
                                         )
                                         .clicked()
                                     {

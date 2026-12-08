@@ -302,6 +302,10 @@ fn apply_style(style: &mut egui::Style) {
     v.widgets.hovered = widget(BG4, BG0, BORDER_STRONG, Color32::WHITE, 0.0);
     v.widgets.active = widget(BG4, BG2, role::ACCENT, Color32::WHITE, 0.0);
     v.widgets.open = widget(BG4, BG3, role::ACCENT, Color32::WHITE, 0.0);
+    // Themed widgets carry their own Material 3 disabled tokens (quiet BG3 wash +
+    // TEXT_FAINT ink); egui's blanket 50 % opacity dim would mute those tokens a
+    // second time and push disabled text below 3.5:1 contrast.
+    v.disabled_alpha = 1.0;
 
     let s = &mut style.spacing;
     s.item_spacing = vec2(8.0, 8.0);
@@ -647,28 +651,26 @@ impl Button {
             },
         };
         if !enabled {
-            // M3 Dark disabled filled button: tonal `surface_container_highest` fill at
-            // white 8% with muted (`TEXT_FAINT`) ink. Blending the dark `on_primary`
-            // ink toward `BG1` left disabled Export labels unreadable.
-            if self.toggle.is_none() && self.kind == Kind::Primary {
+            // Material 3 disabled tokens: a quiet BG3 wash with muted-but-readable ink,
+            // never the filled primary's dark ink blended toward the dark panel. A
+            // latched Solid toggle keeps a dimmed tint of its own hue so its state
+            // stays legible; everything else reads as a plain disabled control.
+            if let Some((true, color, OnStyle::Solid)) = self.toggle {
+                let fill = mix(color, BG1, 0.5);
                 return Look {
-                    fill: mix(BG3, Color32::WHITE, 0.08),
-                    border: Color32::TRANSPARENT,
-                    text: TEXT_FAINT,
+                    fill,
+                    border: fill,
+                    text: text_on(fill),
                 };
             }
             return Look {
                 fill: if rest.fill == Color32::TRANSPARENT {
                     rest.fill
                 } else {
-                    mix(rest.fill, BG1, 0.55)
+                    BG3
                 },
-                border: if rest.border == Color32::TRANSPARENT {
-                    Color32::TRANSPARENT
-                } else {
-                    mix(rest.border, BG1, 0.6)
-                },
-                text: mix(rest.text, BG1, 0.55),
+                border: Color32::TRANSPARENT,
+                text: TEXT_FAINT,
             };
         }
         let hovered = match (self.toggle, self.kind) {
@@ -2762,18 +2764,54 @@ mod tests {
     }
 
     #[test]
-    fn disabled_primary_button_uses_m3_disabled_tokens() {
+    fn disabled_primary_button_uses_readable_m3_disabled_tokens() {
+        // The disabled Export pill in Export WAV: a quiet BG3 wash with muted-but-
+        // readable ink, never the filled primary's dark ink blended toward the panel.
         let look = Button::primary("Export").look(false, 0.0, 0.0);
+        assert_eq!(look.fill, palette::BG3);
         assert_eq!(look.text, palette::TEXT_FAINT);
-        assert_eq!(look.fill, mix(palette::BG3, Color32::WHITE, 0.08));
-        assert!(
-            contrast(look.text, look.fill) >= 3.5,
-            "disabled Export contrast {}",
-            contrast(look.text, look.fill)
-        );
+        let ratio = contrast(look.text, look.fill);
+        assert!(ratio >= 3.5, "disabled Export contrast: {ratio}");
+        // Secondary, Ghost, and Danger follow the same disabled tokens.
+        for button in [
+            Button::new("Cancel"),
+            Button::new("Undo").kind(Kind::Ghost),
+            Button::danger("Delete"),
+        ] {
+            let look = button.look(false, 0.0, 0.0);
+            assert_eq!(look.text, palette::TEXT_FAINT);
+            assert!(
+                contrast(look.text, look.fill) >= 3.5,
+                "{}: {}",
+                button.text,
+                contrast(look.text, look.fill)
+            );
+        }
         // Enabled primary keeps its AA ink on the accent fill.
         let enabled = Button::primary("Export").look(true, 0.0, 0.0);
         assert!(contrast(enabled.text, enabled.fill) >= 4.5);
+    }
+
+    #[test]
+    fn disabled_widgets_render_their_tokens_at_full_opacity() {
+        // egui's blanket `disabled_alpha` dim is off (see `apply_style`); the themed
+        // disabled tokens must reach the screen unmuted.
+        let ctx = egui::Context::default();
+        install(&ctx);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.add_enabled(false, Button::primary("Export"));
+        });
+        output.textures_delta.clear();
+        let meshes = ctx.tessellate(output.shapes, output.pixels_per_point);
+        assert!(
+            meshes.iter().any(|primitive| {
+                let egui::epaint::Primitive::Mesh(mesh) = &primitive.primitive else {
+                    return false;
+                };
+                mesh.vertices.iter().any(|v| v.color == palette::BG3)
+            }),
+            "the disabled Primary must paint its exact BG3 token"
+        );
     }
 
     #[test]

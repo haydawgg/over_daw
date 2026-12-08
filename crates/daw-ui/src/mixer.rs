@@ -282,74 +282,83 @@ impl MixerView {
                                                 );
                                                 ui.add_space(3.0);
 
-                                                // Track name: a title that selects the track when clicked.
+                                                // Track name: a title that selects the track when clicked, with a RET
+                                                // badge reserved at the right edge on return strips.
+                                                let mut title_rect = egui::Rect::NOTHING;
                                                 ui.horizontal(|ui| {
-                                                if track.is_return() {
-                                                    theme::badge(ui, "RET", role::MONITOR);
-                                                }
-                                                let title = ui
-                                                    .add(
-                                                        egui::Label::new(
-                                                            theme::heading(&track.name).color(if selected {
-                                                                palette::TEXT
-                                                            } else {
-                                                                palette::TEXT_MUTED
-                                                            }),
-                                                        )
-                                                        .truncate()
-                                                        .sense(egui::Sense::click()),
-                                                    )
-                                                    .on_hover_text("Click to select · double-click to rename");
-                                                if title.clicked() {
-                                                    *selected_track_id = Some(track.id);
-                                                }
-                                                if title.double_clicked() {
-                                                    self.renaming = Some((track.id, track.name.clone(), false));
-                                                }
-                                                title.context_menu(|ui| {
-                                                    if ui.button("Rename").clicked() {
-                                                        self.renaming = Some((track.id, track.name.clone(), false));
-                                                        ui.close();
-                                                    }
-                                                    if ui
-                                                        .add_enabled(
-                                                            track_count < MAX_TRACKS,
-                                                            egui::Button::new("Duplicate Track")
-                                                                .shortcut_text(crate::duplicate_track_shortcut(ui.ctx())),
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        out.duplicate_track_id = Some(track.id);
-                                                        ui.close();
-                                                    }
-                                                    if ui.add_enabled(strip_index > 0, egui::Button::new("Move Left")).clicked() {
-                                                        move_request = Some((track.id, strip_index - 1));
-                                                        ui.close();
-                                                    }
-                                                    if ui
-                                                        .add_enabled(strip_index + 1 < track_count, egui::Button::new("Move Right"))
-                                                        .clicked()
-                                                    {
-                                                        move_request = Some((track.id, strip_index + 1));
-                                                        ui.close();
-                                                    }
-                                                    ui.separator();
-                                                    if let Some(action) = crate::track_render::track_render_menu(ui, track, track_count) {
-                                                        out.track_render_action = Some(action);
-                                                        ui.close();
-                                                    }
-                                                    if let Some(color) = crate::color_swatches(ui, track.color) {
-                                                        track.color = Some(color);
-                                                        out.discrete_edited = true;
-                                                        ui.close();
-                                                    }
+                                                    ui.with_layout(
+                                                        egui::Layout::right_to_left(egui::Align::Center),
+                                                        |ui| {
+                                                            if track.is_return() {
+                                                                theme::badge(ui, "RET", role::MONITOR);
+                                                            }
+                                                            let title = ui
+                                                                .add(
+                                                                    egui::Label::new(
+                                                                        theme::heading(&track.name).color(if selected {
+                                                                            palette::TEXT
+                                                                        } else {
+                                                                            palette::TEXT_MUTED
+                                                                        }),
+                                                                    )
+                                                                    .truncate()
+                                                                    .sense(egui::Sense::click()),
+                                                                )
+                                                                .on_hover_text("Click to select · double-click to rename");
+                                                            title_rect = title.rect;
+                                                            if title.clicked() {
+                                                                *selected_track_id = Some(track.id);
+                                                            }
+                                                            if title.double_clicked() {
+                                                                self.renaming = Some((track.id, track.name.clone(), false));
+                                                            }
+                                                            title.context_menu(|ui| {
+                                                                if ui.button("Rename").clicked() {
+                                                                    self.renaming = Some((track.id, track.name.clone(), false));
+                                                                    ui.close();
+                                                                }
+                                                                if ui
+                                                                    .add_enabled(
+                                                                        track_count < MAX_TRACKS,
+                                                                        egui::Button::new("Duplicate Track")
+                                                                            .shortcut_text(crate::duplicate_track_shortcut(ui.ctx())),
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    out.duplicate_track_id = Some(track.id);
+                                                                    ui.close();
+                                                                }
+                                                                if ui.add_enabled(strip_index > 0, egui::Button::new("Move Left")).clicked() {
+                                                                    move_request = Some((track.id, strip_index - 1));
+                                                                    ui.close();
+                                                                }
+                                                                if ui
+                                                                    .add_enabled(strip_index + 1 < track_count, egui::Button::new("Move Right"))
+                                                                    .clicked()
+                                                                {
+                                                                    move_request = Some((track.id, strip_index + 1));
+                                                                    ui.close();
+                                                                }
+                                                                ui.separator();
+                                                                if let Some(action) = crate::track_render::track_render_menu(ui, track, track_count) {
+                                                                    out.track_render_action = Some(action);
+                                                                    ui.close();
+                                                                }
+                                                                if let Some(color) = crate::color_swatches(ui, track.color) {
+                                                                    track.color = Some(color);
+                                                                    out.discrete_edited = true;
+                                                                    ui.close();
+                                                                }
+                                                            });
+                                                        },
+                                                    );
                                                 });
                                                 if let Some((id, draft, focused)) = self.renaming.as_mut()
                                                     && *id == track.id
                                                 {
                                                     let rect = egui::Rect::from_min_size(
-                                                        title.rect.min,
-                                                        egui::vec2(strip_w - 4.0, title.rect.height()),
+                                                        title_rect.min,
+                                                        egui::vec2(strip_w - 4.0, title_rect.height()),
                                                     );
                                                     let edit = ui.put(
                                                         rect,
@@ -368,7 +377,6 @@ impl MixerView {
                                                         self.renaming = None;
                                                     }
                                                 }
-                                                });
 
                                                 // Plug-in slots: what plays this track and what processes it.
                                                 // Plug-ins are chosen in the inspector, so a click opens it.
@@ -447,6 +455,14 @@ impl MixerView {
                                                     let mut percent = track.pan * 100.0;
                                                     let pan_value = ui
                                                         .add_enabled_ui(!frozen, |ui| {
+                                                            if frozen {
+                                                                ui.visuals_mut()
+                                                                    .widgets
+                                                                    .inactive
+                                                                    .fg_stroke
+                                                                    .color =
+                                                                    palette::TEXT_FAINT;
+                                                            }
                                                             theme::value_box_sized(
                                                                 ui,
                                                                 egui::vec2(
@@ -595,6 +611,16 @@ impl MixerView {
                                                 };
                                                 let db_value = ui
                                                     .add_enabled_ui(!frozen, |ui| {
+                                                        if frozen {
+                                                            // Frozen strips mute their
+                                                            // typed values themselves
+                                                            // (no blanket dim).
+                                                            ui.visuals_mut()
+                                                                .widgets
+                                                                .inactive
+                                                                .fg_stroke
+                                                                .color = palette::TEXT_FAINT;
+                                                        }
                                                         theme::value_box_sized(
                                                             ui,
                                                             egui::vec2(
@@ -787,24 +813,37 @@ impl MixerView {
                                             if hovered {
                                                 role::ACCENT.gamma_multiply(0.7)
                                             } else {
-                                                palette::BORDER
+                                                // Solid slate outline so the rail stays
+                                                // discoverable against the dark strips.
+                                                egui::Color32::from_rgb(44, 50, 62)
                                             },
                                         ),
                                         egui::StrokeKind::Inside,
                                     );
                                     let ink = if hovered { palette::TEXT } else { palette::TEXT_MUTED };
-                                    painter.text(
-                                        egui::pos2(rect.center().x, rect.top() + 22.0),
-                                        egui::Align2::CENTER_CENTER,
-                                        "+",
-                                        egui::FontId::proportional(20.0),
+                                    theme::paint_icon(
+                                        painter,
+                                        Icon::Plus,
+                                        rect.center(),
+                                        18.0,
                                         ink,
                                     );
                                     egui::Popup::menu(&resp).show(|ui| {
                                         ui.set_min_width(190.0);
                                         let can_track = project.tracks.len() < MAX_TRACKS;
                                         if ui
-                                            .add_enabled(can_track, egui::Button::new("New Track"))
+                                            .add_enabled(
+                                                can_track,
+                                                egui::Button::new(
+                                                    egui::RichText::new("New Track").color(
+                                                        if can_track {
+                                                            palette::TEXT
+                                                        } else {
+                                                            palette::TEXT_FAINT
+                                                        },
+                                                    ),
+                                                ),
+                                            )
                                             .on_hover_text(format!(
                                                 "Add a track ({})",
                                                 crate::clipboard::shortcut_text(ui.ctx(), egui::Key::T)
@@ -818,7 +857,18 @@ impl MixerView {
                                             ui.close();
                                         }
                                         if ui
-                                            .add_enabled(can_add_return, egui::Button::new("Reverb Return"))
+                                            .add_enabled(
+                                                can_add_return,
+                                                egui::Button::new(
+                                                    egui::RichText::new("Reverb Return").color(
+                                                        if can_add_return {
+                                                            palette::TEXT
+                                                        } else {
+                                                            palette::TEXT_FAINT
+                                                        },
+                                                    ),
+                                                ),
+                                            )
                                             .on_hover_text("Add a return track with a 100 % wet reverb; feed it with each track's send")
                                             .clicked()
                                         {
@@ -826,7 +876,18 @@ impl MixerView {
                                             ui.close();
                                         }
                                         if ui
-                                            .add_enabled(can_add_return, egui::Button::new("Delay Return"))
+                                            .add_enabled(
+                                                can_add_return,
+                                                egui::Button::new(
+                                                    egui::RichText::new("Delay Return").color(
+                                                        if can_add_return {
+                                                            palette::TEXT
+                                                        } else {
+                                                            palette::TEXT_FAINT
+                                                        },
+                                                    ),
+                                                ),
+                                            )
                                             .on_hover_text("Add a return track with a 100 % wet delay; feed it with each track's send")
                                             .clicked()
                                         {
