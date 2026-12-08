@@ -22,20 +22,31 @@ impl DawApp {
             .default_pos(egui::pos2(content.right() - 12.0, content.top() + 40.0))
             .collapsible(false)
             .default_width(390.0)
+            .max_height((content.height() - 70.0).max(300.0))
             .show(ctx, |ui| {
+            egui::ScrollArea::vertical()
+                .max_height((ui.available_height() - 8.0).max(200.0))
+                .show(ui, |ui| {
                 ui.label(crate::theme::heading("Audio output"));
                 if self.available_hosts.len() > 1 {
                     let mut picked = self.selected_host_id;
                     ui.horizontal(|ui| {
                         crate::theme::caption_fixed(ui, "Backend");
-                        egui::ComboBox::from_id_salt("Backend")
-                            .width(260.0)
-                            .selected_text(picked.map_or("System default", |id| id.name()))
-                            .show_ui(ui, |ui| {
-                                for host in &self.available_hosts {
-                                    ui.selectable_value(&mut picked, Some(host.id), host.name);
+                        crate::theme::Dropdown::new(
+                            "Backend",
+                            picked.map_or("System default", |id| id.name()),
+                        )
+                        .width(260.0)
+                        .show(ui, |ui| {
+                            for host in &self.available_hosts {
+                                if ui
+                                    .selectable_value(&mut picked, Some(host.id), host.name)
+                                    .clicked()
+                                {
+                                    ui.close();
                                 }
-                            });
+                            }
+                        });
                     });
                     if picked != self.selected_host_id {
                         self.start_audio_device(picked, None);
@@ -45,15 +56,27 @@ impl DawApp {
                 let mut picked_device = self.selected_device.clone();
                 ui.horizontal(|ui| {
                     crate::theme::caption_fixed(ui, "Output");
-                    egui::ComboBox::from_id_salt("Output device")
-                        .width(260.0)
-                        .selected_text(picked_device.as_deref().unwrap_or("System default"))
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut picked_device, None, "System default");
-                            for device in &self.available_devices {
-                                ui.selectable_value(&mut picked_device, Some(device.name.clone()), &device.name);
+                    crate::theme::Dropdown::new(
+                        "Output device",
+                        picked_device.as_deref().unwrap_or("System default"),
+                    )
+                    .width(260.0)
+                    .show(ui, |ui| {
+                        if ui
+                            .selectable_value(&mut picked_device, None, "System default")
+                            .clicked()
+                        {
+                            ui.close();
+                        }
+                        for device in &self.available_devices {
+                            if ui
+                                .selectable_value(&mut picked_device, Some(device.name.clone()), &device.name)
+                                .clicked()
+                            {
+                                ui.close();
                             }
-                        });
+                        }
+                    });
                 });
                 if picked_device != self.selected_device {
                     self.start_audio_device(self.selected_host_id, picked_device.as_deref());
@@ -97,15 +120,27 @@ impl DawApp {
                 ui.horizontal(|ui| {
                     crate::theme::caption_fixed(ui, "Input");
                     ui.add_enabled_ui(!recording_audio, |ui| {
-                    egui::ComboBox::from_id_salt("Input device")
-                        .width(260.0)
-                        .selected_text(picked_input.as_deref().unwrap_or("System default"))
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut picked_input, None, "System default");
-                            for device in &self.recording.available_inputs {
-                                ui.selectable_value(&mut picked_input, Some(device.name.clone()), &device.name);
+                    crate::theme::Dropdown::new(
+                        "Input device",
+                        picked_input.as_deref().unwrap_or("System default"),
+                    )
+                    .width(260.0)
+                    .show(ui, |ui| {
+                        if ui
+                            .selectable_value(&mut picked_input, None, "System default")
+                            .clicked()
+                        {
+                            ui.close();
+                        }
+                        for device in &self.recording.available_inputs {
+                            if ui
+                                .selectable_value(&mut picked_input, Some(device.name.clone()), &device.name)
+                                .clicked()
+                            {
+                                ui.close();
                             }
-                        });
+                        }
+                    });
                     })
                     .response
                     .on_disabled_hover_text("Stop recording to change the input");
@@ -117,15 +152,27 @@ impl DawApp {
                 }
                 ui.horizontal(|ui| {
                     crate::theme::caption_fixed(ui, "Latency");
-                    ui.add(
-                        egui::Slider::new(&mut self.recording.offset_ms, -100.0..=200.0)
+                    let tip = "Moves recorded audio earlier by this much to cancel the interface's round-trip delay. \
+                         Record the metronome through a mic and raise this until the take lines up with the grid.";
+                    let slider_resp = ui
+                        .add(
+                            crate::theme::Slider::new(&mut self.recording.offset_ms, -100.0..=200.0)
+                                .reset(0.0)
+                                .width(170.0)
+                                .label("Audio latency"),
+                        )
+                        .on_hover_text(tip);
+                    let _ = slider_resp;
+                    crate::theme::value_box_sized(
+                        ui,
+                        egui::vec2(crate::theme::VALUE_WIDTH, ui.spacing().interact_size.y),
+                        egui::DragValue::new(&mut self.recording.offset_ms)
+                            .range(-100.0..=200.0)
+                            .speed(0.5)
                             .suffix(" ms")
                             .fixed_decimals(0),
                     )
-                    .on_hover_text(
-                        "Moves recorded audio earlier by this much to cancel the interface's round-trip delay. \
-                         Record the metronome through a mic and raise this until the take lines up with the grid.",
-                    );
+                    .on_hover_text(tip);
                 });
                 ui.horizontal(|ui| {
                     let testing = self.recording.input_testing;
@@ -150,15 +197,24 @@ impl DawApp {
                 let mut picked_midi = self.midi.selected_port.clone();
                 ui.horizontal(|ui| {
                     crate::theme::caption_fixed(ui, "Port");
-                    egui::ComboBox::from_id_salt("Input port")
-                        .width(260.0)
-                        .selected_text(picked_midi.as_deref().unwrap_or("None"))
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut picked_midi, None, "None");
-                            for port in &self.midi.available_ports {
-                                ui.selectable_value(&mut picked_midi, Some(port.clone()), port);
+                    crate::theme::Dropdown::new(
+                        "Input port",
+                        picked_midi.as_deref().unwrap_or("None"),
+                    )
+                    .width(260.0)
+                    .show(ui, |ui| {
+                        if ui.selectable_value(&mut picked_midi, None, "None").clicked() {
+                            ui.close();
+                        }
+                        for port in &self.midi.available_ports {
+                            if ui
+                                .selectable_value(&mut picked_midi, Some(port.clone()), port)
+                                .clicked()
+                            {
+                                ui.close();
                             }
-                        });
+                        }
+                    });
                 });
                 if picked_midi != self.midi.selected_port {
                     self.panic_all_notes();
@@ -187,6 +243,7 @@ impl DawApp {
                     let errors = self.audio_host.as_ref().map_or(0, |host| host.error_count.load(Ordering::Relaxed));
                     let leaks = self.latest_telemetry.map_or(0, |snapshot| snapshot.leaked_garbage_count);
                     ui.monospace(format!("Output errors     {errors}\nRetired snapshots {}\nDropped snapshots {leaks}", self.retired_garbage_count));
+                });
                 });
             });
         self.show_audio_settings = open;

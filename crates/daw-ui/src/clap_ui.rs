@@ -95,35 +95,39 @@ impl DawApp {
 
         let mut retry = false;
         let scanning = self.clap.scan_rx.is_some();
-        ui.horizontal_wrapped(|ui| {
+        ui.horizontal(|ui| {
             ui.label(theme::micro_heading("Insert FX"));
-            if scanning {
-                ui.spinner();
-                ui.weak("Scanning…");
-            } else if ui
-                .add(
-                    theme::Button::new("Scan")
-                        .small()
-                        .tooltip("Search the standard CLAP folders for plug-ins"),
-                )
-                .clicked()
-            {
-                let (tx, rx) = mpsc::channel();
-                self.clap.scan_rx = Some(rx);
-                std::thread::spawn(move || {
-                    let _ = tx.send(plugin_worker::scan());
-                });
-            }
-            if self.clap.error.is_some() && ui.add(theme::Button::new("Retry").small()).clicked() {
-                retry = true;
-            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if scanning {
+                    ui.spinner();
+                    ui.weak("Scanning…");
+                } else if ui
+                    .add(
+                        theme::Button::new("Scan")
+                            .small()
+                            .kind(theme::Kind::Ghost)
+                            .tooltip("Search the standard CLAP folders for plug-ins"),
+                    )
+                    .clicked()
+                {
+                    let (tx, rx) = mpsc::channel();
+                    self.clap.scan_rx = Some(rx);
+                    std::thread::spawn(move || {
+                        let _ = tx.send(plugin_worker::scan());
+                    });
+                }
+                if self.clap.error.is_some()
+                    && ui.add(theme::Button::new("Retry").small()).clicked()
+                {
+                    retry = true;
+                }
+            });
         });
 
         let mut changed = false;
         let mut open_editor: Option<(u64, ClapPluginRole)> = None;
         let mut toggle_window: Option<(u64, String)> = None;
         let track_name = track.name.clone();
-        let is_return = track.is_return();
         // The chain is edited as a list of optional slots: each existing effect, plus an
         // empty "add" slot while there is room. Removing or reordering is applied after the
         // loop so plug-in states can be saved first (their slot indices change).
@@ -135,112 +139,226 @@ impl DawApp {
         if effect_slots.len() < daw_core::MAX_TRACK_EFFECTS {
             effect_slots.push(None);
         }
-        let mut instrument_slot = track.clap_instrument.take();
         let mut chain_edit: Option<(usize, ChainEdit)> = None;
-        let instrument = (!is_return).then_some((
-            "Instrument".to_owned(),
-            ClapPluginRole::Instrument,
-            &mut instrument_slot,
-            None,
-        ));
-        let effects = effect_slots.iter_mut().enumerate().map(|(index, slot)| {
-            let label = if index < effect_count {
-                format!("Insert {}", index + 1)
-            } else if effect_count == 0 {
-                "Insert Effect".to_owned()
-            } else {
-                "Add Insert".to_owned()
-            };
-            (
-                label,
-                ClapPluginRole::Effect(index as u8),
-                slot,
-                Some(index),
-            )
-        });
-        for (label, role, slot, effect_index) in instrument.into_iter().chain(effects) {
-            let label = label.as_str();
-            ui.horizontal(|ui| {
-                theme::caption(ui, label);
-                if let Some(index) = effect_index.filter(|&index| index < effect_count) {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        use theme::{Button, Icon, Kind};
-                        if ui
-                            .add(
-                                Button::icon(Icon::Close)
-                                    .small()
-                                    .kind(Kind::Ghost)
-                                    .tooltip("Remove this insert"),
-                            )
-                            .clicked()
-                        {
-                            chain_edit = Some((index, ChainEdit::Remove));
-                        }
-                        if ui
-                            .add_enabled(
-                                index + 1 < effect_count,
-                                Button::icon(Icon::ChevronDown)
-                                    .small()
-                                    .kind(Kind::Ghost)
-                                    .tooltip("Move later in the chain"),
-                            )
-                            .clicked()
-                        {
-                            chain_edit = Some((index, ChainEdit::MoveDown));
-                        }
-                        if ui
-                            .add_enabled(
-                                index > 0,
-                                Button::icon(Icon::ChevronUp)
-                                    .small()
-                                    .kind(Kind::Ghost)
-                                    .tooltip("Move earlier in the chain"),
-                            )
-                            .clicked()
-                        {
-                            chain_edit = Some((index, ChainEdit::MoveUp));
-                        }
+        for (index, slot) in effect_slots.iter_mut().enumerate() {
+            let role = ClapPluginRole::Effect(index as u8);
+            if index < effect_count {
+                let Some(cfg) = slot.as_mut() else {
+                    continue;
+                };
+                let mounted = self.clap.mounted.contains_key(&(track_id, role));
+                let instance_id = self
+                    .clap
+                    .mounted
+                    .get(&(track_id, role))
+                    .map(|record| record.instance_id);
+                let window = instance_id
+                    .and_then(|id| self.clap.instances.get_mut(&id))
+                    .map(|loaded| (loaded.has_editor(), loaded.editor_open()));
+                let mut replacement = None;
+                egui::Frame::new()
+                    .fill(theme::palette::BG0)
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .inner_margin(egui::Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let mut active = !cfg.bypassed;
+                            let active_label = if active { "Active" } else { "Bypassed" };
+                            if ui
+                                .add(
+                                    theme::Switch::new(&mut active)
+                                        .text(active_label)
+                                        .tooltip("Insert effect active"),
+                                )
+                                .changed()
+                            {
+                                cfg.bypassed = !active;
+                                changed = true;
+                            }
+                            let plugin_name = if cfg.plugin_name.is_empty() {
+                                cfg.plugin_id.clone()
+                            } else {
+                                cfg.plugin_name.clone()
+                            };
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(plugin_name)
+                                        .family(theme::semibold())
+                                        .size(13.0)
+                                        .color(theme::palette::TEXT),
+                                )
+                                .truncate(),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let menu_resp = ui.add(
+                                    theme::Button::icon(theme::Icon::MoreVert)
+                                        .small()
+                                        .kind(theme::Kind::Ghost)
+                                        .accessible_label("Insert effect controls")
+                                        .tooltip("Insert effect controls"),
+                                );
+                                egui::Popup::menu(&menu_resp).show(|ui| {
+                                    ui.set_min_width(210.0);
+                                    theme::menu_button(
+                                        ui,
+                                        theme::Button::new("Replace…").small(),
+                                        |ui| {
+                                            let mut any = false;
+                                            for plugin in self
+                                                .clap
+                                                .discovered
+                                                .iter()
+                                                .filter(|plugin| plugin.is_effect)
+                                            {
+                                                any = true;
+                                                let selected = cfg.plugin_id == plugin.id
+                                                    && Path::new(&cfg.bundle_path) == plugin.path;
+                                                if ui
+                                                    .selectable_label(selected, &plugin.name)
+                                                    .on_hover_text(
+                                                        if daw_engine::clap_host::is_builtin_bundle(&plugin.path) {
+                                                            format!(
+                                                                "Built into OverDAW. {}",
+                                                                plugin.description.as_deref().unwrap_or_default()
+                                                            )
+                                                        } else {
+                                                            plugin.path.display().to_string()
+                                                        },
+                                                    )
+                                                    .clicked()
+                                                    && !selected
+                                                {
+                                                    replacement = Some(Some(ClapPluginConfig {
+                                                        bundle_path: plugin.path.to_string_lossy().into_owned(),
+                                                        plugin_id: plugin.id.clone(),
+                                                        plugin_name: plugin.name.clone(),
+                                                        ..ClapPluginConfig::default()
+                                                    }));
+                                                    ui.close();
+                                                }
+                                            }
+                                            if !any {
+                                                ui.weak("No effects listed. Use Scan to search the CLAP folders.");
+                                            }
+                                        },
+                                    );
+                                    if ui
+                                        .add_enabled(index > 0, egui::Button::new("Move Earlier"))
+                                        .clicked()
+                                    {
+                                        chain_edit = Some((index, ChainEdit::MoveUp));
+                                        ui.close();
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            index + 1 < effect_count,
+                                            egui::Button::new("Move Later"),
+                                        )
+                                        .clicked()
+                                    {
+                                        chain_edit = Some((index, ChainEdit::MoveDown));
+                                        ui.close();
+                                    }
+                                    ui.separator();
+                                    if ui
+                                        .add(egui::Button::new(
+                                            egui::RichText::new("Remove Insert")
+                                                .color(theme::role::ON_DANGER_CONTAINER),
+                                        ))
+                                        .clicked()
+                                    {
+                                        chain_edit = Some((index, ChainEdit::Remove));
+                                        ui.close();
+                                    }
+                                });
+                            });
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            use theme::{Button, Icon, OnStyle};
+                            let (has_window, window_open) = window.unwrap_or((false, false));
+                            if ui
+                                .add_enabled(
+                                    has_window,
+                                    Button::new("Window")
+                                        .with_icon(Icon::Window)
+                                        .small()
+                                        .toggled(window_open, theme::role::ACCENT, OnStyle::Tint),
+                                )
+                                .on_hover_text("Show or hide the plug-in's own editor window")
+                                .on_disabled_hover_text(if mounted {
+                                    "This plug-in has no editor window; use Parameters… instead"
+                                } else {
+                                    "Audio output must be active to open the plug-in"
+                                })
+                                .clicked()
+                                && let Some(id) = instance_id
+                            {
+                                let name = if cfg.plugin_name.is_empty() {
+                                    &cfg.plugin_id
+                                } else {
+                                    &cfg.plugin_name
+                                };
+                                toggle_window = Some((
+                                    id,
+                                    format!("{name} — {track_name} (Insert {})", index + 1),
+                                ));
+                            }
+                            if ui
+                                .add_enabled(mounted, Button::new("Parameters…").small())
+                                .on_hover_text("Edit this plug-in's parameters as sliders")
+                                .on_disabled_hover_text("Audio output must be active to edit plugin")
+                                .clicked()
+                            {
+                                open_editor = Some((track_id, role));
+                            }
+                            theme::menu_button(ui, Button::new("Controls").small(), |ui| {
+                                ui.set_min_width(190.0);
+                                if ui
+                                    .add_enabled(mounted, egui::Button::new("Parameters…"))
+                                    .clicked()
+                                {
+                                    open_editor = Some((track_id, role));
+                                    ui.close();
+                                }
+                                if ui
+                                    .add_enabled(has_window, egui::Button::new("Plugin Window"))
+                                    .clicked()
+                                    && let Some(id) = instance_id
+                                {
+                                    let name = if cfg.plugin_name.is_empty() {
+                                        &cfg.plugin_id
+                                    } else {
+                                        &cfg.plugin_name
+                                    };
+                                    toggle_window = Some((
+                                        id,
+                                        format!("{name} — {track_name} (Insert {})", index + 1),
+                                    ));
+                                    ui.close();
+                                }
+                            });
+                        });
                     });
+                if let Some(config) = replacement {
+                    *slot = config;
+                    changed = true;
                 }
-            });
-            let current = match (slot.as_ref(), role) {
-                (None, ClapPluginRole::Effect(_)) => "Add Insert Effect…",
-                (None, _) => "None",
-                (Some(cfg), _) => {
-                    if cfg.plugin_name.is_empty() {
-                        &cfg.plugin_id
-                    } else {
-                        &cfg.plugin_name
-                    }
-                }
-            };
-            let mut replacement = None;
-            egui::ComboBox::from_id_salt((track_id, role))
-                .selected_text(current)
-                .width(ui.available_width())
-                .truncate()
-                .show_ui(ui, |ui| {
-                    if ui.selectable_label(slot.is_none(), "None").clicked() && slot.is_some() {
-                        replacement = Some(None);
-                    }
-                    let mut plugins = self
+            } else {
+                // The empty add slot: one full-width dashed button.
+                let resp = theme::dashed_button(ui, "Add Insert Effect…");
+                let mut replacement = None;
+                egui::Popup::menu(&resp).show(|ui| {
+                    ui.set_min_width(220.0);
+                    let mut any = false;
+                    for plugin in self
                         .clap
                         .discovered
                         .iter()
-                        .filter(|plugin| match role {
-                            ClapPluginRole::Instrument => plugin.is_instrument,
-                            ClapPluginRole::Effect(_) => plugin.is_effect,
-                        })
-                        .peekable();
-                    if plugins.peek().is_none() {
-                        ui.weak("No plugins listed. Use Scan to search the CLAP folders.");
-                    }
-                    for plugin in plugins {
-                        let selected = slot.as_ref().is_some_and(|cfg| {
-                            cfg.plugin_id == plugin.id && Path::new(&cfg.bundle_path) == plugin.path
-                        });
+                        .filter(|plugin| plugin.is_effect)
+                    {
+                        any = true;
                         if ui
-                            .selectable_label(selected, &plugin.name)
+                            .selectable_label(false, &plugin.name)
                             .on_hover_text(
                                 if daw_engine::clap_host::is_builtin_bundle(&plugin.path) {
                                     format!(
@@ -252,7 +370,6 @@ impl DawApp {
                                 },
                             )
                             .clicked()
-                            && !selected
                         {
                             replacement = Some(Some(ClapPluginConfig {
                                 bundle_path: plugin.path.to_string_lossy().into_owned(),
@@ -260,78 +377,23 @@ impl DawApp {
                                 plugin_name: plugin.name.clone(),
                                 ..ClapPluginConfig::default()
                             }));
+                            ui.close();
                         }
                     }
-                });
-            if let Some(config) = replacement {
-                *slot = config;
-                changed = true;
-            }
-            if let Some(cfg) = slot {
-                let mounted = self.clap.mounted.contains_key(&(track_id, role));
-                let instance_id = self
-                    .clap
-                    .mounted
-                    .get(&(track_id, role))
-                    .map(|record| record.instance_id);
-                let window = instance_id
-                    .and_then(|id| self.clap.instances.get_mut(&id))
-                    .map(|loaded| (loaded.has_editor(), loaded.editor_open()));
-                ui.horizontal(|ui| {
-                    use theme::{Button, Icon, OnStyle, palette};
-                    if ui
-                        .add(
-                            Button::new("Bypass")
-                                .small()
-                                .toggled(cfg.bypassed, palette::TEXT_MUTED, OnStyle::Tint)
-                                .tooltip("Pass audio through without this plug-in"),
-                        )
-                        .clicked()
-                    {
-                        cfg.bypassed = !cfg.bypassed;
-                        changed = true;
-                    }
-                    let (has_window, window_open) = window.unwrap_or((false, false));
-                    if ui
-                        .add_enabled(
-                            has_window,
-                            Button::new("Plugin Window")
-                                .with_icon(Icon::Window)
-                                .small()
-                                .toggled(window_open, theme::role::ACCENT, OnStyle::Tint),
-                        )
-                        .on_hover_text("Show or hide the plug-in's own editor window")
-                        .on_disabled_hover_text(if mounted {
-                            "This plug-in has no editor window; use Parameters… instead"
-                        } else {
-                            "Audio output must be active to open the plug-in"
-                        })
-                        .clicked()
-                        && let Some(id) = instance_id
-                    {
-                        let name = if cfg.plugin_name.is_empty() {
-                            &cfg.plugin_id
-                        } else {
-                            &cfg.plugin_name
-                        };
-                        toggle_window = Some((id, format!("{name} — {track_name} ({label})")));
-                    }
-                    if ui
-                        .add_enabled(mounted, Button::new("Parameters…").small())
-                        .on_hover_text("Edit this plug-in's parameters as sliders")
-                        .on_disabled_hover_text("Audio output must be active to edit plugin")
-                        .clicked()
-                    {
-                        open_editor = Some((track_id, role));
+                    if !any {
+                        ui.weak("No effects listed. Use Scan to search the CLAP folders.");
                     }
                 });
+                if let Some(config) = replacement {
+                    *slot = config;
+                    changed = true;
+                }
             }
         }
 
         // Put the edited slots back on the track, then apply any remove / reorder.
         if let Some(track) = self.project.track_mut(track_id) {
             let before = slots_before;
-            track.clap_instrument = instrument_slot;
             track.clap_effects = effect_slots.into_iter().flatten().collect();
             // A lane automates one plug-in's parameter: drop it when that plug-in is swapped out.
             let after = slot_plugin_ids(track);
@@ -501,7 +563,9 @@ impl DawApp {
                     if let Some(track) = self.project.track_mut(track_id)
                         && let Some(cfg) = plugin_slot_mut(track, role)
                     {
-                        bypass_changed = ui.checkbox(&mut cfg.bypassed, "Bypass").changed();
+                        bypass_changed = ui
+                            .add(theme::Switch::new(&mut cfg.bypassed).text("Bypass"))
+                            .changed();
                     }
                     ui.separator();
                     ui.label("Filter:");
@@ -575,14 +639,22 @@ impl DawApp {
                                             false
                                         }
                                     } else {
-                                        let mut slider =
-                                            egui::Slider::new(&mut val, p.min_value..=p.max_value)
-                                                .show_value(false);
+                                        let mut val_f = val as f32;
+                                        let mut slider = theme::Slider::new(
+                                            &mut val_f,
+                                            (p.min_value as f32)..=(p.max_value as f32),
+                                        )
+                                        .width((ui.available_width() - 90.0).max(60.0))
+                                        .label(p.name.clone());
                                         if p.is_stepped {
                                             slider = slider.step_by(1.0);
                                         }
                                         let resp = ui.add_enabled(!p.is_readonly, slider);
-                                        param_held |= resp.is_pointer_button_down_on();
+                                        param_held |=
+                                            resp.is_pointer_button_down_on() || resp.dragged();
+                                        if resp.changed() {
+                                            val = f64::from(val_f);
+                                        }
                                         resp.changed()
                                     };
                                     if changed {

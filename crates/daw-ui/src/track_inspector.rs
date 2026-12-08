@@ -1,6 +1,7 @@
 //! Track controls, built-in synthesis, and plug-in rack layout.
 
 use daw_core::{Command, Waveform};
+use daw_engine::clap_host::ClapPluginRole;
 use eframe::egui;
 
 use crate::{
@@ -69,7 +70,7 @@ impl DawApp {
             ui.label(theme::heading(&track.name));
             ui.label("Unfreeze this track to edit its clips, mix, and plug-ins.");
             let id = track.id;
-            if ui.button("Unfreeze Track").clicked() {
+            if ui.add(theme::Button::new("Unfreeze Track")).clicked() {
                 *discrete_edited |= self.request_track_render(
                     crate::track_render::TrackRenderAction::Unfreeze(id),
                     ui_time,
@@ -87,8 +88,40 @@ impl DawApp {
 
                 let inspector_returns: Vec<(u64, String)> =
                     self.project.tracks.iter().filter(|t| t.is_return()).map(|t| (t.id, t.name.clone())).collect();
+                // CLAP instrument state is snapshotted before borrowing the track
+                // mutably, and applied after that borrow ends.
+                let mut clap_sync_needed = false;
+                let mut clap_scan_request = false;
+                let mut clap_open_instrument = false;
+                let mut clap_toggle_window: Option<(u64, String)> = None;
+                let mut inspector_tid: Option<u64> = None;
+                let instrument_plugins: Vec<daw_engine::DiscoveredClapPlugin> = self
+                    .clap
+                    .discovered
+                    .iter()
+                    .filter(|plugin| plugin.is_instrument)
+                    .cloned()
+                    .collect();
+                let (instrument_instance, instrument_window) =
+                    match self.active_track_id() {
+                        Some(pre_tid) => {
+                            let instance = self
+                                .clap
+                                .mounted
+                                .get(&(pre_tid, ClapPluginRole::Instrument))
+                                .map(|record| record.instance_id);
+                            let window = instance
+                                .and_then(|id| self.clap.instances.get_mut(&id))
+                                .map(|loaded| (loaded.has_editor(), loaded.editor_open()))
+                                .unwrap_or((false, false));
+                            (instance, window)
+                        }
+                        None => (None, (false, false)),
+                    };
+                let instrument_mounted = instrument_instance.is_some();
                 if let Some(track) = self.active_track_mut() {
                     let tid = track.id;
+                    inspector_tid = Some(tid);
                     theme::card(ui, |ui| {
                     ui.horizontal(|ui| {
                         let (dot, dot_resp) = ui.allocate_exact_size(egui::vec2(14.0, 18.0), egui::Sense::click());
@@ -176,7 +209,7 @@ impl DawApp {
                     let vol_auto = track.volume_automation.is_active();
                     ui.horizontal(|ui| {
                         theme::caption_fixed(ui, if vol_auto { "Vol (Auto)" } else { "Volume" });
-                        let value_w = 64.0;
+                        let value_w = theme::VALUE_WIDTH;
                         ui.spacing_mut().slider_width =
                             (ui.available_width() - value_w - 2.0 * ui.spacing().item_spacing.x).max(48.0);
                         let mut position = mixer::gain_to_fader(track.volume);
@@ -196,11 +229,11 @@ impl DawApp {
                         }
                         track_slider_undo(&slider, &mut synth_gesture, &mut synth_discrete);
                         let mut db = mixer::gain_to_db(track.volume);
-                        let value = ui
-                            .add_sized(
-                                [value_w, ui.spacing().interact_size.y],
-                                mixer::db_drag_value(&mut db),
-                            )
+                        let value = theme::value_box_sized(
+                            ui,
+                            egui::vec2(value_w, ui.spacing().interact_size.y),
+                            mixer::db_drag_value(&mut db),
+                        )
                             .on_hover_text(if vol_auto {
                                 "Volume is automated (Read) — drag or type a fallback dB level"
                             } else {
@@ -229,7 +262,7 @@ impl DawApp {
                     let pan_auto = track.pan_automation.is_active();
                     ui.horizontal(|ui| {
                         theme::caption_fixed(ui, if pan_auto { "Pan (Auto)" } else { "Pan" });
-                        let value_w = 64.0;
+                        let value_w = theme::VALUE_WIDTH;
                         ui.spacing_mut().slider_width =
                             (ui.available_width() - value_w - 2.0 * ui.spacing().item_spacing.x).max(48.0);
                         let slider = mixer::pan_slider(ui, &mut track.pan)
@@ -245,11 +278,11 @@ impl DawApp {
                         }
                         track_slider_undo(&slider, &mut synth_gesture, &mut synth_discrete);
                         let mut percent = track.pan * 100.0;
-                        let value = ui
-                            .add_sized(
-                                [value_w, ui.spacing().interact_size.y],
-                                mixer::pan_drag_value(&mut percent),
-                            )
+                        let value = theme::value_box_sized(
+                            ui,
+                            egui::vec2(value_w, ui.spacing().interact_size.y),
+                            mixer::pan_drag_value(&mut percent),
+                        )
                             .on_hover_text(if pan_auto {
                                 "Pan is automated (Read) — drag or type L40, C, R25 for the fallback value"
                             } else {
@@ -288,19 +321,167 @@ impl DawApp {
                     ui.horizontal(|ui| {
                         ui.label(theme::micro_heading("Instrument"));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let label = clap_instrument.clone().unwrap_or_else(|| "Built-in Synth".to_owned());
-                            ui.label(
-                                egui::RichText::new(label)
-                                    .small()
-                                    .color(theme::palette::TEXT_MUTED),
-                            );
+                            // Unified instrument picker: Built-in Synth, CLAP
+                            // instruments, or rescan — never duplicated in Insert FX.
+                            let mut instrument_slot = track.clap_instrument.clone();
+                            let before = instrument_slot.clone();
+                            let picker_label = clap_instrument
+                                .clone()
+                                .unwrap_or_else(|| "Built-in Synth".to_owned());
+                            theme::Dropdown::new(("inspector_instrument", tid), picker_label)
+                                .small()
+                                .width(150.0)
+                                .tooltip("Instrument for this track")
+                                .show(ui, |ui| {
+                                    if ui
+                                        .selectable_label(instrument_slot.is_none(), "Built-in Synth")
+                                        .clicked()
+                                    {
+                                        instrument_slot = None;
+                                        ui.close();
+                                    }
+                                    ui.separator();
+                                    if instrument_plugins.is_empty() {
+                                        ui.weak("No instruments listed. Scan to search the CLAP folders.");
+                                    }
+                                    for plugin in &instrument_plugins {
+                                        let selected = instrument_slot.as_ref().is_some_and(|cfg| {
+                                            cfg.plugin_id == plugin.id
+                                                && cfg.bundle_path == plugin.path.to_string_lossy()
+                                        });
+                                        if ui
+                                            .selectable_label(selected, &plugin.name)
+                                            .on_hover_text(
+                                                if daw_engine::clap_host::is_builtin_bundle(&plugin.path) {
+                                                    format!(
+                                                        "Built into OverDAW. {}",
+                                                        plugin.description.as_deref().unwrap_or_default()
+                                                    )
+                                                } else {
+                                                    plugin.path.display().to_string()
+                                                },
+                                            )
+                                            .clicked()
+                                            && !selected
+                                        {
+                                            instrument_slot = Some(daw_core::ClapPluginConfig {
+                                                bundle_path: plugin.path.to_string_lossy().into_owned(),
+                                                plugin_id: plugin.id.clone(),
+                                                plugin_name: plugin.name.clone(),
+                                                ..daw_core::ClapPluginConfig::default()
+                                            });
+                                            ui.close();
+                                        }
+                                    }
+                                    ui.separator();
+                                    if ui
+                                        .selectable_label(false, "Scan for Plug-ins…")
+                                        .clicked()
+                                    {
+                                        clap_scan_request = true;
+                                        ui.close();
+                                    }
+                                });
+                            if instrument_slot != before {
+                                let before_id = before.as_ref().map(|cfg| cfg.plugin_id.clone());
+                                let after_id =
+                                    instrument_slot.as_ref().map(|cfg| cfg.plugin_id.clone());
+                                if before_id != after_id {
+                                    // A lane automates one plug-in's parameter: drop
+                                    // the instrument slot's lanes on a swap.
+                                    track.param_automation.retain(|p| p.slot != 0);
+                                }
+                                track.clap_instrument = instrument_slot;
+                                clap_sync_needed = true;
+                                synth_discrete = true;
+                            }
                         });
                     });
                     if clap_instrument.is_some() {
-                        ui.weak("The CLAP instrument below plays this track; these settings return if you remove it.");
-                        // Still editable, but visibly inactive.
-                        ui.multiply_opacity(0.45);
-                    }
+                        // CLAP instrument controls replace the built-in synth in
+                        // this same card.
+                        let mut active = track
+                            .clap_instrument
+                            .as_ref()
+                            .is_none_or(|cfg| !cfg.bypassed);
+                        ui.horizontal_wrapped(|ui| {
+                            use theme::{Button, Icon, OnStyle};
+                            let active_label = if active { "Active" } else { "Bypassed" };
+                            if ui
+                                .add(
+                                    theme::Switch::new(&mut active)
+                                        .text(active_label)
+                                        .tooltip("Instrument plug-in on this track"),
+                                )
+                                .changed()
+                            {
+                                if let Some(cfg) = track.clap_instrument.as_mut() {
+                                    cfg.bypassed = !active;
+                                }
+                                clap_sync_needed = true;
+                                synth_discrete = true;
+                            }
+                            let (has_window, window_open) = instrument_window;
+                            if ui
+                                .add_enabled(
+                                    has_window,
+                                    Button::new("Window")
+                                        .with_icon(Icon::Window)
+                                        .small()
+                                        .toggled(window_open, theme::role::ACCENT, OnStyle::Tint),
+                                )
+                                .on_hover_text("Show or hide the plug-in's own editor window")
+                                .on_disabled_hover_text(
+                                    if instrument_mounted {
+                                        "This plug-in has no editor window; use Parameters… instead"
+                                    } else {
+                                        "Audio output must be active to open the plug-in"
+                                    },
+                                )
+                                .clicked()
+                                && let Some(instance_id) = instrument_instance
+                            {
+                                let plugin_name = clap_instrument.clone().unwrap_or_default();
+                                clap_toggle_window = Some((
+                                    instance_id,
+                                    format!("{plugin_name} — {} (Instrument)", track.name),
+                                ));
+                            }
+                            if ui
+                                .add_enabled(instrument_mounted, Button::new("Parameters…").small())
+                                .on_hover_text("Edit this plug-in's parameters as sliders")
+                                .on_disabled_hover_text("Audio output must be active to edit plugin")
+                                .clicked()
+                            {
+                                clap_open_instrument = true;
+                            }
+                            theme::menu_button(ui, Button::new("Controls").small(), |ui| {
+                                ui.set_min_width(190.0);
+                                if ui
+                                    .add_enabled(instrument_mounted, egui::Button::new("Parameters…"))
+                                    .clicked()
+                                {
+                                    clap_open_instrument = true;
+                                    ui.close();
+                                }
+                                if ui
+                                    .add_enabled(
+                                        instrument_window.0,
+                                        egui::Button::new("Plugin Window"),
+                                    )
+                                    .clicked()
+                                    && let Some(instance_id) = instrument_instance
+                                {
+                                    let plugin_name = clap_instrument.clone().unwrap_or_default();
+                                    clap_toggle_window = Some((
+                                        instance_id,
+                                        format!("{plugin_name} — {} (Instrument)", track.name),
+                                    ));
+                                    ui.close();
+                                }
+                            });
+                        });
+                    } else {
                     ui.horizontal(|ui| {
                         theme::caption_fixed(ui, "Wave");
                         let mut wave = track.patch.waveform;
@@ -342,7 +523,6 @@ impl DawApp {
                     let dec_resp = theme::param(ui, "Decay", &mut track.patch.adsr.decay_secs, 0.005..=2.0, theme::Unit::Seconds, true);
                     adsr_dirty |= dec_resp.changed();
                     track_slider_undo(&dec_resp, &mut synth_gesture, &mut synth_discrete);
-
                     let sus_resp = theme::param(ui, "Sustain", &mut track.patch.adsr.sustain_level, 0.0..=1.0, theme::Unit::Percent, false);
                     adsr_dirty |= sus_resp.changed();
                     track_slider_undo(&sus_resp, &mut synth_gesture, &mut synth_discrete);
@@ -357,6 +537,7 @@ impl DawApp {
                             adsr: track.patch.adsr,
                         });
                     }
+                    }
                     });
                     ui.add_space(2.0);
                     }
@@ -369,11 +550,16 @@ impl DawApp {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let mut enabled = track.filter.enabled;
                             let label = if enabled { "On" } else { "Off" };
+                            let tip = if enabled {
+                                "Low-pass filter on this track"
+                            } else {
+                                "Filter off — cutoff and resonance settings are kept and apply when you turn it on"
+                            };
                             if ui
                                 .add(
                                     theme::Switch::new(&mut enabled)
                                         .text(label)
-                                        .tooltip("Low-pass filter on this track"),
+                                        .tooltip(tip),
                                 )
                                 .changed()
                             {
@@ -383,19 +569,15 @@ impl DawApp {
                             }
                         });
                     });
-                    if !track.filter.enabled {
-                        ui.label(
-                            egui::RichText::new("Bypassed. Settings are kept and apply when you turn it on.")
-                                .size(11.0)
-                                .color(theme::palette::TEXT_FAINT),
-                        );
+                    // Collapsed to the header row when off; settings are preserved.
+                    if track.filter.enabled {
+                        let cutoff_resp = theme::param(ui, "Cutoff", &mut track.filter.cutoff_hz, 40.0..=18_000.0, theme::Unit::Hertz, true);
+                        filter_dirty |= cutoff_resp.changed();
+                        track_slider_undo(&cutoff_resp, &mut synth_gesture, &mut synth_discrete);
+                        let res_resp = theme::param(ui, "Resonance", &mut track.filter.resonance, 0.0..=0.9, theme::Unit::Percent, false);
+                        filter_dirty |= res_resp.changed();
+                        track_slider_undo(&res_resp, &mut synth_gesture, &mut synth_discrete);
                     }
-                    let cutoff_resp = theme::param(ui, "Cutoff", &mut track.filter.cutoff_hz, 40.0..=18_000.0, theme::Unit::Hertz, true);
-                    filter_dirty |= cutoff_resp.changed();
-                    track_slider_undo(&cutoff_resp, &mut synth_gesture, &mut synth_discrete);
-                    let res_resp = theme::param(ui, "Resonance", &mut track.filter.resonance, 0.0..=0.9, theme::Unit::Percent, false);
-                    filter_dirty |= res_resp.changed();
-                    track_slider_undo(&res_resp, &mut synth_gesture, &mut synth_discrete);
 
                     if filter_dirty {
                         pending_cmds.push(Command::SetTrackFilter {
@@ -409,28 +591,27 @@ impl DawApp {
                         ui.label(theme::micro_heading("Sends"));
                         let mut routing_changed = false;
                         for (return_id, return_name) in &inspector_returns {
-                            ui.horizontal(|ui| {
-                                theme::caption_fixed(ui, return_name);
-                                let value_w = 64.0;
-                                ui.spacing_mut().slider_width =
-                                    (ui.available_width() - value_w - 2.0 * ui.spacing().item_spacing.x).max(48.0);
-                                let mut level = track.send_level(*return_id);
-                                let resp = ui
-                                    .add(
-                                        egui::Slider::new(&mut level, 0.0..=1.0)
-                                            .custom_formatter(|v, _| theme::format_unit(v, theme::Unit::Percent))
-                                            .custom_parser(|t| theme::parse_unit(t, theme::Unit::Percent)),
-                                    )
-                                    .on_hover_text(format!("Post-fader send to “{return_name}” · double-click for none"));
-                                if resp.double_clicked() {
-                                    level = 0.0;
-                                }
-                                if resp.changed() || resp.double_clicked() {
-                                    track.set_send(*return_id, level);
-                                    routing_changed = true;
-                                }
-                                track_slider_undo(&resp, &mut synth_gesture, &mut synth_discrete);
-                            });
+                            let mut level = track.send_level(*return_id);
+                            let resp = theme::param_with_reset(
+                                ui,
+                                return_name,
+                                &mut level,
+                                0.0..=1.0,
+                                theme::Unit::Percent,
+                                false,
+                                Some(0.0),
+                            )
+                            .on_hover_text(format!(
+                                "Post-fader send to “{return_name}” · double-click for none"
+                            ));
+                            if resp.double_clicked() {
+                                level = 0.0;
+                            }
+                            if resp.changed() || resp.double_clicked() {
+                                track.set_send(*return_id, level);
+                                routing_changed = true;
+                            }
+                            track_slider_undo(&resp, &mut synth_gesture, &mut synth_discrete);
                         }
                         if routing_changed {
                             let (is_return, sends) = track.routing();
@@ -452,6 +633,32 @@ impl DawApp {
 
                 for cmd in pending_cmds {
                     self.send_command(cmd);
+                }
+
+                if clap_scan_request && self.clap.scan_rx.is_none() {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    self.clap.scan_rx = Some(rx);
+                    std::thread::spawn(move || {
+                        let _ = tx.send(crate::plugin_worker::scan());
+                    });
+                }
+                if clap_open_instrument && let Some(tid) = inspector_tid {
+                    self.clap.editor_slot = Some((tid, ClapPluginRole::Instrument));
+                }
+                if let Some((id, title)) = clap_toggle_window
+                    && let Some(loaded) = self.clap.instances.get_mut(&id)
+                {
+                    if loaded.editor_open() {
+                        loaded.close_editor();
+                    } else if let Err(err) = loaded.open_editor(&title) {
+                        let message = format!("{}: {err}", loaded.plugin_name);
+                        self.clap.error = Some(message.clone());
+                        self.set_status(message, true, ui_time);
+                    }
+                }
+                if clap_sync_needed {
+                    self.sync_clap_plugins_to_engine(Some(ui_time));
+                    self.sync_sequence_to_engine();
                 }
 
                 theme::card(ui, |ui| {
