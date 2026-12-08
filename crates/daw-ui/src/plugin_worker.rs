@@ -31,12 +31,53 @@ enum RenderResult {
 
 /// How long a plug-in bundle may take to be scanned before it counts as hung.
 const SCAN_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long a render may go without reporting progress before it counts as hung.
+/// The clock starts at launch, so a hang during startup/setup times out too.
+const EXPORT_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// Tracks the last observed render progress and reports when it has stalled.
+/// Progress only counts when it *advances*: repeating the same value does not
+/// reset the idle clock, so a wedged render still times out.
+struct IdleWatchdog {
+    idle: Duration,
+    last_advance: Instant,
+    last_seen: Option<(u64, u64)>,
+}
+
+impl IdleWatchdog {
+    fn new(idle: Duration) -> Self {
+        Self {
+            idle,
+            last_advance: Instant::now(),
+            last_seen: None,
+        }
+    }
+
+    /// Records what the heartbeat currently says; returns `true` when the
+    /// render has been idle for at least the configured duration.
+    fn observe(&mut self, now: Instant, seen: Option<(u64, u64)>) -> bool {
+        if seen.is_some() && seen != self.last_seen {
+            self.last_seen = seen;
+            self.last_advance = now;
+        }
+        now.duration_since(self.last_advance) >= self.idle
+    }
+}
+
+fn parse_progress(text: &str) -> Option<(u64, u64)> {
+    let (done, total) = text.trim().split_once('/')?;
+    Some((done.trim().parse().ok()?, total.trim().parse().ok()?))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn child(
     mode: &str,
     input: &Path,
     output: &Path,
+    progress: Option<&Path>,
     timeout: Option<Duration>,
+    idle_timeout: Option<Duration>,
+    progress_out: Option<(&std::sync::atomic::AtomicU64, &std::sync::atomic::AtomicU64)>,
     cancel: Option<&AtomicBool>,
 ) -> io::Result<()> {
     let mut command = Command::new(std::env::current_exe()?);
@@ -45,8 +86,14 @@ fn child(
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x08000000);
     }
-    let mut process = command.arg(mode).arg(input).arg(output).spawn()?;
+    let mut command = command.arg(mode).arg(input).arg(output);
+    if let Some(progress) = progress {
+        command = command.arg(progress);
+    }
+    let mut process = command.spawn()?;
     let deadline = timeout.map(|timeout| Instant::now() + timeout);
+    let mut watchdog = idle_timeout.map(IdleWatchdog::new);
+    let mut last_read = Instant::now() - Duration::from_secs(1);
     let status = loop {
         if let Some(status) = process.try_wait()? {
             break status;
@@ -66,6 +113,31 @@ fn child(
                 io::ErrorKind::TimedOut,
                 "Plugin worker did not finish in time",
             ));
+        }
+        if let (Some(watchdog), Some(progress_path)) = (&mut watchdog, progress)
+            && last_read.elapsed() >= Duration::from_millis(100)
+        {
+            last_read = Instant::now();
+            // Transient read errors (atomic replace on Windows) are ignored:
+            // the next poll sees the new contents then.
+            let seen = fs::read_to_string(progress_path)
+                .ok()
+                .and_then(|text| parse_progress(&text));
+            if let (Some((done, total)), Some((out_done, out_total))) = (seen, progress_out) {
+                out_done.store(done, Ordering::Relaxed);
+                out_total.store(total, Ordering::Relaxed);
+            }
+            if watchdog.observe(Instant::now(), seen) {
+                let _ = process.kill();
+                let _ = process.wait();
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "Export stalled: no progress for {} seconds",
+                        watchdog.idle.as_secs()
+                    ),
+                ));
+            }
         }
         std::thread::sleep(Duration::from_millis(20));
     };
@@ -92,14 +164,45 @@ pub fn run_requested() -> Option<io::Result<()>> {
         let output = args
             .next()
             .ok_or_else(|| io::Error::other("Missing worker output"))?;
+        let progress_path = args.next().map(PathBuf::from);
         let bytes = if mode == "--scan-clap" {
             serde_json::to_vec(&daw_engine::clap_host::scan_clap_plugins_in(&[input]))?
         } else {
             let job: Render = serde_json::from_reader(fs::File::open(input)?)?;
+            // A heartbeat thread republishes the render counters to the
+            // progress file (atomically) whenever they change, so the parent
+            // can tell a slow render from a wedged one.
+            let progress_done = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let progress_total = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let finished = std::sync::Arc::new(AtomicBool::new(false));
+            let heartbeat = progress_path.as_ref().map(|path| {
+                let path = path.clone();
+                let done = std::sync::Arc::clone(&progress_done);
+                let total = std::sync::Arc::clone(&progress_total);
+                let finished = std::sync::Arc::clone(&finished);
+                std::thread::spawn(move || {
+                    let mut last_written: Option<(u64, u64)> = None;
+                    while !finished.load(Ordering::Relaxed) {
+                        let total_now = total.load(Ordering::Relaxed);
+                        let seen = (done.load(Ordering::Relaxed), total_now);
+                        if total_now > 0 && Some(seen) != last_written {
+                            let text = format!("{}/{}", seen.0, seen.1);
+                            if daw_core::file_io::write_atomically(&path, text.as_bytes(), true)
+                                .is_ok()
+                            {
+                                last_written = Some(seen);
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                })
+            });
             let options = ExportOptions {
                 overwrite: job.overwrite,
                 allow_missing_media: job.allow_missing_media,
                 project_path: job.origin.as_deref(),
+                progress_done: Some(&progress_done),
+                progress_total: Some(&progress_total),
             };
             let rendered = match job.track_id {
                 Some(id) => daw_engine::export_tracks_to_wav(
@@ -116,6 +219,10 @@ pub fn run_requested() -> Option<io::Result<()>> {
                     options,
                 ),
             };
+            finished.store(true, Ordering::Relaxed);
+            if let Some(heartbeat) = heartbeat {
+                let _ = heartbeat.join();
+            }
             let result = match rendered {
                 Ok(summary) => RenderResult::Finished(summary),
                 Err(ExportError::MissingMedia(paths)) => RenderResult::Missing(paths),
@@ -176,8 +283,18 @@ fn run_render(job: Render, cancel: Option<&AtomicBool>) -> Result<ExportSummary,
     let dir = tempfile::tempdir()?;
     let input = dir.path().join("render.json");
     let output = dir.path().join("result.json");
+    let progress = dir.path().join("progress.txt");
     serde_json::to_writer(fs::File::create(&input)?, &job).map_err(io::Error::other)?;
-    child("--render-wav", &input, &output, None, cancel)?;
+    child(
+        "--render-wav",
+        &input,
+        &output,
+        Some(&progress),
+        None,
+        Some(EXPORT_IDLE_TIMEOUT),
+        None,
+        cancel,
+    )?;
     match serde_json::from_reader(fs::File::open(output)?).map_err(io::Error::other)? {
         RenderResult::Finished(summary) => Ok(summary),
         RenderResult::Missing(paths) => Err(ExportError::MissingMedia(paths)),
@@ -209,7 +326,18 @@ pub fn scan() -> Vec<DiscoveredClapPlugin> {
         // A plug-in that exits early without writing must not leave the previous
         // bundle's results behind to be read again.
         let _ = fs::remove_file(&output);
-        if child("--scan-clap", &path, &output, Some(SCAN_TIMEOUT), None).is_err() {
+        if child(
+            "--scan-clap",
+            &path,
+            &output,
+            None,
+            Some(SCAN_TIMEOUT),
+            None,
+            None,
+            None,
+        )
+        .is_err()
+        {
             failed.insert(path, modified);
         } else if let Ok(entries) = fs::File::open(&output).and_then(|f| {
             serde_json::from_reader::<_, Vec<DiscoveredClapPlugin>>(f).map_err(io::Error::other)
@@ -228,4 +356,44 @@ pub fn scan() -> Vec<DiscoveredClapPlugin> {
         let _ = daw_core::file_io::write_atomically(&path, &bytes, true);
     }
     plugins
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watchdog_times_out_when_no_heartbeat_ever_arrives() {
+        // The idle clock starts at launch: a hang during startup/setup is
+        // caught even though no progress was ever published.
+        let mut watchdog = IdleWatchdog::new(Duration::from_secs(120));
+        let start = Instant::now();
+        assert!(!watchdog.observe(start + Duration::from_secs(119), None));
+        assert!(watchdog.observe(start + Duration::from_secs(120), None));
+    }
+
+    #[test]
+    fn watchdog_resets_only_when_progress_advances() {
+        let mut watchdog = IdleWatchdog::new(Duration::from_secs(120));
+        let start = Instant::now();
+        // First pulse after setup resets the clock.
+        assert!(!watchdog.observe(start + Duration::from_secs(60), Some((0, 48000))));
+        // Repeating the same value does not reset it.
+        assert!(!watchdog.observe(start + Duration::from_secs(179), Some((0, 48000))));
+        assert!(watchdog.observe(start + Duration::from_secs(180), Some((0, 48000))));
+        // Advancing progress (even after the deadline passed for the old value)
+        // resets the clock again.
+        assert!(!watchdog.observe(start + Duration::from_secs(180), Some((512, 48000))));
+        assert!(!watchdog.observe(start + Duration::from_secs(299), Some((512, 48000))));
+        assert!(watchdog.observe(start + Duration::from_secs(300), Some((512, 48000))));
+    }
+
+    #[test]
+    fn progress_text_parses_done_over_total() {
+        assert_eq!(parse_progress("512/48000"), Some((512, 48000)));
+        assert_eq!(parse_progress(" 0 / 48000\n"), Some((0, 48000)));
+        assert_eq!(parse_progress(""), None);
+        assert_eq!(parse_progress("512"), None);
+        assert_eq!(parse_progress("a/b"), None);
+    }
 }

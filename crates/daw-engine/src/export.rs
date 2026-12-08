@@ -2,6 +2,7 @@
 
 use core::fmt;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use daw_core::file_io::{AtomicFile, paths_refer_to_same_file};
 use daw_core::{Command, MAX_TRACKS, Project};
@@ -117,6 +118,11 @@ pub struct ExportOptions<'a> {
     pub overwrite: bool,
     pub allow_missing_media: bool,
     pub project_path: Option<&'a Path>,
+    /// Render progress counters, when the caller wants them: `progress_total` is
+    /// published once media/plugin setup finishes, `progress_done` advances per
+    /// chunk of written frames.
+    pub progress_done: Option<&'a AtomicU64>,
+    pub progress_total: Option<&'a AtomicU64>,
 }
 
 /// Errors encountered while configuring or writing a WAV export.
@@ -382,6 +388,15 @@ fn render_to_wav(
     poll_offline_plugins(&mut engine, &mut channels, &mut mounted_claps, sample_rate)?;
     let output_latency = engine.output_latency_frames() as u64;
 
+    // Media and plug-ins are set up: publish totals now so a progress consumer
+    // sees its first pulse after setup, not only once rendering starts.
+    if let Some(total) = options.progress_total {
+        total.store(song_frames.saturating_add(tail_frames), Ordering::Relaxed);
+    }
+    if let Some(done) = options.progress_done {
+        done.store(0, Ordering::Relaxed);
+    }
+
     let mut buffer = vec![0.0_f32; EXPORT_CHUNK_FRAMES * 2];
     let mut peak_amplitude = 0.0_f32;
     let mut frames_written = 0_u64;
@@ -412,6 +427,7 @@ fn render_to_wav(
             &mut peak_amplitude,
             &mut frames_written,
             &mut skip_frames,
+            options.progress_done,
         )?;
     }
 
@@ -532,6 +548,7 @@ fn render_frames_to_wav(
     peak_amplitude: &mut f32,
     frames_written: &mut u64,
     skip_frames: &mut u64,
+    progress_done: Option<&AtomicU64>,
 ) -> Result<(), ExportError> {
     let mut remaining = total_frames;
     while remaining > 0 {
@@ -564,6 +581,9 @@ fn render_frames_to_wav(
         }
 
         *frames_written = frames_written.saturating_add(chunk as u64 - skip);
+        if let Some(done) = progress_done {
+            done.store(*frames_written, Ordering::Relaxed);
+        }
         remaining -= chunk as u64;
     }
     Ok(())
@@ -601,6 +621,8 @@ mod tests {
             overwrite: true,
             allow_missing_media: true,
             project_path: None,
+            progress_done: None,
+            progress_total: None,
         };
         for path in [&source, &alias] {
             assert!(matches!(
