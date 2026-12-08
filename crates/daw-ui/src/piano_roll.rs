@@ -18,7 +18,6 @@ use crate::theme::{self, Button, Icon, Kind, OnStyle, role};
 
 const MIN_PITCH: u8 = 0;
 const MAX_PITCH: u8 = 127;
-const NUM_PITCHES: usize = (MAX_PITCH - MIN_PITCH + 1) as usize;
 const CLICK_AUDITION_SECS: f64 = 0.12;
 
 /// Audition and sequence-change output returned by [`PianoRollView::ui`].
@@ -90,6 +89,63 @@ enum PianoDrag {
         from: egui::Pos2,
         to: egui::Pos2,
     },
+}
+
+/// Which pitch rows the piano roll shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PitchViewMode {
+    #[default]
+    Piano,
+    FoldScale,
+    FoldUsed,
+    DrumKit,
+}
+
+impl PitchViewMode {
+    pub const ALL: [Self; 4] = [Self::Piano, Self::FoldScale, Self::FoldUsed, Self::DrumKit];
+
+    /// Toolbar label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Piano => "Piano",
+            Self::FoldScale => "Fold Scale",
+            Self::FoldUsed => "Fold Used",
+            Self::DrumKit => "Drums",
+        }
+    }
+}
+
+/// General MIDI drum-map pitches shown in DrumKit mode, highest to lowest.
+pub const GM_DRUM_PITCHES: [u8; 19] = [
+    59, 57, 56, 51, 50, 49, 48, 47, 46, 45, 43, 42, 41, 40, 39, 38, 37, 36, 35,
+];
+
+/// Gutter pad name for a GM drum pitch (empty for non-kit pitches).
+#[must_use]
+pub const fn drum_pad_name(pitch: u8) -> &'static str {
+    match pitch {
+        59 => "Ride 2",
+        57 => "Crash 2",
+        56 => "Cowbell",
+        51 => "Ride",
+        50 => "Hi Tom",
+        49 => "Crash",
+        48 => "Hi-Mid Tom",
+        47 => "Lo-Mid Tom",
+        46 => "Open Hat",
+        45 => "Low Tom",
+        43 => "Hi Flr Tom",
+        42 => "Closed Hat",
+        41 => "Lo Flr Tom",
+        40 => "Elec Snare",
+        39 => "Clap",
+        38 => "Snare",
+        37 => "Rim",
+        36 => "Kick",
+        35 => "Ac Kick",
+        _ => "",
+    }
 }
 
 /// Bottom lane content: velocity stems or one editable MIDI controller lane.
@@ -284,6 +340,10 @@ pub struct PianoRollView {
     pub show_ghosts: bool,
     /// Bottom lane content (velocity stems or a controller lane).
     pub controller_lane: ControllerLane,
+    /// Which pitch rows are shown (Piano / folded / drum kit).
+    pub pitch_view_mode: PitchViewMode,
+    /// Row-major visible pitches (highest first), rebuilt each frame for the open clip.
+    visible_pitches: Vec<u8>,
 }
 
 impl Default for PianoRollView {
@@ -312,6 +372,8 @@ impl Default for PianoRollView {
             scale: None,
             show_ghosts: false,
             controller_lane: ControllerLane::Velocity,
+            pitch_view_mode: PitchViewMode::Piano,
+            visible_pitches: (MIN_PITCH..=MAX_PITCH).rev().collect(),
         }
     }
 }
@@ -342,6 +404,52 @@ impl PianoRollView {
         } else {
             format!("{count} {noun} · {}–{}", pitch_name(low), pitch_name(high))
         })
+    }
+
+    /// Visible pitch rows (highest first) for the open clip in the current mode.
+    /// Folded modes always keep pitches already used in the clip so no note vanishes.
+    fn compute_visible_pitches(&self, project: &Project, track_id: u64, clip_id: u64) -> Vec<u8> {
+        let clip_pitches: Vec<u8> = project
+            .clip(track_id, clip_id)
+            .map(|clip| clip.notes.iter().map(|n| n.pitch.min(MAX_PITCH)).collect())
+            .unwrap_or_default();
+        let sorted_desc = |mut pitches: Vec<u8>| -> Vec<u8> {
+            pitches.sort_unstable_by(|a, b| b.cmp(a));
+            pitches.dedup();
+            pitches
+        };
+        match self.pitch_view_mode {
+            PitchViewMode::Piano => (MIN_PITCH..=MAX_PITCH).rev().collect(),
+            PitchViewMode::FoldScale => match self.scale {
+                Some((root, kind)) => {
+                    let mut pitches: Vec<u8> = (MIN_PITCH..=MAX_PITCH)
+                        .filter(|&pitch| scale_degree(pitch, root, kind).is_some())
+                        .collect();
+                    pitches.extend(clip_pitches);
+                    sorted_desc(pitches)
+                }
+                // Without a scale there is nothing to fold against.
+                None => (MIN_PITCH..=MAX_PITCH).rev().collect(),
+            },
+            PitchViewMode::FoldUsed => {
+                if clip_pitches.is_empty() {
+                    // Fall back to the C4 octave so the editor stays usable.
+                    (60..=71).rev().collect()
+                } else {
+                    sorted_desc(clip_pitches)
+                }
+            }
+            PitchViewMode::DrumKit => {
+                let mut pitches = GM_DRUM_PITCHES.to_vec();
+                pitches.extend(clip_pitches);
+                sorted_desc(pitches)
+            }
+        }
+    }
+
+    /// Row index of `pitch` in the visible rows, if shown.
+    fn row_of_pitch(&self, pitch: u8) -> Option<usize> {
+        self.visible_pitches.iter().position(|&p| p == pitch)
     }
 
     /// Cancels any active drag or pending click audition and returns the held `(track_id, pitch)`.
@@ -438,6 +546,15 @@ impl PianoRollView {
             self.selected_notes.clear();
             self.pending_center_scroll = None;
             self.pending_scroll = (None, None);
+            // Drum tracks open in DrumKit rows (still manually switchable).
+            if let Some((tid, _)) = clip_key
+                && project
+                    .track(tid)
+                    .and_then(|track| track.clap_instrument.as_ref())
+                    .is_some_and(|cfg| cfg.plugin_id == "org.overdaw.drums")
+            {
+                self.pitch_view_mode = PitchViewMode::DrumKit;
+            }
         }
 
         let Some((track_id, clip_id)) = clip_key else {
@@ -470,6 +587,9 @@ impl PianoRollView {
             });
             return out;
         };
+
+        // Refresh visible rows for this clip/mode before any pointer math.
+        self.visible_pitches = self.compute_visible_pitches(project, track_id, clip_id);
 
         // On narrow editors (small windows, large display scaling) drop the captions so the
         // toolbar stays on one row and the grid keeps its height.
@@ -516,6 +636,23 @@ impl PianoRollView {
                         GridDivision::Off,
                     ] {
                         let resp = ui.selectable_value(&mut self.snap, div, div.label());
+                        if resp.changed() {
+                            *editor_focus = EditorFocus::PianoRoll;
+                        }
+                        if resp.clicked() {
+                            ui.close();
+                        }
+                    }
+                });
+            ui.add_space(6.0);
+            theme::Dropdown::new("piano_roll_pitch_view", self.pitch_view_mode.label())
+                .small()
+                .width(92.0)
+                .tooltip("Pitch rows: full piano, folded to scale/used notes, or the GM drum kit")
+                .show(ui, |ui| {
+                    for mode in PitchViewMode::ALL {
+                        let resp =
+                            ui.selectable_value(&mut self.pitch_view_mode, mode, mode.label());
                         if resp.changed() {
                             *editor_focus = EditorFocus::PianoRoll;
                         }
@@ -638,7 +775,11 @@ impl PianoRollView {
             .max(view_ticks);
         let canvas_width = ((display_ticks as f32) * px_per_tick).max(400.0);
 
-        let gutter_width = 52.0_f32;
+        let gutter_width = if self.pitch_view_mode == PitchViewMode::DrumKit {
+            86.0
+        } else {
+            52.0
+        };
         let avail_h = ui.available_height();
         let velocity_height = (avail_h * 0.18).clamp(20.0, 64.0);
         let (ruler, _) =
@@ -689,7 +830,7 @@ impl PianoRollView {
             let mid_row = f32::from(MAX_PITCH) - (f32::from(low) + f32::from(high)) * 0.5 + 0.5;
             self.pending_center_scroll = Some(mid_row * self.row_height);
         }
-        let canvas_height = NUM_PITCHES as f32 * self.row_height;
+        let canvas_height = (self.visible_pitches.len().max(1) as f32) * self.row_height;
 
         let mut note_has_focus = false;
         let mut gutter_rect = egui::Rect::NOTHING;
@@ -1076,7 +1217,12 @@ impl PianoRollView {
                     focus_piano_roll(ui, editor_focus);
                     self.selected_notes.clear();
                     self.selected_notes.push(note.id);
-                    self.pending_center_scroll = Some(pitch_to_y(0.0, note.pitch, self.row_height));
+                    self.pending_center_scroll = Some(pitch_to_y(
+                        0.0,
+                        note.pitch,
+                        self.row_height,
+                        &self.visible_pitches,
+                    ));
                 }
                 let mut value = note;
                 let mut responses = Vec::with_capacity(6);
@@ -1223,7 +1369,8 @@ impl PianoRollView {
             focus_piano_roll(ui, editor_focus);
             self.selected_notes.clear();
             self.selected_notes.push(id);
-            self.pending_center_scroll = Some(pitch_to_y(0.0, 60, self.row_height));
+            self.pending_center_scroll =
+                Some(pitch_to_y(0.0, 60, self.row_height, &self.visible_pitches));
             out.sequence_dirty = true;
             out.discrete_edited = true;
         }
@@ -1708,6 +1855,7 @@ impl PianoRollView {
                 grid_rect,
                 px_per_tick,
                 self.row_height,
+                &self.visible_pitches,
                 hover_pos,
             );
             let cursor = match (self.tool, hit) {
@@ -1752,7 +1900,16 @@ impl PianoRollView {
             focus_piano_roll(ui, editor_focus);
             if let Some(note_id) = project
                 .clip(track_id, clip_id)
-                .and_then(|c| find_note_hit(&c.notes, grid_rect, px_per_tick, self.row_height, pos))
+                .and_then(|c| {
+                    find_note_hit(
+                        &c.notes,
+                        grid_rect,
+                        px_per_tick,
+                        self.row_height,
+                        &self.visible_pitches,
+                        pos,
+                    )
+                })
                 .map(|(n, _)| n.id)
                 && !self.selected_notes.contains(&note_id)
             {
@@ -1788,7 +1945,14 @@ impl PianoRollView {
                 let hit = project
                     .clip(track_id, clip_id)
                     .and_then(|c| {
-                        find_note_hit(&c.notes, grid_rect, px_per_tick, self.row_height, pos)
+                        find_note_hit(
+                            &c.notes,
+                            grid_rect,
+                            px_per_tick,
+                            self.row_height,
+                            &self.visible_pitches,
+                            pos,
+                        )
                     })
                     .map(|(note, _)| note.id);
                 if let Some(id) = hit
@@ -1813,8 +1977,15 @@ impl PianoRollView {
 
             let shift = ui.input(|i| i.modifiers.shift);
             let hit = project.clip(track_id, clip_id).and_then(|c| {
-                find_note_hit(&c.notes, grid_rect, px_per_tick, self.row_height, pos)
-                    .map(|(n, is_resize)| (*n, is_resize))
+                find_note_hit(
+                    &c.notes,
+                    grid_rect,
+                    px_per_tick,
+                    self.row_height,
+                    &self.visible_pitches,
+                    pos,
+                )
+                .map(|(n, is_resize)| (*n, is_resize))
             });
 
             if let Some((note, is_resize)) = hit {
@@ -1870,7 +2041,12 @@ impl PianoRollView {
                             .unwrap_or(MAX_PITCH);
 
                         let anchor_tick = x_to_tick(grid_rect.left(), pos.x, px_per_tick);
-                        let anchor_pitch = y_to_pitch(grid_rect.top(), pos.y, self.row_height);
+                        let anchor_pitch = y_to_pitch(
+                            grid_rect.top(),
+                            pos.y,
+                            self.row_height,
+                            &self.visible_pitches,
+                        );
                         out.audition_events
                             .push((track_id, true, note.pitch, note.velocity));
                         self.drag = PianoDrag::Moving {
@@ -1909,7 +2085,12 @@ impl PianoRollView {
                     return;
                 }
                 let start_tick = snap_tick_floor(raw_tick, snap_step);
-                let pitch = y_to_pitch(grid_rect.top(), pos.y, self.row_height);
+                let pitch = y_to_pitch(
+                    grid_rect.top(),
+                    pos.y,
+                    self.row_height,
+                    &self.visible_pitches,
+                );
                 let default_dur = self
                     .last_duration_ticks
                     .max(min_note_len)
@@ -1940,8 +2121,15 @@ impl PianoRollView {
             self.flush_pending_click_audition(out);
             let shift = ui.input(|i| i.modifiers.shift);
             let hit = project.clip(track_id, clip_id).and_then(|c| {
-                find_note_hit(&c.notes, grid_rect, px_per_tick, self.row_height, pos)
-                    .map(|(n, _)| *n)
+                find_note_hit(
+                    &c.notes,
+                    grid_rect,
+                    px_per_tick,
+                    self.row_height,
+                    &self.visible_pitches,
+                    pos,
+                )
+                .map(|(n, _)| *n)
             });
 
             if let Some(note) = hit {
@@ -1968,7 +2156,12 @@ impl PianoRollView {
                     return;
                 }
                 let start_tick = snap_tick_floor(raw_tick, snap_step);
-                let pitch = y_to_pitch(grid_rect.top(), pos.y, self.row_height);
+                let pitch = y_to_pitch(
+                    grid_rect.top(),
+                    pos.y,
+                    self.row_height,
+                    &self.visible_pitches,
+                );
                 let default_dur = self
                     .last_duration_ticks
                     .max(min_note_len)
@@ -1996,7 +2189,12 @@ impl PianoRollView {
             && let Some(pos) = grid_resp.interact_pointer_pos()
         {
             let pointer_tick = x_to_tick(grid_rect.left(), pos.x, px_per_tick);
-            let pointer_pitch = y_to_pitch(grid_rect.top(), pos.y, self.row_height);
+            let pointer_pitch = y_to_pitch(
+                grid_rect.top(),
+                pos.y,
+                self.row_height,
+                &self.visible_pitches,
+            );
 
             match &mut self.drag {
                 PianoDrag::Creating {
@@ -2110,8 +2308,14 @@ impl PianoRollView {
                     let mut selection = base.clone();
                     if let Some(clip) = project.clip(track_id, clip_id) {
                         for note in &clip.notes {
-                            let hit = note_rect(note, grid_rect, px_per_tick, self.row_height)
-                                .intersects(band);
+                            let hit = note_rect(
+                                note,
+                                grid_rect,
+                                px_per_tick,
+                                self.row_height,
+                                &self.visible_pitches,
+                            )
+                            .intersects(band);
                             if hit && !selection.contains(&note.id) {
                                 selection.push(note.id);
                             }
@@ -2215,15 +2419,20 @@ impl PianoRollView {
         let ticks_per_beat = sig.ticks_per_beat().max(1);
         let ticks_per_bar = sig.ticks_per_bar().max(1);
 
-        // Viewport-culled pitch rows.
-        let vis_max_pitch = y_to_pitch(grid_rect.top(), vis.top(), self.row_height);
-        let vis_min_pitch = y_to_pitch(
+        // Viewport-culled visible rows (piano / folded / drum kit).
+        let row_count = self.visible_pitches.len();
+        let vis_first_row = y_to_row(grid_rect.top(), vis.top(), self.row_height, row_count);
+        let vis_last_row = y_to_row(
             grid_rect.top(),
             (vis.bottom() - 0.5).max(vis.top()),
             self.row_height,
+            row_count,
         );
-        for pitch in vis_min_pitch..=vis_max_pitch {
-            let y0 = pitch_to_y(grid_rect.top(), pitch, self.row_height);
+        for row in vis_first_row..=vis_last_row {
+            let Some(&pitch) = self.visible_pitches.get(row) else {
+                break;
+            };
+            let y0 = grid_rect.top() + row as f32 * self.row_height;
             let row_rect = egui::Rect::from_min_max(
                 egui::pos2(vis.left(), y0),
                 egui::pos2(vis.right(), y0 + self.row_height),
@@ -2319,6 +2528,7 @@ impl PianoRollView {
                 vis,
                 px_per_tick,
                 self.row_height,
+                &self.visible_pitches,
                 clip_start_tick,
                 display_ticks,
             );
@@ -2330,10 +2540,19 @@ impl PianoRollView {
             .map_or(theme::role::ACCENT_HOVER, crate::track_accent_color);
         if let Some(clip) = project.clip(track_id, clip_id) {
             for note in &clip.notes {
-                if note.pitch < vis_min_pitch || note.pitch > vis_max_pitch {
+                let Some(row) = self.row_of_pitch(note.pitch) else {
+                    continue;
+                };
+                if row < vis_first_row || row > vis_last_row {
                     continue;
                 }
-                let nr = note_rect(note, grid_rect, px_per_tick, self.row_height);
+                let nr = note_rect(
+                    note,
+                    grid_rect,
+                    px_per_tick,
+                    self.row_height,
+                    &self.visible_pitches,
+                );
                 if nr.right() < vis.left() || nr.left() > vis.right() {
                     continue;
                 }
@@ -2386,6 +2605,42 @@ impl PianoRollView {
                     let scale = |c: u8| (f32::from(c) * vel_factor) as u8;
                     egui::Color32::from_rgb(scale(r), scale(g), scale(b))
                 };
+
+                if self.pitch_view_mode == PitchViewMode::DrumKit {
+                    // Drum hits are diamonds centered on the start tick,
+                    // colored by velocity; the bar rect above still hit-tests.
+                    let center = egui::pos2(nr.left(), nr.center().y);
+                    let half_w = 7.0;
+                    let half_h = (self.row_height * 0.38).max(2.5);
+                    painter.add(egui::Shape::convex_polygon(
+                        vec![
+                            egui::pos2(center.x, center.y - half_h),
+                            egui::pos2(center.x + half_w, center.y),
+                            egui::pos2(center.x, center.y + half_h),
+                            egui::pos2(center.x - half_w, center.y),
+                        ],
+                        fill,
+                        egui::Stroke::new(
+                            if selected { 1.5 } else { 1.0 },
+                            if selected {
+                                egui::Color32::WHITE
+                            } else {
+                                egui::Color32::from_rgb(24, 58, 86)
+                            },
+                        ),
+                    ));
+                    if selected {
+                        let grip_x = nr.right() - 3.0;
+                        painter.line_segment(
+                            [
+                                egui::pos2(grip_x, nr.top() + 3.0),
+                                egui::pos2(grip_x, nr.bottom() - 3.0),
+                            ],
+                            egui::Stroke::new(1.0, egui::Color32::from_rgb(24, 58, 86)),
+                        );
+                    }
+                    continue;
+                }
 
                 if nr.height() < 5.0 {
                     painter.rect_filled(nr, 0.0, fill);
@@ -2488,7 +2743,7 @@ impl PianoRollView {
         if pointer_down && let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
             focus_piano_roll(ui, editor_focus);
             self.flush_pending_click_audition(out);
-            let pitch = y_to_pitch(grid_top, pos.y, self.row_height);
+            let pitch = y_to_pitch(grid_top, pos.y, self.row_height, &self.visible_pitches);
             match self.drag {
                 PianoDrag::AuditioningKey {
                     track_id: prev_tid,
@@ -2519,8 +2774,8 @@ impl PianoRollView {
             _ => self.pending_click_audition.map(|(_, p, _)| p),
         };
 
-        for pitch in MIN_PITCH..=MAX_PITCH {
-            let y0 = pitch_to_y(grid_top, pitch, self.row_height);
+        for (row, &pitch) in self.visible_pitches.iter().enumerate() {
+            let y0 = grid_top + row as f32 * self.row_height;
             let y1 = y0 + self.row_height;
             if y1 < gutter_rect.top() || y0 > gutter_rect.bottom() {
                 continue;
@@ -2533,12 +2788,33 @@ impl PianoRollView {
             let is_active = active_key == Some(pitch);
             let fill = if is_active {
                 theme::role::ACCENT
+            } else if self.pitch_view_mode == PitchViewMode::DrumKit {
+                egui::Color32::from_rgb(32, 38, 48)
             } else if is_black {
                 egui::Color32::from_rgb(26, 31, 40)
             } else {
                 egui::Color32::from_rgb(203, 210, 222)
             };
             gp.rect_filled(key_rect, 1.0, fill);
+            if self.pitch_view_mode == PitchViewMode::DrumKit {
+                let name = drum_pad_name(pitch);
+                let label = if name.is_empty() {
+                    pitch_name(pitch)
+                } else {
+                    name.to_owned()
+                };
+                gp.with_clip_rect(key_rect).text(
+                    egui::pos2(key_rect.left() + 5.0, key_rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    label,
+                    egui::FontId::proportional(11.0),
+                    if is_active {
+                        egui::Color32::WHITE
+                    } else {
+                        egui::Color32::from_rgb(203, 210, 222)
+                    },
+                );
+            }
             gp.line_segment(
                 [
                     egui::pos2(key_rect.left(), key_rect.bottom()),
@@ -2566,24 +2842,33 @@ impl PianoRollView {
             // Only C octaves carry a badge (drawn below); other rows stay clean.
         }
         // Keep octave labels readable even when several pitch rows fit under one label.
-        for pitch in (MIN_PITCH..=MAX_PITCH).step_by(12) {
-            let y = pitch_to_y(grid_top, pitch, self.row_height) + self.row_height * 0.5;
-            if y < gutter_rect.top() || y > gutter_rect.bottom() || self.row_height * 12.0 < 13.0 {
-                continue;
+        // DrumKit rows carry pad names instead of octave badges.
+        if self.pitch_view_mode != PitchViewMode::DrumKit {
+            for (row, &pitch) in self.visible_pitches.iter().enumerate() {
+                if !pitch.is_multiple_of(12) {
+                    continue;
+                }
+                let y = grid_top + row as f32 * self.row_height + self.row_height * 0.5;
+                if y < gutter_rect.top()
+                    || y > gutter_rect.bottom()
+                    || self.row_height * 12.0 < 13.0
+                {
+                    continue;
+                }
+                let center = egui::pos2(gutter_rect.right() - 15.0, y);
+                gp.rect_filled(
+                    egui::Rect::from_center_size(center, egui::vec2(27.0, 13.0)),
+                    2.0,
+                    theme::palette::BG2,
+                );
+                gp.text(
+                    center,
+                    egui::Align2::CENTER_CENTER,
+                    format!("C{}", pitch as i8 / 12 - 1),
+                    egui::FontId::monospace(11.0),
+                    theme::palette::TEXT,
+                );
             }
-            let center = egui::pos2(gutter_rect.right() - 15.0, y);
-            gp.rect_filled(
-                egui::Rect::from_center_size(center, egui::vec2(27.0, 13.0)),
-                2.0,
-                theme::palette::BG2,
-            );
-            gp.text(
-                center,
-                egui::Align2::CENTER_CENTER,
-                format!("C{}", pitch as i8 / 12 - 1),
-                egui::FontId::monospace(11.0),
-                theme::palette::TEXT,
-            );
         }
     }
 
@@ -2953,6 +3238,7 @@ fn paint_ghost_notes(
     vis: egui::Rect,
     px_per_tick: f32,
     row_height: f32,
+    visible: &[u8],
     clip_start_tick: u64,
     display_ticks: u64,
 ) {
@@ -2978,7 +3264,10 @@ fn paint_ghost_notes(
                 if end <= clip_start_tick || start >= window_end {
                     continue;
                 }
-                let y0 = pitch_to_y(grid_rect.top(), note.pitch, row_height);
+                let Some(row) = visible.iter().position(|&p| p == note.pitch) else {
+                    continue;
+                };
+                let y0 = grid_rect.top() + row as f32 * row_height;
                 let rect = egui::Rect::from_min_max(
                     egui::pos2(x_at(start).max(grid_rect.left()), y0 + 1.0),
                     egui::pos2(
@@ -3136,16 +3425,35 @@ fn parse_pitch_name(input: &str) -> Option<u8> {
     (0..=127).contains(&midi).then_some(midi as u8)
 }
 
-fn pitch_to_y(grid_top: f32, pitch: u8, row_height: f32) -> f32 {
-    let clamped = pitch.clamp(MIN_PITCH, MAX_PITCH);
-    grid_top + f32::from(MAX_PITCH - clamped) * row_height
+/// Row index of `pitch` within `visible` (descending). Invisible pitches fall
+/// back to their piano-roll row so scroll targets stay sane.
+fn pitch_row(pitch: u8, visible: &[u8]) -> usize {
+    let pitch = pitch.clamp(MIN_PITCH, MAX_PITCH);
+    visible
+        .iter()
+        .position(|&p| p == pitch)
+        .unwrap_or_else(|| usize::from(MAX_PITCH - pitch))
 }
 
-fn y_to_pitch(grid_top: f32, y: f32, row_height: f32) -> u8 {
-    let row = ((y - grid_top) / row_height.max(f32::EPSILON))
+/// Row containing `y` (0 = `visible[0]` at the top), clamped to `row_count`.
+fn y_to_row(grid_top: f32, y: f32, row_height: f32, row_count: usize) -> usize {
+    if row_count == 0 {
+        return 0;
+    }
+    ((y - grid_top) / row_height.max(f32::EPSILON))
         .floor()
-        .clamp(0.0, (NUM_PITCHES - 1) as f32) as u8;
-    MAX_PITCH - row
+        .clamp(0.0, (row_count - 1) as f32) as usize
+}
+
+fn pitch_to_y(grid_top: f32, pitch: u8, row_height: f32, visible: &[u8]) -> f32 {
+    grid_top + pitch_row(pitch, visible) as f32 * row_height
+}
+
+fn y_to_pitch(grid_top: f32, y: f32, row_height: f32, visible: &[u8]) -> u8 {
+    if visible.is_empty() {
+        return 60;
+    }
+    visible[y_to_row(grid_top, y, row_height, visible.len())]
 }
 
 fn x_to_tick(grid_left: f32, x: f32, px_per_tick: f32) -> u64 {
@@ -3157,28 +3465,30 @@ fn note_rect(
     grid_rect: egui::Rect,
     px_per_tick: f32,
     row_height: f32,
+    visible: &[u8],
 ) -> egui::Rect {
     let x0 = grid_rect.left() + (note.start_tick as f32) * px_per_tick;
     let w = ((note.duration_ticks as f32) * px_per_tick).max(6.0);
-    let y0 = pitch_to_y(grid_rect.top(), note.pitch, row_height);
+    let y0 = pitch_to_y(grid_rect.top(), note.pitch, row_height, visible);
     egui::Rect::from_min_max(
         egui::pos2(x0, y0 + 1.0),
         egui::pos2(x0 + w, y0 + (row_height - 1.0).max(row_height * 0.8)),
     )
 }
 
-fn find_note_hit(
-    notes: &[MidiNote],
+fn find_note_hit<'a>(
+    notes: &'a [MidiNote],
     grid_rect: egui::Rect,
     px_per_tick: f32,
     row_height: f32,
+    visible: &[u8],
     pos: egui::Pos2,
-) -> Option<(&MidiNote, bool)> {
+) -> Option<(&'a MidiNote, bool)> {
     for note in notes.iter().rev() {
-        if note.pitch > MAX_PITCH {
+        if note.pitch > MAX_PITCH || !visible.contains(&note.pitch) {
             continue;
         }
-        let nr = note_rect(note, grid_rect, px_per_tick, row_height);
+        let nr = note_rect(note, grid_rect, px_per_tick, row_height, visible);
         if nr.contains(pos) {
             let handle_w = (nr.width() * 0.35).clamp(3.0, 8.0);
             let is_resize = pos.x >= nr.right() - handle_w;
@@ -3286,8 +3596,8 @@ mod tests {
             editor.frame_at_height(vec![], height);
             let (viewport, offset) = editor.view.last_viewport.unwrap();
             let row = editor.view.row_height;
-            let top = pitch_to_y(0.0, 96, row) - offset.y;
-            let bottom = pitch_to_y(0.0, 24, row) + row - offset.y;
+            let top = pitch_to_y(0.0, 96, row, &editor.view.visible_pitches) - offset.y;
+            let bottom = pitch_to_y(0.0, 24, row, &editor.view.visible_pitches) + row - offset.y;
             assert!(
                 top >= row - 1.0 && bottom <= viewport.height() - row + 1.0,
                 "visible height {}, note bounds {top}..{bottom}, row {row}",
@@ -3926,5 +4236,84 @@ mod tests {
             .map(|p| (p.tick, p.kind, p.value))
             .collect();
         assert_eq!(points, vec![(480, MidiControlKind::ControlChange(64), 127)]);
+    }
+
+    #[test]
+    fn folded_views_keep_used_pitches_visible() {
+        let mut editor = Editor::new();
+        for pitch in [36_u8, 38, 60, 61] {
+            editor
+                .project
+                .add_note(editor.track, editor.clip, pitch, 100, 0, 240)
+                .unwrap();
+        }
+        editor.view.pitch_view_mode = PitchViewMode::FoldUsed;
+        editor.frame(vec![]);
+        assert_eq!(editor.view.visible_pitches, vec![61, 60, 38, 36]);
+
+        // FoldScale adds the C-major rows but never hides the out-of-scale 61.
+        editor.view.scale = Some((0, ScaleKind::Major));
+        editor.view.pitch_view_mode = PitchViewMode::FoldScale;
+        editor.frame(vec![]);
+        assert!(editor.view.visible_pitches.contains(&61));
+        assert!(editor.view.visible_pitches.contains(&62)); // D is in C major
+        assert!(!editor.view.visible_pitches.contains(&63)); // Eb is not, and unused
+
+        // Empty clip in FoldUsed falls back to the C4 octave.
+        let mut empty = Editor::new();
+        empty.view.pitch_view_mode = PitchViewMode::FoldUsed;
+        empty.frame(vec![]);
+        assert_eq!(
+            empty.view.visible_pitches,
+            (60..=71).rev().collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn drumkit_rows_are_the_gm_kit_and_clicks_create_kick_hits() {
+        let mut editor = Editor::new();
+        editor.view.pitch_view_mode = PitchViewMode::DrumKit;
+        editor.frame(vec![]);
+        assert_eq!(editor.view.visible_pitches, GM_DRUM_PITCHES.to_vec());
+        assert_eq!(drum_pad_name(36), "Kick");
+        assert_eq!(drum_pad_name(38), "Snare");
+        assert_eq!(drum_pad_name(42), "Closed Hat");
+        assert_eq!(drum_pad_name(46), "Open Hat");
+
+        // Double-clicking the Kick row (index 17) draws a note at pitch 36.
+        let (rect, offset) = editor.view.last_viewport.unwrap();
+        let px_per_tick = editor.view.pixels_per_beat / 960.0;
+        let pos = egui::pos2(
+            rect.left() - offset.x + 480.0 * px_per_tick,
+            rect.top() - offset.y + (17.5 * editor.view.row_height),
+        );
+        editor.double_click(pos);
+        let notes = &editor.project.tracks[0].clips[0].notes;
+        assert_eq!(notes.len(), 1);
+        assert_eq!((notes[0].start_tick, notes[0].pitch), (480, 36));
+
+        // Non-kit pitches already in the clip stay visible above the kit.
+        let mut editor = Editor::new();
+        editor
+            .project
+            .add_note(editor.track, editor.clip, 90, 100, 0, 240)
+            .unwrap();
+        editor.view.pitch_view_mode = PitchViewMode::DrumKit;
+        editor.frame(vec![]);
+        assert_eq!(editor.view.visible_pitches[0], 90);
+        assert!(editor.view.visible_pitches.contains(&36));
+    }
+
+    #[test]
+    fn drum_track_clip_switch_defaults_to_drumkit_rows() {
+        let mut editor = Editor::new();
+        editor.project.tracks[0].clap_instrument = Some(daw_core::ClapPluginConfig {
+            bundle_path: "drums.clap".to_owned(),
+            plugin_id: "org.overdaw.drums".to_owned(),
+            ..Default::default()
+        });
+        editor.frame(vec![]);
+        assert_eq!(editor.view.pitch_view_mode, PitchViewMode::DrumKit);
+        assert_eq!(editor.view.visible_pitches, GM_DRUM_PITCHES.to_vec());
     }
 }
