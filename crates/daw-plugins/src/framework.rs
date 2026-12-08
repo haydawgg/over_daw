@@ -191,6 +191,10 @@ pub trait Kernel: Send + Sized + 'static {
     /// Receives the sidechain port's samples for this span before `render`
     /// (empty slices when the host provides no sidechain signal).
     fn set_sidechain(&mut self, _left: &[f32], _right: &[f32]) {}
+    /// Whether the host has a sidechain source connected this block,
+    /// signalled explicitly (host constant-mask), independent of level —
+    /// a connected but silent source must still drive the detector.
+    fn set_sidechain_connected(&mut self, _connected: bool) {}
     /// Processing latency in samples at `sample_rate` (reported to hosts for
     /// plugin delay compensation; the kernel's own delay must match it).
     fn latency_samples(_sample_rate: f32) -> u32 {
@@ -494,6 +498,8 @@ impl<K: Kernel> PluginStateImpl for BuiltinMainThread<'_, K> {
             host_params.rescan(&self.host, ParamRescanFlags::VALUES);
         }
         // Optional trailing extra section (older blobs simply end above).
+        // A blob without an extra section leaves any loaded extra untouched:
+        // param-only presets must not clear e.g. a sampler's loaded sample.
         let mut magic = [0_u8; 4];
         if input.read_exact(&mut magic).is_ok() && &magic == EXTRA_MAGIC {
             let mut len_bytes = [0_u8; 4];
@@ -502,7 +508,13 @@ impl<K: Kernel> PluginStateImpl for BuiltinMainThread<'_, K> {
                 if len <= 64 * 1024 * 1024 {
                     let mut bytes = vec![0_u8; len];
                     if input.read_exact(&mut bytes).is_ok() {
-                        self.shared.set_extra(bytes);
+                        // Kernels consume extra only at activation, so a
+                        // changed extra section must re-activate the plug-in
+                        // (in-place/live state loads otherwise stay silent).
+                        if bytes != self.shared.extra_bytes() {
+                            self.shared.set_extra(bytes);
+                            self.host.request_restart();
+                        }
                     }
                 }
             }
@@ -559,24 +571,38 @@ impl<'a, K: Kernel> PluginAudioProcessor<'a, SharedParams, BuiltinMainThread<'a,
         // Copy the sidechain port (if declared and connected) into scratch
         // before borrowing the main port, so spans can be fed to the kernel.
         let mut sidechain_len = 0_usize;
+        let mut sidechain_connected = false;
         if K::INFO.has_sidechain
             && let Some(sc_port) = audio.input_port(1)
-            && let Some(sc) = sc_port
+        {
+            // Explicit connection signalling: hosts mark an unconnected
+            // sidechain port constant (silence), a connected one variable —
+            // even when the connected source is momentarily silent.
+            sidechain_connected = !sc_port.constant_mask().is_channel_constant(0);
+            if let Some(sc) = sc_port
                 .channels()
                 .ok()
                 .and_then(|channels| channels.into_f32())
-        {
-            sidechain_len = sc
-                .channel(0)
-                .map_or(0, |ch| ch.len().min(self.sidechain_l.len()));
-            if let Some(ch) = sc.channel(0) {
-                let n = sidechain_len.min(ch.len());
-                self.sidechain_l[..n].copy_from_slice(&ch[..n]);
+            {
+                sidechain_len = sc
+                    .channel(0)
+                    .map_or(0, |ch| ch.len().min(self.sidechain_l.len()));
+                // Zero first so a mono/short sidechain port can never leave
+                // stale samples from a previous block in either channel.
+                self.sidechain_l[..sidechain_len].fill(0.0);
+                self.sidechain_r[..sidechain_len].fill(0.0);
+                if let Some(ch) = sc.channel(0) {
+                    let n = sidechain_len.min(ch.len());
+                    self.sidechain_l[..n].copy_from_slice(&ch[..n]);
+                }
+                if let Some(ch) = sc.channel(1) {
+                    let n = sidechain_len.min(ch.len());
+                    self.sidechain_r[..n].copy_from_slice(&ch[..n]);
+                }
             }
-            if let Some(ch) = sc.channel(1) {
-                let n = sidechain_len.min(ch.len());
-                self.sidechain_r[..n].copy_from_slice(&ch[..n]);
-            }
+        }
+        if K::INFO.has_sidechain {
+            self.kernel.set_sidechain_connected(sidechain_connected);
         }
         let mut port = audio.port_pair(0);
         let channels = match port.as_mut() {

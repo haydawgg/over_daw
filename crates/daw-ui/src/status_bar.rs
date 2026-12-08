@@ -140,7 +140,11 @@ impl DawApp {
                                 {
                                     self.files.show_missing_media = true;
                                 }
-                                if self.audio_host.is_none()
+                                // Route to Audio & MIDI Settings when there is
+                                // no output, or when the input failed to open
+                                // (the error text alone is a dead end).
+                                if (self.audio_host.is_none()
+                                    || message.starts_with("Can't open the audio input"))
                                     && ui.add(theme::Button::new("Set Up Audio").small()).clicked()
                                 {
                                     self.show_audio_settings = true;

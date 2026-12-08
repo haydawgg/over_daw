@@ -230,8 +230,18 @@ pub fn run_requested() -> Option<io::Result<()>> {
                     duration_secs: 0.0,
                     peak_amplitude: 0.0,
                 };
-                let mut failure: Option<ExportError> = None;
+                // Pre-flight collision check: without overwrite consent, fail
+                // before rendering any stem rather than clobbering (or
+                // half-writing) the set.
+                let mut failure: Option<ExportError> = (!job.overwrite
+                    && stems
+                        .iter()
+                        .any(|(_, path)| path.try_exists().unwrap_or(false)))
+                .then_some(ExportError::DestinationExists);
                 for (track_id, stem_path) in &stems {
+                    if failure.is_some() {
+                        break;
+                    }
                     let stem_done = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
                     let stem_total = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
                     let stem_finished = std::sync::Arc::new(AtomicBool::new(false));
@@ -251,7 +261,7 @@ pub fn run_requested() -> Option<io::Result<()>> {
                         })
                     };
                     let stem_options = ExportOptions {
-                        overwrite: true,
+                        overwrite: job.overwrite,
                         allow_missing_media: job.allow_missing_media,
                         project_path: job.origin.as_deref(),
                         progress_done: Some(&stem_done),
@@ -375,6 +385,7 @@ pub fn export_stems(
     stems: Vec<(u64, PathBuf)>,
     origin: Option<PathBuf>,
     config: ExportConfig,
+    overwrite: bool,
     allow_missing_media: bool,
     cancel: &AtomicBool,
     progress: Option<(&AtomicU64, &AtomicU64)>,
@@ -389,7 +400,7 @@ pub fn export_stems(
             path: first_path,
             origin,
             config,
-            overwrite: true,
+            overwrite,
             allow_missing_media,
             track_id: None,
             stems: Some(stems),

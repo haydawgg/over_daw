@@ -224,9 +224,10 @@ impl DawApp {
             );
         }
 
-        // Allow one command per existing and desired slot, plus one sidechain
-        // command per mounted effect. The audio thread only frees slots.
-        if ch.clap_cmd_tx.slots() < self.clap.mounted.len() * 2 + desired.len() {
+        // Each desired slot can need a SetNode reload plus a sidechain
+        // route; each mounted slot can need a bypass command. Reserve for
+        // the worst case. The audio thread only frees slots.
+        if ch.clap_cmd_tx.slots() < self.clap.mounted.len() + desired.len() * 2 {
             self.clap.sync_pending = true;
             return;
         }
@@ -273,6 +274,10 @@ impl DawApp {
                 })
             {
                 rec.config.state_blob = cfg.state_blob.clone();
+                // Keep the mounted record's sidechain routing in sync too —
+                // the send loop below routes from rec.config, so live edits
+                // to the sidechain source otherwise never reach the engine.
+                rec.config.sidechain_track_id = cfg.sidechain_track_id;
                 if rec.config.bypassed != cfg.bypassed {
                     send(ClapTrackCommand::SetBypassed {
                         track_id,

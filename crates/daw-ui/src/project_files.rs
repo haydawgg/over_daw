@@ -264,7 +264,13 @@ impl DawApp {
     }
 
     pub(crate) fn request_project_action(&mut self, action: ProjectAction, ui_time: f64) {
-        if self.is_dirty || self.gesture_in_progress {
+        // An active or parked recording take blocks project replacement
+        // even on a clean project — recording sets neither dirty nor gesture.
+        if self.is_dirty
+            || self.gesture_in_progress
+            || self.recording.session.is_some()
+            || self.recording.unsaved_take.is_some()
+        {
             self.files.pending_action = Some(action);
             self.files.action_error = None;
         } else {
@@ -498,7 +504,11 @@ impl DawApp {
     pub(crate) fn poll_file_jobs(&mut self, ctx: &egui::Context, ui_time: f64) {
         if ctx.input(|input| input.viewport().close_requested())
             && !self.files.closing
-            && (self.is_dirty || self.gesture_in_progress || self.files.export.is_running())
+            && (self.is_dirty
+                || self.gesture_in_progress
+                || self.files.export.is_running()
+                || self.recording.session.is_some()
+                || self.recording.unsaved_take.is_some())
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             if self.files.export.is_running() {
@@ -518,18 +528,34 @@ impl DawApp {
                     self.set_status("Export cancelled", false, ui_time);
                 }
                 Ok(result) => {
+                    let failure = match &result {
+                        Ok(_) => None,
+                        Err(ExportError::MissingMedia(_)) => Some(
+                            "Export failed: audio media is unavailable (missing media)".to_owned(),
+                        ),
+                        Err(err) => Some(format!("Export failed: {err}")),
+                    };
+                    let missing_media = matches!(result, Err(ExportError::MissingMedia(_)));
                     self.files.export.state = ExportState::Finished(result);
                     if let ExportState::Finished(Ok(_)) = self.files.export.state
                         && let Some(path) = self.files.export.destination.as_ref()
                     {
                         self.files.export.overwrite = true;
                         self.set_status(format!("Exported {}", path.display()), false, ui_time);
+                    } else if let Some(message) = failure {
+                        if missing_media {
+                            // Surface the dialog (with its per-file Locate
+                            // actions) even if it was closed while rendering.
+                            self.files.export.open = true;
+                        }
+                        self.set_status(message, true, ui_time);
                     }
                 }
                 Err(TryRecvError::Disconnected) => {
                     self.files.export.state = ExportState::Finished(Err(ExportError::Io(
                         std::io::Error::other("the export worker stopped"),
                     )));
+                    self.set_status("Export failed: the export worker stopped", true, ui_time);
                 }
                 Err(TryRecvError::Empty) => {}
             }
@@ -878,7 +904,7 @@ impl DawApp {
                 LoadSampleAudio(..) => ("Load Sample Audio", "Audio files", AUDIO_EXTENSIONS, None),
             };
             let dialog = dialog.set_title(title);
-            let is_folder = matches!(request, ExportStemsFolder);
+            let is_folder = matches!(request, ExportStemsFolder | SampleBrowserFolder);
             let dialog = if is_folder {
                 dialog
             } else {
@@ -991,17 +1017,21 @@ impl DawApp {
             }
             LoadSampleAudio(track_id, role) => match daw_engine::decode_audio_file(&path) {
                 Ok(decoded) => {
-                    let blob = daw_engine::clap_host::pack_sampler_state(
-                        decoded.sample_rate,
-                        &decoded.left,
-                        &decoded.right,
-                    );
                     let before = self.project.clone();
                     let mut applied = false;
                     if let Some(cfg) =
                         crate::clap_ui::project_plugin_slot_mut(&mut self.project, track_id, role)
                     {
-                        cfg.state_blob = blob.into();
+                        // Full ODP1 blob (params preserved) with the sample in
+                        // the extra section — a bare ODS1 payload is rejected
+                        // by the framework loader and unmounts the sampler.
+                        cfg.state_blob = daw_engine::clap_host::pack_full_state(
+                            &cfg.state_blob,
+                            decoded.sample_rate,
+                            &decoded.left,
+                            &decoded.right,
+                        )
+                        .into();
                         applied = true;
                     }
                     if applied {
@@ -1039,7 +1069,9 @@ impl DawApp {
             }
             ExportStemsFolder => {
                 self.files.export.destination = Some(path);
-                self.files.export.overwrite = true;
+                // Safe default: never overwrite existing stems unless the
+                // user confirms after seeing the collision count.
+                self.files.export.overwrite = false;
                 self.files.export.state = ExportState::Idle;
             }
         }
@@ -1184,6 +1216,37 @@ impl DawApp {
                                 }
                                 if preview.len() > 6 {
                                     ui.weak(format!("… and {} more", preview.len() - 6));
+                                }
+                                // Stem overwrite guard: planned paths are
+                                // known up front, so warn about collisions
+                                // instead of silently clobbering existing files.
+                                if let Some(folder) = &export.destination {
+                                    let collisions = self
+                                        .project
+                                        .tracks
+                                        .iter()
+                                        .filter(|t| export.stem_selection.contains(&t.id))
+                                        .enumerate()
+                                        .filter(|(index, track)| {
+                                            folder
+                                                .join(format!(
+                                                    "{:02} - {}.wav",
+                                                    index + 1,
+                                                    stem_filename(&track.name)
+                                                ))
+                                                .exists()
+                                        })
+                                        .count();
+                                    if collisions > 0 {
+                                        ui.label(format!(
+                                            "{collisions} of {} stem file(s) already exist",
+                                            preview.len()
+                                        ));
+                                        ui.checkbox(
+                                            &mut export.overwrite,
+                                            "Overwrite existing stem files",
+                                        );
+                                    }
                                 }
                             }
                             row(ui, "Sample rate", &mut |ui| {
@@ -1496,6 +1559,7 @@ impl DawApp {
                     stems,
                     origin,
                     config,
+                    overwrite,
                     allow_missing_media,
                     &cancel,
                     Some((&progress_done, &progress_total)),
@@ -1671,17 +1735,14 @@ fn check_destination(
     let inputs = project_path
         .into_iter()
         .chain(project.tracks.iter().flat_map(|track| {
-            track
-                .media_clips()
-                .map(|clip| Path::new(&clip.file_path))
-                .chain(
-                    track
-                        .clap_instrument
-                        .iter()
-                        .chain(track.clap_effects.iter())
-                        .map(|plugin| Path::new(&plugin.bundle_path))
-                        .filter(|path| !daw_engine::clap_host::is_builtin_bundle(path)),
-                )
+            track.all_media_paths().map(Path::new).chain(
+                track
+                    .clap_instrument
+                    .iter()
+                    .chain(track.clap_effects.iter())
+                    .map(|plugin| Path::new(&plugin.bundle_path))
+                    .filter(|path| !daw_engine::clap_host::is_builtin_bundle(path)),
+            )
         }))
         .chain(
             project

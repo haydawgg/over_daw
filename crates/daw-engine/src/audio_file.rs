@@ -378,8 +378,8 @@ impl AudioBufferCache {
         let paths: std::collections::HashSet<&Path> = project
             .tracks
             .iter()
-            .flat_map(|t| t.media_clips())
-            .map(|clip| Path::new(&clip.file_path))
+            .flat_map(|t| t.all_media_paths())
+            .map(Path::new)
             .collect();
         self.entries
             .retain(|path, _| paths.contains(path.as_path()));

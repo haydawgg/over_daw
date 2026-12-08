@@ -27,8 +27,8 @@ const LEVEL: usize = 12;
 const PARAMS: &[ParamSpec] = &[
     ParamSpec::new(0, "Root Key", 0.0, 127.0, 60.0, Unit::Plain).stepped(),
     ParamSpec::new(1, "Tune", -100.0, 100.0, 0.0, Unit::Cents),
-    ParamSpec::new(2, "Start", 0.0, 100.0, 0.0, Unit::Percent),
-    ParamSpec::new(3, "End", 0.0, 100.0, 100.0, Unit::Percent),
+    ParamSpec::new(2, "Start", 0.0, 1.0, 0.0, Unit::Percent),
+    ParamSpec::new(3, "End", 0.0, 1.0, 1.0, Unit::Percent),
     ParamSpec::new(4, "Loop", 0.0, 1.0, 0.0, Unit::Percent).stepped(),
     ParamSpec::new(5, "One-Shot", 0.0, 1.0, 0.0, Unit::Percent).stepped(),
     ParamSpec::new(6, "Attack", 0.0, 1.0, 0.005, Unit::Seconds),
@@ -59,6 +59,65 @@ pub fn pack_sample_state(sample_rate: u32, left: &[f32], right: &[f32]) -> Vec<u
         out.extend_from_slice(&left[index].to_le_bytes());
         out.extend_from_slice(&right[index].to_le_bytes());
     }
+    out
+}
+
+/// Packs a sample into a complete framework state blob (`ODP1` params plus
+/// an `ODX1` extra section holding [`pack_sample_state`]). Parameter values
+/// are preserved from `existing_state` when it is a valid `ODP1` blob
+/// (unknown/garbage input falls back to spec defaults), so loading a sample
+/// never resets the sampler's other settings. This is the form hosts must
+/// store as the plug-in's `state_blob` — a bare `ODS1` payload is rejected
+/// by the framework loader.
+#[must_use]
+pub fn pack_full_state(
+    existing_state: &[u8],
+    sample_rate: u32,
+    left: &[f32],
+    right: &[f32],
+) -> Vec<u8> {
+    let mut existing: Vec<(u32, f64)> = Vec::new();
+    if existing_state.len() >= 8 && &existing_state[..4] == b"ODP1" {
+        let count = u32::from_le_bytes(existing_state[4..8].try_into().unwrap_or([0; 4])).min(1024)
+            as usize;
+        for index in 0..count {
+            let offset = 8 + index * 12;
+            if offset + 12 > existing_state.len() {
+                break;
+            }
+            let id = u32::from_le_bytes(
+                existing_state[offset..offset + 4]
+                    .try_into()
+                    .unwrap_or([0; 4]),
+            );
+            let value = f64::from_le_bytes(
+                existing_state[offset + 4..offset + 12]
+                    .try_into()
+                    .unwrap_or([0; 8]),
+            );
+            existing.push((id, value));
+        }
+    }
+    let mut out = Vec::new();
+    out.extend_from_slice(b"ODP1");
+    out.extend_from_slice(&(PARAMS.len() as u32).to_le_bytes());
+    for spec in PARAMS {
+        let value = existing
+            .iter()
+            .find(|(id, _)| *id == spec.id)
+            .map_or(spec.default, |(_, value)| *value);
+        let value = if value.is_finite() {
+            value.clamp(spec.min, spec.max)
+        } else {
+            spec.default
+        };
+        out.extend_from_slice(&spec.id.to_le_bytes());
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+    let sample = pack_sample_state(sample_rate, left, right);
+    out.extend_from_slice(b"ODX1");
+    out.extend_from_slice(&(sample.len() as u32).to_le_bytes());
+    out.extend_from_slice(&sample);
     out
 }
 
@@ -231,7 +290,9 @@ impl Kernel for Sampler {
             let voice = &mut self.voices[index];
             voice.active = true;
             voice.key = key;
-            voice.pos = 0.0;
+            // -1.0 = "not yet positioned": render() snaps to the Start frame
+            // (Start is a render-time param the kernel does not see here).
+            voice.pos = -1.0;
             voice.vel = velocity.clamp(0.0, 1.0);
             voice.env = 0.0;
             voice.stage = Stage::Attack;
@@ -261,10 +322,8 @@ impl Kernel for Sampler {
         }
         let root = params[ROOT_KEY].round().clamp(0.0, 127.0);
         let tune_semitones = params[TUNE] / 100.0;
-        let start_frame =
-            ((params[START].clamp(0.0, 100.0) / 100.0) * frames_total as f32) as usize;
-        let mut end_frame =
-            ((params[END].clamp(0.0, 100.0) / 100.0) * frames_total as f32) as usize;
+        let start_frame = (params[START].clamp(0.0, 1.0) * frames_total as f32) as usize;
+        let mut end_frame = (params[END].clamp(0.0, 1.0) * frames_total as f32) as usize;
         if end_frame <= start_frame {
             end_frame = (start_frame + 1).min(frames_total);
         }
@@ -334,6 +393,9 @@ impl Kernel for Sampler {
                 let semitones =
                     (f32::from(voice.key) - root) + tune_semitones + self.bend_semitones;
                 let ratio = 2.0_f64.powf(f64::from(semitones) / 12.0) * rate_ratio;
+                if voice.pos < 0.0 {
+                    voice.pos = start_frame as f64;
+                }
                 let frame_index = voice.pos.floor() as usize;
                 let frac = voice.pos - frame_index as f64;
                 let raw_l = Self::hermite(&self.pcm, frame_index, frac, 0);
@@ -386,7 +448,7 @@ mod tests {
                 sampler.note_on(key, 0.9);
             }
             sampler.pitch_bend(1.0);
-            params[END] = 25.0; // first quarter of the sample
+            params[END] = 0.25; // first quarter of the sample
             for _ in 0..24 {
                 left.fill(0.0);
                 right.fill(0.0);

@@ -32,6 +32,8 @@ pub struct Compressor {
     /// Per-sample sidechain peak levels for the current span (empty = none).
     sidechain_peak: Box<[f32]>,
     sidechain_active: bool,
+    /// Explicit host connection signal (see `Kernel::set_sidechain_connected`).
+    sidechain_connected: bool,
 }
 
 /// Static gain curve: how many dB to reduce a signal at `level_db`.
@@ -73,6 +75,7 @@ impl Kernel for Compressor {
             mix: Smoothed::new(0.02, sample_rate),
             sidechain_peak: vec![0.0; max_frames.max(1)].into_boxed_slice(),
             sidechain_active: false,
+            sidechain_connected: false,
         }
     }
 
@@ -82,16 +85,28 @@ impl Kernel for Compressor {
         self.mix.reset();
         self.sidechain_peak.fill(0.0);
         self.sidechain_active = false;
+        self.sidechain_connected = false;
+    }
+
+    fn set_sidechain_connected(&mut self, connected: bool) {
+        self.sidechain_connected = connected;
     }
 
     fn set_sidechain(&mut self, left: &[f32], right: &[f32]) {
         let n = left.len().min(right.len()).min(self.sidechain_peak.len());
-        self.sidechain_active = false;
+        if n == 0 {
+            self.sidechain_active = false;
+            return;
+        }
         for index in 0..n {
             let peak = left[index].abs().max(right[index].abs());
             self.sidechain_peak[index] = peak;
-            self.sidechain_active |= peak > 1e-6;
         }
+        self.sidechain_peak[n..].fill(0.0);
+        // Connectedness is explicit (host constant-mask), never inferred
+        // from level: a silent gap between kicks must release against the
+        // sidechain detector, not fall back to self-compression.
+        self.sidechain_active = self.sidechain_connected;
     }
 
     fn render(&mut self, params: &[f32], left: &mut [f32], right: &mut [f32]) {
