@@ -20,6 +20,7 @@ const EXPORT_CHUNK_FRAMES: usize = 512;
 pub enum WavFormat {
     #[default]
     Pcm16,
+    Pcm24,
     Float32,
 }
 
@@ -29,9 +30,56 @@ impl WavFormat {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Pcm16 => "16-bit PCM",
+            Self::Pcm24 => "24-bit PCM",
             Self::Float32 => "32-bit Float",
         }
     }
+}
+
+const fn default_dither() -> bool {
+    true
+}
+
+/// Deterministic xorshift32 TPDF dither generator, ±1 LSB (triangular).
+#[derive(Debug, Clone)]
+pub struct TpdfDither(u32);
+
+impl Default for TpdfDither {
+    fn default() -> Self {
+        Self(0x2545_F491)
+    }
+}
+
+impl TpdfDither {
+    fn next_unit(&mut self) -> f32 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 17;
+        self.0 ^= self.0 << 5;
+        (self.0 >> 8) as f32 / 16_777_216.0
+    }
+
+    /// Triangular noise in `(-1.0, 1.0)` LSBs.
+    pub fn next_lsb(&mut self) -> f32 {
+        self.next_unit() + self.next_unit() - 1.0
+    }
+}
+
+/// Quantizes to 16-bit PCM, optionally with TPDF dither before rounding.
+pub fn quantize_pcm16(clean: f32, gain: f32, dither: Option<&mut TpdfDither>) -> i16 {
+    let mut value = clean * gain * f32::from(i16::MAX);
+    if let Some(dither) = dither {
+        value += dither.next_lsb();
+    }
+    value
+        .round()
+        .clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16
+}
+
+/// Quantizes to 24-bit PCM packed in an `i32`.
+pub fn quantize_pcm24(clean: f32, gain: f32) -> i32 {
+    (clean * gain * 8_388_607.0)
+        .round()
+        .clamp(-8_388_608.0, 8_388_607.0) as i32
 }
 
 /// Song span rendered during offline WAV export.
@@ -91,6 +139,15 @@ pub struct ExportConfig {
     pub format: WavFormat,
     pub range: ExportRange,
     pub tail_secs: f32,
+    /// TPDF dither before 16-bit quantization (default on).
+    #[serde(default = "default_dither")]
+    pub dither: bool,
+    /// Normalize integrated loudness to this LUFS target (`None` = off).
+    #[serde(default)]
+    pub normalize_target_lufs: Option<f32>,
+    /// Normalize peak to this dBFS ceiling, e.g. `Some(-1.0)` (`None` = off).
+    #[serde(default)]
+    pub normalize_peak_ceiling_db: Option<f32>,
 }
 
 impl Default for ExportConfig {
@@ -100,6 +157,9 @@ impl Default for ExportConfig {
             format: WavFormat::Pcm16,
             range: ExportRange::default(),
             tail_secs: 1.5,
+            dither: true,
+            normalize_target_lufs: None,
+            normalize_peak_ceiling_db: None,
         }
     }
 }
@@ -331,6 +391,7 @@ fn render_to_wav(
 
     let (sample_format, bits_per_sample) = match config.format {
         WavFormat::Pcm16 => (hound::SampleFormat::Int, 16),
+        WavFormat::Pcm24 => (hound::SampleFormat::Int, 24),
         WavFormat::Float32 => (hound::SampleFormat::Float, 32),
     };
     let spec = hound::WavSpec {
@@ -455,65 +516,126 @@ fn render_to_wav(
         mounted_claps.push((daw_core::MASTER_BUS_ID, loaded));
     }
 
+    // Normalization renders once into memory, measures loudness/peak, then
+    // writes with the computed gain (single deterministic pass).
+    let normalize =
+        config.normalize_target_lufs.is_some() || config.normalize_peak_ceiling_db.is_some();
     let mut output = AtomicFile::create(path)?;
-    let mut writer = hound::WavWriter::new(std::io::BufWriter::new(output.file_mut()), spec)?;
-    let _ = channels.cmd_tx.push(Command::SetLoopEnabled(false));
-    let _ = channels.cmd_tx.push(Command::SetPlaying(true));
-    engine.render_interleaved_f32(&mut [], 2);
-    poll_offline_plugins(&mut engine, &mut channels, &mut mounted_claps, sample_rate)?;
-    let output_latency = engine.output_latency_frames() as u64;
-
-    // Media and plug-ins are set up: publish totals now so a progress consumer
-    // sees its first pulse after setup, not only once rendering starts.
-    if let Some(total) = options.progress_total {
-        total.store(song_frames.saturating_add(tail_frames), Ordering::Relaxed);
-    }
-    if let Some(done) = options.progress_done {
-        done.store(0, Ordering::Relaxed);
-    }
-
-    let mut buffer = vec![0.0_f32; EXPORT_CHUNK_FRAMES * 2];
+    let mut collected: Vec<f32> = Vec::new();
+    let mut dither = TpdfDither::default();
     let mut peak_amplitude = 0.0_f32;
     let mut frames_written = 0_u64;
     let mut frames_rendered = 0_u64;
+    {
+        let mut writer = if normalize {
+            None
+        } else {
+            Some(hound::WavWriter::new(
+                std::io::BufWriter::new(output.file_mut()),
+                spec,
+            )?)
+        };
+        let _ = channels.cmd_tx.push(Command::SetLoopEnabled(false));
+        let _ = channels.cmd_tx.push(Command::SetPlaying(true));
+        engine.render_interleaved_f32(&mut [], 2);
+        poll_offline_plugins(&mut engine, &mut channels, &mut mounted_claps, sample_rate)?;
+        let output_latency = engine.output_latency_frames() as u64;
 
-    // Render from the song start to preserve DSP history, and discard the early output.
-    let mut skip_frames = start_sample.saturating_add(output_latency);
-    for (playing, frames) in [(true, end_sample), (false, tail_frames + output_latency)] {
-        if frames == 0 {
-            continue;
+        // Media and plug-ins are set up: publish totals now so a progress consumer
+        // sees its first pulse after setup, not only once rendering starts.
+        if let Some(total) = options.progress_total {
+            total.store(song_frames.saturating_add(tail_frames), Ordering::Relaxed);
         }
-        if !playing {
-            let _ = channels.cmd_tx.push(Command::SetPlaying(false));
+        if let Some(done) = options.progress_done {
+            done.store(0, Ordering::Relaxed);
         }
-        render_frames_to_wav(
-            |buffer| {
-                engine.render_interleaved_f32(buffer, 2);
-                poll_offline_plugins(&mut engine, &mut channels, &mut mounted_claps, sample_rate)?;
-                if engine.output_latency_frames() as u64 != output_latency {
-                    return Err(ExportError::LatencyChanged);
+
+        let mut buffer = vec![0.0_f32; EXPORT_CHUNK_FRAMES * 2];
+
+        // Render from the song start to preserve DSP history, and discard the early output.
+        let mut skip_frames = start_sample.saturating_add(output_latency);
+        for (playing, frames) in [(true, end_sample), (false, tail_frames + output_latency)] {
+            if frames == 0 {
+                continue;
+            }
+            if !playing {
+                let _ = channels.cmd_tx.push(Command::SetPlaying(false));
+            }
+            render_frames_to_wav(
+                |buffer| {
+                    engine.render_interleaved_f32(buffer, 2);
+                    poll_offline_plugins(
+                        &mut engine,
+                        &mut channels,
+                        &mut mounted_claps,
+                        sample_rate,
+                    )?;
+                    if engine.output_latency_frames() as u64 != output_latency {
+                        return Err(ExportError::LatencyChanged);
+                    }
+                    Ok(())
+                },
+                writer.as_mut(),
+                if normalize {
+                    Some(&mut collected)
+                } else {
+                    None
+                },
+                &mut buffer,
+                frames,
+                config.format,
+                1.0,
+                config.dither,
+                &mut dither,
+                preserve_headroom,
+                &mut peak_amplitude,
+                &mut frames_written,
+                &mut frames_rendered,
+                &mut skip_frames,
+                options.progress_done,
+                options.progress_rendered,
+            )?;
+        }
+        if let Some(w) = writer.take() {
+            w.finalize()?;
+        }
+    }
+
+    if normalize {
+        let gain = normalization_gain(&collected, sample_rate, config);
+        let mut peak = 0.0_f32;
+        let mut w = hound::WavWriter::new(std::io::BufWriter::new(output.file_mut()), spec)?;
+        for &clean in &collected {
+            let gained = clean * gain;
+            peak = peak.max(gained.abs());
+            match config.format {
+                WavFormat::Pcm16 => {
+                    w.write_sample(quantize_pcm16(
+                        clean,
+                        gain,
+                        if config.dither {
+                            Some(&mut dither)
+                        } else {
+                            None
+                        },
+                    ))?;
                 }
-                Ok(())
-            },
-            &mut writer,
-            &mut buffer,
-            frames,
-            config.format,
-            preserve_headroom,
-            &mut peak_amplitude,
-            &mut frames_written,
-            &mut frames_rendered,
-            &mut skip_frames,
-            options.progress_done,
-            options.progress_rendered,
-        )?;
+                WavFormat::Pcm24 => {
+                    w.write_sample(quantize_pcm24(clean, gain))?;
+                }
+                WavFormat::Float32 => {
+                    w.write_sample(gained)?;
+                }
+            }
+        }
+        peak_amplitude = peak;
+        w.finalize()?;
     }
 
     while channels.garbage_rx.pop().is_ok() {}
     drop(engine);
     while channels.clap_garbage_rx.pop().is_ok() {}
     drop(mounted_claps);
-    writer.finalize()?;
     validate_destination(source_project, path, options.project_path)?;
     output.commit(options.overwrite)?;
 
@@ -619,13 +741,51 @@ fn validate_destination(
     })
 }
 
+/// Linear gain for LUFS/peak normalization of a collected interleaved render.
+fn normalization_gain(collected: &[f32], sample_rate: u32, config: ExportConfig) -> f32 {
+    let peak = collected
+        .iter()
+        .fold(0.0_f32, |acc, &sample| acc.max(sample.abs()));
+    let mut gain = 1.0_f32;
+    if let Some(target) = config.normalize_target_lufs {
+        let mut meter = crate::loudness::LoudnessMeter::new(sample_rate);
+        for pair in collected.as_chunks::<2>().0 {
+            meter.push_frame(pair[0], pair[1]);
+        }
+        let integrated = meter.integrated_lufs();
+        if integrated.is_finite() {
+            let gain_db = (f64::from(target) - f64::from(integrated)).clamp(-24.0, 24.0);
+            gain = 10f32.powf((gain_db / 20.0) as f32);
+        }
+        // Cap so the normalized peak never exceeds -0.3 dBFS.
+        let ceiling = 10f32.powf(-0.3 / 20.0);
+        if peak > 0.0 {
+            gain = gain.min(ceiling / peak);
+        }
+    }
+    if let Some(ceiling_db) = config.normalize_peak_ceiling_db
+        && peak > 0.0
+    {
+        gain = 10f32.powf(ceiling_db / 20.0) / peak;
+    }
+    if gain.is_finite() && gain > 0.0 {
+        gain
+    } else {
+        1.0
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_frames_to_wav(
     mut render: impl FnMut(&mut [f32]) -> Result<(), ExportError>,
-    writer: &mut hound::WavWriter<impl std::io::Write + std::io::Seek>,
+    mut writer: Option<&mut hound::WavWriter<impl std::io::Write + std::io::Seek>>,
+    mut collect: Option<&mut Vec<f32>>,
     buffer: &mut [f32],
     total_frames: u64,
     format: WavFormat,
+    gain: f32,
+    dither_enabled: bool,
+    dither: &mut TpdfDither,
     preserve_headroom: bool,
     peak_amplitude: &mut f32,
     frames_written: &mut u64,
@@ -652,14 +812,28 @@ fn render_frames_to_wav(
             } else {
                 0.0
             };
-            *peak_amplitude = peak_amplitude.max(clean.abs());
+            *peak_amplitude = peak_amplitude.max((clean * gain).abs());
+            if let Some(collected) = collect.as_mut() {
+                (**collected).push(clean);
+                continue;
+            }
+            let Some(writer) = writer.as_mut() else {
+                continue;
+            };
+            let writer = &mut **writer;
             match format {
                 WavFormat::Pcm16 => {
-                    let quantized = (clean * f32::from(i16::MAX)).round() as i16;
-                    writer.write_sample(quantized)?;
+                    writer.write_sample(quantize_pcm16(
+                        clean,
+                        gain,
+                        if dither_enabled { Some(dither) } else { None },
+                    ))?;
+                }
+                WavFormat::Pcm24 => {
+                    writer.write_sample(quantize_pcm24(clean, gain))?;
                 }
                 WavFormat::Float32 => {
-                    writer.write_sample(clean)?;
+                    writer.write_sample(clean * gain)?;
                 }
             }
         }
@@ -797,6 +971,9 @@ mod tests {
             format: WavFormat::Float32,
             range: ExportRange::FullSong,
             tail_secs: 0.25,
+            dither: true,
+            normalize_target_lufs: None,
+            normalize_peak_ceiling_db: None,
         };
         let selected = export_tracks_to_wav(
             &project,
@@ -859,6 +1036,9 @@ mod tests {
             sample_rate: 8_000,
             range: ExportRange::FullSong,
             tail_secs: 0.0,
+            dither: true,
+            normalize_target_lufs: None,
+            normalize_peak_ceiling_db: None,
             ..ExportConfig::default()
         };
 
@@ -913,6 +1093,9 @@ mod tests {
             sample_rate: 8_000,
             format: WavFormat::Float32,
             tail_secs: 0.0,
+            dither: true,
+            normalize_target_lufs: None,
+            normalize_peak_ceiling_db: None,
             range: ExportRange::FullSong,
         };
         export_project_to_wav(&project, &full, configuration).unwrap();
@@ -956,6 +1139,9 @@ mod tests {
         let config = ExportConfig {
             sample_rate: 8_000,
             tail_secs: 0.0,
+            dither: true,
+            normalize_target_lufs: None,
+            normalize_peak_ceiling_db: None,
             ..Default::default()
         };
 
@@ -999,6 +1185,9 @@ mod tests {
         let config = ExportConfig {
             sample_rate: 8_000,
             tail_secs: 0.5,
+            dither: true,
+            normalize_target_lufs: None,
+            normalize_peak_ceiling_db: None,
             ..Default::default()
         };
         let summary = export_project_to_wav(&project, &destination, config).unwrap();
@@ -1041,6 +1230,9 @@ mod tests {
             let config = ExportConfig {
                 sample_rate: 8_000,
                 tail_secs: 0.0,
+                dither: true,
+                normalize_target_lufs: None,
+                normalize_peak_ceiling_db: None,
                 ..Default::default()
             };
             let summary = export_project_to_wav(&project, &destination, config).unwrap();
@@ -1069,6 +1261,9 @@ mod tests {
             format: WavFormat::Pcm16,
             range: ExportRange::LoopRegion,
             tail_secs: 0.25,
+            dither: true,
+            normalize_target_lufs: None,
+            normalize_peak_ceiling_db: None,
         };
         let pcm_summary =
             export_project_to_wav(&project, &pcm_path, pcm_cfg).expect("PCM16 export failed");
@@ -1096,6 +1291,9 @@ mod tests {
             format: WavFormat::Float32,
             range: ExportRange::FullSong,
             tail_secs: 0.5,
+            dither: true,
+            normalize_target_lufs: None,
+            normalize_peak_ceiling_db: None,
         };
         let f32_summary =
             export_project_to_wav(&project, &f32_path, f32_cfg).expect("Float32 export failed");
@@ -1156,6 +1354,9 @@ mod tests {
             format: WavFormat::Float32,
             range: ExportRange::FullSong,
             tail_secs: 0.1,
+            dither: true,
+            normalize_target_lufs: None,
+            normalize_peak_ceiling_db: None,
         };
         let summary = export_project_to_wav(&project, &export_path, cfg).unwrap();
         // 1,920 ticks (2 beats @ 120 BPM) = 1.0 s (48,000) + 0.1 s tail (4,800) = 52,800 frames.
@@ -1193,6 +1394,9 @@ mod tests {
             &export_path,
             ExportConfig {
                 tail_secs: 0.25,
+                dither: true,
+                normalize_target_lufs: None,
+                normalize_peak_ceiling_db: None,
                 ..cfg
             },
         )
@@ -1215,6 +1419,9 @@ mod tests {
         let config = ExportConfig {
             sample_rate: 48_000,
             tail_secs: 0.0,
+            dither: true,
+            normalize_target_lufs: None,
+            normalize_peak_ceiling_db: None,
             ..ExportConfig::default()
         };
         let path = temp_wav_path("master_limiter");
@@ -1267,6 +1474,9 @@ mod tests {
         let config = ExportConfig {
             sample_rate: 48_000,
             tail_secs: 0.0,
+            dither: true,
+            normalize_target_lufs: None,
+            normalize_peak_ceiling_db: None,
             ..ExportConfig::default()
         };
         let mut decoded = Vec::new();
@@ -1293,5 +1503,75 @@ mod tests {
             let _ = std::fs::remove_file(&path);
         }
         assert_ne!(decoded[0], decoded[1], "stems carry independent content");
+    }
+
+    #[test]
+    fn pcm24_export_has_valid_header_and_samples() {
+        let mut project = Project::demo_4bar();
+        project.transport.loop_region =
+            daw_core::LoopRegion::bars(0, 1, TimeSignature::FOUR_FOUR, true);
+        let path = temp_wav_path("pcm24");
+        let cfg = ExportConfig {
+            format: WavFormat::Pcm24,
+            range: ExportRange::LoopRegion,
+            tail_secs: 0.0,
+            ..ExportConfig::default()
+        };
+        let summary = export_project_to_wav(&project, &path, cfg).unwrap();
+        assert!(summary.peak_amplitude > 0.05);
+        let mut reader = hound::WavReader::open(&path).unwrap();
+        let spec = reader.spec();
+        assert_eq!(spec.bits_per_sample, 24);
+        assert_eq!(spec.sample_format, hound::SampleFormat::Int);
+        let samples: Vec<i32> = reader.samples::<i32>().map(|s| s.unwrap()).collect();
+        assert_eq!(samples.len() as u64, summary.frames_written * 2);
+        assert!(samples.iter().any(|&s| s.abs() > 100_000));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn tpdf_dither_lifts_silence_above_the_quantization_floor() {
+        // Undithered silence stays exactly zero.
+        assert!(
+            (0..1_000).all(|_| quantize_pcm16(0.0, 1.0, None) == 0),
+            "undithered silence must stay at zero"
+        );
+        // TPDF-dithered silence produces ±1 LSB noise.
+        let mut dither = TpdfDither::default();
+        let noisy = (0..10_000)
+            .filter(|_| quantize_pcm16(0.0, 1.0, Some(&mut dither)) != 0)
+            .count();
+        assert!(noisy > 500, "expected dither noise, got {noisy}/10000");
+        // 24-bit quantization scales cleanly.
+        assert_eq!(quantize_pcm24(0.5, 1.0), 4_194_304);
+        assert_eq!(quantize_pcm24(-1.0, 1.0), -8_388_607);
+    }
+
+    #[test]
+    fn lufs_normalization_lands_within_half_lu_of_target() {
+        let mut project = Project::demo_4bar();
+        project.transport.loop_region =
+            daw_core::LoopRegion::bars(0, 2, TimeSignature::FOUR_FOUR, true);
+        let path = temp_wav_path("lufs14");
+        let cfg = ExportConfig {
+            format: WavFormat::Float32,
+            range: ExportRange::LoopRegion,
+            tail_secs: 0.0,
+            normalize_target_lufs: Some(-14.0),
+            ..ExportConfig::default()
+        };
+        let summary = export_project_to_wav(&project, &path, cfg).unwrap();
+        assert!(summary.peak_amplitude <= 10.0_f32.powf(-0.3 / 20.0) + 1e-4);
+        let audio = crate::decode_audio_file(&path).unwrap();
+        let mut meter = crate::loudness::LoudnessMeter::new(audio.sample_rate);
+        for (l, r) in audio.left.iter().zip(&audio.right) {
+            meter.push_frame(*l, *r);
+        }
+        let integrated = meter.integrated_lufs();
+        assert!(
+            (integrated + 14.0).abs() <= 0.5,
+            "normalized loudness {integrated} LUFS, want -14 ±0.5"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 }

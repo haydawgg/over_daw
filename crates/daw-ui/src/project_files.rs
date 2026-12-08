@@ -1293,10 +1293,55 @@ impl DawApp {
                                     &mut export.config.format,
                                     &[
                                         (WavFormat::Pcm16, WavFormat::Pcm16.label()),
+                                        (WavFormat::Pcm24, WavFormat::Pcm24.label()),
                                         (WavFormat::Float32, WavFormat::Float32.label()),
                                     ],
                                     crate::theme::Size::Small,
                                 )
+                            });
+                            row(ui, "Dither", &mut |ui| {
+                                ui.add_enabled(
+                                    export.config.format == WavFormat::Pcm16,
+                                    crate::theme::Switch::new(&mut export.config.dither)
+                                        .text("TPDF dither"),
+                                )
+                                .on_disabled_hover_text("Dither applies to 16-bit PCM exports")
+                                .changed()
+                            });
+                            row(ui, "Loudness", &mut |ui| {
+                                // LUFS targets set normalize_target_lufs; the
+                                // -1 dB Peak option sets the peak ceiling field.
+                                let mut choice: Option<f32> = export
+                                    .config
+                                    .normalize_target_lufs
+                                    .or(export.config.normalize_peak_ceiling_db);
+                                let changed = crate::theme::segmented(
+                                    ui,
+                                    "export_loudness",
+                                    &mut choice,
+                                    &[
+                                        (None, "Off"),
+                                        (Some(-14.0), "-14 LUFS"),
+                                        (Some(-16.0), "-16 LUFS"),
+                                        (Some(-1.0), "-1 dB Peak"),
+                                    ],
+                                    crate::theme::Size::Small,
+                                );
+                                match choice {
+                                    None => {
+                                        export.config.normalize_target_lufs = None;
+                                        export.config.normalize_peak_ceiling_db = None;
+                                    }
+                                    Some(-1.0) => {
+                                        export.config.normalize_target_lufs = None;
+                                        export.config.normalize_peak_ceiling_db = Some(-1.0);
+                                    }
+                                    Some(lufs) => {
+                                        export.config.normalize_target_lufs = Some(lufs);
+                                        export.config.normalize_peak_ceiling_db = None;
+                                    }
+                                }
+                                changed
                             });
                             row(ui, "Range", &mut |ui| {
                                 crate::theme::segmented(

@@ -387,6 +387,15 @@ pub enum Command {
         track_id: u64,
         filter: FilterParams,
     },
+    /// Set a track's pre-fader utility: input trim (dB), phase invert, stereo width.
+    SetTrackUtility {
+        track_id: u64,
+        trim_db: f32,
+        phase_invert: bool,
+        stereo_width: f32,
+    },
+    /// Enable or disable the master mono compatibility check.
+    SetMasterMono(bool),
     /// Swap a newly compiled sequence into the engine; the old one is returned via [`Garbage`].
     SwapSequence(Box<SequenceData>),
     SwapPreparedSequence(PreparedSequence),

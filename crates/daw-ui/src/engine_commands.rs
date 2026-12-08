@@ -52,6 +52,7 @@ fn coalesces(previous: &Command, next: &Command) -> bool {
         | (SetMasterVolume(_), SetMasterVolume(_))
         | (SetMasterDelay(_), SetMasterDelay(_))
         | (SetMasterReverb(_), SetMasterReverb(_))
+        | (SetMasterMono(_), SetMasterMono(_))
         | (SetMetronome { .. }, SetMetronome { .. })
         | (SwapPreparedSequence(_), SwapPreparedSequence(_))
         | (SwapPreparedAudioClips(_), SwapPreparedAudioClips(_)) => true,
@@ -60,6 +61,7 @@ fn coalesces(previous: &Command, next: &Command) -> bool {
         | (SetTrackGain { track_id: a, .. }, SetTrackGain { track_id: b, .. })
         | (SetTrackAdsr { track_id: a, .. }, SetTrackAdsr { track_id: b, .. })
         | (SetTrackFilter { track_id: a, .. }, SetTrackFilter { track_id: b, .. })
+        | (SetTrackUtility { track_id: a, .. }, SetTrackUtility { track_id: b, .. })
         | (SetTrackRouting { track_id: a, .. }, SetTrackRouting { track_id: b, .. }) => a == b,
         _ => false,
     }

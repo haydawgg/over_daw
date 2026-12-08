@@ -985,6 +985,20 @@ impl DawApp {
         for cmd in routing_cmds {
             self.send_command(cmd);
         }
+        let utility_cmds: Vec<Command> = self
+            .project
+            .tracks
+            .iter()
+            .map(|t| Command::SetTrackUtility {
+                track_id: t.id,
+                trim_db: t.input_trim_db,
+                phase_invert: t.phase_invert,
+                stereo_width: t.stereo_width,
+            })
+            .collect();
+        for cmd in utility_cmds {
+            self.send_command(cmd);
+        }
 
         self.sync_tempo_to_engine();
         self.send_command(Command::SetTimeSignature(
@@ -998,6 +1012,7 @@ impl DawApp {
             end_tick: self.project.transport.loop_region.end_tick,
         });
         self.send_command(Command::SetMasterVolume(self.project.master_volume));
+        self.send_command(Command::SetMasterMono(self.project.master_mono));
         self.send_command(Command::SetMasterDelay(self.project.master_delay));
         self.send_command(Command::SetMasterReverb(self.project.master_reverb));
         self.sync_sequence_to_engine();
@@ -2691,6 +2706,14 @@ pub(crate) fn track_accent_color(track: &daw_core::Track) -> egui::Color32 {
     TRACK_PALETTE[usize::from(track.color.unwrap_or(0)) % TRACK_PALETTE.len()].0
 }
 
+/// Per-clip accent: the clip's own color override, else its track's.
+pub(crate) fn clip_accent_color(track: &daw_core::Track, clip_color: Option<u8>) -> egui::Color32 {
+    clip_color.map_or_else(
+        || track_accent_color(track),
+        |slot| TRACK_PALETTE[usize::from(slot) % TRACK_PALETTE.len()].0,
+    )
+}
+
 /// A row of track-colour swatches; returns the palette index that was clicked.
 pub(crate) fn color_swatches(ui: &mut egui::Ui, current: Option<u8>) -> Option<u8> {
     let mut picked = None;
@@ -2938,6 +2961,7 @@ fn projects_differ_ignoring_runtime(a: &Project, b: &Project) -> bool {
         master_reverb,
         master_effects,
         markers,
+        master_mono,
     } = a;
     let daw_core::TransportState {
         playing: _,
@@ -2953,6 +2977,7 @@ fn projects_differ_ignoring_runtime(a: &Project, b: &Project) -> bool {
         || *master_delay != b.master_delay
         || *master_reverb != b.master_reverb
         || *master_effects != b.master_effects
+        || *master_mono != b.master_mono
         || *markers != b.markers
         || *bpm != b.transport.bpm
         || *tempo_points != b.tempo_points

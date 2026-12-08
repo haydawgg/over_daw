@@ -42,7 +42,7 @@ use crate::sequencer::AudioRenderContext;
 const CLAP_EVENT_CAPACITY: usize = 256;
 const MAX_PLUGIN_CHANNELS: usize = 8;
 const MAX_SCAN_DEPTH: usize = 8;
-pub(crate) const MAX_PLUGIN_LATENCY: usize = 65_536;
+pub(crate) const MAX_PLUGIN_LATENCY: usize = 32_768;
 
 static NEXT_CLAP_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -2913,8 +2913,10 @@ pub(crate) mod tests {
     static LATENCY_ENTRY: EntryDescriptor =
         clack_entry!(SinglePluginEntry<TestGainEffectPlugin<37>>);
 
+    // 10_000 frames per plug-in: under the per-plug-in cap (32_768) but a
+    // full chain of them exceeds MAX_CHAIN_LATENCY and must clamp.
     static LONG_LATENCY_ENTRY: EntryDescriptor =
-        clack_entry!(SinglePluginEntry<TestGainEffectPlugin<60_000>>);
+        clack_entry!(SinglePluginEntry<TestGainEffectPlugin<10_000>>);
 
     pub(crate) fn load_long_latency_entry() -> PluginEntry {
         unsafe { PluginEntry::load_from_raw(&LONG_LATENCY_ENTRY, c"/virtual/long-latency.clap") }

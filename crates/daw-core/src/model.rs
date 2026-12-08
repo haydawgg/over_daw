@@ -12,14 +12,13 @@ use crate::tempo::{TempoMap, TempoPoint, normalize_tempo_points};
 use crate::time::{DEFAULT_BPM, LoopRegion, PPQ, TimeSignature, clamp_bpm};
 
 /// Maximum number of pre-allocated instrument tracks supported by the audio mixer.
-pub const MAX_TRACKS: usize = 16;
+pub const MAX_TRACKS: usize = 64;
 /// Insert-effect slots in each track's CLAP chain.
-pub const MAX_TRACK_EFFECTS: usize = 4;
+pub const MAX_TRACK_EFFECTS: usize = 8;
 /// Return (send effect) tracks a project may have.
+pub const MAX_RETURNS: usize = 8;
 /// Most plug-in parameter automation lanes per track.
-pub const MAX_PARAM_LANES: usize = 8;
-
-pub const MAX_RETURNS: usize = 4;
+pub const MAX_PARAM_LANES: usize = 16;
 /// Pseudo track id for the master bus plug-in rack (never a real track).
 pub const MASTER_BUS_ID: u64 = u64::MAX;
 
@@ -350,6 +349,12 @@ pub struct Clip {
     pub takes: Vec<MidiTake>,
     #[serde(default)]
     pub active_take: usize,
+    /// Muted clips stay on the timeline but produce no playback.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub muted: bool,
+    /// Per-clip color override (palette slot); `None` inherits the track color.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<u8>,
 }
 
 impl Clip {
@@ -540,6 +545,12 @@ pub struct AudioClip {
     pub takes: Vec<AudioTake>,
     #[serde(default)]
     pub active_take: usize,
+    /// Muted clips stay on the timeline but produce no playback.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub muted: bool,
+    /// Per-clip color override (palette slot); `None` inherits the track color.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<u8>,
 }
 
 impl AudioClip {
@@ -677,7 +688,7 @@ impl TrackKind {
 }
 
 /// Maximum number of group (submix) buses.
-pub const MAX_GROUPS: usize = 4;
+pub const MAX_GROUPS: usize = 8;
 
 /// A send from one track to a return track.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -742,6 +753,19 @@ pub struct Track {
     /// Plug-in parameter automation lanes (at most [`MAX_PARAM_LANES`]).
     #[serde(default)]
     pub param_automation: Vec<ParamLane>,
+    /// Pre-fader input trim in dB (`-24.0..=24.0`, default unity).
+    #[serde(default)]
+    pub input_trim_db: f32,
+    /// Invert polarity (multiply both channels by -1), pre-fader.
+    #[serde(default)]
+    pub phase_invert: bool,
+    /// Stereo width via M/S scaling (`0.0` = mono, `1.0` = natural, `2.0` = wide).
+    #[serde(default = "default_stereo_width")]
+    pub stereo_width: f32,
+}
+
+const fn default_stereo_width() -> f32 {
+    1.0
 }
 
 impl Track {
@@ -772,6 +796,9 @@ impl Track {
             volume_automation: AutomationLane::default(),
             pan_automation: AutomationLane::default(),
             param_automation: Vec::new(),
+            input_trim_db: 0.0,
+            phase_invert: false,
+            stereo_width: 1.0,
         }
     }
 
@@ -1183,6 +1210,9 @@ pub struct Project {
     /// Named positions on the timeline, kept sorted by tick.
     #[serde(default)]
     pub markers: Vec<Marker>,
+    /// Master mono compatibility check: collapse the master bus to mono.
+    #[serde(default)]
+    pub master_mono: bool,
 }
 
 /// A named position on the timeline.
@@ -1350,6 +1380,9 @@ impl Project {
                 volume_automation: AutomationLane::default(),
                 pan_automation: AutomationLane::default(),
                 param_automation: Vec::new(),
+                input_trim_db: 0.0,
+                phase_invert: false,
+                stereo_width: 1.0,
             }));
         }
         // Older projects have no stored colors: hand out palette slots in track order.
@@ -1449,6 +1482,16 @@ impl Project {
             } else {
                 0.0
             };
+            track.input_trim_db = if track.input_trim_db.is_finite() {
+                track.input_trim_db.clamp(-24.0, 24.0)
+            } else {
+                0.0
+            };
+            track.stereo_width = if track.stereo_width.is_finite() {
+                track.stereo_width.clamp(0.0, 2.0)
+            } else {
+                1.0
+            };
             track.patch.adsr = track.patch.adsr.sanitized();
             track.patch.gain = if track.patch.gain.is_finite() {
                 track.patch.gain.clamp(0.0, 1.0)
@@ -1459,6 +1502,9 @@ impl Project {
             for clip in &mut track.clips {
                 repair_unique_id(&mut clip.id, &mut seen_ids, &mut next_fresh);
                 clip.length_ticks = clip.length_ticks.max(1);
+                if clip.color.is_some_and(|c| c >= TRACK_COLOR_COUNT) {
+                    clip.color = None;
+                }
                 clip.loop_length_ticks = clip.loop_length_ticks.filter(|&cycle| cycle > 0);
                 let mut repaired = std::collections::HashMap::new();
                 for note in &mut clip.notes {
@@ -1519,6 +1565,9 @@ impl Project {
             for audio_clip in track.audio_clips.iter_mut().chain(&mut track.frozen) {
                 repair_unique_id(&mut audio_clip.id, &mut seen_ids, &mut next_fresh);
                 audio_clip.length_ticks = audio_clip.length_ticks.max(1);
+                if audio_clip.color.is_some_and(|c| c >= TRACK_COLOR_COUNT) {
+                    audio_clip.color = None;
+                }
                 audio_clip.loop_length_ticks =
                     audio_clip.loop_length_ticks.filter(|&cycle| cycle > 0);
                 audio_clip.duration_secs = audio_clip
@@ -1817,6 +1866,8 @@ impl Project {
             loop_length_ticks: None,
             takes: Vec::new(),
             active_take: 0,
+            muted: false,
+            color: None,
         };
 
         let track = Track {
@@ -1843,6 +1894,9 @@ impl Project {
             volume_automation: AutomationLane::default(),
             pan_automation: AutomationLane::default(),
             param_automation: Vec::new(),
+            input_trim_db: 0.0,
+            phase_invert: false,
+            stereo_width: 1.0,
         };
 
         Self {
@@ -1862,6 +1916,7 @@ impl Project {
             master_reverb: MasterReverbParams::default(),
             master_effects: Vec::new(),
             markers: Vec::new(),
+            master_mono: false,
         }
     }
 
@@ -1925,6 +1980,9 @@ impl Project {
             volume_automation: AutomationLane::default(),
             pan_automation: AutomationLane::default(),
             param_automation: Vec::new(),
+            input_trim_db: 0.0,
+            phase_invert: false,
+            stereo_width: 1.0,
         }));
         Some(id)
     }
@@ -2425,6 +2483,8 @@ impl Project {
             loop_length_ticks: None,
             takes: Vec::new(),
             active_take: 0,
+            muted: false,
+            color: None,
         });
         Some(clip_id)
     }
@@ -2514,6 +2574,8 @@ impl Project {
             loop_length_ticks: None,
             takes: Vec::new(),
             active_take: 0,
+            muted: false,
+            color: None,
         });
         Some(clip_id)
     }
@@ -3598,7 +3660,7 @@ impl Project {
 
         for track in self.tracks.iter().filter(|t| !t.is_frozen()) {
             for clip in &track.clips {
-                if clip.length_ticks == 0 {
+                if clip.length_ticks == 0 || clip.muted {
                     continue;
                 }
                 let clip_end = clip.start_tick.saturating_add(clip.length_ticks);
@@ -3809,6 +3871,8 @@ mod tests {
             loop_length_ticks: None,
             takes: Vec::new(),
             active_take: 0,
+            muted: false,
+            color: None,
         }
     }
 
@@ -4747,7 +4811,7 @@ mod tests {
 
         // Sanitizing keeps at most MAX_TRACK_EFFECTS valid master inserts.
         let mut project = Project::demo_4bar();
-        project.master_effects = (0..6)
+        project.master_effects = (0..MAX_TRACK_EFFECTS + 2)
             .map(|i| ClapPluginConfig {
                 bundle_path: format!("fx{i}.clap"),
                 plugin_id: format!("test.fx{i}"),
@@ -5031,6 +5095,47 @@ mod tests {
     }
 
     #[test]
+    fn muted_clips_compile_to_silence_and_legacy_json_defaults_new_fields() {
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        assert!(
+            !project.compile_sequence().events.is_empty(),
+            "demo project should compile events before muting"
+        );
+        for clip in &mut project.track_mut(track).unwrap().clips {
+            clip.muted = true;
+        }
+        assert!(
+            project.compile_sequence().events.is_empty(),
+            "muted MIDI clips must produce zero compiled events"
+        );
+
+        // Legacy JSON without muted/input_trim_db/phase_invert/stereo_width/
+        // master_mono (and without clip color) deserializes with defaults.
+        let mut value: serde_json::Value =
+            serde_json::from_str(&Project::demo_4bar().to_json_pretty().unwrap()).unwrap();
+        let obj = value.as_object_mut().unwrap();
+        obj.remove("master_mono");
+        for track in obj["tracks"].as_array_mut().unwrap() {
+            for field in ["input_trim_db", "phase_invert", "stereo_width"] {
+                track.as_object_mut().unwrap().remove(field);
+            }
+            for clip in track["clips"].as_array_mut().unwrap() {
+                let c = clip.as_object_mut().unwrap();
+                c.remove("muted");
+                c.remove("color");
+            }
+        }
+        let loaded = Project::from_json(&value.to_string()).unwrap();
+        assert!(!loaded.master_mono);
+        let track = &loaded.tracks[0];
+        assert_eq!(track.input_trim_db, 0.0);
+        assert!(!track.phase_invert);
+        assert_eq!(track.stereo_width, 1.0);
+        assert!(track.clips.iter().all(|c| !c.muted && c.color.is_none()));
+    }
+
+    #[test]
     fn compile_sequence_enforces_clip_bounds_and_tags_ids() {
         let clip_ok = Clip {
             trimmed_notes: Vec::new(),
@@ -5084,6 +5189,8 @@ mod tests {
             loop_length_ticks: None,
             takes: Vec::new(),
             active_take: 0,
+            muted: false,
+            color: None,
         };
         let clip_empty = Clip {
             trimmed_notes: Vec::new(),
@@ -5104,6 +5211,8 @@ mod tests {
             loop_length_ticks: None,
             takes: Vec::new(),
             active_take: 0,
+            muted: false,
+            color: None,
         };
 
         let mut project = Project::demo_4bar();
@@ -5131,6 +5240,9 @@ mod tests {
             volume_automation: AutomationLane::default(),
             pan_automation: AutomationLane::default(),
             param_automation: Vec::new(),
+            input_trim_db: 0.0,
+            phase_invert: false,
+            stereo_width: 1.0,
         })];
 
         let seq = project.compile_sequence();

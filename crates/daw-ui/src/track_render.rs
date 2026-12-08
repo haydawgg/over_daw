@@ -221,6 +221,8 @@ impl DawApp {
                     loop_length_ticks: None,
                     takes: Vec::new(),
                     active_take: 0,
+                    muted: false,
+                    color: None,
                 });
                 self.timeline.selection.retain(|&(id, _)| id != track_id);
                 if self.selected_track_id == Some(track_id) {
