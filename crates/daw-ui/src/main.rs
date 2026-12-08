@@ -9,6 +9,7 @@
 mod app_settings;
 mod audio_clip_editor;
 mod audio_settings;
+mod auto_write;
 mod capture;
 mod clap_sync;
 mod clap_ui;
@@ -212,6 +213,12 @@ struct DawApp {
     timeline: TimelineView,
     piano_roll: PianoRollView,
     audio_editor: audio_clip_editor::AudioClipEditor,
+    /// In-progress Touch/Latch live automation write, if any.
+    auto_session: Option<auto_write::AutoWriteSession>,
+    /// UI time of the last throttled sequence sync from live writing.
+    auto_last_sync: f64,
+    /// Live-write request queued by a slider drag (applied by the app shell).
+    auto_write_request: Option<(u64, auto_write::AutoLaneKind, f32)>,
     mixer: MixerView,
     files: FileWorkflow,
     media_loader: MediaLoader,
@@ -317,6 +324,9 @@ impl DawApp {
             timeline: TimelineView::default(),
             piano_roll: PianoRollView::default(),
             audio_editor: audio_clip_editor::AudioClipEditor::default(),
+            auto_session: None,
+            auto_last_sync: 0.0,
+            auto_write_request: None,
             mixer: MixerView::default(),
             files: FileWorkflow::default(),
             media_loader: MediaLoader::new(),
@@ -433,8 +443,8 @@ impl DawApp {
                         lane,
                     });
                     self.timeline
-                        .automation_view
-                        .insert(track.id, timeline::AutoParam::Plugin(0));
+                        .automation_lanes
+                        .insert(track.id, vec![timeline::AutoParam::Plugin(0)]);
                 }
                 self.sync_project_to_engine(false, None);
                 if let Some(&(track, clip)) = picked.first() {
@@ -1420,6 +1430,7 @@ impl eframe::App for DawApp {
         }
         self.poll_clap_scan(ctx, ui_time);
         self.poll_recording(ctx, ui_time);
+        self.poll_auto_write(ui_time);
 
         if self.midi.poll_activity(ui_time) {
             self.set_status("MIDI input overflowed; some notes were lost", true, ui_time);
@@ -2052,6 +2063,9 @@ impl eframe::App for DawApp {
             &mut frame_gesture_active,
             &mut frame_discrete_edited,
         );
+        if let Some((tid, kind, value)) = self.auto_write_request.take() {
+            self.note_auto_write(tid, kind, value, ui_time);
+        }
 
         // 3. Bottom Panel (collapsible, collapsed by default): Live Interactive Piano Keyboard.
         let mut show_keyboard_panel = self.show_keyboard_panel;
@@ -2474,7 +2488,29 @@ impl eframe::App for DawApp {
                         compact,
                         &self.clap.discovered,
                     );
+                    let mixer_gesture = m_out.gesture_active;
                     for cmd in m_out.commands {
+                        if mixer_gesture {
+                            match &cmd {
+                                Command::SetTrackVolume { track_id, volume } => {
+                                    self.note_auto_write(
+                                        *track_id,
+                                        auto_write::AutoLaneKind::Volume,
+                                        *volume,
+                                        ui_time,
+                                    );
+                                }
+                                Command::SetTrackPan { track_id, pan } => {
+                                    self.note_auto_write(
+                                        *track_id,
+                                        auto_write::AutoLaneKind::Pan,
+                                        *pan,
+                                        ui_time,
+                                    );
+                                }
+                                _ => {}
+                            }
+                        }
                         self.send_command(cmd);
                     }
                     if let Some(action) = m_out.track_render_action {

@@ -248,7 +248,8 @@ mod tests {
 
         // Duplicate places an independent copy immediately after.
         let [(_, SelectedClip::Midi(dup))] =
-            crate::clipboard::duplicate_clips(&mut project, &[(t2, SelectedClip::Midi(c1))])[..]
+            crate::clipboard::duplicate_clips(&mut project, &[(t2, SelectedClip::Midi(c1))], false)
+                [..]
         else {
             panic!("expected one MIDI clip");
         };

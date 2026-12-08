@@ -733,6 +733,28 @@ impl DawApp {
                                             resp.is_pointer_button_down_on() || resp.dragged();
                                         if resp.changed() {
                                             val = f64::from(val_f);
+                                            if resp.dragged() || resp.is_pointer_button_down_on()
+                                            {
+                                                let norm = if p.max_value > p.min_value {
+                                                    ((val - p.min_value)
+                                                        / (p.max_value - p.min_value))
+                                                        .clamp(0.0, 1.0) as f32
+                                                } else {
+                                                    0.0
+                                                };
+                                                self.auto_write_request = Some((
+                                                    track_id,
+                                                    crate::auto_write::AutoLaneKind::Param {
+                                                        slot: automation_slot,
+                                                        param_id: p.id,
+                                                        min: p.min_value,
+                                                        max: p.max_value,
+                                                        stepped: p.is_stepped,
+                                                        name: p.name.clone(),
+                                                    },
+                                                    norm,
+                                                ));
+                                            }
                                         }
                                         resp.changed()
                                     };
@@ -777,9 +799,11 @@ impl DawApp {
                 }
             }
             if let Some(index) = shown {
-                self.timeline
-                    .automation_view
-                    .insert(track_id, timeline::AutoParam::Plugin(index as u8));
+                let lanes = self.timeline.automation_lanes.entry(track_id).or_default();
+                let param = timeline::AutoParam::Plugin(index as u8);
+                if !lanes.contains(&param) {
+                    lanes.push(param);
+                }
                 if self.project != before {
                     self.history.record_snapshot(&before);
                     self.sync_sequence_to_engine();

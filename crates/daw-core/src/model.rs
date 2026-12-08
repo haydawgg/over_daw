@@ -945,6 +945,94 @@ impl AutomationLane {
     }
 }
 
+/// Thins a recorded automation gesture with a Ramer–Douglas–Peucker pass:
+/// keeps the endpoints and only the interior points whose value deviates
+/// from the straight line between kept neighbors by more than
+/// `value_epsilon`, never keeping a point closer than `min_tick_gap` to a
+/// kept neighbor. Points carrying a curve bend are always kept.
+pub fn thin_automation_points(
+    points: &mut Vec<AutomationPoint>,
+    min_tick_gap: u64,
+    value_epsilon: f32,
+) {
+    if points.len() <= 2 || !value_epsilon.is_finite() || value_epsilon <= 0.0 {
+        return;
+    }
+    points.sort_by_key(|p| p.tick);
+    points.dedup_by_key(|p| p.tick);
+    let count = points.len();
+    if count <= 2 {
+        return;
+    }
+    let mut keep = vec![false; count];
+    keep[0] = true;
+    keep[count - 1] = true;
+    let mut stack: Vec<(usize, usize)> = vec![(0, count - 1)];
+    while let Some((start, end)) = stack.pop() {
+        if end <= start + 1 {
+            continue;
+        }
+        // A bent segment must split at the bend so curves survive thinning.
+        if let Some(bend) = (start + 1..end).find(|&i| points[i].curve != 0.0) {
+            keep[bend] = true;
+            stack.push((start, bend));
+            stack.push((bend, end));
+            continue;
+        }
+        let (t0, v0) = (points[start].tick as f64, f64::from(points[start].value));
+        let (t1, v1) = (points[end].tick as f64, f64::from(points[end].value));
+        let mut worst: Option<(usize, f32)> = None;
+        for index in start + 1..end {
+            let point = &points[index];
+            if point.tick.saturating_sub(points[start].tick) < min_tick_gap
+                || points[end].tick.saturating_sub(point.tick) < min_tick_gap
+            {
+                continue;
+            }
+            let expected = if t1 > t0 {
+                v0 + (v1 - v0) * ((point.tick as f64 - t0) / (t1 - t0))
+            } else {
+                v0
+            };
+            let deviation = (f64::from(point.value) - expected).abs() as f32;
+            if worst.is_none_or(|(_, worst_dev)| deviation > worst_dev) {
+                worst = Some((index, deviation));
+            }
+        }
+        if let Some((index, deviation)) = worst
+            && deviation > value_epsilon
+        {
+            keep[index] = true;
+            stack.push((start, index));
+            stack.push((index, end));
+        }
+    }
+    let mut index = 0;
+    points.retain(|_| {
+        let kept = keep[index];
+        index += 1;
+        kept
+    });
+}
+
+/// Identifies one automation lane on a track (for clip-follow transfers).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AutoLaneKey {
+    Volume,
+    Pan,
+    Param { slot: u8, param_id: u32 },
+}
+
+/// One automation point in transit between tracks (clip move/duplicate follow).
+#[derive(Clone)]
+struct AutomationTransfer {
+    key: AutoLaneKey,
+    /// Source parameter-lane metadata when the key is a plug-in lane.
+    template: Option<ParamLane>,
+    enabled: bool,
+    point: AutomationPoint,
+}
+
 /// Automation of one plug-in parameter. Points hold the value normalized to `0..=1`
 /// across `min..=max`, so the lane draws the same way for every parameter.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1832,6 +1920,208 @@ impl Project {
         }
         track.output_bus = group_id;
         true
+    }
+
+    /// Automation lanes of a track: volume, pan, then every parameter lane.
+    fn automation_lanes_mut(track: &mut Track) -> Vec<&mut AutomationLane> {
+        let mut lanes: Vec<&mut AutomationLane> =
+            vec![&mut track.volume_automation, &mut track.pan_automation];
+        for param in &mut track.param_automation {
+            lanes.push(&mut param.lane);
+        }
+        lanes
+    }
+
+    /// Moves automation points inside `[span_start, span_end)` on
+    /// `from_track` to `to_track`, shifted by `delta_ticks` (clip-move follow).
+    pub fn carry_automation_on_move(
+        &mut self,
+        from_track: u64,
+        to_track: u64,
+        span_start: u64,
+        span_end: u64,
+        delta_ticks: i64,
+    ) {
+        let moved = self.take_automation_in_span(from_track, span_start, span_end, delta_ticks);
+        self.insert_automation_points(to_track, moved);
+    }
+
+    /// Copies automation points inside `[span_start, span_end)` from
+    /// `from_track` to `to_track`, shifted by `delta_ticks` (clip duplicate).
+    pub fn duplicate_automation_in_span(
+        &mut self,
+        from_track: u64,
+        to_track: u64,
+        span_start: u64,
+        span_end: u64,
+        delta_ticks: i64,
+    ) {
+        let Some(track) = self.track(from_track) else {
+            return;
+        };
+        let mut copied: Vec<AutomationTransfer> = Vec::new();
+        let mut collect = |lane: &AutomationLane, key: AutoLaneKey, template: Option<ParamLane>| {
+            for point in &lane.points {
+                if (span_start..span_end).contains(&point.tick) {
+                    copied.push(AutomationTransfer {
+                        key: key.clone(),
+                        template: template.clone(),
+                        enabled: lane.enabled,
+                        point: AutomationPoint {
+                            tick: point.tick.saturating_add_signed(delta_ticks),
+                            ..*point
+                        },
+                    });
+                }
+            }
+        };
+        collect(&track.volume_automation, AutoLaneKey::Volume, None);
+        collect(&track.pan_automation, AutoLaneKey::Pan, None);
+        for param in &track.param_automation {
+            collect(
+                &param.lane,
+                AutoLaneKey::Param {
+                    slot: param.slot,
+                    param_id: param.param_id,
+                },
+                Some(param.clone()),
+            );
+        }
+        self.insert_automation_points(to_track, copied);
+    }
+
+    /// Removes automation points inside `[span_start, span_end)` on a track
+    /// (clip delete/cut follow).
+    pub fn remove_automation_in_span(&mut self, track_id: u64, span_start: u64, span_end: u64) {
+        if let Some(track) = self.track_mut(track_id) {
+            for lane in Self::automation_lanes_mut(track) {
+                lane.points
+                    .retain(|p| !(span_start..span_end).contains(&p.tick));
+            }
+        }
+    }
+
+    fn take_automation_in_span(
+        &mut self,
+        from_track: u64,
+        span_start: u64,
+        span_end: u64,
+        delta_ticks: i64,
+    ) -> Vec<AutomationTransfer> {
+        let mut moved = Vec::new();
+        let Some(track) = self.track_mut(from_track) else {
+            return moved;
+        };
+        fn take(
+            lane: &mut AutomationLane,
+            key: AutoLaneKey,
+            template: Option<ParamLane>,
+            span_start: u64,
+            span_end: u64,
+            delta_ticks: i64,
+            out: &mut Vec<AutomationTransfer>,
+        ) {
+            let enabled = lane.enabled;
+            let mut keep = Vec::new();
+            for point in lane.points.drain(..) {
+                if (span_start..span_end).contains(&point.tick) {
+                    out.push(AutomationTransfer {
+                        key: key.clone(),
+                        template: template.clone(),
+                        enabled,
+                        point: AutomationPoint {
+                            tick: point.tick.saturating_add_signed(delta_ticks),
+                            ..point
+                        },
+                    });
+                } else {
+                    keep.push(point);
+                }
+            }
+            lane.points = keep;
+        }
+        take(
+            &mut track.volume_automation,
+            AutoLaneKey::Volume,
+            None,
+            span_start,
+            span_end,
+            delta_ticks,
+            &mut moved,
+        );
+        take(
+            &mut track.pan_automation,
+            AutoLaneKey::Pan,
+            None,
+            span_start,
+            span_end,
+            delta_ticks,
+            &mut moved,
+        );
+        for param in &mut track.param_automation {
+            let key = AutoLaneKey::Param {
+                slot: param.slot,
+                param_id: param.param_id,
+            };
+            let template = param.clone();
+            take(
+                &mut param.lane,
+                key,
+                Some(template),
+                span_start,
+                span_end,
+                delta_ticks,
+                &mut moved,
+            );
+        }
+        moved
+    }
+
+    fn insert_automation_points(&mut self, to_track: u64, points: Vec<AutomationTransfer>) {
+        let Some(track) = self.track_mut(to_track) else {
+            return;
+        };
+        for transfer in points {
+            let AutomationTransfer {
+                key,
+                template,
+                enabled,
+                point,
+            } = transfer;
+            let lane = match &key {
+                AutoLaneKey::Volume => Some(&mut track.volume_automation),
+                AutoLaneKey::Pan => Some(&mut track.pan_automation),
+                AutoLaneKey::Param { slot, param_id } => {
+                    let existing = track
+                        .param_automation
+                        .iter_mut()
+                        .find(|param| param.slot == *slot && param.param_id == *param_id);
+                    match existing {
+                        Some(param) => Some(&mut param.lane),
+                        None => {
+                            if track.param_automation.len() >= MAX_PARAM_LANES {
+                                continue;
+                            }
+                            let mut lane_template = template.unwrap_or_default();
+                            lane_template.slot = *slot;
+                            lane_template.param_id = *param_id;
+                            lane_template.lane = AutomationLane::default();
+                            track.param_automation.push(lane_template);
+                            Some(&mut track.param_automation.last_mut().unwrap().lane)
+                        }
+                    }
+                }
+            };
+            if let Some(lane) = lane {
+                if enabled {
+                    lane.enabled = true;
+                }
+                lane.insert_point(point.tick, point.value);
+            }
+        }
+        for lane in Self::automation_lanes_mut(track) {
+            lane.points.sort_by_key(|p| p.tick);
+        }
     }
 
     /// Sets whether `track_id`'s send to `return_id` taps pre-fader.
@@ -3687,6 +3977,118 @@ mod tests {
         assert_eq!(ac.takes.len(), 2);
         assert_eq!(ac.active_take, 1);
         assert_eq!((ac.file_path.as_str(), ac.offset_secs), ("b.wav", 1.5));
+    }
+
+    #[test]
+    fn thinning_collapses_ramps_and_preserves_curves() {
+        // Straight ramp: collapses to the two endpoints.
+        let mut ramp: Vec<AutomationPoint> = (0..=100)
+            .map(|i| AutomationPoint {
+                tick: i * 10,
+                value: i as f32 / 100.0,
+                curve: 0.0,
+            })
+            .collect();
+        thin_automation_points(&mut ramp, 0, 0.01);
+        assert_eq!(ramp.len(), 2, "{ramp:?}");
+        assert_eq!((ramp[0].tick, ramp[1].tick), (0, 1_000));
+
+        // Curved gesture: the peak survives and deviation stays within epsilon.
+        let mut curved: Vec<AutomationPoint> = (0..=100)
+            .map(|i| AutomationPoint {
+                tick: i * 10,
+                value: ((i as f32 / 100.0) * std::f32::consts::PI).sin(),
+                curve: 0.0,
+            })
+            .collect();
+        let original = curved.clone();
+        thin_automation_points(&mut curved, 0, 0.05);
+        assert!(
+            curved.len() > 2 && curved.len() < original.len(),
+            "{} points",
+            curved.len()
+        );
+        for point in &original {
+            let value = automation_value(&curved, point.tick).unwrap_or(0.0);
+            assert!(
+                (value - point.value).abs() <= 0.05 + 1e-6,
+                "deviation at {}: {value} vs {}",
+                point.tick,
+                point.value
+            );
+        }
+
+        // Min gap: kept points stay at least the gap apart (step edges excepted).
+        let mut steps: Vec<AutomationPoint> = (0..=100)
+            .map(|i| AutomationPoint {
+                tick: i * 10,
+                value: if i < 50 { 0.0 } else { 1.0 },
+                curve: 0.0,
+            })
+            .collect();
+        thin_automation_points(&mut steps, 200, 0.01);
+        for pair in steps.windows(2) {
+            assert!(
+                pair[1].tick - pair[0].tick >= 200 || pair[1].tick == 1_000 || pair[0].tick == 0,
+                "kept points too close: {pair:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn automation_follow_moves_duplicates_and_removes_with_clips() {
+        let mut project = Project::demo_4bar();
+        let from = project.tracks[0].id;
+        let to = project.add_track("Dest").unwrap();
+        let track = project.track_mut(from).unwrap();
+        track.volume_automation = AutomationLane {
+            enabled: true,
+            points: vec![
+                AutomationPoint {
+                    tick: 0,
+                    value: 0.5,
+                    curve: 0.0,
+                },
+                AutomationPoint {
+                    tick: 960,
+                    value: 0.8,
+                    curve: 0.0,
+                },
+                AutomationPoint {
+                    tick: 3_840,
+                    value: 0.2,
+                    curve: 0.0,
+                },
+            ],
+        };
+
+        // Move [0,1920) to the other track shifted +1920.
+        project.carry_automation_on_move(from, to, 0, 1_920, 1_920);
+        let ticks = |p: &Project, t: u64| -> Vec<u64> {
+            p.track(t)
+                .unwrap()
+                .volume_automation
+                .points
+                .iter()
+                .map(|pt| pt.tick)
+                .collect()
+        };
+        assert_eq!(ticks(&project, from), vec![3_840]);
+        assert_eq!(ticks(&project, to), vec![1_920, 2_880]);
+
+        // Duplicate the remaining source point back onto the destination
+        // (same tick as an existing point: the copy replaces its value).
+        project.duplicate_automation_in_span(from, to, 3_840, 4_800, -1_920);
+        assert_eq!(ticks(&project, to), vec![1_920, 2_880]);
+        assert_eq!(
+            project.track(to).unwrap().volume_automation.points[0].value,
+            0.2
+        );
+        assert_eq!(ticks(&project, from), vec![3_840], "duplicate keeps source");
+
+        // Remove the span from the destination.
+        project.remove_automation_in_span(to, 1_920, 2_880);
+        assert_eq!(ticks(&project, to), vec![2_880]);
     }
 
     #[test]

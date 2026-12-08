@@ -1,0 +1,299 @@
+//! Live automation writing (Touch / Latch): while the transport plays,
+//! dragging a volume/pan/plug-in parameter slider writes breakpoints into
+//! the matching lane at the playhead instead of only moving the control.
+
+use daw_core::{AutomationLane, ParamLane, Project};
+
+use crate::DawApp;
+
+/// Which lane a live-write session feeds.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum AutoLaneKind {
+    Volume,
+    Pan,
+    Param {
+        slot: u8,
+        param_id: u32,
+        min: f64,
+        max: f64,
+        stepped: bool,
+        name: String,
+    },
+}
+
+/// One in-progress live-write gesture.
+#[derive(Debug, Clone)]
+pub(crate) struct AutoWriteSession {
+    pub(crate) track_id: u64,
+    pub(crate) kind: AutoLaneKind,
+    pub(crate) start_tick: u64,
+    pub(crate) last_write_tick: u64,
+    pub(crate) last_value: f32,
+    pub(crate) last_call: f64,
+}
+
+impl DawApp {
+    /// Records one live automation point at the playhead (called from slider
+    /// drags while playing in Touch/Latch mode). Rewrites the segment since
+    /// the last write, enables the lane, and pushes updated sequence data
+    /// throttled to ~20 Hz.
+    pub(crate) fn note_auto_write(
+        &mut self,
+        track_id: u64,
+        kind: AutoLaneKind,
+        value: f32,
+        ui_time: f64,
+    ) {
+        use crate::timeline::AutoWriteMode;
+
+        if self.timeline.auto_write_mode == AutoWriteMode::Read || !self.project.transport.playing {
+            self.finish_auto_write(ui_time);
+            return;
+        }
+        let tick = self.transport.playhead_tick;
+        let restart = !self
+            .auto_session
+            .as_ref()
+            .is_some_and(|session| session.track_id == track_id && session.kind == kind);
+        if restart {
+            self.finish_auto_write(ui_time);
+            self.auto_session = Some(AutoWriteSession {
+                track_id,
+                kind: kind.clone(),
+                start_tick: tick,
+                last_write_tick: tick,
+                last_value: value,
+                last_call: ui_time,
+            });
+        }
+        let (from, to) = {
+            let session = self.auto_session.as_mut().expect("session just set");
+            if tick < session.last_write_tick {
+                // Loop wrapped under the gesture: restart the segment here.
+                session.start_tick = tick;
+            }
+            (session.last_write_tick.min(tick), tick)
+        };
+        if let Some(lane) = Self::auto_lane_mut(&mut self.project, track_id, &kind) {
+            lane.enabled = true;
+            lane.points.retain(|p| p.tick <= from || p.tick > to);
+            lane.insert_point(tick, value);
+        }
+        if let Some(session) = &mut self.auto_session {
+            session.last_write_tick = tick;
+            session.last_value = value;
+            session.last_call = ui_time;
+        }
+        if ui_time - self.auto_last_sync >= 0.05 {
+            self.auto_last_sync = ui_time;
+            self.sync_sequence_to_engine();
+        }
+    }
+
+    /// Per-frame housekeeping: Touch finishes shortly after release (with a
+    /// return ramp), Latch keeps writing the held value until playback
+    /// stops, and any session finalizes when the transport stops.
+    pub(crate) fn poll_auto_write(&mut self, ui_time: f64) {
+        use crate::timeline::AutoWriteMode;
+
+        let Some(session) = self.auto_session.clone() else {
+            return;
+        };
+        if !self.project.transport.playing || self.timeline.auto_write_mode == AutoWriteMode::Read {
+            self.finish_auto_write(ui_time);
+            return;
+        }
+        if ui_time - session.last_call < 0.05 {
+            return;
+        }
+        match self.timeline.auto_write_mode {
+            AutoWriteMode::Read => self.finish_auto_write(ui_time),
+            AutoWriteMode::Touch => self.finish_auto_write_touch(ui_time),
+            AutoWriteMode::Latch => {
+                let (track_id, kind, value) =
+                    (session.track_id, session.kind.clone(), session.last_value);
+                self.note_auto_write(track_id, kind, value, ui_time);
+            }
+        }
+    }
+
+    /// Finalizes the session plainly (mode switch, track switch, stop).
+    pub(crate) fn finish_auto_write(&mut self, _ui_time: f64) {
+        self.finish_auto_write_inner(false);
+    }
+
+    /// Touch release: ramp back to the underlying lane value, then thin.
+    fn finish_auto_write_touch(&mut self, _ui_time: f64) {
+        self.finish_auto_write_inner(true);
+    }
+
+    fn finish_auto_write_inner(&mut self, touch_release: bool) {
+        let Some(session) = self.auto_session.take() else {
+            return;
+        };
+        if touch_release {
+            // Underlying value: the lane as it sounded just before the
+            // written segment (or the fader/knob default).
+            let underlying = {
+                let before: Vec<daw_core::AutomationPoint> =
+                    Self::auto_lane_mut(&mut self.project, session.track_id, &session.kind)
+                        .map(|lane| {
+                            lane.points
+                                .iter()
+                                .filter(|p| p.tick < session.start_tick)
+                                .copied()
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                daw_core::automation_value(&before, session.start_tick).unwrap_or_else(|| {
+                    match &session.kind {
+                        AutoLaneKind::Volume => self
+                            .project
+                            .track(session.track_id)
+                            .map_or(0.8, |t| t.volume),
+                        AutoLaneKind::Pan => {
+                            self.project.track(session.track_id).map_or(0.0, |t| t.pan)
+                        }
+                        AutoLaneKind::Param { .. } => session.last_value,
+                    }
+                })
+            };
+            if let Some(lane) =
+                Self::auto_lane_mut(&mut self.project, session.track_id, &session.kind)
+            {
+                lane.insert_point(session.last_write_tick.saturating_add(1), underlying);
+            }
+        }
+        let Some(lane) = Self::auto_lane_mut(&mut self.project, session.track_id, &session.kind)
+        else {
+            return;
+        };
+        // Thin the written segment in place.
+        let seg_lo = session.start_tick;
+        let seg_hi = session
+            .last_write_tick
+            .saturating_add(if touch_release { 1 } else { 0 });
+        let mut segment: Vec<daw_core::AutomationPoint> = lane
+            .points
+            .iter()
+            .filter(|p| (seg_lo..=seg_hi).contains(&p.tick))
+            .copied()
+            .collect();
+        let outside: Vec<daw_core::AutomationPoint> = lane
+            .points
+            .iter()
+            .filter(|p| !(seg_lo..=seg_hi).contains(&p.tick))
+            .copied()
+            .collect();
+        daw_core::thin_automation_points(&mut segment, 20, 0.01);
+        lane.points = outside;
+        for point in segment {
+            lane.insert_point(point.tick, point.value);
+            if let Some(at) = lane.points.iter_mut().find(|p| p.tick == point.tick) {
+                at.curve = point.curve;
+            }
+        }
+        lane.points.sort_by_key(|p| p.tick);
+        self.sync_sequence_to_engine();
+    }
+
+    fn auto_lane_mut<'a>(
+        project: &'a mut Project,
+        track_id: u64,
+        kind: &AutoLaneKind,
+    ) -> Option<&'a mut AutomationLane> {
+        let track = project.track_mut(track_id)?;
+        match kind {
+            AutoLaneKind::Volume => Some(&mut track.volume_automation),
+            AutoLaneKind::Pan => Some(&mut track.pan_automation),
+            AutoLaneKind::Param {
+                slot,
+                param_id,
+                min,
+                max,
+                stepped,
+                name,
+            } => {
+                let existing = track
+                    .param_automation
+                    .iter()
+                    .position(|param| param.slot == *slot && param.param_id == *param_id);
+                if let Some(index) = existing {
+                    return Some(&mut track.param_automation[index].lane);
+                }
+                if track.param_automation.len() >= daw_core::MAX_PARAM_LANES {
+                    return None;
+                }
+                track.param_automation.push(ParamLane {
+                    slot: *slot,
+                    param_id: *param_id,
+                    name: name.clone(),
+                    min: *min,
+                    max: *max,
+                    stepped: *stepped,
+                    lane: AutomationLane::default(),
+                });
+                Some(&mut track.param_automation.last_mut().unwrap().lane)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auto_write::AutoLaneKind;
+    use crate::timeline::AutoWriteMode;
+
+    fn playing_app(mode: AutoWriteMode) -> (DawApp, u64) {
+        let mut app = DawApp::new();
+        app.timeline.auto_write_mode = mode;
+        app.project.transport.playing = true;
+        let track = app.project.tracks[0].id;
+        (app, track)
+    }
+
+    #[test]
+    fn touch_writes_points_then_ramps_back_on_release() {
+        let (mut app, track) = playing_app(AutoWriteMode::Touch);
+        app.transport.playhead_tick = 0;
+        app.note_auto_write(track, AutoLaneKind::Volume, 0.5, 0.0);
+        app.transport.playhead_tick = 480;
+        app.note_auto_write(track, AutoLaneKind::Volume, 0.8, 0.01);
+        app.transport.playhead_tick = 960;
+        app.note_auto_write(track, AutoLaneKind::Volume, 0.8, 0.02);
+        // Released: poll finishes with a return ramp to the underlying value.
+        app.poll_auto_write(0.2);
+        assert!(app.auto_session.is_none());
+        let lane = &app.project.track(track).unwrap().volume_automation;
+        assert!(lane.enabled);
+        let ticks: Vec<u64> = lane.points.iter().map(|p| p.tick).collect();
+        assert_eq!(ticks.first(), Some(&0));
+        assert!(ticks.contains(&480));
+        assert!(ticks.contains(&961), "return ramp at 961: {ticks:?}");
+        assert_eq!(lane.points[0].value, 0.5);
+    }
+
+    #[test]
+    fn latch_keeps_writing_after_release_until_stop() {
+        let (mut app, track) = playing_app(AutoWriteMode::Latch);
+        app.transport.playhead_tick = 0;
+        app.note_auto_write(track, AutoLaneKind::Pan, 0.25, 0.0);
+        app.transport.playhead_tick = 480;
+        app.note_auto_write(track, AutoLaneKind::Pan, -0.25, 0.01);
+        // Slider released, playback continues: poll keeps writing the held value.
+        app.transport.playhead_tick = 960;
+        app.poll_auto_write(0.1);
+        assert!(app.auto_session.is_some(), "latch session persists");
+        let lane = &app.project.track(track).unwrap().pan_automation;
+        assert!(
+            lane.points
+                .iter()
+                .any(|p| p.tick == 960 && p.value == -0.25)
+        );
+        // Stopping finalizes (thins) and clears the session.
+        app.project.transport.playing = false;
+        app.poll_auto_write(0.2);
+        assert!(app.auto_session.is_none());
+    }
+}
