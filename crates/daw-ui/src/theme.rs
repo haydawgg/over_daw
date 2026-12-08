@@ -414,7 +414,7 @@ pub enum Icon {
     Mic,
     /// Vertical 3-dot overflow menu (`⋮`).
     MoreVert,
-    /// Horizontal faders: Track Inspector toggle.
+    /// Left-sidebar panel: Track Inspector toggle.
     Sliders,
     /// Mini piano keys: Keyboard panel toggle.
     Piano,
@@ -647,6 +647,16 @@ impl Button {
             },
         };
         if !enabled {
+            // M3 Dark disabled filled button: tonal `surface_container_highest` fill at
+            // white 8% with muted (`TEXT_FAINT`) ink. Blending the dark `on_primary`
+            // ink toward `BG1` left disabled Export labels unreadable.
+            if self.toggle.is_none() && self.kind == Kind::Primary {
+                return Look {
+                    fill: mix(BG3, Color32::WHITE, 0.08),
+                    border: Color32::TRANSPARENT,
+                    text: TEXT_FAINT,
+                };
+            }
             return Look {
                 fill: if rest.fill == Color32::TRANSPARENT {
                     rest.fill
@@ -1659,7 +1669,7 @@ pub fn status_dot(ui: &mut Ui, color: Color32) {
 }
 
 /// Shared caption column width across Inspector and Settings rails.
-pub const CAPTION_WIDTH: f32 = 76.0;
+pub const CAPTION_WIDTH: f32 = 72.0;
 
 /// Muted caption placed before a control ("Snap", "Range", …).
 pub fn caption(ui: &mut Ui, text: &str) -> Response {
@@ -1670,7 +1680,7 @@ pub fn caption(ui: &mut Ui, text: &str) -> Response {
     )
 }
 
-/// Caption in a fixed-width column so a stack of rows lines up on a single 76 px rail.
+/// Caption in a fixed-width column so a stack of rows lines up on a single 72 px rail.
 pub fn caption_fixed(ui: &mut Ui, text: &str) {
     let (rect, _) =
         ui.allocate_exact_size(vec2(CAPTION_WIDTH, Size::Small.height()), Sense::hover());
@@ -1976,6 +1986,8 @@ pub struct Slider<'a> {
     bipolar: bool,
     logarithmic: bool,
     height: f32,
+    vertical: bool,
+    step: Option<f32>,
 }
 
 impl<'a> Slider<'a> {
@@ -1993,6 +2005,8 @@ impl<'a> Slider<'a> {
             bipolar: false,
             logarithmic: false,
             height: Size::Small.height(),
+            vertical: false,
+            step: None,
         }
     }
 
@@ -2053,6 +2067,19 @@ impl<'a> Slider<'a> {
         self
     }
 
+    /// Vertical orientation (mixer faders): `width` is the throw length and
+    /// `height` is the cross-axis thickness.
+    pub fn vertical(mut self) -> Self {
+        self.vertical = true;
+        self
+    }
+
+    /// Snaps the value to multiples of `step` from the range start (stepped plug-in params).
+    pub fn step_by(mut self, step: f32) -> Self {
+        self.step = Some(step);
+        self
+    }
+
     fn center(&self) -> f32 {
         let (lo, hi) = (*self.range.start(), *self.range.end());
         if lo < 0.0 && hi > 0.0 {
@@ -2088,14 +2115,19 @@ impl<'a> Slider<'a> {
 impl Widget for Slider<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
         const THUMB: Vec2 = vec2(10.0, 14.0);
-        let width = self
+        let length = self
             .width
             .unwrap_or_else(|| ui.spacing().slider_width)
             .max(24.0);
-        let (rect, mut response) =
-            ui.allocate_exact_size(vec2(width, self.height), Sense::click_and_drag());
+        let alloc = if self.vertical {
+            vec2(self.height, length)
+        } else {
+            vec2(length, self.height)
+        };
+        let (rect, mut response) = ui.allocate_exact_size(alloc, Sense::click_and_drag());
         let enabled = ui.is_enabled();
-        let travel = rect.x_range().shrink(THUMB.x / 2.0);
+        let travel_x = rect.x_range().shrink(THUMB.x / 2.0);
+        let travel_y = rect.y_range().shrink(THUMB.y / 2.0);
         let before = *self.value;
 
         if enabled {
@@ -2106,7 +2138,11 @@ impl Widget for Slider<'_> {
             } else if (response.dragged() || response.is_pointer_button_down_on())
                 && let Some(pos) = response.interact_pointer_pos()
             {
-                let t = (pos.x - travel.min) / travel.span().max(1.0);
+                let t = if self.vertical {
+                    (travel_y.max - pos.y) / travel_y.span().max(1.0)
+                } else {
+                    (pos.x - travel_x.min) / travel_x.span().max(1.0)
+                };
                 *self.value = self.denormalize(t);
             }
             if response.has_focus() {
@@ -2134,6 +2170,9 @@ impl Widget for Slider<'_> {
                 }
             }
             let (lo, hi) = (*self.range.start(), *self.range.end());
+            if let Some(step) = self.step.filter(|s| *s > 0.0) {
+                *self.value = lo + ((*self.value - lo) / step).round() * step;
+            }
             *self.value = self.value.clamp(lo.min(hi), hi.max(lo));
         }
         if *self.value != before {
@@ -2155,8 +2194,23 @@ impl Widget for Slider<'_> {
                 0.10,
             );
             let painter = ui.painter();
-            let cy = rect.center().y;
-            let rail = Rect::from_x_y_ranges(rect.x_range().shrink(1.0), (cy - 2.0)..=(cy + 2.0));
+            let center = rect.center();
+            let thumb_size = if self.vertical {
+                vec2(THUMB.y, THUMB.x)
+            } else {
+                THUMB
+            };
+            let rail = if self.vertical {
+                Rect::from_x_y_ranges(
+                    (center.x - 2.0)..=(center.x + 2.0),
+                    rect.y_range().shrink(1.0),
+                )
+            } else {
+                Rect::from_x_y_ranges(
+                    rect.x_range().shrink(1.0),
+                    (center.y - 2.0)..=(center.y + 2.0),
+                )
+            };
             painter.rect(
                 rail,
                 CornerRadius::same(2),
@@ -2168,8 +2222,16 @@ impl Widget for Slider<'_> {
                 },
                 StrokeKind::Outside,
             );
-            let x_of = |v: f32| egui::lerp(travel, self.to_norm(v));
-            let thumb_x = x_of(value);
+            // Position along the throw (0 = min, 1 = max), then map to a point.
+            let point_of = |v: f32| {
+                let t = self.to_norm(v);
+                if self.vertical {
+                    pos2(center.x, egui::lerp(travel_y.flipped(), t))
+                } else {
+                    pos2(egui::lerp(travel_x, t), center.y)
+                }
+            };
+            let thumb_pos = point_of(value);
             let fill_color = {
                 let base = self.tint.unwrap_or(self.fill);
                 if enabled {
@@ -2178,39 +2240,76 @@ impl Widget for Slider<'_> {
                     mix(base, palette::BG1, 0.6)
                 }
             };
-            let (from, to) = if self.bipolar {
-                let c = x_of(self.center());
-                (c.min(thumb_x), c.max(thumb_x))
+            let fill_rect = if self.bipolar {
+                let c = point_of(self.center());
+                if self.vertical {
+                    Rect::from_min_max(
+                        pos2(rail.left(), c.y.min(thumb_pos.y)),
+                        pos2(rail.right(), c.y.max(thumb_pos.y)),
+                    )
+                } else {
+                    Rect::from_min_max(
+                        pos2(c.x.min(thumb_pos.x), rail.top()),
+                        pos2(c.x.max(thumb_pos.x), rail.bottom()),
+                    )
+                }
+            } else if self.vertical {
+                Rect::from_min_max(
+                    pos2(rail.left(), thumb_pos.y),
+                    pos2(rail.right(), rail.bottom()),
+                )
             } else {
-                (rail.left(), thumb_x)
+                Rect::from_min_max(
+                    pos2(rail.left(), rail.top()),
+                    pos2(thumb_pos.x, rail.bottom()),
+                )
             };
-            if to - from > 0.5 {
+            if fill_rect.width() > 0.5 && fill_rect.height() > 0.5 {
                 painter.rect_filled(
-                    Rect::from_x_y_ranges(from..=to, rail.y_range()),
+                    fill_rect,
                     CornerRadius::same(2),
                     fill_color.gamma_multiply(0.85),
                 );
             }
             if self.bipolar {
-                let c = x_of(self.center());
-                painter.line_segment(
-                    [pos2(c, cy - 5.0), pos2(c, cy + 5.0)],
-                    Stroke::new(1.0, palette::BORDER_STRONG),
-                );
-            }
-            if let Some(tick) = self.tick {
-                let x = x_of(tick);
-                for (a, b) in [
-                    (rect.top() + 1.0, rail.top() - 2.0),
-                    (rail.bottom() + 2.0, rect.bottom() - 1.0),
-                ] {
+                let c = point_of(self.center());
+                if self.vertical {
                     painter.line_segment(
-                        [pos2(x, a), pos2(x, b)],
-                        Stroke::new(1.0, palette::TEXT_FAINT),
+                        [pos2(c.x - 5.0, c.y), pos2(c.x + 5.0, c.y)],
+                        Stroke::new(1.0, palette::BORDER_STRONG),
+                    );
+                } else {
+                    painter.line_segment(
+                        [pos2(c.x, center.y - 5.0), pos2(c.x, center.y + 5.0)],
+                        Stroke::new(1.0, palette::BORDER_STRONG),
                     );
                 }
             }
-            let thumb = Rect::from_center_size(pos2(thumb_x, cy), THUMB);
+            if let Some(tick) = self.tick {
+                let p = point_of(tick);
+                if self.vertical {
+                    for (a, b) in [
+                        (rect.left() + 1.0, rail.left() - 2.0),
+                        (rail.right() + 2.0, rect.right() - 1.0),
+                    ] {
+                        painter.line_segment(
+                            [pos2(a, p.y), pos2(b, p.y)],
+                            Stroke::new(1.0, palette::TEXT_FAINT),
+                        );
+                    }
+                } else {
+                    for (a, b) in [
+                        (rect.top() + 1.0, rail.top() - 2.0),
+                        (rail.bottom() + 2.0, rect.bottom() - 1.0),
+                    ] {
+                        painter.line_segment(
+                            [pos2(p.x, a), pos2(p.x, b)],
+                            Stroke::new(1.0, palette::TEXT_FAINT),
+                        );
+                    }
+                }
+            }
+            let thumb = Rect::from_center_size(thumb_pos, thumb_size);
             let thumb_fill = if enabled {
                 mix(palette::TEXT_MUTED, Color32::WHITE, hover)
             } else {
@@ -2227,7 +2326,10 @@ impl Widget for Slider<'_> {
                 StrokeKind::Inside,
             );
             painter.line_segment(
-                [pos2(thumb.left() + 2.5, cy), pos2(thumb.right() - 2.5, cy)],
+                [
+                    pos2(thumb.left() + 2.5, thumb_pos.y),
+                    pos2(thumb.right() - 2.5, thumb_pos.y),
+                ],
                 Stroke::new(1.0, palette::BG0.gamma_multiply(0.6)),
             );
             if focus > 0.0 {
@@ -2240,20 +2342,24 @@ impl Widget for Slider<'_> {
             }
             if let Some(live) = self.live_value {
                 let color = self.tint.unwrap_or(self.fill);
-                let live_x = x_of(live);
+                let live_pos = point_of(live);
                 painter.line_segment(
                     [
-                        pos2(live_x, rect.top() + 1.0),
-                        pos2(live_x, rect.bottom() - 1.0),
+                        pos2(live_pos.x, rect.top() + 1.0),
+                        pos2(live_pos.x, rect.bottom() - 1.0),
                     ],
                     Stroke::new(2.0, color),
                 );
-                painter.circle_filled(pos2(live_x, cy), 4.5, color.gamma_multiply(0.32));
-                painter.circle_filled(pos2(live_x, cy), 2.8, Color32::WHITE);
+                painter.circle_filled(live_pos, 4.5, color.gamma_multiply(0.32));
+                painter.circle_filled(live_pos, 2.8, Color32::WHITE);
             }
         }
         if enabled && (response.hovered() || response.dragged()) {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+            ui.ctx().set_cursor_icon(if self.vertical {
+                egui::CursorIcon::ResizeVertical
+            } else {
+                egui::CursorIcon::ResizeHorizontal
+            });
         }
         response
     }
@@ -2487,19 +2593,32 @@ pub fn paint_icon(painter: &egui::Painter, icon: Icon, center: Pos2, size: f32, 
             }
         }
         Icon::Sliders => {
-            for (y, x) in [(-0.28, 0.14), (0.0, -0.18), (0.28, 0.08)] {
-                painter.line_segment([p(-0.44, y), p(0.44, y)], thin);
-                painter.circle_filled(p(x, y), (size * 0.11).max(1.4), color);
+            // Left-sidebar panel: a filled sidebar strip, a divider, and control rows
+            // in the remaining area.
+            let r = Rect::from_center_size(center, vec2(size * 0.92, size * 0.76));
+            painter.rect_stroke(r, 1.5, thin, StrokeKind::Inside);
+            let split_x = r.left() + size * 0.28;
+            let sidebar = Rect::from_min_max(
+                pos2(r.left() + 1.0, r.top() + 1.0),
+                pos2(split_x, r.bottom() - 1.0),
+            );
+            painter.rect_filled(sidebar, 1.0, color.gamma_multiply(0.85));
+            painter.line_segment([pos2(split_x, r.top()), pos2(split_x, r.bottom())], thin);
+            for (y, x) in [(-0.19, 0.20), (0.0, 0.06), (0.19, 0.14)] {
+                painter.line_segment([p(-0.08, y), p(0.38, y)], thin);
+                painter.circle_filled(p(x, y), (size * 0.09).max(1.2), color);
             }
         }
         Icon::Piano => {
+            // Mini piano: white-key divisions full height, two black keys hanging
+            // from the top edge between the white keys.
             let r = Rect::from_center_size(center, vec2(size * 0.92, size * 0.72));
             painter.rect_stroke(r, 1.5, thin, StrokeKind::Inside);
-            for dx in [-0.15, 0.15] {
+            for dx in [-0.23, 0.0, 0.23] {
                 painter.line_segment([p(dx, -0.36), p(dx, 0.36)], thin);
             }
-            for dx in [-0.15, 0.15] {
-                let bk = Rect::from_min_max(p(dx - 0.07, -0.34), p(dx + 0.07, 0.04));
+            for dx in [-0.115, 0.115] {
+                let bk = Rect::from_min_max(p(dx - 0.07, -0.34), p(dx + 0.07, 0.02));
                 painter.rect_filled(bk, 0.5, color);
             }
         }
@@ -2640,6 +2759,21 @@ mod tests {
                 .iter()
                 .any(|v| v.color == palette::TEXT_ON_LIGHT)
         }));
+    }
+
+    #[test]
+    fn disabled_primary_button_uses_m3_disabled_tokens() {
+        let look = Button::primary("Export").look(false, 0.0, 0.0);
+        assert_eq!(look.text, palette::TEXT_FAINT);
+        assert_eq!(look.fill, mix(palette::BG3, Color32::WHITE, 0.08));
+        assert!(
+            contrast(look.text, look.fill) >= 3.5,
+            "disabled Export contrast {}",
+            contrast(look.text, look.fill)
+        );
+        // Enabled primary keeps its AA ink on the accent fill.
+        let enabled = Button::primary("Export").look(true, 0.0, 0.0);
+        assert!(contrast(enabled.text, enabled.fill) >= 4.5);
     }
 
     #[test]

@@ -53,7 +53,7 @@ impl Default for AppSettings {
             metronome_enabled: false,
             metronome_gain: 0.5,
             count_in_bars: 1,
-            tips_dismissed: false,
+            tips_dismissed: true,
             ui_zoom: 1.0,
             recent_projects: Vec::new(),
             inspector_open: true,

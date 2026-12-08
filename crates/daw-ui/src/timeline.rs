@@ -466,25 +466,29 @@ impl TimelineView {
             }
 
             ui.add_space(10.0);
-            theme::caption(ui, "Snap");
-            egui::ComboBox::from_id_salt("arrangement_snap")
-                .selected_text(match self.snap {
+            theme::Dropdown::new(
+                "arrangement_snap",
+                match self.snap {
                     GridDivision::Bar => "Bar",
                     GridDivision::Beat => "Beat",
                     _ => "Off",
-                })
-                .width(56.0)
-                .show_ui(ui, |ui| {
-                    for (div, label) in [
-                        (GridDivision::Bar, "Bar"),
-                        (GridDivision::Beat, "Beat"),
-                        (GridDivision::Off, "Off"),
-                    ] {
-                        ui.selectable_value(&mut self.snap, div, label);
+                },
+            )
+            .small()
+            .width(62.0)
+            .tooltip("Snap edits to the grid")
+            .show(ui, |ui| {
+                for (div, label) in [
+                    (GridDivision::Bar, "Bar"),
+                    (GridDivision::Beat, "Beat"),
+                    (GridDivision::Off, "Off"),
+                ] {
+                    if ui.selectable_value(&mut self.snap, div, label).clicked() {
+                        ui.close();
                     }
-                });
+                }
+            });
             ui.add_space(10.0);
-            theme::caption(ui, "Zoom");
             if ui
                 .add(
                     Button::icon(Icon::Minus)
@@ -562,9 +566,9 @@ impl TimelineView {
             let group_len = self.selection.len();
             let group = self.selection.clone();
             let label = if group_len > 1 {
-                format!("Clip ({group_len})")
+                format!("Actions ({group_len})")
             } else {
-                "Clip".to_owned()
+                "Actions".to_owned()
             };
             theme::menu_button(ui, Button::new(label).small(), |ui| {
                 ui.set_min_width(230.0);

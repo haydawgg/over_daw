@@ -1194,33 +1194,38 @@ impl DawApp {
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .max_height((ctx.content_rect().height() - 80.0).max(300.0))
             .show(ctx, |ui| {
-                ui.columns(3, |cols| {
-                    for (index, (title, rows)) in groups.iter().enumerate() {
-                        let ui = &mut cols[[0, 1, 1, 2, 2][index]];
-                        ui.label(theme::heading(*title));
-                        egui::Grid::new(("shortcuts", index))
-                            .num_columns(2)
-                            .spacing(egui::vec2(12.0, 5.0))
-                            .show(ui, |ui| {
-                                for (keys, action) in rows {
-                                    ui.label(
-                                        egui::RichText::new(keys)
-                                            .monospace()
-                                            .size(12.0)
-                                            .color(theme::palette::TEXT),
-                                    );
-                                    ui.label(
-                                        egui::RichText::new(*action)
-                                            .size(12.0)
-                                            .color(theme::palette::TEXT_MUTED),
-                                    );
-                                    ui.end_row();
-                                }
-                            });
-                        ui.add_space(10.0);
-                    }
-                });
+                egui::ScrollArea::vertical()
+                    .max_height((ui.available_height() - 8.0).max(200.0))
+                    .show(ui, |ui| {
+                        ui.columns(3, |cols| {
+                            for (index, (title, rows)) in groups.iter().enumerate() {
+                                let ui = &mut cols[[0, 1, 1, 2, 2][index]];
+                                ui.label(theme::heading(*title));
+                                egui::Grid::new(("shortcuts", index))
+                                    .num_columns(2)
+                                    .spacing(egui::vec2(12.0, 5.0))
+                                    .show(ui, |ui| {
+                                        for (keys, action) in rows {
+                                            ui.label(
+                                                egui::RichText::new(keys)
+                                                    .monospace()
+                                                    .size(12.0)
+                                                    .color(theme::palette::TEXT),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(*action)
+                                                    .size(12.0)
+                                                    .color(theme::palette::TEXT_MUTED),
+                                            );
+                                            ui.end_row();
+                                        }
+                                    });
+                                ui.add_space(10.0);
+                            }
+                        });
+                    });
             });
         if !open || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.show_shortcuts = false;
@@ -1839,6 +1844,8 @@ impl eframe::App for DawApp {
                 let count_in_before = self.recording.count_in_bars;
                 let count_in_flash = self.count_in_flash(ui_time);
                 let cmd_tx = self.channels.as_mut().map(|c| &mut c.cmd_tx);
+                // The song overview never renders in the Mixer view.
+                self.transport.suppress_overview = self.bottom_tab == BottomTab::Mixer;
                 self.transport.marker_ticks.clear();
                 self.transport
                     .marker_ticks
@@ -2222,10 +2229,17 @@ impl eframe::App for DawApp {
                                     .monospace(),
                                 );
                                 ui.separator();
+                                ui.label("Clip Gain");
                                 let gain_resp = ui.add(
-                                    egui::Slider::new(&mut gain_val, 0.0..=2.0)
-                                        .fixed_decimals(2)
-                                        .text("Clip Gain"),
+                                    theme::Slider::new(&mut gain_val, 0.0..=2.0)
+                                        .reset(1.0)
+                                        .width(120.0)
+                                        .label("Clip Gain"),
+                                );
+                                ui.label(
+                                    egui::RichText::new(format!("{gain_val:.2}"))
+                                        .monospace()
+                                        .size(12.0),
                                 );
                                 if gain_resp.changed()
                                     && self.project.set_audio_clip_gain(tid, ac_id, gain_val)

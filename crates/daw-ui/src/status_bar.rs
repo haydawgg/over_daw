@@ -83,53 +83,76 @@ impl DawApp {
                         .or_else(|| self.status_bar.info.as_ref().map(|entry| entry.0.clone()));
                     if let Some(message) = message {
                         let is_error = !self.status_bar.errors.is_empty();
-                        ui.scope(|ui| {
-                            ui.spacing_mut().button_padding = egui::vec2(6.0, 0.0);
-                            ui.set_max_width((ui.available_width() * 0.6).max(200.0));
-                            theme::status_dot(
-                                ui,
-                                if is_error { role::DANGER } else { role::ACCENT },
-                            );
-                            ui.add(
-                                egui::Label::new(egui::RichText::new(&message).size(11.5).color(
-                                    if is_error {
-                                        palette::TEXT
-                                    } else {
-                                        palette::TEXT_MUTED
-                                    },
-                                ))
-                                .truncate(),
-                            )
-                            .on_hover_text(&message);
-                            if message.starts_with("Exported ")
-                                && ui.small_button("Show in Folder").clicked()
-                            {
-                                self.show_export_folder(ui_time);
-                            }
-                            if message.starts_with("Deleted ")
-                                && self.history.can_undo()
-                                && ui.small_button("Undo").clicked()
-                            {
-                                self.perform_undo(ui_time);
-                            }
-                            if message.contains("missing") && ui.small_button("Locate…").clicked()
-                            {
-                                self.files.show_missing_media = true;
-                            }
-                            if self.audio_host.is_none()
-                                && ui.small_button("Set Up Audio").clicked()
-                            {
-                                self.show_audio_settings = true;
-                            }
-                            if ui
-                                .small_button("×")
-                                .on_hover_text("Dismiss message")
-                                .clicked()
-                                && self.status_bar.errors.pop().is_none()
-                            {
-                                self.status_bar.info = None;
-                            }
-                        });
+                        ui.set_max_width((ui.available_width() * 0.55).max(200.0));
+                        egui::Frame::new()
+                            .fill(if is_error {
+                                role::DANGER_CONTAINER
+                            } else {
+                                palette::BG2
+                            })
+                            .stroke(if is_error {
+                                egui::Stroke::new(1.0, role::DANGER.gamma_multiply(0.5))
+                            } else {
+                                egui::Stroke::NONE
+                            })
+                            .corner_radius(egui::CornerRadius::same(9))
+                            .inner_margin(egui::Margin::symmetric(8, 1))
+                            .show(ui, |ui| {
+                                ui.spacing_mut().button_padding = egui::vec2(6.0, 0.0);
+                                theme::status_dot(
+                                    ui,
+                                    if is_error { role::DANGER } else { role::ACCENT },
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&message).size(11.5).color(
+                                            if is_error {
+                                                role::ON_DANGER_CONTAINER
+                                            } else {
+                                                palette::TEXT_MUTED
+                                            },
+                                        ),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(&message);
+                                if message.starts_with("Exported ")
+                                    && ui
+                                        .add(theme::Button::new("Show in Folder").small())
+                                        .clicked()
+                                {
+                                    self.show_export_folder(ui_time);
+                                }
+                                if message.starts_with("Deleted ")
+                                    && self.history.can_undo()
+                                    && ui.add(theme::Button::new("Undo").small()).clicked()
+                                {
+                                    self.perform_undo(ui_time);
+                                }
+                                if message.contains("missing")
+                                    && ui.add(theme::Button::new("Locate…").small()).clicked()
+                                {
+                                    self.files.show_missing_media = true;
+                                }
+                                if self.audio_host.is_none()
+                                    && ui.add(theme::Button::new("Set Up Audio").small()).clicked()
+                                {
+                                    self.show_audio_settings = true;
+                                }
+                                if ui
+                                    .add(
+                                        theme::Button::icon(theme::Icon::Close)
+                                            .small()
+                                            .kind(theme::Kind::Ghost)
+                                            .accessible_label("Dismiss message")
+                                            .tooltip("Dismiss message"),
+                                    )
+                                    .clicked()
+                                    && self.status_bar.errors.pop().is_none()
+                                {
+                                    self.status_bar.info = None;
+                                }
+                            });
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let detail = self.audio_host.as_ref().map_or_else(

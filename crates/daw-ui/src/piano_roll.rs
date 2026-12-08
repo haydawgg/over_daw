@@ -401,10 +401,11 @@ impl PianoRollView {
                 *editor_focus = EditorFocus::PianoRoll;
             }
             ui.add_space(10.0);
-            egui::ComboBox::from_id_salt("piano_roll_snap")
-                .selected_text(self.snap.label())
-                .width(56.0)
-                .show_ui(ui, |ui| {
+            theme::Dropdown::new("piano_roll_snap", self.snap.label())
+                .small()
+                .width(62.0)
+                .tooltip("Snap notes to the grid")
+                .show(ui, |ui| {
                     for div in [
                         GridDivision::Beat,
                         GridDivision::Eighth,
@@ -412,11 +413,12 @@ impl PianoRollView {
                         GridDivision::ThirtySecond,
                         GridDivision::Off,
                     ] {
-                        if ui
-                            .selectable_value(&mut self.snap, div, div.label())
-                            .changed()
-                        {
+                        let resp = ui.selectable_value(&mut self.snap, div, div.label());
+                        if resp.changed() {
                             *editor_focus = EditorFocus::PianoRoll;
+                        }
+                        if resp.clicked() {
+                            ui.close();
                         }
                     }
                 });
@@ -442,17 +444,18 @@ impl PianoRollView {
             }
             ui.add_space(10.0);
             let scale_text = self.scale.map_or_else(
-                || "Off".to_owned(),
+                || "Scale: Off".to_owned(),
                 |(root, kind)| format!("{} {}", KEY_NAMES[usize::from(root % 12)], kind.label()),
             );
-            egui::ComboBox::from_id_salt("piano_roll_scale")
-                .selected_text(scale_text)
+            theme::Dropdown::new("piano_roll_scale", scale_text)
+                .small()
                 .width(if narrow { 92.0 } else { 132.0 })
-                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                .show_ui(ui, |ui| {
+                .tooltip("Highlight the rows of a scale; the root is marked on the keys")
+                .show(ui, |ui| {
                     ui.set_min_width(220.0);
                     if ui.selectable_label(self.scale.is_none(), "Off").clicked() {
                         self.scale = None;
+                        ui.close();
                     }
                     ui.separator();
                     let (root, kind) = self.scale.unwrap_or((0, ScaleKind::Major));
@@ -481,9 +484,7 @@ impl PianoRollView {
                             self.scale = Some((root, option));
                         }
                     }
-                })
-                .response
-                .on_hover_text("Highlight the rows of a scale; the root is marked on the keys");
+                });
             if ui
                 .add(
                     Button::new("Ghosts")
@@ -1009,31 +1010,44 @@ impl PianoRollView {
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut self.show_raw_values, "Raw ticks/MIDI");
             if !clip.notes.is_empty() {
-                let change = egui::ComboBox::from_label("Note").width(156.0).show_index(
-                    ui,
-                    &mut index,
-                    clip.notes.len(),
-                    |index| {
-                        let note = &clip.notes[index];
-                        if self.show_raw_values {
-                            format!(
-                                "{} · MIDI {} · tick {}",
-                                index + 1,
-                                note.pitch,
-                                note.start_tick
-                            )
-                        } else {
-                            format!(
-                                "{} · {} · {}",
-                                index + 1,
-                                pitch_name(note.pitch),
-                                tick_to_musical_position(note.start_tick, sig)
-                            )
+                let label_of = |index: usize| {
+                    let note = &clip.notes[index];
+                    if self.show_raw_values {
+                        format!(
+                            "{} · MIDI {} · tick {}",
+                            index + 1,
+                            note.pitch,
+                            note.start_tick
+                        )
+                    } else {
+                        format!(
+                            "{} · {} · {}",
+                            index + 1,
+                            pitch_name(note.pitch),
+                            tick_to_musical_position(note.start_tick, sig)
+                        )
+                    }
+                };
+                let selected_label = label_of(index);
+                let mut note_changed = false;
+                theme::Dropdown::new("note_editor_note", selected_label)
+                    .small()
+                    .width(156.0)
+                    .accessible_label("Note")
+                    .show(ui, |ui| {
+                        ui.set_min_width(220.0);
+                        for i in 0..clip.notes.len() {
+                            if ui.selectable_label(i == index, label_of(i)).clicked() {
+                                if i != index {
+                                    index = i;
+                                    note_changed = true;
+                                }
+                                ui.close();
+                            }
                         }
-                    },
-                );
+                    });
                 let note = clip.notes[index];
-                if change.changed() {
+                if note_changed {
                     focus_piano_roll(ui, editor_focus);
                     self.selected_notes.clear();
                     self.selected_notes.push(note.id);

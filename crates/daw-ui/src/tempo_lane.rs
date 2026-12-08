@@ -195,14 +195,18 @@ impl TempoLane {
                         )
                         .to_string(),
                     );
-                    ui.add(
+                    crate::theme::value_box(
+                        ui,
                         egui::DragValue::new(&mut edit.point.bpm)
                             .range(MIN_BPM..=MAX_BPM)
                             .fixed_decimals(1)
                             .speed(0.2)
                             .suffix(" BPM"),
                     );
-                    if ui.button("Apply").clicked() {
+                    if ui
+                        .add(crate::theme::Button::primary("Apply").small())
+                        .clicked()
+                    {
                         changed |= apply_edit(project, edit, false);
                         ui.close();
                     }
