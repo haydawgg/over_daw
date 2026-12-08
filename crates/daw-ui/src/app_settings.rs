@@ -46,6 +46,10 @@ pub(crate) struct AppSettings {
     /// Which of the input device's channels feed the stereo take.
     #[serde(default)]
     pub input_channels: daw_engine::InputChannelMap,
+    /// Requested output sample rate in Hz (`None` = device default).
+    pub output_sample_rate: Option<u32>,
+    /// Requested fixed output buffer size in frames (`None` = driver default).
+    pub output_buffer_size: Option<u32>,
     /// Shifts recorded audio earlier by this many milliseconds to cancel interface latency.
     pub record_offset_ms: f32,
 }
@@ -66,6 +70,8 @@ impl Default for AppSettings {
             record_audio: false,
             input_device: None,
             input_channels: daw_engine::InputChannelMap::default(),
+            output_sample_rate: None,
+            output_buffer_size: None,
             record_offset_ms: 0.0,
         }
     }
@@ -108,6 +114,15 @@ impl AppSettings {
         } else {
             defaults.record_offset_ms
         };
+        if settings
+            .output_sample_rate
+            .is_some_and(|rate| !daw_engine::STANDARD_SAMPLE_RATES.contains(&rate))
+        {
+            settings.output_sample_rate = None;
+        }
+        if let Some(buffer) = settings.output_buffer_size {
+            settings.output_buffer_size = Some(daw_engine::clamp_buffer_size(buffer, None, None));
+        }
         settings.recent_projects.dedup();
         settings.recent_projects.truncate(MAX_RECENT_PROJECTS);
         Some(settings)
@@ -149,6 +164,8 @@ mod tests {
             record_audio: true,
             input_device: Some("Mic".to_owned()),
             input_channels: daw_engine::InputChannelMap::Mono(2),
+            output_sample_rate: Some(48_000),
+            output_buffer_size: Some(256),
             record_offset_ms: 12.0,
             mixer_tab: true,
         };
@@ -157,7 +174,7 @@ mod tests {
 
         std::fs::write(
             &path,
-            r#"{"metronome_gain": 7.0, "count_in_bars": 9, "ui_zoom": 9.0, "inspector_width": 10.0}"#,
+            r#"{"metronome_gain": 7.0, "count_in_bars": 9, "ui_zoom": 9.0, "inspector_width": 10.0, "output_sample_rate": 12345, "output_buffer_size": 99999}"#,
         )
         .unwrap();
         let loaded = AppSettings::load_from(&path).unwrap();
@@ -173,6 +190,8 @@ mod tests {
             loaded.input_channels,
             daw_engine::InputChannelMap::StereoPair(0)
         );
+        assert_eq!(loaded.output_sample_rate, None, "unknown rates are dropped");
+        assert_eq!(loaded.output_buffer_size, Some(8192), "buffers clamp");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

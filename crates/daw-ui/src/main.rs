@@ -201,6 +201,9 @@ struct DawApp {
     audio_error: Option<String>,
     /// Why the opened backend differs from the requested one, when it fell back.
     audio_backend_note: Option<String>,
+    /// Requested output sample rate / buffer size (persisted in app settings).
+    output_sample_rate: Option<u32>,
+    output_buffer_size: Option<u32>,
 
     midi: MidiInput,
 
@@ -305,6 +308,8 @@ impl DawApp {
             selected_device: None,
             audio_error: None,
             audio_backend_note: None,
+            output_sample_rate: settings.output_sample_rate,
+            output_buffer_size: settings.output_buffer_size,
             midi: MidiInput::new(available_midi_ports),
             transport: TransportBar::default(),
             timeline: TimelineView::default(),
@@ -576,6 +581,8 @@ impl DawApp {
             record_audio: self.recording.record_audio,
             input_device: self.recording.input_device.clone(),
             input_channels: self.recording.input_channel_map,
+            output_sample_rate: self.output_sample_rate,
+            output_buffer_size: self.output_buffer_size,
             record_offset_ms: self.recording.offset_ms,
         }
     }
@@ -641,7 +648,15 @@ impl DawApp {
         self.audio_error = None;
         self.latest_telemetry = None;
         self.status_bar.reset_engine_load();
-        let (host, ch) = match AudioHost::start(host_id, device_name, &self.project) {
+        let (host, ch) = match AudioHost::start_with_options(
+            host_id,
+            device_name,
+            daw_engine::AudioOutputOptions {
+                sample_rate: self.output_sample_rate,
+                buffer_size: self.output_buffer_size,
+            },
+            &self.project,
+        ) {
             Ok(connected) => connected,
             Err(err) => {
                 self.audio_error = Some(err.to_string());
@@ -672,6 +687,15 @@ impl DawApp {
             )),
             _ => None,
         };
+        if let Some(note) = &host.fallback_note {
+            match &mut self.audio_backend_note {
+                Some(existing) => {
+                    existing.push(' ');
+                    existing.push_str(note);
+                }
+                None => self.audio_backend_note = Some(note.clone()),
+            }
+        }
         // Inputs belong to the backend that actually opened: refresh the list
         // for it and drop a remembered device it does not offer.
         self.recording.available_inputs =
