@@ -45,7 +45,7 @@ use daw_core::{
 use daw_engine::{
     AudioBufferCache, AudioHost, AudioHostInfo, EngineChannels, HostId, OutputDeviceInfo,
     clap_host::{ClapPluginGarbage, ClapPluginRole},
-    list_available_hosts, list_midi_input_ports, list_output_devices,
+    list_available_hosts, list_input_devices, list_midi_input_ports, list_output_devices,
 };
 use eframe::egui;
 use engine_commands::EngineCommands;
@@ -199,6 +199,8 @@ struct DawApp {
     available_devices: Vec<OutputDeviceInfo>,
     selected_device: Option<String>,
     audio_error: Option<String>,
+    /// Why the opened backend differs from the requested one, when it fell back.
+    audio_backend_note: Option<String>,
 
     midi: MidiInput,
 
@@ -302,6 +304,7 @@ impl DawApp {
             available_devices,
             selected_device: None,
             audio_error: None,
+            audio_backend_note: None,
             midi: MidiInput::new(available_midi_ports),
             transport: TransportBar::default(),
             timeline: TimelineView::default(),
@@ -658,6 +661,41 @@ impl DawApp {
         self.selected_host_id = Some(host.host_id);
         self.selected_device = Some(host.device_name.clone());
         self.available_devices = list_output_devices(Some(host.host_id)).unwrap_or_default();
+        // The opened backend is the effective one; say so when it fell back
+        // from what was requested.
+        self.audio_backend_note = match host_id {
+            Some(requested) if requested != host.host_id => Some(format!(
+                "Requested {} is unavailable; using {} instead.",
+                requested.name(),
+                host.host_id.name()
+            )),
+            _ => None,
+        };
+        // Inputs belong to the backend that actually opened: refresh the list
+        // for it and drop a remembered device it does not offer.
+        self.recording.available_inputs =
+            list_input_devices(Some(host.host_id)).unwrap_or_default();
+        self.recording.inputs_listed = true;
+        if let Some(want) = self.recording.input_device.clone()
+            && !self.recording.available_inputs.is_empty()
+            && !self
+                .recording
+                .available_inputs
+                .iter()
+                .any(|device| device.name == want)
+        {
+            self.recording.input_device = None;
+            self.recording.input_failure = None;
+            self.set_status(
+                format!(
+                    "Input “{want}” isn't offered by {}; using the system default",
+                    host.host_id.name()
+                ),
+                false,
+                self.last_ui_time,
+            );
+        }
+        self.recording.input_failure = None;
         self.transport.reset_stream_state(host.sample_rate);
 
         self.engine_track_ids = self.project.tracks.iter().map(|t| t.id).collect();
@@ -1869,6 +1907,20 @@ impl eframe::App for DawApp {
                         metronome_enabled: &mut self.metronome_enabled,
                         metronome_gain: &mut self.metronome_gain,
                         count_in_flash,
+                        armed_track_name: self
+                            .project
+                            .tracks
+                            .iter()
+                            .find(|t| t.armed && t.accepts_clips())
+                            .map(|t| t.name.clone()),
+                        audio_input_name: Some(
+                            self.recording
+                                .live_input
+                                .as_ref()
+                                .map(|input| input.device_name.clone())
+                                .or_else(|| self.recording.input_device.clone())
+                                .unwrap_or_else(|| "System default".to_owned()),
+                        ),
                     },
                     transport::TransportMasterUi {
                         volume: &mut self.project.master_volume,
@@ -1885,6 +1937,10 @@ impl eframe::App for DawApp {
                 }
                 if transport_out.open_audio_settings {
                     self.show_audio_settings = true;
+                }
+                if transport_out.monitor_toggled {
+                    // An explicit monitor toggle retries a cached input failure.
+                    self.recording.input_failure = None;
                 }
                 if transport_out.metronome_changed {
                     self.send_metronome_params();
@@ -2497,6 +2553,11 @@ impl eframe::App for DawApp {
         }
 
         self.draw_audio_settings(&ctx, ui_time);
+        if !self.show_audio_settings {
+            // Every close path (window X, Escape, top-bar toggle) lands here;
+            // monitoring/recording reopen the input on their own if needed.
+            self.recording.input_testing = false;
+        }
         self.draw_clap_editor_window(&ctx, ui_time);
         self.draw_shortcuts_window(&ctx);
         if self

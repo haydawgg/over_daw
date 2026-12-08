@@ -13,6 +13,11 @@ impl DawApp {
             return;
         }
         let mut open = self.show_audio_settings;
+        // Escape closes the settings window (it owns Escape while open, so the
+        // recording-cancel route in `handle_keyboard_input` yields to it).
+        if ctx.input(|input| input.key_pressed(egui::Key::Escape)) && !ctx.text_edit_focused() {
+            open = false;
+        }
         // Opens under its toolbar button (top right), clear of the menu, transport, and
         // inspector; it can still be dragged anywhere.
         let content = ctx.content_rect();
@@ -106,6 +111,13 @@ impl DawApp {
                 if let Some(host) = &self.audio_host {
                     ui.label(format!("{} Hz · {} channels · {}", host.sample_rate, host.channels, host.host_id.name()));
                 }
+                if let Some(note) = &self.audio_backend_note {
+                    ui.label(
+                        egui::RichText::new(note.as_str())
+                            .size(12.0)
+                            .color(crate::theme::palette::TEXT_MUTED),
+                    );
+                }
 
                 ui.separator();
                 ui.label(crate::theme::heading("Audio input"));
@@ -179,6 +191,7 @@ impl DawApp {
                     if ui
                         .add(
                             crate::theme::Button::new(if testing { "Stop Test" } else { "Test Input" })
+                                .with_icon(crate::theme::Icon::Mic)
                                 .small()
                                 .toggled(testing, crate::theme::role::ONLINE, crate::theme::OnStyle::Tint)
                                 .tooltip("Open the input and show its level in the status bar"),
@@ -186,6 +199,10 @@ impl DawApp {
                         .clicked()
                     {
                         self.recording.input_testing = !testing;
+                        if self.recording.input_testing {
+                            // An explicit re-test retries a cached open failure.
+                            self.recording.input_failure = None;
+                        }
                     }
                     if let Some(input) = &self.recording.live_input {
                         ui.weak(format!("{} · {} Hz", input.device_name, input.sample_rate));
@@ -194,6 +211,9 @@ impl DawApp {
 
                 ui.separator();
                 ui.label(crate::theme::heading("MIDI input"));
+                if self.audio_host.is_none() {
+                    ui.weak("MIDI input needs an active audio output — choose one under Audio output above.");
+                }
                 let mut picked_midi = self.midi.selected_port.clone();
                 ui.horizontal(|ui| {
                     crate::theme::caption_fixed(ui, "Port");

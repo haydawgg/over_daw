@@ -22,6 +22,10 @@ pub struct TransportRecordUi<'a> {
     pub metronome_gain: &'a mut f32,
     /// 0..=1 flash at each count-in beat (1 right on the beat).
     pub count_in_flash: f32,
+    /// Name of the armed track recording lands on, when one is armed.
+    pub armed_track_name: Option<String>,
+    /// Display name of the active audio input ("System default" when unset).
+    pub audio_input_name: Option<String>,
 }
 
 /// Master output shown at the right end of the transport row, visible in every view.
@@ -43,6 +47,7 @@ pub struct TransportOutput {
     pub record_toggled: bool,
     pub open_audio_settings: bool,
     pub metronome_changed: bool,
+    pub monitor_toggled: bool,
 }
 
 /// Transient UI state for the DAW transport bar (canonical settings live in `TransportState`).
@@ -361,17 +366,48 @@ impl TransportBar {
                     ) {
                         *record.record_audio = audio;
                     }
+                    let armed = record
+                        .armed_track_name
+                        .as_deref()
+                        .unwrap_or("the armed track");
                     if audio {
-                        ui.weak(
-                            "Records the audio input (Audio & MIDI Settings) onto the armed track.",
-                        );
-                        ui.checkbox(record.monitor_audio, "Monitor input")
-                            .on_hover_text(
-                                "Hear the input through the armed track's effects and fader. \
-                                 Use headphones: speakers can feed back into a microphone.",
+                        let input_name = record
+                            .audio_input_name
+                            .as_deref()
+                            .unwrap_or("System default");
+                        ui.weak(format!(
+                            "Records the audio input ({input_name}) onto {armed}."
+                        ));
+                        ui.horizontal(|ui| {
+                            let (icon_rect, _) = ui
+                                .allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+                            theme::paint_icon(
+                                ui.painter(),
+                                Icon::Mic,
+                                icon_rect.center(),
+                                13.0,
+                                palette::TEXT_MUTED,
                             );
+                            if ui
+                                .checkbox(record.monitor_audio, "Monitor input")
+                                .on_hover_text(
+                                    "Hear the input through the armed track's effects and fader. \
+                                     Use headphones: speakers can feed back into a microphone.",
+                                )
+                                .clicked()
+                            {
+                                out.monitor_toggled = true;
+                            }
+                        });
+                        if ui
+                            .add(Button::new("Audio & MIDI Settings…").small())
+                            .clicked()
+                        {
+                            out.open_audio_settings = true;
+                            ui.close();
+                        }
                     } else {
-                        ui.weak("Records MIDI notes onto the armed track.");
+                        ui.weak(format!("Records MIDI notes onto {armed}."));
                     }
                     ui.add_space(6.0);
                     ui.label(theme::heading("Count-in"));
@@ -401,6 +437,15 @@ impl TransportBar {
                         }
                     });
                 });
+
+            if let Some(armed) = &record.armed_track_name {
+                ui.label(
+                    egui::RichText::new(format!("→ {armed}"))
+                        .size(11.0)
+                        .color(palette::TEXT_MUTED),
+                )
+                .on_hover_text("Recording goes to this track");
+            }
 
             // Loop range values, edited in the readout capsule below; the toggle
             // itself sits here beside the metronome. From/To read and edit as
@@ -1117,6 +1162,8 @@ mod tests {
                             metronome_enabled: &mut metronome_enabled,
                             metronome_gain: &mut metronome_gain,
                             count_in_flash: 1.0,
+                            armed_track_name: None,
+                            audio_input_name: None,
                         },
                         TransportMasterUi {
                             volume: &mut master_volume,

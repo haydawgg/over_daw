@@ -25,6 +25,7 @@ impl DawApp {
         let mut recorded_off: Vec<u8> = Vec::new();
         let mut toggle_play = false;
         let mut panic_all = false;
+        let mut escape_cancel_recording = false;
         let mut undo_requested = false;
         let mut redo_requested = false;
         let mut save_requested = false;
@@ -66,7 +67,19 @@ impl DawApp {
                 toggle_play = true;
             }
             if input.key_pressed(egui::Key::Escape) {
-                panic_all = true;
+                // A dialog that owns Escape (shortcuts window, title rename,
+                // inline track/clip renames) receives it first. Next, an
+                // active count-in or take is cancelled without saving.
+                // Anything else just releases stuck notes.
+                let dialog_owns_escape = self.show_shortcuts
+                    || self.project_title_draft.is_some()
+                    || self.timeline.is_renaming()
+                    || self.mixer.is_renaming();
+                if self.recording.session.is_some() && !dialog_owns_escape {
+                    escape_cancel_recording = true;
+                } else if !dialog_owns_escape {
+                    panic_all = true;
+                }
             }
             if self.computer_keyboard_enabled && no_cmd_mod {
                 if input.key_pressed(egui::Key::Z) {
@@ -122,7 +135,10 @@ impl DawApp {
         if toggle_play {
             self.toggle_play_or_finish_recording(ui_time);
         }
-        if panic_all {
+        if escape_cancel_recording {
+            self.finish_recording(ui_time, false);
+            self.panic_all_notes();
+        } else if panic_all {
             self.panic_all_notes();
         } else {
             for cmd in pending_cmds {
