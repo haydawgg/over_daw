@@ -1,0 +1,304 @@
+//! OverDAW EQ: a 5-band parametric equalizer (high-pass, two shelves, two
+//! peaks) plus a low-pass, all bypassed when flat so unity settings are
+//! bit-transparent.
+
+use clack_plugin::plugin::features::{AUDIO_EFFECT, EQUALIZER, MIXING, STEREO};
+
+use crate::dsp::{
+    Smoothed, StereoBiquad, db_to_gain, high_shelf_coeffs, highpass_coeffs, low_shelf_coeffs,
+    lowpass_coeffs, peaking_coeffs,
+};
+use crate::framework::{Kernel, ParamSpec, PluginInfo, Unit};
+
+const HP_ON: usize = 0;
+const HP_FREQ: usize = 1;
+const LOW_FREQ: usize = 2;
+const LOW_GAIN: usize = 3;
+const LOW_MID_FREQ: usize = 4;
+const LOW_MID_GAIN: usize = 5;
+const LOW_MID_Q: usize = 6;
+const HIGH_MID_FREQ: usize = 7;
+const HIGH_MID_GAIN: usize = 8;
+const HIGH_MID_Q: usize = 9;
+const HIGH_FREQ: usize = 10;
+const HIGH_GAIN: usize = 11;
+const LP_ON: usize = 12;
+const LP_FREQ: usize = 13;
+const OUTPUT: usize = 14;
+
+const SHELF_Q: f32 = core::f32::consts::FRAC_1_SQRT_2;
+
+const PARAMS: &[ParamSpec] = &[
+    ParamSpec::new(0, "HPF On", 0.0, 1.0, 0.0, Unit::Plain).stepped(),
+    ParamSpec::new(1, "HPF Freq", 20.0, 500.0, 80.0, Unit::Hertz),
+    ParamSpec::new(2, "Low Freq", 30.0, 500.0, 100.0, Unit::Hertz),
+    ParamSpec::new(3, "Low Gain", -18.0, 18.0, 0.0, Unit::Decibels),
+    ParamSpec::new(4, "Low-Mid Freq", 100.0, 3000.0, 400.0, Unit::Hertz),
+    ParamSpec::new(5, "Low-Mid Gain", -18.0, 18.0, 0.0, Unit::Decibels),
+    ParamSpec::new(6, "Low-Mid Q", 0.3, 8.0, 1.0, Unit::Plain),
+    ParamSpec::new(7, "High-Mid Freq", 500.0, 10_000.0, 2500.0, Unit::Hertz),
+    ParamSpec::new(8, "High-Mid Gain", -18.0, 18.0, 0.0, Unit::Decibels),
+    ParamSpec::new(9, "High-Mid Q", 0.3, 8.0, 1.0, Unit::Plain),
+    ParamSpec::new(10, "High Freq", 2000.0, 18_000.0, 8000.0, Unit::Hertz),
+    ParamSpec::new(11, "High Gain", -18.0, 18.0, 0.0, Unit::Decibels),
+    ParamSpec::new(12, "LPF On", 0.0, 1.0, 0.0, Unit::Plain).stepped(),
+    ParamSpec::new(13, "LPF Freq", 1000.0, 20_000.0, 16_000.0, Unit::Hertz),
+    ParamSpec::new(14, "Output", -18.0, 18.0, 0.0, Unit::Decibels),
+];
+
+/// Coefficient inputs a band was last computed from, to skip redundant work.
+#[derive(Clone, Copy)]
+struct BandCoeffs {
+    freq: f32,
+    gain_db: f32,
+    q: f32,
+}
+
+impl BandCoeffs {
+    const EMPTY: Self = Self {
+        freq: f32::NAN,
+        gain_db: f32::NAN,
+        q: f32::NAN,
+    };
+
+    fn needs_update(self, freq: f32, gain_db: f32, q: f32) -> bool {
+        !self.freq.is_finite()
+            || (freq - self.freq).abs() > self.freq.abs() * 1e-4 + 0.01
+            || (gain_db - self.gain_db).abs() > 1e-3
+            || (q - self.q).abs() > 1e-4
+    }
+}
+
+pub struct Eq {
+    sample_rate: f32,
+    high_pass: StereoBiquad,
+    low_shelf: StereoBiquad,
+    low_mid: StereoBiquad,
+    high_mid: StereoBiquad,
+    high_shelf: StereoBiquad,
+    low_pass: StereoBiquad,
+    high_pass_coeffs: BandCoeffs,
+    low_coeffs: BandCoeffs,
+    low_mid_coeffs: BandCoeffs,
+    high_mid_coeffs: BandCoeffs,
+    high_coeffs: BandCoeffs,
+    low_pass_coeffs: BandCoeffs,
+    hp_freq: Smoothed,
+    low_freq: Smoothed,
+    low_gain: Smoothed,
+    low_mid_freq: Smoothed,
+    low_mid_gain: Smoothed,
+    low_mid_q: Smoothed,
+    high_mid_freq: Smoothed,
+    high_mid_gain: Smoothed,
+    high_mid_q: Smoothed,
+    high_freq: Smoothed,
+    high_gain: Smoothed,
+    lp_freq: Smoothed,
+    output: Smoothed,
+}
+
+impl Eq {
+    fn clamped_freq(freq: f32, sample_rate: f32) -> f32 {
+        freq.clamp(10.0, sample_rate * 0.49)
+    }
+}
+
+impl Kernel for Eq {
+    const INFO: PluginInfo = PluginInfo {
+        id: "org.overdaw.eq",
+        name: "OverDAW EQ",
+        description: "5-band parametric equalizer with high/low-pass filters",
+        features: &[AUDIO_EFFECT, EQUALIZER, MIXING, STEREO],
+        instrument: false,
+        params: PARAMS,
+    };
+
+    fn new(sample_rate: f32, _max_frames: usize) -> Self {
+        let smoothed = || Smoothed::new(0.02, sample_rate);
+        Self {
+            sample_rate,
+            high_pass: StereoBiquad::new(),
+            low_shelf: StereoBiquad::new(),
+            low_mid: StereoBiquad::new(),
+            high_mid: StereoBiquad::new(),
+            high_shelf: StereoBiquad::new(),
+            low_pass: StereoBiquad::new(),
+            high_pass_coeffs: BandCoeffs::EMPTY,
+            low_coeffs: BandCoeffs::EMPTY,
+            low_mid_coeffs: BandCoeffs::EMPTY,
+            high_mid_coeffs: BandCoeffs::EMPTY,
+            high_coeffs: BandCoeffs::EMPTY,
+            low_pass_coeffs: BandCoeffs::EMPTY,
+            hp_freq: smoothed(),
+            low_freq: smoothed(),
+            low_gain: smoothed(),
+            low_mid_freq: smoothed(),
+            low_mid_gain: smoothed(),
+            low_mid_q: smoothed(),
+            high_mid_freq: smoothed(),
+            high_mid_gain: smoothed(),
+            high_mid_q: smoothed(),
+            high_freq: smoothed(),
+            high_gain: smoothed(),
+            lp_freq: smoothed(),
+            output: smoothed(),
+        }
+    }
+
+    fn reset(&mut self) {
+        for band in [
+            &mut self.high_pass,
+            &mut self.low_shelf,
+            &mut self.low_mid,
+            &mut self.high_mid,
+            &mut self.high_shelf,
+            &mut self.low_pass,
+        ] {
+            band.reset();
+        }
+        for smoother in [
+            &mut self.hp_freq,
+            &mut self.low_freq,
+            &mut self.low_gain,
+            &mut self.low_mid_freq,
+            &mut self.low_mid_gain,
+            &mut self.low_mid_q,
+            &mut self.high_mid_freq,
+            &mut self.high_mid_gain,
+            &mut self.high_mid_q,
+            &mut self.high_freq,
+            &mut self.high_gain,
+            &mut self.lp_freq,
+            &mut self.output,
+        ] {
+            smoother.reset();
+        }
+        self.high_pass_coeffs = BandCoeffs::EMPTY;
+        self.low_coeffs = BandCoeffs::EMPTY;
+        self.low_mid_coeffs = BandCoeffs::EMPTY;
+        self.high_mid_coeffs = BandCoeffs::EMPTY;
+        self.high_coeffs = BandCoeffs::EMPTY;
+        self.low_pass_coeffs = BandCoeffs::EMPTY;
+    }
+
+    fn render(&mut self, params: &[f32], left: &mut [f32], right: &mut [f32]) {
+        let sr = self.sample_rate;
+        let hp_on = params[HP_ON] >= 0.5;
+        let lp_on = params[LP_ON] >= 0.5;
+        for (l, r) in left.iter_mut().zip(right.iter_mut()) {
+            let hp_freq = Self::clamped_freq(self.hp_freq.next(params[HP_FREQ]), sr);
+            if self
+                .high_pass_coeffs
+                .needs_update(hp_freq, 0.0, core::f32::consts::FRAC_1_SQRT_2)
+            {
+                self.high_pass.set_coeffs(highpass_coeffs(
+                    hp_freq,
+                    core::f32::consts::FRAC_1_SQRT_2,
+                    sr,
+                ));
+                self.high_pass_coeffs = BandCoeffs {
+                    freq: hp_freq,
+                    gain_db: 0.0,
+                    q: core::f32::consts::FRAC_1_SQRT_2,
+                };
+            }
+            let low_freq = Self::clamped_freq(self.low_freq.next(params[LOW_FREQ]), sr);
+            let low_gain = self.low_gain.next(params[LOW_GAIN]);
+            if self.low_coeffs.needs_update(low_freq, low_gain, SHELF_Q) {
+                self.low_shelf
+                    .set_coeffs(low_shelf_coeffs(low_freq, low_gain, SHELF_Q, sr));
+                self.low_coeffs = BandCoeffs {
+                    freq: low_freq,
+                    gain_db: low_gain,
+                    q: SHELF_Q,
+                };
+            }
+            let low_mid_freq = Self::clamped_freq(self.low_mid_freq.next(params[LOW_MID_FREQ]), sr);
+            let low_mid_gain = self.low_mid_gain.next(params[LOW_MID_GAIN]);
+            let low_mid_q = self.low_mid_q.next(params[LOW_MID_Q]);
+            if self
+                .low_mid_coeffs
+                .needs_update(low_mid_freq, low_mid_gain, low_mid_q)
+            {
+                self.low_mid
+                    .set_coeffs(peaking_coeffs(low_mid_freq, low_mid_gain, low_mid_q, sr));
+                self.low_mid_coeffs = BandCoeffs {
+                    freq: low_mid_freq,
+                    gain_db: low_mid_gain,
+                    q: low_mid_q,
+                };
+            }
+            let high_mid_freq =
+                Self::clamped_freq(self.high_mid_freq.next(params[HIGH_MID_FREQ]), sr);
+            let high_mid_gain = self.high_mid_gain.next(params[HIGH_MID_GAIN]);
+            let high_mid_q = self.high_mid_q.next(params[HIGH_MID_Q]);
+            if self
+                .high_mid_coeffs
+                .needs_update(high_mid_freq, high_mid_gain, high_mid_q)
+            {
+                self.high_mid.set_coeffs(peaking_coeffs(
+                    high_mid_freq,
+                    high_mid_gain,
+                    high_mid_q,
+                    sr,
+                ));
+                self.high_mid_coeffs = BandCoeffs {
+                    freq: high_mid_freq,
+                    gain_db: high_mid_gain,
+                    q: high_mid_q,
+                };
+            }
+            let high_freq = Self::clamped_freq(self.high_freq.next(params[HIGH_FREQ]), sr);
+            let high_gain = self.high_gain.next(params[HIGH_GAIN]);
+            if self.high_coeffs.needs_update(high_freq, high_gain, SHELF_Q) {
+                self.high_shelf
+                    .set_coeffs(high_shelf_coeffs(high_freq, high_gain, SHELF_Q, sr));
+                self.high_coeffs = BandCoeffs {
+                    freq: high_freq,
+                    gain_db: high_gain,
+                    q: SHELF_Q,
+                };
+            }
+            let lp_freq = Self::clamped_freq(self.lp_freq.next(params[LP_FREQ]), sr);
+            if self
+                .low_pass_coeffs
+                .needs_update(lp_freq, 0.0, core::f32::consts::FRAC_1_SQRT_2)
+            {
+                self.low_pass.set_coeffs(lowpass_coeffs(
+                    lp_freq,
+                    core::f32::consts::FRAC_1_SQRT_2,
+                    sr,
+                ));
+                self.low_pass_coeffs = BandCoeffs {
+                    freq: lp_freq,
+                    gain_db: 0.0,
+                    q: core::f32::consts::FRAC_1_SQRT_2,
+                };
+            }
+
+            let mut sample = (*l, *r);
+            if hp_on {
+                sample = self.high_pass.process(sample.0, sample.1);
+            }
+            if low_gain.abs() >= 0.01 {
+                sample = self.low_shelf.process(sample.0, sample.1);
+            }
+            if low_mid_gain.abs() >= 0.01 {
+                sample = self.low_mid.process(sample.0, sample.1);
+            }
+            if high_mid_gain.abs() >= 0.01 {
+                sample = self.high_mid.process(sample.0, sample.1);
+            }
+            if high_gain.abs() >= 0.01 {
+                sample = self.high_shelf.process(sample.0, sample.1);
+            }
+            if lp_on {
+                sample = self.low_pass.process(sample.0, sample.1);
+            }
+            let output_gain = db_to_gain(self.output.next(params[OUTPUT]));
+            *l = sample.0 * output_gain;
+            *r = sample.1 * output_gain;
+        }
+    }
+}

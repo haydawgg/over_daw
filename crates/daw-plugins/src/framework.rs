@@ -7,12 +7,13 @@
 use std::ffi::CStr;
 use std::io::{Read, Write};
 use std::marker::PhantomData;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use clack_extensions::audio_ports::{
     AudioPortFlags, AudioPortInfo, AudioPortInfoWriter, AudioPortType, PluginAudioPorts,
     PluginAudioPortsImpl,
 };
+use clack_extensions::latency::{PluginLatency, PluginLatencyImpl};
 use clack_extensions::note_ports::{
     NoteDialect, NoteDialects, NotePortInfo, NotePortInfoWriter, PluginNotePorts,
     PluginNotePortsImpl,
@@ -30,7 +31,7 @@ use clack_plugin::stream::{InputStream, OutputStream};
 use clack_plugin::utils::Cookie;
 
 /// Upper bound on parameters per plugin, so the audio thread can keep a fixed-size copy.
-pub const MAX_PARAMS: usize = 16;
+pub const MAX_PARAMS: usize = 24;
 /// Pitch-bend range applied to MIDI pitch-wheel messages, in semitones.
 pub const PITCH_BEND_RANGE: f32 = 2.0;
 
@@ -179,6 +180,11 @@ pub trait Kernel: Send + Sized + 'static {
         self.reset();
     }
     fn pitch_bend(&mut self, _semitones: f32) {}
+    /// Processing latency in samples at `sample_rate` (reported to hosts for
+    /// plugin delay compensation; the kernel's own delay must match it).
+    fn latency_samples(_sample_rate: f32) -> u32 {
+        0
+    }
     /// Renders one span of audio. Effects receive their input already in `left`/`right`;
     /// instruments receive silence. `params` is indexed like [`PluginInfo::params`].
     fn render(&mut self, params: &[f32], left: &mut [f32], right: &mut [f32]);
@@ -187,6 +193,7 @@ pub trait Kernel: Send + Sized + 'static {
 /// Parameter values shared between the main and audio threads (f64 bits per slot).
 pub struct SharedParams {
     values: [AtomicU64; MAX_PARAMS],
+    latency: AtomicU32,
 }
 
 impl SharedParams {
@@ -194,7 +201,10 @@ impl SharedParams {
         let values = std::array::from_fn(|index| {
             AtomicU64::new(specs.get(index).map_or(0.0, |spec| spec.default).to_bits())
         });
-        Self { values }
+        Self {
+            values,
+            latency: AtomicU32::new(0),
+        }
     }
 
     fn get(&self, index: usize) -> f64 {
@@ -203,6 +213,14 @@ impl SharedParams {
 
     fn set(&self, index: usize, value: f64) {
         self.values[index].store(value.to_bits(), Ordering::Relaxed);
+    }
+
+    fn set_latency(&self, latency: u32) {
+        self.latency.store(latency, Ordering::Relaxed);
+    }
+
+    fn latency(&self) -> u32 {
+        self.latency.load(Ordering::Relaxed)
     }
 }
 
@@ -233,6 +251,7 @@ impl<K: Kernel> Plugin for BuiltinPlugin<K> {
     fn declare_extensions(builder: &mut PluginExtensions<Self>, _shared: Option<&SharedParams>) {
         builder
             .register::<PluginAudioPorts>()
+            .register::<PluginLatency>()
             .register::<PluginParams>()
             .register::<PluginState>();
         if K::INFO.instrument {
@@ -372,6 +391,12 @@ impl<K: Kernel> PluginMainThreadParams for BuiltinMainThread<'_, K> {
     }
 }
 
+impl<K: Kernel> PluginLatencyImpl for BuiltinMainThread<'_, K> {
+    fn get(&self) -> u32 {
+        self.shared.latency()
+    }
+}
+
 impl<K: Kernel> PluginStateImpl for BuiltinMainThread<'_, K> {
     fn save(&self, output: &mut OutputStream) -> Result<(), PluginError> {
         output.write_all(STATE_MAGIC)?;
@@ -419,8 +444,10 @@ impl<'a, K: Kernel> PluginAudioProcessor<'a, SharedParams, BuiltinMainThread<'a,
         audio_config: PluginAudioConfiguration,
     ) -> Result<Self, PluginError> {
         let max_frames = (audio_config.max_frames_count as usize).max(1);
+        let kernel = K::new(audio_config.sample_rate as f32, max_frames);
+        shared.set_latency(K::latency_samples(audio_config.sample_rate as f32));
         Ok(Self {
-            kernel: K::new(audio_config.sample_rate as f32, max_frames),
+            kernel,
             shared,
             params: [0.0; MAX_PARAMS],
             scratch: vec![0.0; max_frames].into_boxed_slice(),

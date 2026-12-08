@@ -14,16 +14,20 @@ mod compressor;
 mod delay;
 mod drums;
 pub mod dsp;
+mod eq;
 mod framework;
 mod keys;
+mod limiter;
 mod reverb;
 
 pub use chorus::Chorus;
 pub use compressor::Compressor;
 pub use delay::Delay;
 pub use drums::Drums;
+pub use eq::Eq;
 pub use framework::{BuiltinPlugin, Kernel, MAX_PARAMS, ParamSpec, PluginInfo, Unit};
 pub use keys::FmKeys;
+pub use limiter::Limiter;
 pub use reverb::Reverb;
 
 pub const VENDOR: &str = "OverDAW";
@@ -45,6 +49,8 @@ pub fn preset_state(plugin_id: &str, overrides: &[(u32, f64)]) -> Option<Vec<u8>
         Compressor::INFO,
         Reverb::INFO,
         Delay::INFO,
+        Eq::INFO,
+        Limiter::INFO,
     ]
     .into_iter()
     .find(|info| info.id == plugin_id)?
@@ -94,6 +100,8 @@ impl OverDawFactory {
                 Self::entry::<Compressor>(),
                 Self::entry::<Reverb>(),
                 Self::entry::<Delay>(),
+                Self::entry::<Eq>(),
+                Self::entry::<Limiter>(),
             ],
         }
     }
@@ -186,6 +194,10 @@ mod tests {
             &FmKeys::INFO,
             &Chorus::INFO,
             &Compressor::INFO,
+            &Reverb::INFO,
+            &Delay::INFO,
+            &Eq::INFO,
+            &Limiter::INFO,
         ] {
             assert!(
                 info.params.len() <= MAX_PARAMS,
@@ -392,5 +404,108 @@ mod tests {
         right.fill(0.01);
         comp.render(&params, &mut left, &mut right);
         assert!((left[4799] - 0.01).abs() < 1e-4);
+    }
+
+    fn sine_amplitude(freq: f32, seconds: f32) -> Vec<f32> {
+        let frames = (SR * seconds) as usize;
+        (0..frames)
+            .map(|i| (2.0 * std::f32::consts::PI * freq * i as f32 / SR).sin() * 0.5)
+            .collect()
+    }
+
+    fn rms_tail(samples: &[f32]) -> f32 {
+        let tail = &samples[samples.len() / 2..];
+        (tail.iter().map(|s| s * s).sum::<f32>() / tail.len() as f32).sqrt()
+    }
+
+    #[test]
+    fn eq_flat_is_transparent_and_bands_shape_the_spectrum() {
+        let params = defaults::<Eq>();
+        let input = sine_amplitude(1000.0, 0.25);
+        let mut eq = Eq::new(SR, 512);
+        let (mut left, mut right) = (input.clone(), input.clone());
+        assert_no_alloc(|| {
+            eq.render(&params, &mut left[..], &mut right[..]);
+        });
+        for (a, b) in left.iter().zip(&input) {
+            assert!((a - b).abs() < 1e-5, "flat EQ must be transparent");
+        }
+
+        // HPF on at 200 Hz: 50 Hz down >15 dB, 2 kHz passes within ~0.5 dB.
+        let mut hpf = defaults::<Eq>();
+        hpf[0] = 1.0;
+        hpf[1] = 200.0;
+        for (freq, expect_db) in [(50.0_f32, -15.0_f32), (2000.0, 0.0)] {
+            let signal = sine_amplitude(freq, 1.0);
+            let in_rms = rms_tail(&signal);
+            let mut eq = Eq::new(SR, 4096);
+            let (mut l, mut r) = (signal.clone(), signal.clone());
+            eq.render(&hpf, &mut l, &mut r);
+            let out_db = 20.0 * (rms_tail(&l) / in_rms).log10();
+            if expect_db < 0.0 {
+                assert!(out_db < expect_db, "{freq} Hz through HPF: {out_db} dB");
+            } else {
+                assert!(out_db.abs() < 0.5, "{freq} Hz through HPF: {out_db} dB");
+            }
+        }
+
+        // Peaking +12 dB at 1 kHz boosts 1 kHz by ~12 dB, leaves 100 Hz alone.
+        let mut peak = defaults::<Eq>();
+        peak[7] = 1000.0;
+        peak[8] = 12.0;
+        peak[9] = 1.0;
+        for (freq, expect_db) in [(1000.0_f32, 12.0_f32), (100.0, 0.0)] {
+            let signal = sine_amplitude(freq, 1.0);
+            let in_rms = rms_tail(&signal);
+            let mut eq = Eq::new(SR, 4096);
+            let (mut l, mut r) = (signal.clone(), signal.clone());
+            eq.render(&peak, &mut l, &mut r);
+            let out_db = 20.0 * (rms_tail(&l) / in_rms).log10();
+            assert!(
+                (out_db - expect_db).abs() < 1.5,
+                "{freq} Hz peak: {out_db} dB (want ~{expect_db})"
+            );
+        }
+    }
+
+    #[test]
+    fn limiter_never_overshoots_and_delays_by_the_lookahead() {
+        assert_eq!(Limiter::latency_samples(SR), 240);
+        let lookahead = Limiter::latency_samples(SR) as usize;
+
+        // Sudden full-scale step with +12 dB drive and a -1 dB ceiling:
+        // nothing out may exceed the ceiling.
+        let mut params = defaults::<Limiter>();
+        params[0] = 12.0;
+        params[1] = -1.0;
+        let ceiling = crate::dsp::db_to_gain(-1.0);
+        let mut limiter = Limiter::new(SR, 512);
+        let mut left = vec![0.0_f32; 48_000];
+        let mut right = vec![0.0_f32; 48_000];
+        for sample in &mut left[1000..] {
+            *sample = 1.0;
+        }
+        right.copy_from_slice(&left);
+        assert_no_alloc(|| limiter.render(&params, &mut left, &mut right));
+        let peak_out = peak(&left).max(peak(&right));
+        assert!(
+            peak_out <= ceiling + 1e-4,
+            "limiter overshot: {peak_out} > {ceiling}"
+        );
+        assert!(limiter.reduction_db() > 0.0);
+
+        // Below the ceiling the signal passes at unity, delayed exactly by
+        // the lookahead.
+        let params = defaults::<Limiter>();
+        let mut limiter = Limiter::new(SR, 512);
+        let input = sine_amplitude(440.0, 0.25);
+        let (mut l, mut r) = (input.clone(), input.clone());
+        assert_no_alloc(|| limiter.render(&params, &mut l, &mut r));
+        for i in lookahead..input.len() {
+            assert!(
+                (l[i] - input[i - lookahead]).abs() < 1e-5,
+                "unity-delayed sample {i} differs"
+            );
+        }
     }
 }
