@@ -382,18 +382,6 @@ impl PianoRollView {
                 *editor_focus = EditorFocus::PianoRoll;
             }
             ui.add_space(6.0);
-            if ui
-                .add(
-                    Button::new("Note Editor")
-                        .small()
-                        .toggled(self.show_note_editor, role::ACCENT, OnStyle::Tint)
-                        .tooltip("Edit the selected note's pitch, position, length, and velocity as numbers"),
-                )
-                .clicked()
-            {
-                self.show_note_editor = !self.show_note_editor;
-            }
-            ui.add_space(10.0);
             if theme::segmented_with_tips(
                 ui,
                 "piano_roll_tool",
@@ -413,9 +401,6 @@ impl PianoRollView {
                 *editor_focus = EditorFocus::PianoRoll;
             }
             ui.add_space(10.0);
-            if !narrow {
-                theme::caption(ui, "Snap");
-            }
             egui::ComboBox::from_id_salt("piano_roll_snap")
                 .selected_text(self.snap.label())
                 .width(56.0)
@@ -436,9 +421,6 @@ impl PianoRollView {
                     }
                 });
             ui.add_space(10.0);
-            if !narrow {
-                theme::caption(ui, "Zoom");
-            }
             if ui
                 .add(Button::icon(Icon::Minus).small().kind(Kind::Ghost).tooltip("Zoom out (Ctrl+scroll; add Shift for pitch)"))
                 .clicked()
@@ -459,9 +441,6 @@ impl PianoRollView {
                 self.row_height = 15.0;
             }
             ui.add_space(10.0);
-            if !narrow {
-                theme::caption(ui, "Scale");
-            }
             let scale_text = self.scale.map_or_else(
                 || "Off".to_owned(),
                 |(root, kind)| format!("{} {}", KEY_NAMES[usize::from(root % 12)], kind.label()),
@@ -517,21 +496,18 @@ impl PianoRollView {
                 self.show_ghosts = !self.show_ghosts;
             }
             ui.add_space(if narrow { 4.0 } else { 10.0 });
-            let help = if narrow { Button::icon(Icon::Help) } else { Button::new("Help").with_icon(Icon::Help) };
-            let hint = ui.add(help.small().kind(Kind::Ghost)).on_hover_text(
-                "Tools: 1 Edit · 2 Draw · 3 Erase\n\
-                 Click empty grid: add a note · Shift-click: clear selection\n\
-                 Drag empty grid: box-select · Shift adds\n\
-                 Alt+drag (or the Draw tool): draw a note with its length\n\
-                 Drag a note's right edge: resize every selected note\n\
-                 Velocity lane: drag the stems · Shift+drag draws a ramp\n\
-                 Q quantize · Ctrl+A/C/X/V/D · Delete\n\
-                 Ctrl+wheel: zoom time · Ctrl+Shift+wheel: zoom pitch\n\
-                 Click for every shortcut",
-            );
-            if hint.clicked() {
-                out.open_shortcuts = true;
+            if ui
+                .add(
+                    Button::new("Note Editor")
+                        .small()
+                        .toggled(self.show_note_editor, role::ACCENT, OnStyle::Tint)
+                        .tooltip("Edit the selected note's pitch, position, length, and velocity as numbers"),
+                )
+                .clicked()
+            {
+                self.show_note_editor = !self.show_note_editor;
             }
+            ui.add_space(6.0);
             theme::menu_button(ui, Button::new("Notes").small(), |ui| {
                 ui.set_min_width(240.0);
                 let has_selection = !self.selected_notes.is_empty();
