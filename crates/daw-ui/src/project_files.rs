@@ -25,6 +25,8 @@ pub(crate) enum FilePicker {
     ImportMedia,
     RelinkAudio(PathBuf),
     ExportWav,
+    /// Choose the output folder for stem exports.
+    ExportStemsFolder,
     /// Save a parked failed take to a chosen WAV destination.
     SaveTakeAs,
 }
@@ -76,6 +78,14 @@ impl FileWorkflow {
     }
 }
 
+/// What the Export WAV dialog renders: one master mix or per-track stems.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum ExportMode {
+    #[default]
+    MasterMix,
+    Stems,
+}
+
 #[derive(Default)]
 pub(crate) struct ExportDialog {
     pub open: bool,
@@ -88,6 +98,10 @@ pub(crate) struct ExportDialog {
     /// Render progress counters published by the worker while an export runs.
     pub(crate) progress_done: std::sync::Arc<std::sync::atomic::AtomicU64>,
     pub(crate) progress_total: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    mode: ExportMode,
+    /// Track ids included in a stem export (seeded with all non-returns).
+    stem_selection: std::collections::HashSet<u64>,
+    include_returns: bool,
 }
 
 #[derive(Default)]
@@ -754,6 +768,7 @@ impl DawApp {
                     &["wav"][..],
                     Some("OverDAW.wav"),
                 ),
+                ExportStemsFolder => ("Export Stems Folder", "", &[][..], None),
                 SaveTakeAs => (
                     "Save Recording",
                     "WAV audio",
@@ -761,9 +776,17 @@ impl DawApp {
                     Some("Take.wav"),
                 ),
             };
-            let dialog = dialog.set_title(title).add_filter(filter, extensions);
+            let dialog = dialog.set_title(title);
+            let is_folder = matches!(request, ExportStemsFolder);
+            let dialog = if is_folder {
+                dialog
+            } else {
+                dialog.add_filter(filter, extensions)
+            };
             let future = async move {
-                if let Some(name) = save_name {
+                if is_folder {
+                    dialog.pick_folder().await
+                } else if let Some(name) = save_name {
                     dialog.set_file_name(name).save_file().await
                 } else {
                     dialog.pick_file().await
@@ -865,6 +888,11 @@ impl DawApp {
             SaveTakeAs => {
                 self.commit_unsaved_take_to(&path, ui_time);
             }
+            ExportStemsFolder => {
+                self.files.export.destination = Some(path);
+                self.files.export.overwrite = true;
+                self.files.export.state = ExportState::Idle;
+            }
         }
     }
 
@@ -916,13 +944,24 @@ impl DawApp {
                         let mut settings_changed = false;
                         ui.add_enabled_ui(!running, |ui| {
                             ui.horizontal(|ui| {
-                                let choose = if export.destination.is_some() {
+                                let stems_mode = export.mode == ExportMode::Stems;
+                                let choose = if stems_mode {
+                                    if export.destination.is_some() {
+                                        crate::theme::Button::new("Change folder…")
+                                    } else {
+                                        crate::theme::Button::primary("Choose folder…")
+                                    }
+                                } else if export.destination.is_some() {
                                     crate::theme::Button::new("Change destination…")
                                 } else {
                                     crate::theme::Button::primary("Choose destination…")
                                 };
                                 if ui.add(choose).clicked() {
-                                    self.files.picker = Some(FilePicker::ExportWav);
+                                    self.files.picker = Some(if stems_mode {
+                                        FilePicker::ExportStemsFolder
+                                    } else {
+                                        FilePicker::ExportWav
+                                    });
                                 }
                             });
                             if let Some(path) = &export.destination {
@@ -934,6 +973,7 @@ impl DawApp {
                                 );
                             }
 
+                            let mut stems_changed = false;
                             let mut row =
                         |ui: &mut egui::Ui,
                          label: &str,
@@ -943,6 +983,60 @@ impl DawApp {
                                 settings_changed |= add(ui);
                             });
                         };
+                            row(ui, "Target", &mut |ui| {
+                                crate::theme::segmented(
+                                    ui,
+                                    "export_mode",
+                                    &mut export.mode,
+                                    &[
+                                        (ExportMode::MasterMix, "Master Mix"),
+                                        (ExportMode::Stems, "Stems"),
+                                    ],
+                                    crate::theme::Size::Small,
+                                )
+                            });
+                            if export.mode == ExportMode::Stems {
+                                if export.stem_selection.is_empty() {
+                                    export.stem_selection = self
+                                        .project
+                                        .tracks
+                                        .iter()
+                                        .filter(|t| !t.is_return())
+                                        .map(|t| t.id)
+                                        .collect();
+                                }
+                                ui.checkbox(&mut export.include_returns, "Include return tracks");
+                                let mut preview: Vec<String> = Vec::new();
+                                for track in &self.project.tracks {
+                                    let enabled = !track.is_return() || export.include_returns;
+                                    let mut checked = export.stem_selection.contains(&track.id);
+                                    let resp = ui.add_enabled(
+                                        enabled,
+                                        egui::Checkbox::new(&mut checked, &track.name),
+                                    );
+                                    if resp.changed() {
+                                        if checked {
+                                            export.stem_selection.insert(track.id);
+                                        } else {
+                                            export.stem_selection.remove(&track.id);
+                                        }
+                                        stems_changed = true;
+                                    }
+                                    if export.stem_selection.contains(&track.id) {
+                                        preview.push(format!(
+                                            "{:02} - {}.wav",
+                                            preview.len() + 1,
+                                            stem_filename(&track.name)
+                                        ));
+                                    }
+                                }
+                                for name in preview.iter().take(6) {
+                                    ui.weak(name.as_str());
+                                }
+                                if preview.len() > 6 {
+                                    ui.weak(format!("… and {} more", preview.len() - 6));
+                                }
+                            }
                             row(ui, "Sample rate", &mut |ui| {
                                 crate::theme::segmented(
                                     ui,
@@ -976,6 +1070,7 @@ impl DawApp {
                                     crate::theme::Size::Small,
                                 )
                             });
+                            settings_changed |= stems_changed;
                             ui.horizontal(|ui| {
                                 crate::theme::caption_fixed(ui, "Tail");
                                 let slider_resp = ui.add(
@@ -1017,14 +1112,21 @@ impl DawApp {
                             ));
                             ui.add_space(8.0);
                             crate::theme::footer(ui, |ui| {
+                                let can_export = export.destination.is_some()
+                                    && (export.mode == ExportMode::MasterMix
+                                        || !export.stem_selection.is_empty());
                                 if ui
                                     .add_enabled(
-                                        export.destination.is_some(),
+                                        can_export,
                                         crate::theme::Button::primary("Export")
                                             .large()
                                             .min_width(110.0),
                                     )
-                                    .on_disabled_hover_text("Choose a destination file first")
+                                    .on_disabled_hover_text(if export.mode == ExportMode::Stems {
+                                        "Choose a folder and at least one track first"
+                                    } else {
+                                        "Choose a destination file first"
+                                    })
                                     .clicked()
                                 {
                                     start = Some(false);
@@ -1186,6 +1288,25 @@ impl DawApp {
             self.set_status(err.to_string(), true, time);
         }
     }
+    /// `(track_id, destination)` pairs for a stem export, numbered in track
+    /// order so duplicate track names still land in distinct files.
+    fn stem_items(&self) -> Vec<(u64, PathBuf)> {
+        let Some(folder) = &self.files.export.destination else {
+            return Vec::new();
+        };
+        let mut items = Vec::new();
+        for track in &self.project.tracks {
+            if self.files.export.stem_selection.contains(&track.id) {
+                let n = items.len() + 1;
+                items.push((
+                    track.id,
+                    folder.join(format!("{:02} - {}.wav", n, stem_filename(&track.name))),
+                ));
+            }
+        }
+        items
+    }
+
     fn start_wav_export(&mut self, allow_missing_media: bool, ctx: egui::Context) {
         let Some(path) = self.files.export.destination.clone() else {
             return;
@@ -1209,17 +1330,40 @@ impl DawApp {
         self.files.export.cancel = std::sync::Arc::clone(&cancel);
         let progress_done = std::sync::Arc::clone(&self.files.export.progress_done);
         let progress_total = std::sync::Arc::clone(&self.files.export.progress_total);
+        let stems_mode = self.files.export.mode == ExportMode::Stems;
+        let stems = if stems_mode {
+            self.stem_items()
+        } else {
+            Vec::new()
+        };
+        if stems_mode && stems.is_empty() {
+            self.files.export.state = ExportState::Idle;
+            return;
+        }
         std::thread::spawn(move || {
-            let _ = tx.send(crate::plugin_worker::export(
-                project,
-                path,
-                origin,
-                config,
-                overwrite,
-                allow_missing_media,
-                &cancel,
-                Some((&progress_done, &progress_total)),
-            ));
+            let result = if stems_mode {
+                crate::plugin_worker::export_stems(
+                    project,
+                    stems,
+                    origin,
+                    config,
+                    allow_missing_media,
+                    &cancel,
+                    Some((&progress_done, &progress_total)),
+                )
+            } else {
+                crate::plugin_worker::export(
+                    project,
+                    path,
+                    origin,
+                    config,
+                    overwrite,
+                    allow_missing_media,
+                    &cancel,
+                    Some((&progress_done, &progress_total)),
+                )
+            };
+            let _ = tx.send(result);
             ctx.request_repaint();
         });
     }
@@ -1230,6 +1374,27 @@ pub(crate) fn media_name(path: &Path) -> String {
         .unwrap_or(path.as_os_str())
         .to_string_lossy()
         .into_owned()
+}
+
+/// OS-safe stem filename stem: illegal path characters and control chars
+/// become `_`, trailing dots/spaces are trimmed, empty names fall back.
+fn stem_filename(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_control() || "<>:\"/\\|?*".contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim_end_matches(['.', ' ']);
+    if cleaned.is_empty() {
+        "Track".to_owned()
+    } else {
+        cleaned.to_owned()
+    }
 }
 
 fn open_folder(path: &Path) -> std::io::Result<()> {
@@ -1336,6 +1501,29 @@ mod tests {
             format_snapshot_time(epoch + std::time::Duration::from_secs(1_700_000_000)),
             "2023-11-14 22:13"
         );
+    }
+
+    #[test]
+    fn stem_filenames_are_sanitized_and_numbered_uniquely() {
+        assert_eq!(stem_filename("Lead Synth"), "Lead Synth");
+        assert_eq!(stem_filename("A/B:C*D?E\"F<G>H|I"), "A_B_C_D_E_F_G_H_I");
+        assert_eq!(stem_filename("..."), "Track");
+        assert_eq!(stem_filename("  "), "Track");
+        assert_eq!(stem_filename("Name...  "), "Name");
+
+        let mut app = DawApp::new();
+        let first = app.project.tracks[0].id;
+        let second = app.project.add_track("Track 1").unwrap();
+        app.project.track_mut(first).unwrap().name = "Track 1".to_owned();
+        app.files.export.destination = Some(PathBuf::from("/tmp/stems"));
+        app.files.export.stem_selection.insert(first);
+        app.files.export.stem_selection.insert(second);
+        let items = app.stem_items();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].1, PathBuf::from("/tmp/stems/01 - Track 1.wav"));
+        assert_eq!(items[1].1, PathBuf::from("/tmp/stems/02 - Track 1.wav"));
+        assert_eq!(items[0].0, first);
+        assert_eq!(items[1].0, second);
     }
 
     #[test]
