@@ -7,6 +7,7 @@
 //!   import, and offline WAV export.
 
 mod app_settings;
+mod audio_clip_editor;
 mod audio_settings;
 mod capture;
 mod clap_sync;
@@ -33,14 +34,14 @@ mod track_render;
 mod transport;
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use daw_core::{
     ClapPluginConfig, Command, Garbage, Project, SharedTelemetry, TelemetrySnapshot, Track,
-    UndoHistory, monotonic_ns, tick_to_musical_position,
+    UndoHistory, monotonic_ns,
 };
 use daw_engine::{
     AudioBufferCache, AudioHost, AudioHostInfo, EngineChannels, HostId, OutputDeviceInfo,
@@ -56,7 +57,7 @@ use piano_roll::PianoRollView;
 use project_files::{FilePicker, FileWorkflow, ProjectAction, Recovery};
 use rtrb::Consumer;
 use status_bar::StatusBar;
-use timeline::{TimelineView, draw_waveform_peaks};
+use timeline::TimelineView;
 use transport::{TransportBar, TransportRecordUi};
 
 /// Single exclusive editor focus so `Delete`/`Backspace` never deletes in two panes at once.
@@ -210,6 +211,7 @@ struct DawApp {
     transport: TransportBar,
     timeline: TimelineView,
     piano_roll: PianoRollView,
+    audio_editor: audio_clip_editor::AudioClipEditor,
     mixer: MixerView,
     files: FileWorkflow,
     media_loader: MediaLoader,
@@ -314,6 +316,7 @@ impl DawApp {
             transport: TransportBar::default(),
             timeline: TimelineView::default(),
             piano_roll: PianoRollView::default(),
+            audio_editor: audio_clip_editor::AudioClipEditor::default(),
             mixer: MixerView::default(),
             files: FileWorkflow::default(),
             media_loader: MediaLoader::new(),
@@ -2275,143 +2278,38 @@ impl eframe::App for DawApp {
                     if let (Some(tid), Some(SelectedClip::Audio(ac_id))) =
                         (self.selected_track_id, self.selected_clip)
                     {
-                        let sig = self.project.transport.time_signature;
-                        let tempo = self.project.tempo_map();
-                        let mut retry_load_path: Option<PathBuf> = None;
-                        let mut delete_audio_clip = false;
-
-                        if let (
-                            Some(track_name),
-                            Some((
-                                ac_name,
-                                file_path,
-                                start_tick,
-                                length_ticks,
-                                offset_secs,
-                                current_gain,
-                            )),
-                        ) = (
-                            self.project.track(tid).map(|t| t.name.clone()),
-                            self.project.audio_clip(tid, ac_id).map(|ac| {
-                                (
-                                    ac.name.clone(),
-                                    ac.file_path.clone(),
-                                    ac.start_tick,
-                                    ac.length_ticks,
-                                    ac.offset_secs,
-                                    ac.gain,
-                                )
-                            }),
-                        ) {
-                            let mut gain_val = current_gain;
-                            ui.horizontal_wrapped(|ui| {
-                                ui.strong(format!("Audio Clip — {track_name} / {ac_name}"));
-                                ui.separator();
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "Start: {}  |  Len: {} ticks",
-                                        tick_to_musical_position(start_tick, sig),
-                                        length_ticks
-                                    ))
-                                    .small()
-                                    .monospace(),
-                                );
-                                ui.separator();
-                                ui.label("Clip Gain");
-                                let gain_resp = ui.add(
-                                    theme::Slider::new(&mut gain_val, 0.0..=2.0)
-                                        .reset(1.0)
-                                        .width(120.0)
-                                        .label("Clip Gain"),
-                                );
-                                ui.label(
-                                    egui::RichText::new(format!("{gain_val:.2}"))
-                                        .monospace()
-                                        .size(12.0),
-                                );
-                                if gain_resp.changed()
-                                    && self.project.set_audio_clip_gain(tid, ac_id, gain_val)
-                                {
-                                    audio_clips_dirty = true;
-                                }
-                                track_slider_undo(
-                                    &gain_resp,
-                                    &mut frame_gesture_active,
-                                    &mut frame_discrete_edited,
-                                );
-
-                                ui.separator();
-                                if ui.add(theme::Button::danger("Delete Clip").small()).clicked() {
-                                    delete_audio_clip = true;
-                                }
-                            });
-
-                            let source = Path::new(&file_path);
-                            let buffer = self.audio_cache.get_cached(source);
-                            let failure = self.audio_cache.cached_failure(source);
-                            ui.horizontal_wrapped(|ui| {
-                                if buffer.is_none() {
-                                    if ui.add(theme::Button::new("Locate File…").small()).clicked() {
-                                        self.files.picker = Some(FilePicker::RelinkAudio(source.to_path_buf()));
-                                    }
-                                    if failure.is_some() && ui.add(theme::Button::new("Retry").small()).clicked() {
-                                        retry_load_path = Some(source.to_path_buf());
-                                    }
-                                    if failure.is_some() {
-                                        ui.colored_label(ui.visuals().error_fg_color, "Source audio unavailable");
-                                    } else {
-                                        ui.weak("Loading audio…");
-                                    }
-                                } else if let Some(buf) = &buffer {
-                                    ui.label(format!("{} Hz stereo · {:.2} s", buf.sample_rate, buf.duration_secs()));
-                                }
-                            });
-                            ui.collapsing(crate::project_files::media_name(source), |ui| {
-                                ui.label(&file_path);
-                                if let Some(error) = failure {
-                                    ui.colored_label(ui.visuals().error_fg_color, error);
-                                }
-                            });
-
-                            ui.add_space(6.0);
-                            let preview_size = egui::vec2(ui.available_width(), ui.available_height().clamp(24.0, 110.0));
-                            let (wave_rect, _) =
-                                ui.allocate_exact_size(preview_size, egui::Sense::hover());
-                            let wp = ui.painter_at(wave_rect);
-                            wp.rect_filled(wave_rect, 4.0, egui::Color32::from_rgb(20, 26, 32));
-                            wp.rect_stroke(
-                                wave_rect,
-                                4.0,
-                                egui::Stroke::new(1.0, egui::Color32::from_rgb(56, 84, 92)),
-                                egui::StrokeKind::Inside,
-                            );
-
-                            if let Some(buf) = self.audio_cache.get_cached(Path::new(&file_path)) {
-                                let full_secs = buf.duration_secs().max(1e-6);
-                                let clip_secs =
-                                    tempo.tick_to_seconds(start_tick.saturating_add(length_ticks)) - tempo.tick_to_seconds(start_tick);
-                                let start_frac = (offset_secs / full_secs).clamp(0.0, 1.0);
-                                let span_frac = (clip_secs / full_secs).max(0.0);
-                                draw_waveform_peaks(
-                                    &wp,
-                                    wave_rect.shrink(6.0),
-                                    &buf.peaks,
-                                    start_frac,
-                                    span_frac,
-                                    gain_val,
-                                    egui::Color32::from_rgb(138, 246, 222),
-                                );
-                            }
-                        }
-
-                        if delete_audio_clip && self.project.delete_audio_clip(tid, ac_id) {
+                        let editor_out = self.audio_editor.ui(
+                            ui,
+                            &mut self.project,
+                            tid,
+                            ac_id,
+                            &self.audio_cache,
+                            self.transport.playhead_tick,
+                        );
+                        if editor_out.delete_clip && self.project.delete_audio_clip(tid, ac_id) {
                             self.selected_clip = first_selected_clip(&self.project, Some(tid));
                             audio_clips_dirty = true;
                             frame_discrete_edited = true;
                         }
-                        if let Some(retry_path) = retry_load_path {
-                            self.relink_audio(retry_path.clone(), retry_path);
+                        if let Some(path) = editor_out.relink_path {
+                            self.files.picker = Some(FilePicker::RelinkAudio(path));
                         }
+                        if let Some(path) = editor_out.retry_path {
+                            self.relink_audio(path.clone(), path);
+                        }
+                        if let Some(process) = editor_out.clip_process {
+                            self.request_clip_process(process, &[(tid, ac_id)], ui_time);
+                        }
+                        if let Some(tick) = editor_out.seek_tick
+                            && self.recording.session.is_none()
+                        {
+                            let cmd_tx = self.channels.as_mut().map(|c| &mut c.cmd_tx);
+                            self.transport
+                                .issue_seek_tick(tick, &mut self.project.transport, cmd_tx);
+                        }
+                        frame_gesture_active |= editor_out.gesture_active;
+                        frame_discrete_edited |= editor_out.discrete_edited;
+                        audio_clips_dirty |= editor_out.audio_clips_dirty;
 
                         if timeline_dirty {
                             self.sync_sequence_to_engine();

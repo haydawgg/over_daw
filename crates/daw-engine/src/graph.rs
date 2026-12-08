@@ -1620,9 +1620,14 @@ fn compute_gain_smooth_coeff(sample_rate: u32) -> f32 {
     1.0 - (-1.0 / tau_samples).exp()
 }
 
-/// Equal-power fade gain for position `x` in `0..=1` across the fade.
-fn fade_curve(x: f32) -> f32 {
-    (x.clamp(0.0, 1.0) * std::f32::consts::FRAC_PI_2).sin()
+/// Fade gain for position `x` in `0..=1` under `curve` (all curves pass through (0,0) and (1,1)).
+fn eval_fade_curve(x: f32, curve: daw_core::FadeCurve) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    match curve {
+        daw_core::FadeCurve::EqualPower => (x * std::f32::consts::FRAC_PI_2).sin(),
+        daw_core::FadeCurve::Linear => x,
+        daw_core::FadeCurve::SmoothS => x * x * (3.0 - 2.0 * x),
+    }
 }
 
 fn render_track_audio_clips(
@@ -1731,12 +1736,15 @@ fn render_track_audio_clips(
                 }
             }
 
-            // User fades: equal-power curves from the clip edges.
+            // User fades: shaped curves from the clip edges.
             if fade_in > 0 && from_start < fade_in {
-                env *= fade_curve(from_start as f32 / fade_in as f32);
+                env *= eval_fade_curve(from_start as f32 / fade_in as f32, clip.fade_in_curve);
             }
             if fade_out > 0 && before_end <= fade_out {
-                env *= fade_curve(before_end.saturating_sub(1) as f32 / fade_out as f32);
+                env *= eval_fade_curve(
+                    before_end.saturating_sub(1) as f32 / fade_out as f32,
+                    clip.fade_out_curve,
+                );
             }
             let amp = gain * env.clamp(0.0, 1.0);
             out_l[i] += interp_l * amp;
@@ -2714,6 +2722,8 @@ mod tests {
                 gain: 1.0,
                 fade_in_ticks: 480,  // 0.25 s
                 fade_out_ticks: 480, // 0.25 s
+                fade_in_curve: daw_core::FadeCurve::EqualPower,
+                fade_out_curve: daw_core::FadeCurve::EqualPower,
                 buffer: decoded,
             }],
         }));
@@ -2734,7 +2744,7 @@ mod tests {
         // Silent at the start, half-way up the curve is sin(pi/4) ~ 0.707, full in the middle.
         assert!(l[0].abs() < 1e-3);
         assert!(
-            (l[6_000] - 0.5 * fade_curve(0.5)).abs() < 0.01,
+            (l[6_000] - 0.5 * eval_fade_curve(0.5, daw_core::FadeCurve::EqualPower)).abs() < 0.01,
             "{}",
             l[6_000]
         );
@@ -2761,6 +2771,8 @@ mod tests {
                 gain: 1.0,
                 fade_in_ticks: 720,
                 fade_out_ticks: 480,
+                fade_in_curve: daw_core::FadeCurve::EqualPower,
+                fade_out_curve: daw_core::FadeCurve::EqualPower,
                 buffer: Arc::new(DecodedAudio {
                     sample_rate: rate,
                     left: source.clone(),
@@ -2804,11 +2816,44 @@ mod tests {
 
         // The clip occupies [2_000, 12_000), with fades spanning 4_000 frames each.
         assert!(left[..2_000].iter().all(|sample| *sample == 0.0));
-        assert!((left[4_000] - 0.125 * fade_curve(0.5)).abs() < 1e-6);
+        assert!(
+            (left[4_000] - 0.125 * eval_fade_curve(0.5, daw_core::FadeCurve::EqualPower)).abs()
+                < 1e-6
+        );
         assert!((left[6_000] - 0.25).abs() < 1e-6);
-        assert!((left[10_000] - 0.5 * fade_curve(1_999.0 / 4_000.0)).abs() < 1e-6);
+        assert!(
+            (left[10_000]
+                - 0.5 * eval_fade_curve(1_999.0 / 4_000.0, daw_core::FadeCurve::EqualPower))
+            .abs()
+                < 1e-6
+        );
         assert!(left[12_000..].iter().all(|sample| *sample == 0.0));
         assert_eq!(left, right);
+    }
+
+    #[test]
+    fn fade_curves_hit_expected_midpoints_and_endpoints() {
+        use daw_core::FadeCurve;
+
+        for curve in FadeCurve::ALL {
+            assert_eq!(eval_fade_curve(0.0, curve), 0.0, "{curve:?} start");
+            assert_eq!(eval_fade_curve(1.0, curve), 1.0, "{curve:?} end");
+            assert_eq!(eval_fade_curve(-1.0, curve), 0.0, "{curve:?} clamps low");
+            assert_eq!(eval_fade_curve(2.0, curve), 1.0, "{curve:?} clamps high");
+        }
+        assert!(
+            (eval_fade_curve(0.5, FadeCurve::EqualPower) - std::f32::consts::FRAC_PI_4.sin()).abs()
+                < 1e-6
+        );
+        assert!(
+            (eval_fade_curve(0.5, FadeCurve::EqualPower) - std::f32::consts::FRAC_1_SQRT_2).abs()
+                < 1e-6
+        );
+        assert_eq!(eval_fade_curve(0.5, FadeCurve::Linear), 0.5);
+        assert_eq!(eval_fade_curve(0.5, FadeCurve::SmoothS), 0.5);
+        // S-curve is slower than linear early, faster late.
+        assert!(eval_fade_curve(0.25, FadeCurve::SmoothS) < 0.25);
+        assert!(eval_fade_curve(0.75, FadeCurve::SmoothS) > 0.75);
     }
 
     #[test]
@@ -2851,6 +2896,8 @@ mod tests {
                 gain: 1.0,
                 fade_in_ticks: 0,
                 fade_out_ticks: 0,
+                fade_in_curve: daw_core::FadeCurve::EqualPower,
+                fade_out_curve: daw_core::FadeCurve::EqualPower,
                 buffer: Arc::clone(&decoded),
             }],
         };
@@ -2864,6 +2911,8 @@ mod tests {
                 gain: 0.9,
                 fade_in_ticks: 0,
                 fade_out_ticks: 0,
+                fade_in_curve: daw_core::FadeCurve::EqualPower,
+                fade_out_curve: daw_core::FadeCurve::EqualPower,
                 buffer: Arc::clone(&decoded),
             }],
         });
@@ -3153,6 +3202,8 @@ mod tests {
                 gain: 1.0,
                 fade_in_ticks: 0,
                 fade_out_ticks: 0,
+                fade_in_curve: daw_core::FadeCurve::EqualPower,
+                fade_out_curve: daw_core::FadeCurve::EqualPower,
                 buffer,
             }],
         };
@@ -3404,6 +3455,8 @@ mod tests {
                     gain: 1.0,
                     fade_in_ticks: 0,
                     fade_out_ticks: 0,
+                    fade_in_curve: daw_core::FadeCurve::EqualPower,
+                    fade_out_curve: daw_core::FadeCurve::EqualPower,
                     buffer: Arc::clone(&buffer),
                 })
                 .collect(),

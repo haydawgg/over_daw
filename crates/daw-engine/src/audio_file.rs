@@ -500,6 +500,8 @@ impl AudioBufferCache {
                         gain: clip.gain,
                         fade_in_ticks: clip.fade_in_ticks,
                         fade_out_ticks: clip.fade_out_ticks,
+                        fade_in_curve: clip.fade_in_curve,
+                        fade_out_curve: clip.fade_out_curve,
                         buffer,
                     }),
                     Err(error) => {
@@ -514,6 +516,40 @@ impl AudioBufferCache {
                         }
                     }
                 }
+            }
+        }
+
+        // Automatic equal-power crossfades: overlapping neighbors on a track
+        // fade across their whole overlap (computed here, off the audio
+        // thread, so playback itself does no extra work). A longer explicit
+        // fade keeps its own curve; an auto-extended fade uses EqualPower.
+        clips.sort_by_key(|clip| (clip.track_id, clip.start_tick, clip.clip_id));
+        for index in 0..clips.len().saturating_sub(1) {
+            let (a_end, b_start, b_end, same_track) = {
+                let a = &clips[index];
+                let b = &clips[index + 1];
+                (
+                    a.end_tick,
+                    b.start_tick,
+                    b.end_tick,
+                    a.track_id == b.track_id,
+                )
+            };
+            if !same_track || a_end <= b_start {
+                continue;
+            }
+            let a_start = clips[index].start_tick;
+            if b_start <= a_start || a_end >= b_end {
+                continue;
+            }
+            let overlap = a_end - b_start;
+            if overlap > clips[index].fade_out_ticks {
+                clips[index].fade_out_ticks = overlap;
+                clips[index].fade_out_curve = daw_core::FadeCurve::EqualPower;
+            }
+            if overlap > clips[index + 1].fade_in_ticks {
+                clips[index + 1].fade_in_ticks = overlap;
+                clips[index + 1].fade_in_curve = daw_core::FadeCurve::EqualPower;
             }
         }
 
@@ -575,6 +611,58 @@ mod tests {
             1,
             "not silenced while re-stretching"
         );
+    }
+
+    #[test]
+    fn overlapping_audio_clips_receive_matching_crossfade_spans() {
+        let path =
+            std::env::temp_dir().join(format!("overdaw_auto_crossfade_{}.wav", std::process::id()));
+        std::fs::write(&path, make_test_wav_bytes(8_000, 8_000)).unwrap();
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let a = project
+            .add_audio_clip(track, "A", path.to_string_lossy(), 0, 1_920)
+            .unwrap();
+        let b = project
+            .add_audio_clip(track, "B", path.to_string_lossy(), 1_440, 1_920)
+            .unwrap();
+        let c = project
+            .add_audio_clip(track, "C", path.to_string_lossy(), 3_360, 960)
+            .unwrap();
+        // B asks for a Linear fade-in of 0: the auto crossfade overrides both.
+        project.audio_clip_mut(track, b).unwrap().fade_in_curve = daw_core::FadeCurve::Linear;
+
+        let (schedule, warnings) = AudioBufferCache::default().build_schedule(&project);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let by_id = |id: u64| {
+            schedule
+                .clips
+                .iter()
+                .find(|clip| clip.clip_id == id)
+                .expect("clip scheduled")
+        };
+        // Overlap is [1440, 1920) = 480 ticks on both sides, equal power.
+        assert_eq!(by_id(a).fade_out_ticks, 480);
+        assert_eq!(by_id(a).fade_out_curve, daw_core::FadeCurve::EqualPower);
+        assert_eq!(by_id(b).fade_in_ticks, 480);
+        assert_eq!(by_id(b).fade_in_curve, daw_core::FadeCurve::EqualPower);
+        // Contiguous (touching, not overlapping) clips get no auto fade.
+        assert_eq!(by_id(c).fade_in_ticks, 0);
+        assert_eq!(by_id(b).fade_out_ticks, 0);
+
+        // A longer explicit fade keeps its length and curve.
+        let clip_a = project.audio_clip_mut(track, a).unwrap();
+        clip_a.fade_out_ticks = 960;
+        clip_a.fade_out_curve = daw_core::FadeCurve::SmoothS;
+        let (schedule, _) = AudioBufferCache::default().build_schedule(&project);
+        let a_sched = schedule
+            .clips
+            .iter()
+            .find(|clip| clip.clip_id == a)
+            .unwrap();
+        assert_eq!(a_sched.fade_out_ticks, 960);
+        assert_eq!(a_sched.fade_out_curve, daw_core::FadeCurve::SmoothS);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

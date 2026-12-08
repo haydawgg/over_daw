@@ -215,6 +215,8 @@ impl DawApp {
                     gain: 1.0,
                     fade_in_ticks: 0,
                     fade_out_ticks: 0,
+                    fade_in_curve: daw_core::FadeCurve::EqualPower,
+                    fade_out_curve: daw_core::FadeCurve::EqualPower,
                 });
                 self.timeline.selection.retain(|&(id, _)| id != track_id);
                 if self.selected_track_id == Some(track_id) {

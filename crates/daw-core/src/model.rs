@@ -405,6 +405,31 @@ impl Clip {
     }
 }
 
+/// Shape of an audio clip's fade-in / fade-out curve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum FadeCurve {
+    /// Equal-power (`sin`) crossfade curve.
+    #[default]
+    EqualPower,
+    Linear,
+    /// Smoothstep S-curve (`x²(3−2x)`).
+    SmoothS,
+}
+
+impl FadeCurve {
+    pub const ALL: [Self; 3] = [Self::EqualPower, Self::Linear, Self::SmoothS];
+
+    /// Dropdown label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::EqualPower => "Equal Power",
+            Self::Linear => "Linear",
+            Self::SmoothS => "S-Curve",
+        }
+    }
+}
+
 const fn default_audio_clip_gain() -> f32 {
     1.0
 }
@@ -448,6 +473,12 @@ pub struct AudioClip {
     /// Fade-out length before the clip end, in ticks.
     #[serde(default)]
     pub fade_out_ticks: u64,
+    /// Fade-in curve shape.
+    #[serde(default)]
+    pub fade_in_curve: FadeCurve,
+    /// Fade-out curve shape.
+    #[serde(default)]
+    pub fade_out_curve: FadeCurve,
 }
 
 impl AudioClip {
@@ -1801,6 +1832,8 @@ impl Project {
             gain: default_audio_clip_gain(),
             fade_in_ticks: 0,
             fade_out_ticks: 0,
+            fade_in_curve: FadeCurve::EqualPower,
+            fade_out_curve: FadeCurve::EqualPower,
         });
         Some(clip_id)
     }
