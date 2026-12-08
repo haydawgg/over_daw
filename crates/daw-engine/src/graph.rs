@@ -722,11 +722,90 @@ impl NoteSink for TrackMixer {
             }
         }
 
+        // Sidechain taps read rendered outputs from this chunk; zero every
+        // slot first so skipped/silent slots tap silence, never last chunk.
+        for slot in &mut self.channels {
+            slot.out_l[..frames].fill(0.0);
+            slot.out_r[..frames].fill(0.0);
+        }
+
         let mut monitored = false;
         // Pass 0: instruments (feed groups, returns, master). Pass 1: groups
         // (feed returns/master). Pass 2: returns (feed master).
         for pass in 0..3_u8 {
-            for slot_index in 0..self.channels.len() {
+            // Pass 0 renders in sidechain dependency order (sources before
+            // consumers, cycles broken cleanly) so a consumer never taps a
+            // source that has not rendered yet this chunk. Fixed stack
+            // arrays only — this runs on the audio callback. Slot count is
+            // bounded by MAX_TRACKS (16), far under the array size.
+            let slot_count = self.channels.len().min(64);
+            let mut order = [0_usize; 64];
+            let mut order_len = slot_count;
+            if pass == 0 && slot_count == self.channels.len() {
+                let mut eligible = [false; 64];
+                let mut eligible_count = 0_usize;
+                for (idx, slot) in self.channels.iter().enumerate() {
+                    if slot.in_use && !slot.is_return && !slot.is_group {
+                        eligible[idx] = true;
+                        eligible_count += 1;
+                    }
+                }
+                let mut deps = [0_u64; 64];
+                for idx in 0..slot_count {
+                    if !eligible[idx] {
+                        continue;
+                    }
+                    let track_id = self.channels[idx].track_id;
+                    for fx in 0..daw_core::MAX_TRACK_EFFECTS {
+                        let source = self.clap_rack.sidechain_source(track_id, fx);
+                        if source != 0
+                            && let Some(src) = self
+                                .channels
+                                .iter()
+                                .position(|c| c.in_use && c.track_id == source)
+                            && src != idx
+                            && src < 64
+                            && eligible[src]
+                        {
+                            deps[idx] |= 1_u64 << src;
+                        }
+                    }
+                }
+                let mut visited = 0_u64;
+                order_len = 0;
+                while order_len < eligible_count {
+                    let mut progressed = false;
+                    for idx in 0..slot_count {
+                        if !eligible[idx] || visited & (1_u64 << idx) != 0 {
+                            continue;
+                        }
+                        if deps[idx] & !visited == 0 {
+                            order[order_len] = idx;
+                            order_len += 1;
+                            visited |= 1_u64 << idx;
+                            progressed = true;
+                        }
+                    }
+                    if !progressed {
+                        // Cycle: break it by taking the first remaining slot.
+                        for (idx, &is_eligible) in
+                            eligible.iter().enumerate().take(slot_count)
+                        {
+                            if is_eligible && visited & (1_u64 << idx) == 0 {
+                                order[order_len] = idx;
+                                order_len += 1;
+                                visited |= 1_u64 << idx;
+                                break;
+                            }
+                        }
+                    }
+                }
+            } else {
+                for (idx, entry) in order.iter_mut().enumerate().take(slot_count) {
+                    *entry = idx;
+                }
+            }
+            for &slot_index in &order[..order_len] {
                 let slot_pass = {
                     let slot = &self.channels[slot_index];
                     if !slot.in_use {
@@ -957,9 +1036,12 @@ impl NoteSink for TrackMixer {
                     slot.out_r[..frames].copy_from_slice(&self.scratch_r[..frames]);
                 }
 
-                if pass == 0 && output_bus != 0 {
+                if pass == 0 && output_bus != 0 && group_target.is_some() {
                     // Sum into the group bus (no master alignment yet); the
-                    // member still meters its own post-fader level.
+                    // member still meters its own post-fader level. When the
+                    // group is absent (freeze/stem renders drop it), fall
+                    // through so the member sums to Master instead of going
+                    // silent.
                     if let Some(group_idx) = group_target {
                         let input = &mut self.groups[group_idx];
                         for i in 0..frames {

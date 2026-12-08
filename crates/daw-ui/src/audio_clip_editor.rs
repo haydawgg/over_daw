@@ -315,7 +315,7 @@ impl AudioClipEditor {
             .unwrap_or(window_secs)
             .clamp(0.05, full_secs.max(0.05))
             .min(full_secs.max(0.05));
-        self.scroll_secs = self.scroll_secs.clamp(0.0, (full_secs - span).max(0.0));
+        self.scroll_secs = self.scroll_secs.clamp(0.0, (window_secs - span).max(0.0));
         let scroll = self.scroll_secs;
         let vis_start = clip.offset_secs + scroll; // source seconds at the left edge
 
@@ -333,7 +333,7 @@ impl AudioClipEditor {
             {
                 span = (span * 1.25).clamp(0.05, full_secs.max(0.05));
                 self.span_secs = Some(span);
-                self.scroll_secs = scroll.clamp(0.0, (full_secs - span).max(0.0));
+                self.scroll_secs = scroll.clamp(0.0, (window_secs - span).max(0.0));
             }
             if ui
                 .add(
@@ -346,7 +346,7 @@ impl AudioClipEditor {
             {
                 span = (span / 1.25).clamp(0.05, full_secs.max(0.05));
                 self.span_secs = Some(span);
-                self.scroll_secs = scroll.clamp(0.0, (full_secs - span).max(0.0));
+                self.scroll_secs = scroll.clamp(0.0, (window_secs - span).max(0.0));
             }
             if ui.add(Button::new("Fit").small()).clicked() {
                 self.span_secs = None;
@@ -431,23 +431,19 @@ impl AudioClipEditor {
                 for i in 0..=steps {
                     let u = i as f64 / steps as f64;
                     let x = from_x + (to_x - from_x) * u as f32;
-                    let gain = crate::audio_clip_editor::eval_fade_gain(u as f32, curve);
-                    let y = if fade_in {
-                        top + (1.0 - gain) * (bottom - top)
-                    } else {
-                        top + gain * (bottom - top)
-                    };
+                    // Fade-out mirrors the engine: gain falls eval(1-u) from
+                    // full at the left to zero at the right, attenuation above.
+                    let gain = crate::audio_clip_editor::eval_fade_gain(
+                        if fade_in { u as f32 } else { 1.0 - u as f32 },
+                        curve,
+                    );
+                    let y = top + (1.0 - gain) * (bottom - top);
                     points.push(egui::pos2(x, y));
                 }
-                // Mask above the fade-in curve (silence) / below the fade-out curve.
+                // Mask above the curve (the attenuated region) for both fades.
                 let mut poly = points.clone();
-                if fade_in {
-                    poly.push(egui::pos2(to_x, top));
-                    poly.push(egui::pos2(from_x, top));
-                } else {
-                    poly.push(egui::pos2(to_x, bottom));
-                    poly.push(egui::pos2(from_x, bottom));
-                }
+                poly.push(egui::pos2(to_x, top));
+                poly.push(egui::pos2(from_x, top));
                 wp.add(egui::Shape::convex_polygon(
                     poly,
                     egui::Color32::from_rgba_unmultiplied(8, 10, 14, 110),
@@ -484,7 +480,13 @@ impl AudioClipEditor {
         if wave_rect.height() > 20.0 {
             let sig = project.transport.time_signature;
             let ticks_per_bar = sig.ticks_per_bar().max(1);
-            let first_bar = (clip.start_tick / ticks_per_bar) * ticks_per_bar;
+            // Start at the first beat at/after the clip: flooring to the bar
+            // put tick < start_tick and underflowed the subtraction below.
+            let beat_ticks = sig.ticks_per_beat().max(1);
+            let first_bar = clip
+                .start_tick
+                .div_ceil(beat_ticks)
+                .saturating_mul(beat_ticks);
             let mut tick = first_bar;
             while tick <= clip.end_tick() {
                 let frac = (tick - clip.start_tick) as f64 / length as f64;

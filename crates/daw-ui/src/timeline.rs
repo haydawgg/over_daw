@@ -282,8 +282,8 @@ pub struct TimelineView {
     pub(crate) recording_sample_rate: u32,
     pub(crate) tempo_lane: TempoLane,
     auto_drag: Option<AutoDrag>,
-    /// Automation right-click target: `(track_id, point index under the pointer)`.
-    auto_menu: Option<(u64, Option<usize>)>,
+    /// Automation right-click target: `(track_id, lane param, point index)`.
+    auto_menu: Option<(u64, AutoParam, Option<usize>)>,
     /// Inline track rename: `(track_id, draft name, focus already requested)`.
     renaming: Option<(u64, String, bool)>,
     /// Inline clip rename: `(track_id, clip, draft name, focus already requested)`.
@@ -365,7 +365,7 @@ impl TimelineView {
         if self.auto_drag.is_some_and(|d| d.track_id == track_id) {
             self.auto_drag = None;
         }
-        if self.auto_menu.is_some_and(|(t, _)| t == track_id) {
+        if self.auto_menu.is_some_and(|(t, _, _)| t == track_id) {
             self.auto_menu = None;
         }
     }
@@ -1010,10 +1010,6 @@ Shift+drag: draw a new loop · right-click: add a marker (or press M)",
                                     ui.close();
                                 }
                             });
-                            let row_hovered = ui
-                                .ctx()
-                                .pointer_hover_pos()
-                                .is_some_and(|pos| row_rect.contains(pos));
 
                             let bg = if is_selected {
                                 egui::Color32::from_rgb(40, 48, 62)
@@ -1109,31 +1105,9 @@ Double-click or press F2 to rename · right-click for track options"
                                     } else {
                                         "Double-click or press F2 to rename · right-click for track options"
                                     });
-                                    if !compact_rows {
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                if !row_hovered {
-                                                    return;
-                                                }
-                                                let del_btn = Button::icon(Icon::Close)
-                                                    .size(theme::Size::Small)
-                                                    .min_width(20.0)
-                                                    .kind(Kind::Danger)
-                                                    .tooltip("Delete track");
-                                                if ui
-                                                    .add_enabled(track_count > 1, del_btn)
-                                                    .on_disabled_hover_text(
-                                                        "Cannot delete the last track",
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    *editor_focus = EditorFocus::Timeline;
-                                                    out.deleted_track_id = Some(track_id);
-                                                }
-                                            },
-                                        );
-                                    }
+                                    // No hover-only delete ×: track deletion
+                                    // lives in the header context menu, keeping
+                                    // headers stable under pointer movement.
                                 });
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = if compact_rows { 2.0 } else { 4.0 };
@@ -1255,10 +1229,15 @@ Double-click or press F2 to rename · right-click for track options"
                                         2.0,
                                         egui::Color32::from_rgb(32, 38, 48),
                                     );
-                                    ui.allocate_ui_with_layout(
-                                        egui::vec2(gutter_width, AUTO_LANE_HEIGHT),
-                                        egui::Layout::left_to_right(egui::Align::Center),
-                                        |ui| {
+                                    // Render inside the rect allocated above;
+                                    // allocating again would consume a second
+                                    // AUTO_LANE_HEIGHT and misalign every row.
+                                    let mut lane_ui = ui.new_child(
+                                        egui::UiBuilder::new().max_rect(rect).layout(
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                        ),
+                                    );
+                                    lane_ui.horizontal(|ui| {
                                             ui.spacing_mut().item_spacing.x = 3.0;
                                             let title = param.title(&project.tracks[idx]);
                                             let mut chosen: Option<AutoParam> = None;
@@ -1355,8 +1334,7 @@ Double-click or press F2 to rename · right-click for track options"
                                             {
                                                 self.close_auto_lane(track_id, param);
                                             }
-                                        },
-                                    );
+                                    });
                                 }
                             }
                         }
@@ -3926,6 +3904,12 @@ Double-click or press F2 to rename · right-click for track options"
                             let new_id = copy.id;
                             project.track_mut(track).unwrap().clips.push(copy);
                             project.set_midi_clip_take(track, new_id, index);
+                            // The copy materialises one take; it must not keep
+                            // the source's take lane (stale mirror + dup ids).
+                            if let Some(clip) = project.clip_mut(track, new_id) {
+                                clip.takes.clear();
+                                clip.active_take = 0;
+                            }
                         }
                     }
                     Some(SelectedClip::Audio(id)) => {
@@ -3941,6 +3925,10 @@ Double-click or press F2 to rename · right-click for track options"
                             let new_id = copy.id;
                             project.track_mut(track).unwrap().audio_clips.push(copy);
                             project.set_audio_clip_take(track, new_id, index);
+                            if let Some(clip) = project.audio_clip_mut(track, new_id) {
+                                clip.takes.clear();
+                                clip.active_take = 0;
+                            }
                         }
                     }
                     None => return,
@@ -4575,7 +4563,7 @@ impl TimelineView {
             lane.insert_point(snap_tick(tick_at_x(pos.x), snap_step), value_at_y(pos.y));
             changed = true;
         } else if !on_chip && lane_resp.secondary_clicked() {
-            self.auto_menu = Some((track_id, hovered_point));
+            self.auto_menu = Some((track_id, param, hovered_point));
         }
 
         if let Some(drag) = self
@@ -4649,8 +4637,11 @@ impl TimelineView {
             }
         }
 
-        if self.auto_menu.is_some_and(|(t, _)| t == track_id) {
-            let point = self.auto_menu.and_then(|(_, p)| p);
+        if self
+            .auto_menu
+            .is_some_and(|(t, p, _)| t == track_id && p == param)
+        {
+            let point = self.auto_menu.and_then(|(_, _, p)| p);
             lane_resp.context_menu(|ui| {
                 let track = &mut project.tracks[track_idx];
                 let lane = param.lane_mut(track);

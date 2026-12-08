@@ -304,6 +304,19 @@ pub fn pack_sampler_state(sample_rate: u32, left: &[f32], right: &[f32]) -> Vec<
     daw_plugins::sampler::pack_sample_state(sample_rate, left, right)
 }
 
+/// Packs a sample into a full sampler state blob (params preserved from
+/// `existing_state`, sample in the extra section) ready to store as a
+/// plug-in's `state_blob`.
+#[must_use]
+pub fn pack_full_state(
+    existing_state: &[u8],
+    sample_rate: u32,
+    left: &[f32],
+    right: &[f32],
+) -> Vec<u8> {
+    daw_plugins::sampler::pack_full_state(existing_state, sample_rate, left, right)
+}
+
 /// One factory preset ready to apply: display name plus a full state blob.
 pub struct FactoryPresetInfo {
     pub name: String,
@@ -720,6 +733,8 @@ pub struct LoadedClapPlugin {
     pub plugin_name: String,
     pub role: ClapPluginRole,
     pub instance: PluginInstance<OverDawClapHost>,
+    /// Whether the plug-in declared a second (sidechain) input port.
+    has_sidechain: bool,
     /// Whether the plug-in's own floating editor window currently exists.
     gui_open: bool,
 }
@@ -867,6 +882,7 @@ impl LoadedClapPlugin {
             plugin_name: resolved_name,
             role,
             instance,
+            has_sidechain: node.has_sidechain(),
             gui_open: false,
         };
         Ok((loaded, Box::new(node)))
@@ -876,6 +892,12 @@ impl LoadedClapPlugin {
     #[must_use]
     pub const fn instance_id(&self) -> u64 {
         self.instance_id
+    }
+
+    /// Whether the plug-in declared a second (sidechain) input port.
+    #[must_use]
+    pub const fn has_sidechain(&self) -> bool {
+        self.has_sidechain
     }
 
     /// Saves the plugin's opaque state via the CLAP `state` extension if supported.
@@ -1599,17 +1621,29 @@ impl ClapAudioNode {
             // Neither instrument nor insert slots route plugin-generated events downstream.
             let mut output_events = OutputEvents::void();
 
-            let input_audio = self
-                .input_ports
-                .with_input_buffers(self.in_bufs.iter_mut().map(|port| {
-                    AudioPortBuffer {
-                        latency: 0,
-                        channels: AudioPortBufferType::f32_input_only(
-                            port.iter_mut()
-                                .map(|b| InputChannel::variable(&mut b[..frames])),
-                        ),
-                    }
-                }));
+            // Port 1 (sidechain): mark constant silence when no source is
+            // routed, variable when one is — plug-ins detect connection from
+            // the constant mask, not from signal level.
+            let sidechain_connected = sidechain.is_some();
+            let input_audio =
+                self.input_ports
+                    .with_input_buffers(self.in_bufs.iter_mut().enumerate().map(
+                        |(port_index, port)| {
+                            let constant_port = port_index == 1 && !sidechain_connected;
+                            AudioPortBuffer {
+                                latency: 0,
+                                channels: AudioPortBufferType::f32_input_only(port.iter_mut().map(
+                                    move |b| {
+                                        if constant_port {
+                                            InputChannel::constant(&mut b[..frames])
+                                        } else {
+                                            InputChannel::variable(&mut b[..frames])
+                                        }
+                                    },
+                                )),
+                            }
+                        },
+                    ));
             let mut output_audio =
                 self.output_ports
                     .with_output_buffers(self.out_bufs.iter_mut().map(|port| AudioPortBuffer {

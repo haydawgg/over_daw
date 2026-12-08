@@ -319,6 +319,6 @@ fn references(project: &Project, path: &Path) -> bool {
     project
         .tracks
         .iter()
-        .flat_map(|t| t.media_clips())
-        .any(|clip| Path::new(&clip.file_path) == path)
+        .flat_map(|t| t.all_media_paths())
+        .any(|media_path| Path::new(media_path) == path)
 }

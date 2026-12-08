@@ -270,6 +270,12 @@ impl DawApp {
                                         || self.clap.discovered.iter().any(|plugin| {
                                             plugin.id == cfg.plugin_id
                                                 && plugin.has_sidechain
+                                        })
+                                        || instance_id.is_some_and(|id| {
+                                            self.clap
+                                                .instances
+                                                .get(&id)
+                                                .is_some_and(|loaded| loaded.has_sidechain())
                                         });
                                     if has_sidechain {
                                         let current_name = cfg

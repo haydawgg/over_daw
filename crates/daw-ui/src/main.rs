@@ -277,6 +277,10 @@ impl DawApp {
         project.ensure_valid_next_id();
         let selected_track_id = project.tracks.first().map(|t| t.id);
         let selected_clip = first_selected_clip(&project, selected_track_id);
+        // An empty project (no clip to edit) starts in Arrangement focus so
+        // transport/timeline shortcuts own the keys; Piano Roll focus is
+        // taken when a clip is created/opened.
+        let has_selected_clip = selected_clip.is_some();
         let engine_track_ids = project.tracks.iter().map(|t| t.id).collect();
 
         let available_hosts = list_available_hosts();
@@ -309,7 +313,11 @@ impl DawApp {
             engine_track_ids,
             selected_track_id,
             selected_clip,
-            editor_focus: EditorFocus::PianoRoll,
+            editor_focus: if has_selected_clip {
+                EditorFocus::PianoRoll
+            } else {
+                EditorFocus::Timeline
+            },
             bottom_tab: BottomTab::PianoRoll,
             audio_host: None,
             channels: None,
@@ -2185,7 +2193,21 @@ impl eframe::App for DawApp {
             let rows = self.project.tracks.len().clamp(1, 8) as f32;
             let min_editor = if compact { 136.0 } else { 240.0 };
             let max_timeline_h = (avail_h - min_editor).max(92.0);
-            let fit_h = 112.0 + rows * self.timeline.row_height()
+            let sublane_h: f32 = self
+                .project
+                .tracks
+                .iter()
+                .take(rows as usize)
+                .filter(|track| !track.is_frozen())
+                .map(|track| {
+                    self.timeline
+                        .automation_lanes
+                        .get(&track.id)
+                        .map_or(0, Vec::len) as f32
+                        * crate::timeline::AUTO_LANE_HEIGHT
+                })
+                .sum();
+            let fit_h = 112.0 + rows * self.timeline.row_height() + sublane_h
                 + if self.timeline.tempo_lane.visible { tempo_lane::HEIGHT } else { 0.0 }
                 + if self.project.tempo_points.is_empty() { 0.0 } else { 12.0 };
             let timeline_h = self

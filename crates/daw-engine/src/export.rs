@@ -236,17 +236,44 @@ pub fn export_tracks_to_wav(
     track_ids: &[u64],
 ) -> Result<ExportSummary, ExportError> {
     let mut render_project = project.clone();
+    // Selecting a group bus stems the whole submix: retain its member
+    // tracks (output bus intact) alongside the group itself.
+    let mut selected: Vec<u64> = track_ids.to_vec();
+    for group in project
+        .tracks
+        .iter()
+        .filter(|track| track.is_group() && track_ids.contains(&track.id))
+    {
+        for member in project
+            .tracks
+            .iter()
+            .filter(|track| track.output_bus == Some(group.id))
+        {
+            if !member.is_return() && !selected.contains(&member.id) {
+                selected.push(member.id);
+            }
+        }
+    }
     render_project
         .tracks
-        .retain(|track| !track.is_return() && track_ids.contains(&track.id));
+        .retain(|track| !track.is_return() && selected.contains(&track.id));
     if render_project.tracks.is_empty() {
         return Err(ExportError::EmptyRange);
     }
+    let retained_ids: Vec<u64> = render_project.tracks.iter().map(|track| track.id).collect();
 
     for track in &mut render_project.tracks {
         track.muted = false;
         track.solo = false;
         track.sends.clear();
+        // Members whose group is not part of this render fall back to
+        // Master instead of summing into a bus that does not exist.
+        if track
+            .output_bus
+            .is_some_and(|bus| !retained_ids.contains(&bus))
+        {
+            track.output_bus = None;
+        }
     }
     render_project.master_volume = 1.0;
     render_project.master_delay.enabled = false;
@@ -377,6 +404,15 @@ fn render_to_wav(
                     node: Some(node),
                 })
                 .map_err(|_| plugin_error(ClapHostError::TrackCapacityReached))?;
+            // Route the configured sidechain source for insert effects, or
+            // ducking silently vanishes from offline renders.
+            if role.is_effect() {
+                let _ = channels.clap_cmd_tx.push(ClapTrackCommand::SetSidechain {
+                    track_id: track.id,
+                    role,
+                    source_track_id: cfg.sidechain_track_id,
+                });
+            }
             mounted_claps.push((track.id, loaded));
         }
     }
@@ -550,17 +586,14 @@ fn validate_destination(
     let mut protected = project_path
         .into_iter()
         .chain(project.tracks.iter().flat_map(|track| {
-            track
-                .media_clips()
-                .map(|clip| Path::new(&clip.file_path))
-                .chain(
-                    track
-                        .clap_instrument
-                        .iter()
-                        .chain(track.clap_effects.iter())
-                        .map(|plugin| Path::new(&plugin.bundle_path))
-                        .filter(|path| !crate::clap_host::is_builtin_bundle(path)),
-                )
+            track.all_media_paths().map(Path::new).chain(
+                track
+                    .clap_instrument
+                    .iter()
+                    .chain(track.clap_effects.iter())
+                    .map(|plugin| Path::new(&plugin.bundle_path))
+                    .filter(|path| !crate::clap_host::is_builtin_bundle(path)),
+            )
         }))
         .chain(
             project

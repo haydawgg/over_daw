@@ -85,8 +85,14 @@ impl LoopRegion {
     #[must_use]
     pub fn bars(start_bar: u32, end_bar: u32, sig: TimeSignature, enabled: bool) -> Self {
         let bar_ticks = sig.ticks_per_bar();
-        let start_tick = u64::from(start_bar) * bar_ticks;
-        let end_tick = u64::from(end_bar.max(start_bar.saturating_add(1))) * bar_ticks;
+        let mut start_tick = u64::from(start_bar).saturating_mul(bar_ticks);
+        let end_tick =
+            u64::from(end_bar.max(start_bar.saturating_add(1))).saturating_mul(bar_ticks);
+        if end_tick <= start_tick {
+            // Saturated at u64::MAX: shift the start down so the region
+            // stays non-empty instead of collapsing to zero length.
+            start_tick = end_tick.saturating_sub(bar_ticks.max(1));
+        }
         Self {
             enabled,
             start_tick,
