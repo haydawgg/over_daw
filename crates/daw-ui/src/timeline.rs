@@ -4,7 +4,7 @@
 //! track gutter (Mute/Solo/Delete/+ Track), MIDI & audio clip blocks with previews,
 //! and click/drag/resize/delete interactions.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use daw_core::{Command, GridDivision, MAX_TRACKS, Project, snap_tick, snap_tick_floor};
@@ -67,6 +67,8 @@ const PLUGIN_LANE_COLOR: egui::Color32 = egui::Color32::from_rgb(196, 150, 255);
 
 /// Height of one expandable automation sub-lane row.
 pub(crate) const AUTO_LANE_HEIGHT: f32 = 44.0;
+/// Height of one vertical take sub-lane row.
+const TAKE_LANE_HEIGHT: f32 = 34.0;
 
 impl AutoParam {
     /// Every lane the track can show, in menu / cycling order.
@@ -276,6 +278,12 @@ pub struct TimelineView {
     take_menu: Option<(u64, SelectedClip)>,
     /// Tracks showing an automation lane over their clips, and which parameter.
     pub(crate) automation_lanes: HashMap<u64, Vec<AutoParam>>,
+    /// Group track ids whose member tracks are folded away (folder view).
+    pub(crate) collapsed_groups: HashSet<u64>,
+    /// Track ids whose clip take-lanes are expanded vertically.
+    pub(crate) expanded_takes: HashSet<u64>,
+    /// Contextual hint for the status bar, set while hovering a clip.
+    pub(crate) hover_hint: Option<&'static str>,
     /// Peaks of the audio take being recorded (drawn in the recording box).
     pub(crate) recording_peaks: Vec<f32>,
     /// Sample rate of the audio take being recorded.
@@ -338,6 +346,9 @@ impl Default for TimelineView {
             take_pill_rects_next: Vec::new(),
             take_menu: None,
             automation_lanes: HashMap::new(),
+            collapsed_groups: HashSet::new(),
+            expanded_takes: HashSet::new(),
+            hover_hint: None,
             recording_peaks: Vec::new(),
             recording_sample_rate: 0,
             tempo_lane: TempoLane::default(),
@@ -396,6 +407,13 @@ impl TimelineView {
         }
     }
 
+    /// Whether this track row is folded away inside a collapsed group.
+    fn track_hidden(&self, project: &Project, idx: usize) -> bool {
+        project.tracks[idx].output_bus.is_some_and(|gid| {
+            gid != project.tracks[idx].id && self.collapsed_groups.contains(&gid)
+        })
+    }
+
     /// Resets transient per-project UI state when opening or creating a project.
     pub(crate) fn reset_project_state(&mut self) {
         self.drag = TimelineDrag::None;
@@ -404,6 +422,8 @@ impl TimelineView {
         self.menu_lane = None;
         self.selection.clear();
         self.automation_lanes.clear();
+        self.collapsed_groups.clear();
+        self.expanded_takes.clear();
         self.auto_drag = None;
         self.auto_menu = None;
         self.renaming = None;
@@ -463,6 +483,7 @@ impl TimelineView {
         }
         self.file_drop_target = None;
         self.file_drop_new_track_tick = None;
+        self.hover_hint = None;
 
         // Toolbar row.
         let view_width = ui.available_width();
@@ -884,6 +905,9 @@ Shift+drag: draw a new loop · right-click: add a marker (or press M)",
                         let mut rows_origin = ui.cursor().left_top();
                         let mut move_request: Option<(u64, usize)> = None;
                         for idx in 0..project.tracks.len() {
+                            if self.track_hidden(project, idx) {
+                                continue;
+                            }
                             let track_id = project.tracks[idx].id;
                             let track_name = project.tracks[idx].name.clone();
                             let muted = project.tracks[idx].muted;
@@ -1056,13 +1080,32 @@ Shift+drag: draw a new loop · right-click: add a marker (or press M)",
                                 egui::Color32::from_rgb(28, 33, 42)
                             };
                             ui.painter().rect_filled(row_rect, 2.0, bg);
+                            // Members of a group indent 10 px with the group's accent bar.
+                            let (bar_left, bar_color) =
+                                match project.tracks[idx].output_bus {
+                                    Some(gid)
+                                        if project
+                                            .tracks
+                                            .iter()
+                                            .find(|t| t.id == gid)
+                                            .is_some_and(|g| g.is_group()) =>
+                                    {
+                                        let group_accent = project
+                                            .tracks
+                                            .iter()
+                                            .find(|t| t.id == gid)
+                                            .map_or(accent, |g| crate::track_accent_color(g));
+                                        (row_rect.left() + 10.0, group_accent)
+                                    }
+                                    _ => (row_rect.left(), accent),
+                                };
                             ui.painter().rect_filled(
                                 egui::Rect::from_min_max(
-                                    row_rect.min,
-                                    egui::pos2(row_rect.left() + 4.0, row_rect.bottom()),
+                                    egui::pos2(bar_left, row_rect.top()),
+                                    egui::pos2(bar_left + 4.0, row_rect.bottom()),
                                 ),
                                 1.0,
-                                accent,
+                                bar_color,
                             );
                             ui.painter().rect_stroke(
                                 row_rect,
@@ -1124,6 +1167,33 @@ Shift+drag: draw a new loop · right-click: add a marker (or press M)",
                                             self.renaming = None;
                                         }
                                         return;
+                                    }
+                                    if project.tracks[idx].is_group()
+                                        && project
+                                            .tracks
+                                            .iter()
+                                            .any(|t| t.output_bus == Some(track_id))
+                                    {
+                                        let collapsed =
+                                            self.collapsed_groups.contains(&track_id);
+                                        if ui
+                                            .add(
+                                                Button::new(if collapsed { "▸" } else { "▾" })
+                                                    .small()
+                                                    .tooltip(if collapsed {
+                                                        "Expand group members"
+                                                    } else {
+                                                        "Collapse group members"
+                                                    }),
+                                            )
+                                            .clicked()
+                                        {
+                                            if collapsed {
+                                                self.collapsed_groups.remove(&track_id);
+                                            } else {
+                                                self.collapsed_groups.insert(track_id);
+                                            }
+                                        }
                                     }
                                     ui.add(
                                         egui::Label::new(
@@ -1390,6 +1460,54 @@ Double-click or press F2 to rename · right-click for track options"
                                     });
                                 }
                             }
+                            // Take-lane sub-headers aligned with the take rows.
+                            if !project.tracks[idx].is_frozen()
+                                && self.expanded_takes.contains(&track_id)
+                            {
+                                let take_count = project.tracks[idx]
+                                    .clips
+                                    .iter()
+                                    .map(|c| c.takes.len())
+                                    .chain(
+                                        project.tracks[idx]
+                                            .audio_clips
+                                            .iter()
+                                            .map(|c| c.takes.len()),
+                                    )
+                                    .max()
+                                    .unwrap_or(0);
+                                if take_count > 1 {
+                                    for take_idx in 0..take_count {
+                                        let (rect, _) = ui.allocate_exact_size(
+                                            egui::vec2(gutter_width, TAKE_LANE_HEIGHT),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().rect_filled(
+                                            rect,
+                                            2.0,
+                                            egui::Color32::from_rgb(32, 38, 48),
+                                        );
+                                        let mut lane_ui = ui.new_child(
+                                            egui::UiBuilder::new().max_rect(rect).layout(
+                                                egui::Layout::left_to_right(egui::Align::Center),
+                                            ),
+                                        );
+                                        lane_ui.label(
+                                            egui::RichText::new(format!(
+                                                "Take {}",
+                                                take_idx + 1
+                                            ))
+                                            .small()
+                                            .color(theme::palette::TEXT_MUTED),
+                                        );
+                                        lane_ui.label(
+                                            egui::RichText::new("drag to comp")
+                                                .small()
+                                                .color(theme::palette::TEXT_FAINT),
+                                        );
+                                    }
+                                }
+                            }
                         }
 
                         if let Some(drag_id) = self.track_drag {
@@ -1400,16 +1518,38 @@ Double-click or press F2 to rename · right-click for track options"
                                     // Cumulative row starts (sub-lanes add height).
                                     let mut starts = Vec::with_capacity(count + 1);
                                     let mut acc = rows_origin.y;
-                                    for t in &project.tracks {
+                                    for (t_idx, t) in project.tracks.iter().enumerate() {
                                         starts.push(acc);
+                                        if self.track_hidden(project, t_idx) {
+                                            continue;
+                                        }
                                         let extra = if t.is_frozen() {
                                             0.0
                                         } else {
+                                            let takes_extra =
+                                                if self.expanded_takes.contains(&t.id) {
+                                                    let take_rows = t
+                                                        .clips
+                                                        .iter()
+                                                        .map(|c| c.takes.len())
+                                                        .chain(
+                                                            t.audio_clips
+                                                                .iter()
+                                                                .map(|c| c.takes.len()),
+                                                        )
+                                                        .max()
+                                                        .filter(|&n| n > 1)
+                                                        .unwrap_or(0);
+                                                    TAKE_LANE_HEIGHT * take_rows as f32
+                                                } else {
+                                                    0.0
+                                                };
                                             AUTO_LANE_HEIGHT
                                                 * self
                                                     .automation_lanes
                                                     .get(&t.id)
                                                     .map_or(0, Vec::len) as f32
+                                                + takes_extra
                                         };
                                         acc += lane_height + extra;
                                     }
@@ -1506,6 +1646,9 @@ Double-click or press F2 to rename · right-click for track options"
                             let mut lanes_right = 0.0_f32;
 
                             for track_idx in 0..project.tracks.len() {
+                                if self.track_hidden(project, track_idx) {
+                                    continue;
+                                }
                                 let track_id = project.tracks[track_idx].id;
                                 let is_track_selected = *selected_track_id == Some(track_id);
                                 // Muted, or silent because another track is soloed.
@@ -1551,6 +1694,16 @@ Double-click or press F2 to rename · right-click for track options"
                                         pos,
                                     )
                                 });
+                                if let Some((hit, _, _)) = hovered_clip {
+                                    self.hover_hint = Some(match hit {
+                                        SelectedClip::Audio(_) => {
+                                            "Drag: Move · Edges: Trim · Alt+Drag: Slip · Dots: Fade · 0: Mute"
+                                        }
+                                        SelectedClip::Midi(_) => {
+                                            "Drag: Move · Edges: Trim · Double-click: Edit · 0: Mute"
+                                        }
+                                    });
+                                }
                                 if let Some((_, _, edge)) = hovered_clip {
                                     ui.ctx().set_cursor_icon(if edge.is_some() {
                                         egui::CursorIcon::ResizeHorizontal
@@ -1580,6 +1733,17 @@ Double-click or press F2 to rename · right-click for track options"
                                             ui.close();
                                         }
                                     });
+                                } else if lane_resp.secondary_clicked()
+                                    && let Some(pos) = lane_resp.hover_pos()
+                                    && let Some(&(pill_track, pill_clip, _)) = self
+                                        .take_pill_rects
+                                        .iter()
+                                        .find(|(_, _, rect)| rect.contains(pos))
+                                {
+                                    *selected_track_id = Some(pill_track);
+                                    *selected_clip = Some(pill_clip);
+                                    self.selection = vec![(pill_track, pill_clip)];
+                                    self.take_menu = Some((pill_track, pill_clip));
                                 } else if lane_resp.drag_started()
                                     && let Some(pos) = ui
                                         .input(|i| i.pointer.press_origin())
@@ -1596,7 +1760,13 @@ Double-click or press F2 to rename · right-click for track options"
                                         *selected_track_id = Some(pill_track);
                                         *selected_clip = Some(pill_clip);
                                         self.selection = vec![(pill_track, pill_clip)];
-                                        self.take_menu = Some((pill_track, pill_clip));
+                                        // Left-click toggles vertical take lanes;
+                                        // right-click opens the quick switcher.
+                                        if self.expanded_takes.contains(&pill_track) {
+                                            self.expanded_takes.remove(&pill_track);
+                                        } else {
+                                            self.expanded_takes.insert(pill_track);
+                                        }
                                     } else if let Some((clip_id, fade_out)) = fade_handle_hit(
                                         &project.tracks[track_idx],
                                         lane_rect,
@@ -1836,6 +2006,7 @@ Double-click or press F2 to rename · right-click for track options"
                                     LANE_BG
                                 };
                                 lp.rect_filled(lane_rect, 0.0, lane_bg);
+                                // Zebra bar shading (theme tokens).
                                 for beat in visible_beats(
                                     lane_rect.left(),
                                     lp.clip_rect(),
@@ -1845,6 +2016,24 @@ Double-click or press F2 to rename · right-click for track options"
                                 ) {
                                     let x = lane_rect.left() + (beat as f32) * self.pixels_per_beat;
                                     let is_bar = beat.is_multiple_of(beats_per_bar);
+                                    if is_bar {
+                                        let bar_idx = beat / beats_per_bar.max(1);
+                                        let x1 = (x + beats_per_bar as f32
+                                            * self.pixels_per_beat)
+                                            .min(lane_rect.right());
+                                        lp.rect_filled(
+                                            egui::Rect::from_min_max(
+                                                egui::pos2(x, lane_rect.top()),
+                                                egui::pos2(x1, lane_rect.bottom()),
+                                            ),
+                                            0.0,
+                                            if bar_idx.is_multiple_of(2) {
+                                                theme::palette::CANVAS.gamma_multiply(0.55)
+                                            } else {
+                                                theme::palette::CANVAS_ALT.gamma_multiply(0.55)
+                                            },
+                                        );
+                                    }
                                     lp.line_segment(
                                         [
                                             egui::pos2(x, lane_rect.top()),
@@ -1887,6 +2076,39 @@ Double-click or press F2 to rename · right-click for track options"
                                         draw_arranged_waveform(&lp, waveform, buffer, clip, &tempo, track_accent);
                                     }
                                     continue;
+                                }
+                                // Collapsed group: translucent silhouettes of member clips.
+                                if project.tracks[track_idx].is_group()
+                                    && self.collapsed_groups.contains(&track_id)
+                                {
+                                    for member in project.tracks.iter().filter(|t| {
+                                        t.output_bus == Some(track_id)
+                                    }) {
+                                        let member_accent =
+                                            crate::track_accent_color(member);
+                                        for clip in member
+                                            .clips
+                                            .iter()
+                                            .map(|c| (c.start_tick, c.length_ticks))
+                                            .chain(
+                                                member.audio_clips.iter().map(|c| {
+                                                    (c.start_tick, c.length_ticks)
+                                                }),
+                                            )
+                                        {
+                                            let cr = clip_rect(
+                                                lane_rect,
+                                                clip.0,
+                                                clip.1,
+                                                px_per_tick,
+                                            );
+                                            lp.rect_filled(
+                                                cr.shrink(1.0),
+                                                3.0,
+                                                member_accent.gamma_multiply(0.32),
+                                            );
+                                        }
+                                    }
                                 }
                                 // Paint MIDI clips in this track.
                                 for clip in &project.tracks[track_idx].clips {
@@ -2417,6 +2639,270 @@ Double-click or press F2 to rename · right-click for track options"
                                             snap_step,
                                             &mut out,
                                         );
+                                    }
+                                    // Vertical take lanes (swipe-comping): one
+                                    // row per take; dragging across a row comps
+                                    // that take into the clip over the range.
+                                    if self.expanded_takes.contains(&track_id) {
+                                        let track = &project.tracks[track_idx];
+                                        let take_count = track
+                                            .clips
+                                            .iter()
+                                            .map(|c| c.takes.len())
+                                            .max()
+                                            .into_iter()
+                                            .chain(
+                                                track
+                                                    .audio_clips
+                                                    .iter()
+                                                    .map(|c| c.takes.len()),
+                                            )
+                                            .max()
+                                            .unwrap_or(0);
+                                        if take_count > 1 {
+                                            // Snapshot take structure before lending `project` mutably on swipe.
+                                            let midi_takes: Vec<(u64, usize, usize)> = track
+                                                .clips
+                                                .iter()
+                                                .filter(|c| c.takes.len() > 1)
+                                                .map(|c| (c.id, c.active_take, c.takes.len()))
+                                                .collect();
+                                            let audio_takes: Vec<(u64, usize, usize)> = track
+                                                .audio_clips
+                                                .iter()
+                                                .filter(|c| c.takes.len() > 1)
+                                                .map(|c| (c.id, c.active_take, c.takes.len()))
+                                                .collect();
+                                            let accent = crate::track_accent_color(track);
+                                            for take_idx in 0..take_count {
+                                                let (sub_rect, sub_resp) =
+                                                    ui.allocate_exact_size(
+                                                        egui::vec2(
+                                                            canvas_width,
+                                                            TAKE_LANE_HEIGHT,
+                                                        ),
+                                                        egui::Sense::click_and_drag(),
+                                                    );
+                                                lanes_bottom = sub_rect.bottom();
+                                                let lp = ui.painter();
+                                                lp.rect_filled(
+                                                    sub_rect,
+                                                    2.0,
+                                                    if take_idx % 2 == 0 {
+                                                        egui::Color32::from_rgb(24, 29, 38)
+                                                    } else {
+                                                        egui::Color32::from_rgb(20, 24, 32)
+                                                    },
+                                                );
+                                                // Mini previews per clip on this take row.
+                                                for clip in
+                                                    project.tracks[track_idx].clips.iter()
+                                                {
+                                                    let Some(take) =
+                                                        clip.takes.get(take_idx)
+                                                    else {
+                                                        continue;
+                                                    };
+                                                    let cr = clip_rect(
+                                                        sub_rect,
+                                                        clip.start_tick,
+                                                        clip.length_ticks,
+                                                        px_per_tick,
+                                                    );
+                                                    if clip.active_take == take_idx {
+                                                        lp.rect_stroke(
+                                                            cr,
+                                                            2.0,
+                                                            egui::Stroke::new(
+                                                                1.5,
+                                                                accent,
+                                                            ),
+                                                            egui::StrokeKind::Inside,
+                                                        );
+                                                    }
+                                                    for note in &take.notes {
+                                                        let nx = cr.left()
+                                                            + note.start_tick as f32
+                                                                * px_per_tick;
+                                                        let nw = (note.duration_ticks
+                                                            as f32
+                                                            * px_per_tick)
+                                                            .max(2.0);
+                                                        lp.rect_filled(
+                                                            egui::Rect::from_min_size(
+                                                                egui::pos2(nx, cr.top() + 4.0),
+                                                                egui::vec2(
+                                                                    nw,
+                                                                    (cr.height() - 8.0)
+                                                                        .max(3.0),
+                                                                ),
+                                                            ),
+                                                            1.0,
+                                                            accent.gamma_multiply(0.7),
+                                                        );
+                                                    }
+                                                }
+                                                for ac in
+                                                    project.tracks[track_idx].audio_clips.iter()
+                                                {
+                                                    let Some(take) =
+                                                        ac.takes.get(take_idx)
+                                                    else {
+                                                        continue;
+                                                    };
+                                                    let cr = clip_rect(
+                                                        sub_rect,
+                                                        ac.start_tick,
+                                                        ac.length_ticks,
+                                                        px_per_tick,
+                                                    );
+                                                    if ac.active_take == take_idx {
+                                                        lp.rect_stroke(
+                                                            cr,
+                                                            2.0,
+                                                            egui::Stroke::new(
+                                                                1.5,
+                                                                accent,
+                                                            ),
+                                                            egui::StrokeKind::Inside,
+                                                        );
+                                                    }
+                                                    if let Some(buf) = audio_cache
+                                                        .get_cached(Path::new(
+                                                            &take.file_path,
+                                                        ))
+                                                    {
+                                                        let mut view = ac.clone();
+                                                        view.offset_secs =
+                                                            take.offset_secs;
+                                                        draw_arranged_waveform(
+                                                            &lp.with_clip_rect(cr),
+                                                            cr.shrink(1.0),
+                                                            buf,
+                                                            &view,
+                                                            &tempo,
+                                                            accent.gamma_multiply(0.8),
+                                                        );
+                                                    }
+                                                }
+                                                // Swipe-comp on drag release; plain click activates the take.
+                                                let drag_range = if sub_resp.dragged()
+                                                    || sub_resp.drag_stopped()
+                                                {
+                                                    let origin = ui.input(|i| {
+                                                        i.pointer.press_origin()
+                                                    });
+                                                    let current = sub_resp
+                                                        .interact_pointer_pos()
+                                                        .or_else(|| {
+                                                            ui.input(|i| {
+                                                                i.pointer.latest_pos()
+                                                            })
+                                                        });
+                                                    match (origin, current) {
+                                                        (Some(a), Some(b)) => {
+                                                            let t0 = snap_tick_floor(
+                                                                pointer_tick(
+                                                                    a,
+                                                                    sub_rect,
+                                                                    px_per_tick,
+                                                                ),
+                                                                snap_step,
+                                                            );
+                                                            let t1 = snap_tick_floor(
+                                                                pointer_tick(
+                                                                    b,
+                                                                    sub_rect,
+                                                                    px_per_tick,
+                                                                ),
+                                                                snap_step,
+                                                            );
+                                                            Some((t0.min(t1), t0.max(t1)))
+                                                        }
+                                                        _ => None,
+                                                    }
+                                                } else {
+                                                    None
+                                                };
+                                                if sub_resp.drag_stopped()
+                                                    && let Some((t0, t1)) = drag_range
+                                                    && t1 > t0
+                                                {
+                                                    let mut comped = false;
+                                                    for &(cid, _, tc) in &midi_takes {
+                                                        if take_idx < tc
+                                                            && project.comp_midi_take_range(
+                                                                track_id,
+                                                                cid,
+                                                                take_idx,
+                                                                t0,
+                                                                t1,
+                                                            )
+                                                        {
+                                                            comped = true;
+                                                            break;
+                                                        }
+                                                    }
+                                                    if !comped {
+                                                        for &(cid, _, tc) in &audio_takes {
+                                                            if take_idx < tc
+                                                                && project.comp_audio_take_range(
+                                                                    track_id,
+                                                                    cid,
+                                                                    take_idx,
+                                                                    t0,
+                                                                    t1,
+                                                                )
+                                                            {
+                                                                comped = true;
+                                                                out.audio_clips_dirty =
+                                                                    true;
+                                                                break;
+                                                            }
+                                                        }
+                                                    }
+                                                    if comped {
+                                                        out.discrete_edited = true;
+                                                        out.status =
+                                                            Some(format!(
+                                                                "Comped Take {} into the clip",
+                                                                take_idx + 1
+                                                            ));
+                                                    }
+                                                } else if sub_resp.clicked() {
+                                                    let pos = sub_resp
+                                                        .interact_pointer_pos()
+                                                        .or_else(|| {
+                                                            ui.input(|i| {
+                                                                i.pointer.latest_pos()
+                                                            })
+                                                        });
+                                                    if let Some(pos) = pos {
+                                                        let tick = pointer_tick(
+                                                            pos,
+                                                            sub_rect,
+                                                            px_per_tick,
+                                                        );
+                                                        for &(cid, active, tc) in
+                                                            &midi_takes
+                                                        {
+                                                            if take_idx < tc
+                                                                && take_idx != active
+                                                                && project.set_midi_clip_take(
+                                                                    track_id,
+                                                                    cid,
+                                                                    take_idx,
+                                                                )
+                                                            {
+                                                                out.discrete_edited = true;
+                                                                break;
+                                                            }
+                                                        }
+                                                        let _ = tick;
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -3671,9 +4157,19 @@ Double-click or press F2 to rename · right-click for track options"
             .iter()
             .position(|row| row.id == track)
             .unwrap_or_default();
+        let visible: Vec<usize> = (0..project.tracks.len())
+            .filter(|&i| !self.track_hidden(project, i))
+            .collect();
         let target = match key {
-            egui::Key::ArrowUp => index.saturating_sub(1),
-            egui::Key::ArrowDown => (index + 1).min(project.tracks.len() - 1),
+            egui::Key::ArrowUp | egui::Key::ArrowDown => {
+                let pos = visible.iter().position(|&i| i == index).unwrap_or_default();
+                let next_pos = if key == egui::Key::ArrowUp {
+                    pos.saturating_sub(1)
+                } else {
+                    (pos + 1).min(visible.len().saturating_sub(1))
+                };
+                visible.get(next_pos).copied().unwrap_or(index)
+            }
             _ => index,
         };
         let target_id = project.tracks[target].id;
@@ -7028,6 +7524,80 @@ mod tests {
             "track 2 header center {} vs lane center {}",
             header2.center().y,
             lane2.center().y
+        );
+    }
+
+    #[test]
+    fn collapsed_group_hides_member_rows_and_expanding_restores_them() {
+        let ctx = egui::Context::default();
+        let mut view = TimelineView::default();
+        let mut project = crate::empty_project();
+        let member = project.tracks[0].id;
+        let group = project.add_group_track("Bus").unwrap();
+        assert!(project.set_output_bus(member, Some(group)));
+        let mut selected_track = Some(member);
+        let mut selected_clip = None;
+        let mut focus = EditorFocus::Timeline;
+
+        run_timeline_frame(
+            &ctx,
+            &mut view,
+            &mut project,
+            &mut selected_track,
+            &mut selected_clip,
+            &mut focus,
+            vec![],
+        );
+        assert!(
+            view.last_track_header_rects
+                .iter()
+                .any(|(id, _)| *id == member),
+            "member header visible before collapse"
+        );
+
+        view.collapsed_groups.insert(group);
+        run_timeline_frame(
+            &ctx,
+            &mut view,
+            &mut project,
+            &mut selected_track,
+            &mut selected_clip,
+            &mut focus,
+            vec![],
+        );
+        assert!(
+            view.last_track_header_rects
+                .iter()
+                .any(|(id, _)| *id == group),
+            "group header stays visible when collapsed"
+        );
+        assert!(
+            !view
+                .last_track_header_rects
+                .iter()
+                .any(|(id, _)| *id == member),
+            "member header hidden when group collapsed"
+        );
+        assert!(
+            !view.last_lane_rects.iter().any(|(id, _)| *id == member),
+            "member lane hidden when group collapsed"
+        );
+
+        view.collapsed_groups.remove(&group);
+        run_timeline_frame(
+            &ctx,
+            &mut view,
+            &mut project,
+            &mut selected_track,
+            &mut selected_clip,
+            &mut focus,
+            vec![],
+        );
+        assert!(
+            view.last_track_header_rects
+                .iter()
+                .any(|(id, _)| *id == member),
+            "member header restored after expanding"
         );
     }
 }
