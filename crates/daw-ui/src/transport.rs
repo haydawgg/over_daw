@@ -64,6 +64,28 @@ pub struct TransportBar {
     overview_grab: Option<u64>,
 }
 
+/// A quiet M3 readout cluster: a micro caption above the control, on a recessed card.
+fn readout_group<R>(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    egui::Frame::new()
+        .fill(palette::BG0)
+        .stroke(egui::Stroke::new(1.0, palette::BORDER))
+        .corner_radius(8.0)
+        .inner_margin(egui::Margin::symmetric(10, 3))
+        .show(ui, |ui| {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.label(
+                    egui::RichText::new(label.to_uppercase())
+                        .size(9.0)
+                        .color(palette::TEXT_FAINT),
+                );
+                add(ui)
+            })
+            .inner
+        })
+        .inner
+}
+
 impl Default for TransportBar {
     fn default() -> Self {
         Self {
@@ -426,97 +448,95 @@ impl TransportBar {
             } else {
                 tick_to_musical_position(self.playhead_tick, sig).to_string()
             };
-            egui::Frame::new()
-                .fill(palette::BG0)
-                .stroke(egui::Stroke::new(1.0, palette::BORDER))
-                .corner_radius(8.0)
-                .inner_margin(egui::Margin::symmetric(12, 4))
-                .show(ui, |ui| {
-                    let clicked = ui
-                        .add(
-                            egui::Label::new(
-                                egui::RichText::new(readout)
-                                    .monospace()
-                                    .size(17.0)
-                                    .color(theme::role::DISPLAY),
-                            )
-                            .sense(egui::Sense::click()),
+            readout_group(ui, "Position", |ui| {
+                let clicked = ui
+                    .add(
+                        egui::Label::new(
+                            egui::RichText::new(readout)
+                                .monospace()
+                                .size(17.0)
+                                .color(theme::role::DISPLAY),
                         )
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text(if self.show_clock {
-                            "Minutes : seconds · click for bar : beat : tick"
-                        } else {
-                            "Bar : beat : tick · click for minutes : seconds"
-                        })
-                        .clicked();
-                    if clicked {
-                        self.show_clock = !self.show_clock;
-                    }
-                });
+                        .sense(egui::Sense::click()),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(if self.show_clock {
+                        "Minutes : seconds · click for bar : beat : tick"
+                    } else {
+                        "Bar : beat : tick · click for minutes : seconds"
+                    })
+                    .clicked();
+                if clicked {
+                    self.show_clock = !self.show_clock;
+                }
+            });
 
             ui.add_space(8.0);
 
-            // Tempo: drag or type, tap, and meter.
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                theme::caption(ui, "Tempo");
-                let bpm_resp = ui
-                    .add(
-                        egui::DragValue::new(&mut transport.bpm)
-                            .range(MIN_BPM..=MAX_BPM)
-                            .speed(0.2)
-                            .fixed_decimals(1)
-                            .suffix(" BPM"),
-                    )
-                    .on_hover_text("Drag or click to set the tempo at the start of the song");
-                if bpm_resp.dragged() {
-                    out.gesture_active = true;
-                } else if bpm_resp.changed() {
-                    out.discrete_edited = true;
-                }
-                let now = ui.input(|i| i.time);
-                if ui
-                    .add(Button::new("Tap").tooltip("Tap in time (2+ taps) to set the tempo"))
-                    .clicked()
-                {
-                    if self.taps.last().is_some_and(|&last| now - last > 2.0) {
-                        self.taps.clear();
-                    }
-                    self.taps.push(now);
-                    if self.taps.len() > 8 {
-                        self.taps.remove(0);
-                    }
-                    if let Some(bpm) = tap_tempo(&self.taps) {
-                        transport.bpm = (bpm * 10.0).round() / 10.0;
+            // Tempo: drag or type and tap.
+            readout_group(ui, "Tempo", |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    let bpm_resp = ui
+                        .add(
+                            egui::DragValue::new(&mut transport.bpm)
+                                .range(MIN_BPM..=MAX_BPM)
+                                .speed(0.2)
+                                .fixed_decimals(1)
+                                .suffix(" BPM"),
+                        )
+                        .on_hover_text("Drag or click to set the tempo at the start of the song");
+                    if bpm_resp.dragged() {
+                        out.gesture_active = true;
+                    } else if bpm_resp.changed() {
                         out.discrete_edited = true;
                     }
-                }
+                    let now = ui.input(|i| i.time);
+                    if ui
+                        .add(Button::new("Tap").tooltip("Tap in time (2+ taps) to set the tempo"))
+                        .clicked()
+                    {
+                        if self.taps.last().is_some_and(|&last| now - last > 2.0) {
+                            self.taps.clear();
+                        }
+                        self.taps.push(now);
+                        if self.taps.len() > 8 {
+                            self.taps.remove(0);
+                        }
+                        if let Some(bpm) = tap_tempo(&self.taps) {
+                            transport.bpm = (bpm * 10.0).round() / 10.0;
+                            out.discrete_edited = true;
+                        }
+                    }
+                });
             });
             let current = transport.time_signature;
             let mut chosen = None;
-            egui::ComboBox::from_id_salt("transport_time_signature")
-                .selected_text(format!("{}/{}", current.numerator, current.denominator))
-                .width(56.0)
-                .show_ui(ui, |ui| {
-                    for (numerator, denominator) in TIME_SIGNATURES {
-                        let signature = TimeSignature {
-                            numerator,
-                            denominator,
-                        };
-                        if ui
-                            .selectable_label(
-                                signature == current,
-                                format!("{numerator}/{denominator}"),
-                            )
-                            .clicked()
-                            && signature != current
-                        {
-                            chosen = Some(signature);
+            readout_group(ui, "Meter", |ui| {
+                egui::ComboBox::from_id_salt("transport_time_signature")
+                    .selected_text(format!("{}/{}", current.numerator, current.denominator))
+                    .width(56.0)
+                    .show_ui(ui, |ui| {
+                        for (numerator, denominator) in TIME_SIGNATURES {
+                            let signature = TimeSignature {
+                                numerator,
+                                denominator,
+                            };
+                            if ui
+                                .selectable_label(
+                                    signature == current,
+                                    format!("{numerator}/{denominator}"),
+                                )
+                                .clicked()
+                                && signature != current
+                            {
+                                chosen = Some(signature);
+                            }
                         }
-                    }
-                })
-                .response
-                .on_hover_text("Time signature");
+                    })
+                    .response
+                    .on_hover_text("Time signature");
+            });
             if let Some(signature) = chosen {
                 transport.time_signature = signature;
                 if let Some(tx) = cmd_tx.as_deref_mut() {
@@ -528,27 +548,9 @@ impl TransportBar {
             ui.add_space(8.0);
 
             // Loop toggle and its bar range.
-            let loop_on = transport.loop_region.enabled;
-            if ui
-                .add_enabled(
-                    !recording,
-                    Button::new("Loop")
-                        .with_icon(Icon::Loop)
-                        .large()
-                        .toggled(loop_on, role::LOOP, OnStyle::Solid)
-                        .tooltip("Loop playback between the bars on the right"),
-                )
-                .clicked()
-            {
-                transport.loop_region.enabled = !loop_on;
-                if let Some(tx) = cmd_tx.as_deref_mut() {
-                    tx.send(Command::SetLoopEnabled(transport.loop_region.enabled));
-                }
-                out.discrete_edited = true;
-            }
-
             // From/To read and edit as "bar" or "bar.beat" (To is the last beat included),
             // so a beat-level loop set on the ruler shows exactly and can be typed.
+            let loop_on = transport.loop_region.enabled;
             let ticks_per_beat = sig.ticks_per_beat().max(1);
             let beats_per_bar = (ticks_per_bar / ticks_per_beat).max(1);
             let max_beats = (u64::from(max_bars) + 16) * beats_per_bar;
@@ -559,26 +561,49 @@ impl TransportBar {
                 .div_ceil(ticks_per_beat)
                 .clamp(start_beat + 1, max_beats);
 
-            theme::caption(ui, "From");
-            let start_resp = ui
-                .add(
-                    egui::DragValue::new(&mut start_beat)
-                        .range(0..=max_beats - 1)
-                        .speed(0.2)
-                        .custom_formatter(|v, _| format_loop_start(v as u64, beats_per_bar))
-                        .custom_parser(|text| parse_loop_start(text, beats_per_bar)),
-                )
-                .on_hover_text("Loop start: bar or bar.beat (2 or 2.3)");
-            theme::caption(ui, "To");
-            let end_resp = ui
-                .add(
-                    egui::DragValue::new(&mut end_beat)
-                        .range(1..=max_beats)
-                        .speed(0.2)
-                        .custom_formatter(|v, _| format_loop_end(v as u64, beats_per_bar))
-                        .custom_parser(|text| parse_loop_end(text, beats_per_bar)),
-                )
-                .on_hover_text("Loop end, inclusive: bar or bar.beat (4 = through bar 4)");
+            let (start_resp, end_resp) = readout_group(ui, "Loop", |ui| {
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            !recording,
+                            Button::new("Loop")
+                                .with_icon(Icon::Loop)
+                                .large()
+                                .toggled(loop_on, role::LOOP, OnStyle::Solid)
+                                .tooltip("Loop playback between the bars on the right"),
+                        )
+                        .clicked()
+                    {
+                        transport.loop_region.enabled = !loop_on;
+                        if let Some(tx) = cmd_tx.as_deref_mut() {
+                            tx.send(Command::SetLoopEnabled(transport.loop_region.enabled));
+                        }
+                        out.discrete_edited = true;
+                    }
+                    theme::caption(ui, "From");
+                    let start_resp = ui
+                        .add(
+                            egui::DragValue::new(&mut start_beat)
+                                .range(0..=max_beats - 1)
+                                .speed(0.2)
+                                .custom_formatter(|v, _| format_loop_start(v as u64, beats_per_bar))
+                                .custom_parser(|text| parse_loop_start(text, beats_per_bar)),
+                        )
+                        .on_hover_text("Loop start: bar or bar.beat (2 or 2.3)");
+                    theme::caption(ui, "To");
+                    let end_resp = ui
+                        .add(
+                            egui::DragValue::new(&mut end_beat)
+                                .range(1..=max_beats)
+                                .speed(0.2)
+                                .custom_formatter(|v, _| format_loop_end(v as u64, beats_per_bar))
+                                .custom_parser(|text| parse_loop_end(text, beats_per_bar)),
+                        )
+                        .on_hover_text("Loop end, inclusive: bar or bar.beat (4 = through bar 4)");
+                    (start_resp, end_resp)
+                })
+                .inner
+            });
             let loop_range_changed = start_resp.changed() || end_resp.changed();
 
             if start_resp.dragged()

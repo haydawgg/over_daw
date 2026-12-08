@@ -89,8 +89,9 @@ impl DawApp {
                     self.project.tracks.iter().filter(|t| t.is_return()).map(|t| (t.id, t.name.clone())).collect();
                 if let Some(track) = self.active_track_mut() {
                     let tid = track.id;
+                    theme::card(ui, |ui| {
                     ui.horizontal(|ui| {
-                        let (dot, dot_resp) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::click());
+                        let (dot, dot_resp) = ui.allocate_exact_size(egui::vec2(14.0, 18.0), egui::Sense::click());
                         let dot_resp = dot_resp.on_hover_text("Track color: click to change");
                         dot_resp.widget_info(|| {
                             egui::WidgetInfo::labeled(egui::Role::Button, true, "Track color")
@@ -107,24 +108,33 @@ impl DawApp {
                                 ui.close();
                             }
                         });
-                        let rename_resp = ui.add(
-                            egui::TextEdit::singleline(&mut track.name)
-                                .id_salt(("inspector_track_name", tid))
-                                .font(egui::FontId::new(15.0, theme::semibold()))
-                                .frame(egui::Frame::NONE)
-                                .desired_width(ui.available_width()),
-                        ).on_hover_text("Click the track name to rename it");
-                        if rename_resp.has_focus() {
-                            synth_gesture = true;
-                        }
-                        if rename_resp.lost_focus() {
-                            let trimmed = track.name.trim().to_owned();
-                            track.name = if trimmed.is_empty() {
-                                format!("Track {tid}")
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if track.is_return() {
+                                theme::badge(ui, "RET", theme::role::MONITOR);
                             } else {
-                                trimmed
-                            };
-                        }
+                                theme::badge(ui, "INST", theme::role::ACCENT);
+                            }
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                let rename_resp = ui.add(
+                                    egui::TextEdit::singleline(&mut track.name)
+                                        .id_salt(("inspector_track_name", tid))
+                                        .font(egui::FontId::new(15.0, theme::semibold()))
+                                        .frame(egui::Frame::NONE)
+                                        .desired_width(ui.available_width()),
+                                ).on_hover_text("Click the track name to rename it");
+                                if rename_resp.has_focus() {
+                                    synth_gesture = true;
+                                }
+                                if rename_resp.lost_focus() {
+                                    let trimmed = track.name.trim().to_owned();
+                                    track.name = if trimmed.is_empty() {
+                                        format!("Track {tid}")
+                                    } else {
+                                        trimmed
+                                    };
+                                }
+                            });
+                        });
                     });
                     if track.is_return() {
                         ui.weak("Return track: other tracks feed it through their sends, and its insert effects process the mix.");
@@ -133,9 +143,10 @@ impl DawApp {
                         use theme::{Button, Icon, OnStyle, role};
                         if ui
                             .add(
-                                Button::new("Record Arm")
+                                Button::new("Arm")
                                     .with_icon(Icon::Record)
                                     .small()
+                                    .pill()
                                     .toggled(track.armed, role::RECORD, OnStyle::Solid)
                                     .tooltip("Record MIDI onto this track (R in the track header)"),
                             )
@@ -146,10 +157,11 @@ impl DawApp {
                         }
                         if ui
                             .add(
-                                Button::new("Monitor")
+                                Button::new("MIDI Monitor")
                                     .small()
+                                    .pill()
                                     .toggled(track.monitor_input, role::MONITOR, OnStyle::Tint)
-                                    .tooltip("Hear live MIDI input through this track (In in the track header)"),
+                                    .tooltip("MIDI Monitor: hear live MIDI input through this track (In in the track header)"),
                             )
                             .clicked()
                         {
@@ -264,40 +276,8 @@ impl DawApp {
                         }
                     });
                     ui.add_space(6.0);
-
-                    if !track.is_return() && !inspector_returns.is_empty() {
-                        ui.label(theme::heading("Sends"));
-                        let mut routing_changed = false;
-                        for (return_id, return_name) in &inspector_returns {
-                            ui.horizontal(|ui| {
-                                theme::caption_fixed(ui, return_name);
-                                let value_w = 64.0;
-                                ui.spacing_mut().slider_width =
-                                    (ui.available_width() - value_w - 2.0 * ui.spacing().item_spacing.x).max(48.0);
-                                let mut level = track.send_level(*return_id);
-                                let resp = ui
-                                    .add(
-                                        egui::Slider::new(&mut level, 0.0..=1.0)
-                                            .custom_formatter(|v, _| theme::format_unit(v, theme::Unit::Percent))
-                                            .custom_parser(|t| theme::parse_unit(t, theme::Unit::Percent)),
-                                    )
-                                    .on_hover_text(format!("Post-fader send to “{return_name}” · double-click for none"));
-                                if resp.double_clicked() {
-                                    level = 0.0;
-                                }
-                                if resp.changed() || resp.double_clicked() {
-                                    track.set_send(*return_id, level);
-                                    routing_changed = true;
-                                }
-                                track_slider_undo(&resp, &mut synth_gesture, &mut synth_discrete);
-                            });
-                        }
-                        if routing_changed {
-                            let (is_return, sends) = track.routing();
-                            pending_cmds.push(Command::SetTrackRouting { track_id: tid, is_return, sends });
-                        }
-                        ui.add_space(6.0);
-                    }
+                    });
+                    ui.add_space(2.0);
 
                     let clap_instrument = track
                         .clap_instrument
@@ -308,10 +288,18 @@ impl DawApp {
                         None => "Built-in Synth".to_owned(),
                     };
                     if !track.is_return() {
-                    egui::CollapsingHeader::new(theme::heading(header))
-                        .id_salt(("builtin_synth", tid, clap_instrument.is_some()))
-                        .default_open(clap_instrument.is_none())
-                        .show(ui, |ui| {
+                    theme::card(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(theme::micro_heading("Instrument"));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let label = clap_instrument.clone().unwrap_or_else(|| "Built-in Synth".to_owned());
+                            ui.label(
+                                egui::RichText::new(label)
+                                    .small()
+                                    .color(theme::palette::TEXT_MUTED),
+                            );
+                        });
+                    });
                     if clap_instrument.is_some() {
                         ui.weak("The CLAP instrument below plays this track; these settings return if you remove it.");
                         // Still editable, but visibly inactive.
@@ -373,25 +361,27 @@ impl DawApp {
                             adsr: track.patch.adsr,
                         });
                     }
-                        });
+                    });
+                    ui.add_space(2.0);
                     }
 
                     ui.separator();
                     let mut filter_dirty = false;
+                    theme::card(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(theme::heading("Filter"));
+                        ui.label(theme::micro_heading("Filter"));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let mut enabled = track.filter.enabled;
+                            let label = if enabled { "On" } else { "Off" };
                             if ui
                                 .add(
-                                    theme::Button::new(if track.filter.enabled { "On" } else { "Off" })
-                                        .small()
-                                        .min_width(44.0)
-                                        .toggled(track.filter.enabled, theme::role::ACCENT, theme::OnStyle::Solid)
+                                    theme::Switch::new(&mut enabled)
+                                        .text(label)
                                         .tooltip("Low-pass filter on this track"),
                                 )
-                                .clicked()
+                                .changed()
                             {
-                                track.filter.enabled = !track.filter.enabled;
+                                track.filter.enabled = enabled;
                                 filter_dirty = true;
                                 synth_discrete = true;
                             }
@@ -417,6 +407,43 @@ impl DawApp {
                             filter: track.filter,
                         });
                     }
+                    });
+                    if !track.is_return() && !inspector_returns.is_empty() {
+                        theme::card(ui, |ui| {
+                        ui.label(theme::micro_heading("Sends"));
+                        let mut routing_changed = false;
+                        for (return_id, return_name) in &inspector_returns {
+                            ui.horizontal(|ui| {
+                                theme::caption_fixed(ui, return_name);
+                                let value_w = 64.0;
+                                ui.spacing_mut().slider_width =
+                                    (ui.available_width() - value_w - 2.0 * ui.spacing().item_spacing.x).max(48.0);
+                                let mut level = track.send_level(*return_id);
+                                let resp = ui
+                                    .add(
+                                        egui::Slider::new(&mut level, 0.0..=1.0)
+                                            .custom_formatter(|v, _| theme::format_unit(v, theme::Unit::Percent))
+                                            .custom_parser(|t| theme::parse_unit(t, theme::Unit::Percent)),
+                                    )
+                                    .on_hover_text(format!("Post-fader send to “{return_name}” · double-click for none"));
+                                if resp.double_clicked() {
+                                    level = 0.0;
+                                }
+                                if resp.changed() || resp.double_clicked() {
+                                    track.set_send(*return_id, level);
+                                    routing_changed = true;
+                                }
+                                track_slider_undo(&resp, &mut synth_gesture, &mut synth_discrete);
+                            });
+                        }
+                        if routing_changed {
+                            let (is_return, sends) = track.routing();
+                            pending_cmds.push(Command::SetTrackRouting { track_id: tid, is_return, sends });
+                        }
+                        });
+                        ui.add_space(2.0);
+                    }
+
                 } else {
                     ui.label("No tracks available.");
                 }
@@ -431,9 +458,11 @@ impl DawApp {
                     self.send_command(cmd);
                 }
 
-                if self.draw_clap_rack_section(ui, ui_time) {
-                    synth_discrete = true;
-                }
+                theme::card(ui, |ui| {
+                    if self.draw_clap_rack_section(ui, ui_time) {
+                        synth_discrete = true;
+                    }
+                });
 
                 *gesture_active |= synth_gesture;
                 *discrete_edited |= synth_discrete;

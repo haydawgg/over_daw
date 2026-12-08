@@ -93,11 +93,10 @@ impl DawApp {
             return false;
         };
 
-        ui.separator();
         let mut retry = false;
         let scanning = self.clap.scan_rx.is_some();
         ui.horizontal_wrapped(|ui| {
-            ui.label(theme::heading("Plug-ins"));
+            ui.label(theme::micro_heading("Insert FX"));
             if scanning {
                 ui.spinner();
                 ui.weak("Scanning…");
