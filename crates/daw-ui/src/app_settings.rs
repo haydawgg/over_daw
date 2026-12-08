@@ -61,6 +61,9 @@ pub(crate) struct AppSettings {
     /// The docked sample browser panel was open.
     #[serde(default)]
     pub sample_browser_open: bool,
+    /// Starred sample-browser files, deduped on load.
+    #[serde(default)]
+    pub favorite_samples: Vec<PathBuf>,
 }
 
 impl Default for AppSettings {
@@ -85,6 +88,7 @@ impl Default for AppSettings {
             record_offset_ms: 0.0,
             sample_folders: Vec::new(),
             sample_browser_open: false,
+            favorite_samples: Vec::new(),
         }
     }
 }
@@ -141,6 +145,11 @@ impl AppSettings {
             .sample_folders
             .retain(|folder| !folder.as_os_str().is_empty());
         settings.sample_folders.dedup();
+        settings
+            .favorite_samples
+            .retain(|path| !path.as_os_str().is_empty());
+        settings.favorite_samples.sort();
+        settings.favorite_samples.dedup();
         Some(settings)
     }
 
@@ -186,6 +195,7 @@ mod tests {
             record_offset_ms: 12.0,
             sample_folders: vec![PathBuf::from("samples")],
             sample_browser_open: true,
+            favorite_samples: vec![PathBuf::from("fav.wav")],
             mixer_tab: true,
         };
         saved.save_to(&path).unwrap();
@@ -193,7 +203,7 @@ mod tests {
 
         std::fs::write(
             &path,
-            r#"{"metronome_gain": 7.0, "count_in_bars": 9, "ui_zoom": 9.0, "inspector_width": 10.0, "output_sample_rate": 12345, "output_buffer_size": 99999}"#,
+            r#"{"metronome_gain": 7.0, "count_in_bars": 9, "ui_zoom": 9.0, "inspector_width": 10.0, "output_sample_rate": 12345, "output_buffer_size": 99999, "favorite_samples": ["b.wav", "a.wav", "b.wav", ""]}"#,
         )
         .unwrap();
         let loaded = AppSettings::load_from(&path).unwrap();
@@ -212,6 +222,11 @@ mod tests {
         assert_eq!(loaded.output_sample_rate, None, "unknown rates are dropped");
         assert_eq!(loaded.output_buffer_size, Some(8192), "buffers clamp");
         assert!(!loaded.midi_overdub, "older settings default to Replace");
+        assert_eq!(
+            loaded.favorite_samples,
+            vec![PathBuf::from("a.wav"), PathBuf::from("b.wav")],
+            "favorites are sorted/deduped and empties dropped"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

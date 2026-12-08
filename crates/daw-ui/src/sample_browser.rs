@@ -2,6 +2,9 @@
 //! the engine preview path, insert at the playhead, or drag onto the timeline.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
 
 use daw_core::Command;
 use eframe::egui;
@@ -12,7 +15,6 @@ use crate::{DawApp, theme};
 const AUDIO_EXTENSIONS: &[&str] = &["wav", "flac", "mp3", "ogg"];
 const MAX_WALK_DEPTH: usize = 6;
 
-#[derive(Debug, Default)]
 pub(crate) struct SampleBrowser {
     pub(crate) open: bool,
     pub(crate) folders: Vec<PathBuf>,
@@ -27,13 +29,45 @@ pub(crate) struct SampleBrowser {
     /// A browser drag just ended; the app shell drops it on the timeline
     /// target computed this frame.
     pub(crate) drop_candidate: Option<PathBuf>,
+    /// Starred files (persisted in `AppSettings::favorite_samples`).
+    pub(crate) favorites: Vec<PathBuf>,
+    pub(crate) show_favorites_only: bool,
+    /// A background folder scan is in flight.
+    pub(crate) is_scanning: bool,
+    scan_session: Arc<AtomicU64>,
+    scan_rx: Option<mpsc::Receiver<(u64, Vec<PathBuf>)>>,
+}
+
+impl Default for SampleBrowser {
+    fn default() -> Self {
+        Self {
+            open: false,
+            folders: Vec::new(),
+            files: Vec::new(),
+            filter: String::new(),
+            selected: None,
+            previewing: None,
+            preview_pending: None,
+            drop_candidate: None,
+            favorites: Vec::new(),
+            show_favorites_only: false,
+            is_scanning: false,
+            scan_session: Arc::new(AtomicU64::new(0)),
+            scan_rx: None,
+        }
+    }
 }
 
 impl SampleBrowser {
-    pub(crate) fn from_settings(folders: Vec<PathBuf>, open: bool) -> Self {
+    pub(crate) fn from_settings(
+        folders: Vec<PathBuf>,
+        open: bool,
+        favorites: Vec<PathBuf>,
+    ) -> Self {
         let mut browser = Self {
             open,
             folders,
+            favorites,
             ..Self::default()
         };
         if open {
@@ -42,15 +76,48 @@ impl SampleBrowser {
         browser
     }
 
-    /// Rescans every configured folder for audio files.
+    /// Rescans every configured folder for audio files on a background
+    /// thread (session-tagged, mirroring `MediaLoader`) so `refresh()` never
+    /// stalls the UI thread. Call [`Self::poll_scans`] each frame; replies
+    /// from superseded sessions are dropped.
     pub(crate) fn refresh(&mut self) {
-        let mut files = Vec::new();
-        for folder in &self.folders {
-            collect_audio_files(folder, 0, &mut files);
+        let session = self.scan_session.fetch_add(1, Ordering::Relaxed) + 1;
+        let folders = self.folders.clone();
+        let (tx, rx) = mpsc::channel::<(u64, Vec<PathBuf>)>();
+        self.scan_rx = Some(rx);
+        self.is_scanning = true;
+        std::thread::spawn(move || {
+            let mut files = Vec::new();
+            for folder in &folders {
+                collect_audio_files(folder, 0, &mut files);
+            }
+            files.sort();
+            files.dedup();
+            let _ = tx.send((session, files));
+        });
+    }
+
+    /// Drains finished scans; stale sessions are discarded.
+    pub(crate) fn poll_scans(&mut self) {
+        let Some(rx) = &self.scan_rx else {
+            return;
+        };
+        while let Ok((session, files)) = rx.try_recv() {
+            if session == self.scan_session.load(Ordering::Relaxed) {
+                self.files = files;
+                self.is_scanning = false;
+            }
         }
-        files.sort();
-        files.dedup();
-        self.files = files;
+    }
+
+    pub(crate) fn toggle_favorite(&mut self, path: &Path) {
+        if let Some(pos) = self.favorites.iter().position(|fav| fav == path) {
+            self.favorites.remove(pos);
+        } else {
+            self.favorites.push(path.to_path_buf());
+            self.favorites.sort();
+            self.favorites.dedup();
+        }
     }
 
     pub(crate) fn add_folder(&mut self, folder: PathBuf) {
@@ -70,6 +137,9 @@ impl SampleBrowser {
         self.files
             .iter()
             .filter(|path| {
+                if self.show_favorites_only && !self.favorites.contains(path) {
+                    return false;
+                }
                 needle.is_empty()
                     || path
                         .file_name()
@@ -150,6 +220,10 @@ impl DawApp {
         if !self.samples.open {
             return;
         }
+        self.samples.poll_scans();
+        if self.samples.is_scanning {
+            ui.ctx().request_repaint();
+        }
         let mut open = true;
         egui::Panel::left("sample_browser")
             .resizable(true)
@@ -212,13 +286,65 @@ impl DawApp {
                 });
 
                 ui.add_space(4.0);
-                ui.add(
+                let filter_resp = ui.add(
                     egui::TextEdit::singleline(&mut self.samples.filter)
                         .hint_text("Filter files")
                         .desired_width(f32::INFINITY),
                 );
+                let filter_focused = filter_resp.has_focus();
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            theme::Button::new("★ Favorites")
+                                .small()
+                                .toggled(
+                                    self.samples.show_favorites_only,
+                                    theme::role::ACCENT,
+                                    theme::OnStyle::Tint,
+                                )
+                                .tooltip("Show only starred samples"),
+                        )
+                        .clicked()
+                    {
+                        self.samples.show_favorites_only = !self.samples.show_favorites_only;
+                    }
+                    if self.samples.is_scanning {
+                        ui.spinner();
+                        ui.label(
+                            egui::RichText::new("Scanning…")
+                                .small()
+                                .color(theme::palette::TEXT_MUTED),
+                        );
+                    }
+                });
 
                 let files = self.samples.filtered();
+                // Up/Down steps the selection and auditions immediately,
+                // unless the user is typing in the filter box.
+                if !filter_focused && !files.is_empty() {
+                    let (down, up) = ui.input(|input| {
+                        (
+                            input.key_pressed(egui::Key::ArrowDown),
+                            input.key_pressed(egui::Key::ArrowUp),
+                        )
+                    });
+                    if down || up {
+                        let current = self
+                            .samples
+                            .selected
+                            .as_ref()
+                            .and_then(|sel| files.iter().position(|path| path == sel));
+                        let next_idx = match current {
+                            Some(idx) if down => (idx + 1).min(files.len() - 1),
+                            Some(idx) => idx.saturating_sub(1),
+                            None if down => 0,
+                            None => files.len() - 1,
+                        };
+                        let next = files[next_idx].clone();
+                        self.samples.selected = Some(next.clone());
+                        self.toggle_sample_preview(&next);
+                    }
+                }
                 egui::ScrollArea::vertical()
                     .id_salt("sample_browser_files")
                     .auto_shrink([false, false])
@@ -247,13 +373,28 @@ impl DawApp {
                                     .map(|name| name.to_string_lossy().into_owned())
                                     .unwrap_or_else(|| path.display().to_string())
                             );
-                            let resp = ui
-                                .add(
+                            let is_favorite = self.samples.favorites.contains(&path);
+                            let resp = ui.horizontal(|ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(if is_favorite { "★" } else { "☆" })
+                                    )
+                                    .on_hover_text(if is_favorite {
+                                        "Remove from favorites"
+                                    } else {
+                                        "Add to favorites"
+                                    })
+                                    .clicked()
+                                {
+                                    self.samples.toggle_favorite(&path);
+                                }
+                                ui.add(
                                     egui::Button::new(label)
                                         .selected(is_selected)
                                         .sense(egui::Sense::click_and_drag()),
                                 )
-                                .on_hover_text(path.display().to_string());
+                                .on_hover_text(path.display().to_string())
+                            }).inner;
                             if resp.drag_started() || resp.dragged() {
                                 self.samples.selected = Some(path.clone());
                             }
@@ -295,7 +436,17 @@ mod tests {
         std::fs::write(sub.join("snare.mp3"), b"x").unwrap();
         std::fs::write(root.join("notes.txt"), b"x").unwrap();
 
-        let mut browser = SampleBrowser::from_settings(vec![root.clone()], true);
+        let mut browser = SampleBrowser::from_settings(vec![root.clone()], true, Vec::new());
+        // Async scan: poll until the background worker replies (stale
+        // sessions from the re-refresh below must not clobber this result).
+        for _ in 0..200 {
+            browser.poll_scans();
+            if !browser.is_scanning {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!browser.is_scanning, "scan worker never replied");
         assert_eq!(browser.files.len(), 2, "found files: {:?}", browser.files);
         assert!(browser.files.iter().any(|p| p.ends_with("kick.wav")));
         assert!(browser.files.iter().any(|p| p.ends_with("snare.mp3")));
@@ -304,6 +455,16 @@ mod tests {
         assert!(browser.filtered().is_empty());
         browser.filter = "KICK".to_owned(); // case-insensitive name match
         assert_eq!(browser.filtered().len(), 1);
+        browser.filter.clear();
+
+        // Favorites toggle + filter pill state.
+        let kick = root.join("kick.wav");
+        browser.toggle_favorite(&kick);
+        assert!(browser.favorites.contains(&kick));
+        browser.show_favorites_only = true;
+        assert_eq!(browser.filtered(), vec![kick.clone()]);
+        browser.toggle_favorite(&kick);
+        assert!(browser.filtered().is_empty());
 
         let _ = std::fs::remove_dir_all(&root);
     }

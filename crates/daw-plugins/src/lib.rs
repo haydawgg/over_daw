@@ -499,6 +499,16 @@ mod tests {
             "limiter overshot: {peak_out} > {ceiling}"
         );
         assert!(limiter.reduction_db() > 0.0);
+        // No click: the lookahead-averaged gain ramp bounds the
+        // sample-to-sample output derivative across the step (audit P1-1).
+        let max_delta = left
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_delta < 0.02,
+            "limiter output steps too abruptly (click): max delta {max_delta}"
+        );
 
         // Below the ceiling the signal passes at unity, delayed exactly by
         // the lookahead.

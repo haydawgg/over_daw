@@ -149,7 +149,7 @@ impl DawApp {
                             if track.is_return() {
                                 theme::badge(ui, "RET", theme::role::MONITOR);
                             } else if track.is_group() {
-                                theme::badge(ui, "GRP", theme::role::MONITOR);
+                                theme::badge(ui, "GRP", theme::role::ACCENT);
                             } else {
                                 theme::badge(ui, "INST", theme::role::ACCENT);
                             }

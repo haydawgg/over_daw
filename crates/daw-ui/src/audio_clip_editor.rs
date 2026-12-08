@@ -994,4 +994,19 @@ mod tests {
             0
         );
     }
+
+    #[test]
+    fn editor_frame_with_off_barline_clip_start_does_not_panic() {
+        // Regression test (audit P0-4 / tests #3+#7): a clip starting at
+        // tick 960 (beat 2, not a barline) used to underflow the ruler
+        // loop's `tick - clip.start_tick` subtraction.
+        let mut harness = Harness::new();
+        harness
+            .project
+            .audio_clip_mut(harness.track, harness.clip)
+            .unwrap()
+            .start_tick = 960;
+        harness.frame(vec![]);
+        harness.frame(vec![]);
+    }
 }

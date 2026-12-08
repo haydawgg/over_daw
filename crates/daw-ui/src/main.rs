@@ -355,6 +355,7 @@ impl DawApp {
             samples: sample_browser::SampleBrowser::from_settings(
                 settings.sample_folders.clone(),
                 settings.sample_browser_open,
+                settings.favorite_samples.clone(),
             ),
             track_render: None,
             clip_process: None,
@@ -626,6 +627,7 @@ impl DawApp {
             record_offset_ms: self.recording.offset_ms,
             sample_folders: self.samples.folders.clone(),
             sample_browser_open: self.samples.open,
+            favorite_samples: self.samples.favorites.clone(),
         }
     }
 
@@ -2310,6 +2312,13 @@ impl eframe::App for DawApp {
             if let Some(path) = self.samples.drop_candidate.take()
                 && let Some((track_id, tick)) = self.timeline.file_drop_target
             {
+                self.import_audio_at(path, track_id, tick);
+            } else if let Some(path) = self.samples.drop_candidate.take()
+                && let Some(tick) = self.timeline.file_drop_new_track_tick
+                && let Some(track_id) =
+                    self.project.add_track(format!("Track {}", self.project.tracks.len() + 1))
+            {
+                self.selected_track_id = Some(track_id);
                 self.import_audio_at(path, track_id, tick);
             }
 

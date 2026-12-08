@@ -795,6 +795,26 @@ impl Track {
         !self.is_return() && !self.is_group() && !self.is_frozen()
     }
 
+    /// Whether this track stays audible under solo (pure model twin of the
+    /// engine's `TrackMixer::solo_audible`): itself soloed, a group carrying a
+    /// soloed member, or a member of a soloed group.
+    #[must_use]
+    pub fn solo_audible(self_track: &Track, tracks: &[Shared<Track>]) -> bool {
+        if self_track.solo {
+            return true;
+        }
+        if self_track.is_group() {
+            return tracks
+                .iter()
+                .any(|t| t.solo && !t.is_return() && t.output_bus == Some(self_track.id));
+        }
+        self_track.output_bus.is_some_and(|gid| {
+            tracks
+                .iter()
+                .any(|t| t.solo && !t.is_return() && t.is_group() && t.id == gid)
+        })
+    }
+
     /// Audio referenced by the project, including the frozen render and its source clips.
     pub fn media_clips(&self) -> impl Iterator<Item = &AudioClip> {
         self.audio_clips.iter().chain(&self.frozen)
@@ -4509,6 +4529,180 @@ mod tests {
             .map(|p| p.tick)
             .collect();
         assert!(auto_ticks.contains(&3_840), "{auto_ticks:?}");
+    }
+
+    #[test]
+    fn section_ops_allocate_unique_nonzero_ids_and_split_audio_durations() {
+        // Regression test (audit P0-3 / test #2): insert/delete/duplicate on
+        // a 10-note clip must never stamp duplicate ID 0 on split content.
+        fn assert_ids_unique(project: &Project, track_id: u64) {
+            let track = project.track(track_id).unwrap();
+            let mut ids: Vec<u64> = track.clips.iter().map(|c| c.id).collect();
+            for clip in &track.clips {
+                ids.extend(clip.notes.iter().map(|n| n.id));
+                ids.extend(clip.control_events.iter().map(|p| p.id));
+            }
+            ids.extend(track.audio_clips.iter().map(|c| c.id));
+            assert!(ids.iter().all(|id| *id > 0), "zero id in {ids:?}");
+            assert!(
+                ids.iter().all(|id| *id < project.next_id),
+                "id beyond next_id in {ids:?}"
+            );
+            let mut sorted = ids.clone();
+            sorted.sort_unstable();
+            sorted.dedup();
+            assert_eq!(sorted.len(), ids.len(), "duplicate ids in {ids:?}");
+        }
+        let fixture = || {
+            let mut project = Project::demo_4bar();
+            let track = project.tracks[0].id;
+            let demo_clip = project.tracks[0].clips[0].id;
+            project.tracks[0].clips[0].notes.clear();
+            let a = project.add_clip(track, "A", 0, 3_840).unwrap();
+            for i in 0..10 {
+                project
+                    .add_note(track, a, 60 + (i % 8) as u8, 100, i * 240, 120)
+                    .unwrap();
+                project
+                    .add_control_point(track, a, MidiControlKind::ControlChange(1), i * 240, 50)
+                    .unwrap();
+            }
+            project.tracks[0].clips.retain(|c| c.id != demo_clip);
+            (project, track, a)
+        };
+
+        let (mut project, track, _) = fixture();
+        project.insert_time(960, 480);
+        assert_ids_unique(&project, track);
+
+        let (mut project, track, _) = fixture();
+        project.delete_time(960, 1_920);
+        assert_ids_unique(&project, track);
+
+        let (mut project, track, _) = fixture();
+        project.duplicate_time(960, 1_920);
+        assert_ids_unique(&project, track);
+
+        // Split audio halves get updated durations and clamped fades.
+        let (mut project, track, _, _, audio) = section_fixture();
+        {
+            let clip = project.audio_clip_mut(track, audio).unwrap();
+            clip.follow_tempo = true;
+            clip.duration_secs = Some(2.0);
+            clip.fade_in_ticks = 3_000;
+            clip.fade_out_ticks = 3_000;
+        }
+        project.insert_time(1_920, 960);
+        let track_ref = project.track(track).unwrap();
+        assert_eq!(track_ref.audio_clips.len(), 2);
+        let (left, right) = (&track_ref.audio_clips[0], &track_ref.audio_clips[1]);
+        assert_eq!(left.length_ticks, 960);
+        assert_eq!(right.length_ticks, 2_880);
+        assert!(left.fade_in_ticks <= left.length_ticks);
+        assert!(right.fade_out_ticks <= right.length_ticks);
+        let halves: f64 = [left.duration_secs, right.duration_secs]
+            .iter()
+            .filter_map(|d| *d)
+            .sum();
+        assert!(
+            (halves - 2.0).abs() < 1e-9,
+            "split durations sum to {halves}"
+        );
+    }
+
+    #[test]
+    fn take_mirror_edits_survive_reload_and_clear_stays_cleared() {
+        // Regression test (audit test #5): clip notes are authoritative over
+        // the active take mirror — edits must not revert on reload.
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let clip_id = project.tracks[0].clips[0].id;
+        {
+            let clip = project.clip_mut(track, clip_id).unwrap();
+            clip.takes = vec![MidiTake {
+                name: "Take 1".to_owned(),
+                notes: clip.notes.clone(),
+                control_events: clip.control_events.clone(),
+            }];
+            clip.active_take = 0;
+        }
+        let first_note = project
+            .clip(track, clip_id)
+            .unwrap()
+            .notes
+            .first()
+            .unwrap()
+            .id;
+        let added = project.add_note(track, clip_id, 90, 100, 120, 240).unwrap();
+        assert_eq!(project.delete_notes(track, clip_id, &[first_note]), 1);
+        let reloaded = Project::from_json(&project.to_json_pretty().unwrap()).unwrap();
+        let clip = reloaded.clip(track, clip_id).unwrap();
+        assert!(
+            clip.notes.iter().any(|n| n.id == added),
+            "added note must survive reload"
+        );
+        assert!(
+            !clip.notes.iter().any(|n| n.id == first_note),
+            "deleted note must not resurrect from the take"
+        );
+        assert_eq!(clip.takes[0].notes, clip.notes, "take mirror synced");
+
+        // Clear Clip clears takes too, so nothing resurrects.
+        let mut project = reloaded;
+        assert!(project.clear_clip(track, clip_id));
+        let reloaded = Project::from_json(&project.to_json_pretty().unwrap()).unwrap();
+        let clip = reloaded.clip(track, clip_id).unwrap();
+        assert!(clip.notes.is_empty() && clip.takes.is_empty());
+    }
+
+    #[test]
+    fn join_clips_clears_loop_and_section_ops_saturate_ticks() {
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let demo_clip = project.tracks[0].clips[0].id;
+        project.tracks[0].clips[0].notes.clear();
+        let a = project.add_clip(track, "A", 0, 1_920).unwrap();
+        project.add_note(track, a, 60, 100, 0, 480).unwrap();
+        project.add_note(track, a, 62, 100, 1_440, 480).unwrap();
+        let b = project.add_clip(track, "B", 1_920, 960).unwrap();
+        project.add_note(track, b, 64, 100, 0, 480).unwrap();
+        project.tracks[0].clips.retain(|c| c.id != demo_clip);
+        {
+            let clip = project.clip_mut(track, a).unwrap();
+            clip.looped = true;
+            clip.loop_length_ticks = Some(960);
+        }
+        let joined_id = project.join_clips(track, &[a, b]).unwrap();
+        let joined = project.clip(track, joined_id).unwrap();
+        assert!(!joined.looped && joined.loop_length_ticks.is_none());
+        assert_eq!(joined.length_ticks, 2_880);
+        assert!(
+            joined
+                .notes
+                .iter()
+                .any(|n| n.pitch == 64 && n.start_tick == 1_920),
+            "joined content past the old cycle must remain: {:?}",
+            joined.notes
+        );
+
+        // Near-u64::MAX ticks saturate instead of wrapping to the song start.
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let clip_id = project.tracks[0].clips[0].id;
+        project.clip_mut(track, clip_id).unwrap().start_tick = u64::MAX - 100;
+        project.insert_time(u64::MAX - 50, 960);
+        // The straddling clip splits: the left keeps its start, the right
+        // half's shifted start saturates at u64::MAX instead of wrapping.
+        assert!(
+            project
+                .track(track)
+                .unwrap()
+                .clips
+                .iter()
+                .any(|c| c.start_tick == u64::MAX),
+            "shifted split half must saturate at u64::MAX"
+        );
+        let _ = clip_id;
     }
 
     #[test]
