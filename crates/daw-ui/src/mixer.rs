@@ -89,6 +89,10 @@ impl StereoMeterState {
 pub struct MixerView {
     track_meters: HashMap<u64, StereoMeterState>,
     master_meter: StereoMeterState,
+    /// Latest BS.1770 loudness readings from engine telemetry.
+    loudness_integrated: Option<f32>,
+    loudness_short_term: Option<f32>,
+    loudness_momentary: Option<f32>,
     show_fx_in_compact: bool,
     /// Measured height of everything in a track strip except the fader, indexed by
     /// `show_fx`. A guess drifts whenever a control or font changes and clips the
@@ -142,6 +146,9 @@ impl MixerView {
         self.master_meter.decay(dt_secs);
         self.master_meter
             .push(telemetry.peak_left, telemetry.peak_right);
+        self.loudness_integrated = Some(telemetry.integrated_lufs);
+        self.loudness_short_term = Some(telemetry.short_term_lufs);
+        self.loudness_momentary = Some(telemetry.momentary_lufs);
     }
 
     /// Renders scrollable track strips on the left and a pinned Master strip on the right.
@@ -1078,6 +1085,12 @@ impl MixerView {
                                 let content_top = ui.cursor().top();
                                 let pk = self.master_meter.peak_l.max(self.master_meter.peak_r);
                                 let peak_text = format!("{} dBFS", format_peak_db(pk));
+                                let lufs_text = format_lufs(self.loudness_integrated);
+                                let lufs_tip = format!(
+                                    "Integrated loudness (BS.1770 gated, resets on play)\nShort-term (3 s): {}\nMomentary (400 ms): {}",
+                                    format_lufs(self.loudness_short_term),
+                                    format_lufs(self.loudness_momentary)
+                                );
                                 ui.horizontal(|ui| {
                                     ui.label(theme::heading("Master"));
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1092,6 +1105,27 @@ impl MixerView {
                                                 }),
                                         );
                                     });
+                                });
+
+                                // Integrated loudness readout (hover for M/S readings).
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(&lufs_text)
+                                            .small()
+                                            .monospace()
+                                            .color(theme::role::DISPLAY),
+                                    )
+                                    .on_hover_text(&lufs_tip);
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                egui::RichText::new("LOUDNESS")
+                                                    .small()
+                                                    .color(theme::palette::TEXT_MUTED),
+                                            );
+                                        },
+                                    );
                                 });
 
                                 ui.add_space(4.0);
@@ -1796,6 +1830,14 @@ fn format_peak_db(amp: f32) -> String {
         " -inf".to_owned()
     } else {
         format!("{:>5.1}", 20.0 * amp.log10())
+    }
+}
+
+/// Formats a BS.1770 loudness reading; silence (below the −70 gate) reads `-∞`.
+fn format_lufs(value: Option<f32>) -> String {
+    match value {
+        Some(v) if v.is_finite() && v > -70.0 => format!("{v:.1} LUFS"),
+        _ => "-∞ LUFS".to_owned(),
     }
 }
 

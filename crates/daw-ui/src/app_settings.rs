@@ -55,6 +55,12 @@ pub(crate) struct AppSettings {
     pub output_buffer_size: Option<u32>,
     /// Shifts recorded audio earlier by this many milliseconds to cancel interface latency.
     pub record_offset_ms: f32,
+    /// Folders listed in the docked sample browser.
+    #[serde(default)]
+    pub sample_folders: Vec<PathBuf>,
+    /// The docked sample browser panel was open.
+    #[serde(default)]
+    pub sample_browser_open: bool,
 }
 
 impl Default for AppSettings {
@@ -77,6 +83,8 @@ impl Default for AppSettings {
             output_sample_rate: None,
             output_buffer_size: None,
             record_offset_ms: 0.0,
+            sample_folders: Vec::new(),
+            sample_browser_open: false,
         }
     }
 }
@@ -129,6 +137,10 @@ impl AppSettings {
         }
         settings.recent_projects.dedup();
         settings.recent_projects.truncate(MAX_RECENT_PROJECTS);
+        settings
+            .sample_folders
+            .retain(|folder| !folder.as_os_str().is_empty());
+        settings.sample_folders.dedup();
         Some(settings)
     }
 
@@ -172,6 +184,8 @@ mod tests {
             output_sample_rate: Some(48_000),
             output_buffer_size: Some(256),
             record_offset_ms: 12.0,
+            sample_folders: vec![PathBuf::from("samples")],
+            sample_browser_open: true,
             mixer_tab: true,
         };
         saved.save_to(&path).unwrap();

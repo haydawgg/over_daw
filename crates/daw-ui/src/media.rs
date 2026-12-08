@@ -4,16 +4,23 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 
-use daw_core::{DecodedAudio, PreparedAudioClips, Project, snap_tick_floor};
+use daw_core::{Command, DecodedAudio, PreparedAudioClips, Project, snap_tick_floor};
 use daw_engine::{TempoClipRender, decode_audio_file};
 
 use crate::{DawApp, SelectedClip};
 
 pub(crate) enum MediaUse {
     Session,
-    Import { track_id: u64, tick: u64 },
-    Relink { previous: PathBuf },
+    Import {
+        track_id: u64,
+        tick: u64,
+    },
+    Relink {
+        previous: PathBuf,
+    },
     Tempo(TempoClipRender),
+    /// Audition decode for the sample browser preview path.
+    Preview,
 }
 
 struct Request {
@@ -77,7 +84,7 @@ impl MediaLoader {
         self.jobs > 0
     }
 
-    fn request(&mut self, path: PathBuf, usage: MediaUse) -> bool {
+    pub(crate) fn request(&mut self, path: PathBuf, usage: MediaUse) -> bool {
         if self
             .requests
             .send(Request {
@@ -216,6 +223,13 @@ impl DawApp {
 
             match usage {
                 MediaUse::Session => {}
+                MediaUse::Preview => {
+                    if self.samples.preview_pending.as_deref() == Some(path.as_path()) {
+                        self.samples.preview_pending = None;
+                        self.samples.previewing = Some(path.clone());
+                        self.send_command(Command::PreviewAudio(Some(Arc::clone(&buffer))));
+                    }
+                }
                 MediaUse::Tempo(_) => unreachable!("tempo render handled before media import"),
                 MediaUse::Import { track_id, tick } => {
                     if !self

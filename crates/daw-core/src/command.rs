@@ -393,6 +393,10 @@ pub enum Command {
     /// Swap a newly built audio clip schedule into the engine; the old one is returned via [`Garbage`].
     SwapAudioClips(Box<AudioClipSchedule>),
     SwapPreparedAudioClips(Box<PreparedAudioClips>),
+    /// Audition a decoded file straight to the master mix (sample browser):
+    /// `Some` starts playback from the first frame, `None` stops. A replaced
+    /// buffer is retired through [`Garbage::PreviewAudio`].
+    PreviewAudio(Option<Arc<DecodedAudio>>),
 }
 
 /// Stereo peak snapshot for a single track slot (`track_id == 0` indicates unused slot).
@@ -448,6 +452,13 @@ pub struct TelemetrySnapshot {
     pub dsp_load: f32,
     /// Callbacks that took longer to render than their buffer lasts (likely audible dropouts).
     pub overruns: u64,
+    /// BS.1770-4 gated integrated loudness of the master bus in LUFS
+    /// (`f32::NEG_INFINITY` until programme material passes the −70 gate).
+    pub integrated_lufs: f32,
+    /// 3 s short-term loudness in LUFS.
+    pub short_term_lufs: f32,
+    /// 400 ms momentary loudness in LUFS.
+    pub momentary_lufs: f32,
 }
 
 impl TelemetrySnapshot {
@@ -511,6 +522,9 @@ pub struct SharedTelemetry {
     latency_capped: AtomicBool,
     dsp_load_bits: AtomicU32,
     overruns: AtomicU64,
+    loudness_momentary_bits: AtomicU32,
+    loudness_short_term_bits: AtomicU32,
+    loudness_integrated_bits: AtomicU32,
 }
 
 impl Default for SharedTelemetry {
@@ -545,6 +559,9 @@ impl SharedTelemetry {
             latency_capped: AtomicBool::new(false),
             dsp_load_bits: AtomicU32::new(0),
             overruns: AtomicU64::new(0),
+            loudness_momentary_bits: AtomicU32::new(f32::NEG_INFINITY.to_bits()),
+            loudness_short_term_bits: AtomicU32::new(f32::NEG_INFINITY.to_bits()),
+            loudness_integrated_bits: AtomicU32::new(f32::NEG_INFINITY.to_bits()),
         }
     }
 
@@ -624,6 +641,17 @@ impl SharedTelemetry {
         self.latency_capped.store(capped, Ordering::Relaxed);
     }
 
+    /// Publishes the latest BS.1770 loudness readings (see
+    /// [`TelemetrySnapshot::integrated_lufs`]).
+    pub fn publish_loudness(&self, momentary: f32, short_term: f32, integrated: f32) {
+        self.loudness_momentary_bits
+            .store(momentary.to_bits(), Ordering::Relaxed);
+        self.loudness_short_term_bits
+            .store(short_term.to_bits(), Ordering::Relaxed);
+        self.loudness_integrated_bits
+            .store(integrated.to_bits(), Ordering::Relaxed);
+    }
+
     /// Publishes timing details used for count-in display and timestamped MIDI recording.
     fn publish_timing(&self, count_in_beats_left: u32, published_at_ns: u64, block_frames: u32) {
         self.count_in_beats_left
@@ -689,6 +717,15 @@ impl SharedTelemetry {
                 latency_capped: self.latency_capped.load(Ordering::Relaxed),
                 dsp_load,
                 overruns: self.overruns.load(Ordering::Relaxed),
+                integrated_lufs: f32::from_bits(
+                    self.loudness_integrated_bits.load(Ordering::Relaxed),
+                ),
+                short_term_lufs: f32::from_bits(
+                    self.loudness_short_term_bits.load(Ordering::Relaxed),
+                ),
+                momentary_lufs: f32::from_bits(
+                    self.loudness_momentary_bits.load(Ordering::Relaxed),
+                ),
             };
             std::sync::atomic::fence(Ordering::Acquire);
             if self.publication.load(Ordering::Relaxed) == generation {
@@ -731,6 +768,8 @@ pub enum Garbage {
     PreparedSequence(PreparedSequence),
     AudioClips(Box<AudioClipSchedule>),
     PreparedAudioClips(Box<PreparedAudioClips>),
+    /// A preview (audition) buffer replaced or finished on the audio thread.
+    PreviewAudio(Arc<DecodedAudio>),
 }
 
 #[cfg(test)]
