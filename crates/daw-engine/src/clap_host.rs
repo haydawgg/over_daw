@@ -2944,7 +2944,12 @@ pub(crate) mod tests {
                 "{id} should be an instrument"
             );
         }
-        for id in ["org.overdaw.chorus", "org.overdaw.compressor"] {
+        for id in [
+            "org.overdaw.chorus",
+            "org.overdaw.compressor",
+            "org.overdaw.eq",
+            "org.overdaw.limiter",
+        ] {
             assert!(
                 find(id).is_effect && !find(id).is_instrument,
                 "{id} should be an effect"
@@ -2966,6 +2971,12 @@ pub(crate) mod tests {
         };
         let (mut drums, drums_node) = load("org.overdaw.drums", ClapPluginRole::Instrument, None);
         let (mut comp, comp_node) = load("org.overdaw.compressor", ClapPluginRole::Effect(0), None);
+        let (_limiter, limiter_node) = load("org.overdaw.limiter", ClapPluginRole::Effect(0), None);
+        assert_eq!(
+            limiter_node.latency(),
+            240,
+            "the limiter reports its 5 ms lookahead at 48 kHz through PluginLatency"
+        );
 
         let params = drums.list_params();
         let level = params

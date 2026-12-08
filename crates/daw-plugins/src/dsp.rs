@@ -136,6 +136,178 @@ impl Smoothed {
     }
 }
 
+/// Stereo Direct-Form-II-transposed biquad with f64 state (low-frequency
+/// numerical precision, no limit-cycle noise). One coefficient set serves
+/// both channels; each channel keeps its own delay state.
+#[derive(Clone, Copy)]
+pub struct StereoBiquad {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+    z1_left: f64,
+    z2_left: f64,
+    z1_right: f64,
+    z2_right: f64,
+}
+
+impl Default for StereoBiquad {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StereoBiquad {
+    /// Identity filter (b0 = 1, everything else 0): passes audio unchanged.
+    pub fn new() -> Self {
+        Self {
+            b0: 1.0,
+            b1: 0.0,
+            b2: 0.0,
+            a1: 0.0,
+            a2: 0.0,
+            z1_left: 0.0,
+            z2_left: 0.0,
+            z1_right: 0.0,
+            z2_right: 0.0,
+        }
+    }
+
+    pub fn set_coeffs(&mut self, coeffs: (f64, f64, f64, f64, f64)) {
+        (self.b0, self.b1, self.b2, self.a1, self.a2) = coeffs;
+    }
+
+    pub fn reset(&mut self) {
+        self.z1_left = 0.0;
+        self.z2_left = 0.0;
+        self.z1_right = 0.0;
+        self.z2_right = 0.0;
+    }
+
+    #[inline]
+    fn process_channel(
+        coeffs: (f64, f64, f64, f64, f64),
+        input: f32,
+        z1: &mut f64,
+        z2: &mut f64,
+    ) -> f32 {
+        let (b0, b1, b2, a1, a2) = coeffs;
+        let x = f64::from(input);
+        let y = b0 * x + *z1;
+        *z1 = b1 * x - a1 * y + *z2;
+        *z2 = b2 * x - a2 * y;
+        y as f32
+    }
+
+    #[inline]
+    pub fn process(&mut self, left: f32, right: f32) -> (f32, f32) {
+        let coeffs = (self.b0, self.b1, self.b2, self.a1, self.a2);
+        let left = Self::process_channel(coeffs, left, &mut self.z1_left, &mut self.z2_left);
+        let right = Self::process_channel(coeffs, right, &mut self.z1_right, &mut self.z2_right);
+        (left, right)
+    }
+}
+
+fn normalize(b0: f64, b1: f64, b2: f64, a0: f64, a1: f64, a2: f64) -> (f64, f64, f64, f64, f64) {
+    (b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0)
+}
+
+fn shelf_alpha(freq: f64, sample_rate: f64, q: f64) -> (f64, f64) {
+    let w0 = 2.0 * core::f64::consts::PI * freq / sample_rate;
+    (w0, w0.sin() / (2.0 * q))
+}
+
+/// RBJ high-pass coefficients `(b0, b1, b2, a1, a2)`, a0-normalized.
+pub fn highpass_coeffs(freq: f32, q: f32, sample_rate: f32) -> (f64, f64, f64, f64, f64) {
+    let (w0, alpha) = shelf_alpha(f64::from(freq), f64::from(sample_rate), f64::from(q));
+    let cos = w0.cos();
+    normalize(
+        (1.0 + cos) / 2.0,
+        -(1.0 + cos),
+        (1.0 + cos) / 2.0,
+        1.0 + alpha,
+        -2.0 * cos,
+        1.0 - alpha,
+    )
+}
+
+/// RBJ low-pass coefficients `(b0, b1, b2, a1, a2)`, a0-normalized.
+pub fn lowpass_coeffs(freq: f32, q: f32, sample_rate: f32) -> (f64, f64, f64, f64, f64) {
+    let (w0, alpha) = shelf_alpha(f64::from(freq), f64::from(sample_rate), f64::from(q));
+    let cos = w0.cos();
+    normalize(
+        (1.0 - cos) / 2.0,
+        1.0 - cos,
+        (1.0 - cos) / 2.0,
+        1.0 + alpha,
+        -2.0 * cos,
+        1.0 - alpha,
+    )
+}
+
+/// RBJ peaking-EQ coefficients `(b0, b1, b2, a1, a2)`, a0-normalized.
+pub fn peaking_coeffs(
+    freq: f32,
+    gain_db: f32,
+    q: f32,
+    sample_rate: f32,
+) -> (f64, f64, f64, f64, f64) {
+    let (w0, alpha) = shelf_alpha(f64::from(freq), f64::from(sample_rate), f64::from(q));
+    let cos = w0.cos();
+    let a = 10.0_f64.powf(f64::from(gain_db) / 40.0);
+    normalize(
+        1.0 + alpha * a,
+        -2.0 * cos,
+        1.0 - alpha * a,
+        1.0 + alpha / a,
+        -2.0 * cos,
+        1.0 - alpha / a,
+    )
+}
+
+/// RBJ low-shelf coefficients `(b0, b1, b2, a1, a2)`, a0-normalized.
+pub fn low_shelf_coeffs(
+    freq: f32,
+    gain_db: f32,
+    q: f32,
+    sample_rate: f32,
+) -> (f64, f64, f64, f64, f64) {
+    let (w0, alpha) = shelf_alpha(f64::from(freq), f64::from(sample_rate), f64::from(q));
+    let cos = w0.cos();
+    let a = 10.0_f64.powf(f64::from(gain_db) / 40.0);
+    let two_sqrt_a_alpha = 2.0 * alpha * a.sqrt();
+    normalize(
+        a * ((a + 1.0) - (a - 1.0) * cos + two_sqrt_a_alpha),
+        2.0 * a * ((a - 1.0) - (a + 1.0) * cos),
+        a * ((a + 1.0) - (a - 1.0) * cos - two_sqrt_a_alpha),
+        (a + 1.0) + (a - 1.0) * cos + two_sqrt_a_alpha,
+        -2.0 * ((a - 1.0) + (a + 1.0) * cos),
+        (a + 1.0) + (a - 1.0) * cos - two_sqrt_a_alpha,
+    )
+}
+
+/// RBJ high-shelf coefficients `(b0, b1, b2, a1, a2)`, a0-normalized.
+pub fn high_shelf_coeffs(
+    freq: f32,
+    gain_db: f32,
+    q: f32,
+    sample_rate: f32,
+) -> (f64, f64, f64, f64, f64) {
+    let (w0, alpha) = shelf_alpha(f64::from(freq), f64::from(sample_rate), f64::from(q));
+    let cos = w0.cos();
+    let a = 10.0_f64.powf(f64::from(gain_db) / 40.0);
+    let two_sqrt_a_alpha = 2.0 * alpha * a.sqrt();
+    normalize(
+        a * ((a + 1.0) + (a - 1.0) * cos + two_sqrt_a_alpha),
+        -2.0 * a * ((a - 1.0) + (a + 1.0) * cos),
+        a * ((a + 1.0) + (a - 1.0) * cos - two_sqrt_a_alpha),
+        (a + 1.0) - (a - 1.0) * cos + two_sqrt_a_alpha,
+        2.0 * ((a - 1.0) - (a + 1.0) * cos),
+        (a + 1.0) - (a - 1.0) * cos - two_sqrt_a_alpha,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
