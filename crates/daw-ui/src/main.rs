@@ -122,8 +122,17 @@ fn main() -> eframe::Result {
         .with_inner_size([1340.0, 880.0])
         .with_min_inner_size([800.0, 480.0]);
     if capture.is_some() {
-        // Screenshot mode: fullscreen-sized, and never steal focus from other windows.
-        viewport = viewport.with_maximized(true).with_active(false);
+        // Screenshot mode: fullscreen-sized (or `OVERDAW_CAPTURE_SIZE=WxH`), and never steal
+        // focus from other windows.
+        let size = std::env::var("OVERDAW_CAPTURE_SIZE").ok().and_then(|text| {
+            let (w, h) = text.split_once('x')?;
+            Some([w.trim().parse::<f32>().ok()?, h.trim().parse::<f32>().ok()?])
+        });
+        viewport = match size {
+            Some(size) => viewport.with_inner_size(size),
+            None => viewport.with_maximized(true),
+        }
+        .with_active(false);
     }
     let options = eframe::NativeOptions {
         viewport,

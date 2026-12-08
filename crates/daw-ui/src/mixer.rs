@@ -246,6 +246,8 @@ impl MixerView {
                 egui::vec2(tracks_avail_w, strip_h),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
+                    ui.label(theme::micro_heading("Tracks"));
+                    ui.add_space(2.0);
                     egui::ScrollArea::both()
                         .id_salt("mixer_tracks_scroll")
                         .auto_shrink([false, false])

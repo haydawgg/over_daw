@@ -273,6 +273,9 @@ pub struct TimelineView {
     /// Lanes + ruler viewport, its left edge, and horizontal scroll from the previous
     /// frame, used to keep the tick under the mouse fixed while Ctrl+wheel zooming.
     zoom_anchor: Option<(egui::Rect, f32, f32)>,
+    /// First track header's rect from the last frame (test positioning).
+    #[cfg(test)]
+    pub(crate) last_track_header_rect: Option<egui::Rect>,
 }
 
 impl Default for TimelineView {
@@ -303,6 +306,8 @@ impl Default for TimelineView {
             follow_playhead: false,
             pending_scroll_tick: None,
             zoom_anchor: None,
+            #[cfg(test)]
+            last_track_header_rect: None,
         }
     }
 }
@@ -545,12 +550,9 @@ impl TimelineView {
             }
             if ui
                 .add(
-                    Button::new(format!(
-                        "Height: {}",
-                        ["Small", "Medium", "Large"][self.row_height_index]
-                    ))
-                    .small()
-                    .tooltip("Track height: click to cycle small, medium, and large"),
+                    Button::new(format!("Rows {}", ["S", "M", "L"][self.row_height_index]))
+                        .small()
+                        .tooltip("Track height: click to cycle small, medium, and large"),
                 )
                 .clicked()
             {
@@ -560,9 +562,9 @@ impl TimelineView {
             let group_len = self.selection.len();
             let group = self.selection.clone();
             let label = if group_len > 1 {
-                format!("Clip actions ({group_len})")
+                format!("Clip ({group_len})")
             } else {
-                "Clip actions".to_owned()
+                "Clip".to_owned()
             };
             theme::menu_button(ui, Button::new(label).small(), |ui| {
                 ui.set_min_width(230.0);
@@ -648,9 +650,9 @@ impl TimelineView {
             ui.painter().text(
                 egui::pos2(spacer_rect.left() + 8.0, spacer_rect.center().y),
                 egui::Align2::LEFT_CENTER,
-                "Tracks",
-                egui::FontId::proportional(11.0),
-                egui::Color32::from_rgb(150, 162, 180),
+                "TRACKS",
+                egui::FontId::proportional(9.5),
+                theme::palette::TEXT_FAINT,
             );
             let tempo_button = egui::Rect::from_center_size(
                 egui::pos2(spacer_rect.right() - 30.0, spacer_rect.center().y),
@@ -769,6 +771,10 @@ Shift+drag: draw a new loop · right-click: add a marker (or press M)",
                             );
                             if idx == 0 {
                                 rows_origin = row_rect.left_top();
+                                #[cfg(test)]
+                                {
+                                    self.last_track_header_rect = Some(row_rect);
+                                }
                             }
                             if row_resp.drag_started() {
                                 self.track_drag = Some(track_id);
@@ -5219,7 +5225,11 @@ mod tests {
             .0
         };
         frame(&mut view, &mut project, vec![]);
-        let header = egui::pos2(120.0, 68.0);
+        let header = view
+            .last_track_header_rect
+            .expect("the first track header is laid out")
+            .left_top()
+            + egui::vec2(70.0, 12.0);
         let button = |pressed| egui::Event::PointerButton {
             pos: header,
             pressed,
