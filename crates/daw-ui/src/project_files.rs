@@ -31,6 +31,8 @@ pub(crate) enum FilePicker {
     SaveTakeAs,
     /// Load an audio file into the sampler on `(track, role)`.
     LoadSampleAudio(u64, daw_engine::clap_host::ClapPluginRole),
+    /// Add a folder to the docked sample browser.
+    SampleBrowserFolder,
 }
 
 #[derive(Debug)]
@@ -49,6 +51,8 @@ pub(crate) struct FileWorkflow {
     pub export: ExportDialog,
     pub recovery: Option<Recovery>,
     pub show_missing_media: bool,
+    /// Run Collect All & Save once the pending save picker completes.
+    pub collect_after_save: bool,
     last_directory: Option<PathBuf>,
     action_error: Option<String>,
     active_picker: Option<ActivePicker>,
@@ -315,6 +319,7 @@ impl DawApp {
         self.saved_project = (!dirty).then(|| self.project.clone());
         self.is_dirty = dirty;
         self.audio_cache = AudioBufferCache::default();
+        self.stop_sample_preview();
         self.recording.session = None;
         self.recording.unsaved_take = None;
         self.clap.editor_slot = None;
@@ -394,6 +399,10 @@ impl DawApp {
                 if before_action && let Some(action) = self.files.pending_action.take() {
                     self.apply_project_action(action, ui_time);
                 }
+                if self.files.collect_after_save {
+                    self.files.collect_after_save = false;
+                    self.collect_all_media(ui_time);
+                }
             }
             Err(err) => {
                 let message = format!("Save failed: {err}");
@@ -402,6 +411,87 @@ impl DawApp {
                 }
                 self.set_status(message, true, ui_time);
             }
+        }
+    }
+
+    /// Copies every referenced audio file into `<project_dir>/Media/`
+    /// (de-duplicated by file name), rewrites the clips to point at the
+    /// copies as one undo step, and saves. For an unsaved project the save
+    /// picker runs first and the collection follows the save.
+    pub(crate) fn collect_all_media(&mut self, ui_time: f64) {
+        let Some(project_path) = self.current_project_path.clone() else {
+            self.files.collect_after_save = true;
+            self.save_project_or_pick(false, ui_time);
+            return;
+        };
+        let Some(project_dir) = project_path.parent().map(Path::to_path_buf) else {
+            self.set_status(
+                "Project folder is unknown; save the project first",
+                true,
+                ui_time,
+            );
+            return;
+        };
+        let mut sources: Vec<PathBuf> = Vec::new();
+        for track in &self.project.tracks {
+            for clip in track.media_clips() {
+                for reference in std::iter::once(&clip.file_path)
+                    .chain(clip.takes.iter().map(|take| &take.file_path))
+                {
+                    let path = PathBuf::from(reference);
+                    if !sources.contains(&path) {
+                        sources.push(path);
+                    }
+                }
+            }
+        }
+        if sources.is_empty() {
+            self.set_status("This project references no audio files", false, ui_time);
+            return;
+        }
+        let mapping = match collect_media_files(&project_dir, &sources) {
+            Ok(mapping) => mapping,
+            Err(err) => {
+                self.set_status(format!("Collect All failed: {err}"), true, ui_time);
+                return;
+            }
+        };
+        if mapping.is_empty() {
+            self.set_status(
+                "None of the referenced media files exist on disk",
+                true,
+                ui_time,
+            );
+            return;
+        }
+        let before = self.project.clone();
+        let rewrite = |reference: &mut String, mapping: &[(PathBuf, PathBuf)]| {
+            let path = Path::new(reference.as_str());
+            if let Some((_, destination)) = mapping.iter().find(|(source, _)| source == path) {
+                *reference = destination.to_string_lossy().into_owned();
+            }
+        };
+        for track in &mut self.project.tracks {
+            let track = &mut **track;
+            for clip in track.audio_clips.iter_mut().chain(&mut track.frozen) {
+                rewrite(&mut clip.file_path, &mapping);
+                for take in &mut clip.takes {
+                    rewrite(&mut take.file_path, &mapping);
+                }
+            }
+        }
+        if self.project != before {
+            self.history.record_snapshot(&before);
+            self.update_dirty_state();
+        }
+        self.sync_audio_clips_to_engine();
+        self.finish_save(project_path, true, false, ui_time);
+        if !self.is_dirty {
+            self.set_status(
+                format!("Collected {} media file(s) into Media/", mapping.len()),
+                false,
+                ui_time,
+            );
         }
     }
 
@@ -784,6 +874,7 @@ impl DawApp {
                     &["wav"][..],
                     Some("Take.wav"),
                 ),
+                SampleBrowserFolder => ("Choose Sample Folder", "", &[][..], None),
                 LoadSampleAudio(..) => ("Load Sample Audio", "Audio files", AUDIO_EXTENSIONS, None),
             };
             let dialog = dialog.set_title(title);
@@ -938,6 +1029,14 @@ impl DawApp {
                     );
                 }
             },
+            SampleBrowserFolder => {
+                self.samples.add_folder(path.clone());
+                self.set_status(
+                    format!("Browsing samples in {}", path.display()),
+                    false,
+                    ui_time,
+                );
+            }
             ExportStemsFolder => {
                 self.files.export.destination = Some(path);
                 self.files.export.overwrite = true;
@@ -1468,6 +1567,65 @@ fn extension_is(path: &Path, extensions: &[&str]) -> bool {
     })
 }
 
+/// Copies each existing source into `<project_dir>/Media/`, de-duplicating
+/// by file name (`kick.wav`, then `kick (2).wav`, …). Sources already inside
+/// Media map to themselves. Returns `(source, destination)` pairs in input
+/// order; missing sources are skipped.
+fn collect_media_files(
+    project_dir: &Path,
+    sources: &[PathBuf],
+) -> std::io::Result<Vec<(PathBuf, PathBuf)>> {
+    let media_dir = project_dir.join("Media");
+    std::fs::create_dir_all(&media_dir)?;
+    let media_absolute = std::path::absolute(&media_dir)?;
+    let mut mapping: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut used_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for source in sources {
+        if mapping.iter().any(|(existing, _)| existing == source) || !source.is_file() {
+            continue;
+        }
+        let Some(file_name) = source
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+        else {
+            continue;
+        };
+        // Already collected: keep the path as-is.
+        if std::path::absolute(source)?.parent() == Some(media_absolute.as_path()) {
+            used_names.insert(file_name.to_lowercase());
+            mapping.push((source.clone(), source.clone()));
+            continue;
+        }
+        let (stem, ext) = match file_name.rfind('.') {
+            Some(dot) if dot > 0 => (&file_name[..dot], &file_name[dot..]),
+            _ => (file_name.as_str(), ""),
+        };
+        let mut candidate = file_name.clone();
+        let mut suffix = 2_u32;
+        loop {
+            let destination = media_dir.join(&candidate);
+            let same_file = destination.is_file()
+                && daw_core::file_io::paths_refer_to_same_file(&destination, source)?;
+            let taken = used_names.contains(&candidate.to_lowercase())
+                || (destination.exists() && !same_file);
+            if !taken {
+                break;
+            }
+            candidate = format!("{stem} ({suffix}){ext}");
+            suffix += 1;
+        }
+        used_names.insert(candidate.to_lowercase());
+        let destination = media_dir.join(&candidate);
+        let same_file = destination.is_file()
+            && daw_core::file_io::paths_refer_to_same_file(&destination, source)?;
+        if !same_file {
+            std::fs::copy(source, &destination)?;
+        }
+        mapping.push((source.clone(), destination));
+    }
+    Ok(mapping)
+}
+
 fn resolve_project_paths(project: &mut Project, path: &Path) {
     let folder = path.parent().unwrap_or_else(|| Path::new("."));
     let resolve = |reference: &mut String| {
@@ -1554,6 +1712,55 @@ mod tests {
             format_snapshot_time(epoch + std::time::Duration::from_secs(1_700_000_000)),
             "2023-11-14 22:13"
         );
+    }
+
+    #[test]
+    fn collect_media_copies_and_deduplicates_basenames() {
+        let root = std::env::temp_dir().join(format!(
+            "overdaw-collect-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let dir_a = root.join("a");
+        let dir_b = root.join("b");
+        let project_dir = root.join("proj");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let kick_a = dir_a.join("kick.wav");
+        let kick_b = dir_b.join("kick.wav");
+        let snare = dir_a.join("snare.wav");
+        std::fs::write(&kick_a, b"one").unwrap();
+        std::fs::write(&kick_b, b"two").unwrap();
+        std::fs::write(&snare, b"snare").unwrap();
+
+        let mapping = collect_media_files(
+            &project_dir,
+            &[
+                kick_a.clone(),
+                kick_b.clone(),
+                snare.clone(),
+                kick_a.clone(),           // duplicate source deduped
+                root.join("missing.wav"), // missing source skipped
+            ],
+        )
+        .unwrap();
+        assert_eq!(mapping.len(), 3);
+        let mut names: Vec<String> = mapping
+            .iter()
+            .map(|(_, dest)| dest.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["kick (2).wav", "kick.wav", "snare.wav"]);
+        assert_eq!(std::fs::read(&mapping[0].1).unwrap(), b"one");
+        assert_eq!(std::fs::read(&mapping[1].1).unwrap(), b"two");
+
+        // A second run over the collected file maps it to itself.
+        let again = collect_media_files(&project_dir, &[mapping[0].1.clone()]).unwrap();
+        assert_eq!(again, vec![(mapping[0].1.clone(), mapping[0].1.clone())]);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

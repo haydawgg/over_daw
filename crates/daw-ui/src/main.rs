@@ -26,6 +26,7 @@ mod piano_roll;
 mod plugin_worker;
 mod project_files;
 mod recording;
+mod sample_browser;
 mod status_bar;
 mod tempo_lane;
 mod theme;
@@ -222,6 +223,7 @@ struct DawApp {
     mixer: MixerView,
     files: FileWorkflow,
     media_loader: MediaLoader,
+    samples: sample_browser::SampleBrowser,
     track_render: Option<track_render::TrackRenderJob>,
     clip_process: Option<clip_process::ClipProcessJob>,
 
@@ -330,6 +332,10 @@ impl DawApp {
             mixer: MixerView::default(),
             files: FileWorkflow::default(),
             media_loader: MediaLoader::new(),
+            samples: sample_browser::SampleBrowser::from_settings(
+                settings.sample_folders.clone(),
+                settings.sample_browser_open,
+            ),
             track_render: None,
             clip_process: None,
             show_audio_settings: false,
@@ -598,6 +604,8 @@ impl DawApp {
             output_sample_rate: self.output_sample_rate,
             output_buffer_size: self.output_buffer_size,
             record_offset_ms: self.recording.offset_ms,
+            sample_folders: self.samples.folders.clone(),
+            sample_browser_open: self.samples.open,
         }
     }
 
@@ -1582,6 +1590,10 @@ impl eframe::App for DawApp {
                                 before_action: false,
                             });
                         }
+                        if item(ui, "Collect All Media & Save…", None) {
+                            ui.close();
+                            self.collect_all_media(ui_time);
+                        }
                         ui.separator();
                         if item(ui, "Import MIDI…", None) {
                             ui.close();
@@ -1918,6 +1930,19 @@ impl eframe::App for DawApp {
                         {
                             self.show_keyboard_panel = !self.show_keyboard_panel;
                         }
+                        if ui
+                            .add(
+                                Button::icon(Icon::Music)
+                                    .kind(Kind::Ghost)
+                                    .toggled(self.samples.open, role::ACCENT, OnStyle::Tint)
+                                    .accessible_label("Sample Browser")
+                                    .tooltip("Show or hide the sample browser (audition, insert, drag to timeline)"),
+                            )
+                            .clicked()
+                        {
+                            let open = !self.samples.open;
+                            self.set_sample_browser_open(open);
+                        }
                         let inspector = if compact {
                             &mut self.show_compact_inspector
                         } else {
@@ -2066,6 +2091,7 @@ impl eframe::App for DawApp {
         if let Some((tid, kind, value)) = self.auto_write_request.take() {
             self.note_auto_write(tid, kind, value, ui_time);
         }
+        self.draw_sample_browser(ui, ui_time);
 
         // 3. Bottom Panel (collapsible, collapsed by default): Live Interactive Piano Keyboard.
         let mut show_keyboard_panel = self.show_keyboard_panel;
@@ -2243,6 +2269,14 @@ impl eframe::App for DawApp {
             }
             else {
                 self.timeline.file_drop_target = None;
+            }
+
+            // A sample-browser drag released this frame lands on the target
+            // the timeline computed from the pointer position.
+            if let Some(path) = self.samples.drop_candidate.take()
+                && let Some((track_id, tick)) = self.timeline.file_drop_target
+            {
+                self.import_audio_at(path, track_id, tick);
             }
 
             if open_audio_modal {

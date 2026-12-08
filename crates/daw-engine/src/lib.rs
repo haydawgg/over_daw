@@ -10,6 +10,7 @@ pub mod export;
 pub mod fx;
 pub mod graph;
 pub mod host;
+pub mod loudness;
 pub mod metronome;
 pub mod midi_in;
 pub mod sequencer;

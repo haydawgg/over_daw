@@ -45,6 +45,8 @@ const COMMANDS: &[(&str, &str)] = &[
     ("Show arrangement", ""),
     ("Audio settings", ""),
     ("Keyboard shortcuts", "F1"),
+    ("Toggle sample browser", ""),
+    ("Collect all media…", ""),
 ];
 
 impl DawApp {
@@ -56,35 +58,28 @@ impl DawApp {
             self.palette.open();
             self.release_all_live_inputs();
         }
-        let Some(query) = self.palette.query.as_mut() else {
+        if self.palette.query.is_none() {
             return;
-        };
+        }
         ctx.data_mut(|d| d.insert_temp(dialog_keyboard_id(), true));
+        let entries = self.palette_entries();
         let mut chosen = None;
         let modal = egui::Modal::new(egui::Id::unique("command_palette")).show(ctx, |ui| {
             ui.set_width(360.0);
             ui.heading("Commands");
+            let query = self.palette.query.as_mut().expect("palette is open");
             let search = ui.add(egui::TextEdit::singleline(query).hint_text("Find a command"));
             search.request_focus();
             if search.changed() {
                 self.palette.selected = 0;
             }
-            let matches: Vec<_> = COMMANDS
-                .iter()
-                .filter(|(label, _)| {
-                    let name = label.to_lowercase();
-                    let mut chars = name.chars();
-                    query
-                        .to_lowercase()
-                        .chars()
-                        .all(|wanted| chars.any(|c| c == wanted))
-                })
-                .collect();
+            let matches = rank_palette_entries(&entries, query);
             if matches.is_empty() {
                 ui.label("No matching commands");
                 return;
             }
             let selected = &mut self.palette.selected;
+            *selected = (*selected).min(matches.len() - 1);
             if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)) {
                 *selected = (*selected + 1).min(matches.len() - 1);
             }
@@ -92,19 +87,35 @@ impl DawApp {
                 *selected = selected.saturating_sub(1);
             }
             if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                chosen = Some(matches[*selected].0);
+                chosen = Some(matches[*selected].action.clone());
             }
             egui::ScrollArea::vertical()
                 .max_height(320.0)
                 .show(ui, |ui| {
-                    for (idx, &&(label, keys)) in matches.iter().enumerate() {
-                        let response = ui.add(
-                            egui::Button::new(label)
-                                .shortcut_text(keys)
-                                .selected(idx == *selected),
-                        );
+                    for (idx, entry) in matches.iter().enumerate() {
+                        let response = ui
+                            .horizontal(|ui| {
+                                crate::theme::badge(
+                                    ui,
+                                    entry.badge,
+                                    palette_badge_color(entry.badge),
+                                );
+                                let resp = ui.add(
+                                    egui::Button::new(&entry.label).selected(idx == *selected),
+                                );
+                                if !entry.shortcut.is_empty() {
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            crate::theme::keycap(ui, entry.shortcut);
+                                        },
+                                    );
+                                }
+                                resp
+                            })
+                            .inner;
                         if response.clicked() {
-                            chosen = Some(label);
+                            chosen = Some(entry.action.clone());
                         }
                         if idx == *selected {
                             response.scroll_to_me(None);
@@ -119,143 +130,403 @@ impl DawApp {
         let Some(action) = chosen else { return };
         let track = self.active_track_id();
         match action {
-            "Play / Pause" => self.toggle_play_or_finish_recording(time),
-            "Stop and rewind" => {
-                let before = self.project.clone();
-                if self.finish_recording(time, true) {
-                    self.history.record_snapshot(&before);
-                    self.update_dirty_state();
-                }
-                self.transport.stop_and_rewind(
-                    &mut self.project.transport,
-                    self.channels.as_mut().map(|ch| &mut ch.cmd_tx),
-                );
-            }
-            "Record MIDI" => {
-                if self.recording.session.is_some() {
+            PaletteAction::Command(action) => match action {
+                "Play / Pause" => self.toggle_play_or_finish_recording(time),
+                "Stop and rewind" => {
                     let before = self.project.clone();
                     if self.finish_recording(time, true) {
                         self.history.record_snapshot(&before);
                         self.update_dirty_state();
                     }
-                } else {
-                    self.start_recording(time);
+                    self.transport.stop_and_rewind(
+                        &mut self.project.transport,
+                        self.channels.as_mut().map(|ch| &mut ch.cmd_tx),
+                    );
                 }
-            }
-            "Release all notes" => self.panic_all_notes(),
-            "Scan CLAP Plug-ins" => {
-                if self.clap.scan_rx.is_none() {
-                    let (tx, rx) = std::sync::mpsc::channel();
-                    self.clap.scan_rx = Some(rx);
-                    std::thread::spawn(move || {
-                        let _ = tx.send(crate::plugin_worker::scan());
-                    });
-                    self.set_status("Scanning CLAP plug-ins…", false, time);
+                "Record MIDI" => {
+                    if self.recording.session.is_some() {
+                        let before = self.project.clone();
+                        if self.finish_recording(time, true) {
+                            self.history.record_snapshot(&before);
+                            self.update_dirty_state();
+                        }
+                    } else {
+                        self.start_recording(time);
+                    }
                 }
-            }
-            "Toggle metronome" => {
-                self.metronome_enabled = !self.metronome_enabled;
-                self.send_metronome_params();
-            }
-            "Toggle master reverb" | "Toggle master delay" => {
-                let before = self.project.clone();
-                if action == "Toggle master reverb" {
-                    let reverb = &mut self.project.master_reverb;
-                    reverb.enabled = !reverb.enabled;
-                    self.send_command(Command::SetMasterReverb(self.project.master_reverb));
-                } else {
-                    let delay = &mut self.project.master_delay;
-                    delay.enabled = !delay.enabled;
-                    self.send_command(Command::SetMasterDelay(self.project.master_delay));
+                "Release all notes" => self.panic_all_notes(),
+                "Scan CLAP Plug-ins" => {
+                    if self.clap.scan_rx.is_none() {
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        self.clap.scan_rx = Some(rx);
+                        std::thread::spawn(move || {
+                            let _ = tx.send(crate::plugin_worker::scan());
+                        });
+                        self.set_status("Scanning CLAP plug-ins…", false, time);
+                    }
                 }
-                self.history.record_snapshot(&before);
-                self.update_dirty_state();
-            }
-            "Add reverb return" | "Add delay return" => {
-                let before = self.project.clone();
-                self.add_return(action == "Add delay return", time);
-                if self.project != before {
+                "Toggle metronome" => {
+                    self.metronome_enabled = !self.metronome_enabled;
+                    self.send_metronome_params();
+                }
+                "Toggle master reverb" | "Toggle master delay" => {
+                    let before = self.project.clone();
+                    if action == "Toggle master reverb" {
+                        let reverb = &mut self.project.master_reverb;
+                        reverb.enabled = !reverb.enabled;
+                        self.send_command(Command::SetMasterReverb(self.project.master_reverb));
+                    } else {
+                        let delay = &mut self.project.master_delay;
+                        delay.enabled = !delay.enabled;
+                        self.send_command(Command::SetMasterDelay(self.project.master_delay));
+                    }
                     self.history.record_snapshot(&before);
                     self.update_dirty_state();
                 }
-            }
-            "Add track"
-            | "Duplicate track"
-            | "Add marker"
-            | "Create MIDI clip"
-            | "Toggle volume automation" => {
-                let before = self.project.clone();
-                match action {
-                    "Duplicate track" => {
-                        if let Some(id) = track {
-                            self.duplicate_track(id, time);
-                        }
+                "Add reverb return" | "Add delay return" => {
+                    let before = self.project.clone();
+                    self.add_return(action == "Add delay return", time);
+                    if self.project != before {
+                        self.history.record_snapshot(&before);
+                        self.update_dirty_state();
                     }
-                    "Add track" if self.project.tracks.len() < daw_core::MAX_TRACKS => {
-                        let (id, _) = append_track(&mut self.project);
-                        self.selected_track_id = Some(id);
-                    }
-                    "Create MIDI clip" => {
-                        if let Some(id) = track {
-                            let length = self.project.transport.time_signature.ticks_per_bar();
-                            self.selected_clip = self
-                                .project
-                                .add_clip(id, "MIDI clip", self.transport.playhead_tick, length)
-                                .map(SelectedClip::Midi);
-                            self.bottom_tab = BottomTab::PianoRoll;
-                            self.editor_focus = EditorFocus::PianoRoll;
-                        }
-                    }
-                    "Add marker" => {
-                        self.project.add_marker(self.transport.playhead_tick);
-                    }
-                    "Toggle volume automation" => {
-                        let toggled = self.active_track_mut().map(|track| {
-                            track.volume_automation.enabled = !track.volume_automation.enabled;
-                            (track.id, track.volume_automation.enabled)
-                        });
-                        if let Some((track_id, true)) = toggled {
-                            let lanes = self.timeline.automation_lanes.entry(track_id).or_default();
-                            if !lanes.contains(&crate::timeline::AutoParam::Volume) {
-                                lanes.push(crate::timeline::AutoParam::Volume);
+                }
+                "Add track"
+                | "Duplicate track"
+                | "Add marker"
+                | "Create MIDI clip"
+                | "Toggle volume automation" => {
+                    let before = self.project.clone();
+                    match action {
+                        "Duplicate track" => {
+                            if let Some(id) = track {
+                                self.duplicate_track(id, time);
                             }
                         }
+                        "Add track" if self.project.tracks.len() < daw_core::MAX_TRACKS => {
+                            let (id, _) = append_track(&mut self.project);
+                            self.selected_track_id = Some(id);
+                        }
+                        "Create MIDI clip" => {
+                            if let Some(id) = track {
+                                let length = self.project.transport.time_signature.ticks_per_bar();
+                                self.selected_clip = self
+                                    .project
+                                    .add_clip(id, "MIDI clip", self.transport.playhead_tick, length)
+                                    .map(SelectedClip::Midi);
+                                self.bottom_tab = BottomTab::PianoRoll;
+                                self.editor_focus = EditorFocus::PianoRoll;
+                            }
+                        }
+                        "Add marker" => {
+                            self.project.add_marker(self.transport.playhead_tick);
+                        }
+                        "Toggle volume automation" => {
+                            let toggled = self.active_track_mut().map(|track| {
+                                track.volume_automation.enabled = !track.volume_automation.enabled;
+                                (track.id, track.volume_automation.enabled)
+                            });
+                            if let Some((track_id, true)) = toggled {
+                                let lanes =
+                                    self.timeline.automation_lanes.entry(track_id).or_default();
+                                if !lanes.contains(&crate::timeline::AutoParam::Volume) {
+                                    lanes.push(crate::timeline::AutoParam::Volume);
+                                }
+                            }
+                        }
+                        _ => {}
                     }
-                    _ => {}
+                    if self.project != before {
+                        self.history.record_snapshot(&before);
+                        self.sync_project_to_engine(false, None);
+                        self.update_dirty_state();
+                    }
                 }
-                if self.project != before {
+                "Open instrument parameters" | "Open effect parameters" => {
+                    if let Some(id) = track {
+                        self.clap.editor_slot = Some((
+                            id,
+                            if action == "Open instrument parameters" {
+                                ClapPluginRole::Instrument
+                            } else {
+                                ClapPluginRole::Effect(0)
+                            },
+                        ));
+                    }
+                }
+                "Toggle ghost notes" => self.piano_roll.show_ghosts = !self.piano_roll.show_ghosts,
+                "Open project" => self.files.picker = Some(FilePicker::OpenProject),
+                "Save project" => self.save_project_or_pick(false, time),
+                "Open demo" => self.request_project_action(ProjectAction::Demo, time),
+                "Import audio" => self.files.picker = Some(FilePicker::ImportAudio),
+                "Import MIDI" => self.files.picker = Some(FilePicker::ImportMidi),
+                "Export MIDI" => self.files.picker = Some(FilePicker::ExportMidi),
+                "Export WAV" => self.files.export.open = true,
+                "Undo" => self.perform_undo(time),
+                "Redo" => self.perform_redo(time),
+                "Show mixer" => self.bottom_tab = BottomTab::Mixer,
+                "Show arrangement" => self.bottom_tab = BottomTab::PianoRoll,
+                "Audio settings" => self.show_audio_settings = true,
+                "Keyboard shortcuts" => self.show_shortcuts = true,
+                "Toggle sample browser" => {
+                    let open = !self.samples.open;
+                    self.set_sample_browser_open(open);
+                }
+                "Collect all media…" => self.collect_all_media(time),
+                _ => {}
+            },
+            PaletteAction::SelectTrack(id) => {
+                self.selected_track_id = Some(id);
+                self.editor_focus = EditorFocus::Timeline;
+            }
+            PaletteAction::JumpMarker(tick) => {
+                if self.recording.session.is_none() {
+                    let cmd_tx = self.channels.as_mut().map(|channels| &mut channels.cmd_tx);
+                    self.transport
+                        .issue_seek_tick(tick, &mut self.project.transport, cmd_tx);
+                }
+            }
+            PaletteAction::AddPlugin(index, instrument) => {
+                let Some(plugin) = self.clap.discovered.get(index).cloned() else {
+                    return;
+                };
+                let Some(track_id) = track else {
+                    self.set_status("Select a track first", true, time);
+                    return;
+                };
+                let config = daw_core::ClapPluginConfig {
+                    bundle_path: plugin.path.to_string_lossy().into_owned(),
+                    plugin_id: plugin.id.clone(),
+                    plugin_name: plugin.name.clone(),
+                    ..daw_core::ClapPluginConfig::default()
+                };
+                let before = self.project.clone();
+                let mut mounted = false;
+                if let Some(track) = self.project.track_mut(track_id) {
+                    if instrument {
+                        if track.clap_instrument.is_none() {
+                            track.clap_instrument = Some(config);
+                            mounted = true;
+                        }
+                    } else if track.clap_effects.len() < daw_core::MAX_TRACK_EFFECTS {
+                        track.clap_effects.push(config);
+                        mounted = true;
+                    }
+                }
+                if mounted {
+                    let track_label = self
+                        .project
+                        .track(track_id)
+                        .map_or_else(String::new, |track| track.name.clone());
                     self.history.record_snapshot(&before);
-                    self.sync_project_to_engine(false, None);
+                    self.sync_clap_plugins_to_engine(Some(time));
                     self.update_dirty_state();
+                    self.set_status(
+                        format!("Added {} to {track_label}", plugin.name),
+                        false,
+                        time,
+                    );
+                } else {
+                    self.set_status(
+                        format!(
+                            "No free {} slot on the selected track",
+                            if instrument { "instrument" } else { "effect" }
+                        ),
+                        true,
+                        time,
+                    );
                 }
             }
-            "Open instrument parameters" | "Open effect parameters" => {
-                if let Some(id) = track {
-                    self.clap.editor_slot = Some((
-                        id,
-                        if action == "Open instrument parameters" {
-                            ClapPluginRole::Instrument
-                        } else {
-                            ClapPluginRole::Effect(0)
-                        },
-                    ));
-                }
-            }
-            "Toggle ghost notes" => self.piano_roll.show_ghosts = !self.piano_roll.show_ghosts,
-            "Open project" => self.files.picker = Some(FilePicker::OpenProject),
-            "Save project" => self.save_project_or_pick(false, time),
-            "Open demo" => self.request_project_action(ProjectAction::Demo, time),
-            "Import audio" => self.files.picker = Some(FilePicker::ImportAudio),
-            "Import MIDI" => self.files.picker = Some(FilePicker::ImportMidi),
-            "Export MIDI" => self.files.picker = Some(FilePicker::ExportMidi),
-            "Export WAV" => self.files.export.open = true,
-            "Undo" => self.perform_undo(time),
-            "Redo" => self.perform_redo(time),
-            "Show mixer" => self.bottom_tab = BottomTab::Mixer,
-            "Show arrangement" => self.bottom_tab = BottomTab::PianoRoll,
-            "Audio settings" => self.show_audio_settings = true,
-            "Keyboard shortcuts" => self.show_shortcuts = true,
-            _ => {}
         }
+    }
+}
+
+/// What choosing a palette entry does.
+#[derive(Debug, Clone, PartialEq)]
+enum PaletteAction {
+    /// A built-in command, dispatched by its static label.
+    Command(&'static str),
+    /// Select the track with this id.
+    SelectTrack(u64),
+    /// Move the playhead to this marker tick.
+    JumpMarker(u64),
+    /// Mount `discovered[index]` (as instrument or effect) on the active track.
+    AddPlugin(usize, bool),
+}
+
+/// One searchable palette row: a command, track, marker, or plug-in.
+#[derive(Debug, Clone)]
+struct PaletteEntry {
+    label: String,
+    /// Category badge: `CMD`, `TRK`, `MRK`, `FX`, or `INST`.
+    badge: &'static str,
+    shortcut: &'static str,
+    action: PaletteAction,
+}
+
+fn palette_badge_color(badge: &str) -> egui::Color32 {
+    match badge {
+        "TRK" => crate::theme::role::PLAY,
+        "MRK" => crate::theme::role::MARKER,
+        "FX" => crate::theme::role::AUTO_PARAM,
+        "INST" => crate::theme::role::PLAYHEAD,
+        _ => crate::theme::role::ACCENT,
+    }
+}
+
+/// Match tier for `query` against `label` (lower is better, `None` no match):
+/// 0 = label prefix, 1 = word prefix, 2 = subsequence (or empty query).
+fn palette_score(label: &str, query: &str) -> Option<u32> {
+    let label = label.to_lowercase();
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return Some(2);
+    }
+    if label.starts_with(&query) {
+        return Some(0);
+    }
+    if label
+        .split_whitespace()
+        .any(|word| word.starts_with(&query))
+    {
+        return Some(1);
+    }
+    let mut chars = label.chars();
+    if query.chars().all(|wanted| chars.any(|c| c == wanted)) {
+        return Some(2);
+    }
+    None
+}
+
+/// Entries matching `query`, best tier first, stable within a tier.
+fn rank_palette_entries<'a>(entries: &'a [PaletteEntry], query: &str) -> Vec<&'a PaletteEntry> {
+    let mut scored: Vec<(u32, usize, &PaletteEntry)> = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| {
+            palette_score(&entry.label, query).map(|score| (score, index, entry))
+        })
+        .collect();
+    scored.sort_by_key(|(score, index, _)| (*score, *index));
+    scored.into_iter().map(|(_, _, entry)| entry).collect()
+}
+
+impl DawApp {
+    /// Every palette entry for the current project: static commands, tracks,
+    /// markers, and discovered plug-ins.
+    fn palette_entries(&self) -> Vec<PaletteEntry> {
+        let mut entries: Vec<PaletteEntry> = COMMANDS
+            .iter()
+            .map(|(label, keys)| PaletteEntry {
+                label: (*label).to_owned(),
+                badge: "CMD",
+                shortcut: keys,
+                action: PaletteAction::Command(label),
+            })
+            .collect();
+        for track in &self.project.tracks {
+            entries.push(PaletteEntry {
+                label: format!("Track: {}", track.name),
+                badge: "TRK",
+                shortcut: "",
+                action: PaletteAction::SelectTrack(track.id),
+            });
+        }
+        let signature = self.project.transport.time_signature;
+        for marker in &self.project.markers {
+            entries.push(PaletteEntry {
+                label: format!(
+                    "Marker: {} ({})",
+                    marker.name,
+                    daw_core::tick_to_musical_position(marker.tick, signature)
+                ),
+                badge: "MRK",
+                shortcut: "",
+                action: PaletteAction::JumpMarker(marker.tick),
+            });
+        }
+        for (index, plugin) in self.clap.discovered.iter().enumerate() {
+            if plugin.is_instrument {
+                entries.push(PaletteEntry {
+                    label: format!("Insert instrument: {}", plugin.name),
+                    badge: "INST",
+                    shortcut: "",
+                    action: PaletteAction::AddPlugin(index, true),
+                });
+            }
+            if plugin.is_effect {
+                entries.push(PaletteEntry {
+                    label: format!("Insert effect: {}", plugin.name),
+                    badge: "FX",
+                    shortcut: "",
+                    action: PaletteAction::AddPlugin(index, false),
+                });
+            }
+        }
+        entries
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(label: &str, badge: &'static str) -> PaletteEntry {
+        PaletteEntry {
+            label: label.to_owned(),
+            badge,
+            shortcut: "",
+            action: PaletteAction::Command("Play / Pause"),
+        }
+    }
+
+    #[test]
+    fn prefix_matches_rank_above_word_and_subsequence_matches() {
+        let entries = vec![
+            entry("Toggle master reverb", "CMD"),
+            entry("Reverb plate", "CMD"),
+            entry("Prepare a verse", "CMD"),
+            entry("Play", "CMD"),
+        ];
+        let ranked: Vec<&str> = rank_palette_entries(&entries, "rev")
+            .iter()
+            .map(|entry| entry.label.as_str())
+            .collect();
+        assert_eq!(
+            ranked,
+            vec!["Reverb plate", "Toggle master reverb", "Prepare a verse"]
+        );
+        // Empty query keeps declaration order and matches everything.
+        let all: Vec<&str> = rank_palette_entries(&entries, "")
+            .iter()
+            .map(|entry| entry.label.as_str())
+            .collect();
+        assert_eq!(all.len(), 4);
+        assert_eq!(all[0], "Toggle master reverb");
+    }
+
+    #[test]
+    fn entries_include_tracks_markers_and_plugins() {
+        let mut app = DawApp::new();
+        app.project = daw_core::Project::demo_4bar();
+        app.project.add_marker(960);
+        let entries = app.palette_entries();
+        assert!(
+            entries
+                .iter()
+                .any(|entry| { entry.badge == "TRK" && entry.label.starts_with("Track: ") })
+        );
+        assert!(entries.iter().any(|entry| {
+            entry.badge == "MRK" && matches!(entry.action, PaletteAction::JumpMarker(960))
+        }));
+        assert!(entries.iter().any(|entry| entry.badge == "FX"));
+        assert!(entries.iter().any(|entry| entry.badge == "INST"));
+        // Typing a track name finds it ahead of command noise.
+        let first = &app.project.tracks[0];
+        let ranked = rank_palette_entries(&entries, &first.name.to_lowercase());
+        assert!(matches!(
+            ranked.first().map(|entry| &entry.action),
+            Some(PaletteAction::SelectTrack(id)) if *id == first.id
+        ));
     }
 }

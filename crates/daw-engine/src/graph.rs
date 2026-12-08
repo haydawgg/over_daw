@@ -6,9 +6,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use daw_core::{
-    AudioClipSchedule, Command, FilterParams, Garbage, LiveMidiEvent, LoopRegion, MAX_RETURNS,
-    MAX_TRACKS, PreparedAudioClips, Project, SequenceData, SharedTelemetry, SynthPatch,
-    TimeSignature, TrackPeakSnapshot, monotonic_ns,
+    AudioClipSchedule, Command, DecodedAudio, FilterParams, Garbage, LiveMidiEvent, LoopRegion,
+    MAX_RETURNS, MAX_TRACKS, PreparedAudioClips, Project, SequenceData, SharedTelemetry,
+    SynthPatch, TimeSignature, TrackPeakSnapshot, monotonic_ns,
 };
 use rtrb::{Consumer, Producer, RingBuffer};
 
@@ -1030,6 +1030,11 @@ pub struct AudioEngine {
     clap_garbage_overflow: [Option<ClapPluginGarbage>; GARBAGE_OVERFLOW_SLOTS],
     monitor_garbage_tx: Producer<Box<MonitorFeed>>,
     last_block_frames: u32,
+    loudness: Box<crate::loudness::LoudnessMeter>,
+    loudness_was_playing: bool,
+    preview: Option<Arc<DecodedAudio>>,
+    preview_pos: f64,
+    preview_active: bool,
 }
 
 impl AudioEngine {
@@ -1163,6 +1168,11 @@ impl AudioEngine {
             clap_garbage_overflow: std::array::from_fn(|_| None),
             monitor_garbage_tx,
             last_block_frames: 0,
+            loudness: Box::new(crate::loudness::LoudnessMeter::new(sample_rate)),
+            loudness_was_playing: false,
+            preview: None,
+            preview_pos: 0.0,
+            preview_active: false,
         };
 
         let channels = EngineChannels {
@@ -1230,6 +1240,13 @@ impl AudioEngine {
         self.drain_clap_commands();
         self.drain_midi_events();
         self.mixer.reset_block_peaks();
+
+        // A fresh play resets the integrated loudness measurement.
+        let playing_now = self.sequencer.is_playing();
+        if playing_now && !self.loudness_was_playing {
+            self.loudness.reset();
+        }
+        self.loudness_was_playing = playing_now;
 
         if channels == 0 || output.is_empty() {
             self.publish_telemetry(0.0, 0.0);
@@ -1312,6 +1329,7 @@ impl AudioEngine {
                 chunk_frames,
                 latency,
             );
+            self.render_preview(chunk_frames);
 
             let out_slice =
                 &mut output[frame_offset * channels..(frame_offset + chunk_frames) * channels];
@@ -1325,6 +1343,7 @@ impl AudioEngine {
 
                 peak_left = peak_left.max(l.abs());
                 peak_right = peak_right.max(r.abs());
+                self.loudness.push_frame(l, r);
 
                 let (l, r) = if self.output_soft_clip {
                     (soft_clip(l), soft_clip(r))
@@ -1382,6 +1401,51 @@ impl AudioEngine {
             u32::try_from(self.output_latency_frames()).unwrap_or(u32::MAX),
             self.mixer.latency_capped() || self.mixer.master_latency_capped(),
         );
+        self.telemetry.publish_loudness(
+            self.loudness.momentary_lufs(),
+            self.loudness.short_term_lufs(),
+            self.loudness.integrated_lufs(),
+        );
+    }
+
+    /// Mixes the audition preview into the scratch buffers (linear-interp
+    /// resampling from the buffer's rate to the engine rate). A finished
+    /// preview retires its buffer through the garbage queue — dropping it
+    /// here could deallocate on the audio thread.
+    fn render_preview(&mut self, frames: usize) {
+        if !self.preview_active {
+            return;
+        }
+        let Some(buffer) = self.preview.as_ref() else {
+            self.preview_active = false;
+            return;
+        };
+        let total = buffer.frame_count();
+        if total == 0 {
+            self.preview_active = false;
+            return;
+        }
+        let step = f64::from(buffer.sample_rate.max(1)) / f64::from(self.sample_rate.max(1));
+        let mut finished = false;
+        for i in 0..frames {
+            let index = self.preview_pos.floor() as usize;
+            if index + 1 >= total {
+                finished = true;
+                break;
+            }
+            let frac = (self.preview_pos - index as f64) as f32;
+            let l = buffer.left[index] * (1.0 - frac) + buffer.left[index + 1] * frac;
+            let r = buffer.right[index] * (1.0 - frac) + buffer.right[index + 1] * frac;
+            self.scratch_left[i] += l;
+            self.scratch_right[i] += r;
+            self.preview_pos += step;
+        }
+        if finished || self.preview_pos >= total as f64 {
+            self.preview_active = false;
+            if let Some(old) = self.preview.take() {
+                self.retire_garbage(Garbage::PreviewAudio(old));
+            }
+        }
     }
 
     fn drain_midi_events(&mut self) {
@@ -1659,6 +1723,14 @@ impl AudioEngine {
                         AudioClips::Prepared(new_schedule),
                     );
                     self.retire_garbage(old.into_garbage());
+                }
+                Command::PreviewAudio(audio) => {
+                    if let Some(old) = self.preview.take() {
+                        self.retire_garbage(Garbage::PreviewAudio(old));
+                    }
+                    self.preview_active = audio.is_some();
+                    self.preview = audio;
+                    self.preview_pos = 0.0;
                 }
             }
         }
@@ -2168,6 +2240,52 @@ mod tests {
             panic!("expected retired tempo map");
         };
         assert_eq!(retired, initial_map);
+    }
+
+    #[test]
+    fn preview_audition_plays_resampled_audio_and_retires_its_buffer() {
+        let project = Project::demo_4bar();
+        let (mut engine, mut channels) = AudioEngine::from_project(44_100, &project);
+        // 0.25 s stereo tone at half the engine rate (resampling step 0.5).
+        let frames = 5_512;
+        let tone: Vec<f32> = (0..frames)
+            .map(|i| (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 22_050.0).sin() * 0.5)
+            .collect();
+        let decoded = Arc::new(DecodedAudio {
+            sample_rate: 22_050,
+            left: tone.clone(),
+            right: tone,
+            peaks: Vec::new(),
+        });
+        channels
+            .cmd_tx
+            .push(Command::PreviewAudio(Some(Arc::clone(&decoded))))
+            .unwrap();
+
+        let mut buf = vec![0.0_f32; 512 * 2];
+        engine.render_interleaved_f32(&mut buf, 2);
+        let peak = buf.iter().fold(0.0_f32, |peak, s| peak.max(s.abs()));
+        assert!(peak > 0.05, "preview should be audible, peak {peak}");
+
+        assert_no_alloc(|| engine.render_interleaved_f32(&mut buf, 2));
+
+        // ~11k host frames of preview: run past the end and expect the
+        // buffer back on the garbage queue, then silence (transport stopped).
+        for _ in 0..30 {
+            engine.render_interleaved_f32(&mut buf, 2);
+        }
+        let tail = buf.iter().fold(0.0_f32, |peak, s| peak.max(s.abs()));
+        assert!(
+            tail < 1e-3,
+            "finished preview should be silent, peak {tail}"
+        );
+        let mut found = false;
+        while let Ok(garbage) = channels.garbage_rx.pop() {
+            if matches!(garbage, Garbage::PreviewAudio(_)) {
+                found = true;
+            }
+        }
+        assert!(found, "finished preview buffer must retire via garbage");
     }
 
     #[test]
