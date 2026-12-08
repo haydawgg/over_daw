@@ -16,10 +16,10 @@ pub mod tempo;
 pub mod time;
 
 pub use command::{
-    AudioClipSchedule, Command, DecodedAudio, Garbage, LiveMidiEvent, NoteEvent, NoteEventKind,
-    ParamAutomation, PreparedAudioClips, PreparedSequence, ScheduledAudioClip, SequenceData,
-    SequenceNoteIndex, SharedTelemetry, TelemetrySnapshot, TrackAutomation, TrackPeakSnapshot,
-    monotonic_ns,
+    AudioClipSchedule, Command, ControlEvent, DecodedAudio, Garbage, LiveMidiEvent, NoteEvent,
+    NoteEventKind, ParamAutomation, PreparedAudioClips, PreparedSequence, ScheduledAudioClip,
+    SequenceData, SequenceNoteIndex, SharedTelemetry, TelemetrySnapshot, TrackAutomation,
+    TrackPeakSnapshot, monotonic_ns,
 };
 pub use history::{UndoHistory, describe_change};
 pub use midi::{
@@ -29,9 +29,9 @@ pub use midi::{
 pub use model::{
     AdsrParams, AudioClip, AutomationLane, AutomationPoint, ClapPluginConfig, Clip, FilterParams,
     MASTER_BUS_ID, MAX_PARAM_LANES, MAX_RETURNS, MAX_TRACK_EFFECTS, MAX_TRACKS, Marker,
-    MasterDelayParams, MasterReverbParams, MidiNote, ParamLane, Project, SynthPatch,
-    TRACK_COLOR_COUNT, Track, TrackKind, TrackSend, TransportState, Waveform, automation_curve,
-    automation_value,
+    MasterDelayParams, MasterReverbParams, MidiControlKind, MidiControlPoint, MidiNote, ParamLane,
+    Project, SynthPatch, TRACK_COLOR_COUNT, Track, TrackKind, TrackSend, TransportState, Waveform,
+    automation_curve, automation_value,
 };
 pub use shared::Shared;
 pub use tempo::{TempoMap, TempoPoint, normalize_tempo_points};

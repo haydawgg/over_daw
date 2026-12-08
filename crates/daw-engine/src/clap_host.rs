@@ -1369,6 +1369,35 @@ impl ClapAudioNode {
         }
     }
 
+    /// Queues a sequenced/live CC event (allocation-free). No-op without MIDI support.
+    pub fn queue_control_change(&mut self, sample_offset: u32, cc: u8, value: u8) {
+        if self.bypassed || !self.supports_midi_notes {
+            return;
+        }
+        if (self.input_events.len() as usize) >= CLAP_EVENT_CAPACITY {
+            return;
+        }
+        let ev = MidiEvent::new(sample_offset, 0, [0xB0, cc.min(127), value.min(127)]);
+        self.input_events.push(&ev);
+    }
+
+    /// Queues a sequenced/live pitch-bend event (allocation-free, `-8192..=8191`).
+    pub fn queue_pitch_bend(&mut self, sample_offset: u32, bend: i16) {
+        if self.bypassed || !self.supports_midi_notes {
+            return;
+        }
+        if (self.input_events.len() as usize) >= CLAP_EVENT_CAPACITY {
+            return;
+        }
+        let raw = (i32::from(bend.clamp(-8192, 8191)) + 8192) as u16;
+        let ev = MidiEvent::new(
+            sample_offset,
+            0,
+            [0xE0, (raw & 127) as u8, ((raw >> 7) & 127) as u8],
+        );
+        self.input_events.push(&ev);
+    }
+
     /// Releases all currently held sequencer notes without disturbing live keyboard notes.
     pub fn release_sequencer_notes(&mut self) {
         for i in 0..self.held_seq_notes.len() {
@@ -1376,6 +1405,9 @@ impl ClapAudioNode {
                 self.queue_note_off(0, pitch, Some(nid));
             }
         }
+        // Never leave a sequencer pedal or bend latched across a stop/wrap.
+        self.queue_control_change(0, 64, 0);
+        self.queue_pitch_bend(0, 0);
     }
 
     /// Releases held sequencer notes that fail `keep(track_id, note_id, pitch)`.
@@ -2078,6 +2110,24 @@ impl ClapPluginRack {
             && let Some(inst) = &mut slot.instrument
         {
             inst.queue_note_off(sample_offset, pitch, note_id);
+        }
+    }
+
+    /// Queues a sequenced/live CC on `track_id`'s CLAP instrument.
+    pub fn queue_control_change(&mut self, track_id: u64, cc: u8, value: u8) {
+        if let Some(slot) = self.find_slot_mut(track_id)
+            && let Some(inst) = &mut slot.instrument
+        {
+            inst.queue_control_change(0, cc, value);
+        }
+    }
+
+    /// Queues a sequenced/live pitch bend on `track_id`'s CLAP instrument.
+    pub fn queue_pitch_bend(&mut self, track_id: u64, bend: i16) {
+        if let Some(slot) = self.find_slot_mut(track_id)
+            && let Some(inst) = &mut slot.instrument
+        {
+            inst.queue_pitch_bend(0, bend);
         }
     }
 

@@ -2,8 +2,8 @@
 //! and multi-track [`NoteSink`] dispatch.
 
 use daw_core::{
-    DEFAULT_BPM, LoopRegion, NoteEvent, NoteEventKind, PPQ, PreparedSequence, SequenceData,
-    SequenceNoteIndex, TempoMap, clamp_bpm, next_loop_segment,
+    ControlEvent, DEFAULT_BPM, LoopRegion, MidiControlKind, NoteEvent, NoteEventKind, PPQ,
+    PreparedSequence, SequenceData, SequenceNoteIndex, TempoMap, clamp_bpm, next_loop_segment,
 };
 
 use crate::synth::NoteSource;
@@ -46,6 +46,13 @@ pub trait NoteSink {
 
     fn note_off(&mut self, track_id: u64, pitch: u8, source: NoteSource, note_id: Option<u64>);
 
+    /// Sequencer/live controller change (sustain, mod wheel, expression, …).
+    /// Default: ignored (sinks without controller support stay silent).
+    fn control_change(&mut self, _track_id: u64, _cc: u8, _value: u8, _source: NoteSource) {}
+
+    /// Sequencer/live pitch bend (`-8192..=8191`). Default: ignored.
+    fn pitch_bend(&mut self, _track_id: u64, _bend: i16, _source: NoteSource) {}
+
     fn release_source(&mut self, source: NoteSource);
 
     fn release_sequencer_voices_except(&mut self, keep: impl FnMut(u64, u64, u8) -> bool);
@@ -72,6 +79,7 @@ pub struct Sequencer {
     loop_region: LoopRegion,
     playhead_sample: u64,
     next_event_idx: usize,
+    next_control_idx: usize,
     applied_seek_generation: u64,
 }
 
@@ -100,6 +108,7 @@ impl Sequencer {
             },
             playhead_sample: 0,
             next_event_idx: 0,
+            next_control_idx: 0,
             applied_seek_generation: 0,
         }
     }
@@ -165,6 +174,9 @@ impl Sequencer {
                 self.playhead_sample = self.playhead_sample.max(previous.saturating_add(1));
             }
             if let Some(next) = self.sequence.events.get(self.next_event_idx) {
+                self.playhead_sample = self.playhead_sample.min(self.tick_to_sample(next.tick));
+            }
+            if let Some(next) = self.sequence.control_events.get(self.next_control_idx) {
                 self.playhead_sample = self.playhead_sample.min(self.tick_to_sample(next.tick));
             }
         }
@@ -261,6 +273,9 @@ impl Sequencer {
         let next_idx = new_sequence
             .events
             .partition_point(|ev| self.tick_to_sample(ev.tick) < playhead_sample);
+        let next_control_idx = new_sequence
+            .control_events
+            .partition_point(|ev| self.tick_to_sample(ev.tick) < playhead_sample);
 
         sink.release_sequencer_voices_except(|track_id, note_id, pitch| {
             new_sequence.events[next_idx..]
@@ -272,6 +287,7 @@ impl Sequencer {
         let old = std::mem::replace(&mut self.sequence, new_sequence);
         self.notes_indexed = false;
         self.next_event_idx = next_idx;
+        self.next_control_idx = next_control_idx;
         old
     }
 
@@ -287,6 +303,10 @@ impl Sequencer {
             .sequence
             .events
             .partition_point(|ev| position(ev.tick) < playhead_sample);
+        let next_control_idx = new_sequence
+            .sequence
+            .control_events
+            .partition_point(|ev| position(ev.tick) < playhead_sample);
         sink.release_sequencer_voices_except(|track_id, note_id, pitch| {
             new_sequence
                 .notes
@@ -299,6 +319,7 @@ impl Sequencer {
         });
 
         self.next_event_idx = next_idx;
+        self.next_control_idx = next_control_idx;
         self.notes_indexed = true;
         PreparedSequence {
             sequence: std::mem::replace(&mut self.sequence, new_sequence.sequence),
@@ -436,10 +457,24 @@ impl Sequencer {
             let mut rendered = 0_usize;
 
             while rendered < seg_frames {
-                let Some(ev) = self.sequence.events.get(self.next_event_idx).copied() else {
-                    break;
+                // Merge-step notes and controller events by sample position.
+                // Controller wins a tie so sustain-down / bend lands before the
+                // note-on it shapes on the same tick.
+                let note_ev = self.sequence.events.get(self.next_event_idx).copied();
+                let ctrl_ev = self
+                    .sequence
+                    .control_events
+                    .get(self.next_control_idx)
+                    .copied();
+                let note_sample = note_ev.map(|ev| self.tick_to_sample(ev.tick));
+                let ctrl_sample = ctrl_ev.map(|ev| self.tick_to_sample(ev.tick));
+                let (ev_sample, is_control) = match (ctrl_sample, note_sample) {
+                    (Some(c), Some(n)) if c <= n => (c, true),
+                    (Some(c), None) => (c, true),
+                    (None, Some(n)) => (n, false),
+                    (Some(_), Some(n)) => (n, false),
+                    (None, None) => break,
                 };
-                let ev_sample = self.tick_to_sample(ev.tick);
                 if ev_sample >= seg_end_sample {
                     break;
                 }
@@ -457,6 +492,13 @@ impl Sequencer {
                     cursor = ev_sample;
                 }
 
+                if is_control {
+                    let ctrl = ctrl_ev.expect("control sample implies a control event");
+                    fire_control_event(ctrl, sink);
+                    self.next_control_idx += 1;
+                    continue;
+                }
+                let ev = note_ev.expect("note sample implies a note event");
                 match ev.kind {
                     NoteEventKind::NoteOn => {
                         sink.note_on(
@@ -491,6 +533,18 @@ impl Sequencer {
             }
 
             if step.hit_loop_end {
+                while let Some(ctrl) = self
+                    .sequence
+                    .control_events
+                    .get(self.next_control_idx)
+                    .copied()
+                {
+                    if self.tick_to_sample(ctrl.tick) > loop_end_sample {
+                        break;
+                    }
+                    fire_control_event(ctrl, sink);
+                    self.next_control_idx += 1;
+                }
                 while let Some(ev) = self.sequence.events.get(self.next_event_idx).copied() {
                     let ev_sample = self.tick_to_sample(ev.tick);
                     if ev_sample > loop_end_sample {
@@ -542,6 +596,10 @@ impl Sequencer {
             .sequence
             .events
             .partition_point(|ev| self.tick_to_sample(ev.tick) < target_sample);
+        self.next_control_idx = self
+            .sequence
+            .control_events
+            .partition_point(|ev| self.tick_to_sample(ev.tick) < target_sample);
     }
 
     pub(crate) fn restore_track_notes(&self, track_id: u64, sink: &mut impl NoteSink) {
@@ -589,6 +647,46 @@ impl Sequencer {
                 }
             }
         }
+
+        // Chase the latest controller value per (track, kind) strictly before
+        // the target, so a mid-clip start inherits pedal down / bent pitch.
+        // Events are tick-sorted, so "latest" is the last one before target
+        // with no later same-key event before target.
+        let controls = &self.sequence.control_events;
+        let before = controls.partition_point(|ev| position(ev.tick) < target_sample);
+        for idx in 0..before {
+            let ev = controls[idx];
+            if track.is_some_and(|track| ev.track_id != track) {
+                continue;
+            }
+            let is_latest = controls[idx + 1..before]
+                .iter()
+                .all(|o| o.track_id != ev.track_id || o.kind != ev.kind);
+            if is_latest {
+                fire_control_event(ev, sink);
+            }
+        }
+    }
+}
+
+/// Fires one sequencer controller event into `sink` (allocation-free).
+fn fire_control_event(ev: ControlEvent, sink: &mut impl NoteSink) {
+    match ev.kind {
+        MidiControlKind::ControlChange(cc) => {
+            sink.control_change(
+                ev.track_id,
+                cc,
+                ev.value.clamp(0, 127) as u8,
+                NoteSource::Sequencer,
+            );
+        }
+        MidiControlKind::PitchBend => {
+            sink.pitch_bend(
+                ev.track_id,
+                ev.value.clamp(-8192, 8191),
+                NoteSource::Sequencer,
+            );
+        }
     }
 }
 
@@ -632,6 +730,18 @@ mod tests {
             }
         }
 
+        fn control_change(&mut self, track_id: u64, cc: u8, value: u8, source: NoteSource) {
+            if track_id == self.track_id {
+                self.synth.control_change(cc, value, source);
+            }
+        }
+
+        fn pitch_bend(&mut self, track_id: u64, bend: i16, source: NoteSource) {
+            if track_id == self.track_id {
+                self.synth.pitch_bend(bend, source);
+            }
+        }
+
         fn release_source(&mut self, source: NoteSource) {
             self.synth.release_source(source);
         }
@@ -657,6 +767,7 @@ mod tests {
     struct RecordingSink {
         rendered: usize,
         notes: Vec<(usize, NoteEventKind)>,
+        controls: Vec<(usize, MidiControlKind, i16)>,
         chunks: Vec<(u64, usize, f64)>,
     }
 
@@ -667,6 +778,19 @@ mod tests {
 
         fn note_off(&mut self, _: u64, _: u8, _: NoteSource, _: Option<u64>) {
             self.notes.push((self.rendered, NoteEventKind::NoteOff));
+        }
+
+        fn control_change(&mut self, _: u64, cc: u8, value: u8, _: NoteSource) {
+            self.controls.push((
+                self.rendered,
+                MidiControlKind::ControlChange(cc),
+                i16::from(value),
+            ));
+        }
+
+        fn pitch_bend(&mut self, _: u64, bend: i16, _: NoteSource) {
+            self.controls
+                .push((self.rendered, MidiControlKind::PitchBend, bend));
         }
 
         fn release_source(&mut self, _: NoteSource) {}
@@ -1274,5 +1398,109 @@ mod tests {
         let mut next_r = vec![0.0_f32; 12_000];
         sequencer.process_block(&mut sink, &mut next_l, &mut next_r, 12_000);
         assert_eq!(sink.synth.active_voice_count(), 2);
+    }
+
+    fn expressive_sequence() -> SequenceData {
+        let note = |tick, kind| NoteEvent {
+            tick,
+            kind,
+            track_id: 1,
+            note_id: 1,
+            pitch: 60,
+            velocity: 100,
+        };
+        SequenceData {
+            events: vec![
+                note(240, NoteEventKind::NoteOn),
+                note(480, NoteEventKind::NoteOff),
+            ],
+            control_events: vec![
+                ControlEvent {
+                    tick: 0,
+                    track_id: 1,
+                    kind: MidiControlKind::ControlChange(64),
+                    value: 127,
+                },
+                ControlEvent {
+                    tick: 120,
+                    track_id: 1,
+                    kind: MidiControlKind::ControlChange(1),
+                    value: 90,
+                },
+                ControlEvent {
+                    tick: 240,
+                    track_id: 1,
+                    kind: MidiControlKind::PitchBend,
+                    value: 4096,
+                },
+                ControlEvent {
+                    tick: 480,
+                    track_id: 1,
+                    kind: MidiControlKind::ControlChange(64),
+                    value: 0,
+                },
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn sequencer_merges_controls_sample_accurately_with_notes() {
+        // 120 BPM at 48 kHz = 25 samples/tick.
+        let loop_region = LoopRegion {
+            enabled: false,
+            start_tick: 0,
+            end_tick: 960,
+        };
+        let mut sequencer = Sequencer::new(48_000, expressive_sequence(), loop_region);
+        let mut sink = RecordingSink::default();
+        sequencer.set_playing(true, &mut sink);
+        let mut left = vec![0.0_f32; 13_000];
+        let mut right = vec![0.0_f32; 13_000];
+        sequencer.process_block(&mut sink, &mut left, &mut right, 13_000);
+        assert_eq!(
+            sink.controls,
+            vec![
+                (0, MidiControlKind::ControlChange(64), 127),
+                (3_000, MidiControlKind::ControlChange(1), 90),
+                // Bend at tick 240 fires before the note-on on the same tick.
+                (6_000, MidiControlKind::PitchBend, 4096),
+                (12_000, MidiControlKind::ControlChange(64), 0),
+            ]
+        );
+        assert_eq!(
+            sink.notes,
+            vec![
+                (6_000, NoteEventKind::NoteOn),
+                (12_000, NoteEventKind::NoteOff),
+            ]
+        );
+    }
+
+    #[test]
+    fn sequencer_chases_latest_controls_on_seek() {
+        let loop_region = LoopRegion {
+            enabled: false,
+            start_tick: 0,
+            end_tick: 1_920,
+        };
+        let mut sequencer = Sequencer::new(48_000, expressive_sequence(), loop_region);
+        let mut sink = RecordingSink::default();
+        sequencer.set_playing(true, &mut sink);
+        sink.controls.clear();
+        // Seek to tick 960 (sample 24_000): latest bend/mod/sustain before it chase in.
+        sequencer.seek_tick(960, 1, &mut sink);
+        sink.controls.clear();
+        let mut left = vec![0.0_f32; 512];
+        let mut right = vec![0.0_f32; 512];
+        sequencer.process_block(&mut sink, &mut left, &mut right, 512);
+        assert_eq!(
+            sink.controls,
+            vec![
+                (0, MidiControlKind::ControlChange(1), 90),
+                (0, MidiControlKind::PitchBend, 4096),
+                (0, MidiControlKind::ControlChange(64), 0),
+            ]
+        );
     }
 }

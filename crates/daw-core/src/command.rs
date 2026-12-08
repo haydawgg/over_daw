@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::intervals::Intervals;
 use crate::model::{
     AdsrParams, AutomationPoint, FilterParams, MAX_TRACKS, MasterDelayParams, MasterReverbParams,
-    SynthPatch, Waveform,
+    MidiControlKind, SynthPatch, Waveform,
 };
 use crate::time::{DEFAULT_BPM, TimeSignature};
 
@@ -55,10 +55,24 @@ pub struct NoteEvent {
     pub velocity: u8,
 }
 
+/// One sequencer controller event (sustain / mod / expression / pitch bend) in a
+/// [`SequenceData`] snapshot, sorted by `(tick, track_id, kind)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlEvent {
+    pub tick: u64,
+    pub track_id: u64,
+    pub kind: MidiControlKind,
+    /// `0..=127` for CC, `-8192..=8191` for PitchBend.
+    pub value: i16,
+}
+
 /// Immutable sequence snapshot allocated on the UI thread and swapped into the engine.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SequenceData {
     pub events: Vec<NoteEvent>,
+    /// Expressive controller events merged by the sequencer at exact sample offsets.
+    #[serde(default)]
+    pub control_events: Vec<ControlEvent>,
     /// Volume / pan automation for tracks whose lanes are in Read.
     #[serde(default)]
     pub automation: Vec<TrackAutomation>,

@@ -5,7 +5,8 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use daw_core::{
-    Command, LiveMidiEvent, MidiNote, Project, TelemetrySnapshot, TempoMap, monotonic_ns,
+    Command, LiveMidiEvent, MidiControlKind, MidiControlPoint, MidiNote, Project,
+    TelemetrySnapshot, TempoMap, monotonic_ns,
 };
 use daw_engine::{TimedMidiEvent, clap_host::ClapTrackCommand};
 use eframe::egui;
@@ -26,6 +27,7 @@ enum RecordPhase {
         start_tick: u64,
         active_notes: HashMap<u8, (u64, u8)>,
         notes: Vec<MidiNote>,
+        control_events: Vec<MidiControlPoint>,
     },
 }
 
@@ -268,6 +270,7 @@ impl DawApp {
                 start_tick,
                 active_notes,
                 notes,
+                control_events: _,
             } = &mut session.phase
         {
             let rel = now_tick.saturating_sub(*start_tick);
@@ -290,6 +293,7 @@ impl DawApp {
                 start_tick,
                 active_notes,
                 notes,
+                control_events: _,
             } = &mut session.phase
             && let Some((note_start, velocity)) = active_notes.remove(&pitch)
         {
@@ -300,6 +304,29 @@ impl DawApp {
                 velocity: velocity.clamp(1, 127),
                 start_tick: note_start,
                 duration_ticks: rel.saturating_sub(note_start).max(60),
+            });
+        }
+    }
+
+    /// Timestamps a live CC/bend exactly like notes so recorded expression
+    /// lands on the same tick grid. Channel-mode CCs (120+) are not persisted.
+    pub(super) fn record_control(&mut self, kind: MidiControlKind, value: i16, at_ns: u64) {
+        if !kind.is_persistable() {
+            return;
+        }
+        let now_tick = self.tick_at_ns(at_ns);
+        if let Some(session) = &mut self.recording.session
+            && let RecordPhase::Recording {
+                start_tick,
+                control_events,
+                ..
+            } = &mut session.phase
+        {
+            control_events.push(MidiControlPoint {
+                id: 0,
+                tick: now_tick.saturating_sub(*start_tick),
+                kind,
+                value: kind.clamp_value(value),
             });
         }
     }
@@ -405,6 +432,7 @@ impl DawApp {
                     start_tick,
                     active_notes: HashMap::new(),
                     notes: Vec::new(),
+                    control_events: Vec::new(),
                 },
             });
             self.set_status(format!("Recording {source}…"), false, ui_time);
@@ -430,6 +458,7 @@ impl DawApp {
             start_tick,
             active_notes,
             mut notes,
+            mut control_events,
         } = phase
         else {
             self.send_command(Command::CancelCountIn);
@@ -455,7 +484,7 @@ impl DawApp {
                 duration_ticks: rel_end.saturating_sub(note_start).max(60),
             });
         }
-        if notes.is_empty() {
+        if notes.is_empty() && control_events.is_empty() {
             self.set_status("Recording stopped (no MIDI notes captured)", false, ui_time);
             return false;
         }
@@ -468,6 +497,10 @@ impl DawApp {
         for note in &mut notes {
             note.start_tick = note.start_tick.saturating_add(offset);
             max_note_end = max_note_end.max(note.end_tick());
+        }
+        for point in &mut control_events {
+            point.tick = point.tick.saturating_add(offset);
+            max_note_end = max_note_end.max(point.tick.saturating_add(1));
         }
         let bars = max_note_end.div_ceil(bar_ticks).max(1);
         let clip_len = bars * bar_ticks;
@@ -484,6 +517,15 @@ impl DawApp {
                     note.velocity,
                     note.start_tick,
                     note.duration_ticks,
+                );
+            }
+            for point in control_events {
+                let _ = self.project.add_control_point(
+                    track_id,
+                    clip_id,
+                    point.kind,
+                    point.tick,
+                    point.value,
                 );
             }
             self.selected_track_id = Some(track_id);
@@ -935,6 +977,7 @@ impl DawApp {
                 start_tick,
                 active_notes: HashMap::new(),
                 notes: Vec::new(),
+                control_events: Vec::new(),
             };
             let source = if session.audio.is_some() {
                 "audio"
@@ -954,7 +997,16 @@ impl DawApp {
                     LiveMidiEvent::NoteOff { pitch } => {
                         self.record_note_off(pitch, at_ns);
                     }
-                    LiveMidiEvent::ControlChange { .. } | LiveMidiEvent::PitchBend(_) => {}
+                    LiveMidiEvent::ControlChange { cc, value } => {
+                        self.record_control(
+                            MidiControlKind::ControlChange(cc),
+                            i16::from(value),
+                            at_ns,
+                        );
+                    }
+                    LiveMidiEvent::PitchBend(bend) => {
+                        self.record_control(MidiControlKind::PitchBend, bend, at_ns);
+                    }
                     LiveMidiEvent::AllNotesOff => {
                         let now_tick = self.tick_at_ns(at_ns);
                         if let Some(session) = &mut self.recording.session
@@ -962,6 +1014,7 @@ impl DawApp {
                                 start_tick,
                                 active_notes,
                                 notes,
+                                control_events: _,
                             } = &mut session.phase
                         {
                             let rel = now_tick.saturating_sub(*start_tick);
@@ -1152,6 +1205,7 @@ mod tests {
                 start_tick: 0,
                 active_notes: HashMap::new(),
                 notes: Vec::new(),
+                control_events: Vec::new(),
             },
             audio: Some(AudioTake {
                 samples: vec![0.25; 48_000 * 2],

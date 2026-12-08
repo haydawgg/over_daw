@@ -553,6 +553,20 @@ impl NoteSink for TrackMixer {
         self.clap_rack.queue_note_off(track_id, 0, pitch, note_id);
     }
 
+    fn control_change(&mut self, track_id: u64, cc: u8, value: u8, source: NoteSource) {
+        if let Some(slot) = self.find_slot_mut(track_id) {
+            slot.synth.control_change(cc, value, source);
+        }
+        self.clap_rack.queue_control_change(track_id, cc, value);
+    }
+
+    fn pitch_bend(&mut self, track_id: u64, bend: i16, source: NoteSource) {
+        if let Some(slot) = self.find_slot_mut(track_id) {
+            slot.synth.pitch_bend(bend, source);
+        }
+        self.clap_rack.queue_pitch_bend(track_id, bend);
+    }
+
     fn release_source(&mut self, source: NoteSource) {
         for slot in &mut self.channels {
             if slot.in_use {
@@ -1195,30 +1209,41 @@ impl AudioEngine {
                     self.mixer.note_off(target, pitch, NoteSource::Live, None);
                 }
                 LiveMidiEvent::ControlChange { cc, value } => {
-                    if cc == 64 {
-                        for slot in &mut self.mixer.channels {
-                            if slot.in_use && (slot.track_id == armed_id || value < 64) {
-                                slot.synth.set_damper(value >= 64);
+                    if cc == 64 && value < 64 {
+                        // Pedal up clears every track's live damper (a held
+                        // pedal may have been heard on the armed track only,
+                        // but sustained live voices elsewhere must release).
+                        for i in 0..self.mixer.channels.len() {
+                            if self.mixer.channels[i].in_use {
+                                let tid = self.mixer.channels[i].track_id;
+                                self.mixer.control_change(
+                                    tid,
+                                    64,
+                                    0,
+                                    crate::synth::NoteSource::Live,
+                                );
                             }
                         }
+                    } else if armed_id != 0 {
+                        self.mixer.control_change(
+                            armed_id,
+                            cc,
+                            value,
+                            crate::synth::NoteSource::Live,
+                        );
                     }
-                    self.mixer
-                        .clap_rack
-                        .queue_live_midi(armed_id, [0xB0, cc, value]);
                 }
                 LiveMidiEvent::PitchBend(bend) => {
-                    if let Some(slot) = self.mixer.find_slot_mut(armed_id) {
-                        slot.synth.set_live_bend(bend);
+                    if armed_id != 0 {
+                        self.mixer
+                            .pitch_bend(armed_id, bend, crate::synth::NoteSource::Live);
                     }
-                    let raw = (i32::from(bend) + 8192).clamp(0, 16383) as u16;
-                    self.mixer
-                        .clap_rack
-                        .queue_live_midi(armed_id, [0xE0, (raw & 127) as u8, (raw >> 7) as u8]);
                 }
                 LiveMidiEvent::AllNotesOff => {
                     for slot in &mut self.mixer.channels {
                         if slot.in_use {
                             slot.synth.set_damper(false);
+                            slot.synth.set_sequencer_damper(false);
                         }
                     }
                     for (pitch, track) in self.midi_held_track.iter_mut().enumerate() {
@@ -3233,6 +3258,69 @@ mod tests {
         );
         drop(engine);
         drop(loaded);
+    }
+
+    #[test]
+    fn sequenced_sustain_and_bend_shape_audio_without_allocating() {
+        use daw_core::MidiControlKind;
+
+        fn render(bend: i16) -> Vec<f32> {
+            let mut project = Project::demo_4bar();
+            let track = project.tracks[0].id;
+            let clip_id = project.tracks[0].clips[0].id;
+            project.tracks[0].clips[0].notes.clear();
+            project.tracks[0].clips[0].trimmed_notes.clear();
+            project.add_note(track, clip_id, 60, 127, 0, 480).unwrap();
+            project
+                .add_control_point(track, clip_id, MidiControlKind::ControlChange(64), 0, 127)
+                .unwrap();
+            project
+                .add_control_point(track, clip_id, MidiControlKind::PitchBend, 0, bend)
+                .unwrap();
+            project
+                .add_control_point(track, clip_id, MidiControlKind::ControlChange(64), 1_440, 0)
+                .unwrap();
+            let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+            channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+            let mut output = vec![0.0_f32; 48_000 * 2];
+            assert_no_alloc(|| {
+                for block in output.chunks_mut(512) {
+                    engine.render_interleaved_f32(block, 2);
+                }
+            });
+            drop(engine);
+            output
+        }
+
+        let peak_in = |output: &[f32], start_frame: usize, end_frame: usize| {
+            output[start_frame * 2..end_frame * 2]
+                .iter()
+                .fold(0.0_f32, |peak, s| peak.max(s.abs()))
+        };
+
+        let straight = render(0);
+        // Note-off lands at tick 480 (frame 12_000) while the pedal is down:
+        // the voice must still be sounding well past it.
+        let sustained = peak_in(&straight, 20_000, 30_000);
+        assert!(sustained > 0.05, "sustained voice silent: {sustained}");
+        // Pedal up at tick 1440 (frame 36_000) + 0.18 s release: by frame
+        // 44_000 the tail has decayed away.
+        let tail = peak_in(&straight, 44_000, 48_000);
+        assert!(
+            tail < sustained * 0.25,
+            "voice still ringing after pedal up: tail {tail} vs sustained {sustained}"
+        );
+
+        // A sequenced full bend retunes the voice: audio diverges from straight.
+        let bent = render(8191);
+        let max_diff = straight
+            .iter()
+            .zip(&bent)
+            .fold(0.0_f32, |peak, (a, b)| peak.max((a - b).abs()));
+        assert!(
+            max_diff > 0.02,
+            "pitch bend had no audible effect: {max_diff}"
+        );
     }
 
     #[test]
