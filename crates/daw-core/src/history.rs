@@ -184,6 +184,8 @@ pub fn describe_change(before: &Project, after: &Project) -> String {
         Some("Master Reverb")
     } else if before.master_effects != after.master_effects {
         Some("Master Plug-in")
+    } else if before.master_mono != after.master_mono {
+        Some("Master Mono")
     } else {
         None
     };
@@ -288,6 +290,11 @@ fn describe_track_change(b: &Track, a: &Track) -> String {
         format!("Synth: {name}")
     } else if b.filter != a.filter {
         format!("Filter: {name}")
+    } else if b.input_trim_db != a.input_trim_db
+        || b.phase_invert != a.phase_invert
+        || b.stereo_width != a.stereo_width
+    {
+        format!("Utility: {name}")
     } else if b.clap_instrument != a.clap_instrument || b.clap_effects != a.clap_effects {
         format!("Plug-in: {name}")
     } else if b.color != a.color {

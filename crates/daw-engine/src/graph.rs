@@ -22,12 +22,21 @@ use crate::metronome::Metronome;
 use crate::sequencer::{AudioRenderContext, NoteSink, Sequencer};
 use crate::synth::{NoteSource, Synth};
 
+/// Linear gain for a sanitized trim in dB (`-24..=24`; non-finite → unity).
+fn db_to_gain_sanitized(trim_db: f32) -> f32 {
+    if trim_db.is_finite() {
+        10f32.powf(trim_db.clamp(-24.0, 24.0) / 20.0)
+    } else {
+        1.0
+    }
+}
+
 /// Maximum frames processed per internal DSP sub-block (pre-allocated scratch size).
 pub const MAX_BLOCK_FRAMES: usize = 8192;
 /// Render chunk while automation is active (about 5 ms at 48 kHz).
 const AUTOMATION_BLOCK_FRAMES: usize = 256;
 
-const RING_CAPACITY: usize = 512;
+const RING_CAPACITY: usize = 2048;
 const GARBAGE_OVERFLOW_SLOTS: usize = 16;
 
 /// UI-side endpoints returned when constructing [`AudioEngine`].
@@ -46,7 +55,13 @@ pub struct EngineChannels {
 /// Longest plug-in chain (instrument plus inserts, or a return's inserts) the mixer
 /// compensates for. Each plug-in may report up to [`MAX_PLUGIN_LATENCY`]; longer chains are
 /// clamped so the preallocated delay lines can never overrun.
-pub(crate) const MAX_CHAIN_LATENCY: usize = MAX_PLUGIN_LATENCY * 2;
+///
+/// Memory budget: capped at 32_768 frames (~680 ms at 48 kHz) so the five
+/// per-channel compensation delay lines cost 64 tracks × 5 × 32_768 × 8 B
+/// ≈ 84 MB worst-case pre-allocation at engine creation (UI thread) — less
+/// than the previous 16-track × 131k configuration (~75 MB), and far below
+/// the ~300 MB a naive 64-track × 131k raise would have cost.
+pub(crate) const MAX_CHAIN_LATENCY: usize = 32_768;
 
 struct TrackChannel {
     in_use: bool,
@@ -68,6 +83,14 @@ struct TrackChannel {
     send_post_r: Vec<f32>,
     volume: f32,
     pan: f32,
+    /// Pre-fader utility targets: trim gain (linear), phase factor (±1),
+    /// stereo width. The `*_current` twins are smoothed per sample.
+    util_trim_target: f32,
+    util_trim_current: f32,
+    util_phase_target: f32,
+    util_phase_current: f32,
+    util_width_target: f32,
+    util_width_current: f32,
     /// Automation overrides for `volume` / `pan` (set per render chunk).
     auto_volume: Option<f32>,
     auto_pan: Option<f32>,
@@ -127,6 +150,12 @@ impl TrackChannel {
             send_post_r: vec![0.0; MAX_BLOCK_FRAMES],
             volume: 0.8,
             pan: 0.0,
+            util_trim_target: 1.0,
+            util_trim_current: 1.0,
+            util_phase_target: 1.0,
+            util_phase_current: 1.0,
+            util_width_target: 1.0,
+            util_width_current: 1.0,
             auto_volume: None,
             auto_pan: None,
             muted: false,
@@ -381,6 +410,18 @@ impl TrackMixer {
                 .channels
                 .iter()
                 .any(|c| c.in_use && c.is_group && c.solo && c.track_id == slot.output_bus)
+    }
+
+    fn set_utility(&mut self, track_id: u64, trim_db: f32, phase_invert: bool, stereo_width: f32) {
+        if let Some(slot) = self.find_slot_mut(track_id) {
+            slot.util_trim_target = db_to_gain_sanitized(trim_db);
+            slot.util_phase_target = if phase_invert { -1.0 } else { 1.0 };
+            slot.util_width_target = if stereo_width.is_finite() {
+                stereo_width.clamp(0.0, 2.0)
+            } else {
+                1.0
+            };
+        }
     }
 
     fn set_routing(
@@ -1025,6 +1066,37 @@ impl NoteSink for TrackMixer {
                 // past that point and are not delayed).
                 let align_sends = pass == 0 && group_latency > 0 && has_sends;
                 {
+                    // Pre-fader utility (trim → phase → M/S width), smoothed
+                    // per sample; runs before sends tap and the fader gain.
+                    let slot = &mut self.channels[slot_index];
+                    if slot.util_trim_current != slot.util_trim_target
+                        || slot.util_phase_current != slot.util_phase_target
+                        || slot.util_width_current != slot.util_width_target
+                        || slot.util_trim_current != 1.0
+                        || slot.util_phase_current != 1.0
+                        || slot.util_width_current != 1.0
+                    {
+                        for i in 0..frames {
+                            slot.util_trim_current +=
+                                (slot.util_trim_target - slot.util_trim_current) * coeff;
+                            slot.util_phase_current +=
+                                (slot.util_phase_target - slot.util_phase_current) * coeff;
+                            slot.util_width_current +=
+                                (slot.util_width_target - slot.util_width_current) * coeff;
+                            let l = self.scratch_l[i]
+                                * slot.util_trim_current
+                                * slot.util_phase_current;
+                            let r = self.scratch_r[i]
+                                * slot.util_trim_current
+                                * slot.util_phase_current;
+                            let mid = 0.5 * (l + r);
+                            let side = 0.5 * (l - r) * slot.util_width_current;
+                            self.scratch_l[i] = mid + side;
+                            self.scratch_r[i] = mid - side;
+                        }
+                    }
+                }
+                {
                     let slot = &mut self.channels[slot_index];
                     if align_sends {
                         // Transiently park the pre-fader signal in out_*.
@@ -1157,6 +1229,9 @@ pub struct AudioEngine {
     sample_position: u64,
     current_master_gain: f32,
     target_master_gain: f32,
+    /// Master mono compatibility check (target + smoothed amount `0.0..=1.0`).
+    master_mono: bool,
+    master_mono_current: f32,
     output_soft_clip: bool,
     gain_smooth_coeff: f32,
     scratch_left: Vec<f32>,
@@ -1252,6 +1327,22 @@ impl AudioEngine {
             });
             let (kind, output_bus, sends) = track.routing();
             engine.mixer.set_routing(track.id, kind, output_bus, sends);
+            engine.mixer.set_utility(
+                track.id,
+                track.input_trim_db,
+                track.phase_invert,
+                track.stereo_width,
+            );
+        }
+        engine.master_mono = project.master_mono;
+        engine.master_mono_current = if project.master_mono { 1.0 } else { 0.0 };
+        // Snap utility currents to targets so a fresh project starts exact.
+        for track in &project.tracks {
+            if let Some(slot) = engine.mixer.find_slot_mut(track.id) {
+                slot.util_trim_current = slot.util_trim_target;
+                slot.util_phase_current = slot.util_phase_target;
+                slot.util_width_current = slot.util_width_target;
+            }
         }
         // Start on the automated values so the first block doesn't fade from the faders.
         let sequencer = &engine.sequencer;
@@ -1295,6 +1386,8 @@ impl AudioEngine {
             sample_position: 0,
             current_master_gain: 0.8,
             target_master_gain: 0.8,
+            master_mono: false,
+            master_mono_current: 0.0,
             output_soft_clip: true,
             gain_smooth_coeff: compute_gain_smooth_coeff(sample_rate),
             scratch_left: vec![0.0; MAX_BLOCK_FRAMES],
@@ -1486,6 +1579,17 @@ impl AudioEngine {
 
                 let l = self.scratch_left[i] * self.current_master_gain;
                 let r = self.scratch_right[i] * self.current_master_gain;
+                // Master mono check, smoothed in/out, before soft-clipping.
+                let mono_target = if self.master_mono { 1.0 } else { 0.0 };
+                self.master_mono_current +=
+                    (mono_target - self.master_mono_current) * self.gain_smooth_coeff;
+                let (l, r) = if self.master_mono_current > 0.0 {
+                    let m = 0.5 * (l + r);
+                    let a = self.master_mono_current;
+                    (l + (m - l) * a, r + (m - r) * a)
+                } else {
+                    (l, r)
+                };
 
                 peak_left = peak_left.max(l.abs());
                 peak_right = peak_right.max(r.abs());
@@ -1842,6 +1946,18 @@ impl AudioEngine {
                     if let Some(slot) = self.mixer.find_slot_mut(track_id) {
                         slot.filter.set_params(filter);
                     }
+                }
+                Command::SetTrackUtility {
+                    track_id,
+                    trim_db,
+                    phase_invert,
+                    stereo_width,
+                } => {
+                    self.mixer
+                        .set_utility(track_id, trim_db, phase_invert, stereo_width);
+                }
+                Command::SetMasterMono(mono) => {
+                    self.master_mono = mono;
                 }
                 Command::SwapSequence(new_seq) => {
                     let old = self.sequencer.swap_sequence(new_seq, &mut self.mixer);
@@ -4015,6 +4131,66 @@ mod tests {
     }
 
     #[test]
+    fn phase_invert_cancels_identical_track_and_width_zero_is_mono() {
+        // Two identical tracks, one phase-inverted: the sum cancels exactly.
+        let build = |invert: bool, width: f32| {
+            let mut project = Project::demo_4bar();
+            let a = project.tracks[0].id;
+            project.tracks[0].clips[0].notes.clear();
+            project
+                .add_note(a, project.tracks[0].clips[0].id, 60, 127, 0, 7_680)
+                .unwrap();
+            let b = project.add_track("B").unwrap();
+            let bclip = project.add_clip(b, "B", 0, 7_680).unwrap();
+            project.add_note(b, bclip, 60, 127, 0, 7_680).unwrap();
+            let vol = project.tracks[0].volume;
+            let patch = project.tracks[0].patch;
+            project.track_mut(a).unwrap().pan = 0.0;
+            project.track_mut(b).unwrap().pan = 0.0;
+            project.track_mut(a).unwrap().volume = vol;
+            let bt = project.track_mut(b).unwrap();
+            bt.volume = vol;
+            bt.patch = patch;
+            project.track_mut(b).unwrap().phase_invert = invert;
+            project.track_mut(a).unwrap().stereo_width = width;
+            project.track_mut(b).unwrap().stereo_width = width;
+            project
+        };
+        let out = render_project_no_alloc(&build(true, 1.0), 12_000);
+        assert!(
+            peak_range(&out, 1_000, 12_000) < 1e-5,
+            "phase-inverted twin did not cancel: {}",
+            peak_range(&out, 1_000, 12_000)
+        );
+        // Width 0 collapses every frame to mono (L == R).
+        let out = render_project_no_alloc(&build(false, 0.0), 12_000);
+        let mut max_diff = 0.0_f32;
+        for frame in out.as_chunks::<2>().0 {
+            max_diff = max_diff.max((frame[0] - frame[1]).abs());
+        }
+        assert!(max_diff < 1e-6, "width 0 not mono: {max_diff}");
+    }
+
+    #[test]
+    fn master_mono_outputs_identical_channels() {
+        let mut project = Project::demo_4bar();
+        project.master_mono = true;
+        let track = project.tracks[0].id;
+        project.tracks[0].clips[0].notes.clear();
+        project
+            .add_note(track, project.tracks[0].clips[0].id, 60, 127, 0, 7_680)
+            .unwrap();
+        let out = render_project_no_alloc(&project, 12_000);
+        for frame in out.as_chunks::<2>().0 {
+            assert!(
+                (frame[0] - frame[1]).abs() < 1e-6,
+                "master mono L != R: {:?}",
+                frame
+            );
+        }
+    }
+
+    #[test]
     fn pre_fader_send_stays_audible_at_zero_fader_while_post_fader_silences() {
         use crate::clap_host::LoadedClapPlugin;
 
@@ -4197,7 +4373,7 @@ mod tests {
         for block in output.chunks_mut(256) {
             engine.render_interleaved_f32(block, 2);
         }
-        // 4 x 60 000 frames is past what the delay lines hold; it is clamped, not overrun.
+        // 8 x 10 000 frames is past what the delay lines hold; it is clamped, not overrun.
         assert_eq!(engine.output_latency_frames(), MAX_CHAIN_LATENCY);
         assert!(channels.telemetry.read_and_reset_peaks().latency_capped);
         drop(engine);

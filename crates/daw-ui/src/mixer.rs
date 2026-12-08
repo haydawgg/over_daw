@@ -721,6 +721,63 @@ impl MixerView {
                                                         filter_changed = true;
                                                         out.discrete_edited = true;
                                                     }
+                                                    // Compact pre-fader utility: phase + trim.
+                                                    {
+                                                        let mut utility_changed = false;
+                                                        ui.horizontal(|ui| {
+                                                            if ui
+                                                                .add(
+                                                                    Button::new("Ø")
+                                                                        .small()
+                                                                        .toggled(
+                                                                            track.phase_invert,
+                                                                            role::MONITOR,
+                                                                            OnStyle::Tint,
+                                                                        )
+                                                                        .tooltip("Invert polarity (pre-fader)"),
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                track.phase_invert = !track.phase_invert;
+                                                                utility_changed = true;
+                                                                out.discrete_edited = true;
+                                                            }
+                                                            let mut trim = track.input_trim_db;
+                                                            ui.spacing_mut().slider_width = 52.0;
+                                                            let resp = ui
+                                                                .add(
+                                                                    egui::Slider::new(
+                                                                        &mut trim,
+                                                                        -24.0..=24.0,
+                                                                    )
+                                                                    .text("")
+                                                                    .show_value(false),
+                                                                )
+                                                                .on_hover_text(format!(
+                                                                    "Input trim: {:.1} dB",
+                                                                    track.input_trim_db
+                                                                ));
+                                                            if resp.changed() {
+                                                                track.input_trim_db = trim;
+                                                                utility_changed = true;
+                                                            }
+                                                            track_continuous_undo(
+                                                                &resp,
+                                                                &mut out.gesture_active,
+                                                                &mut out.discrete_edited,
+                                                            );
+                                                        });
+                                                        if utility_changed {
+                                                            out.commands.push(
+                                                                Command::SetTrackUtility {
+                                                                    track_id: track.id,
+                                                                    trim_db: track.input_trim_db,
+                                                                    phase_invert: track.phase_invert,
+                                                                    stereo_width: track.stereo_width,
+                                                                },
+                                                            );
+                                                        }
+                                                    }
                                                     // Collapsed to the toggle pill when bypassed.
                                                     if track.filter.enabled {
                                                         let mut cutoff_hz = track.filter.cutoff_hz;
@@ -1204,6 +1261,23 @@ impl MixerView {
                                     &mut out.gesture_active,
                                     &mut out.discrete_edited,
                                 );
+
+                                // Master mono compatibility check.
+                                if ui
+                                    .add(
+                                        Button::new("Mono")
+                                            .small()
+                                            .min_width(master_strip_w - 30.0)
+                                            .toggled(project.master_mono, role::MONITOR, OnStyle::Tint)
+                                            .tooltip("Mono check: collapse the master bus to mono (L = R)"),
+                                    )
+                                    .clicked()
+                                {
+                                    project.master_mono = !project.master_mono;
+                                    out.commands
+                                        .push(Command::SetMasterMono(project.master_mono));
+                                    out.discrete_edited = true;
+                                }
 
                                 if show_fx {
                                     ui.separator();

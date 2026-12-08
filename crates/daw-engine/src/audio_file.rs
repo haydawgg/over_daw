@@ -451,7 +451,7 @@ impl AudioBufferCache {
 
         for track in project.tracks.iter().take(MAX_TRACKS) {
             for clip in track.playback_audio_clips() {
-                if !include(track, clip) {
+                if clip.muted || !include(track, clip) {
                     continue;
                 }
                 let path = Path::new(&clip.file_path);

@@ -330,6 +330,62 @@ impl DawApp {
                             });
                         }
                     });
+                    // Pre-fader utility: input trim, phase invert, stereo width.
+                    let mut utility_changed = false;
+                    ui.horizontal(|ui| {
+                        theme::caption_fixed(ui, "Trim");
+                        ui.spacing_mut().slider_width =
+                            (ui.available_width() - 90.0).max(48.0);
+                        let mut trim = track.input_trim_db;
+                        let slider = ui
+                            .add(egui::Slider::new(&mut trim, -24.0..=24.0).text(""))
+                            .on_hover_text("Input trim in dB (pre-fader)");
+                        track_slider_undo(&slider, &mut synth_gesture, &mut synth_discrete);
+                        if slider.changed() {
+                            track.input_trim_db = trim;
+                            utility_changed = true;
+                        }
+                        ui.label(format!("{:.1} dB", track.input_trim_db));
+                    });
+                    ui.horizontal(|ui| {
+                        theme::caption_fixed(ui, "Width");
+                        ui.spacing_mut().slider_width =
+                            (ui.available_width() - 150.0).max(48.0);
+                        let mut width = track.stereo_width;
+                        let slider = ui
+                            .add(egui::Slider::new(&mut width, 0.0..=2.0).text(""))
+                            .on_hover_text("Stereo width: 0 = mono · 1 = natural · 2 = wide");
+                        track_slider_undo(&slider, &mut synth_gesture, &mut synth_discrete);
+                        if slider.changed() {
+                            track.stereo_width = width;
+                            utility_changed = true;
+                        }
+                        if ui
+                            .add(
+                                theme::Button::new("Ø Phase")
+                                    .small()
+                                    .toggled(
+                                        track.phase_invert,
+                                        theme::role::MONITOR,
+                                        theme::OnStyle::Tint,
+                                    )
+                                    .tooltip("Invert polarity (pre-fader)"),
+                            )
+                            .clicked()
+                        {
+                            track.phase_invert = !track.phase_invert;
+                            utility_changed = true;
+                            synth_discrete = true;
+                        }
+                    });
+                    if utility_changed {
+                        pending_cmds.push(Command::SetTrackUtility {
+                            track_id: tid,
+                            trim_db: track.input_trim_db,
+                            phase_invert: track.phase_invert,
+                            stereo_width: track.stereo_width,
+                        });
+                    }
                     ui.add_space(6.0);
                     });
                     ui.add_space(2.0);

@@ -491,7 +491,7 @@ impl TimelineView {
                             clipboard::shortcut_text(ui.ctx(), egui::Key::T)
                         )),
                 )
-                .on_disabled_hover_text("Maximum 16 tracks reached")
+                .on_disabled_hover_text(format!("Maximum {MAX_TRACKS} tracks reached"))
                 .clicked()
                 || add_track_shortcut
             {
@@ -1919,12 +1919,35 @@ Double-click or press F2 to rename · right-click for track options"
                                     {
                                         continue;
                                     }
-                                    let fill = if track_muted {
+                                    let clip_accent = crate::clip_accent_color(
+                                        &project.tracks[track_idx],
+                                        clip.color,
+                                    );
+                                    let fill = if track_muted || clip.muted {
                                         egui::Color32::from_rgb(66, 72, 82)
                                     } else {
-                                        clip_fill(track_accent, selected)
+                                        clip_fill(clip_accent, selected)
                                     };
                                     lp.rect_filled(cr, 4.0, fill);
+                                    if clip.muted {
+                                        // Diagonal hatch marks muted clips.
+                                        let mut x = cr.left() + 6.0;
+                                        while x < cr.right() - 4.0 {
+                                            lp.line_segment(
+                                                [
+                                                    egui::pos2(x, cr.bottom() - 3.0),
+                                                    egui::pos2(x + 8.0, cr.top() + 3.0),
+                                                ],
+                                                egui::Stroke::new(
+                                                    1.0,
+                                                    egui::Color32::from_rgba_unmultiplied(
+                                                        200, 205, 215, 70,
+                                                    ),
+                                                ),
+                                            );
+                                            x += 14.0;
+                                        }
+                                    }
                                     // Track identity left accent bar.
                                     lp.rect_filled(
                                         egui::Rect::from_min_max(
@@ -1935,7 +1958,7 @@ Double-click or press F2 to rename · right-click for track options"
                                             ),
                                         ),
                                         1.0,
-                                        track_accent,
+                                        clip_accent.gamma_multiply(if clip.muted { 0.4 } else { 1.0 }),
                                     );
                                     lp.rect_stroke(
                                         cr,
@@ -1951,7 +1974,7 @@ Double-click or press F2 to rename · right-click for track options"
                                             if focused {
                                                 theme::role::FOCUS
                                             } else {
-                                                clip_outline(track_accent, selected)
+                                                clip_outline(clip_accent, selected)
                                             },
                                         ),
                                         egui::StrokeKind::Inside,
@@ -1978,7 +2001,11 @@ Double-click or press F2 to rename · right-click for track options"
                                     lp.with_clip_rect(header_rect).text(
                                         egui::pos2(cr.left() + 6.0, cr.top() + 2.0),
                                         egui::Align2::LEFT_TOP,
-                                        format!("MIDI · {}", clip.name),
+                                        format!(
+                                            "{}MIDI · {}",
+                                            if clip.muted { "[Muted] " } else { "" },
+                                            clip.name
+                                        ),
                                         egui::FontId::proportional(11.0),
                                         egui::Color32::WHITE,
                                     );
@@ -2111,14 +2138,36 @@ Double-click or press F2 to rename · right-click for track options"
                                     let decoded = audio_cache.get_cached(Path::new(&ac.file_path));
                                     let missing = decoded.is_none();
 
+                                    let clip_accent = crate::clip_accent_color(
+                                        &project.tracks[track_idx],
+                                        ac.color,
+                                    );
                                     let fill = if missing {
                                         egui::Color32::from_rgb(94, 44, 52)
-                                    } else if track_muted {
+                                    } else if track_muted || ac.muted {
                                         egui::Color32::from_rgb(66, 72, 82)
                                     } else {
-                                        clip_fill(track_accent, selected)
+                                        clip_fill(clip_accent, selected)
                                     };
                                     lp.rect_filled(cr, 4.0, fill);
+                                    if ac.muted {
+                                        let mut x = cr.left() + 6.0;
+                                        while x < cr.right() - 4.0 {
+                                            lp.line_segment(
+                                                [
+                                                    egui::pos2(x, cr.bottom() - 3.0),
+                                                    egui::pos2(x + 8.0, cr.top() + 3.0),
+                                                ],
+                                                egui::Stroke::new(
+                                                    1.0,
+                                                    egui::Color32::from_rgba_unmultiplied(
+                                                        200, 205, 215, 70,
+                                                    ),
+                                                ),
+                                            );
+                                            x += 14.0;
+                                        }
+                                    }
                                     lp.rect_filled(
                                         egui::Rect::from_min_max(
                                             cr.min,
@@ -2146,7 +2195,7 @@ Double-click or press F2 to rename · right-click for track options"
                                             } else if missing {
                                                 egui::Color32::from_rgb(220, 108, 108)
                                             } else {
-                                                clip_outline(track_accent, selected)
+                                                clip_outline(clip_accent, selected)
                                             },
                                         ),
                                         egui::StrokeKind::Inside,
@@ -2172,6 +2221,8 @@ Double-click or press F2 to rename · right-click for track options"
                                     }
                                     let title_label = if missing {
                                         format!("AUD · {} (missing)", ac.name)
+                                    } else if ac.muted {
+                                        format!("[Muted] AUD · {}", ac.name)
                                     } else {
                                         format!("AUD · {}", ac.name)
                                     };
@@ -2207,7 +2258,7 @@ Double-click or press F2 to rename · right-click for track options"
                                             buf,
                                             ac,
                                             &tempo,
-                                            lerp_color(track_accent, egui::Color32::WHITE, 0.72),
+                                            lerp_color(clip_accent, egui::Color32::WHITE, 0.72),
                                         );
                                     }
                                     paint_fades(&lp, cr, ac, px_per_tick);
@@ -3324,6 +3375,11 @@ Double-click or press F2 to rename · right-click for track options"
                 && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::J))
             {
                 actions.push(ClipAction::Join);
+            } else if has_selection
+                && crate::key_pressed_once(ui, egui::Key::Num0)
+                && ui.input(|i| i.modifiers.is_none())
+            {
+                actions.push(ClipAction::ToggleMute);
             } else if crate::key_pressed_once(ui, egui::Key::F2) {
                 // F2 renames the one selected clip, otherwise the selected track.
                 if self.selection.len() == 1 {
@@ -3966,6 +4022,68 @@ Double-click or press F2 to rename · right-click for track options"
                     format!("{noun} now keep their original speed")
                 });
             }
+            ClipAction::ToggleMute => {
+                let targets: Vec<ClipRef> = if group.is_empty() {
+                    selected_track
+                        .zip(*selected_clip)
+                        .map(|pair| vec![pair])
+                        .unwrap_or_default()
+                } else {
+                    group.clone()
+                };
+                let mut changed = false;
+                for (track_id, clip_ref) in &targets {
+                    match clip_ref {
+                        SelectedClip::Midi(id) => {
+                            if let Some(clip) = project.clip_mut(*track_id, *id) {
+                                clip.muted = !clip.muted;
+                                changed = true;
+                            }
+                        }
+                        SelectedClip::Audio(id) => {
+                            if let Some(clip) = project.audio_clip_mut(*track_id, *id) {
+                                clip.muted = !clip.muted;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                if changed {
+                    if targets
+                        .iter()
+                        .any(|(_, c)| matches!(c, SelectedClip::Audio(_)))
+                    {
+                        out.audio_clips_dirty = true;
+                    }
+                    out.discrete_edited = true;
+                    out.status = Some("Toggled clip mute (0)".to_owned());
+                }
+            }
+            ClipAction::SetClipColor(color) => {
+                let targets: Vec<ClipRef> = if group.is_empty() {
+                    selected_track
+                        .zip(*selected_clip)
+                        .map(|pair| vec![pair])
+                        .unwrap_or_default()
+                } else {
+                    group.clone()
+                };
+                for (track_id, clip_ref) in &targets {
+                    match clip_ref {
+                        SelectedClip::Midi(id) => {
+                            if let Some(clip) = project.clip_mut(*track_id, *id) {
+                                clip.color = color;
+                            }
+                        }
+                        SelectedClip::Audio(id) => {
+                            if let Some(clip) = project.audio_clip_mut(*track_id, *id) {
+                                clip.color = color;
+                            }
+                        }
+                    }
+                }
+                out.discrete_edited = true;
+            }
             ClipAction::LoopClip(enabled) => {
                 let changed = match *selected_clip {
                     Some(SelectedClip::Midi(id)) => (*selected_track)
@@ -4155,6 +4273,8 @@ enum ClipAction {
     Split,
     Join,
     Delete,
+    ToggleMute,
+    SetClipColor(Option<u8>),
     Locate(std::path::PathBuf),
     FollowTempo(bool),
     LoopClip(bool),
@@ -5345,6 +5465,44 @@ fn clip_menu(
                 .clicked()
         {
             action = Some(ClipAction::FlattenTake);
+        }
+    }
+    {
+        let currently_muted = match clip {
+            SelectedClip::Midi(id) => project.clip(track, id).is_some_and(|c| c.muted),
+            SelectedClip::Audio(id) => project.audio_clip(track, id).is_some_and(|c| c.muted),
+        };
+        let verb = if currently_muted {
+            "Unmute Clip"
+        } else {
+            "Mute Clip"
+        };
+        if ui
+            .add(egui::Button::new(label(verb)).shortcut_text("0"))
+            .on_hover_text("Muted clips produce no playback")
+            .clicked()
+        {
+            action = Some(ClipAction::ToggleMute);
+            ui.close();
+        }
+        if group_len <= 1 {
+            ui.label(
+                egui::RichText::new("Color")
+                    .size(11.0)
+                    .color(theme::palette::TEXT_MUTED),
+            );
+            let current = match clip {
+                SelectedClip::Midi(id) => project.clip(track, id).and_then(|c| c.color),
+                SelectedClip::Audio(id) => project.audio_clip(track, id).and_then(|c| c.color),
+            };
+            if let Some(color) = crate::color_swatches(ui, current) {
+                action = Some(ClipAction::SetClipColor(Some(color)));
+                ui.close();
+            }
+            if current.is_some() && ui.button("Reset Color (Track)").clicked() {
+                action = Some(ClipAction::SetClipColor(None));
+                ui.close();
+            }
         }
     }
     let can_split = group_len <= 1
