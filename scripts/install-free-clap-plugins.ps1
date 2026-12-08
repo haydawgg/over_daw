@@ -45,6 +45,8 @@ $manifestPath = Join-Path $PSScriptRoot '..\plugins\free-clap-plugins.json'
 $manifest = Get-Content -Raw -Path $manifestPath | ConvertFrom-Json
 $headers = @{ 'User-Agent' = 'overdaw-plugin-installer'; 'Accept' = 'application/vnd.github+json' }
 if ($env:GITHUB_TOKEN) { $headers['Authorization'] = "Bearer $env:GITHUB_TOKEN" }
+# Asset downloads redirect to a CDN: never send the GitHub token there.
+$downloadHeaders = @{ 'User-Agent' = 'overdaw-plugin-installer' }
 
 function Find-Asset($plugin) {
     # Newest release first; take the first one that has a matching asset.
@@ -64,7 +66,7 @@ function Install-FromZip($plugin, $target) {
     try {
         $zip = Join-Path $work $asset.Name
         Write-Host "  downloading $($asset.Name) ($($asset.Release))"
-        Invoke-WebRequest -Headers $headers -Uri $asset.Url -OutFile $zip
+        Invoke-WebRequest -Headers $downloadHeaders -Uri $asset.Url -OutFile $zip
         $extracted = Join-Path $work 'x'
         Expand-Archive -Path $zip -DestinationPath $extracted
         if ($plugin.folder) { $target = Join-Path $target $plugin.folder }
@@ -85,12 +87,17 @@ function Install-FromZip($plugin, $target) {
 
 function Install-WithInstaller($plugin) {
     $asset = Find-Asset $plugin
-    $exe = Join-Path ([IO.Path]::GetTempPath()) $asset.Name
-    Write-Host "  downloading $($asset.Name) ($($asset.Release))"
-    Invoke-WebRequest -Headers $headers -Uri $asset.Url -OutFile $exe
-    Write-Host "  running the installer; follow its prompts (choose the CLAP format)" -ForegroundColor Yellow
-    Start-Process -FilePath $exe -Wait
-    Remove-Item -LiteralPath $exe -Force -ErrorAction SilentlyContinue
+    $work = Join-Path ([IO.Path]::GetTempPath()) ("overdaw-" + [Guid]::NewGuid())
+    New-Item -ItemType Directory -Path $work | Out-Null
+    try {
+        $exe = Join-Path $work $asset.Name
+        Write-Host "  downloading $($asset.Name) ($($asset.Release))"
+        Invoke-WebRequest -Headers $downloadHeaders -Uri $asset.Url -OutFile $exe
+        Write-Host "  running the installer; follow its prompts (choose the CLAP format)" -ForegroundColor Yellow
+        Start-Process -FilePath $exe -Wait
+    } finally {
+        Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 
 if ($List) {
