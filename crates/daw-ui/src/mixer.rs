@@ -1211,7 +1211,7 @@ fn paint_fader(ui: &egui::Ui, rect: egui::Rect, position: f32, automated: bool, 
         if ty - last_label_y >= 13.0 {
             last_label_y = ty;
             painter.text(
-                egui::pos2(tick_x1 + 4.0, ty),
+                egui::pos2(tick_x1 + 6.0, ty),
                 egui::Align2::LEFT_CENTER,
                 format!("{}", db as i32),
                 egui::FontId::monospace(10.0),

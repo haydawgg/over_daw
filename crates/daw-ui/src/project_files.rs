@@ -797,7 +797,7 @@ impl DawApp {
             .max_height((ctx.content_rect().height() - 80.0).max(320.0))
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()
-                    .max_height((ui.available_height() - 8.0).max(200.0))
+                    .max_height((ui.ctx().content_rect().height() - 170.0).max(180.0))
                     .show(ui, |ui| {
                         let mut settings_changed = false;
                         ui.add_enabled_ui(!running, |ui| {
