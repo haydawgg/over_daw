@@ -20,6 +20,8 @@ pub const MAX_TRACK_EFFECTS: usize = 4;
 pub const MAX_PARAM_LANES: usize = 8;
 
 pub const MAX_RETURNS: usize = 4;
+/// Pseudo track id for the master bus plug-in rack (never a real track).
+pub const MASTER_BUS_ID: u64 = u64::MAX;
 
 /// Oscillator waveform shapes supported by the built-in synth.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -844,6 +846,10 @@ pub struct Project {
     pub master_delay: MasterDelayParams,
     #[serde(default)]
     pub master_reverb: MasterReverbParams,
+    /// Plug-ins inserted on the master bus, after the built-in master delay
+    /// and reverb and before the master fader.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub master_effects: Vec<ClapPluginConfig>,
     /// Named positions on the timeline, kept sorted by tick.
     #[serde(default)]
     pub markers: Vec<Marker>,
@@ -1027,6 +1033,8 @@ impl Project {
         };
         self.master_delay = self.master_delay.sanitized();
         self.master_reverb = self.master_reverb.sanitized();
+        self.master_effects.retain(ClapPluginConfig::is_valid);
+        self.master_effects.truncate(MAX_TRACK_EFFECTS);
 
         let mut max_id = 0_u64;
         for track in &self.tracks {
@@ -1356,6 +1364,7 @@ impl Project {
             master_volume: default_master_volume(),
             master_delay: MasterDelayParams::default(),
             master_reverb: MasterReverbParams::default(),
+            master_effects: Vec::new(),
             markers: Vec::new(),
         }
     }
@@ -2367,6 +2376,36 @@ mod tests {
         };
         let clean = wild.sanitized();
         assert_eq!((clean.size, clean.damping, clean.mix), (0.6, 1.0, 0.0));
+    }
+
+    #[test]
+    fn projects_saved_before_master_effects_load_with_none() {
+        let mut value: serde_json::Value =
+            serde_json::from_str(&Project::demo_4bar().to_json_pretty().unwrap()).unwrap();
+        assert!(
+            value
+                .as_object_mut()
+                .unwrap()
+                .remove("master_effects")
+                .is_none(),
+            "the demo project serializes no master effects"
+        );
+        let project = Project::from_json(&value.to_string()).unwrap();
+        assert!(project.master_effects.is_empty());
+
+        // Sanitizing keeps at most MAX_TRACK_EFFECTS valid master inserts.
+        let mut project = Project::demo_4bar();
+        project.master_effects = (0..6)
+            .map(|i| ClapPluginConfig {
+                bundle_path: format!("fx{i}.clap"),
+                plugin_id: format!("test.fx{i}"),
+                plugin_name: format!("FX {i}"),
+                ..Default::default()
+            })
+            .collect();
+        project.master_effects.push(ClapPluginConfig::default()); // invalid: dropped
+        let clean = project.sanitized();
+        assert_eq!(clean.master_effects.len(), MAX_TRACK_EFFECTS);
     }
 
     #[test]

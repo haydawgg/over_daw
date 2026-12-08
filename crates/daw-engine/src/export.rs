@@ -251,6 +251,7 @@ pub fn export_tracks_to_wav(
     render_project.master_volume = 1.0;
     render_project.master_delay.enabled = false;
     render_project.master_reverb.enabled = false;
+    render_project.master_effects.clear();
 
     render_to_wav(
         &render_project,
@@ -378,6 +379,39 @@ fn render_to_wav(
                 .map_err(|_| plugin_error(ClapHostError::TrackCapacityReached))?;
             mounted_claps.push((track.id, loaded));
         }
+    }
+
+    // Master-bus inserts ride the dedicated master slot (never a track slot).
+    for (index, cfg) in render_project.master_effects.iter().enumerate() {
+        if cfg.bypassed {
+            continue;
+        }
+        let role = ClapPluginRole::Effect(index as u8);
+        let plugin_error = |source| ExportError::Clap {
+            track_id: daw_core::MASTER_BUS_ID,
+            plugin_id: cfg.plugin_id.clone(),
+            source,
+        };
+        let state_opt = (!cfg.state_blob.is_empty()).then_some(cfg.state_blob.as_ref());
+        let (loaded, node) = LoadedClapPlugin::load_from_path(
+            Path::new(&cfg.bundle_path),
+            &cfg.plugin_id,
+            &cfg.plugin_name,
+            role,
+            sample_rate,
+            MAX_BLOCK_FRAMES,
+            state_opt,
+        )
+        .map_err(plugin_error)?;
+        channels
+            .clap_cmd_tx
+            .push(ClapTrackCommand::SetNode {
+                track_id: daw_core::MASTER_BUS_ID,
+                role,
+                node: Some(node),
+            })
+            .map_err(|_| plugin_error(ClapHostError::TrackCapacityReached))?;
+        mounted_claps.push((daw_core::MASTER_BUS_ID, loaded));
     }
 
     let mut output = AtomicFile::create(path)?;
@@ -527,7 +561,14 @@ fn validate_destination(
                         .map(|plugin| Path::new(&plugin.bundle_path))
                         .filter(|path| !crate::clap_host::is_builtin_bundle(path)),
                 )
-        }));
+        }))
+        .chain(
+            project
+                .master_effects
+                .iter()
+                .map(|plugin| Path::new(&plugin.bundle_path))
+                .filter(|path| !crate::clap_host::is_builtin_bundle(path)),
+        );
     protected.try_for_each(|source| {
         if paths_refer_to_same_file(path, source)? {
             Err(ExportError::ProtectedDestination)
@@ -1112,5 +1153,58 @@ mod tests {
         let expected_frames = (18.25 * f64::from(cfg.sample_rate)).round() as u64;
         assert_eq!(summary.frames_written, expected_frames);
         let _ = std::fs::remove_file(&export_path);
+    }
+
+    #[test]
+    fn master_limiter_bounds_full_mix_peak_and_stems_bypass_it() {
+        let mut project = Project::demo_4bar();
+        project.master_effects = vec![daw_core::ClapPluginConfig {
+            bundle_path: crate::clap_host::BUILTIN_BUNDLE_PATH.to_owned(),
+            plugin_id: "org.overdaw.limiter".to_owned(),
+            plugin_name: "OverDAW Limiter".to_owned(),
+            ..Default::default()
+        }];
+        let config = ExportConfig {
+            sample_rate: 48_000,
+            tail_secs: 0.0,
+            ..ExportConfig::default()
+        };
+        let path = temp_wav_path("master_limiter");
+        let summary = export_project_to_wav_with_options(
+            &project,
+            &path,
+            config,
+            ExportOptions {
+                overwrite: true,
+                ..ExportOptions::default()
+            },
+        )
+        .unwrap();
+        // 4 bars at 120 BPM = 8 s at 48 kHz; the lookahead is compensated
+        // exactly, so the frame count is unaffected by the master insert.
+        assert_eq!(summary.frames_written, 384_000);
+        assert!(
+            summary.peak_amplitude <= 10.0_f32.powf(-0.3 / 20.0) + 1e-4,
+            "peak {} past the limiter ceiling",
+            summary.peak_amplitude
+        );
+        let _ = std::fs::remove_file(&path);
+
+        // Stem/track renders bypass the master bus entirely and still succeed.
+        let stem_path = temp_wav_path("master_limiter_stem");
+        let track_id = project.tracks[0].id;
+        let stem = export_tracks_to_wav(
+            &project,
+            &stem_path,
+            config,
+            ExportOptions {
+                overwrite: true,
+                ..ExportOptions::default()
+            },
+            &[track_id],
+        )
+        .unwrap();
+        assert_eq!(stem.frames_written, 384_000);
+        let _ = std::fs::remove_file(&stem_path);
     }
 }

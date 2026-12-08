@@ -25,6 +25,10 @@ pub struct MixerOutput {
     pub track_render_action: Option<crate::track_render::TrackRenderAction>,
     /// Add a return track: `Some(true)` for a delay, `Some(false)` for a reverb.
     pub add_return: Option<bool>,
+    /// The master-bus insert chain changed (add/remove/bypass): resync CLAP.
+    pub master_effects_changed: bool,
+    /// Open the floating editor for this master-bus effect role.
+    pub open_master_editor: Option<daw_engine::clap_host::ClapPluginRole>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -148,6 +152,7 @@ impl MixerView {
         project: &mut Project,
         selected_track_id: &mut Option<u64>,
         compact: bool,
+        discovered: &[daw_engine::DiscoveredClapPlugin],
     ) -> MixerOutput {
         let mut out = MixerOutput::default();
         self.track_meters
@@ -1147,6 +1152,123 @@ impl MixerView {
                                         out.commands
                                             .push(Command::SetMasterReverb(project.master_reverb));
                                     }
+
+                                    // Master-bus CLAP inserts: same add/bypass/
+                                    // parameters/remove pattern as track inserts.
+                                    ui.add_space(4.0);
+                                    ui.label(theme::micro_heading("Master Plug-ins"));
+                                    let mut master_changed = false;
+                                    let mut remove_index: Option<usize> = None;
+                                    for (index, cfg) in project.master_effects.iter_mut().enumerate() {
+                                        let fx_role =
+                                            daw_engine::clap_host::ClapPluginRole::Effect(index as u8);
+                                        let name = if cfg.plugin_name.is_empty() {
+                                            cfg.plugin_id.clone()
+                                        } else {
+                                            cfg.plugin_name.clone()
+                                        };
+                                        ui.horizontal(|ui| {
+                                            if ui
+                                                .add(
+                                                    Button::new(if cfg.bypassed { "Bypassed" } else { "Active" })
+                                                        .small()
+                                                        .toggled(
+                                                            !cfg.bypassed,
+                                                            role::ACCENT,
+                                                            OnStyle::Tint,
+                                                        )
+                                                        .tooltip("Pass audio through without this plug-in"),
+                                                )
+                                                .clicked()
+                                            {
+                                                cfg.bypassed = !cfg.bypassed;
+                                                master_changed = true;
+                                            }
+                                            ui.label(
+                                                egui::RichText::new(name)
+                                                    .size(12.0)
+                                                    .color(palette::TEXT_MUTED),
+                                            );
+                                        });
+                                        ui.horizontal(|ui| {
+                                            if ui
+                                                .add(Button::new("Parameters…").small())
+                                                .on_hover_text("Edit this plug-in's parameters as sliders")
+                                                .clicked()
+                                            {
+                                                out.open_master_editor = Some(fx_role);
+                                            }
+                                            if ui
+                                                .add(
+                                                    Button::icon(Icon::Close)
+                                                        .small()
+                                                        .kind(theme::Kind::Ghost)
+                                                        .tooltip("Remove this master effect"),
+                                                )
+                                                .clicked()
+                                            {
+                                                remove_index = Some(index);
+                                            }
+                                        });
+                                    }
+                                    if let Some(index) = remove_index {
+                                        project.master_effects.remove(index);
+                                        master_changed = true;
+                                    }
+                                    if project.master_effects.len() < daw_core::MAX_TRACK_EFFECTS {
+                                        let add_resp = theme::dashed_button(ui, "Add Master Effect…");
+                                        let mut picked: Option<daw_core::ClapPluginConfig> = None;
+                                        egui::Popup::menu(&add_resp).show(|ui| {
+                                            ui.set_min_width(220.0);
+                                            let mut any = false;
+                                            for plugin in discovered.iter().filter(|p| p.is_effect) {
+                                                any = true;
+                                                if ui
+                                                    .selectable_label(false, &plugin.name)
+                                                    .on_hover_text(
+                                                        if daw_engine::clap_host::is_builtin_bundle(
+                                                            &plugin.path,
+                                                        ) {
+                                                            format!(
+                                                                "Built into OverDAW. {}",
+                                                                plugin
+                                                                    .description
+                                                                    .as_deref()
+                                                                    .unwrap_or_default()
+                                                            )
+                                                        } else {
+                                                            plugin.path.display().to_string()
+                                                        },
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    picked = Some(daw_core::ClapPluginConfig {
+                                                        bundle_path: plugin
+                                                            .path
+                                                            .to_string_lossy()
+                                                            .into_owned(),
+                                                        plugin_id: plugin.id.clone(),
+                                                        plugin_name: plugin.name.clone(),
+                                                        ..Default::default()
+                                                    });
+                                                    ui.close();
+                                                }
+                                            }
+                                            if !any {
+                                                ui.weak(
+                                                    "No effects listed. Scan in the Inspector to search the CLAP folders.",
+                                                );
+                                            }
+                                        });
+                                        if let Some(config) = picked {
+                                            project.master_effects.push(config);
+                                            master_changed = true;
+                                        }
+                                    }
+                                    if master_changed {
+                                        out.master_effects_changed = true;
+                                        out.discrete_edited = true;
+                                    }
                                 }
                                 let overhead = ui.cursor().top() - content_top - master_fader_h;
                                 let slot = &mut self.master_overhead[usize::from(show_fx)];
@@ -1699,7 +1821,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    changes = mixer.ui(ui, &mut project, &mut selected, false);
+                    changes = mixer.ui(ui, &mut project, &mut selected, false, &[]);
                 },
             );
             output.textures_delta.clear();

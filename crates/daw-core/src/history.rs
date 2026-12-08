@@ -182,6 +182,8 @@ pub fn describe_change(before: &Project, after: &Project) -> String {
         Some("Master Delay")
     } else if before.master_reverb != after.master_reverb {
         Some("Master Reverb")
+    } else if before.master_effects != after.master_effects {
+        Some("Master Plug-in")
     } else {
         None
     };
