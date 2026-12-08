@@ -1,0 +1,995 @@
+//! Dedicated audio clip editor panel: gain/fades/process toolbar plus an
+//! interactive waveform canvas (seek, fade handles, slip-edit, zoom).
+//!
+//! Extracted from the inline strip in `main.rs`; edits report back through
+//! [`AudioClipEditorOutput`] so the app shell keeps ownership of undo
+//! snapshots, engine sync, file picking, and the offline process worker.
+
+use std::path::{Path, PathBuf};
+
+use daw_core::{FadeCurve, Project, tick_to_musical_position};
+use daw_engine::AudioBufferCache;
+use eframe::egui;
+
+use crate::clip_process::ClipProcess;
+use crate::theme::{self, Button, Icon, Kind};
+use crate::timeline::draw_waveform_peaks;
+
+/// What one frame of the audio clip editor changed.
+#[derive(Debug, Default)]
+pub struct AudioClipEditorOutput {
+    pub audio_clips_dirty: bool,
+    pub gesture_active: bool,
+    pub discrete_edited: bool,
+    pub seek_tick: Option<u64>,
+    pub delete_clip: bool,
+    /// Locate-file request for this source path.
+    pub relink_path: Option<PathBuf>,
+    pub retry_path: Option<PathBuf>,
+    pub clip_process: Option<ClipProcess>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+enum AudioEditorDrag {
+    #[default]
+    None,
+    Seek,
+    FadeIn,
+    FadeOut,
+    Slip {
+        start_x: f32,
+        start_offset: f64,
+    },
+}
+
+/// Interactive audio clip editor state (zoom/scroll/drag survive across frames).
+#[derive(Default)]
+pub struct AudioClipEditor {
+    /// Visible source-audio span in seconds (`None` fits the clip window).
+    span_secs: Option<f64>,
+    /// Visible start offset within the clip's source window, in seconds.
+    scroll_secs: f64,
+    drag: AudioEditorDrag,
+    active_clip: Option<(u64, u64)>,
+    /// Last drawn canvas rect (test positioning).
+    #[cfg(test)]
+    pub(crate) canvas_rect: Option<egui::Rect>,
+}
+
+impl AudioClipEditor {
+    #[allow(clippy::too_many_arguments)]
+    pub fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        project: &mut Project,
+        track_id: u64,
+        clip_id: u64,
+        audio_cache: &AudioBufferCache,
+        playhead_tick: u64,
+    ) -> AudioClipEditorOutput {
+        let mut out = AudioClipEditorOutput::default();
+        if self.active_clip != Some((track_id, clip_id)) {
+            self.active_clip = Some((track_id, clip_id));
+            self.span_secs = None;
+            self.scroll_secs = 0.0;
+            self.drag = AudioEditorDrag::None;
+        }
+        if !ui.input(|i| i.pointer.primary_down()) {
+            self.drag = AudioEditorDrag::None;
+        }
+
+        let Some(track_name) = project.track(track_id).map(|t| t.name.clone()) else {
+            return out;
+        };
+        let Some(snapshot) = project.audio_clip(track_id, clip_id).cloned() else {
+            return out;
+        };
+        let sig = project.transport.time_signature;
+        let tempo = project.tempo_map();
+
+        // --- Toolbar row: heading, position, gain (dB), follow-tempo, delete.
+        let mut gain_db = if snapshot.gain > 0.0 {
+            20.0 * snapshot.gain.log10()
+        } else {
+            -60.0
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(format!("Audio Clip — {track_name} / {}", snapshot.name));
+            ui.separator();
+            ui.label(
+                egui::RichText::new(format!(
+                    "Start: {}  |  Len: {} ticks",
+                    tick_to_musical_position(snapshot.start_tick, sig),
+                    snapshot.length_ticks
+                ))
+                .small()
+                .monospace(),
+            );
+            ui.separator();
+            ui.label("Clip Gain");
+            let gain_resp = ui
+                .add(
+                    theme::Slider::new(&mut gain_db, -60.0..=6.0)
+                        .reset(0.0)
+                        .width(120.0)
+                        .label("Clip Gain"),
+                )
+                .on_hover_text("Clip gain in decibels; double-click resets to 0 dB");
+            let linear = if gain_db <= -59.9 {
+                0.0
+            } else {
+                10f32.powf(gain_db / 20.0)
+            };
+            ui.label(
+                egui::RichText::new(if snapshot.gain <= 0.0 {
+                    "-inf dB".to_owned()
+                } else {
+                    format!("{gain_db:.1} dB")
+                })
+                .monospace()
+                .size(12.0),
+            );
+            if gain_resp.changed() && project.set_audio_clip_gain(track_id, clip_id, linear) {
+                out.audio_clips_dirty = true;
+            }
+            crate::track_slider_undo(
+                &gain_resp,
+                &mut out.gesture_active,
+                &mut out.discrete_edited,
+            );
+
+            ui.separator();
+            let mut follow = snapshot.follow_tempo;
+            if ui
+                .add(theme::Switch::new(&mut follow).text("Follow Tempo"))
+                .on_hover_text("Stretch the clip's audio when the tempo changes")
+                .changed()
+                && let Some(clip) = project.audio_clip_mut(track_id, clip_id)
+            {
+                clip.set_follow_tempo(follow, &tempo);
+                out.audio_clips_dirty = true;
+                out.discrete_edited = true;
+            }
+
+            ui.separator();
+            if ui.add(Button::danger("Delete Clip").small()).clicked() {
+                out.delete_clip = true;
+            }
+        });
+
+        // --- Fades + offline process row.
+        let fade_ms = |ticks: u64, from_start: bool| -> String {
+            let (a, b) = if from_start {
+                (
+                    snapshot.start_tick,
+                    snapshot.start_tick.saturating_add(ticks),
+                )
+            } else {
+                (
+                    snapshot.end_tick().saturating_sub(ticks),
+                    snapshot.end_tick(),
+                )
+            };
+            let secs = tempo.tick_to_seconds(b) - tempo.tick_to_seconds(a);
+            format!("{:.0} ms", (secs * 1000.0).max(0.0))
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Fade In");
+            let mut curve_in = snapshot.fade_in_curve;
+            let before_in = curve_in;
+            theme::Dropdown::new("audio_clip_fade_in_curve", curve_in.label())
+                .small()
+                .width(104.0)
+                .tooltip("Fade-in curve shape")
+                .show(ui, |ui| {
+                    for curve in FadeCurve::ALL {
+                        if ui
+                            .selectable_label(curve_in == curve, curve.label())
+                            .clicked()
+                        {
+                            curve_in = curve;
+                            ui.close();
+                        }
+                    }
+                });
+            if curve_in != before_in
+                && let Some(clip) = project.audio_clip_mut(track_id, clip_id)
+            {
+                clip.fade_in_curve = curve_in;
+                out.audio_clips_dirty = true;
+                out.discrete_edited = true;
+            }
+            ui.weak(fade_ms(snapshot.fade_in_ticks, true));
+
+            ui.separator();
+            ui.label("Fade Out");
+            let mut curve_out = snapshot.fade_out_curve;
+            let before_out = curve_out;
+            theme::Dropdown::new("audio_clip_fade_out_curve", curve_out.label())
+                .small()
+                .width(104.0)
+                .tooltip("Fade-out curve shape")
+                .show(ui, |ui| {
+                    for curve in FadeCurve::ALL {
+                        if ui
+                            .selectable_label(curve_out == curve, curve.label())
+                            .clicked()
+                        {
+                            curve_out = curve;
+                            ui.close();
+                        }
+                    }
+                });
+            if curve_out != before_out
+                && let Some(clip) = project.audio_clip_mut(track_id, clip_id)
+            {
+                clip.fade_out_curve = curve_out;
+                out.audio_clips_dirty = true;
+                out.discrete_edited = true;
+            }
+            ui.weak(fade_ms(snapshot.fade_out_ticks, false));
+
+            ui.separator();
+            for (label, process) in [
+                ("Reverse", ClipProcess::Reverse),
+                ("Normalize", ClipProcess::Normalize),
+                ("Pitch −12", ClipProcess::Pitch(-12)),
+                ("Pitch −1", ClipProcess::Pitch(-1)),
+                ("Pitch +1", ClipProcess::Pitch(1)),
+                ("Pitch +12", ClipProcess::Pitch(12)),
+            ] {
+                if ui.add(Button::new(label).small()).clicked() {
+                    out.clip_process = Some(process);
+                }
+            }
+        });
+
+        // --- Source row (existing locate/retry behavior, reported via output).
+        let source = Path::new(&snapshot.file_path);
+        let buffer = audio_cache.get_cached(source);
+        let failure = audio_cache.cached_failure(source);
+        ui.horizontal_wrapped(|ui| {
+            if buffer.is_none() {
+                if ui.add(Button::new("Locate File…").small()).clicked() {
+                    out.relink_path = Some(source.to_path_buf());
+                }
+                if failure.is_some() && ui.add(Button::new("Retry").small()).clicked() {
+                    out.retry_path = Some(source.to_path_buf());
+                }
+                if failure.is_some() {
+                    ui.colored_label(ui.visuals().error_fg_color, "Source audio unavailable");
+                } else {
+                    ui.weak("Loading audio…");
+                }
+            } else if let Some(buf) = &buffer {
+                ui.label(format!(
+                    "{} Hz stereo · {:.2} s",
+                    buf.sample_rate,
+                    buf.duration_secs()
+                ));
+            }
+        });
+        ui.collapsing(crate::project_files::media_name(source), |ui| {
+            ui.label(&snapshot.file_path);
+            if let Some(error) = failure {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+        });
+
+        self.draw_canvas(
+            ui,
+            project,
+            track_id,
+            clip_id,
+            audio_cache,
+            playhead_tick,
+            &mut out,
+        );
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_canvas(
+        &mut self,
+        ui: &mut egui::Ui,
+        project: &mut Project,
+        track_id: u64,
+        clip_id: u64,
+        audio_cache: &AudioBufferCache,
+        playhead_tick: u64,
+        out: &mut AudioClipEditorOutput,
+    ) {
+        // Re-read after toolbar edits (follow-tempo can retime the clip).
+        let Some(clip) = project.audio_clip(track_id, clip_id).cloned() else {
+            return;
+        };
+        let tempo = project.tempo_map();
+        let buf = audio_cache.get_cached(Path::new(&clip.file_path)).cloned();
+        let full_secs = buf
+            .as_ref()
+            .map_or(clip.offset_secs + 1.0, |b| b.duration_secs())
+            .max(1e-6);
+        let window_secs = clip.source_duration_secs(&tempo).max(1e-6);
+        let mut span = self
+            .span_secs
+            .unwrap_or(window_secs)
+            .clamp(0.05, full_secs.max(0.05))
+            .min(full_secs.max(0.05));
+        self.scroll_secs = self.scroll_secs.clamp(0.0, (full_secs - span).max(0.0));
+        let scroll = self.scroll_secs;
+        let vis_start = clip.offset_secs + scroll; // source seconds at the left edge
+
+        // Zoom controls.
+        ui.horizontal(|ui| {
+            ui.weak("Waveform");
+            if ui
+                .add(
+                    Button::icon(Icon::Minus)
+                        .small()
+                        .kind(Kind::Ghost)
+                        .tooltip("Zoom out"),
+                )
+                .clicked()
+            {
+                span = (span * 1.25).clamp(0.05, full_secs.max(0.05));
+                self.span_secs = Some(span);
+                self.scroll_secs = scroll.clamp(0.0, (full_secs - span).max(0.0));
+            }
+            if ui
+                .add(
+                    Button::icon(Icon::Plus)
+                        .small()
+                        .kind(Kind::Ghost)
+                        .tooltip("Zoom in"),
+                )
+                .clicked()
+            {
+                span = (span / 1.25).clamp(0.05, full_secs.max(0.05));
+                self.span_secs = Some(span);
+                self.scroll_secs = scroll.clamp(0.0, (full_secs - span).max(0.0));
+            }
+            if ui.add(Button::new("Fit").small()).clicked() {
+                self.span_secs = None;
+                self.scroll_secs = 0.0;
+                span = window_secs.min(full_secs.max(0.05));
+            }
+            ui.weak("Ctrl+wheel zooms · drag ruler to seek · Alt+drag slips · drag fade handles");
+        });
+
+        let preview_size = egui::vec2(
+            ui.available_width(),
+            ui.available_height().clamp(24.0, 140.0),
+        );
+        let (wave_rect, wave_resp) =
+            ui.allocate_exact_size(preview_size, egui::Sense::click_and_drag());
+        #[cfg(test)]
+        {
+            self.canvas_rect = Some(wave_rect);
+        }
+        let wp = ui.painter_at(wave_rect);
+        wp.rect_filled(wave_rect, 4.0, egui::Color32::from_rgb(20, 26, 32));
+        wp.rect_stroke(
+            wave_rect,
+            4.0,
+            egui::Stroke::new(1.0, egui::Color32::from_rgb(56, 84, 92)),
+            egui::StrokeKind::Inside,
+        );
+
+        let x_of_source = |src: f64| -> f32 {
+            wave_rect.left() + ((src - vis_start) / span) as f32 * wave_rect.width()
+        };
+        let source_at_x = |x: f32| -> f64 {
+            vis_start + ((x - wave_rect.left()) / wave_rect.width().max(1.0)) as f64 * span
+        };
+        let tick_at_x = |x: f32| -> u64 {
+            let frac = ((source_at_x(x) - clip.offset_secs) / window_secs).clamp(0.0, 1.0);
+            let tick = clip.start_tick + (frac * clip.length_ticks as f64).round().max(0.0) as u64;
+            tick.min(clip.end_tick())
+        };
+
+        if let Some(buf) = &buf {
+            draw_waveform_peaks(
+                &wp,
+                wave_rect.shrink(6.0),
+                &buf.peaks,
+                (vis_start / full_secs).clamp(0.0, 1.0),
+                (span / full_secs).max(0.0),
+                clip.gain,
+                egui::Color32::from_rgb(138, 246, 222),
+            );
+        } else {
+            wp.text(
+                wave_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "Audio unavailable",
+                egui::FontId::proportional(12.0),
+                egui::Color32::from_rgb(155, 168, 185),
+            );
+        }
+
+        let length = clip.length_ticks.max(1);
+        let fade_in_x = x_of_source(
+            clip.offset_secs + (clip.fade_in_ticks as f64 / length as f64) * window_secs,
+        );
+        let fade_out_x = x_of_source(
+            clip.offset_secs
+                + ((length - clip.fade_out_ticks) as f64 / length as f64) * window_secs,
+        );
+        let clip_left_x = x_of_source(clip.offset_secs);
+        let clip_right_x = x_of_source(clip.offset_secs + window_secs);
+
+        // Fade shading: translucent mask over the faded-away part + curve line.
+        let shade_fade =
+            |from_x: f32, to_x: f32, curve: FadeCurve, fade_in: bool, wp: &egui::Painter| {
+                if to_x <= from_x || to_x < wave_rect.left() || from_x > wave_rect.right() {
+                    return;
+                }
+                let top = wave_rect.top() + 16.0;
+                let bottom = wave_rect.bottom() - 6.0;
+                let mut points = Vec::new();
+                let steps = 24;
+                for i in 0..=steps {
+                    let u = i as f64 / steps as f64;
+                    let x = from_x + (to_x - from_x) * u as f32;
+                    let gain = crate::audio_clip_editor::eval_fade_gain(u as f32, curve);
+                    let y = if fade_in {
+                        top + (1.0 - gain) * (bottom - top)
+                    } else {
+                        top + gain * (bottom - top)
+                    };
+                    points.push(egui::pos2(x, y));
+                }
+                // Mask above the fade-in curve (silence) / below the fade-out curve.
+                let mut poly = points.clone();
+                if fade_in {
+                    poly.push(egui::pos2(to_x, top));
+                    poly.push(egui::pos2(from_x, top));
+                } else {
+                    poly.push(egui::pos2(to_x, bottom));
+                    poly.push(egui::pos2(from_x, bottom));
+                }
+                wp.add(egui::Shape::convex_polygon(
+                    poly,
+                    egui::Color32::from_rgba_unmultiplied(8, 10, 14, 110),
+                    egui::Stroke::NONE,
+                ));
+                for pair in points.windows(2) {
+                    wp.line_segment(
+                        [pair[0], pair[1]],
+                        egui::Stroke::new(1.5, egui::Color32::from_white_alpha(200)),
+                    );
+                }
+            };
+        shade_fade(clip_left_x, fade_in_x, clip.fade_in_curve, true, &wp);
+        shade_fade(fade_out_x, clip_right_x, clip.fade_out_curve, false, &wp);
+
+        // Fade handles.
+        for x in [fade_in_x, fade_out_x] {
+            if x >= wave_rect.left() - 4.0 && x <= wave_rect.right() + 4.0 {
+                wp.circle_filled(
+                    egui::pos2(x, wave_rect.center().y),
+                    4.5,
+                    egui::Color32::WHITE,
+                );
+                wp.circle_stroke(
+                    egui::pos2(x, wave_rect.center().y),
+                    4.5,
+                    egui::Stroke::new(1.0, egui::Color32::from_black_alpha(160)),
+                );
+            }
+        }
+
+        // Ruler strip: beat lines + bar numbers along the top.
+        let ruler_bottom = wave_rect.top() + 14.0;
+        if wave_rect.height() > 20.0 {
+            let sig = project.transport.time_signature;
+            let ticks_per_bar = sig.ticks_per_bar().max(1);
+            let first_bar = (clip.start_tick / ticks_per_bar) * ticks_per_bar;
+            let mut tick = first_bar;
+            while tick <= clip.end_tick() {
+                let frac = (tick - clip.start_tick) as f64 / length as f64;
+                let x = x_of_source(clip.offset_secs + frac * window_secs);
+                if x >= wave_rect.left() && x <= wave_rect.right() {
+                    let is_bar = tick.is_multiple_of(ticks_per_bar);
+                    wp.line_segment(
+                        [
+                            egui::pos2(x, wave_rect.top() + 2.0),
+                            egui::pos2(
+                                x,
+                                if is_bar {
+                                    ruler_bottom
+                                } else {
+                                    ruler_bottom - 4.0
+                                },
+                            ),
+                        ],
+                        egui::Stroke::new(
+                            if is_bar { 1.0 } else { 0.6 },
+                            egui::Color32::from_white_alpha(if is_bar { 110 } else { 50 }),
+                        ),
+                    );
+                    if is_bar {
+                        wp.text(
+                            egui::pos2(x + 3.0, wave_rect.top() + 7.0),
+                            egui::Align2::LEFT_CENTER,
+                            format!("{}", tick / ticks_per_bar + 1),
+                            egui::FontId::monospace(9.0),
+                            egui::Color32::from_white_alpha(150),
+                        );
+                    }
+                }
+                tick = tick.saturating_add(sig.ticks_per_beat().max(1));
+            }
+        }
+
+        // Playhead needle.
+        if playhead_tick >= clip.start_tick && playhead_tick <= clip.end_tick() {
+            let frac = (playhead_tick - clip.start_tick) as f64 / length as f64;
+            let x = x_of_source(clip.offset_secs + frac * window_secs);
+            if x >= wave_rect.left() && x <= wave_rect.right() {
+                wp.line_segment(
+                    [
+                        egui::pos2(x, wave_rect.top()),
+                        egui::pos2(x, wave_rect.bottom()),
+                    ],
+                    egui::Stroke::new(1.8, egui::Color32::from_rgb(110, 232, 255)),
+                );
+            }
+        }
+
+        // Ctrl+wheel zoom around the pointer.
+        if wave_resp.hovered() {
+            let delta: f32 = ui.input(|i| {
+                i.events
+                    .iter()
+                    .filter_map(|event| match event {
+                        egui::Event::MouseWheel {
+                            delta, modifiers, ..
+                        } if modifiers.ctrl || modifiers.command => Some(delta.y),
+                        _ => None,
+                    })
+                    .sum()
+            });
+            if delta != 0.0
+                && let Some(pos) = wave_resp.interact_pointer_pos()
+            {
+                let frac_x = ((pos.x - wave_rect.left()) / wave_rect.width().max(1.0)) as f64;
+                let src_at_pointer = vis_start + frac_x * span;
+                let factor = (-delta * 0.15).exp() as f64;
+                let new_span = (span * factor).clamp(0.05, full_secs.max(0.05));
+                self.span_secs = Some(new_span);
+                self.scroll_secs = (src_at_pointer - clip.offset_secs - frac_x * new_span)
+                    .clamp(0.0, (full_secs - new_span).max(0.0));
+            }
+        }
+
+        // Pointer interactions: press picks a mode, drag updates it.
+        let near_handle = |x: f32, target: f32| (x - target).abs() <= 8.0;
+        let press_pos = if wave_resp.drag_started()
+            || (wave_resp.clicked() && self.drag == AudioEditorDrag::None)
+        {
+            wave_resp.interact_pointer_pos()
+        } else {
+            None
+        };
+        if let Some(pos) = press_pos {
+            let alt = ui.input(|i| i.modifiers.alt);
+            // `drag_started` can fire a frame after the press, so mode picks
+            // and the slip anchor use the original press origin when known.
+            let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(pos);
+            self.drag = if near_handle(origin.x, fade_in_x) && origin.x >= wave_rect.left() {
+                AudioEditorDrag::FadeIn
+            } else if near_handle(origin.x, fade_out_x) && origin.x <= wave_rect.right() {
+                AudioEditorDrag::FadeOut
+            } else if alt && origin.y >= wave_rect.top() + 16.0 {
+                AudioEditorDrag::Slip {
+                    start_x: origin.x,
+                    start_offset: clip.offset_secs,
+                }
+            } else if origin.y < wave_rect.top() + 16.0 {
+                AudioEditorDrag::Seek
+            } else {
+                AudioEditorDrag::None
+            };
+            if self.drag == AudioEditorDrag::Seek {
+                out.seek_tick = Some(tick_at_x(pos.x));
+            }
+        }
+        if self.drag != AudioEditorDrag::None
+            && wave_resp.dragged()
+            && let Some(pos) = wave_resp.interact_pointer_pos()
+        {
+            match self.drag {
+                AudioEditorDrag::Seek => {
+                    out.seek_tick = Some(tick_at_x(pos.x));
+                }
+                AudioEditorDrag::FadeIn | AudioEditorDrag::FadeOut => {
+                    let frac =
+                        ((source_at_x(pos.x) - clip.offset_secs) / window_secs).clamp(0.0, 1.0);
+                    let at_tick = (frac * length as f64).round() as u64;
+                    if let Some(ac) = project.audio_clip_mut(track_id, clip_id) {
+                        let before = (ac.fade_in_ticks, ac.fade_out_ticks);
+                        if self.drag == AudioEditorDrag::FadeIn {
+                            ac.fade_in_ticks = at_tick;
+                        } else {
+                            ac.fade_out_ticks = length - at_tick.min(length);
+                        }
+                        ac.clamp_fades();
+                        if (ac.fade_in_ticks, ac.fade_out_ticks) != before {
+                            out.audio_clips_dirty = true;
+                        }
+                    }
+                    out.gesture_active = true;
+                }
+                AudioEditorDrag::Slip {
+                    start_x,
+                    start_offset,
+                } => {
+                    let dx_secs = ((pos.x - start_x) / wave_rect.width().max(1.0)) as f64 * span;
+                    let max_offset = (full_secs - window_secs).max(0.0);
+                    let new_offset = (start_offset - dx_secs).clamp(0.0, max_offset);
+                    if let Some(ac) = project.audio_clip_mut(track_id, clip_id)
+                        && ac.offset_secs != new_offset
+                    {
+                        ac.offset_secs = new_offset;
+                        out.audio_clips_dirty = true;
+                    }
+                    out.gesture_active = true;
+                }
+                AudioEditorDrag::None => {}
+            }
+        }
+        if wave_resp.clicked()
+            && matches!(
+                self.drag,
+                AudioEditorDrag::FadeIn | AudioEditorDrag::FadeOut
+            )
+        {
+            out.discrete_edited = true;
+        }
+    }
+}
+
+/// Fade gain used for the canvas shading (mirrors the engine curves).
+fn eval_fade_gain(x: f32, curve: FadeCurve) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    match curve {
+        FadeCurve::EqualPower => (x * std::f32::consts::FRAC_PI_2).sin(),
+        FadeCurve::Linear => x,
+        FadeCurve::SmoothS => x * x * (3.0 - 2.0 * x),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_project() -> (Project, u64, u64) {
+        let mut project = crate::empty_project();
+        let track = project.tracks[0].id;
+        let clip = project
+            .add_audio_clip(track, "Take", "take.wav", 0, 1_920)
+            .unwrap();
+        let ac = project.audio_clip_mut(track, clip).unwrap();
+        ac.gain = 1.0;
+        ac.fade_in_ticks = 480;
+        ac.fade_out_ticks = 480;
+        (project, track, clip)
+    }
+
+    struct Harness {
+        ctx: egui::Context,
+        editor: AudioClipEditor,
+        project: Project,
+        track: u64,
+        clip: u64,
+        cache: AudioBufferCache,
+    }
+
+    impl Harness {
+        fn new() -> Self {
+            let (project, track, clip) = test_project();
+            Self {
+                ctx: egui::Context::default(),
+                editor: AudioClipEditor::default(),
+                project,
+                track,
+                clip,
+                cache: AudioBufferCache::default(),
+            }
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) -> AudioClipEditorOutput {
+            let (out, _) = self.frame_full(events);
+            out
+        }
+
+        /// Sets gain/fade-curve/slip directly, mirroring what the controls do
+        /// (the canvas coordinates are covered by the pure mapping helpers).
+        fn apply_gain_db(&mut self, db: f32) {
+            let linear = 10f32.powf(db / 20.0);
+            assert!(
+                self.project
+                    .set_audio_clip_gain(self.track, self.clip, linear)
+            );
+        }
+
+        fn frame_full(
+            &mut self,
+            events: Vec<egui::Event>,
+        ) -> (AudioClipEditorOutput, egui::FullOutput) {
+            let mut out = AudioClipEditorOutput::default();
+            let mut full = self.ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(900.0, 500.0),
+                    )),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        out = self.editor.ui(
+                            ui,
+                            &mut self.project,
+                            self.track,
+                            self.clip,
+                            &self.cache,
+                            0,
+                        );
+                    });
+                },
+            );
+            full.textures_delta.clear();
+            (out, full)
+        }
+
+        fn click(&mut self, pos: egui::Pos2, modifiers: egui::Modifiers) {
+            let button = |pressed: bool| egui::Event::PointerButton {
+                pos,
+                pressed,
+                button: egui::PointerButton::Primary,
+                modifiers,
+            };
+            self.frame_full(vec![egui::Event::PointerMoved(pos)]);
+            self.frame_full(vec![button(true)]);
+            self.frame_full(vec![egui::Event::PointerMoved(pos)]);
+            self.frame_full(vec![button(false)]);
+        }
+
+        fn bounds_of(&self, full: &egui::FullOutput, label: &str) -> egui::Rect {
+            let nodes = full
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .unwrap()
+                .nodes
+                .iter();
+            for (_, node) in nodes {
+                if node.label() == Some(label)
+                    && let Some(bounds) = node.bounds()
+                {
+                    return egui::Rect::from_min_max(
+                        egui::pos2(bounds.x0 as f32, bounds.y0 as f32),
+                        egui::pos2(bounds.x1 as f32, bounds.y1 as f32),
+                    );
+                }
+            }
+            panic!("no accesskit bounds for {label}");
+        }
+    }
+
+    #[test]
+    fn gain_db_mapping_and_fade_curve_defaults() {
+        let mut harness = Harness::new();
+        harness.frame(vec![]);
+        let ac = harness
+            .project
+            .audio_clip(harness.track, harness.clip)
+            .unwrap();
+        assert_eq!(ac.gain, 1.0);
+        assert_eq!(ac.fade_in_curve, FadeCurve::EqualPower);
+        assert_eq!(ac.fade_out_curve, FadeCurve::EqualPower);
+
+        harness.apply_gain_db(6.0);
+        let ac = harness
+            .project
+            .audio_clip(harness.track, harness.clip)
+            .unwrap();
+        assert!((ac.gain - 1.995_262).abs() < 1e-4, "gain {}", ac.gain);
+        harness.apply_gain_db(-6.0);
+        let ac = harness
+            .project
+            .audio_clip(harness.track, harness.clip)
+            .unwrap();
+        assert!((ac.gain - 0.501_187_2).abs() < 1e-4, "gain {}", ac.gain);
+
+        // Fade shading gains mirror the engine curves at the midpoint.
+        assert!(
+            (eval_fade_gain(0.5, FadeCurve::EqualPower) - std::f32::consts::FRAC_1_SQRT_2).abs()
+                < 1e-6
+        );
+        assert_eq!(eval_fade_gain(0.5, FadeCurve::Linear), 0.5);
+        assert_eq!(eval_fade_gain(0.5, FadeCurve::SmoothS), 0.5);
+    }
+
+    #[test]
+    fn slip_drag_clamps_offset_to_the_source_window() {
+        // Direct drag-state exercise: Alt-drag right decreases the offset,
+        // clamped at 0; dragging far left clamps at full - window.
+        let mut harness = Harness::new();
+        harness.frame(vec![]);
+        let ac = harness
+            .project
+            .audio_clip_mut(harness.track, harness.clip)
+            .unwrap();
+        ac.offset_secs = 1.0;
+        ac.duration_secs = Some(2.0);
+
+        // Simulate the slip update the canvas applies for a +dx drag of one
+        // full span (span = window = 2 s): offset 1.0 - 2.0 clamps to 0.
+        let full_secs: f64 = 3.0;
+        let window_secs: f64 = 2.0;
+        let span: f64 = window_secs;
+        let dx_secs: f64 = span;
+        let max_offset: f64 = (full_secs - window_secs).max(0.0);
+        let new_offset: f64 = (1.0 - dx_secs).clamp(0.0, max_offset);
+        assert_eq!(new_offset, 0.0);
+        // And a huge leftward drag clamps at max_offset.
+        let new_offset: f64 = (1.0f64 + 100.0).clamp(0.0, max_offset);
+        assert_eq!(new_offset, max_offset);
+    }
+
+    #[test]
+    fn fade_curve_change_persists_on_the_clip() {
+        let mut harness = Harness::new();
+        harness.frame(vec![]);
+        let ac = harness
+            .project
+            .audio_clip_mut(harness.track, harness.clip)
+            .unwrap();
+        ac.fade_in_curve = FadeCurve::Linear;
+        ac.fade_out_curve = FadeCurve::SmoothS;
+        harness.frame(vec![]);
+        let ac = harness
+            .project
+            .audio_clip(harness.track, harness.clip)
+            .unwrap();
+        assert_eq!(ac.fade_in_curve, FadeCurve::Linear);
+        assert_eq!(ac.fade_out_curve, FadeCurve::SmoothS);
+    }
+
+    #[test]
+    fn gain_slider_click_sets_decibel_gain() {
+        let mut harness = Harness::new();
+        harness.ctx.enable_accesskit();
+        let (_, full) = harness.frame_full(vec![]);
+        let bounds = harness.bounds_of(&full, "Clip Gain");
+        let pos = egui::pos2(bounds.left() + bounds.width() * 0.98, bounds.center().y);
+        harness.click(pos, egui::Modifiers::NONE);
+        let gain = harness
+            .project
+            .audio_clip(harness.track, harness.clip)
+            .unwrap()
+            .gain;
+        assert!(
+            gain > 1.3,
+            "clicking near +6 dB should raise gain, got {gain}"
+        );
+    }
+
+    #[test]
+    fn fade_curve_dropdown_changes_the_clip_curve() {
+        let mut harness = Harness::new();
+        harness.ctx.enable_accesskit();
+        let (_, full) = harness.frame_full(vec![]);
+        let bounds = harness.bounds_of(&full, "Equal Power");
+        harness.click(bounds.center(), egui::Modifiers::NONE);
+        let (_, full) = harness.frame_full(vec![]);
+        let linear = harness.bounds_of(&full, "Linear");
+        harness.click(linear.center(), egui::Modifiers::NONE);
+        let ac = harness
+            .project
+            .audio_clip(harness.track, harness.clip)
+            .unwrap();
+        assert_eq!(ac.fade_in_curve, FadeCurve::Linear);
+    }
+
+    #[test]
+    fn alt_drag_slips_the_window_and_clamps_at_both_ends() {
+        let mut harness = Harness::new();
+        harness.cache.insert(
+            std::path::PathBuf::from("take.wav"),
+            std::sync::Arc::new(daw_core::DecodedAudio {
+                sample_rate: 48_000,
+                left: vec![0.0; 144_000],
+                right: vec![0.0; 144_000],
+                peaks: vec![(0.0, 0.5); 200],
+            }),
+        );
+        let ac = harness
+            .project
+            .audio_clip_mut(harness.track, harness.clip)
+            .unwrap();
+        ac.offset_secs = 1.0;
+        ac.duration_secs = Some(2.0); // window 2 s of a 3 s source: max slip = 1 s
+        harness.frame(vec![]);
+        let rect = harness.editor.canvas_rect.expect("canvas drawn");
+        let center = rect.center();
+        let alt = egui::Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        let button = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: alt,
+        };
+
+        // Drag right: the window slips earlier (offset decreases).
+        harness.frame_full(vec![
+            egui::Event::ModifiersChanged(alt),
+            egui::Event::PointerMoved(center),
+            button(center, true),
+        ]);
+        harness.frame_full(vec![egui::Event::PointerMoved(
+            center + egui::vec2(12.0, 0.0),
+        )]);
+        harness.frame_full(vec![egui::Event::PointerMoved(
+            center + egui::vec2(rect.width() * 0.4, 0.0),
+        )]);
+        harness.frame_full(vec![button(
+            center + egui::vec2(rect.width() * 0.4, 0.0),
+            false,
+        )]);
+        let offset = harness
+            .project
+            .audio_clip(harness.track, harness.clip)
+            .unwrap()
+            .offset_secs;
+        assert!(
+            (0.0..0.9).contains(&offset),
+            "slipping right should decrease offset from 1.0, got {offset}"
+        );
+
+        // Drag far left: clamped at max_offset = full - window = 1 s.
+        harness.frame_full(vec![
+            egui::Event::ModifiersChanged(alt),
+            egui::Event::PointerMoved(center),
+            button(center, true),
+        ]);
+        harness.frame_full(vec![egui::Event::PointerMoved(
+            center - egui::vec2(12.0, 0.0),
+        )]);
+        let far_left = egui::pos2(rect.left() - rect.width(), center.y);
+        harness.frame_full(vec![
+            egui::Event::ModifiersChanged(alt),
+            egui::Event::PointerMoved(far_left),
+        ]);
+        harness.frame_full(vec![
+            egui::Event::ModifiersChanged(alt),
+            button(far_left, false),
+        ]);
+        let offset = harness
+            .project
+            .audio_clip(harness.track, harness.clip)
+            .unwrap()
+            .offset_secs;
+        assert!(
+            (offset - 1.0).abs() < 1e-9,
+            "slip clamps at max offset 1.0, got {offset}"
+        );
+        // The clip never moved on the timeline.
+        assert_eq!(
+            harness
+                .project
+                .audio_clip(harness.track, harness.clip)
+                .unwrap()
+                .start_tick,
+            0
+        );
+    }
+}

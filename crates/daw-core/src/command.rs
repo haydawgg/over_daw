@@ -205,6 +205,8 @@ pub struct ScheduledAudioClip {
     /// Fade lengths in ticks (equal-power curve).
     pub fade_in_ticks: u64,
     pub fade_out_ticks: u64,
+    pub fade_in_curve: crate::model::FadeCurve,
+    pub fade_out_curve: crate::model::FadeCurve,
     pub buffer: Arc<DecodedAudio>,
 }
 

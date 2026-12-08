@@ -197,7 +197,7 @@ struct AutoDrag {
     bend: Option<(f32, f32)>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum TimelineDrag {
     None,
     ScrubbingRuler,
@@ -227,6 +227,13 @@ enum TimelineDrag {
         track_id: u64,
         clip_id: u64,
         fade_out: bool,
+    },
+    /// Alt+drag inside an audio clip: slip the source window without moving the clip.
+    Slip {
+        track_id: u64,
+        clip_id: u64,
+        start_x: f32,
+        start_offset_secs: f64,
     },
 }
 
@@ -1327,7 +1334,23 @@ Double-click or press F2 to rename · right-click for track options"
                                         *selected_clip = Some(hit);
                                         let pointer_tick =
                                             pointer_tick(pos, lane_rect, px_per_tick);
-                                        self.drag = match is_resize {
+                                        let slip = match hit {
+                                            SelectedClip::Audio(cid)
+                                                if ui.input(|i| i.modifiers.alt)
+                                                    && is_resize.is_none() =>
+                                            {
+                                                project.audio_clip(track_id, cid).map(|ac| {
+                                                    TimelineDrag::Slip {
+                                                        track_id,
+                                                        clip_id: cid,
+                                                        start_x: pos.x,
+                                                        start_offset_secs: ac.offset_secs,
+                                                    }
+                                                })
+                                            }
+                                            _ => None,
+                                        };
+                                        self.drag = slip.unwrap_or(match is_resize {
                                             Some(start) => TimelineDrag::Trimming {
                                                 track_id,
                                                 clip: hit,
@@ -1339,7 +1362,7 @@ Double-click or press F2 to rename · right-click for track options"
                                                 grab_offset_ticks: pointer_tick as i64
                                                     - cstart as i64,
                                             },
-                                        };
+                                        });
                                     }
                                 } else if lane_resp.double_clicked()
                                     && let Some(pos) = lane_resp.interact_pointer_pos()
@@ -1843,6 +1866,59 @@ Double-click or press F2 to rename · right-click for track options"
                                         }
                                     }
                                 }
+                                // Automatic crossfade X-zones for overlapping neighbors.
+                                {
+                                    let mut sorted: Vec<&daw_core::AudioClip> = project.tracks
+                                        [track_idx]
+                                        .audio_clips
+                                        .iter()
+                                        .collect();
+                                    sorted.sort_by_key(|ac| (ac.start_tick, ac.id));
+                                    for pair in sorted.windows(2) {
+                                        let (a, b) = (pair[0], pair[1]);
+                                        let a_end = a
+                                            .start_tick
+                                            .saturating_add(a.length_ticks);
+                                        let b_end = b
+                                            .start_tick
+                                            .saturating_add(b.length_ticks);
+                                        if a_end <= b.start_tick
+                                            || b.start_tick <= a.start_tick
+                                            || a_end >= b_end
+                                        {
+                                            continue;
+                                        }
+                                        let x0 = lane_rect.left()
+                                            + b.start_tick as f32 * px_per_tick;
+                                        let x1 = lane_rect.left()
+                                            + a_end as f32 * px_per_tick;
+                                        let zone = egui::Rect::from_min_max(
+                                            egui::pos2(x0, lane_rect.top()),
+                                            egui::pos2(x1, lane_rect.bottom()),
+                                        );
+                                        if x1 <= x0 || !lp.clip_rect().intersects(zone) {
+                                            continue;
+                                        }
+                                        let stroke = egui::Stroke::new(
+                                            1.0,
+                                            egui::Color32::from_white_alpha(90),
+                                        );
+                                        lp.line_segment(
+                                            [
+                                                egui::pos2(x0, lane_rect.top()),
+                                                egui::pos2(x1, lane_rect.bottom()),
+                                            ],
+                                            stroke,
+                                        );
+                                        lp.line_segment(
+                                            [
+                                                egui::pos2(x0, lane_rect.bottom()),
+                                                egui::pos2(x1, lane_rect.top()),
+                                            ],
+                                            stroke,
+                                        );
+                                    }
+                                }
                                 // Live recording preview block on armed track.
                                 if let Some((rec_track, rec_start, rec_end)) = recording_preview
                                     && rec_track == track_id
@@ -2166,6 +2242,56 @@ Double-click or press F2 to rename · right-click for track options"
                                             mark_clip_edit(&mut out, SelectedClip::Audio(clip_id));
                                         } else {
                                             out.gesture_active = true;
+                                        }
+                                    }
+                                }
+                                TimelineDrag::Slip {
+                                    track_id,
+                                    clip_id,
+                                    start_x,
+                                    start_offset_secs,
+                                } => {
+                                    let source_path =
+                                        project.audio_clip(track_id, clip_id).map(|ac| {
+                                            (ac.file_path.clone(), ac.start_tick)
+                                        });
+                                    if let Some(pos) = pointer
+                                        && let Some((path, clip_start)) = source_path
+                                        && let Some(buf) =
+                                            audio_cache.get_cached(std::path::Path::new(&path))
+                                    {
+                                        let full_secs = buf.duration_secs();
+                                        if let Some(ac) =
+                                            project.audio_clip_mut(track_id, clip_id)
+                                        {
+                                            let window_secs =
+                                                ac.source_duration_secs(&tempo);
+                                            let max_offset =
+                                                (full_secs - window_secs).max(0.0);
+                                            let dtick = ((pos.x - start_x)
+                                                / px_per_tick.max(1e-4))
+                                                .round() as i64;
+                                            let delta_secs = tempo.tick_to_seconds(
+                                                clip_start.saturating_add_signed(dtick),
+                                            ) - tempo.tick_to_seconds(clip_start);
+                                            let new_offset = (start_offset_secs
+                                                - delta_secs)
+                                                .clamp(0.0, max_offset);
+                                            if (ac.offset_secs - new_offset).abs()
+                                                > f64::EPSILON
+                                            {
+                                                ac.offset_secs = new_offset;
+                                                out.audio_clips_dirty = true;
+                                            }
+                                            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                                            if release {
+                                                mark_clip_edit(
+                                                    &mut out,
+                                                    SelectedClip::Audio(clip_id),
+                                                );
+                                            } else {
+                                                out.gesture_active = true;
+                                            }
                                         }
                                     }
                                 }
@@ -2733,7 +2859,9 @@ Double-click or press F2 to rename · right-click for track options"
         if !release
             && matches!(
                 self.drag,
-                TimelineDrag::Moving { .. } | TimelineDrag::Trimming { .. }
+                TimelineDrag::Moving { .. }
+                    | TimelineDrag::Trimming { .. }
+                    | TimelineDrag::Slip { .. }
             )
         {
             out.gesture_active = true;
