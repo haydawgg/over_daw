@@ -1207,4 +1207,43 @@ mod tests {
         assert_eq!(stem.frames_written, 384_000);
         let _ = std::fs::remove_file(&stem_path);
     }
+
+    #[test]
+    fn stem_loop_renders_each_track_to_its_own_file() {
+        let mut project = Project::demo_4bar();
+        let lead = project.tracks[0].id;
+        let bass = project.add_track("Bass").unwrap();
+        let bar = project.transport.time_signature.ticks_per_bar();
+        let clip = project.add_clip(bass, "Bass", 0, bar).unwrap();
+        project.add_note(bass, clip, 36, 110, 0, bar / 2).unwrap();
+        let config = ExportConfig {
+            sample_rate: 48_000,
+            tail_secs: 0.0,
+            ..ExportConfig::default()
+        };
+        let mut decoded = Vec::new();
+        for (index, track_id) in [lead, bass].into_iter().enumerate() {
+            let path = temp_wav_path(&format!("stem_{index}"));
+            let summary = export_tracks_to_wav(
+                &project,
+                &path,
+                config,
+                ExportOptions {
+                    overwrite: true,
+                    ..ExportOptions::default()
+                },
+                &[track_id],
+            )
+            .unwrap();
+            assert!(summary.frames_written > 0);
+            let audio = crate::decode_audio_file(&path).unwrap();
+            assert!(
+                audio.peaks.iter().any(|(l, r)| *l > 0.01 || *r > 0.01),
+                "stem {index} silent"
+            );
+            decoded.push(audio.left.clone());
+            let _ = std::fs::remove_file(&path);
+        }
+        assert_ne!(decoded[0], decoded[1], "stems carry independent content");
+    }
 }

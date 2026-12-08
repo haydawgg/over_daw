@@ -20,6 +20,9 @@ struct Render {
     allow_missing_media: bool,
     #[serde(default)]
     track_id: Option<u64>,
+    /// Stem mode: render each `(track_id, destination)` to its own WAV.
+    #[serde(default)]
+    stems: Option<Vec<(u64, PathBuf)>>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -204,20 +207,100 @@ pub fn run_requested() -> Option<io::Result<()>> {
                 progress_done: Some(&progress_done),
                 progress_total: Some(&progress_total),
             };
-            let rendered = match job.track_id {
-                Some(id) => daw_engine::export_tracks_to_wav(
-                    &job.project,
-                    &job.path,
-                    job.config,
-                    options,
-                    &[id],
-                ),
-                None => daw_engine::export_project_to_wav_with_options(
-                    &job.project,
-                    &job.path,
-                    job.config,
-                    options,
-                ),
+            let rendered = if let Some(stems) = job.stems.clone() {
+                // Stems: render each track to its own file, publishing
+                // cumulative progress across the whole set.
+                let rate = job.config.sample_rate.clamp(8_000, 192_000);
+                let (start_tick, end_tick) = job.config.range.bounds(&job.project);
+                let tempo = job.project.tempo_map();
+                let song_frames = tempo
+                    .tick_to_sample(end_tick, rate)
+                    .saturating_sub(tempo.tick_to_sample(start_tick, rate));
+                let tail_secs = if job.config.tail_secs.is_finite() {
+                    job.config.tail_secs.clamp(0.0, 10.0)
+                } else {
+                    0.0
+                };
+                let per_stem =
+                    song_frames + (f64::from(tail_secs) * f64::from(rate)).round() as u64;
+                progress_total.store(per_stem * stems.len() as u64, Ordering::Relaxed);
+                let mut completed = 0_u64;
+                let mut aggregate = ExportSummary {
+                    frames_written: 0,
+                    duration_secs: 0.0,
+                    peak_amplitude: 0.0,
+                };
+                let mut failure: Option<ExportError> = None;
+                for (track_id, stem_path) in &stems {
+                    let stem_done = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+                    let stem_total = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+                    let stem_finished = std::sync::Arc::new(AtomicBool::new(false));
+                    let forwarder = {
+                        let done = std::sync::Arc::clone(&progress_done);
+                        let stem_done = std::sync::Arc::clone(&stem_done);
+                        let stop = std::sync::Arc::clone(&stem_finished);
+                        let base = completed;
+                        std::thread::spawn(move || {
+                            while !stop.load(Ordering::Relaxed) {
+                                done.store(
+                                    base + stem_done.load(Ordering::Relaxed),
+                                    Ordering::Relaxed,
+                                );
+                                std::thread::sleep(Duration::from_millis(50));
+                            }
+                        })
+                    };
+                    let stem_options = ExportOptions {
+                        overwrite: true,
+                        allow_missing_media: job.allow_missing_media,
+                        project_path: job.origin.as_deref(),
+                        progress_done: Some(&stem_done),
+                        progress_total: Some(&stem_total),
+                    };
+                    let result = daw_engine::export_tracks_to_wav(
+                        &job.project,
+                        stem_path,
+                        job.config,
+                        stem_options,
+                        &[*track_id],
+                    );
+                    stem_finished.store(true, Ordering::Relaxed);
+                    let _ = forwarder.join();
+                    match result {
+                        Ok(summary) => {
+                            completed += summary.frames_written;
+                            progress_done.store(completed, Ordering::Relaxed);
+                            aggregate.frames_written += summary.frames_written;
+                            aggregate.duration_secs += summary.duration_secs;
+                            aggregate.peak_amplitude =
+                                aggregate.peak_amplitude.max(summary.peak_amplitude);
+                        }
+                        Err(err) => {
+                            failure = Some(err);
+                            break;
+                        }
+                    }
+                }
+                match failure {
+                    Some(err) => Err(err),
+                    None => Ok(aggregate),
+                }
+            } else {
+                match job.track_id {
+                    Some(id) => daw_engine::export_tracks_to_wav(
+                        &job.project,
+                        &job.path,
+                        job.config,
+                        options,
+                        &[id],
+                    ),
+                    None => daw_engine::export_project_to_wav_with_options(
+                        &job.project,
+                        &job.path,
+                        job.config,
+                        options,
+                    ),
+                }
             };
             finished.store(true, Ordering::Relaxed);
             if let Some(heartbeat) = heartbeat {
@@ -254,6 +337,7 @@ pub fn export(
             overwrite,
             allow_missing_media,
             track_id: None,
+            stems: None,
         },
         Some(cancel),
         progress,
@@ -277,9 +361,41 @@ pub fn render_track(
             overwrite: true,
             allow_missing_media: false,
             track_id: Some(track_id),
+            stems: None,
         },
         None,
         None,
+    )
+}
+
+/// Renders each `(track_id, destination)` stem to its own WAV in a worker.
+#[allow(clippy::too_many_arguments)]
+pub fn export_stems(
+    project: Project,
+    stems: Vec<(u64, PathBuf)>,
+    origin: Option<PathBuf>,
+    config: ExportConfig,
+    allow_missing_media: bool,
+    cancel: &AtomicBool,
+    progress: Option<(&AtomicU64, &AtomicU64)>,
+) -> Result<ExportSummary, ExportError> {
+    let first_path = stems
+        .first()
+        .map(|(_, path)| path.clone())
+        .unwrap_or_default();
+    run_render(
+        Render {
+            project,
+            path: first_path,
+            origin,
+            config,
+            overwrite: true,
+            allow_missing_media,
+            track_id: None,
+            stems: Some(stems),
+        },
+        Some(cancel),
+        progress,
     )
 }
 
