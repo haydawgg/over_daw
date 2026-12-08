@@ -339,6 +339,8 @@ impl DawApp {
     /// Sets up the starting state for a developer screenshot.
     fn apply_capture_scenario(&mut self, scenario: capture::Scenario) {
         use capture::Scenario;
+        // Screenshots never show the tip strip, whatever the saved preference says.
+        self.tips_dismissed = true;
         if scenario == Scenario::Empty {
             return;
         }
