@@ -219,6 +219,8 @@ impl DawApp {
                     fade_out_curve: daw_core::FadeCurve::EqualPower,
                     looped: false,
                     loop_length_ticks: None,
+                    takes: Vec::new(),
+                    active_take: 0,
                 });
                 self.timeline.selection.retain(|&(id, _)| id != track_id);
                 if self.selected_track_id == Some(track_id) {

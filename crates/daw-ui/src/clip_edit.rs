@@ -85,10 +85,21 @@ impl SelectedClip {
                 for point in &mut right.control_events {
                     point.id = project.allocate_id();
                 }
+                // Takes split with the clip so each half can comp independently.
+                for take in &mut right.takes {
+                    take.notes = notes_in_range(&take.notes, cut, length);
+                    take.control_events =
+                        control_points_in_range(&take.control_events, cut, length);
+                }
+                right.reassign_note_ids(|| project.allocate_id());
                 let left = project.clip_mut(track, id)?;
                 left.length_ticks = cut;
                 left.notes = notes_in_range(&left.notes, 0, cut);
                 left.control_events.retain(|p| p.tick < cut);
+                for take in &mut left.takes {
+                    take.notes = notes_in_range(&take.notes, 0, cut);
+                    take.control_events.retain(|p| p.tick < cut);
+                }
                 let selected = Self::Midi(right.id);
                 project.track_mut(track)?.clips.push(right);
                 Some(selected)
@@ -98,7 +109,12 @@ impl SelectedClip {
                 right.id = project.allocate_id();
                 right.start_tick = tick;
                 let tempo = project.tempo_map();
-                right.offset_secs += source_seconds(&right, &tempo, start, tick);
+                let delta_secs = source_seconds(&right, &tempo, start, tick);
+                right.offset_secs += delta_secs;
+                // Takes ride the same slip so switching stays aligned.
+                for take in &mut right.takes {
+                    take.offset_secs += delta_secs;
+                }
                 // Each half keeps only the fade at its outer edge.
                 right.fade_in_ticks = 0;
                 right.set_length_ticks(length - cut);
@@ -314,5 +330,63 @@ mod tests {
             project.clip(track, right).unwrap().control_events[0].id,
             project.clip(track, clip).unwrap().control_events[0].id
         );
+    }
+
+    #[test]
+    fn split_copies_takes_to_both_halves_for_comping() {
+        use daw_core::{MidiNote, MidiTake};
+
+        let mut project = crate::empty_project();
+        let track = project.tracks[0].id;
+        let clip = project.add_clip(track, "Comp", 0, 3_840).unwrap();
+        let main_id = project.add_note(track, clip, 60, 100, 0, 480).unwrap();
+        let alt_id = project.allocate_id();
+        let main_notes = project.clip(track, clip).unwrap().notes.clone();
+        project.clip_mut(track, clip).unwrap().takes = vec![
+            MidiTake {
+                name: "Take 1".to_owned(),
+                notes: main_notes,
+                control_events: Vec::new(),
+            },
+            MidiTake {
+                name: "Take 2".to_owned(),
+                notes: vec![MidiNote {
+                    id: alt_id,
+                    pitch: 62,
+                    velocity: 100,
+                    start_tick: 2_880,
+                    duration_ticks: 480,
+                }],
+                control_events: Vec::new(),
+            },
+        ];
+
+        let SelectedClip::Midi(right) = SelectedClip::Midi(clip)
+            .split(&mut project, track, 1_920)
+            .unwrap()
+        else {
+            panic!("expected MIDI clip");
+        };
+        let left = project.clip(track, clip).unwrap();
+        let right_clip = project.clip(track, right).unwrap();
+        assert_eq!(left.takes.len(), 2);
+        assert_eq!(right_clip.takes.len(), 2);
+        // Take 2 lives only in the right half, rebased to its local ticks.
+        assert!(left.takes[1].notes.is_empty());
+        assert_eq!(right_clip.takes[1].notes.len(), 1);
+        assert_eq!(
+            (
+                right_clip.takes[1].notes[0].start_tick,
+                right_clip.takes[1].notes[0].pitch
+            ),
+            (960, 62)
+        );
+        // IDs are fresh on the right half (no collision with the left).
+        assert_ne!(right_clip.takes[1].notes[0].id, alt_id);
+        // Each half can switch takes independently.
+        assert!(project.set_midi_clip_take(track, right, 1));
+        assert_eq!(project.clip(track, right).unwrap().notes[0].pitch, 62);
+        assert_eq!(project.clip(track, clip).unwrap().active_take, 0);
+        let _ = main_id;
     }
 }

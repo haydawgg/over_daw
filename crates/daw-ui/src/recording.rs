@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use daw_core::{
-    Command, LiveMidiEvent, MidiControlKind, MidiControlPoint, MidiNote, Project,
+    Command, LiveMidiEvent, MidiControlKind, MidiControlPoint, MidiNote, MidiTake, Project,
     TelemetrySnapshot, TempoMap, monotonic_ns,
 };
 use daw_engine::{TimedMidiEvent, clap_host::ClapTrackCommand};
@@ -28,6 +28,15 @@ enum RecordPhase {
         active_notes: HashMap<u8, (u64, u8)>,
         notes: Vec<MidiNote>,
         control_events: Vec<MidiControlPoint>,
+        /// Loop length in ticks when loop recording is armed (0 = off).
+        loop_len_ticks: u64,
+        /// Completed loop wraps seen via timestamps (cumulative tick base).
+        wrap_count: u64,
+        last_raw_tick: u64,
+        /// Playhead tick at the previous poll (audio wrap detection).
+        prev_playhead_tick: u64,
+        /// Audio pass start frames within `AudioTake.samples` (loop wraps).
+        audio_pass_frames: Vec<usize>,
     },
 }
 
@@ -59,6 +68,9 @@ pub(super) struct UnsavedTake {
     samples: Vec<f32>,
     sample_rate: u32,
     dropped: u64,
+    /// Loop-pass source offsets (seconds) captured before the save failed.
+    take_offsets: Vec<f64>,
+    loop_span: Option<(u64, u64)>,
 }
 
 /// Audio input and recording state: the shared input stream, monitoring, the
@@ -266,41 +278,64 @@ impl DawApp {
         ))
     }
 
+    /// Cumulative tick relative to the recording start: loop wraps observed
+    /// in timestamps advance the base by the loop length so each pass keeps
+    /// increasing ticks (pass N = `[N*loop_len, (N+1)*loop_len)`).
+    pub(super) fn record_rel_tick(&mut self, at_ns: u64) -> u64 {
+        let raw = self.tick_at_ns(at_ns);
+        let Some(session) = &mut self.recording.session else {
+            return 0;
+        };
+        let RecordPhase::Recording {
+            start_tick,
+            loop_len_ticks,
+            wrap_count,
+            last_raw_tick,
+            ..
+        } = &mut session.phase
+        else {
+            return 0;
+        };
+        if *loop_len_ticks > 0
+            && raw < *last_raw_tick
+            && *last_raw_tick - raw >= (*loop_len_ticks / 8).max(1)
+        {
+            *wrap_count += 1;
+        }
+        *last_raw_tick = raw;
+        (raw + *wrap_count * *loop_len_ticks).saturating_sub(*start_tick)
+    }
+
     pub(super) fn record_note_on(&mut self, pitch: u8, velocity: u8, at_ns: u64) {
-        let now_tick = self.tick_at_ns(at_ns);
+        let rel = self.record_rel_tick(at_ns);
         if let Some(session) = &mut self.recording.session
             && let RecordPhase::Recording {
-                start_tick,
                 active_notes,
                 notes,
-                control_events: _,
+                ..
             } = &mut session.phase
+            && let Some((prev_start, prev_vel)) = active_notes.insert(pitch, (rel, velocity))
         {
-            let rel = now_tick.saturating_sub(*start_tick);
-            if let Some((prev_start, prev_vel)) = active_notes.insert(pitch, (rel, velocity)) {
-                notes.push(MidiNote {
-                    id: 0,
-                    pitch,
-                    velocity: prev_vel.clamp(1, 127),
-                    start_tick: prev_start,
-                    duration_ticks: rel.saturating_sub(prev_start).max(60),
-                });
-            }
+            notes.push(MidiNote {
+                id: 0,
+                pitch,
+                velocity: prev_vel.clamp(1, 127),
+                start_tick: prev_start,
+                duration_ticks: rel.saturating_sub(prev_start).max(60),
+            });
         }
     }
 
     pub(super) fn record_note_off(&mut self, pitch: u8, at_ns: u64) {
-        let now_tick = self.tick_at_ns(at_ns);
+        let rel = self.record_rel_tick(at_ns);
         if let Some(session) = &mut self.recording.session
             && let RecordPhase::Recording {
-                start_tick,
                 active_notes,
                 notes,
-                control_events: _,
+                ..
             } = &mut session.phase
             && let Some((note_start, velocity)) = active_notes.remove(&pitch)
         {
-            let rel = now_tick.saturating_sub(*start_tick);
             notes.push(MidiNote {
                 id: 0,
                 pitch,
@@ -317,17 +352,13 @@ impl DawApp {
         if !kind.is_persistable() {
             return;
         }
-        let now_tick = self.tick_at_ns(at_ns);
+        let rel = self.record_rel_tick(at_ns);
         if let Some(session) = &mut self.recording.session
-            && let RecordPhase::Recording {
-                start_tick,
-                control_events,
-                ..
-            } = &mut session.phase
+            && let RecordPhase::Recording { control_events, .. } = &mut session.phase
         {
             control_events.push(MidiControlPoint {
                 id: 0,
-                tick: now_tick.saturating_sub(*start_tick),
+                tick: rel,
                 kind,
                 value: kind.clamp_value(value),
             });
@@ -399,7 +430,16 @@ impl DawApp {
         };
         let source = if audio.is_some() { "audio" } else { "MIDI" };
         self.sync_armed_track();
-        self.send_command(Command::SetLoopEnabled(false));
+        // Loop stays enabled in the engine so loop recordings capture one
+        // take per pass (finish_recording re-syncs the flag either way).
+        let loop_len_ticks = {
+            let region = self.project.transport.loop_region;
+            if region.enabled && region.is_valid() {
+                region.length_ticks()
+            } else {
+                0
+            }
+        };
 
         let sig = self.project.transport.time_signature;
         let total_beats = u32::from(self.recording.count_in_bars) * u32::from(sig.numerator.max(1));
@@ -436,6 +476,11 @@ impl DawApp {
                     active_notes: HashMap::new(),
                     notes: Vec::new(),
                     control_events: Vec::new(),
+                    loop_len_ticks,
+                    wrap_count: 0,
+                    last_raw_tick: start_tick,
+                    prev_playhead_tick: start_tick,
+                    audio_pass_frames: Vec::new(),
                 },
             });
             self.set_status(format!("Recording {source}…"), false, ui_time);
@@ -443,6 +488,7 @@ impl DawApp {
     }
 
     pub(super) fn finish_recording(&mut self, ui_time: f64, commit: bool) -> bool {
+        let cum_rel_end = self.record_rel_tick(monotonic_ns());
         let Some(session) = self.recording.session.take() else {
             return false;
         };
@@ -462,6 +508,9 @@ impl DawApp {
             active_notes,
             mut notes,
             mut control_events,
+            loop_len_ticks,
+            audio_pass_frames,
+            ..
         } = phase
         else {
             self.send_command(Command::CancelCountIn);
@@ -473,11 +522,17 @@ impl DawApp {
             return false;
         }
         if let Some(take) = audio {
-            return self.finish_audio_take(track_id, start_tick, take, ui_time);
+            return self.finish_audio_take(
+                track_id,
+                start_tick,
+                take,
+                loop_len_ticks,
+                &audio_pass_frames,
+                ui_time,
+            );
         }
 
-        let end_tick = self.tick_at_ns(monotonic_ns()).max(start_tick);
-        let rel_end = end_tick.saturating_sub(start_tick);
+        let rel_end = cum_rel_end;
         for (pitch, (note_start, velocity)) in active_notes {
             notes.push(MidiNote {
                 id: 0,
@@ -490,6 +545,120 @@ impl DawApp {
         if notes.is_empty() && control_events.is_empty() {
             self.set_status("Recording stopped (no MIDI notes captured)", false, ui_time);
             return false;
+        }
+
+        // Loop recording: partition cumulative ticks into passes and keep
+        // each as a take on a clip spanning exactly the loop region.
+        let region = self.project.transport.loop_region;
+        if loop_len_ticks > 0
+            && region.enabled
+            && region.is_valid()
+            && region.start_tick == start_tick
+            && region.length_ticks() == loop_len_ticks
+        {
+            let loop_len = loop_len_ticks;
+            let max_cum_end = notes
+                .iter()
+                .map(|n| n.end_tick())
+                .max()
+                .unwrap_or(0)
+                .max(
+                    control_events
+                        .iter()
+                        .map(|p| p.tick.saturating_add(1))
+                        .max()
+                        .unwrap_or(0),
+                )
+                .max(rel_end);
+            let pass_count = (max_cum_end.div_ceil(loop_len)).max(1) as usize;
+            let active_pass = pass_count - 1;
+            let note_total = notes.len();
+            let Some(clip_id) =
+                self.project
+                    .add_clip(track_id, "Recorded MIDI", region.start_tick, loop_len)
+            else {
+                return false;
+            };
+            let mut takes = Vec::new();
+            for pass in 0..pass_count {
+                let base = pass as u64 * loop_len;
+                let mut take_notes = Vec::new();
+                for note in &notes {
+                    if note.start_tick < base || note.start_tick >= base + loop_len {
+                        continue;
+                    }
+                    let local_start = note.start_tick - base;
+                    let local_end =
+                        (note.end_tick().min(base + loop_len) - base).max(local_start + 1);
+                    let id = if pass == active_pass {
+                        match self.project.add_note(
+                            track_id,
+                            clip_id,
+                            note.pitch,
+                            note.velocity,
+                            local_start,
+                            local_end - local_start,
+                        ) {
+                            Some(id) => id,
+                            None => continue,
+                        }
+                    } else {
+                        self.project.allocate_id()
+                    };
+                    take_notes.push(MidiNote {
+                        id,
+                        pitch: note.pitch,
+                        velocity: note.velocity,
+                        start_tick: local_start,
+                        duration_ticks: local_end - local_start,
+                    });
+                }
+                let mut take_controls = Vec::new();
+                for point in &control_events {
+                    if point.tick < base || point.tick >= base + loop_len {
+                        continue;
+                    }
+                    let local = point.tick - base;
+                    let id = if pass == active_pass {
+                        match self.project.add_control_point(
+                            track_id,
+                            clip_id,
+                            point.kind,
+                            local,
+                            point.value,
+                        ) {
+                            Some(id) => id,
+                            None => continue,
+                        }
+                    } else {
+                        self.project.allocate_id()
+                    };
+                    take_controls.push(MidiControlPoint {
+                        id,
+                        tick: local,
+                        kind: point.kind,
+                        value: point.value,
+                    });
+                }
+                takes.push(MidiTake {
+                    name: format!("Take {}", pass + 1),
+                    notes: take_notes,
+                    control_events: take_controls,
+                });
+            }
+            if let Some(clip) = self.project.clip_mut(track_id, clip_id) {
+                clip.takes = takes;
+                clip.active_take = active_pass;
+            }
+            self.selected_track_id = Some(track_id);
+            self.selected_clip = Some(SelectedClip::Midi(clip_id));
+            self.sync_sequence_to_engine();
+            self.set_status(
+                format!("Recorded {note_total} MIDI note(s) into clip"),
+                false,
+                ui_time,
+            );
+            return true;
         }
 
         let sig = self.project.transport.time_signature;
@@ -788,6 +957,8 @@ impl DawApp {
         track_id: u64,
         start_tick: u64,
         take: AudioTake,
+        loop_len_ticks: u64,
+        pass_frames: &[usize],
         ui_time: f64,
     ) -> bool {
         let AudioTake {
@@ -809,6 +980,28 @@ impl DawApp {
             self.set_status("Recording stopped (no audio captured)", false, ui_time);
             return false;
         }
+        // Loop passes become takes over the one continuous WAV.
+        let region = self.project.transport.loop_region;
+        let loop_span = (loop_len_ticks > 0
+            && region.enabled
+            && region.is_valid()
+            && region.start_tick == start_tick
+            && region.length_ticks() == loop_len_ticks)
+            .then_some((region.start_tick, loop_len_ticks));
+        let take_offsets: Vec<f64> = if loop_span.is_some() {
+            let rate = f64::from(sample_rate.max(1));
+            let total = frames as f64 / rate;
+            let mut offsets = vec![0.0];
+            for &frame in pass_frames {
+                let secs = frame as f64 / rate;
+                if secs > 0.0 && secs < total && offsets.last().is_some_and(|&last| secs > last) {
+                    offsets.push(secs);
+                }
+            }
+            offsets
+        } else {
+            Vec::new()
+        };
         if self
             .commit_audio_take(
                 track_id,
@@ -817,6 +1010,8 @@ impl DawApp {
                 sample_rate,
                 dropped,
                 None,
+                &take_offsets,
+                loop_span,
                 ui_time,
             )
             .is_ok()
@@ -832,6 +1027,8 @@ impl DawApp {
             samples,
             sample_rate,
             dropped,
+            take_offsets,
+            loop_span,
         });
         self.set_status(
             "Recording couldn't be saved — Retry, Save Take As…, or Discard in the banner above",
@@ -854,6 +1051,8 @@ impl DawApp {
         sample_rate: u32,
         dropped: u64,
         forced_path: Option<&std::path::Path>,
+        take_offsets: &[f64],
+        loop_span: Option<(u64, u64)>,
         ui_time: f64,
     ) -> Result<(), ()> {
         let frames = samples.len() / 2;
@@ -906,24 +1105,51 @@ impl DawApp {
         }
         let decoded = daw_engine::recording_to_decoded(sample_rate, samples);
         let tempo = self.project.tempo_map();
-        let end_sample = tempo
-            .tick_to_sample(start_tick, sample_rate)
-            .saturating_add(frames as u64);
-        let length_ticks = tempo
-            .sample_to_tick(end_sample, sample_rate)
-            .saturating_sub(start_tick)
-            .max(1);
+        let (clip_start_tick, length_ticks, window_secs) = match loop_span {
+            Some((span_start, span_len)) => (
+                span_start,
+                span_len.max(1),
+                tempo.tick_to_seconds(span_start.saturating_add(span_len))
+                    - tempo.tick_to_seconds(span_start),
+            ),
+            None => {
+                let end_sample = tempo
+                    .tick_to_sample(start_tick, sample_rate)
+                    .saturating_add(frames as u64);
+                (
+                    start_tick,
+                    tempo
+                        .sample_to_tick(end_sample, sample_rate)
+                        .saturating_sub(start_tick)
+                        .max(1),
+                    frames as f64 / f64::from(sample_rate),
+                )
+            }
+        };
         let Some(clip_id) = self.project.add_audio_clip(
             track_id,
             format!("{track_name} Take"),
             path.to_string_lossy(),
-            start_tick,
+            clip_start_tick,
             length_ticks,
         ) else {
             return Err(());
         };
         if let Some(clip) = self.project.audio_clip_mut(track_id, clip_id) {
-            clip.duration_secs = Some(frames as f64 / f64::from(sample_rate));
+            clip.duration_secs = Some(window_secs);
+            if !take_offsets.is_empty() {
+                clip.takes = take_offsets
+                    .iter()
+                    .enumerate()
+                    .map(|(index, offset_secs)| daw_core::AudioTake {
+                        name: format!("Take {}", index + 1),
+                        file_path: path.to_string_lossy().into_owned(),
+                        offset_secs: *offset_secs,
+                    })
+                    .collect();
+                clip.active_take = clip.takes.len() - 1;
+                clip.offset_secs = *take_offsets.last().unwrap_or(&0.0);
+            }
         }
         self.audio_cache.insert(path, decoded);
         self.sync_audio_clips_to_engine();
@@ -968,6 +1194,8 @@ impl DawApp {
             take.sample_rate,
             take.dropped,
             forced_path,
+            &take.take_offsets.clone(),
+            take.loop_span,
             ui_time,
         ) {
             Ok(()) => {
@@ -1053,11 +1281,24 @@ impl DawApp {
         if let Some(start_tick) = finish_count_in
             && let Some(session) = &mut self.recording.session
         {
+            let loop_len_ticks = {
+                let region = self.project.transport.loop_region;
+                if region.enabled && region.is_valid() {
+                    region.length_ticks()
+                } else {
+                    0
+                }
+            };
             session.phase = RecordPhase::Recording {
                 start_tick,
                 active_notes: HashMap::new(),
                 notes: Vec::new(),
                 control_events: Vec::new(),
+                loop_len_ticks,
+                wrap_count: 0,
+                last_raw_tick: start_tick,
+                prev_playhead_tick: start_tick,
+                audio_pass_frames: Vec::new(),
             };
             let source = if session.audio.is_some() {
                 "audio"
@@ -1067,6 +1308,28 @@ impl DawApp {
             self.set_status(format!("Recording {source}…"), false, ui_time);
         }
         self.capture_audio_input();
+
+        // Audio loop passes: a backward playhead jump is a wrap; remember
+        // where the new pass starts in the continuous take buffer.
+        if self.is_recording()
+            && let Some(session) = &mut self.recording.session
+            && session.audio.is_some()
+            && let RecordPhase::Recording {
+                loop_len_ticks,
+                prev_playhead_tick,
+                audio_pass_frames,
+                ..
+            } = &mut session.phase
+        {
+            if *loop_len_ticks > 0 && playhead < *prev_playhead_tick {
+                let frames = session
+                    .audio
+                    .as_ref()
+                    .map_or(0, |take| take.samples.len() / 2);
+                audio_pass_frames.push(frames);
+            }
+            *prev_playhead_tick = playhead;
+        }
 
         if self.is_recording() {
             for (ev, at_ns) in hw_events {
@@ -1088,16 +1351,14 @@ impl DawApp {
                         self.record_control(MidiControlKind::PitchBend, bend, at_ns);
                     }
                     LiveMidiEvent::AllNotesOff => {
-                        let now_tick = self.tick_at_ns(at_ns);
+                        let rel = self.record_rel_tick(at_ns);
                         if let Some(session) = &mut self.recording.session
                             && let RecordPhase::Recording {
-                                start_tick,
                                 active_notes,
                                 notes,
-                                control_events: _,
+                                ..
                             } = &mut session.phase
                         {
-                            let rel = now_tick.saturating_sub(*start_tick);
                             for (pitch, (note_start, velocity)) in active_notes.drain() {
                                 notes.push(MidiNote {
                                     id: 0,
@@ -1286,6 +1547,11 @@ mod tests {
                 active_notes: HashMap::new(),
                 notes: Vec::new(),
                 control_events: Vec::new(),
+                loop_len_ticks: 0,
+                wrap_count: 0,
+                last_raw_tick: 0,
+                prev_playhead_tick: 0,
+                audio_pass_frames: Vec::new(),
             },
             audio: Some(AudioTake {
                 samples: vec![0.25; 48_000 * 2],
@@ -1338,6 +1604,11 @@ mod tests {
                     kind: MidiControlKind::ControlChange(64),
                     value: 127,
                 }],
+                loop_len_ticks: 0,
+                wrap_count: 0,
+                last_raw_tick: 0,
+                prev_playhead_tick: 0,
+                audio_pass_frames: Vec::new(),
             },
             audio: None,
         });
@@ -1363,6 +1634,76 @@ mod tests {
             Some(SelectedClip::Midi(existing)),
             "merged clip stays selected"
         );
+    }
+
+    #[test]
+    fn loop_recording_captures_one_take_per_pass() {
+        let mut app = DawApp::new();
+        let track_id = app.project.tracks[0].id;
+        let sig = app.project.transport.time_signature;
+        app.project.transport.loop_region = daw_core::LoopRegion::bars(0, 1, sig, true);
+        app.recording.session = Some(RecordSession {
+            track_id,
+            phase: RecordPhase::Recording {
+                start_tick: 0,
+                active_notes: HashMap::new(),
+                notes: Vec::new(),
+                control_events: Vec::new(),
+                loop_len_ticks: 3_840,
+                wrap_count: 0,
+                last_raw_tick: 0,
+                prev_playhead_tick: 0,
+                audio_pass_frames: Vec::new(),
+            },
+            audio: None,
+        });
+        // Pass 1 at pitch 60, then the playhead wraps back to the loop start.
+        app.transport.playhead_tick = 0;
+        app.record_note_on(60, 100, 0);
+        app.transport.playhead_tick = 480;
+        app.record_note_off(60, 0);
+        app.transport.playhead_tick = 0;
+        app.record_note_on(62, 100, 0);
+        app.transport.playhead_tick = 480;
+        app.record_note_off(62, 0);
+        app.transport.playhead_tick = 960;
+
+        let before = app.project.clone();
+        let undo_before = app.history.undo_len();
+        assert!(app.finish_recording(0.0, true));
+        app.history.record_snapshot(&before);
+        assert_eq!(app.history.undo_len(), undo_before + 1, "one undo step");
+
+        let recorded = app
+            .project
+            .track(track_id)
+            .unwrap()
+            .clips
+            .iter()
+            .find(|clip| clip.takes.len() == 2)
+            .expect("loop recording produced a two-take clip");
+        assert_eq!(recorded.start_tick, 0);
+        assert_eq!(recorded.length_ticks, 3_840);
+        assert_eq!(recorded.takes[0].notes.len(), 1);
+        assert_eq!(
+            (
+                recorded.takes[0].notes[0].start_tick,
+                recorded.takes[0].notes[0].pitch
+            ),
+            (0, 60)
+        );
+        assert_eq!(recorded.takes[1].notes.len(), 1);
+        assert_eq!(
+            (
+                recorded.takes[1].notes[0].start_tick,
+                recorded.takes[1].notes[0].pitch
+            ),
+            (0, 62)
+        );
+        assert_eq!(recorded.active_take, 1, "latest completed pass is active");
+        // The clip mirrors the active take.
+        assert_eq!(recorded.notes.len(), 1);
+        assert_eq!(recorded.notes[0].pitch, 62);
     }
 
     #[test]

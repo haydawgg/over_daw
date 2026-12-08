@@ -256,6 +256,12 @@ pub struct TimelineView {
     pub(crate) selection: Vec<ClipRef>,
     /// Selection snapshot at marquee-drag start (Shift/Ctrl adds to it).
     marquee_base: Vec<ClipRef>,
+    /// Take-pill rects from the previous frame (click targets), and the
+    /// rects being collected for the next frame while painting.
+    take_pill_rects: Vec<(u64, SelectedClip, egui::Rect)>,
+    take_pill_rects_next: Vec<(u64, SelectedClip, egui::Rect)>,
+    /// Open take-switcher menu for this clip, if any.
+    take_menu: Option<(u64, SelectedClip)>,
     /// Tracks showing an automation lane over their clips, and which parameter.
     pub(crate) automation_view: HashMap<u64, AutoParam>,
     /// Peaks of the audio take being recorded (drawn in the recording box).
@@ -303,6 +309,9 @@ impl Default for TimelineView {
             menu_lane: None,
             selection: Vec::new(),
             marquee_base: Vec::new(),
+            take_pill_rects: Vec::new(),
+            take_pill_rects_next: Vec::new(),
+            take_menu: None,
             automation_view: HashMap::new(),
             recording_peaks: Vec::new(),
             recording_sample_rate: 0,
@@ -1332,7 +1341,16 @@ Double-click or press F2 to rename · right-click for track options"
                                     *editor_focus = EditorFocus::Timeline;
                                     ui.ctx().memory_mut(|m| m.stop_text_input());
                                     *selected_track_id = Some(track_id);
-                                    if let Some((clip_id, fade_out)) = fade_handle_hit(
+                                    if let Some(&(pill_track, pill_clip, _)) = self
+                                        .take_pill_rects
+                                        .iter()
+                                        .find(|(_, _, rect)| rect.contains(pos))
+                                    {
+                                        *selected_track_id = Some(pill_track);
+                                        *selected_clip = Some(pill_clip);
+                                        self.selection = vec![(pill_track, pill_clip)];
+                                        self.take_menu = Some((pill_track, pill_clip));
+                                    } else if let Some((clip_id, fade_out)) = fade_handle_hit(
                                         &project.tracks[track_idx],
                                         lane_rect,
                                         px_per_tick,
@@ -1719,6 +1737,16 @@ Double-click or press F2 to rename · right-click for track options"
                                         egui::FontId::proportional(11.0),
                                         egui::Color32::WHITE,
                                     );
+                                    if clip.takes.len() > 1 {
+                                        let rect = paint_take_pill(
+                                            &lp,
+                                            cr,
+                                            clip.takes.len(),
+                                            clip.active_take,
+                                        );
+                                        self.take_pill_rects_next
+                                            .push((track_id, SelectedClip::Midi(clip.id), rect));
+                                    }
 
                                     let preview_rect = egui::Rect::from_min_max(
                                         egui::pos2(cr.left() + 2.0, cr.top() + header_h + 2.0),
@@ -1909,6 +1937,16 @@ Double-click or press F2 to rename · right-click for track options"
                                         egui::FontId::proportional(11.0),
                                         egui::Color32::WHITE,
                                     );
+                                    if ac.takes.len() > 1 {
+                                        let rect = paint_take_pill(
+                                            &lp,
+                                            cr,
+                                            ac.takes.len(),
+                                            ac.active_take,
+                                        );
+                                        self.take_pill_rects_next
+                                            .push((track_id, SelectedClip::Audio(ac.id), rect));
+                                    }
 
                                     let preview_rect = egui::Rect::from_min_max(
                                         egui::pos2(cr.left() + 2.0, cr.top() + header_h + 2.0),
@@ -3046,6 +3084,8 @@ Double-click or press F2 to rename · right-click for track options"
             self.drag = TimelineDrag::None;
         }
 
+        self.take_pill_rects = std::mem::take(&mut self.take_pill_rects_next);
+        self.show_take_menu(ui, project, &mut out);
         self.show_clip_rename(ui, project, rename_rect, &mut out);
         theme::pane_focus_frame(ui, pane_top, *editor_focus == EditorFocus::Timeline);
         out
@@ -3114,6 +3154,76 @@ Double-click or press F2 to rename · right-click for track options"
 
     /// Inline name field over the renamed clip's header. Enter or clicking away keeps
     /// the name; Escape cancels. Scrolled out of view, the rename is dropped.
+    /// Floating take switcher opened from a clip's "Take N/M ▾" pill.
+    fn show_take_menu(&mut self, ui: &egui::Ui, project: &mut Project, out: &mut TimelineOutput) {
+        let Some((track_id, clip)) = self.take_menu else {
+            return;
+        };
+        let Some(rect) = self
+            .take_pill_rects
+            .iter()
+            .find(|(track, selected, _)| *track == track_id && *selected == clip)
+            .map(|(_, _, rect)| *rect)
+        else {
+            self.take_menu = None;
+            return;
+        };
+        let (take_count, active) = match clip {
+            SelectedClip::Midi(id) => project
+                .clip(track_id, id)
+                .map_or((0, 0), |c| (c.takes.len(), c.active_take)),
+            SelectedClip::Audio(id) => project
+                .audio_clip(track_id, id)
+                .map_or((0, 0), |c| (c.takes.len(), c.active_take)),
+        };
+        if take_count == 0 {
+            self.take_menu = None;
+            return;
+        }
+        // Dismiss on a press outside the pill and its menu footprint.
+        let menu_rect = egui::Rect::from_min_size(
+            rect.left_bottom(),
+            egui::vec2(140.0, take_count as f32 * 26.0 + 12.0),
+        );
+        if ui.input(|i| i.pointer.primary_pressed())
+            && let Some(pos) = ui.input(|i| i.pointer.press_origin())
+            && !rect.contains(pos)
+            && !menu_rect.contains(pos)
+        {
+            self.take_menu = None;
+            return;
+        }
+        let mut chosen: Option<usize> = None;
+        egui::Area::new(egui::Id::unique("timeline_take_menu"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(rect.left_bottom())
+            .show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_min_width(130.0);
+                    for index in 0..take_count {
+                        let label = format!(
+                            "Take {} {}",
+                            index + 1,
+                            if index == active { "✓" } else { "" }
+                        );
+                        if ui.button(label).clicked() {
+                            chosen = Some(index);
+                        }
+                    }
+                });
+            });
+        if let Some(index) = chosen {
+            self.take_menu = None;
+            let changed = match clip {
+                SelectedClip::Midi(id) => project.set_midi_clip_take(track_id, id, index),
+                SelectedClip::Audio(id) => project.set_audio_clip_take(track_id, id, index),
+            };
+            if changed {
+                mark_clip_edit(out, clip);
+            }
+        }
+    }
+
     fn show_clip_rename(
         &mut self,
         ui: &egui::Ui,
@@ -3554,6 +3664,76 @@ Double-click or press F2 to rename · right-click for track options"
                     mark_clip_edit(out, clip);
                 }
             }
+            ClipAction::ExpandTakes => {
+                let Some(track) = *selected_track else {
+                    return;
+                };
+                match *selected_clip {
+                    Some(SelectedClip::Midi(id)) => {
+                        let Some(source) = project.clip(track, id).cloned() else {
+                            return;
+                        };
+                        for index in 1..source.takes.len() {
+                            let mut copy = source.clone();
+                            copy.id = project.allocate_id();
+                            copy.start_tick =
+                                source.start_tick + index as u64 * source.length_ticks;
+                            copy.name = format!("{} (Take {})", source.name, index + 1);
+                            copy.reassign_note_ids(|| project.allocate_id());
+                            let new_id = copy.id;
+                            project.track_mut(track).unwrap().clips.push(copy);
+                            project.set_midi_clip_take(track, new_id, index);
+                        }
+                    }
+                    Some(SelectedClip::Audio(id)) => {
+                        let Some(source) = project.audio_clip(track, id).cloned() else {
+                            return;
+                        };
+                        for index in 1..source.takes.len() {
+                            let mut copy = source.clone();
+                            copy.id = project.allocate_id();
+                            copy.start_tick =
+                                source.start_tick + index as u64 * source.length_ticks;
+                            copy.name = format!("{} (Take {})", source.name, index + 1);
+                            let new_id = copy.id;
+                            project.track_mut(track).unwrap().audio_clips.push(copy);
+                            project.set_audio_clip_take(track, new_id, index);
+                        }
+                    }
+                    None => return,
+                }
+                if let Some(clip) = *selected_clip {
+                    mark_clip_edit(out, clip);
+                }
+                out.status = Some("Expanded takes into clips".to_owned());
+            }
+            ClipAction::FlattenTake => {
+                let Some(track) = *selected_track else {
+                    return;
+                };
+                let changed = match *selected_clip {
+                    Some(SelectedClip::Midi(id)) => {
+                        project.clip_mut(track, id).is_some_and(|clip| {
+                            let changed = !clip.takes.is_empty();
+                            clip.takes.clear();
+                            clip.active_take = 0;
+                            changed
+                        })
+                    }
+                    Some(SelectedClip::Audio(id)) => {
+                        project.audio_clip_mut(track, id).is_some_and(|clip| {
+                            let changed = !clip.takes.is_empty();
+                            clip.takes.clear();
+                            clip.active_take = 0;
+                            changed
+                        })
+                    }
+                    None => false,
+                };
+                if changed && let Some(clip) = *selected_clip {
+                    mark_clip_edit(out, clip);
+                }
+            }
             ClipAction::InsertSilence | ClipAction::DeleteTime | ClipAction::DuplicateTime => {
                 let region = project.transport.loop_region;
                 if region.enabled && region.is_valid() {
@@ -3654,6 +3834,8 @@ enum ClipAction {
     Locate(std::path::PathBuf),
     FollowTempo(bool),
     LoopClip(bool),
+    ExpandTakes,
+    FlattenTake,
     InsertSilence,
     DeleteTime,
     DuplicateTime,
@@ -4588,6 +4770,40 @@ fn clip_trim_edge(clip: egui::Rect, pos: egui::Pos2) -> Option<bool> {
     }
 }
 
+/// Rect of a clip header's take pill (`Take N/M ▾`), if the clip fits one.
+fn take_pill_rect(cr: egui::Rect) -> egui::Rect {
+    egui::Rect::from_min_max(
+        egui::pos2(cr.right() - 68.0, cr.top() + 1.0),
+        egui::pos2(
+            cr.right() - 2.0,
+            (cr.top() + CLIP_HEADER_HEIGHT - 1.0).min(cr.bottom()),
+        ),
+    )
+}
+
+/// Paints the take pill and returns its rect (recorded for click handling).
+fn paint_take_pill(
+    painter: &egui::Painter,
+    cr: egui::Rect,
+    take_count: usize,
+    active_take: usize,
+) -> egui::Rect {
+    let rect = take_pill_rect(cr);
+    painter.rect_filled(
+        rect,
+        3.0,
+        egui::Color32::from_rgba_unmultiplied(0, 0, 0, 110),
+    );
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        format!("Take {}/{} ▾", active_take + 1, take_count),
+        egui::FontId::proportional(10.0),
+        egui::Color32::WHITE,
+    );
+    rect
+}
+
 fn paint_clip_trim_handle(painter: &egui::Painter, clip: egui::Rect) {
     let inset = (clip.width() * 0.11).clamp(1.0, 4.0);
     for x in [clip.left() + inset, clip.right() - inset] {
@@ -4760,6 +4976,26 @@ fn clip_menu(
             .changed()
         {
             action = Some(ClipAction::LoopClip(looped));
+        }
+        let take_count = match clip {
+            SelectedClip::Midi(id) => project.clip(track, id).map_or(0, |c| c.takes.len()),
+            SelectedClip::Audio(id) => project.audio_clip(track, id).map_or(0, |c| c.takes.len()),
+        };
+        if take_count > 1
+            && ui
+                .button("Expand Takes")
+                .on_hover_text("Place a copy of the clip per take, side by side")
+                .clicked()
+        {
+            action = Some(ClipAction::ExpandTakes);
+        }
+        if take_count > 0
+            && ui
+                .button("Flatten Active Take")
+                .on_hover_text("Discard alternate takes, keeping the active one")
+                .clicked()
+        {
+            action = Some(ClipAction::FlattenTake);
         }
     }
     let can_split = group_len <= 1
