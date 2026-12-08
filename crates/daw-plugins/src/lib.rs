@@ -18,7 +18,9 @@ mod eq;
 mod framework;
 mod keys;
 mod limiter;
+pub mod presets;
 mod reverb;
+pub mod sampler;
 
 pub use chorus::Chorus;
 pub use compressor::Compressor;
@@ -29,6 +31,7 @@ pub use framework::{BuiltinPlugin, Kernel, MAX_PARAMS, ParamSpec, PluginInfo, Un
 pub use keys::FmKeys;
 pub use limiter::Limiter;
 pub use reverb::Reverb;
+pub use sampler::Sampler;
 
 pub const VENDOR: &str = "OverDAW";
 pub const URL: &str = "https://github.com/overdaw";
@@ -51,6 +54,7 @@ pub fn preset_state(plugin_id: &str, overrides: &[(u32, f64)]) -> Option<Vec<u8>
         Delay::INFO,
         Eq::INFO,
         Limiter::INFO,
+        Sampler::INFO,
     ]
     .into_iter()
     .find(|info| info.id == plugin_id)?
@@ -102,6 +106,7 @@ impl OverDawFactory {
                 Self::entry::<Delay>(),
                 Self::entry::<Eq>(),
                 Self::entry::<Limiter>(),
+                Self::entry::<Sampler>(),
             ],
         }
     }
@@ -198,6 +203,7 @@ mod tests {
             &Delay::INFO,
             &Eq::INFO,
             &Limiter::INFO,
+            &Sampler::INFO,
         ] {
             assert!(
                 info.params.len() <= MAX_PARAMS,

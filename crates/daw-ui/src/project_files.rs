@@ -29,6 +29,8 @@ pub(crate) enum FilePicker {
     ExportStemsFolder,
     /// Save a parked failed take to a chosen WAV destination.
     SaveTakeAs,
+    /// Load an audio file into the sampler on `(track, role)`.
+    LoadSampleAudio(u64, daw_engine::clap_host::ClapPluginRole),
 }
 
 #[derive(Debug)]
@@ -782,6 +784,7 @@ impl DawApp {
                     &["wav"][..],
                     Some("Take.wav"),
                 ),
+                LoadSampleAudio(..) => ("Load Sample Audio", "Audio files", AUDIO_EXTENSIONS, None),
             };
             let dialog = dialog.set_title(title);
             let is_folder = matches!(request, ExportStemsFolder);
@@ -895,6 +898,46 @@ impl DawApp {
             SaveTakeAs => {
                 self.commit_unsaved_take_to(&path, ui_time);
             }
+            LoadSampleAudio(track_id, role) => match daw_engine::decode_audio_file(&path) {
+                Ok(decoded) => {
+                    let blob = daw_engine::clap_host::pack_sampler_state(
+                        decoded.sample_rate,
+                        &decoded.left,
+                        &decoded.right,
+                    );
+                    let before = self.project.clone();
+                    let mut applied = false;
+                    if let Some(cfg) =
+                        crate::clap_ui::project_plugin_slot_mut(&mut self.project, track_id, role)
+                    {
+                        cfg.state_blob = blob.into();
+                        applied = true;
+                    }
+                    if applied {
+                        self.history.record_snapshot(&before);
+                        self.sync_clap_plugins_to_engine(Some(ui_time));
+                        self.update_dirty_state();
+                        self.set_status(
+                            format!(
+                                "Loaded sample {} ({:.1} s)",
+                                crate::project_files::media_name(&path),
+                                decoded.duration_secs()
+                            ),
+                            false,
+                            ui_time,
+                        );
+                    } else {
+                        self.set_status("Sampler slot no longer exists".to_owned(), true, ui_time);
+                    }
+                }
+                Err(err) => {
+                    self.set_status(
+                        format!("Couldn't load sample {}: {err}", path.display()),
+                        true,
+                        ui_time,
+                    );
+                }
+            },
             ExportStemsFolder => {
                 self.files.export.destination = Some(path);
                 self.files.export.overwrite = true;

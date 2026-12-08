@@ -39,6 +39,17 @@ pub(crate) struct ClapHosting {
     pub(crate) inactive: Vec<(ClapSlot, LoadedClapPlugin)>,
     pub(crate) error: Option<String>,
     pub(crate) sync_pending: bool,
+    /// Factory presets for the open editor's plug-in (loaded on open).
+    pub(crate) factory_presets: Vec<daw_engine::clap_host::FactoryPresetInfo>,
+    /// User presets for the open editor's plug-in.
+    pub(crate) user_presets: Vec<(String, Vec<u8>)>,
+    /// Plug-in id the cached preset lists belong to.
+    pub(crate) presets_for: Option<String>,
+    /// Selected preset index in the combined factory+user list.
+    pub(crate) preset_index: Option<usize>,
+    /// Inline "save preset" name draft.
+    pub(crate) preset_draft: String,
+    pub(crate) preset_saving: bool,
 }
 
 impl Default for ClapHosting {
@@ -56,6 +67,12 @@ impl Default for ClapHosting {
             inactive: Vec::new(),
             error: None,
             sync_pending: false,
+            factory_presets: Vec::new(),
+            user_presets: Vec::new(),
+            presets_for: None,
+            preset_index: None,
+            preset_draft: String::new(),
+            preset_saving: false,
         }
     }
 }
@@ -565,6 +582,15 @@ impl DawApp {
             return;
         };
         let instance_id = rec.instance_id;
+        let plugin_id = rec.config.plugin_id.clone();
+        // Lazily load factory + user presets when the editor opens on a plug-in.
+        if self.clap.presets_for.as_deref() != Some(plugin_id.as_str()) {
+            self.clap.factory_presets = daw_engine::clap_host::factory_presets(&plugin_id);
+            self.clap.user_presets = load_user_presets(&plugin_id);
+            self.clap.presets_for = Some(plugin_id.clone());
+            self.clap.preset_index = None;
+            self.clap.preset_saving = false;
+        }
         let plugin_name = if rec.config.plugin_name.is_empty() {
             rec.config.plugin_id.clone()
         } else {
@@ -612,6 +638,8 @@ impl DawApp {
 
         let mut open = true;
         let mut bypass_changed = false;
+        let mut preset_apply_index: Option<usize> = None;
+        let mut save_preset_requested = false;
         let mut edited_params: Vec<(u32, f64)> = Vec::new();
         let mut param_held = false;
         let mut automate: Option<daw_core::ParamLane> = None;
@@ -638,6 +666,137 @@ impl DawApp {
             .default_width(380.0)
             .max_height((ctx.input(|i| i.content_rect().height()) - 100.0).max(200.0))
             .show(ctx, |ui| {
+                // Preset bar: factory + user presets, prev/next, save, and
+                // (for the sampler) loading an audio file as the sample.
+                {
+                    let factory_count = self.clap.factory_presets.len();
+                    let total = factory_count + self.clap.user_presets.len();
+                    let current_name = self
+                        .clap
+                        .preset_index
+                        .filter(|&index| index < total)
+                        .map_or_else(
+                            || "Preset…".to_owned(),
+                            |index| {
+                                if index < factory_count {
+                                    self.clap.factory_presets[index].name.clone()
+                                } else {
+                                    self.clap.user_presets[index - factory_count].0.clone()
+                                }
+                            },
+                        );
+                    ui.horizontal(|ui| {
+                        ui.label("Preset:");
+                        let mut chosen: Option<usize> = None;
+                        theme::Dropdown::new("clap_preset", current_name)
+                            .small()
+                            .width(150.0)
+                            .tooltip("Factory and user presets for this plug-in")
+                            .show(ui, |ui| {
+                                for (index, preset) in
+                                    self.clap.factory_presets.iter().enumerate()
+                                {
+                                    if ui
+                                        .selectable_label(
+                                            self.clap.preset_index == Some(index),
+                                            &preset.name,
+                                        )
+                                        .clicked()
+                                    {
+                                        chosen = Some(index);
+                                        ui.close();
+                                    }
+                                }
+                                if !self.clap.user_presets.is_empty() {
+                                    ui.separator();
+                                    ui.label("User");
+                                }
+                                for (offset, (name, _)) in
+                                    self.clap.user_presets.iter().enumerate()
+                                {
+                                    let index = factory_count + offset;
+                                    if ui
+                                        .selectable_label(
+                                            self.clap.preset_index == Some(index),
+                                            name,
+                                        )
+                                        .clicked()
+                                    {
+                                        chosen = Some(index);
+                                        ui.close();
+                                    }
+                                }
+                                if total == 0 {
+                                    ui.weak("No presets available for this plug-in.");
+                                }
+                            });
+                        if let Some(index) = chosen {
+                            self.clap.preset_index = Some(index);
+                            preset_apply_index = Some(index);
+                        }
+                        if total > 0 {
+                            if ui
+                                .add(theme::Button::new("<").small().tooltip("Previous preset"))
+                                .clicked()
+                            {
+                                let next = match self.clap.preset_index {
+                                    Some(index) if index > 0 => index - 1,
+                                    _ => total - 1,
+                                };
+                                self.clap.preset_index = Some(next);
+                                preset_apply_index = Some(next);
+                            }
+                            if ui
+                                .add(theme::Button::new(">").small().tooltip("Next preset"))
+                                .clicked()
+                            {
+                                let next = match self.clap.preset_index {
+                                    Some(index) => (index + 1) % total,
+                                    None => 0,
+                                };
+                                self.clap.preset_index = Some(next);
+                                preset_apply_index = Some(next);
+                            }
+                        }
+                        if plugin_id == "org.overdaw.sampler"
+                            && ui
+                                .add(
+                                    theme::Button::new("Load Sample…")
+                                        .small()
+                                        .tooltip("Replace the sampler's audio with a WAV/FLAC/MP3/OGG file"),
+                                )
+                                .clicked()
+                        {
+                            self.files.picker = Some(
+                                crate::project_files::FilePicker::LoadSampleAudio(track_id, role),
+                            );
+                        }
+                        if ui
+                            .add(
+                                theme::Button::new("Save Preset…")
+                                    .small()
+                                    .tooltip("Save the plug-in's current state as a user preset"),
+                            )
+                            .clicked()
+                        {
+                            self.clap.preset_saving = !self.clap.preset_saving;
+                        }
+                    });
+                    if self.clap.preset_saving {
+                        ui.horizontal(|ui| {
+                            ui.label("Name:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.clap.preset_draft)
+                                    .desired_width(160.0)
+                                    .hint_text("Preset name"),
+                            );
+                            if ui.add(theme::Button::primary("Save").small()).clicked() {
+                                save_preset_requested = true;
+                            }
+                        });
+                    }
+                    ui.separator();
+                }
                 ui.horizontal(|ui| {
                     if let Some(cfg) =
                         project_plugin_slot_mut(&mut self.project, track_id, role)
@@ -775,6 +934,60 @@ impl DawApp {
             self.clap.editor_slot = None;
         }
         // This window draws after the frame's undo bookkeeping, so it records its own steps.
+        if let Some(index) = preset_apply_index {
+            let factory_count = self.clap.factory_presets.len();
+            let blob = if index < factory_count {
+                self.clap
+                    .factory_presets
+                    .get(index)
+                    .map(|preset| preset.state_blob.clone())
+            } else {
+                self.clap
+                    .user_presets
+                    .get(index - factory_count)
+                    .map(|(_, state)| state.clone())
+            };
+            if let Some(blob) = blob {
+                let before = self.project.clone();
+                if let Some(cfg) = project_plugin_slot_mut(&mut self.project, track_id, role) {
+                    cfg.state_blob = blob.into();
+                }
+                self.history.record_snapshot(&before);
+                self.sync_clap_plugins_to_engine(Some(ui_time));
+                self.update_dirty_state();
+            }
+        }
+        if save_preset_requested {
+            let name = self.clap.preset_draft.trim().to_owned();
+            let state = self
+                .clap
+                .instances
+                .get_mut(&instance_id)
+                .and_then(|loaded| loaded.save_state().ok());
+            match (name.is_empty(), state) {
+                (true, _) => {
+                    self.set_status("Name the preset first", true, ui_time);
+                }
+                (false, Some(state)) => match save_user_preset(&plugin_id, &name, &state) {
+                    Ok(_) => {
+                        self.clap.user_presets = load_user_presets(&plugin_id);
+                        self.clap.preset_saving = false;
+                        self.clap.preset_draft.clear();
+                        self.set_status(format!("Saved preset “{name}”"), false, ui_time);
+                    }
+                    Err(err) => {
+                        self.set_status(
+                            format!("Couldn't save preset “{name}”: {err}"),
+                            true,
+                            ui_time,
+                        );
+                    }
+                },
+                (false, None) => {
+                    self.set_status("Couldn't read the plug-in's current state", true, ui_time);
+                }
+            }
+        }
         if bypass_changed {
             let mut before = self.project.clone();
             if let Some(cfg) = project_plugin_slot_mut(&mut before, track_id, role) {
@@ -863,6 +1076,114 @@ impl DawApp {
     }
 }
 
+/// OS-safe preset directory/file component: illegal characters become `_`.
+fn preset_component(text: &str) -> String {
+    let cleaned: String = text
+        .chars()
+        .map(|c| {
+            if c.is_control() || "<>:\"/\\|?*".contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim_end_matches(['.', ' ']);
+    if cleaned.is_empty() {
+        "preset".to_owned()
+    } else {
+        cleaned.to_owned()
+    }
+}
+
+fn user_preset_dir(plugin_id: &str) -> Option<std::path::PathBuf> {
+    crate::app_settings::data_dir()?
+        .join("Presets")
+        .join(preset_component(plugin_id))
+        .into()
+}
+
+/// Saves a user preset JSON (`{name, plugin_id, state}`) under `dir`.
+fn save_user_preset_at(
+    dir: &Path,
+    plugin_id: &str,
+    name: &str,
+    state: &[u8],
+) -> std::io::Result<std::path::PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join(format!("{}.json", preset_component(name)));
+    let json = serde_json::json!({
+        "name": name,
+        "plugin_id": plugin_id,
+        "state": state,
+    })
+    .to_string();
+    daw_core::file_io::write_atomically(&path, json.as_bytes(), true)?;
+    Ok(path)
+}
+
+/// Saves a user preset under the app data directory's `Presets/<plug-in>/`.
+fn save_user_preset(
+    plugin_id: &str,
+    name: &str,
+    state: &[u8],
+) -> std::io::Result<std::path::PathBuf> {
+    let dir = user_preset_dir(plugin_id)
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no data directory"))?;
+    save_user_preset_at(&dir, plugin_id, name, state)
+}
+
+/// Loads user presets (`(name, state)` sorted by name) from `dir`.
+fn load_user_presets_at(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut presets = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+        {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        let Some(state) = value
+            .get("state")
+            .and_then(serde_json::Value::as_array)
+            .map(|numbers| {
+                numbers
+                    .iter()
+                    .filter_map(|n| n.as_u64().and_then(|v| u8::try_from(v).ok()))
+                    .collect::<Vec<u8>>()
+            })
+        else {
+            continue;
+        };
+        let name = value
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| {
+                path.file_stem()
+                    .map(|stem| stem.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "Preset".to_owned())
+            });
+        presets.push((name, state));
+    }
+    presets.sort_by(|a, b| a.0.cmp(&b.0));
+    presets
+}
+
+fn load_user_presets(plugin_id: &str) -> Vec<(String, Vec<u8>)> {
+    user_preset_dir(plugin_id).map_or_else(Vec::new, |dir| load_user_presets_at(&dir))
+}
+
 /// Hand-editing a parameter overrides its automation: switch the lane Off
 /// (points are kept) so the ear wins over Read. Returns whether a lane was
 /// switched. Callers must snapshot the pre-edit project *before* calling
@@ -921,7 +1242,7 @@ fn plugin_slot_mut(
 
 /// Like [`plugin_slot_mut`] but project-wide, routing the master bus to
 /// `master_effects`.
-fn project_plugin_slot_mut(
+pub(crate) fn project_plugin_slot_mut(
     project: &mut daw_core::Project,
     track_id: u64,
     role: ClapPluginRole,
@@ -939,6 +1260,33 @@ fn project_plugin_slot_mut(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn user_preset_save_load_round_trips_in_a_temp_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "overdaw-presets-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let state = vec![1_u8, 2, 3, 250, 0, 99];
+        let path = save_user_preset_at(&dir, "org.overdaw.compressor", "My Glue: Live?", &state)
+            .expect("save preset");
+        assert!(path.exists());
+        let loaded = load_user_presets_at(&dir);
+        assert_eq!(loaded, vec![("My Glue: Live?".to_owned(), state)]);
+        // Illegal filename characters are sanitized on disk.
+        assert!(
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .contains("My Glue_ Live_")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(preset_component("..."), "preset");
+        assert_eq!(preset_component("  "), "preset");
+    }
 
     #[test]
     fn drawing_the_rack_keeps_plugin_automation_lanes() {

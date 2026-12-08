@@ -36,6 +36,8 @@ pub const MAX_PARAMS: usize = 24;
 pub const PITCH_BEND_RANGE: f32 = 2.0;
 
 pub(crate) const STATE_MAGIC: &[u8; 4] = b"ODP1";
+/// Trailing marker for the extra (non-parameter) state section.
+const EXTRA_MAGIC: &[u8; 4] = b"ODX1";
 
 /// How a parameter value is shown to the user.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -182,6 +184,10 @@ pub trait Kernel: Send + Sized + 'static {
         self.reset();
     }
     fn pitch_bend(&mut self, _semitones: f32) {}
+    /// Receives the extra (non-parameter) state section saved by the host
+    /// during activation, if any (e.g. a sampler's PCM). Runs off the
+    /// process callback, so allocation is fine here.
+    fn load_extra(&mut self, _data: &[u8]) {}
     /// Receives the sidechain port's samples for this span before `render`
     /// (empty slices when the host provides no sidechain signal).
     fn set_sidechain(&mut self, _left: &[f32], _right: &[f32]) {}
@@ -199,6 +205,10 @@ pub trait Kernel: Send + Sized + 'static {
 pub struct SharedParams {
     values: [AtomicU64; MAX_PARAMS],
     latency: AtomicU32,
+    /// Extra non-parameter state bytes (e.g. sampler PCM) ferried from
+    /// main-thread state loads to the next activation. Locked only on the
+    /// main thread and during activation, never in `process`.
+    extra: std::sync::Mutex<Vec<u8>>,
 }
 
 impl SharedParams {
@@ -209,6 +219,7 @@ impl SharedParams {
         Self {
             values,
             latency: AtomicU32::new(0),
+            extra: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -226,6 +237,18 @@ impl SharedParams {
 
     fn latency(&self) -> u32 {
         self.latency.load(Ordering::Relaxed)
+    }
+
+    fn set_extra(&self, bytes: Vec<u8>) {
+        if let Ok(mut slot) = self.extra.lock() {
+            *slot = bytes;
+        }
+    }
+
+    fn extra_bytes(&self) -> Vec<u8> {
+        self.extra
+            .lock()
+            .map_or_else(|_| Vec::new(), |slot| slot.clone())
     }
 }
 
@@ -439,6 +462,12 @@ impl<K: Kernel> PluginStateImpl for BuiltinMainThread<'_, K> {
             output.write_all(&spec.id.to_le_bytes())?;
             output.write_all(&self.shared.get(index).to_le_bytes())?;
         }
+        let extra = self.shared.extra_bytes();
+        if !extra.is_empty() {
+            output.write_all(EXTRA_MAGIC)?;
+            output.write_all(&(extra.len() as u32).to_le_bytes())?;
+            output.write_all(&extra)?;
+        }
         Ok(())
     }
 
@@ -464,6 +493,20 @@ impl<K: Kernel> PluginStateImpl for BuiltinMainThread<'_, K> {
         if let Some(host_params) = &self.host_params {
             host_params.rescan(&self.host, ParamRescanFlags::VALUES);
         }
+        // Optional trailing extra section (older blobs simply end above).
+        let mut magic = [0_u8; 4];
+        if input.read_exact(&mut magic).is_ok() && &magic == EXTRA_MAGIC {
+            let mut len_bytes = [0_u8; 4];
+            if input.read_exact(&mut len_bytes).is_ok() {
+                let len = u32::from_le_bytes(len_bytes) as usize;
+                if len <= 64 * 1024 * 1024 {
+                    let mut bytes = vec![0_u8; len];
+                    if input.read_exact(&mut bytes).is_ok() {
+                        self.shared.set_extra(bytes);
+                    }
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -478,7 +521,11 @@ impl<'a, K: Kernel> PluginAudioProcessor<'a, SharedParams, BuiltinMainThread<'a,
         audio_config: PluginAudioConfiguration,
     ) -> Result<Self, PluginError> {
         let max_frames = (audio_config.max_frames_count as usize).max(1);
-        let kernel = K::new(audio_config.sample_rate as f32, max_frames);
+        let mut kernel = K::new(audio_config.sample_rate as f32, max_frames);
+        let extra = shared.extra_bytes();
+        if !extra.is_empty() {
+            kernel.load_extra(&extra);
+        }
         shared.set_latency(K::latency_samples(audio_config.sample_rate as f32));
         Ok(Self {
             kernel,
