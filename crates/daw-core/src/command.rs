@@ -334,12 +334,14 @@ pub enum Command {
         solo: bool,
         filter: FilterParams,
     },
-    /// Marks a track as a return bus and sets its post-fader sends (`(return_id, level)`,
-    /// zero ids are unused slots). Fixed-size so the audio thread never allocates.
+    /// Sets a track's kind/routing: return or group bus membership, its output
+    /// bus, and its sends (`(return_id, level, pre_fader)`, zero ids unused).
+    /// Fixed-size so the audio thread never allocates.
     SetTrackRouting {
         track_id: u64,
-        is_return: bool,
-        sends: [(u64, f32); crate::model::MAX_RETURNS],
+        kind: crate::model::TrackKind,
+        output_bus: Option<u64>,
+        sends: [(u64, f32, bool); crate::model::MAX_RETURNS],
     },
     /// Remove a track DSP channel strip from the engine mixer.
     RemoveTrack {

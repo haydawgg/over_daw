@@ -638,6 +638,10 @@ pub struct ClapPluginConfig {
     /// Opaque CLAP `state` extension binary preset blob.
     #[serde(default)]
     pub state_blob: std::sync::Arc<[u8]>,
+    /// Track whose post-fader output duck-drives this effect's sidechain
+    /// detector (overrides the effect's own input when set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidechain_track_id: Option<u64>,
 }
 
 impl ClapPluginConfig {
@@ -654,16 +658,36 @@ pub enum TrackKind {
     /// MIDI and audio clips played through the built-in synth or a CLAP instrument.
     #[default]
     Instrument,
+    /// Submix bus: no clips; sums every track whose `output_bus` points here.
+    Group,
     /// No clips: its input is the sum of other tracks' sends (reverb / delay buses).
     Return,
 }
 
-/// A post-fader send from one track to a return track.
+impl TrackKind {
+    /// Dropdown label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Instrument => "Instrument",
+            Self::Group => "Group",
+            Self::Return => "Return",
+        }
+    }
+}
+
+/// Maximum number of group (submix) buses.
+pub const MAX_GROUPS: usize = 4;
+
+/// A send from one track to a return track.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct TrackSend {
     pub return_id: u64,
     /// Linear gain, `0.0..=1.0`.
     pub level: f32,
+    /// Tap before the track fader (true) or after it (false, default).
+    #[serde(default)]
+    pub pre_fader: bool,
 }
 
 /// A single instrument/MIDI + audio clip track in a project.
@@ -699,6 +723,9 @@ pub struct Track {
     /// Instrument track, or a return track fed by other tracks' sends.
     #[serde(default)]
     pub kind: TrackKind,
+    /// Group bus this track sums into (`None` = Master).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_bus: Option<u64>,
     /// Post-fader sends to return tracks.
     #[serde(default)]
     pub sends: Vec<TrackSend>,
@@ -739,6 +766,7 @@ impl Track {
             clap_effects: Vec::new(),
             legacy_clap_effect: None,
             kind: TrackKind::Instrument,
+            output_bus: None,
             sends: Vec::new(),
             color: Some(color),
             volume_automation: AutomationLane::default(),
@@ -753,13 +781,18 @@ impl Track {
     }
 
     #[must_use]
+    pub fn is_group(&self) -> bool {
+        self.kind == TrackKind::Group
+    }
+
+    #[must_use]
     pub fn is_frozen(&self) -> bool {
         self.frozen.is_some()
     }
 
     #[must_use]
     pub fn accepts_clips(&self) -> bool {
-        !self.is_return() && !self.is_frozen()
+        !self.is_return() && !self.is_group() && !self.is_frozen()
     }
 
     /// Audio referenced by the project, including the frozen render and its source clips.
@@ -774,14 +807,15 @@ impl Track {
             .map_or(self.audio_clips.as_slice(), std::slice::from_ref)
     }
 
-    /// Engine routing for this track: whether it is a return and its sends, padded with zeros.
+    /// Engine routing: kind, output bus, and sends `(return_id, level, pre_fader)`
+    /// padded with zero slots.
     #[must_use]
-    pub fn routing(&self) -> (bool, [(u64, f32); MAX_RETURNS]) {
-        let mut sends = [(0, 0.0); MAX_RETURNS];
+    pub fn routing(&self) -> (TrackKind, Option<u64>, [(u64, f32, bool); MAX_RETURNS]) {
+        let mut sends = [(0, 0.0, false); MAX_RETURNS];
         for (slot, send) in sends.iter_mut().zip(&self.sends) {
-            *slot = (send.return_id, send.level);
+            *slot = (send.return_id, send.level, send.pre_fader);
         }
-        (self.is_return(), sends)
+        (self.kind, self.output_bus, sends)
     }
 
     /// Sets this track's send to `return_id` (removing it at 0) without checking that the
@@ -801,7 +835,11 @@ impl Track {
             Some(send) if level > 0.0 => send.level = level,
             Some(_) => self.sends.retain(|send| send.return_id != return_id),
             None if level > 0.0 && !full => {
-                self.sends.push(TrackSend { return_id, level });
+                self.sends.push(TrackSend {
+                    return_id,
+                    level,
+                    pre_fader: false,
+                });
             }
             None => {}
         }
@@ -1177,6 +1215,7 @@ impl Project {
                 clap_effects: Vec::new(),
                 legacy_clap_effect: None,
                 kind: TrackKind::Instrument,
+                output_bus: None,
                 sends: Vec::new(),
                 color: Some(0),
                 volume_automation: AutomationLane::default(),
@@ -1402,6 +1441,15 @@ impl Project {
                 track.armed = false;
                 track.sends.clear();
             }
+            if track.is_group() {
+                // Groups sum member outputs; they carry no clips of their own
+                // (inserts and sends stay).
+                track.clips.clear();
+                track.audio_clips.clear();
+                track.frozen = None;
+                track.clap_instrument = None;
+                track.armed = false;
+            }
         }
         // Keep the first MAX_RETURNS returns, and only sends that point at one of them.
         let mut returns = 0;
@@ -1412,6 +1460,53 @@ impl Project {
                     track.kind = TrackKind::Instrument;
                 }
             }
+        }
+        // Keep the first MAX_GROUPS groups; extras become plain instruments.
+        let mut groups = 0;
+        for track in &mut self.tracks {
+            if track.is_group() {
+                groups += 1;
+                if groups > MAX_GROUPS {
+                    track.kind = TrackKind::Instrument;
+                }
+            }
+        }
+        // Output buses must point at a surviving group (groups/returns always
+        // output to Master, so cycles and nesting are impossible).
+        let group_ids: Vec<u64> = self
+            .tracks
+            .iter()
+            .filter(|t| t.is_group())
+            .map(|t| t.id)
+            .collect();
+        let all_ids: Vec<u64> = self.tracks.iter().map(|t| t.id).collect();
+        for track in &mut self.tracks {
+            let track = &mut **track;
+            if track.is_group()
+                || track.is_return()
+                || track.output_bus.is_some_and(|id| !group_ids.contains(&id))
+            {
+                track.output_bus = None;
+            }
+            // Sidechain sources must be other existing tracks.
+            let own_id = track.id;
+            let clear_invalid = |cfg: &mut ClapPluginConfig| {
+                if cfg
+                    .sidechain_track_id
+                    .is_some_and(|id| id == own_id || !all_ids.contains(&id))
+                {
+                    cfg.sidechain_track_id = None;
+                }
+            };
+            if let Some(cfg) = &mut track.clap_instrument {
+                clear_invalid(cfg);
+            }
+            for cfg in &mut track.clap_effects {
+                clear_invalid(cfg);
+            }
+        }
+        for cfg in &mut self.master_effects {
+            cfg.sidechain_track_id = None;
         }
         let return_ids: Vec<u64> = self
             .tracks
@@ -1590,6 +1685,7 @@ impl Project {
             clap_effects: Vec::new(),
             legacy_clap_effect: None,
             kind: TrackKind::Instrument,
+            output_bus: None,
             sends: Vec::new(),
             color: Some(0),
             volume_automation: AutomationLane::default(),
@@ -1671,6 +1767,7 @@ impl Project {
             clap_effects: Vec::new(),
             legacy_clap_effect: None,
             kind: TrackKind::Instrument,
+            output_bus: None,
             sends: Vec::new(),
             color: Some(color),
             volume_automation: AutomationLane::default(),
@@ -1697,6 +1794,63 @@ impl Project {
         track.monitor_input = false;
         track.volume = 1.0;
         Some(id)
+    }
+
+    /// Number of group (submix) tracks.
+    #[must_use]
+    pub fn group_count(&self) -> usize {
+        self.tracks.iter().filter(|t| t.is_group()).count()
+    }
+
+    /// Appends a group bus track. `None` at the track or group limit.
+    pub fn add_group_track(&mut self, name: impl Into<String>) -> Option<u64> {
+        if self.group_count() >= MAX_GROUPS {
+            return None;
+        }
+        let id = self.add_track(name)?;
+        let track = self.track_mut(id)?;
+        track.kind = TrackKind::Group;
+        track.monitor_input = false;
+        track.volume = 1.0;
+        Some(id)
+    }
+
+    /// Routes an instrument track into a group bus (`None` = Master).
+    /// Rejected for group/return tracks and non-group targets.
+    pub fn set_output_bus(&mut self, track_id: u64, group_id: Option<u64>) -> bool {
+        if group_id.is_some_and(|id| !self.track(id).is_some_and(Track::is_group)) {
+            return false;
+        }
+        let Some(track) = self
+            .track_mut(track_id)
+            .filter(|t| !t.is_group() && !t.is_return())
+        else {
+            return false;
+        };
+        if track.output_bus == group_id {
+            return false;
+        }
+        track.output_bus = group_id;
+        true
+    }
+
+    /// Sets whether `track_id`'s send to `return_id` taps pre-fader.
+    pub fn set_send_pre_fader(&mut self, track_id: u64, return_id: u64, pre_fader: bool) -> bool {
+        let Some(track) = self.track_mut(track_id) else {
+            return false;
+        };
+        let Some(send) = track
+            .sends
+            .iter_mut()
+            .find(|send| send.return_id == return_id)
+        else {
+            return false;
+        };
+        if send.pre_fader == pre_fader {
+            return false;
+        }
+        send.pre_fader = pre_fader;
+        true
     }
 
     /// Sets `track_id`'s send to `return_id` (removing it at 0). `false` if either id is
@@ -1795,10 +1949,34 @@ impl Project {
         {
             return false;
         }
+        if self.tracks[pos].kind == TrackKind::Instrument
+            && self
+                .tracks
+                .iter()
+                .filter(|t| t.kind == TrackKind::Instrument)
+                .count()
+                <= 1
+        {
+            return false;
+        }
         self.tracks.remove(pos);
         for track in &mut self.tracks {
             if track.sends.iter().any(|send| send.return_id == track_id) {
                 track.sends.retain(|send| send.return_id != track_id);
+            }
+            if track.output_bus == Some(track_id) {
+                track.output_bus = None;
+            }
+            let clear_ref = |cfg: &mut ClapPluginConfig| {
+                if cfg.sidechain_track_id == Some(track_id) {
+                    cfg.sidechain_track_id = None;
+                }
+            };
+            if let Some(cfg) = &mut track.clap_instrument {
+                clear_ref(cfg);
+            }
+            for cfg in &mut track.clap_effects {
+                clear_ref(cfg);
             }
         }
         true
@@ -3512,6 +3690,60 @@ mod tests {
     }
 
     #[test]
+    fn groups_output_buses_and_sidechain_refs_sanitize() {
+        let mut project = Project::demo_4bar();
+        let member = project.tracks[0].id;
+        let other = project.add_track("Other").unwrap();
+        let group = project.add_group_track("Bus").unwrap();
+        assert!(project.set_output_bus(member, Some(group)));
+        assert!(
+            !project.set_output_bus(group, Some(group)),
+            "groups never nest"
+        );
+        assert!(
+            !project.set_output_bus(member, Some(other)),
+            "target must be a group"
+        );
+        assert!(!project.set_output_bus(member, Some(9999)));
+
+        project.tracks[0].clap_effects = vec![ClapPluginConfig {
+            bundle_path: "comp.clap".to_owned(),
+            plugin_id: "org.overdaw.compressor".to_owned(),
+            sidechain_track_id: Some(other),
+            ..Default::default()
+        }];
+        let clean = project.clone().sanitized();
+        assert_eq!(
+            clean.track(member).unwrap().output_bus,
+            Some(group),
+            "valid group routing survives"
+        );
+        assert_eq!(
+            clean.track(member).unwrap().clap_effects[0].sidechain_track_id,
+            Some(other),
+            "valid sidechain source survives"
+        );
+
+        // Deleting the group clears member routing; deleting the sidechain
+        // source clears the reference.
+        let mut project = clean;
+        assert!(project.delete_track(group));
+        assert_eq!(project.track(member).unwrap().output_bus, None);
+        assert!(project.delete_track(other));
+        assert_eq!(
+            project.track(member).unwrap().clap_effects[0].sidechain_track_id,
+            None
+        );
+
+        // Sanitizing also repairs dangling references from hand-edited JSON.
+        let mut wild = Project::demo_4bar();
+        let m = wild.tracks[0].id;
+        wild.track_mut(m).unwrap().output_bus = Some(4242);
+        let clean = wild.sanitized();
+        assert_eq!(clean.track(m).unwrap().output_bus, None);
+    }
+
+    #[test]
     fn looped_clip_compiles_tiled_notes_with_distinct_ids() {
         let mut project = Project::demo_4bar();
         let track = project.tracks[0].id;
@@ -4186,6 +4418,7 @@ mod tests {
             clap_effects: Vec::new(),
             legacy_clap_effect: None,
             kind: TrackKind::Instrument,
+            output_bus: None,
             sends: Vec::new(),
             color: Some(0),
             volume_automation: AutomationLane::default(),
@@ -4537,6 +4770,7 @@ mod tests {
             plugin_name: "Example Synth".to_owned(),
             bypassed: false,
             state_blob: vec![1, 2, 3, 4].into(),
+            sidechain_track_id: None,
         });
         project.tracks[0].clap_effects = vec![ClapPluginConfig {
             bundle_path: "   ".to_owned(),
@@ -4544,6 +4778,7 @@ mod tests {
             plugin_name: "Invalid".to_owned(),
             bypassed: true,
             state_blob: Default::default(),
+            sidechain_track_id: None,
         }];
 
         let json = project.to_json_pretty().unwrap();

@@ -312,6 +312,7 @@ impl Kernel for Drums {
         description: "Synthesized drum machine on the General MIDI drum map (kick C2, snare D2, clap D#2, hats F#2/A#2)",
         features: &[INSTRUMENT, DRUM_MACHINE, DRUM, SYNTHESIZER, STEREO],
         instrument: true,
+        has_sidechain: false,
         params: PARAMS,
     };
 

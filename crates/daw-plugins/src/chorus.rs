@@ -53,6 +53,7 @@ impl Kernel for Chorus {
         description: "Stereo chorus with width and feedback",
         features: &[AUDIO_EFFECT, CHORUS, STEREO],
         instrument: false,
+        has_sidechain: false,
         params: PARAMS,
     };
 

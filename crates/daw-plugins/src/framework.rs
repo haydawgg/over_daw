@@ -145,6 +145,8 @@ pub struct PluginInfo {
     pub description: &'static str,
     pub features: &'static [&'static CStr],
     pub instrument: bool,
+    /// Declares a second, non-main stereo input port used as a sidechain detector feed.
+    pub has_sidechain: bool,
     pub params: &'static [ParamSpec],
 }
 
@@ -180,6 +182,9 @@ pub trait Kernel: Send + Sized + 'static {
         self.reset();
     }
     fn pitch_bend(&mut self, _semitones: f32) {}
+    /// Receives the sidechain port's samples for this span before `render`
+    /// (empty slices when the host provides no sidechain signal).
+    fn set_sidechain(&mut self, _left: &[f32], _right: &[f32]) {}
     /// Processing latency in samples at `sample_rate` (reported to hosts for
     /// plugin delay compensation; the kernel's own delay must match it).
     fn latency_samples(_sample_rate: f32) -> u32 {
@@ -241,6 +246,8 @@ pub struct BuiltinProcessor<'a, K> {
     shared: &'a SharedParams,
     params: [f32; MAX_PARAMS],
     scratch: Box<[f32]>,
+    sidechain_l: Box<[f32]>,
+    sidechain_r: Box<[f32]>,
 }
 
 impl<K: Kernel> Plugin for BuiltinPlugin<K> {
@@ -306,19 +313,46 @@ impl<'a, K: Kernel> PluginMainThread<'a, SharedParams> for BuiltinMainThread<'a,
 
 impl<K: Kernel> PluginAudioPortsImpl for BuiltinMainThread<'_, K> {
     fn count(&self, is_input: bool) -> u32 {
-        u32::from(!is_input || !K::INFO.instrument)
+        if is_input {
+            (!K::INFO.instrument) as u32 + K::INFO.has_sidechain as u32
+        } else {
+            1
+        }
     }
 
     fn get(&self, index: u32, is_input: bool, writer: &mut AudioPortInfoWriter) {
-        if index == 0 && PluginAudioPortsImpl::count(self, is_input) == 1 {
-            writer.set(&AudioPortInfo {
-                id: ClapId::new(0),
-                name: if is_input { b"Input" } else { b"Output" },
-                channel_count: 2,
-                flags: AudioPortFlags::IS_MAIN,
-                port_type: Some(AudioPortType::STEREO),
-                in_place_pair: (!K::INFO.instrument).then(|| ClapId::new(0)),
-            });
+        match (is_input, index) {
+            (true, 0) if !K::INFO.instrument => {
+                writer.set(&AudioPortInfo {
+                    id: ClapId::new(0),
+                    name: b"Input",
+                    channel_count: 2,
+                    flags: AudioPortFlags::IS_MAIN,
+                    port_type: Some(AudioPortType::STEREO),
+                    in_place_pair: Some(ClapId::new(0)),
+                });
+            }
+            (true, 1) if K::INFO.has_sidechain => {
+                writer.set(&AudioPortInfo {
+                    id: ClapId::new(1),
+                    name: b"Sidechain",
+                    channel_count: 2,
+                    flags: AudioPortFlags::empty(),
+                    port_type: Some(AudioPortType::STEREO),
+                    in_place_pair: None,
+                });
+            }
+            (false, 0) => {
+                writer.set(&AudioPortInfo {
+                    id: ClapId::new(0),
+                    name: b"Output",
+                    channel_count: 2,
+                    flags: AudioPortFlags::IS_MAIN,
+                    port_type: Some(AudioPortType::STEREO),
+                    in_place_pair: (!K::INFO.instrument).then(|| ClapId::new(0)),
+                });
+            }
+            _ => {}
         }
     }
 }
@@ -451,6 +485,16 @@ impl<'a, K: Kernel> PluginAudioProcessor<'a, SharedParams, BuiltinMainThread<'a,
             shared,
             params: [0.0; MAX_PARAMS],
             scratch: vec![0.0; max_frames].into_boxed_slice(),
+            sidechain_l: if K::INFO.has_sidechain {
+                vec![0.0; max_frames].into_boxed_slice()
+            } else {
+                Vec::new().into_boxed_slice()
+            },
+            sidechain_r: if K::INFO.has_sidechain {
+                vec![0.0; max_frames].into_boxed_slice()
+            } else {
+                Vec::new().into_boxed_slice()
+            },
         })
     }
 
@@ -465,6 +509,28 @@ impl<'a, K: Kernel> PluginAudioProcessor<'a, SharedParams, BuiltinMainThread<'a,
         }
         // Hosts may call process with no buffers just to deliver parameter changes, so the
         // event loop below always runs, rendering into empty slices when there is no audio.
+        // Copy the sidechain port (if declared and connected) into scratch
+        // before borrowing the main port, so spans can be fed to the kernel.
+        let mut sidechain_len = 0_usize;
+        if K::INFO.has_sidechain
+            && let Some(sc_port) = audio.input_port(1)
+            && let Some(sc) = sc_port
+                .channels()
+                .ok()
+                .and_then(|channels| channels.into_f32())
+        {
+            sidechain_len = sc
+                .channel(0)
+                .map_or(0, |ch| ch.len().min(self.sidechain_l.len()));
+            if let Some(ch) = sc.channel(0) {
+                let n = sidechain_len.min(ch.len());
+                self.sidechain_l[..n].copy_from_slice(&ch[..n]);
+            }
+            if let Some(ch) = sc.channel(1) {
+                let n = sidechain_len.min(ch.len());
+                self.sidechain_r[..n].copy_from_slice(&ch[..n]);
+            }
+        }
         let mut port = audio.port_pair(0);
         let channels = match port.as_mut() {
             Some(port) => Some(port.channels()?.into_f32().ok_or(PluginError::Message(
@@ -498,6 +564,18 @@ impl<'a, K: Kernel> PluginAudioProcessor<'a, SharedParams, BuiltinMainThread<'a,
         for event in events.input {
             let at = (event.header().time() as usize).min(frames);
             if at > cursor {
+                if K::INFO.has_sidechain {
+                    let end = at.min(sidechain_len);
+                    let (sl, sr): (&[f32], &[f32]) = if cursor < end {
+                        (
+                            &self.sidechain_l[cursor..end],
+                            &self.sidechain_r[cursor..end],
+                        )
+                    } else {
+                        (&[], &[])
+                    };
+                    self.kernel.set_sidechain(sl, sr);
+                }
                 self.kernel.render(
                     &self.params[..],
                     &mut left[cursor..at],
@@ -508,6 +586,18 @@ impl<'a, K: Kernel> PluginAudioProcessor<'a, SharedParams, BuiltinMainThread<'a,
             handle_event(&mut self.kernel, self.shared, &mut self.params, event);
         }
         if frames > cursor {
+            if K::INFO.has_sidechain {
+                let end = frames.min(sidechain_len);
+                let (sl, sr): (&[f32], &[f32]) = if cursor < end {
+                    (
+                        &self.sidechain_l[cursor..end],
+                        &self.sidechain_r[cursor..end],
+                    )
+                } else {
+                    (&[], &[])
+                };
+                self.kernel.set_sidechain(sl, sr);
+            }
             self.kernel.render(
                 &self.params[..],
                 &mut left[cursor..frames],

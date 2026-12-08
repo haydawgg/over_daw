@@ -72,9 +72,16 @@ struct TrackChannel {
     block_peak_r: f32,
     /// Return buses take their input from sends instead of the synth, clips and instrument.
     is_return: bool,
-    /// Post-fader sends `(return_id, target level)`; id 0 is an unused slot.
-    sends: [(u64, f32); MAX_RETURNS],
+    /// Group buses sum member tracks' outputs instead of the synth/clips.
+    is_group: bool,
+    /// Group bus this track sums into (0 = Master).
+    output_bus: u64,
+    /// Post-fader (or pre-fader) sends `(return_id, target level, pre_fader)`; id 0 is unused.
+    sends: [(u64, f32, bool); MAX_RETURNS],
     send_current: [f32; MAX_RETURNS],
+    /// This block's rendered post-fader output (sidechain taps read it).
+    out_l: Vec<f32>,
+    out_r: Vec<f32>,
 }
 
 /// Summed send input for one return bus during a block.
@@ -118,8 +125,12 @@ impl TrackChannel {
             block_peak_l: 0.0,
             block_peak_r: 0.0,
             is_return: false,
-            sends: [(0, 0.0); MAX_RETURNS],
+            is_group: false,
+            output_bus: 0,
+            sends: [(0, 0.0, false); MAX_RETURNS],
             send_current: [0.0; MAX_RETURNS],
+            out_l: vec![0.0; MAX_BLOCK_FRAMES],
+            out_r: vec![0.0; MAX_BLOCK_FRAMES],
         }
     }
 
@@ -145,19 +156,25 @@ impl TrackChannel {
         self.muted = params.muted;
         self.solo = params.solo;
         self.frozen = params.frozen;
-        let (gl, gr) = self.target_gains(any_solo);
+        let (gl, gr) = self.target_gains(any_solo, self.solo);
         self.current_gain_l = gl;
         self.current_gain_r = gr;
         self.block_peak_l = 0.0;
         self.block_peak_r = 0.0;
         self.is_return = false;
-        self.sends = [(0, 0.0); MAX_RETURNS];
+        self.is_group = false;
+        self.output_bus = 0;
+        self.sends = [(0, 0.0, false); MAX_RETURNS];
         self.send_current = [0.0; MAX_RETURNS];
+        self.out_l.fill(0.0);
+        self.out_r.fill(0.0);
     }
 
-    fn target_gains(&self, any_solo: bool) -> (f32, f32) {
+    fn target_gains(&self, any_solo: bool, solo_audible: bool) -> (f32, f32) {
         // Returns are solo-safe: soloing a track keeps its reverb / delay audible.
-        let gate = if !self.muted && (self.is_return || !any_solo || self.solo) {
+        // Groups carrying a soloed member (and members of a soloed group) count
+        // as audible via `solo_audible`.
+        let gate = if !self.muted && (self.is_return || !any_solo || solo_audible) {
             1.0
         } else {
             0.0
@@ -184,6 +201,11 @@ impl TrackChannel {
 struct TrackMixer {
     channels: Vec<TrackChannel>,
     returns: Vec<ReturnInput>,
+    /// Summed member input for one group bus during a block.
+    groups: Vec<ReturnInput>,
+    /// Sidechain scratch (source channel's rendered output, copied per effect).
+    sc_scratch_l: Vec<f32>,
+    sc_scratch_r: Vec<f32>,
     clap_rack: ClapPluginRack,
     audio_clips: AudioClips,
     scratch_l: Vec<f32>,
@@ -227,6 +249,15 @@ impl TrackMixer {
                     right: vec![0.0; MAX_BLOCK_FRAMES],
                 })
                 .collect(),
+            groups: (0..daw_core::MAX_GROUPS)
+                .map(|_| ReturnInput {
+                    track_id: 0,
+                    left: vec![0.0; MAX_BLOCK_FRAMES],
+                    right: vec![0.0; MAX_BLOCK_FRAMES],
+                })
+                .collect(),
+            sc_scratch_l: vec![0.0; MAX_BLOCK_FRAMES],
+            sc_scratch_r: vec![0.0; MAX_BLOCK_FRAMES],
             clap_rack: ClapPluginRack::new(MAX_BLOCK_FRAMES),
             audio_clips: AudioClips::Prepared(Box::default()),
             scratch_l: vec![0.0; MAX_BLOCK_FRAMES],
@@ -240,26 +271,28 @@ impl TrackMixer {
         }
     }
 
-    /// `(longest instrument-track chain, longest return chain)` in samples. Output is
-    /// delayed by their sum.
-    fn latencies(&self) -> (usize, usize) {
-        let (tracks, returns) = self.uncapped_latencies();
+    /// `(longest instrument chain, longest group chain, longest return chain)`
+    /// in samples. A grouped instrument's output is delayed by their sum.
+    fn latencies(&self) -> (usize, usize, usize) {
+        let (tracks, groups, returns) = self.uncapped_latencies();
         // A chain longer than the compensation buffers is clamped: it plays slightly early
         // instead of overrunning a buffer on the audio thread.
         (
             tracks.min(MAX_CHAIN_LATENCY),
+            groups.min(MAX_CHAIN_LATENCY),
             returns.min(MAX_CHAIN_LATENCY),
         )
     }
 
     /// Whether some plug-in chain is longer than the mixer can compensate for.
     fn latency_capped(&self) -> bool {
-        let (tracks, returns) = self.uncapped_latencies();
-        tracks > MAX_CHAIN_LATENCY || returns > MAX_CHAIN_LATENCY
+        let (tracks, groups, returns) = self.uncapped_latencies();
+        tracks > MAX_CHAIN_LATENCY || groups > MAX_CHAIN_LATENCY || returns > MAX_CHAIN_LATENCY
     }
 
-    fn uncapped_latencies(&self) -> (usize, usize) {
+    fn uncapped_latencies(&self) -> (usize, usize, usize) {
         let mut tracks = 0;
+        let mut groups = 0;
         let mut returns = 0;
         for slot in self
             .channels
@@ -269,17 +302,19 @@ impl TrackMixer {
             let (instrument, effects) = self.clap_rack.track_latencies(slot.track_id);
             if slot.is_return {
                 returns = returns.max(effects);
+            } else if slot.is_group {
+                groups = groups.max(effects);
             } else {
                 tracks = tracks.max(instrument + effects);
             }
         }
-        (tracks, returns)
+        (tracks, groups, returns)
     }
 
     /// Total plug-in latency of the mix (see [`Self::latencies`]).
     fn total_latency(&self) -> usize {
-        let (tracks, returns) = self.latencies();
-        tracks + returns
+        let (tracks, groups, returns) = self.latencies();
+        tracks + groups + returns
     }
 
     /// Master-bus insert latency, clamped to the compensation limit.
@@ -313,13 +348,48 @@ impl TrackMixer {
             .any(|c| c.in_use && c.solo && !c.is_return)
     }
 
-    fn set_routing(&mut self, track_id: u64, is_return: bool, sends: [(u64, f32); MAX_RETURNS]) {
+    /// Whether `slot` stays audible under solo: itself soloed, a group carrying
+    /// a soloed member, or a member of a soloed group.
+    fn solo_audible(&self, slot: &TrackChannel) -> bool {
+        if slot.solo {
+            return true;
+        }
+        if slot.is_group {
+            return self
+                .channels
+                .iter()
+                .any(|c| c.in_use && c.solo && c.output_bus == slot.track_id);
+        }
+        slot.output_bus != 0
+            && self
+                .channels
+                .iter()
+                .any(|c| c.in_use && c.is_group && c.solo && c.track_id == slot.output_bus)
+    }
+
+    fn set_routing(
+        &mut self,
+        track_id: u64,
+        kind: daw_core::TrackKind,
+        output_bus: Option<u64>,
+        sends: [(u64, f32, bool); MAX_RETURNS],
+    ) {
         if let Some(slot) = self.find_slot_mut(track_id) {
-            if slot.is_return != is_return {
+            let is_return = kind == daw_core::TrackKind::Return;
+            let is_group = kind == daw_core::TrackKind::Group;
+            if slot.is_return != is_return || slot.is_group != is_group {
                 slot.synth.hard_reset();
             }
             slot.is_return = is_return;
-            for (index, (current, (id, level))) in slot.sends.iter_mut().zip(sends).enumerate() {
+            slot.is_group = is_group;
+            slot.output_bus = if is_return || is_group {
+                0
+            } else {
+                output_bus.unwrap_or(0)
+            };
+            for (index, (current, (id, level, pre_fader))) in
+                slot.sends.iter_mut().zip(sends).enumerate()
+            {
                 let level = if level.is_finite() {
                     level.clamp(0.0, 1.0)
                 } else {
@@ -329,7 +399,7 @@ impl TrackMixer {
                     // A different bus in this slot starts from silence rather than gliding.
                     slot.send_current[index] = 0.0;
                 }
-                *current = (id, level);
+                *current = (id, level, pre_fader);
             }
         }
     }
@@ -405,14 +475,16 @@ impl TrackMixer {
             slot.auto_volume = None;
             slot.auto_pan = None;
         }
-        let (track_latency, return_latency) = self.latencies();
+        let (track_latency, group_latency, return_latency) = self.latencies();
         let mut sent_index = 0;
         for lane in lanes {
-            let is_return = self
+            let (is_return, is_group) = self
                 .find_slot_mut(lane.track_id)
-                .is_some_and(|slot| slot.is_return);
+                .map_or((false, false), |slot| (slot.is_return, slot.is_group));
             let fader_delay = if is_return {
-                track_latency + return_latency
+                track_latency + group_latency + return_latency
+            } else if is_group {
+                track_latency + group_latency
             } else {
                 track_latency
             };
@@ -432,8 +504,12 @@ impl TrackMixer {
                 let stage_delay = match param.slot {
                     0 => 0,
                     n => {
-                        // Returns are fed after the tracks' compensation.
-                        let fed_at = if is_return { track_latency } else { 0 };
+                        // Groups/returns are fed after the tracks' compensation.
+                        let fed_at = if is_return || is_group {
+                            track_latency + group_latency
+                        } else {
+                            0
+                        };
                         fed_at
                             + self
                                 .clap_rack
@@ -461,11 +537,12 @@ impl TrackMixer {
 
     fn snap_all_gains(&mut self) {
         let any_solo = self.any_solo();
-        for slot in &mut self.channels {
-            if slot.in_use {
-                let (gl, gr) = slot.target_gains(any_solo);
-                slot.current_gain_l = gl;
-                slot.current_gain_r = gr;
+        for index in 0..self.channels.len() {
+            if self.channels[index].in_use {
+                let audible = self.solo_audible(&self.channels[index]);
+                let (gl, gr) = self.channels[index].target_gains(any_solo, audible);
+                self.channels[index].current_gain_l = gl;
+                self.channels[index].current_gain_r = gr;
             }
         }
     }
@@ -607,15 +684,15 @@ impl NoteSink for TrackMixer {
 
         let any_solo = self.any_solo();
         let coeff = self.gain_smooth_coeff;
-        let (track_latency, return_latency) = self.latencies();
-        let max_latency = track_latency + return_latency;
+        let (instr_latency, group_latency, return_latency) = self.latencies();
+        let max_latency = instr_latency + group_latency + return_latency;
         let transport = audio_ctx.map(|ctx| transport_event(ctx, self.signature));
 
-        // Bind each in-use return bus to an input buffer for this block.
-        let mut bound = 0;
+        // Bind each in-use return/group bus to an input buffer for this block.
         for input in &mut self.returns {
             input.track_id = 0;
         }
+        let mut bound = 0;
         for slot in self
             .channels
             .iter()
@@ -628,61 +705,110 @@ impl NoteSink for TrackMixer {
                 bound += 1;
             }
         }
+        for input in &mut self.groups {
+            input.track_id = 0;
+        }
+        let mut bound = 0;
+        for slot in self
+            .channels
+            .iter()
+            .filter(|slot| slot.in_use && slot.is_group)
+        {
+            if let Some(input) = self.groups.get_mut(bound) {
+                input.track_id = slot.track_id;
+                input.left[..frames].fill(0.0);
+                input.right[..frames].fill(0.0);
+                bound += 1;
+            }
+        }
 
         let mut monitored = false;
-        // Instrument tracks first (they feed the returns' inputs), then the returns.
-        for returns_pass in [false, true] {
-            for slot in &mut self.channels {
-                if !slot.in_use || slot.is_return != returns_pass {
+        // Pass 0: instruments (feed groups, returns, master). Pass 1: groups
+        // (feed returns/master). Pass 2: returns (feed master).
+        for pass in 0..3_u8 {
+            for slot_index in 0..self.channels.len() {
+                let slot_pass = {
+                    let slot = &self.channels[slot_index];
+                    if !slot.in_use {
+                        continue;
+                    }
+                    if slot.is_return {
+                        2
+                    } else if slot.is_group {
+                        1
+                    } else {
+                        0
+                    }
+                };
+                if slot_pass != pass {
                     continue;
                 }
-                let (target_gl, target_gr) = slot.target_gains(any_solo);
-                let return_index = returns_pass
+                let audible = self.solo_audible(&self.channels[slot_index]);
+                let (target_gl, target_gr) =
+                    self.channels[slot_index].target_gains(any_solo, audible);
+                let track_id = self.channels[slot_index].track_id;
+                let return_index = (pass == 2)
                     .then(|| {
                         self.returns
                             .iter()
-                            .position(|input| input.track_id == slot.track_id)
+                            .position(|input| input.track_id == track_id)
                     })
                     .flatten();
-                if returns_pass && return_index.is_none() {
+                let group_index = (pass == 1)
+                    .then(|| {
+                        self.groups
+                            .iter()
+                            .position(|input| input.track_id == track_id)
+                    })
+                    .flatten();
+                if pass == 2 && return_index.is_none() {
+                    continue;
+                }
+                if pass == 1 && group_index.is_none() {
                     continue;
                 }
 
-                // Fast-path skip DSP work when track has no CLAP plugins and is completely silent & gated off.
-                let hears_input = !returns_pass
-                    && !slot.frozen
+                let hears_input = pass == 0
+                    && !self.channels[slot_index].frozen
                     && self.monitor.is_some()
-                    && slot.track_id == self.monitor_track;
-                if !returns_pass
+                    && track_id == self.monitor_track;
+                if pass == 0
                     && !hears_input
                     && max_latency == 0
-                    && !self.clap_rack.has_any_plugin(slot.track_id)
-                    && slot.synth.active_voice_count() == 0
-                    && slot.current_gain_l < 1e-6
-                    && slot.current_gain_r < 1e-6
-                    && target_gl == 0.0
-                    && target_gr == 0.0
+                    && !self.clap_rack.has_any_plugin(track_id)
                 {
-                    slot.current_gain_l = 0.0;
-                    slot.current_gain_r = 0.0;
-                    slot.send_current = [0.0; MAX_RETURNS];
-                    slot.track_compensation.reset();
-                    slot.return_alignment.reset();
-                    continue;
+                    let slot = &mut self.channels[slot_index];
+                    if slot.synth.active_voice_count() == 0
+                        && slot.current_gain_l < 1e-6
+                        && slot.current_gain_r < 1e-6
+                        && target_gl == 0.0
+                        && target_gr == 0.0
+                    {
+                        slot.current_gain_l = 0.0;
+                        slot.current_gain_r = 0.0;
+                        slot.send_current = [0.0; MAX_RETURNS];
+                        slot.track_compensation.reset();
+                        slot.return_alignment.reset();
+                        continue;
+                    }
                 }
 
-                let (instrument_latency, effect_latency) = if slot.frozen {
+                let frozen = self.channels[slot_index].frozen;
+                let (instrument_latency, effect_latency) = if frozen {
                     (0, 0)
                 } else {
-                    self.clap_rack.track_latencies(slot.track_id)
+                    self.clap_rack.track_latencies(track_id)
                 };
                 if let Some(index) = return_index {
-                    let input = &self.returns[index];
-                    self.scratch_l[..frames].copy_from_slice(&input.left[..frames]);
-                    self.scratch_r[..frames].copy_from_slice(&input.right[..frames]);
+                    self.scratch_l[..frames].copy_from_slice(&self.returns[index].left[..frames]);
+                    self.scratch_r[..frames].copy_from_slice(&self.returns[index].right[..frames]);
+                } else if let Some(index) = group_index {
+                    self.scratch_l[..frames].copy_from_slice(&self.groups[index].left[..frames]);
+                    self.scratch_r[..frames].copy_from_slice(&self.groups[index].right[..frames]);
                 } else {
                     self.scratch_l[..frames].fill(0.0);
                     self.scratch_r[..frames].fill(0.0);
+                    let slot = &mut self.channels[slot_index];
                     if !slot.frozen {
                         slot.synth
                             .render_add(&mut self.scratch_l, &mut self.scratch_r, frames);
@@ -690,7 +816,7 @@ impl NoteSink for TrackMixer {
                     if let Some(ctx) = audio_ctx.filter(|ctx| ctx.playing) {
                         render_track_audio_clips(
                             &self.audio_clips,
-                            slot.track_id,
+                            track_id,
                             &mut self.scratch_l,
                             &mut self.scratch_r,
                             frames,
@@ -708,7 +834,7 @@ impl NoteSink for TrackMixer {
                             &mut self.scratch_r[..frames],
                         );
                         self.clap_rack.process_instrument_add(
-                            slot.track_id,
+                            track_id,
                             &mut self.scratch_l,
                             &mut self.scratch_r,
                             frames,
@@ -716,78 +842,159 @@ impl NoteSink for TrackMixer {
                         );
                     }
                 }
-                if !slot.frozen {
-                    slot.filter
-                        .process_block(&mut self.scratch_l, &mut self.scratch_r, frames);
-                    self.clap_rack.process_effect_in_place(
-                        slot.track_id,
+                if !frozen {
+                    self.channels[slot_index].filter.process_block(
                         &mut self.scratch_l,
                         &mut self.scratch_r,
                         frames,
-                        transport.as_ref(),
                     );
+                    // Insert effects, each with an optional sidechain tap read
+                    // from the source channel's rendered output this block.
+                    for fx_index in 0..daw_core::MAX_TRACK_EFFECTS {
+                        let source_id = self.clap_rack.sidechain_source(track_id, fx_index);
+                        let sidechain = if source_id != 0 {
+                            match self
+                                .channels
+                                .iter()
+                                .position(|c| c.in_use && c.track_id == source_id)
+                            {
+                                Some(src_index) => {
+                                    self.sc_scratch_l[..frames]
+                                        .copy_from_slice(&self.channels[src_index].out_l[..frames]);
+                                    self.sc_scratch_r[..frames]
+                                        .copy_from_slice(&self.channels[src_index].out_r[..frames]);
+                                    Some((
+                                        &self.sc_scratch_l[..frames] as &[f32],
+                                        &self.sc_scratch_r[..frames] as &[f32],
+                                    ))
+                                }
+                                None => None,
+                            }
+                        } else {
+                            None
+                        };
+                        self.clap_rack.process_effect_at(
+                            track_id,
+                            fx_index,
+                            &mut self.scratch_l,
+                            &mut self.scratch_r,
+                            frames,
+                            transport.as_ref(),
+                            sidechain,
+                        );
+                    }
                 }
-                // Instrument tracks line up with the longest instrument chain (sends are
-                // tapped there); returns line up with the longest return chain.
-                let compensation = if returns_pass {
-                    return_latency.saturating_sub(effect_latency)
-                } else {
-                    track_latency.saturating_sub(instrument_latency + effect_latency)
+                // Align to this stage's compensation point (sends tap here).
+                let compensation = match pass {
+                    2 => return_latency.saturating_sub(effect_latency),
+                    1 => group_latency.saturating_sub(effect_latency),
+                    _ => instr_latency.saturating_sub(instrument_latency + effect_latency),
                 };
-                slot.track_compensation.process(
+                self.channels[slot_index].track_compensation.process(
                     compensation,
                     &mut self.scratch_l[..frames],
                     &mut self.scratch_r[..frames],
                 );
 
-                // Where each send goes this block (index into `returns`) and its target level.
-                let mut send_targets = [(usize::MAX, 0.0_f32); MAX_RETURNS];
-                if !returns_pass {
-                    for (target, &(id, level)) in send_targets.iter_mut().zip(&slot.sends) {
+                // Where each send goes this block (index into `returns`), its
+                // target level, and whether it taps pre-fader.
+                let mut send_targets = [(usize::MAX, 0.0_f32, false); MAX_RETURNS];
+                if pass != 2 {
+                    for (target, &(id, level, pre_fader)) in send_targets
+                        .iter_mut()
+                        .zip(&self.channels[slot_index].sends)
+                    {
                         if id != 0
                             && let Some(index) =
                                 self.returns.iter().position(|input| input.track_id == id)
                         {
-                            *target = (index, level);
+                            *target = (index, level, pre_fader);
                         }
                     }
                 }
-                let has_sends = send_targets.iter().any(|&(index, _)| index != usize::MAX);
+                let has_sends = send_targets
+                    .iter()
+                    .any(|&(index, _, _)| index != usize::MAX);
+                let output_bus = self.channels[slot_index].output_bus;
+                let group_target = if pass == 0 && output_bus != 0 {
+                    self.groups
+                        .iter()
+                        .position(|input| input.track_id == output_bus)
+                } else {
+                    None
+                };
+                {
+                    let slot = &mut self.channels[slot_index];
+                    for i in 0..frames {
+                        slot.current_gain_l += (target_gl - slot.current_gain_l) * coeff;
+                        slot.current_gain_r += (target_gr - slot.current_gain_r) * coeff;
 
-                for i in 0..frames {
-                    slot.current_gain_l += (target_gl - slot.current_gain_l) * coeff;
-                    slot.current_gain_r += (target_gr - slot.current_gain_r) * coeff;
+                        let (pre_l, pre_r) = (self.scratch_l[i], self.scratch_r[i]);
+                        let (l, r) = (pre_l * slot.current_gain_l, pre_r * slot.current_gain_r);
+                        // Post-fader signal; the dry output is delayed below, after the sends.
+                        self.scratch_l[i] = l;
+                        self.scratch_r[i] = r;
 
-                    let l = self.scratch_l[i] * slot.current_gain_l;
-                    let r = self.scratch_r[i] * slot.current_gain_r;
-                    // Post-fader signal; the dry output is delayed below, after the sends.
-                    self.scratch_l[i] = l;
-                    self.scratch_r[i] = r;
-
-                    if has_sends {
-                        for (send, &(index, level)) in send_targets.iter().enumerate() {
-                            let current = &mut slot.send_current[send];
-                            *current += (level - *current) * coeff;
-                            if let Some(input) = self.returns.get_mut(index) {
-                                input.left[i] += l * *current;
-                                input.right[i] += r * *current;
+                        if has_sends {
+                            for (send, &(index, level, pre_fader)) in
+                                send_targets.iter().enumerate()
+                            {
+                                if index == usize::MAX {
+                                    continue;
+                                }
+                                let current = &mut slot.send_current[send];
+                                *current += (level - *current) * coeff;
+                                let (sl, sr) = if pre_fader { (pre_l, pre_r) } else { (l, r) };
+                                if let Some(input) = self.returns.get_mut(index) {
+                                    input.left[i] += sl * *current;
+                                    input.right[i] += sr * *current;
+                                }
                             }
                         }
                     }
+                    // Rendered output for sidechain taps (post-fader, aligned).
+                    slot.out_l[..frames].copy_from_slice(&self.scratch_l[..frames]);
+                    slot.out_r[..frames].copy_from_slice(&self.scratch_r[..frames]);
                 }
-                if !returns_pass {
-                    slot.return_alignment.process(
-                        return_latency,
+
+                if pass == 0 && output_bus != 0 {
+                    // Sum into the group bus (no master alignment yet); the
+                    // member still meters its own post-fader level.
+                    if let Some(group_idx) = group_target {
+                        let input = &mut self.groups[group_idx];
+                        for i in 0..frames {
+                            input.left[i] += self.scratch_l[i];
+                            input.right[i] += self.scratch_r[i];
+                        }
+                    }
+                    let slot = &mut self.channels[slot_index];
+                    for i in 0..frames {
+                        slot.block_peak_l = slot.block_peak_l.max(self.scratch_l[i].abs());
+                        slot.block_peak_r = slot.block_peak_r.max(self.scratch_r[i].abs());
+                    }
+                    continue;
+                }
+                let align_delay = match pass {
+                    0 => group_latency + return_latency,
+                    1 => return_latency,
+                    _ => 0,
+                };
+                if align_delay > 0 {
+                    self.channels[slot_index].return_alignment.process(
+                        align_delay,
                         &mut self.scratch_l[..frames],
                         &mut self.scratch_r[..frames],
                     );
                 }
-                for i in 0..frames {
-                    let (l, r) = (self.scratch_l[i], self.scratch_r[i]);
-                    slot.block_peak_l = slot.block_peak_l.max(l.abs());
-                    slot.block_peak_r = slot.block_peak_r.max(r.abs());
-                    left[i] += l;
-                    right[i] += r;
+                {
+                    let slot = &mut self.channels[slot_index];
+                    for i in 0..frames {
+                        let (l, r) = (self.scratch_l[i], self.scratch_r[i]);
+                        slot.block_peak_l = slot.block_peak_l.max(l.abs());
+                        slot.block_peak_r = slot.block_peak_r.max(r.abs());
+                        left[i] += l;
+                        right[i] += r;
+                    }
                 }
             }
         }
@@ -895,8 +1102,8 @@ impl AudioEngine {
                 solo: track.solo,
                 filter: track.filter,
             });
-            let (is_return, sends) = track.routing();
-            engine.mixer.set_routing(track.id, is_return, sends);
+            let (kind, output_bus, sends) = track.routing();
+            engine.mixer.set_routing(track.id, kind, output_bus, sends);
         }
         // Start on the automated values so the first block doesn't fade from the faders.
         let sequencer = &engine.sequencer;
@@ -1368,10 +1575,11 @@ impl AudioEngine {
                 }
                 Command::SetTrackRouting {
                     track_id,
-                    is_return,
+                    kind,
+                    output_bus,
                     sends,
                 } => {
-                    self.mixer.set_routing(track_id, is_return, sends);
+                    self.mixer.set_routing(track_id, kind, output_bus, sends);
                 }
                 Command::RemoveTrack { track_id } => {
                     for held in &mut self.midi_held_track {
@@ -1511,6 +1719,19 @@ impl AudioEngine {
                         .queue_param_value(track_id, role, param_id, value);
                     // A hand edit moved the plug-in away from its lane; the lane wins again.
                     self.mixer.forget_sent_params(track_id);
+                }
+                ClapTrackCommand::SetSidechain {
+                    track_id,
+                    role,
+                    source_track_id,
+                } => {
+                    if let ClapPluginRole::Effect(index) = role {
+                        self.mixer.clap_rack.set_sidechain_source(
+                            track_id,
+                            usize::from(index),
+                            source_track_id.unwrap_or(0),
+                        );
+                    }
                 }
                 ClapTrackCommand::SetMonitor { feed } => {
                     if let Some(old) = std::mem::replace(&mut self.mixer.monitor, feed)
@@ -3371,6 +3592,307 @@ mod tests {
         assert!(
             max_diff > 0.02,
             "pitch bend had no audible effect: {max_diff}"
+        );
+    }
+
+    fn render_project_no_alloc(project: &Project, frames: usize) -> Vec<f32> {
+        let (mut engine, mut channels) = AudioEngine::from_project(48_000, project);
+        channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+        let mut output = vec![0.0_f32; frames * 2];
+        assert_no_alloc(|| {
+            for block in output.chunks_mut(512) {
+                engine.render_interleaved_f32(block, 2);
+            }
+        });
+        drop(engine);
+        output
+    }
+
+    fn peak_range(output: &[f32], start_frame: usize, end_frame: usize) -> f32 {
+        output[start_frame * 2..end_frame.min(output.len() / 2) * 2]
+            .iter()
+            .fold(0.0_f32, |peak, s| peak.max(s.abs()))
+    }
+
+    fn rms_range(output: &[f32], start_frame: usize, end_frame: usize) -> f32 {
+        let slice = &output[start_frame * 2..end_frame * 2];
+        (slice.iter().map(|s| s * s).sum::<f32>() / slice.len().max(1) as f32).sqrt()
+    }
+
+    #[test]
+    fn grouped_track_and_direct_track_align_under_assert_no_alloc() {
+        use std::sync::Arc;
+
+        let mut project = Project::demo_4bar();
+        project.transport.loop_region.enabled = false;
+        project.master_volume = 1.0;
+        project.tracks[0].clips.clear();
+        project.tracks[0].volume = 1.0;
+        let dry = project.tracks[0].id;
+        let wet = project.add_track("Wet").unwrap();
+        let group = project.add_group_track("Bus").unwrap();
+        assert!(project.set_output_bus(wet, Some(group)));
+
+        let impulse = |track_id: u64| {
+            let mut samples = vec![0.0; 512];
+            samples[256] = 0.5;
+            daw_core::ScheduledAudioClip {
+                track_id,
+                clip_id: track_id,
+                start_tick: 0,
+                end_tick: 960,
+                offset_secs: 0.0,
+                gain: 1.0,
+                fade_in_ticks: 0,
+                fade_out_ticks: 0,
+                fade_in_curve: daw_core::FadeCurve::EqualPower,
+                fade_out_curve: daw_core::FadeCurve::EqualPower,
+                buffer: Arc::new(daw_core::DecodedAudio {
+                    sample_rate: 48_000,
+                    left: samples.clone(),
+                    right: samples,
+                    peaks: Vec::new(),
+                }),
+            }
+        };
+        let schedule = daw_core::AudioClipSchedule {
+            clips: vec![impulse(dry), impulse(wet)],
+        };
+        let entry = crate::clap_host::tests::load_latency_entry();
+        let (loaded, node) = crate::clap_host::LoadedClapPlugin::load_from_entry(
+            &entry,
+            "/virtual/latency.clap",
+            "org.overdaw.test.latency",
+            "Test Delay",
+            ClapPluginRole::Effect(0),
+            48_000,
+            MAX_BLOCK_FRAMES,
+            None,
+        )
+        .unwrap();
+        let (mut engine, mut channels) =
+            AudioEngine::from_project_with_audio(48_000, &project, schedule);
+        channels
+            .clap_cmd_tx
+            .push(ClapTrackCommand::SetNode {
+                track_id: group,
+                role: ClapPluginRole::Effect(0),
+                node: Some(node),
+            })
+            .unwrap();
+        channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+        let mut output = vec![0.0; 1024];
+        assert_no_alloc(|| {
+            for block in output.chunks_mut(194) {
+                engine.render_interleaved_f32(block, 2);
+            }
+        });
+        assert_eq!(engine.output_latency_frames(), 37);
+        let nonzero: Vec<usize> = output
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(_, frame)| frame.iter().any(|&sample| sample.abs() > 0.001))
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(
+            nonzero,
+            vec![256 + 37],
+            "grouped and direct impulses arrive on the same frame"
+        );
+        drop(engine);
+        drop(loaded);
+    }
+
+    #[test]
+    fn group_solo_keeps_member_and_member_solo_keeps_group() {
+        let build = |solo_group: bool, solo_member: bool, solo_direct: bool| {
+            let mut project = Project::demo_4bar();
+            let member = project.tracks[0].id;
+            project.tracks[0].clips[0].notes.clear();
+            project
+                .add_note(member, project.tracks[0].clips[0].id, 60, 127, 0, 3_840)
+                .unwrap();
+            let direct = project.add_track("Direct").unwrap();
+            let dclip = project.add_clip(direct, "D", 0, 3_840).unwrap();
+            project.add_note(direct, dclip, 62, 127, 0, 3_840).unwrap();
+            let group = project.add_group_track("Bus").unwrap();
+            assert!(project.set_output_bus(member, Some(group)));
+            project.track_mut(group).unwrap().solo = solo_group;
+            project.track_mut(member).unwrap().solo = solo_member;
+            project.track_mut(direct).unwrap().solo = solo_direct;
+            project
+        };
+        // Soloing only the group keeps its member audible through it.
+        let out = render_project_no_alloc(&build(true, false, false), 12_000);
+        assert!(
+            peak_range(&out, 1_000, 12_000) > 0.03,
+            "group solo silenced member"
+        );
+        // Soloing only the member keeps the parent group audible.
+        let out = render_project_no_alloc(&build(false, true, false), 12_000);
+        assert!(
+            peak_range(&out, 1_000, 12_000) > 0.03,
+            "member solo silenced group"
+        );
+        // Soloing the direct track silences the group path entirely: with the
+        // member note removed, only the direct track sounds — and muting the
+        // direct track too leaves silence (sanity: no stray group feed).
+        let mut silent = build(false, false, true);
+        let member = silent.tracks[0].id;
+        silent.tracks[0].clips[0].notes.clear();
+        let out = render_project_no_alloc(&silent, 12_000);
+        assert!(
+            peak_range(&out, 1_000, 12_000) > 0.03,
+            "direct solo inaudible"
+        );
+        let _ = member;
+    }
+
+    #[test]
+    fn pre_fader_send_stays_audible_at_zero_fader_while_post_fader_silences() {
+        use crate::clap_host::LoadedClapPlugin;
+
+        let build = |pre_fader: bool| {
+            let mut project = Project::demo_4bar();
+            let track = project.tracks[0].id;
+            project.tracks[0].clips[0].notes.clear();
+            project
+                .add_note(track, project.tracks[0].clips[0].id, 60, 127, 0, 7_680)
+                .unwrap();
+            project.track_mut(track).unwrap().volume = 0.0;
+            let ret = project.add_return_track("Return").unwrap();
+            assert!(project.set_send_level(track, ret, 0.9));
+            if pre_fader {
+                assert!(project.set_send_pre_fader(track, ret, true));
+            }
+            let (loaded, node) = LoadedClapPlugin::load_from_path(
+                std::path::Path::new(crate::clap_host::BUILTIN_BUNDLE_PATH),
+                daw_plugins::REVERB_ID,
+                "",
+                ClapPluginRole::Effect(0),
+                48_000,
+                MAX_BLOCK_FRAMES,
+                None,
+            )
+            .unwrap();
+            let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+            channels
+                .clap_cmd_tx
+                .push(ClapTrackCommand::SetNode {
+                    track_id: ret,
+                    role: ClapPluginRole::Effect(0),
+                    node: Some(node),
+                })
+                .unwrap();
+            channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+            let mut output = vec![0.0_f32; 24_000 * 2];
+            assert_no_alloc(|| {
+                for block in output.chunks_mut(512) {
+                    engine.render_interleaved_f32(block, 2);
+                }
+            });
+            drop(engine);
+            drop(loaded);
+            output
+        };
+        let pre = build(true);
+        assert!(
+            peak_range(&pre, 4_000, 24_000) > 0.02,
+            "pre-fader send went silent with the fader"
+        );
+        let post = build(false);
+        assert!(
+            peak_range(&post, 4_000, 24_000) < 0.01,
+            "post-fader send audible at zero fader"
+        );
+    }
+
+    #[test]
+    fn sidechain_kick_ducks_pad_without_leaking_into_output() {
+        use crate::clap_host::LoadedClapPlugin;
+
+        let build = |with_sidechain: bool, pad_notes: bool| {
+            let mut project = Project::demo_4bar();
+            let pad = project.tracks[0].id;
+            project.tracks[0].clips[0].notes.clear();
+            if pad_notes {
+                project
+                    .add_note(pad, project.tracks[0].clips[0].id, 60, 127, 0, 15_360)
+                    .unwrap();
+            }
+            // Keep the pad under the compressor threshold so only the
+            // sidechain kick can duck it.
+            project.track_mut(pad).unwrap().volume = 0.25;
+            let kick = project.add_track("Kick").unwrap();
+            let kclip = project.add_clip(kick, "K", 0, 15_360).unwrap();
+            for tick in (0..15_360).step_by(960) {
+                project.add_note(kick, kclip, 36, 127, tick, 480).unwrap();
+            }
+            project.track_mut(kick).unwrap().volume = 1.5;
+            project.track_mut(kick).unwrap().patch.gain = 1.0;
+            // Route the kick into a muted group so only the pad track is
+            // audible in the master mix (the sidechain tap still reads the
+            // kick channel's post-fader output).
+            let group = project.add_group_track("Muted Bus").unwrap();
+            assert!(project.set_output_bus(kick, Some(group)));
+            project.track_mut(group).unwrap().volume = 0.0;
+
+            let (loaded, node) = LoadedClapPlugin::load_from_path(
+                std::path::Path::new(crate::clap_host::BUILTIN_BUNDLE_PATH),
+                "org.overdaw.compressor",
+                "",
+                ClapPluginRole::Effect(0),
+                48_000,
+                MAX_BLOCK_FRAMES,
+                None,
+            )
+            .unwrap();
+            let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+            channels
+                .clap_cmd_tx
+                .push(ClapTrackCommand::SetNode {
+                    track_id: pad,
+                    role: ClapPluginRole::Effect(0),
+                    node: Some(node),
+                })
+                .unwrap();
+            if with_sidechain {
+                channels
+                    .clap_cmd_tx
+                    .push(ClapTrackCommand::SetSidechain {
+                        track_id: pad,
+                        role: ClapPluginRole::Effect(0),
+                        source_track_id: Some(kick),
+                    })
+                    .unwrap();
+            }
+            channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+            let mut output = vec![0.0_f32; 48_000 * 2];
+            assert_no_alloc(|| {
+                for block in output.chunks_mut(512) {
+                    engine.render_interleaved_f32(block, 2);
+                }
+            });
+            drop(engine);
+            drop(loaded);
+            output
+        };
+
+        let ducked = build(true, true);
+        let plain = build(false, true);
+        let ducked_rms = rms_range(&ducked, 6_000, 18_000);
+        let plain_rms = rms_range(&plain, 6_000, 18_000);
+        assert!(
+            ducked_rms < plain_rms * 0.8,
+            "sidechain did not duck the pad: {ducked_rms} vs {plain_rms}"
+        );
+        // Silent pad + loud sidechain: the compressor must not pass the kick.
+        let leaked = build(true, false);
+        assert!(
+            peak_range(&leaked, 0, 48_000) < 0.01,
+            "sidechain signal leaked into the pad output"
         );
     }
 

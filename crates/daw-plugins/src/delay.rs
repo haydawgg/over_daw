@@ -52,6 +52,7 @@ impl Kernel for Delay {
         description: "Stereo echo with ping-pong and a darkening feedback filter",
         features: &[AUDIO_EFFECT, DELAY, STEREO],
         instrument: false,
+        has_sidechain: false,
         params: PARAMS,
     };
 

@@ -84,6 +84,7 @@ impl Kernel for Limiter {
         description: "Lookahead brickwall limiter with drive, ceiling and soft clipping",
         features: &[AUDIO_EFFECT, LIMITER, MASTERING, STEREO],
         instrument: false,
+        has_sidechain: false,
         params: PARAMS,
     };
 

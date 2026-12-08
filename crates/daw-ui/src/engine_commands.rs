@@ -59,7 +59,8 @@ fn coalesces(previous: &Command, next: &Command) -> bool {
         | (SetTrackPan { track_id: a, .. }, SetTrackPan { track_id: b, .. })
         | (SetTrackGain { track_id: a, .. }, SetTrackGain { track_id: b, .. })
         | (SetTrackAdsr { track_id: a, .. }, SetTrackAdsr { track_id: b, .. })
-        | (SetTrackFilter { track_id: a, .. }, SetTrackFilter { track_id: b, .. }) => a == b,
+        | (SetTrackFilter { track_id: a, .. }, SetTrackFilter { track_id: b, .. })
+        | (SetTrackRouting { track_id: a, .. }, SetTrackRouting { track_id: b, .. }) => a == b,
         _ => false,
     }
 }
@@ -138,6 +139,30 @@ fn clap_coalesces(previous: &ClapTrackCommand, next: &ClapTrackCommand) -> bool 
                 ..
             },
         ) => a == b && ra == rb && pa == pb,
+        (
+            SetSidechain {
+                track_id: a,
+                role: ra,
+                ..
+            },
+            SetSidechain {
+                track_id: b,
+                role: rb,
+                ..
+            },
+        )
+        | (
+            SetBypassed {
+                track_id: a,
+                role: ra,
+                ..
+            },
+            SetBypassed {
+                track_id: b,
+                role: rb,
+                ..
+            },
+        ) => a == b && ra == rb,
         (SetMonitorTrack { .. }, SetMonitorTrack { .. }) => true,
         _ => false,
     }

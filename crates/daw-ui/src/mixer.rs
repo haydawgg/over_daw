@@ -25,6 +25,8 @@ pub struct MixerOutput {
     pub track_render_action: Option<crate::track_render::TrackRenderAction>,
     /// Add a return track: `Some(true)` for a delay, `Some(false)` for a reverb.
     pub add_return: Option<bool>,
+    /// Add a group (submix) bus track.
+    pub add_group: bool,
     /// The master-bus insert chain changed (add/remove/bypass): resync CLAP.
     pub master_effects_changed: bool,
     /// Open the floating editor for this master-bus effect role.
@@ -221,6 +223,12 @@ impl MixerView {
             .tracks
             .iter()
             .filter(|t| t.is_return())
+            .map(|t| (t.id, t.name.clone()))
+            .collect();
+        let groups: Vec<(u64, String)> = project
+            .tracks
+            .iter()
+            .filter(|t| t.is_group())
             .map(|t| (t.id, t.name.clone()))
             .collect();
         let can_add_return =
@@ -729,9 +737,65 @@ impl MixerView {
                                                         );
                                                     }
                                                 }
-                                                if !track.is_return() && !returns.is_empty() {
+                                                if !track.is_return()
+                                                    && (!returns.is_empty() || !groups.is_empty())
+                                                {
                                                     ui.separator();
                                                     let mut routing_changed = false;
+                                                    if !track.is_group() {
+                                                        let current = track
+                                                            .output_bus
+                                                            .and_then(|gid| {
+                                                                groups
+                                                                    .iter()
+                                                                    .find(|(id, _)| *id == gid)
+                                                                    .map(|(_, name)| name.clone())
+                                                            })
+                                                            .unwrap_or_else(|| "Master".to_owned());
+                                                        let mut chosen: Option<Option<u64>> =
+                                                            None;
+                                                        theme::Dropdown::new(
+                                                            format!("mixer_output_{}", track.id),
+                                                            format!("Output: {current}"),
+                                                        )
+                                                        .small()
+                                                        .width(118.0)
+                                                        .tooltip(
+                                                            "Send this track's output to the Master bus or a group bus",
+                                                        )
+                                                        .show(ui, |ui| {
+                                                            if ui
+                                                                .selectable_label(
+                                                                    track.output_bus.is_none(),
+                                                                    "Master",
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                chosen = Some(None);
+                                                                ui.close();
+                                                            }
+                                                            for (gid, gname) in &groups {
+                                                                if ui
+                                                                    .selectable_label(
+                                                                        track.output_bus
+                                                                            == Some(*gid),
+                                                                        gname,
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    chosen = Some(Some(*gid));
+                                                                    ui.close();
+                                                                }
+                                                            }
+                                                        });
+                                                        if let Some(new_bus) = chosen
+                                                            && track.output_bus != new_bus
+                                                        {
+                                                            track.output_bus = new_bus;
+                                                            routing_changed = true;
+                                                            out.discrete_edited = true;
+                                                        }
+                                                    }
                                                     for (return_id, return_name) in &returns {
                                                         let mut level = track.send_level(*return_id);
                                                         let resp = percent_slider_2row(
@@ -759,12 +823,44 @@ impl MixerView {
                                                             &mut out.gesture_active,
                                                             &mut out.discrete_edited,
                                                         );
+                                                        if let Some(send) = track
+                                                            .sends
+                                                            .iter_mut()
+                                                            .find(|s| s.return_id == *return_id)
+                                                        {
+                                                            let pre = send.pre_fader;
+                                                            if ui
+                                                                .add(
+                                                                    Button::new(if pre {
+                                                                        "Pre"
+                                                                    } else {
+                                                                        "Post"
+                                                                    })
+                                                                    .small()
+                                                                    .toggled(
+                                                                        pre,
+                                                                        role::ACCENT,
+                                                                        OnStyle::Tint,
+                                                                    )
+                                                                    .tooltip(
+                                                                        "Tap this send before (Pre) or after (Post) the track fader",
+                                                                    ),
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                send.pre_fader = !pre;
+                                                                routing_changed = true;
+                                                                out.discrete_edited = true;
+                                                            }
+                                                        }
                                                     }
                                                     if routing_changed {
-                                                        let (is_return, sends) = track.routing();
+                                                        let (kind, output_bus, sends) =
+                                                            track.routing();
                                                         out.commands.push(Command::SetTrackRouting {
                                                             track_id: track.id,
-                                                            is_return,
+                                                            kind,
+                                                            output_bus,
                                                             sends,
                                                         });
                                                     }
@@ -897,6 +993,29 @@ impl MixerView {
                                             .clicked()
                                         {
                                             out.add_return = Some(true);
+                                            ui.close();
+                                        }
+                                        let can_group = groups.len() < daw_core::MAX_GROUPS
+                                            && project.tracks.len() < MAX_TRACKS;
+                                        if ui
+                                            .add_enabled(
+                                                can_group,
+                                                egui::Button::new(
+                                                    egui::RichText::new("Group Bus").color(
+                                                        if can_group {
+                                                            palette::TEXT
+                                                        } else {
+                                                            palette::TEXT_FAINT
+                                                        },
+                                                    ),
+                                                ),
+                                            )
+                                            .on_hover_text(
+                                                "Add a submix bus; route tracks into it with their Output menu",
+                                            )
+                                            .clicked()
+                                        {
+                                            out.add_group = true;
                                             ui.close();
                                         }
                                     });
