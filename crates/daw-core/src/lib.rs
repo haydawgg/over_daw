@@ -39,6 +39,6 @@ pub use time::{
     DEFAULT_BPM, GridDivision, LoopRegion, MAX_BPM, MIN_BPM, MusicalPosition, PPQ, SegmentStep,
     TimeSignature, clamp_bpm, next_loop_segment, sample_to_beat_f64, sample_to_musical_position,
     sample_to_tick, sample_to_tick_floor, samples_per_beat, samples_per_tick, snap_tick,
-    snap_tick_floor, tick_to_musical_position, tick_to_sample, wrap_sample_in_loop,
-    wrap_tick_in_loop,
+    snap_tick_floor, snap_tick_with_swing, tick_to_musical_position, tick_to_sample,
+    wrap_sample_in_loop, wrap_tick_in_loop,
 };
