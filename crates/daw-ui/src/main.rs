@@ -2001,6 +2001,8 @@ impl eframe::App for DawApp {
 
         // 4. Central Panel: Top ~32% Arrangement + Bottom ~68% tabbed Piano Roll | Mixer.
         egui::CentralPanel::default().show(ui, |ui| {
+            // A parked failed take outranks tips: it is data at risk.
+            self.draw_unsaved_take_banner(ui, ui_time);
             // Tips are about arranging and editing; the mixer gets the full height.
             if self.bottom_tab != BottomTab::Mixer {
                 self.draw_tip_strip(ui);
