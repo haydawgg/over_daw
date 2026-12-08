@@ -670,7 +670,11 @@ impl DawApp {
             })
             .find(|path| !path.exists() && self.audio_cache.get_cached(path).is_none())
             .unwrap_or_else(|| dir.join(format!("{} {stamp}.wav", safe.trim())));
-        if let Err(err) = daw_engine::write_recording_wav(&path, sample_rate, &samples) {
+        // The path is only a unique-name guess; the atomic write enforces
+        // no-clobber at commit time, so an earlier take can never be lost.
+        if let Err(err) =
+            daw_engine::write_recording_wav_with_overwrite(&path, sample_rate, &samples, false)
+        {
             self.set_status(
                 format!("Could not save the recording to {}: {err}", path.display()),
                 true,

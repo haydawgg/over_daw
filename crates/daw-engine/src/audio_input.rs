@@ -363,13 +363,26 @@ pub fn recording_to_decoded(sample_rate: u32, interleaved: &[f32]) -> Arc<Decode
     })
 }
 
-/// Writes a take as a 32-bit float stereo WAV.
+/// Writes a take as a 32-bit float stereo WAV, replacing any existing file.
 pub fn write_recording_wav(
     path: &Path,
     sample_rate: u32,
     interleaved: &[f32],
 ) -> Result<(), hound::Error> {
-    write_stereo_wav(path, sample_rate, interleaved.iter().copied())
+    write_stereo_wav_with_overwrite(path, sample_rate, interleaved.iter().copied(), true)
+}
+
+/// Writes a take as a 32-bit float stereo WAV through an atomic staged file:
+/// the destination is only replaced (or, with `overwrite == false`, created)
+/// once the whole take has been encoded, so a failed write leaves any
+/// existing file at `path` intact.
+pub fn write_recording_wav_with_overwrite(
+    path: &Path,
+    sample_rate: u32,
+    interleaved: &[f32],
+    overwrite: bool,
+) -> Result<(), hound::Error> {
+    write_stereo_wav_with_overwrite(path, sample_rate, interleaved.iter().copied(), overwrite)
 }
 
 /// Writes processed stereo PCM as a floating-point WAV.
@@ -390,7 +403,18 @@ fn write_stereo_wav(
     sample_rate: u32,
     samples: impl Iterator<Item = f32>,
 ) -> Result<(), hound::Error> {
-    if let Some(parent) = path.parent() {
+    write_stereo_wav_with_overwrite(path, sample_rate, samples, true)
+}
+
+fn write_stereo_wav_with_overwrite(
+    path: &Path,
+    sample_rate: u32,
+    samples: impl Iterator<Item = f32>,
+    overwrite: bool,
+) -> Result<(), hound::Error> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         std::fs::create_dir_all(parent)?;
     }
     let spec = hound::WavSpec {
@@ -399,11 +423,15 @@ fn write_stereo_wav(
         bits_per_sample: 32,
         sample_format: hound::SampleFormat::Float,
     };
-    let mut writer = hound::WavWriter::create(path, spec)?;
-    for sample in samples {
-        writer.write_sample(sample)?;
+    let mut output = daw_core::file_io::AtomicFile::create(path).map_err(hound::Error::IoError)?;
+    {
+        let mut writer = hound::WavWriter::new(std::io::BufWriter::new(output.file_mut()), spec)?;
+        for sample in samples {
+            writer.write_sample(sample)?;
+        }
+        writer.finalize()?;
     }
-    writer.finalize()
+    output.commit(overwrite).map_err(hound::Error::IoError)
 }
 
 #[cfg(test)]
@@ -434,6 +462,23 @@ mod tests {
         let direct = recording_to_decoded(rate, &take);
         assert_eq!(direct.left, decoded.left);
         assert!(!direct.peaks.is_empty());
+    }
+
+    #[test]
+    fn no_clobber_take_write_preserves_the_existing_file() {
+        let dir = std::env::temp_dir().join(format!("overdaw_atomic_{}", std::process::id()));
+        let path = dir.join("nested").join("take.wav");
+        write_recording_wav_with_overwrite(&path, 44_100, &[0.25, -0.25], false).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        // A second take aimed at the same path must fail without touching it,
+        // and must not leave the staged replacement behind.
+        assert!(write_recording_wav_with_overwrite(&path, 44_100, &[0.9, -0.9], false).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        // With overwrite allowed, the staged write replaces it atomically.
+        write_recording_wav_with_overwrite(&path, 44_100, &[0.9, -0.9], true).unwrap();
+        let decoded = crate::decode_audio_file(&path).unwrap();
+        assert!((decoded.left[0] - 0.9).abs() < 1e-6);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
