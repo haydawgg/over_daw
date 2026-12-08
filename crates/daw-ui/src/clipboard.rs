@@ -252,30 +252,68 @@ pub(crate) fn group_span(project: &Project, clips: &[ClipRef]) -> Option<(u64, u
 }
 
 /// Duplicates a group of clips right after itself (same tracks, shifted by its span).
-pub(crate) fn duplicate_clips(project: &mut Project, clips: &[ClipRef]) -> Vec<ClipRef> {
-    let (Some((_, end)), Some(ClipboardItem::Clips(copied))) = (
+/// With `follow_automation`, the copied clips' spans also duplicate their
+/// automation points at the same shift.
+pub(crate) fn duplicate_clips(
+    project: &mut Project,
+    clips: &[ClipRef],
+    follow_automation: bool,
+) -> Vec<ClipRef> {
+    let (Some((group_start, end)), Some(ClipboardItem::Clips(copied))) = (
         group_span(project, clips),
         ClipboardItem::from_clips(project, clips),
     ) else {
         return Vec::new();
     };
+    let spans: Vec<(u64, u64, u64)> = clips
+        .iter()
+        .filter_map(|&(track, clip)| {
+            clip.bounds(project, track)
+                .map(|(start, len)| (track, start, len))
+        })
+        .collect();
     let top = clips
         .iter()
         .filter_map(|&(track, _)| project.tracks.iter().position(|t| t.id == track))
         .min()
         .map(|index| project.tracks[index].id);
-    top.map_or_else(Vec::new, |track| paste_clips(project, track, end, &copied))
+    let pasted = top.map_or_else(Vec::new, |track| paste_clips(project, track, end, &copied));
+    if follow_automation {
+        let delta = end as i64 - group_start as i64;
+        for (track, start, len) in spans {
+            project.duplicate_automation_in_span(track, track, start, start + len, delta);
+        }
+    }
+    pasted
 }
 
-/// Deletes every clip in `clips`. Returns how many were removed.
-pub(crate) fn delete_clips(project: &mut Project, clips: &[ClipRef]) -> usize {
-    clips
+/// Deletes every clip in `clips`. Returns how many were removed. With
+/// `follow_automation`, automation inside each clip's span is removed too.
+pub(crate) fn delete_clips(
+    project: &mut Project,
+    clips: &[ClipRef],
+    follow_automation: bool,
+) -> usize {
+    let spans: Vec<(u64, u64, u64)> = clips
+        .iter()
+        .filter_map(|&(track, clip)| {
+            clip.bounds(project, track)
+                .map(|(start, len)| (track, start, len))
+        })
+        .collect();
+    let removed = clips
         .iter()
         .filter(|&&(track, clip)| match clip {
             SelectedClip::Midi(id) => project.delete_clip(track, id),
             SelectedClip::Audio(id) => project.delete_audio_clip(track, id),
         })
-        .count()
+        .count();
+    if follow_automation {
+        for (track, start, len) in spans {
+            project.remove_automation_in_span(track, start, start + len);
+        }
+    }
+    removed
 }
 
 /// Moves a group by `ticks` and `tracks`, keeping its shape. Returns the clips' new
@@ -287,6 +325,7 @@ pub(crate) fn move_clips(
     clips: &[ClipRef],
     ticks: i64,
     tracks: i64,
+    follow_automation: bool,
 ) -> Option<Vec<ClipRef>> {
     let (earliest, _) = group_span(project, clips)?;
     let ticks = ticks.max(-(earliest as i64));
@@ -298,15 +337,33 @@ pub(crate) fn move_clips(
             .get(usize::try_from(index).ok()?)
             .filter(|t| t.accepts_clips())?
             .id;
-        let (start, _) = clip.bounds(project, track)?;
-        plan.push((track, clip, target, (start as i64 + ticks) as u64));
+        let (start, len) = clip.bounds(project, track)?;
+        plan.push((
+            track,
+            clip,
+            target,
+            (start as i64 + ticks) as u64,
+            start,
+            len,
+        ));
     }
-    for &(track, clip, target, start) in &plan {
+    for &(track, clip, target, start, _, _) in &plan {
         clip.move_to(project, track, target, start);
+    }
+    if follow_automation {
+        for &(track, _, target, start, old_start, len) in &plan {
+            project.carry_automation_on_move(
+                track,
+                target,
+                old_start,
+                old_start + len,
+                start as i64 - old_start as i64,
+            );
+        }
     }
     Some(
         plan.into_iter()
-            .map(|(_, clip, target, _)| (target, clip))
+            .map(|(_, clip, target, _, _, _)| (target, clip))
             .collect(),
     )
 }
@@ -500,7 +557,7 @@ mod tests {
         assert_eq!(pasted[0].0, t1);
         assert!(project.track(ret).unwrap().clips.is_empty());
         // Moving down onto the return is refused, as is a direct move.
-        assert!(move_clips(&mut project, &[(t1, a)], 0, 1).is_none());
+        assert!(move_clips(&mut project, &[(t1, a)], 0, 1, false).is_none());
         assert!(!a.move_to(&mut project, t1, ret, 0));
         assert!(project.track(ret).unwrap().clips.is_empty());
     }
@@ -531,20 +588,20 @@ mod tests {
         assert!(pasted.iter().all(|&(track, _)| track == t3));
 
         // Duplicate shifts the group by its span (7_680 - 1_920 = 5_760).
-        let dup = duplicate_clips(&mut project, &group);
+        let dup = duplicate_clips(&mut project, &group, false);
         assert_eq!(dup[0].1.bounds(&project, dup[0].0).unwrap().0, 7_680);
         assert_eq!(dup[1].1.bounds(&project, dup[1].0).unwrap().0, 9_600);
 
         // Move down one track and left past zero: clamped so A starts at 0.
-        let moved = move_clips(&mut project, &group, -10_000, 1).unwrap();
+        let moved = move_clips(&mut project, &group, -10_000, 1, false).unwrap();
         assert_eq!(moved, vec![(t2, a), (t3, b)]);
         assert_eq!(a.bounds(&project, t2).unwrap().0, 0);
         assert_eq!(b.bounds(&project, t3).unwrap().0, 1_920);
         // Moving below the last track is refused and leaves clips in place.
-        assert!(move_clips(&mut project, &moved, 0, 1).is_none());
+        assert!(move_clips(&mut project, &moved, 0, 1, false).is_none());
         assert_eq!(a.bounds(&project, t2).unwrap().0, 0);
 
-        assert_eq!(delete_clips(&mut project, &moved), 2);
+        assert_eq!(delete_clips(&mut project, &moved, false), 2);
         assert!(
             project
                 .clip(
@@ -556,5 +613,45 @@ mod tests {
                 )
                 .is_none()
         );
+    }
+
+    #[test]
+    fn automation_follows_clips_on_move_duplicate_and_delete() {
+        let mut project = crate::empty_project();
+        let t1 = project.tracks[0].id;
+        let t2 = project.add_track("Bass").unwrap();
+        let a = SelectedClip::Midi(project.add_clip(t1, "A", 0, 1_920).unwrap());
+        let point = |tick| daw_core::AutomationPoint {
+            tick,
+            value: 0.5,
+            curve: 0.0,
+        };
+        project.track_mut(t1).unwrap().volume_automation.points = vec![point(0), point(960)];
+        project.track_mut(t1).unwrap().volume_automation.enabled = true;
+        let ticks = |p: &Project, t: u64| -> Vec<u64> {
+            p.track(t)
+                .unwrap()
+                .volume_automation
+                .points
+                .iter()
+                .map(|pt| pt.tick)
+                .collect()
+        };
+
+        // Move down a track and right 960: points in the clip span follow.
+        let moved = move_clips(&mut project, &[(t1, a)], 960, 1, true).unwrap();
+        assert_eq!(moved, vec![(t2, a)]);
+        assert_eq!(ticks(&project, t1), Vec::<u64>::new());
+        assert_eq!(ticks(&project, t2), vec![960, 1_920]);
+
+        // Duplicate: copies land after the group span (ends 2880) with points.
+        let dup = duplicate_clips(&mut project, &moved, true);
+        assert_eq!(dup.len(), 1);
+        assert_eq!(ticks(&project, t2), vec![960, 1_920, 2_880, 3_840]);
+
+        // Delete with follow removes the moved clip's points (960..2880 span
+        // on t2 after the earlier move: points at 960 and 1920).
+        assert_eq!(delete_clips(&mut project, &moved, true), 1);
+        assert_eq!(ticks(&project, t2), vec![2_880, 3_840]);
     }
 }

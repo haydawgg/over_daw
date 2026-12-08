@@ -82,6 +82,8 @@ impl DawApp {
             .id_salt("synth_panel_scroll")
             .show(ui, |ui| {
                 let mut pending_cmds = Vec::new();
+                let mut auto_write_local: Option<(u64, crate::auto_write::AutoLaneKind, f32)> =
+                    None;
                 let mut synth_gesture = false;
                 let mut synth_discrete = false;
                 let mut arm_request: Option<(u64, bool)> = None;
@@ -255,6 +257,13 @@ impl DawApp {
                         }
                         track_slider_undo(&value, &mut synth_gesture, &mut synth_discrete);
                         if changed {
+                            if slider.dragged() || value.dragged() {
+                                auto_write_local = Some((
+                                    tid,
+                                    crate::auto_write::AutoLaneKind::Volume,
+                                    track.volume,
+                                ));
+                            }
                             pending_cmds.push(Command::SetTrackVolume {
                                 track_id: tid,
                                 volume: track.volume,
@@ -304,6 +313,13 @@ impl DawApp {
                         }
                         track_slider_undo(&value, &mut synth_gesture, &mut synth_discrete);
                         if changed {
+                            if slider.dragged() || value.dragged() {
+                                auto_write_local = Some((
+                                    tid,
+                                    crate::auto_write::AutoLaneKind::Pan,
+                                    track.pan,
+                                ));
+                            }
                             pending_cmds.push(Command::SetTrackPan {
                                 track_id: tid,
                                 pan: track.pan,
@@ -652,7 +668,7 @@ impl DawApp {
                                 Some(0.0),
                             )
                             .on_hover_text(format!(
-                                "Post-fader send to “{return_name}” · double-click for none"
+                                "Send to “{return_name}” · double-click for none"
                             ));
                             if resp.double_clicked() {
                                 level = 0.0;
@@ -714,6 +730,9 @@ impl DawApp {
 
                 for cmd in pending_cmds {
                     self.send_command(cmd);
+                }
+                if auto_write_local.is_some() {
+                    self.auto_write_request = auto_write_local;
                 }
 
                 if clap_scan_request && self.clap.scan_rx.is_none() {

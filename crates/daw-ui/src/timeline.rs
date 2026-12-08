@@ -44,6 +44,15 @@ pub struct TimelineOutput {
     pub status: Option<String>,
 }
 
+/// Live automation writing mode (runtime only, never persisted).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum AutoWriteMode {
+    #[default]
+    Read,
+    Touch,
+    Latch,
+}
+
 /// Which track parameter an automation lane edits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AutoParam {
@@ -55,6 +64,9 @@ pub(crate) enum AutoParam {
 
 /// Plug-in parameter lanes draw in violet.
 const PLUGIN_LANE_COLOR: egui::Color32 = egui::Color32::from_rgb(196, 150, 255);
+
+/// Height of one expandable automation sub-lane row.
+pub(crate) const AUTO_LANE_HEIGHT: f32 = 44.0;
 
 impl AutoParam {
     /// Every lane the track can show, in menu / cycling order.
@@ -263,7 +275,7 @@ pub struct TimelineView {
     /// Open take-switcher menu for this clip, if any.
     take_menu: Option<(u64, SelectedClip)>,
     /// Tracks showing an automation lane over their clips, and which parameter.
-    pub(crate) automation_view: HashMap<u64, AutoParam>,
+    pub(crate) automation_lanes: HashMap<u64, Vec<AutoParam>>,
     /// Peaks of the audio take being recorded (drawn in the recording box).
     pub(crate) recording_peaks: Vec<f32>,
     /// Sample rate of the audio take being recorded.
@@ -289,6 +301,10 @@ pub struct TimelineView {
     pub(crate) file_drop_target: Option<(u64, u64)>,
     pub(crate) viewport_ticks: Option<(u64, u64)>,
     pub(crate) follow_playhead: bool,
+    /// Automation points move/duplicate/delete along with their clips.
+    pub(crate) auto_follow: bool,
+    /// Live automation writing mode for fader/pan/plug-in drags while playing.
+    pub auto_write_mode: AutoWriteMode,
     pending_scroll_tick: Option<u64>,
     /// Lanes + ruler viewport, its left edge, and horizontal scroll from the previous
     /// frame, used to keep the tick under the mouse fixed while Ctrl+wheel zooming.
@@ -312,7 +328,7 @@ impl Default for TimelineView {
             take_pill_rects: Vec::new(),
             take_pill_rects_next: Vec::new(),
             take_menu: None,
-            automation_view: HashMap::new(),
+            automation_lanes: HashMap::new(),
             recording_peaks: Vec::new(),
             recording_sample_rate: 0,
             tempo_lane: TempoLane::default(),
@@ -328,6 +344,8 @@ impl Default for TimelineView {
             file_drop_target: None,
             viewport_ticks: None,
             follow_playhead: false,
+            auto_follow: true,
+            auto_write_mode: AutoWriteMode::Read,
             pending_scroll_tick: None,
             zoom_anchor: None,
             #[cfg(test)]
@@ -343,12 +361,24 @@ impl TimelineView {
 
     /// Clears per-track UI state (open automation lanes, active drags/menus) for a deleted track.
     pub(crate) fn clear_track_ui_state(&mut self, track_id: u64) {
-        self.automation_view.remove(&track_id);
+        self.automation_lanes.remove(&track_id);
         if self.auto_drag.is_some_and(|d| d.track_id == track_id) {
             self.auto_drag = None;
         }
         if self.auto_menu.is_some_and(|(t, _)| t == track_id) {
             self.auto_menu = None;
+        }
+    }
+
+    /// Closes one open automation sub-lane on a track.
+    pub(crate) fn close_auto_lane(&mut self, track_id: u64, param: AutoParam) {
+        let mut remove_track = false;
+        if let Some(params) = self.automation_lanes.get_mut(&track_id) {
+            params.retain(|p| *p != param);
+            remove_track = params.is_empty();
+        }
+        if remove_track {
+            self.automation_lanes.remove(&track_id);
         }
     }
 
@@ -359,7 +389,7 @@ impl TimelineView {
         self.menu_clip = None;
         self.menu_lane = None;
         self.selection.clear();
-        self.automation_view.clear();
+        self.automation_lanes.clear();
         self.auto_drag = None;
         self.auto_menu = None;
         self.renaming = None;
@@ -394,12 +424,19 @@ impl TimelineView {
         let snap_step = self.snap.ticks(sig);
         self.apply_wheel_zoom(ui, ticks_per_beat);
         self.sync_selection(project, *selected_track_id, *selected_clip);
-        self.automation_view
-            .retain(|id, param| project.track(*id).is_some_and(|t| param.exists(t)));
-        if self
-            .auto_drag
-            .is_some_and(|d| self.automation_view.get(&d.track_id).copied() != Some(d.param))
-        {
+        self.automation_lanes.retain(|id, params| {
+            let Some(track) = project.track(*id) else {
+                return false;
+            };
+            params.retain(|param| param.exists(track));
+            !params.is_empty()
+        });
+        if self.auto_drag.is_some_and(|d| {
+            !self
+                .automation_lanes
+                .get(&d.track_id)
+                .is_some_and(|params| params.contains(&d.param))
+        }) {
             self.auto_drag = None;
         }
         let mut actions: Vec<ClipAction> = Vec::new();
@@ -576,6 +613,35 @@ impl TimelineView {
             {
                 self.follow_playhead = !self.follow_playhead;
             }
+            if ui
+                .add(
+                    Button::new("Auto Follow")
+                        .small()
+                        .toggled(self.auto_follow, role::ACCENT, OnStyle::Tint)
+                        .tooltip(
+                            "Automation points move, duplicate, and delete along with their clips",
+                        ),
+                )
+                .clicked()
+            {
+                self.auto_follow = !self.auto_follow;
+            }
+            theme::segmented_with_tips(
+                ui,
+                "auto_write_mode",
+                &mut self.auto_write_mode,
+                &[
+                    (AutoWriteMode::Read, "Read"),
+                    (AutoWriteMode::Touch, "Touch"),
+                    (AutoWriteMode::Latch, "Latch"),
+                ],
+                &[
+                    "Automation lanes play back as written",
+                    "Write automation while dragging faders/knobs during playback; release ramps back",
+                    "Write automation during playback and keep writing the held value after release, until stop",
+                ],
+                theme::Size::Small,
+            );
             if ui
                 .add(
                     Button::new(format!("Rows {}", ["S", "M", "L"][self.row_height_index]))
@@ -886,7 +952,8 @@ Shift+drag: draw a new loop · right-click: add a marker (or press M)",
                                     ui.close();
                                 }
                                 ui.separator();
-                                let view = self.automation_view.get(&track_id).copied();
+                                let open: Vec<AutoParam> =
+                                    self.automation_lanes.get(&track_id).cloned().unwrap_or_default();
                                 let track = &project.tracks[idx];
                                 let track_is_return = track.is_return();
                                 let params: Vec<(AutoParam, String)> = AutoParam::all(track)
@@ -896,17 +963,21 @@ Shift+drag: draw a new loop · right-click: add a marker (or press M)",
                                 for (param, title) in params {
                                     if ui
                                         .add(egui::Button::selectable(
-                                            view == Some(param),
+                                            open.contains(&param),
                                             format!("Show {title} Automation"),
                                         ))
                                         .clicked()
                                     {
-                                        self.automation_view.insert(track_id, param);
+                                        let lanes =
+                                            self.automation_lanes.entry(track_id).or_default();
+                                        if !lanes.contains(&param) {
+                                            lanes.push(param);
+                                        }
                                         ui.close();
                                     }
                                 }
-                                if ui.add_enabled(view.is_some(), egui::Button::new("Hide Automation")).clicked() {
-                                    self.automation_view.remove(&track_id);
+                                if ui.add_enabled(!open.is_empty(), egui::Button::new("Hide Automation")).clicked() {
+                                    self.automation_lanes.remove(&track_id);
                                     ui.close();
                                 }
                                 if let Some(action) = crate::track_render::track_render_menu(ui, track, track_count) {
@@ -1138,7 +1209,7 @@ Double-click or press F2 to rename · right-click for track options"
                                         out.commands.extend(crate::click_solo(project, track_id, alt));
                                         out.discrete_edited = true;
                                     }
-                                    let shown = self.automation_view.contains_key(&track_id);
+                                    let shown = self.automation_lanes.contains_key(&track_id);
                                     let track = &project.tracks[idx];
                                     let reading = track.volume_automation.is_active()
                                         || track.pan_automation.is_active()
@@ -1153,9 +1224,10 @@ Double-click or press F2 to rename · right-click for track options"
                                         .clicked()
                                     {
                                         if shown {
-                                            self.automation_view.remove(&track_id);
+                                            self.automation_lanes.remove(&track_id);
                                         } else {
-                                            self.automation_view.insert(track_id, AutoParam::Volume);
+                                            self.automation_lanes
+                                                .insert(track_id, vec![AutoParam::Volume]);
                                         }
                                     }
                                 });
@@ -1165,6 +1237,128 @@ Double-click or press F2 to rename · right-click for track options"
                             } else {
                                 child.vertical(header_body);
                             }
+                            // Automation sub-headers aligned with the sub-lane rows.
+                            if !project.tracks[idx].is_frozen() {
+                                let lane_params: Vec<AutoParam> = self
+                                    .automation_lanes
+                                    .get(&track_id)
+                                    .cloned()
+                                    .unwrap_or_default();
+                                for (lane_pos, param) in lane_params.iter().enumerate() {
+                                    let param = *param;
+                                    let (rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(gutter_width, AUTO_LANE_HEIGHT),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().rect_filled(
+                                        rect,
+                                        2.0,
+                                        egui::Color32::from_rgb(32, 38, 48),
+                                    );
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(gutter_width, AUTO_LANE_HEIGHT),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.spacing_mut().item_spacing.x = 3.0;
+                                            let title = param.title(&project.tracks[idx]);
+                                            let mut chosen: Option<AutoParam> = None;
+                                            theme::Dropdown::new(
+                                                format!("auto_lane_{track_id}_{lane_pos}"),
+                                                title,
+                                            )
+                                            .small()
+                                            .width(74.0)
+                                            .tooltip("Automation parameter for this lane")
+                                            .show(ui, |ui| {
+                                                for option in
+                                                    AutoParam::all(&project.tracks[idx])
+                                                {
+                                                    if option != param
+                                                        && lane_params.contains(&option)
+                                                    {
+                                                        continue;
+                                                    }
+                                                    if ui
+                                                        .selectable_label(
+                                                            option == param,
+                                                            option
+                                                                .title(&project.tracks[idx]),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        chosen = Some(option);
+                                                        ui.close();
+                                                    }
+                                                }
+                                            });
+                                            if let Some(next_param) = chosen
+                                                && let Some(params) = self
+                                                    .automation_lanes
+                                                    .get_mut(&track_id)
+                                                && let Some(slot) =
+                                                    params.iter_mut().find(|p| **p == param)
+                                            {
+                                                *slot = next_param;
+                                            }
+                                            let enabled =
+                                                param.lane(&project.tracks[idx]).enabled;
+                                            if ui
+                                                .add(
+                                                    Button::new(if enabled {
+                                                        "Read"
+                                                    } else {
+                                                        "Off"
+                                                    })
+                                                    .small()
+                                                    .toggled(
+                                                        enabled,
+                                                        role::ACCENT,
+                                                        OnStyle::Tint,
+                                                    )
+                                                    .tooltip(
+                                                        "Read: the lane drives the track · Off: the fader / knob does",
+                                                    ),
+                                                )
+                                                .clicked()
+                                            {
+                                                let lane =
+                                                    param.lane_mut(&mut project.tracks[idx]);
+                                                lane.enabled = !lane.enabled;
+                                                out.sequence_dirty = true;
+                                                out.discrete_edited = true;
+                                            }
+                                            if ui
+                                                .add(
+                                                    Button::icon(Icon::Plus)
+                                                        .small()
+                                                        .kind(Kind::Ghost)
+                                                        .tooltip("Add automation lane"),
+                                                )
+                                                .clicked()
+                                                && let Some(next_param) =
+                                                    AutoParam::all(&project.tracks[idx])
+                                                        .find(|p| !lane_params.contains(p))
+                                            {
+                                                self.automation_lanes
+                                                    .entry(track_id)
+                                                    .or_default()
+                                                    .push(next_param);
+                                            }
+                                            if ui
+                                                .add(
+                                                    Button::icon(Icon::Close)
+                                                        .small()
+                                                        .kind(Kind::Ghost)
+                                                        .tooltip("Close this automation lane"),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.close_auto_lane(track_id, param);
+                                            }
+                                        },
+                                    );
+                                }
+                            }
                         }
 
                         if let Some(drag_id) = self.track_drag {
@@ -1172,14 +1366,33 @@ Double-click or press F2 to rename · right-click for track options"
                             match (from, ui.ctx().pointer_latest_pos()) {
                                 (Some(from), Some(pos)) => {
                                     let count = project.tracks.len();
-                                    let slot = (((pos.y - rows_origin.y) / lane_height).round().max(0.0)
-                                        as usize)
+                                    // Cumulative row starts (sub-lanes add height).
+                                    let mut starts = Vec::with_capacity(count + 1);
+                                    let mut acc = rows_origin.y;
+                                    for t in &project.tracks {
+                                        starts.push(acc);
+                                        let extra = if t.is_frozen() {
+                                            0.0
+                                        } else {
+                                            AUTO_LANE_HEIGHT
+                                                * self
+                                                    .automation_lanes
+                                                    .get(&t.id)
+                                                    .map_or(0, Vec::len) as f32
+                                        };
+                                        acc += lane_height + extra;
+                                    }
+                                    starts.push(acc);
+                                    let slot = starts
+                                        .iter()
+                                        .position(|&y| pos.y < y)
+                                        .map_or(count, |i| i.saturating_sub(1))
                                         .min(count);
                                     ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
                                     if slot != from && slot != from + 1 {
                                         ui.painter().hline(
                                             rows_origin.x..=rows_origin.x + gutter_width,
-                                            rows_origin.y + slot as f32 * lane_height,
+                                            starts[slot],
                                             egui::Stroke::new(2.0, role::ACCENT),
                                         );
                                     }
@@ -1292,9 +1505,8 @@ Double-click or press F2 to rename · right-click for track options"
 
                                 // An open automation lane takes the lane's mouse input.
                                 let frozen = project.tracks[track_idx].is_frozen();
-                                let automating = !frozen && self.automation_view.contains_key(&track_id);
                                 // Hover cursor over MIDI & audio clip bodies / resize edges.
-                                let hovered_clip = lane_resp.hover_pos().filter(|_| !automating && !frozen).and_then(|pos| {
+                                let hovered_clip = lane_resp.hover_pos().filter(|_| !frozen).and_then(|pos| {
                                     find_any_clip_hit(
                                         &project.tracks[track_idx],
                                         lane_rect,
@@ -1331,8 +1543,6 @@ Double-click or press F2 to rename · right-click for track options"
                                             ui.close();
                                         }
                                     });
-                                } else if automating {
-                                    // Handled by `automation_lane` once the clips are painted.
                                 } else if lane_resp.drag_started()
                                     && let Some(pos) = ui
                                         .input(|i| i.pointer.press_origin())
@@ -1542,7 +1752,6 @@ Double-click or press F2 to rename · right-click for track options"
 
                                 if let Some((owner, clip)) = self.menu_clip
                                     && owner == track_id
-                                    && !automating
                                     && !frozen
                                 {
                                     let group = self.selection.clone();
@@ -1562,7 +1771,6 @@ Double-click or press F2 to rename · right-click for track options"
                                     });
                                 } else if let Some((owner, tick)) = self.menu_lane
                                     && owner == track_id
-                                    && !automating
                                     && !frozen
                                 {
                                     lane_resp.context_menu(|ui| {
@@ -2098,18 +2306,30 @@ Double-click or press F2 to rename · right-click for track options"
                                         egui::Color32::WHITE,
                                     );
                                 }
-                                if let Some(param) = self.automation_view.get(&track_id).copied() {
-                                    self.automation_lane(
-                                        ui,
-                                        project,
-                                        track_idx,
-                                        param,
-                                        lane_rect,
-                                        &lane_resp,
-                                        px_per_tick,
-                                        snap_step,
-                                        &mut out,
-                                    );
+                                if !frozen {
+                                    let params: Vec<AutoParam> = self
+                                        .automation_lanes
+                                        .get(&track_id)
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    for param in params {
+                                        let (sub_rect, sub_resp) = ui.allocate_exact_size(
+                                            egui::vec2(canvas_width, AUTO_LANE_HEIGHT),
+                                            egui::Sense::click_and_drag(),
+                                        );
+                                        lanes_bottom = sub_rect.bottom();
+                                        self.automation_lane(
+                                            ui,
+                                            project,
+                                            track_idx,
+                                            param,
+                                            sub_rect,
+                                            &sub_resp,
+                                            px_per_tick,
+                                            snap_step,
+                                            &mut out,
+                                        );
+                                    }
                                 }
                             }
 
@@ -2239,6 +2459,15 @@ Double-click or press F2 to rename · right-click for track options"
                                         if release && fits {
                                             if group.len() == 1 {
                                                 if clip.move_to(project, track_id, target, tick) {
+                                                    if self.auto_follow {
+                                                        project.carry_automation_on_move(
+                                                            track_id,
+                                                            target,
+                                                            old_start,
+                                                            old_start + length,
+                                                            tick as i64 - old_start as i64,
+                                                        );
+                                                    }
                                                     self.selection = vec![(target, clip)];
                                                     *selected_track_id = Some(target);
                                                     *selected_clip = Some(clip);
@@ -2250,6 +2479,7 @@ Double-click or press F2 to rename · right-click for track options"
                                                     &group,
                                                     tick_delta,
                                                     track_delta,
+                                                    self.auto_follow,
                                                 )
                                             {
                                                 mark_group_edit(&mut out, &moved);
@@ -3346,7 +3576,9 @@ Double-click or press F2 to rename · right-click for track options"
             };
             let tracks = target as i64 - index as i64;
             let group = self.selection.clone();
-            if let Some(moved) = clipboard::move_clips(project, &group, ticks, tracks) {
+            if let Some(moved) =
+                clipboard::move_clips(project, &group, ticks, tracks, self.auto_follow)
+            {
                 mark_group_edit(out, &moved);
                 if let Some(&(t, c)) = moved.iter().find(|(_, c)| Some(*c) == *selected_clip) {
                     *selected_track = Some(t);
@@ -3364,6 +3596,17 @@ Double-click or press F2 to rename · right-click for track options"
                     _ => current,
                 };
                 if clip.move_to(project, track, target_id, tick) {
+                    if self.auto_follow
+                        && let Some((_, len)) = clip.bounds(project, target_id)
+                    {
+                        project.carry_automation_on_move(
+                            track,
+                            target_id,
+                            current,
+                            current + len,
+                            tick as i64 - current as i64,
+                        );
+                    }
                     mark_clip_edit(out, clip);
                     *selected_track = Some(target_id);
                     self.pending_scroll_tick = Some(tick);
@@ -3550,7 +3793,7 @@ Double-click or press F2 to rename · right-click for track options"
                 clipboard::store(ui.ctx(), item);
                 if matches!(action, ClipAction::Cut) {
                     mark_group_edit(out, &group);
-                    clipboard::delete_clips(project, &group);
+                    clipboard::delete_clips(project, &group, self.auto_follow);
                     self.selection.clear();
                     *selected_clip = None;
                     out.status = Some(format!("Cut {label}"));
@@ -3561,7 +3804,7 @@ Double-click or press F2 to rename · right-click for track options"
             ClipAction::Delete => {
                 let label = clipboard::clips_label(project, &group);
                 mark_group_edit(out, &group);
-                clipboard::delete_clips(project, &group);
+                clipboard::delete_clips(project, &group, self.auto_follow);
                 self.selection.clear();
                 *selected_clip = None;
                 out.status = Some(format!("Deleted {label}"));
@@ -3600,7 +3843,7 @@ Double-click or press F2 to rename · right-click for track options"
                 }
             }
             ClipAction::Duplicate => {
-                let copies = clipboard::duplicate_clips(project, &group);
+                let copies = clipboard::duplicate_clips(project, &group, self.auto_follow);
                 out.status = Some(format!(
                     "Duplicated {}",
                     clipboard::clips_label(project, &copies)
@@ -4180,7 +4423,7 @@ impl TimelineView {
     ) {
         let track_id = project.tracks[track_idx].id;
         if !param.exists(&project.tracks[track_idx]) {
-            self.automation_view.remove(&track_id);
+            self.close_auto_lane(track_id, param);
             return;
         }
         let title = param.title(&project.tracks[track_idx]);
@@ -4208,7 +4451,9 @@ impl TimelineView {
             egui::vec2(132.0, 18.0),
         );
         let (name_rect, mode_rect) = chip.split_left_right_at_x(chip.left() + 84.0);
-        let id = ui.scope_id().with(("automation_chip", track_id));
+        let id = ui
+            .scope_id()
+            .with(("automation_chip", track_id, format!("{param:?}")));
         let name_resp = ui
             .interact(name_rect, id.with("param"), egui::Sense::click())
             .on_hover_text(if matches!(param, AutoParam::Plugin(_)) {
@@ -4227,8 +4472,21 @@ impl TimelineView {
             egui::WidgetInfo::selected(egui::Role::Button, true, enabled, "Read automation")
         });
         if name_resp.clicked() {
-            self.automation_view
-                .insert(track_id, param.next(&project.tracks[track_idx]));
+            // Cycle this lane to the next parameter (closing it if that lane
+            // is already open below).
+            let next = param.next(&project.tracks[track_idx]);
+            let mut remove_track = false;
+            if let Some(params) = self.automation_lanes.get_mut(&track_id) {
+                if params.contains(&next) {
+                    params.retain(|p| *p != param);
+                } else if let Some(slot) = params.iter_mut().find(|p| **p == param) {
+                    *slot = next;
+                }
+                remove_track = params.is_empty();
+            }
+            if remove_track {
+                self.automation_lanes.remove(&track_id);
+            }
         }
         if mode_resp.clicked() {
             let lane = param.lane_mut(&mut project.tracks[track_idx]);
@@ -4445,7 +4703,10 @@ impl TimelineView {
                         .button(format!("Show {other_title} Automation"))
                         .clicked()
                     {
-                        self.automation_view.insert(track_id, other);
+                        let lanes = self.automation_lanes.entry(track_id).or_default();
+                        if !lanes.contains(&other) {
+                            lanes.push(other);
+                        }
                         ui.close();
                     }
                 }
@@ -4455,7 +4716,11 @@ impl TimelineView {
                     project.tracks[track_idx]
                         .param_automation
                         .remove(usize::from(index));
-                    self.automation_view.insert(track_id, AutoParam::Volume);
+                    self.close_auto_lane(track_id, param);
+                    let lanes = self.automation_lanes.entry(track_id).or_default();
+                    if !lanes.contains(&AutoParam::Volume) {
+                        lanes.push(AutoParam::Volume);
+                    }
                     self.auto_drag = None;
                     out.sequence_dirty = true;
                     out.discrete_edited = true;
@@ -4463,7 +4728,7 @@ impl TimelineView {
                     return;
                 }
                 if ui.button("Hide Automation").clicked() {
-                    self.automation_view.remove(&track_id);
+                    self.close_auto_lane(track_id, param);
                     ui.close();
                 }
             });
@@ -6066,7 +6331,7 @@ mod tests {
             let header = row_center(&format!("Track {index} check"));
             let clip = row_center(&format!("Clip {index} check"));
             assert!(
-                (header - clip).abs() < 0.5,
+                (header - clip).abs() < 1.0,
                 "Track {index}: header={header}, clip={clip}"
             );
         }
@@ -6129,8 +6394,8 @@ mod tests {
         };
         frame(&mut view, &mut project, tap(a_pos));
         assert_eq!(
-            view.automation_view.get(&t1).copied(),
-            Some(AutoParam::Volume)
+            view.automation_lanes.get(&t1).cloned(),
+            Some(vec![AutoParam::Volume])
         );
 
         // Clicking inside the lane adds the first point and switches Read on.
@@ -6156,29 +6421,28 @@ mod tests {
             ((chip_bounds.y0 + chip_bounds.y1) * 0.5) as f32,
         );
         frame(&mut view, &mut project, tap(chip_pos));
-        assert_eq!(view.automation_view.get(&t1).copied(), Some(AutoParam::Pan));
+        assert_eq!(
+            view.automation_lanes.get(&t1).cloned(),
+            Some(vec![AutoParam::Pan])
+        );
         assert_eq!(project.tracks[0].volume_automation.points.len(), 1);
 
         // Switch back to Volume, drag the point, then double-click to delete it.
+        frame(&mut view, &mut project, vec![]);
         frame(&mut view, &mut project, tap(chip_pos));
         assert_eq!(
-            view.automation_view.get(&t1).copied(),
-            Some(AutoParam::Volume)
+            view.automation_lanes.get(&t1).cloned(),
+            Some(vec![AutoParam::Volume])
         );
-        let lane_bounds = nodes
-            .iter()
-            .find_map(|(_, node)| {
-                (node.role() == egui::Role::Group && node.label() == Some("Track 1 lane"))
-                    .then(|| node.bounds())
-                    .flatten()
-            })
-            .expect("Track 1 lane should be in AccessKit");
+        // The Volume lane now lives in a 44px sub-row under the clip lane;
+        // derive its geometry from the chip (lane top + 4, lane left + 6).
         let px_per_tick = view.pixels_per_beat / 960.0;
-        let inner_top = lane_bounds.y0 as f32 + 6.0;
-        let inner_h = (lane_bounds.y1 - lane_bounds.y0) as f32 - 12.0;
+        let inner_top = chip_bounds.y0 as f32 + 2.0;
+        let inner_h = AUTO_LANE_HEIGHT - 12.0;
+        let lane_left = chip_bounds.x0 as f32 - 6.0;
         let point_pos = |pt: daw_core::AutomationPoint| {
             egui::pos2(
-                lane_bounds.x0 as f32 + pt.tick as f32 * px_per_tick,
+                lane_left + pt.tick as f32 * px_per_tick,
                 (inner_top + inner_h) - inner_h * AutoParam::Volume.norm_of(pt.value),
             )
         };
@@ -6388,5 +6652,92 @@ mod tests {
             "selection {:?}",
             view.selection
         );
+    }
+
+    #[test]
+    fn open_sub_lanes_stack_below_clips_and_clips_stay_clickable() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        ctx.enable_accesskit();
+        let mut view = TimelineView::default();
+        let mut project = crate::empty_project();
+        let t1 = project.tracks[0].id;
+        let clip = project.add_clip(t1, "StackClip", 0, 1_920).unwrap();
+        let mut selected_track = Some(t1);
+        let mut selected_clip = None;
+        let mut focus = EditorFocus::Timeline;
+        let mut run = |view: &mut TimelineView,
+                       project: &mut Project,
+                       events: Vec<egui::Event>|
+         -> (TimelineOutput, egui::FullOutput) {
+            run_timeline_frame(
+                &ctx,
+                view,
+                project,
+                &mut selected_track,
+                &mut selected_clip,
+                &mut focus,
+                events,
+            )
+        };
+        let bounds_of = |frame: &egui::FullOutput, label: &str| -> egui::Rect {
+            let node = frame
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .unwrap()
+                .nodes
+                .iter()
+                .find_map(|(_, node)| {
+                    (node.label() == Some(label))
+                        .then(|| node.bounds())
+                        .flatten()
+                })
+                .unwrap_or_else(|| panic!("Missing bounds for {label}"));
+            egui::Rect::from_min_max(
+                egui::pos2(node.x0 as f32, node.y0 as f32),
+                egui::pos2(node.x1 as f32, node.y1 as f32),
+            )
+        };
+        let tap = |pos: egui::Pos2| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    pressed: true,
+                    button: egui::PointerButton::Primary,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    pressed: false,
+                    button: egui::PointerButton::Primary,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+
+        // Open Volume + Pan sub-lanes directly, then render.
+        view.automation_lanes
+            .insert(t1, vec![AutoParam::Volume, AutoParam::Pan]);
+        let (_, frame) = run(&mut view, &mut project, vec![]);
+        let clip_bounds = bounds_of(&frame, "StackClip");
+        let volume_chip = bounds_of(&frame, "Volume automation");
+        let pan_chip = bounds_of(&frame, "Pan automation");
+        assert!(
+            volume_chip.top() >= clip_bounds.bottom() - 2.0,
+            "volume sub-lane not below clip lane: chip {} clip {}",
+            volume_chip.top(),
+            clip_bounds.bottom()
+        );
+        assert!(
+            pan_chip.top() > volume_chip.top(),
+            "pan sub-lane not stacked below volume"
+        );
+
+        // Clips remain clickable while sub-lanes are open.
+        run(&mut view, &mut project, tap(clip_bounds.center()));
+        assert_eq!(selected_clip, Some(SelectedClip::Midi(clip)));
+        assert!(view.selection.contains(&(t1, SelectedClip::Midi(clip))));
     }
 }

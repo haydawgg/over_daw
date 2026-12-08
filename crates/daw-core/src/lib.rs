@@ -32,6 +32,7 @@ pub use model::{
     MAX_TRACK_EFFECTS, MAX_TRACKS, Marker, MasterDelayParams, MasterReverbParams, MidiControlKind,
     MidiControlPoint, MidiNote, MidiTake, ParamLane, Project, SynthPatch, TRACK_COLOR_COUNT, Track,
     TrackKind, TrackSend, TransportState, Waveform, automation_curve, automation_value,
+    thin_automation_points,
 };
 pub use shared::Shared;
 pub use tempo::{TempoMap, TempoPoint, normalize_tempo_points};

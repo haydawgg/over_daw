@@ -215,9 +215,10 @@ impl DawApp {
                             (track.id, track.volume_automation.enabled)
                         });
                         if let Some((track_id, true)) = toggled {
-                            self.timeline
-                                .automation_view
-                                .insert(track_id, crate::timeline::AutoParam::Volume);
+                            let lanes = self.timeline.automation_lanes.entry(track_id).or_default();
+                            if !lanes.contains(&crate::timeline::AutoParam::Volume) {
+                                lanes.push(crate::timeline::AutoParam::Volume);
+                            }
                         }
                     }
                     _ => {}
