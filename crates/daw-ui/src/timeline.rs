@@ -844,6 +844,7 @@ Shift+drag: draw a new loop · right-click: add a marker (or press M)",
                                 ui.separator();
                                 let view = self.automation_view.get(&track_id).copied();
                                 let track = &project.tracks[idx];
+                                let track_is_return = track.is_return();
                                 let params: Vec<(AutoParam, String)> = AutoParam::all(track)
                                     .filter(|_| !track.is_frozen())
                                     .map(|p| (p, p.title(track)))
@@ -880,9 +881,13 @@ Shift+drag: draw a new loop · right-click: add a marker (or press M)",
                                     ui.close();
                                 }
                                 ui.separator();
+                                let can_delete = track_is_return
+                                    || project.tracks.iter().filter(|t| !t.is_return()).count() > 1;
                                 if ui
-                                    .add_enabled(track_count > 1, egui::Button::new("Delete Track"))
-                                    .on_disabled_hover_text("Cannot delete the last track")
+                                    .add_enabled(can_delete, egui::Button::new("Delete Track"))
+                                    .on_disabled_hover_text(
+                                        "A project needs at least one instrument track",
+                                    )
                                     .clicked()
                                 {
                                     *editor_focus = EditorFocus::Timeline;
