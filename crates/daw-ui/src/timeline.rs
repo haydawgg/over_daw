@@ -235,6 +235,11 @@ enum TimelineDrag {
         start_x: f32,
         start_offset_secs: f64,
     },
+    /// Rubber-band selection across lanes (screen-space origin/current).
+    Marquee {
+        origin: egui::Pos2,
+        current: egui::Pos2,
+    },
 }
 
 /// Interactive Arrangement View state.
@@ -249,6 +254,8 @@ pub struct TimelineView {
     /// Every selected clip. Always contains the primary selection (the clip the piano
     /// roll edits) when there is one.
     pub(crate) selection: Vec<ClipRef>,
+    /// Selection snapshot at marquee-drag start (Shift/Ctrl adds to it).
+    marquee_base: Vec<ClipRef>,
     /// Tracks showing an automation lane over their clips, and which parameter.
     pub(crate) automation_view: HashMap<u64, AutoParam>,
     /// Peaks of the audio take being recorded (drawn in the recording box).
@@ -295,6 +302,7 @@ impl Default for TimelineView {
             menu_clip: None,
             menu_lane: None,
             selection: Vec::new(),
+            marquee_base: Vec::new(),
             automation_view: HashMap::new(),
             recording_peaks: Vec::new(),
             recording_sample_rate: 0,
@@ -609,7 +617,27 @@ impl TimelineView {
                             .shortcut_text(clipboard::shortcut_text(ui.ctx(), egui::Key::A)),
                     )
                     .clicked();
-                if let Some(action) = action.or(select_all.then_some(ClipAction::SelectAll)) {
+                ui.separator();
+                let loop_region = project.transport.loop_region;
+                let loop_ok = loop_region.enabled && loop_region.is_valid();
+                let mut section_action: Option<ClipAction> = None;
+                for (label, section) in [
+                    ("Insert Loop Length as Silence", ClipAction::InsertSilence),
+                    ("Delete Loop Time (Ripple)", ClipAction::DeleteTime),
+                    ("Duplicate Loop Section", ClipAction::DuplicateTime),
+                ] {
+                    if ui
+                        .add_enabled(loop_ok, egui::Button::new(label))
+                        .on_disabled_hover_text("Enable and set a loop region first")
+                        .clicked()
+                    {
+                        section_action = Some(section);
+                    }
+                }
+                if let Some(action) = action
+                    .or(section_action)
+                    .or(select_all.then_some(ClipAction::SelectAll))
+                {
                     actions.push(action);
                     ui.close();
                 }
@@ -1363,6 +1391,22 @@ Double-click or press F2 to rename · right-click for track options"
                                                     - cstart as i64,
                                             },
                                         });
+                                    } else {
+                                        // Empty-lane drag: rubber-band (marquee)
+                                        // selection across lanes. Shift/Ctrl
+                                        // adds to the pre-drag selection.
+                                        self.marquee_base = if additive {
+                                            self.selection.clone()
+                                        } else {
+                                            Vec::new()
+                                        };
+                                        if !additive {
+                                            self.selection.clear();
+                                        }
+                                        self.drag = TimelineDrag::Marquee {
+                                            origin: pos,
+                                            current: pos,
+                                        };
                                     }
                                 } else if lane_resp.double_clicked()
                                     && let Some(pos) = lane_resp.interact_pointer_pos()
@@ -1690,30 +1734,66 @@ Double-click or press F2 to rename · right-click for track options"
                                         let span = f32::from((max_p.saturating_sub(min_p)).max(12));
                                         let clip_len_f = clip.length_ticks.max(1) as f32;
                                         let pp = lp.with_clip_rect(preview_rect);
-                                        for n in &clip.notes {
-                                            if n.start_tick >= clip.length_ticks {
-                                                continue;
-                                            }
-                                            let end_t = (n.start_tick + n.duration_ticks)
-                                                .min(clip.length_ticks);
+                                        let draw_note = |start_t: u64, end_t: u64, pitch: u8| {
                                             let x0 = preview_rect.left()
                                                 + preview_rect.width()
-                                                    * (n.start_tick as f32 / clip_len_f);
+                                                    * (start_t as f32 / clip_len_f);
                                             let x1 = (preview_rect.left()
                                                 + preview_rect.width()
                                                     * (end_t as f32 / clip_len_f))
                                                 .max(x0 + 2.0);
-                                            let norm_y = 1.0 - (f32::from(n.pitch - min_p) / span);
+                                            let norm_y =
+                                                1.0 - (f32::from(pitch - min_p) / span);
                                             let y = preview_rect.top()
                                                 + norm_y * (preview_rect.height() - 2.0);
                                             pp.line_segment(
                                                 [egui::pos2(x0, y), egui::pos2(x1, y)],
                                                 egui::Stroke::new(
                                                     2.0,
-                                                    lerp_color(track_accent, egui::Color32::WHITE, 0.72),
+                                                    lerp_color(
+                                                        track_accent,
+                                                        egui::Color32::WHITE,
+                                                        0.72,
+                                                    ),
                                                 ),
                                             );
+                                        };
+                                        if clip.looped {
+                                            let cycle = clip.loop_cycle_ticks().max(1);
+                                            for n in &clip.notes {
+                                                if n.start_tick >= cycle {
+                                                    continue;
+                                                }
+                                                let mut iter_start = 0_u64;
+                                                while iter_start < clip.length_ticks {
+                                                    let s = iter_start + n.start_tick;
+                                                    let e = (s + n.duration_ticks)
+                                                        .min(iter_start + cycle)
+                                                        .min(clip.length_ticks);
+                                                    if e > s {
+                                                        draw_note(s, e, n.pitch);
+                                                    }
+                                                    iter_start += cycle;
+                                                }
+                                            }
+                                        } else {
+                                            for n in &clip.notes {
+                                                if n.start_tick >= clip.length_ticks {
+                                                    continue;
+                                                }
+                                                let end_t = (n.start_tick + n.duration_ticks)
+                                                    .min(clip.length_ticks);
+                                                draw_note(n.start_tick, end_t, n.pitch);
+                                            }
                                         }
+                                    }
+                                    if clip.looped {
+                                        paint_loop_dividers(
+                                            &lp,
+                                            cr,
+                                            clip.length_ticks,
+                                            clip.loop_cycle_ticks(),
+                                        );
                                     }
                                     if selected
                                         || hovered_clip.is_some_and(|(hit, _, _)| {
@@ -1848,6 +1928,14 @@ Double-click or press F2 to rename · right-click for track options"
                                         );
                                     }
                                     paint_fades(&lp, cr, ac, px_per_tick);
+                                    if ac.looped {
+                                        paint_loop_dividers(
+                                            &lp,
+                                            cr,
+                                            ac.length_ticks,
+                                            ac.loop_cycle_ticks(),
+                                        );
+                                    }
                                     if selected
                                         || hovered_clip.is_some_and(|(hit, _, _)| {
                                             hit == SelectedClip::Audio(ac.id)
@@ -2295,6 +2383,80 @@ Double-click or press F2 to rename · right-click for track options"
                                         }
                                     }
                                 }
+                                TimelineDrag::Marquee { origin, current } => {
+                                    let current = pointer.unwrap_or(current);
+                                    let band = egui::Rect::from_two_pos(origin, current);
+                                    let mut selection = self.marquee_base.clone();
+                                    for &(lane_track, rect, _) in &lane_rects {
+                                        let Some(track) = project.track(lane_track) else {
+                                            continue;
+                                        };
+                                        for clip in &track.clips {
+                                            let entry = (lane_track, SelectedClip::Midi(clip.id));
+                                            if !selection.contains(&entry)
+                                                && clip_rect(
+                                                    rect,
+                                                    clip.start_tick,
+                                                    clip.length_ticks,
+                                                    px_per_tick,
+                                                )
+                                                .intersects(band)
+                                            {
+                                                selection.push(entry);
+                                            }
+                                        }
+                                        for clip in &track.audio_clips {
+                                            let entry =
+                                                (lane_track, SelectedClip::Audio(clip.id));
+                                            if !selection.contains(&entry)
+                                                && clip_rect(
+                                                    rect,
+                                                    clip.start_tick,
+                                                    clip.length_ticks,
+                                                    px_per_tick,
+                                                )
+                                                .intersects(band)
+                                            {
+                                                selection.push(entry);
+                                            }
+                                        }
+                                    }
+                                    if let Some(&(track, clip)) = selection.last() {
+                                        *selected_track_id = Some(track);
+                                        *selected_clip = Some(clip);
+                                    }
+                                    self.selection = selection;
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+                                    // Overlay the band, clipped to the lanes area.
+                                    if let (Some(first), Some(last)) =
+                                        (lane_rects.first(), lane_rects.last())
+                                    {
+                                        let lanes_area = egui::Rect::from_min_max(
+                                            egui::pos2(first.1.left(), first.1.top()),
+                                            egui::pos2(last.1.right(), last.1.bottom()),
+                                        );
+                                        let shown = band.intersect(lanes_area);
+                                        if shown.is_positive() {
+                                            let painter = ui.painter_at(shown);
+                                            painter.rect_filled(
+                                                shown,
+                                                1.0,
+                                                egui::Color32::from_rgba_unmultiplied(
+                                                    122, 224, 255, 28,
+                                                ),
+                                            );
+                                            painter.rect_stroke(
+                                                shown,
+                                                1.0,
+                                                egui::Stroke::new(
+                                                    1.0,
+                                                    egui::Color32::from_rgb(122, 224, 255),
+                                                ),
+                                                egui::StrokeKind::Inside,
+                                            );
+                                        }
+                                    }
+                                }
                                 _ => {}
                             }
 
@@ -2445,6 +2607,20 @@ Double-click or press F2 to rename · right-click for track options"
                     project.add_marker(playhead_tick);
                     out.discrete_edited = true;
                     ui.close();
+                }
+                let loop_region = project.transport.loop_region;
+                if loop_region.enabled && loop_region.is_valid() {
+                    ui.separator();
+                    for (label, section) in [
+                        ("Insert Loop Length as Silence", ClipAction::InsertSilence),
+                        ("Delete Loop Time (Ripple)", ClipAction::DeleteTime),
+                        ("Duplicate Loop Section", ClipAction::DuplicateTime),
+                    ] {
+                        if ui.button(label).clicked() {
+                            actions.push(section);
+                            ui.close();
+                        }
+                    }
                 }
             });
             let press_marker = ui
@@ -3366,6 +3542,40 @@ Double-click or press F2 to rename · right-click for track options"
                     format!("{noun} now keep their original speed")
                 });
             }
+            ClipAction::LoopClip(enabled) => {
+                let changed = match *selected_clip {
+                    Some(SelectedClip::Midi(id)) => (*selected_track)
+                        .is_some_and(|track| project.set_clip_looped(track, id, enabled)),
+                    Some(SelectedClip::Audio(id)) => (*selected_track)
+                        .is_some_and(|track| project.set_audio_clip_looped(track, id, enabled)),
+                    None => false,
+                };
+                if changed && let Some(clip) = *selected_clip {
+                    mark_clip_edit(out, clip);
+                }
+            }
+            ClipAction::InsertSilence | ClipAction::DeleteTime | ClipAction::DuplicateTime => {
+                let region = project.transport.loop_region;
+                if region.enabled && region.is_valid() {
+                    match action {
+                        ClipAction::InsertSilence => {
+                            project.insert_time(region.start_tick, region.length_ticks())
+                        }
+                        ClipAction::DeleteTime => {
+                            project.delete_time(region.start_tick, region.end_tick)
+                        }
+                        _ => project.duplicate_time(region.start_tick, region.end_tick),
+                    }
+                    out.sequence_dirty = true;
+                    out.audio_clips_dirty = true;
+                    out.discrete_edited = true;
+                    out.status = Some(match action {
+                        ClipAction::InsertSilence => "Inserted loop length of silence".to_owned(),
+                        ClipAction::DeleteTime => "Deleted loop time (ripple)".to_owned(),
+                        _ => "Duplicated loop section".to_owned(),
+                    });
+                }
+            }
             ClipAction::Process(process) => {
                 out.clip_process = Some((
                     process,
@@ -3443,6 +3653,10 @@ enum ClipAction {
     Delete,
     Locate(std::path::PathBuf),
     FollowTempo(bool),
+    LoopClip(bool),
+    InsertSilence,
+    DeleteTime,
+    DuplicateTime,
     Process(crate::clip_process::ClipProcess),
     NewClip {
         track: u64,
@@ -3529,6 +3743,35 @@ fn draw_arranged_waveform(
     color: egui::Color32,
 ) {
     let source_secs = audio.duration_secs().max(1e-6);
+    if clip.looped {
+        // Repeat the source window once per loop cycle across the clip.
+        let cycle = clip.loop_cycle_ticks().max(1);
+        let len = clip.length_ticks.max(1);
+        let window = clip.source_duration_secs(tempo);
+        let mut seg_start = 0_u64;
+        while seg_start < len {
+            let seg_end = (seg_start + cycle).min(len);
+            let x0 = rect.left() + rect.width() * (seg_start as f32 / len as f32);
+            let x1 = rect.left() + rect.width() * (seg_end as f32 / len as f32);
+            let sub = egui::Rect::from_min_max(
+                egui::pos2(x0, rect.top()),
+                egui::pos2(x1.max(x0 + 1.0), rect.bottom()),
+            );
+            let src_start = clip.offset_secs + (seg_start as f64 / len as f64) * window;
+            let src_len = ((seg_end - seg_start) as f64 / len as f64) * window;
+            draw_waveform_peaks(
+                painter,
+                sub,
+                &audio.peaks,
+                src_start / source_secs,
+                src_len / source_secs,
+                clip.gain,
+                color,
+            );
+            seg_start = seg_end;
+        }
+        return;
+    }
     let start = tempo.tick_to_seconds(clip.start_tick);
     if clip.follow_tempo {
         // Stretched audio spreads its source window evenly over the clip's beats.
@@ -4265,6 +4508,30 @@ fn fade_handle_hit(
     })
 }
 
+/// Dashed vertical dividers at every loop-cycle boundary inside a looped clip.
+fn paint_loop_dividers(
+    painter: &egui::Painter,
+    cr: egui::Rect,
+    length_ticks: u64,
+    cycle_ticks: u64,
+) {
+    if cycle_ticks == 0 || length_ticks <= cycle_ticks {
+        return;
+    }
+    let stroke = egui::Stroke::new(1.0, egui::Color32::from_white_alpha(80));
+    let mut boundary = cycle_ticks;
+    while boundary < length_ticks {
+        let x = cr.left() + cr.width() * (boundary as f32 / length_ticks as f32);
+        let mut y = cr.top() + 2.0;
+        while y < cr.bottom() - 2.0 {
+            let seg_end = (y + 4.0).min(cr.bottom() - 2.0);
+            painter.line_segment([egui::pos2(x, y), egui::pos2(x, seg_end)], stroke);
+            y += 7.0;
+        }
+        boundary += cycle_ticks;
+    }
+}
+
 /// Shades the faded part of an audio clip and draws the equal-power curve over it.
 fn paint_fades(
     painter: &egui::Painter,
@@ -4481,6 +4748,19 @@ fn clip_menu(
         .clicked()
     {
         action = Some(ClipAction::LoopSelection);
+    }
+    if group_len <= 1 {
+        let mut looped = match clip {
+            SelectedClip::Midi(id) => project.clip(track, id).is_some_and(|c| c.looped),
+            SelectedClip::Audio(id) => project.audio_clip(track, id).is_some_and(|c| c.looped),
+        };
+        if ui
+            .checkbox(&mut looped, "Loop Clip")
+            .on_hover_text("Repeat this clip's pattern across its full length")
+            .changed()
+        {
+            action = Some(ClipAction::LoopClip(looped));
+        }
     }
     let can_split = group_len <= 1
         && clip.bounds(project, track).is_some_and(|(start, length)| {
@@ -5782,6 +6062,95 @@ mod tests {
             a_bounds.x1 <= 190.0,
             "compact header A button overflowed gutter: x1={}",
             a_bounds.x1
+        );
+    }
+
+    #[test]
+    fn marquee_drag_selects_clips_across_tracks() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        ctx.enable_accesskit();
+        let mut view = TimelineView::default();
+        let mut project = crate::empty_project();
+        let t1 = project.tracks[0].id;
+        let t2 = project.add_track("Bass").unwrap();
+        let c1 = project.add_clip(t1, "First Clip", 0, 1_920).unwrap();
+        let c2 = project.add_clip(t2, "Second Clip", 0, 1_920).unwrap();
+        let mut selected_track = Some(t1);
+        let mut selected_clip = None;
+        let mut focus = EditorFocus::Timeline;
+        let mut run = |view: &mut TimelineView,
+                       project: &mut Project,
+                       events: Vec<egui::Event>|
+         -> egui::FullOutput {
+            run_timeline_frame(
+                &ctx,
+                view,
+                project,
+                &mut selected_track,
+                &mut selected_clip,
+                &mut focus,
+                events,
+            )
+            .1
+        };
+        let frame = run(&mut view, &mut project, vec![]);
+        let bounds_of = |frame: &egui::FullOutput, label: &str| -> egui::Rect {
+            let node = frame
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .unwrap()
+                .nodes
+                .iter()
+                .find_map(|(_, node)| {
+                    (node.label() == Some(label))
+                        .then(|| node.bounds())
+                        .flatten()
+                })
+                .unwrap_or_else(|| panic!("Missing bounds for {label}"));
+            egui::Rect::from_min_max(
+                egui::pos2(node.x0 as f32, node.y0 as f32),
+                egui::pos2(node.x1 as f32, node.y1 as f32),
+            )
+        };
+        let clip1 = bounds_of(&frame, "First Clip");
+        let clip2 = bounds_of(&frame, "Second Clip");
+        // Start in empty lane space right of clip 1, drag to cover clip 2 too.
+        let origin = egui::pos2(clip1.right() + 16.0, clip1.center().y);
+        let current = egui::pos2(clip2.left() + 6.0, clip2.center().y);
+        let button = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        run(
+            &mut view,
+            &mut project,
+            vec![egui::Event::PointerMoved(origin), button(origin, true)],
+        );
+        run(
+            &mut view,
+            &mut project,
+            vec![egui::Event::PointerMoved(origin + egui::vec2(8.0, 0.0))],
+        );
+        run(
+            &mut view,
+            &mut project,
+            vec![egui::Event::PointerMoved(current)],
+        );
+        run(&mut view, &mut project, vec![button(current, false)]);
+
+        assert!(
+            view.selection.contains(&(t1, SelectedClip::Midi(c1))),
+            "selection {:?}",
+            view.selection
+        );
+        assert!(
+            view.selection.contains(&(t2, SelectedClip::Midi(c2))),
+            "selection {:?}",
+            view.selection
         );
     }
 }
