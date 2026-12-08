@@ -402,6 +402,8 @@ impl MixerView {
                                                 // Plug-ins are chosen in the inspector, so a click opens it.
                                                 let instrument = if track.is_return() {
                                                     "Sends"
+                                                } else if track.is_group() {
+                                                    "Tracks"
                                                 } else {
                                                     track
                                                         .clap_instrument
@@ -417,7 +419,17 @@ impl MixerView {
                                                 };
                                                 ui.add_space(2.0);
                                                 for (caption, name, empty) in [
-                                                    (if track.is_return() { "IN" } else { "INST" }, instrument, false),
+                                                    (
+                                                        if track.is_return() {
+                                                            "IN"
+                                                        } else if track.is_group() {
+                                                            "GRP"
+                                                        } else {
+                                                            "INST"
+                                                        },
+                                                        instrument,
+                                                        false,
+                                                    ),
                                                     ("FX", effect.as_deref().unwrap_or("Empty"), effect.is_none()),
                                                 ] {
                                                     if plugin_slot(ui, strip_w - 4.0, caption, name, empty)

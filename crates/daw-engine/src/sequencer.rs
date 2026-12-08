@@ -77,6 +77,11 @@ pub struct Sequencer {
     tempo_map: TempoMap,
     sample_rate: u32,
     loop_region: LoopRegion,
+    /// Preallocated latest-per-key control events collected during a chase
+    /// (reverse scan), fired in forward order afterwards. Capacity covers
+    /// the maximum distinct keys from a sanitized project (16 tracks ×
+    /// 129 kinds), so chasing never allocates.
+    chase_scratch: std::cell::RefCell<Vec<ControlEvent>>,
     playhead_sample: u64,
     next_event_idx: usize,
     next_control_idx: usize,
@@ -106,6 +111,7 @@ impl Sequencer {
                 end_tick: loop_end_tick,
                 ..loop_region
             },
+            chase_scratch: std::cell::RefCell::new(Vec::with_capacity(16 * 129)),
             playhead_sample: 0,
             next_event_idx: 0,
             next_control_idx: 0,
@@ -390,6 +396,19 @@ impl Sequencer {
             .sample_to_tick(self.playhead_sample, self.sample_rate)
     }
 
+    /// Render context at the current playhead (chunk-start transport for
+    /// stages that process whole chunks, e.g. master-bus inserts).
+    #[must_use]
+    pub fn render_context(&self) -> AudioRenderContext<'_> {
+        AudioRenderContext {
+            start_sample: self.playhead_sample,
+            playing: self.playing,
+            loop_region: self.loop_region,
+            tempo_map: &self.tempo_map,
+            sample_rate: self.sample_rate,
+        }
+    }
+
     /// Advances sequencer playback by `frames` and renders audio through `sink`.
     ///
     /// Performs zero heap allocations and zero deallocations.
@@ -650,22 +669,56 @@ impl Sequencer {
 
         // Chase the latest controller value per (track, kind) strictly before
         // the target, so a mid-clip start inherits pedal down / bent pitch.
-        // Events are tick-sorted, so "latest" is the last one before target
-        // with no later same-key event before target.
+        // Reverse scan: the first event met per (track, kind) is the latest.
+        // Seen-set is a fixed per-track kind bitset (CC 0..=127 + pitch bend
+        // = 129 kinds, <=16 tracks) on the stack — linear in event count,
+        // zero allocation. Latest events are collected (reverse order) into
+        // the preallocated scratch, then fired in forward tick order as
+        // before. Tracks beyond the cap (impossible from a sanitized
+        // project, which allows at most MAX_TRACKS) are skipped rather than
+        // fired with a stale value.
         let controls = &self.sequence.control_events;
         let before = controls.partition_point(|ev| position(ev.tick) < target_sample);
-        for idx in 0..before {
-            let ev = controls[idx];
-            if track.is_some_and(|track| ev.track_id != track) {
-                continue;
+        let latest = {
+            let mut seen: [(u64, [u64; 3]); 16] = [(0, [0; 3]); 16];
+            let mut seen_count = 0_usize;
+            let mut scratch = self.chase_scratch.borrow_mut();
+            scratch.clear();
+            for ev in controls[..before].iter().rev() {
+                if track.is_some_and(|track| ev.track_id != track) {
+                    continue;
+                }
+                let kind_idx = match ev.kind {
+                    MidiControlKind::ControlChange(cc) => usize::from(cc),
+                    MidiControlKind::PitchBend => 128,
+                };
+                let mask = match seen[..seen_count]
+                    .iter_mut()
+                    .find(|(id, _)| *id == ev.track_id)
+                {
+                    Some((_, mask)) => mask,
+                    None => {
+                        if seen_count >= seen.len() {
+                            continue;
+                        }
+                        seen[seen_count] = (ev.track_id, [0; 3]);
+                        seen_count += 1;
+                        &mut seen[seen_count - 1].1
+                    }
+                };
+                let bit = 1_u64 << (kind_idx % 64);
+                if mask[kind_idx / 64] & bit != 0 {
+                    continue;
+                }
+                mask[kind_idx / 64] |= bit;
+                scratch.push(*ev);
             }
-            let is_latest = controls[idx + 1..before]
-                .iter()
-                .all(|o| o.track_id != ev.track_id || o.kind != ev.kind);
-            if is_latest {
-                fire_control_event(ev, sink);
-            }
+            std::mem::take(&mut *scratch)
+        };
+        for ev in latest.iter().rev() {
+            fire_control_event(*ev, sink);
         }
+        *self.chase_scratch.borrow_mut() = latest;
     }
 }
 

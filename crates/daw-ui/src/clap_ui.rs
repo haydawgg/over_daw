@@ -1051,10 +1051,21 @@ impl DawApp {
             self.history.record_snapshot(&self.project);
             // The snapshot holds the pre-edit state (lane still Read); switching
             // the lane Off now folds into the same single undo step.
+            // While Touch/Latch writing is active the lane stays enabled
+            // (the write itself drives it); switching it Off mid-gesture
+            // would fight the live write.
+            let writing = self.auto_session.is_some()
+                && self.timeline.auto_write_mode != crate::timeline::AutoWriteMode::Read;
             let mut switched_off = false;
-            for (param_id, _) in &edited_params {
-                switched_off |=
-                    switch_param_lane_off(&mut self.project, track_id, automation_slot, *param_id);
+            if !writing {
+                for (param_id, _) in &edited_params {
+                    switched_off |= switch_param_lane_off(
+                        &mut self.project,
+                        track_id,
+                        automation_slot,
+                        *param_id,
+                    );
+                }
             }
             if switched_off {
                 self.set_status(

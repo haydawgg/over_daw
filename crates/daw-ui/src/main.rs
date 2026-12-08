@@ -168,6 +168,16 @@ struct DawApp {
     history: UndoHistory,
     gesture_in_progress: bool,
     current_project_path: Option<PathBuf>,
+    /// Bumped on every project replacement; exports stamp the generation
+    /// they started under so a mid-render switch can't inherit stale state.
+    project_generation: u64,
+    /// Cached output-device capabilities for the settings window, keyed by
+    /// (host, device); querying CPAL every frame is needlessly expensive.
+    caps_cache: Option<(
+        Option<daw_engine::HostId>,
+        Option<String>,
+        daw_engine::DeviceCapabilities,
+    )>,
     saved_project: Option<Project>,
     is_dirty: bool,
     /// Keyboard Shortcuts window (F1).
@@ -296,6 +306,8 @@ impl DawApp {
             history: UndoHistory::default(),
             gesture_in_progress: false,
             current_project_path: None,
+            project_generation: 0,
+            caps_cache: None,
             is_dirty: false,
             project_title_draft: None,
             show_shortcuts: false,
@@ -2627,6 +2639,11 @@ impl eframe::App for DawApp {
             self.recording.input_testing = false;
         }
         self.draw_clap_editor_window(&ctx, ui_time);
+        // The floating plug-in window runs after the inspector drain above;
+        // drain again so Touch/Latch writes from its sliders land same-frame.
+        if let Some((tid, kind, value)) = self.auto_write_request.take() {
+            self.note_auto_write(tid, kind, value, ui_time);
+        }
         self.draw_shortcuts_window(&ctx);
         if self
             .capture

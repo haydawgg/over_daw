@@ -30,6 +30,8 @@ pub(crate) struct AutoWriteSession {
     pub(crate) last_write_tick: u64,
     pub(crate) last_value: f32,
     pub(crate) last_call: f64,
+    /// Project as it was before the gesture, for one undo step on finish.
+    pub(crate) before: Project,
 }
 
 impl DawApp {
@@ -64,6 +66,7 @@ impl DawApp {
                 last_write_tick: tick,
                 last_value: value,
                 last_call: ui_time,
+                before: self.project.clone(),
             });
         }
         let (from, to) = {
@@ -194,7 +197,43 @@ impl DawApp {
             }
         }
         lane.points.sort_by_key(|p| p.tick);
+        // One undo step + dirty tracking for the whole gesture, when the
+        // lane actually changed (points and/or enabled state).
+        let before_lane = Self::auto_lane_ref(&session.before, session.track_id, &session.kind);
+        let lane_changed = match (
+            before_lane,
+            Self::auto_lane_ref(&self.project, session.track_id, &session.kind),
+        ) {
+            (Some(before), Some(after)) => {
+                before.enabled != after.enabled || before.points != after.points
+            }
+            (None, Some(after)) => after.enabled || !after.points.is_empty(),
+            (Some(_), None) => true,
+            (None, None) => false,
+        };
+        if lane_changed {
+            self.history.record_snapshot(&session.before);
+            self.update_dirty_state();
+        }
         self.sync_sequence_to_engine();
+    }
+
+    /// Read-only lane lookup (never creates a lane, unlike `auto_lane_mut`).
+    fn auto_lane_ref<'a>(
+        project: &'a Project,
+        track_id: u64,
+        kind: &AutoLaneKind,
+    ) -> Option<&'a AutomationLane> {
+        let track = project.track(track_id)?;
+        match kind {
+            AutoLaneKind::Volume => Some(&track.volume_automation),
+            AutoLaneKind::Pan => Some(&track.pan_automation),
+            AutoLaneKind::Param { slot, param_id, .. } => track
+                .param_automation
+                .iter()
+                .find(|param| param.slot == *slot && param.param_id == *param_id)
+                .map(|param| &param.lane),
+        }
     }
 
     fn auto_lane_mut<'a>(

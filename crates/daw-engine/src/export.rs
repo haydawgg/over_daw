@@ -123,6 +123,11 @@ pub struct ExportOptions<'a> {
     /// chunk of written frames.
     pub progress_done: Option<&'a AtomicU64>,
     pub progress_total: Option<&'a AtomicU64>,
+    /// Monotonic count of frames actually rendered (including pre-roll
+    /// frames skipped before the export range): lets watchdogs tell a
+    /// slow-but-progressing render from a wedged one while `progress_done`
+    /// (written frames) is still zero.
+    pub progress_rendered: Option<&'a AtomicU64>,
 }
 
 /// Errors encountered while configuring or writing a WAV export.
@@ -470,6 +475,7 @@ fn render_to_wav(
     let mut buffer = vec![0.0_f32; EXPORT_CHUNK_FRAMES * 2];
     let mut peak_amplitude = 0.0_f32;
     let mut frames_written = 0_u64;
+    let mut frames_rendered = 0_u64;
 
     // Render from the song start to preserve DSP history, and discard the early output.
     let mut skip_frames = start_sample.saturating_add(output_latency);
@@ -496,8 +502,10 @@ fn render_to_wav(
             preserve_headroom,
             &mut peak_amplitude,
             &mut frames_written,
+            &mut frames_rendered,
             &mut skip_frames,
             options.progress_done,
+            options.progress_rendered,
         )?;
     }
 
@@ -621,8 +629,10 @@ fn render_frames_to_wav(
     preserve_headroom: bool,
     peak_amplitude: &mut f32,
     frames_written: &mut u64,
+    frames_rendered: &mut u64,
     skip_frames: &mut u64,
     progress_done: Option<&AtomicU64>,
+    progress_rendered: Option<&AtomicU64>,
 ) -> Result<(), ExportError> {
     let mut remaining = total_frames;
     while remaining > 0 {
@@ -657,6 +667,10 @@ fn render_frames_to_wav(
         *frames_written = frames_written.saturating_add(chunk as u64 - skip);
         if let Some(done) = progress_done {
             done.store(*frames_written, Ordering::Relaxed);
+        }
+        *frames_rendered = frames_rendered.saturating_add(chunk as u64);
+        if let Some(rendered) = progress_rendered {
+            rendered.store(*frames_rendered, Ordering::Relaxed);
         }
         remaining -= chunk as u64;
     }
@@ -697,6 +711,7 @@ mod tests {
             project_path: None,
             progress_done: None,
             progress_total: None,
+            progress_rendered: None,
         };
         for path in [&source, &alias] {
             assert!(matches!(

@@ -148,6 +148,8 @@ impl DawApp {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if track.is_return() {
                                 theme::badge(ui, "RET", theme::role::MONITOR);
+                            } else if track.is_group() {
+                                theme::badge(ui, "GRP", theme::role::MONITOR);
                             } else {
                                 theme::badge(ui, "INST", theme::role::ACCENT);
                             }
@@ -175,6 +177,8 @@ impl DawApp {
                     });
                     if track.is_return() {
                         ui.weak("Return track: other tracks feed it through their sends, and its insert effects process the mix.");
+                    } else if track.is_group() {
+                        ui.weak("Group bus: sums the tracks routed into it. Member tracks choose this bus as their output.");
                     } else {
                     ui.horizontal_wrapped(|ui| {
                         use theme::{Button, Icon, OnStyle, role};
@@ -334,7 +338,7 @@ impl DawApp {
                         .clap_instrument
                         .as_ref()
                         .map(|cfg| if cfg.plugin_name.is_empty() { cfg.plugin_id.clone() } else { cfg.plugin_name.clone() });
-                    if !track.is_return() {
+                    if !track.is_return() && !track.is_group() {
                     theme::card(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(theme::micro_heading("Instrument"));

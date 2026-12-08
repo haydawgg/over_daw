@@ -996,8 +996,20 @@ Shift+drag: draw a new loop · right-click: add a marker (or press M)",
                                     ui.close();
                                 }
                                 ui.separator();
-                                let can_delete = track_is_return
-                                    || project.tracks.iter().filter(|t| !t.is_return()).count() > 1;
+                                // Mirror the model rule exactly: never the
+                                // sole remaining track, the last non-return
+                                // track, or the last Instrument-kind track.
+                                let can_delete = project.tracks.len() > 1
+                                    && !(project.tracks.iter().filter(|t| !t.is_return()).count() <= 1
+                                        && !track_is_return
+                                        || (project.tracks[idx].kind
+                                            == daw_core::TrackKind::Instrument
+                                            && project
+                                                .tracks
+                                                .iter()
+                                                .filter(|t| t.kind == daw_core::TrackKind::Instrument)
+                                                .count()
+                                                <= 1));
                                 if ui
                                     .add_enabled(can_delete, egui::Button::new("Delete Track"))
                                     .on_disabled_hover_text(
@@ -1128,6 +1140,8 @@ Double-click or press F2 to rename · right-click for track options"
                                     if !accepts_clips {
                                         let (label, tip) = if is_return {
                                             ("RETURN", "Return track: fed by other tracks' sends")
+                                        } else if project.tracks[idx].is_group() {
+                                            ("GROUP", "Group bus: sums its member tracks")
                                         } else {
                                             ("FROZEN", "Frozen track: plays its rendered audio; unfreeze to edit")
                                         };

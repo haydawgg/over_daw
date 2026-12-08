@@ -100,7 +100,7 @@ impl Kernel for Compressor {
         }
         for index in 0..n {
             let peak = left[index].abs().max(right[index].abs());
-            self.sidechain_peak[index] = peak;
+            self.sidechain_peak[index] = if peak.is_finite() { peak } else { 0.0 };
         }
         self.sidechain_peak[n..].fill(0.0);
         // Connectedness is explicit (host constant-mask), never inferred
@@ -113,7 +113,14 @@ impl Kernel for Compressor {
         let attack = smoothing_coefficient(params[ATTACK] * 0.001, self.sample_rate);
         let release = smoothing_coefficient(params[RELEASE] * 0.001, self.sample_rate);
         for (index, (l, r)) in left.iter_mut().zip(right.iter_mut()).enumerate() {
-            // A connected, non-silent sidechain drives the detector instead
+            // Non-finite samples are silenced, never passed through.
+            if !l.is_finite() {
+                *l = 0.0;
+            }
+            if !r.is_finite() {
+                *r = 0.0;
+            }
+            // A connected sidechain drives the detector instead
             // of the effect's own input (the input is never passed through).
             let detector = if self.sidechain_active {
                 self.sidechain_peak[index.min(self.sidechain_peak.len() - 1)]

@@ -44,7 +44,9 @@ const EXPORT_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 struct IdleWatchdog {
     idle: Duration,
     last_advance: Instant,
-    last_seen: Option<(u64, u64)>,
+    /// (written, total, rendered) — `rendered` advances through pre-roll
+    /// phases where written is still zero, so slow renders don't time out.
+    last_seen: Option<(u64, u64, u64)>,
 }
 
 impl IdleWatchdog {
@@ -58,7 +60,7 @@ impl IdleWatchdog {
 
     /// Records what the heartbeat currently says; returns `true` when the
     /// render has been idle for at least the configured duration.
-    fn observe(&mut self, now: Instant, seen: Option<(u64, u64)>) -> bool {
+    fn observe(&mut self, now: Instant, seen: Option<(u64, u64, u64)>) -> bool {
         if seen.is_some() && seen != self.last_seen {
             self.last_seen = seen;
             self.last_advance = now;
@@ -67,9 +69,16 @@ impl IdleWatchdog {
     }
 }
 
-fn parse_progress(text: &str) -> Option<(u64, u64)> {
-    let (done, total) = text.trim().split_once('/')?;
-    Some((done.trim().parse().ok()?, total.trim().parse().ok()?))
+fn parse_progress(text: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = text.trim().split('/');
+    let done: u64 = parts.next()?.trim().parse().ok()?;
+    let total: u64 = parts.next()?.trim().parse().ok()?;
+    // Older workers wrote only done/total; rendered then defaults to done.
+    let rendered: u64 = parts
+        .next()
+        .and_then(|part| part.trim().parse().ok())
+        .unwrap_or(done);
+    Some((done, total, rendered))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -126,7 +135,9 @@ fn child(
             let seen = fs::read_to_string(progress_path)
                 .ok()
                 .and_then(|text| parse_progress(&text));
-            if let (Some((done, total)), Some((out_done, out_total))) = (seen, progress_out) {
+            if let (Some((done, total, _rendered)), Some((out_done, out_total))) =
+                (seen, progress_out)
+            {
                 out_done.store(done, Ordering::Relaxed);
                 out_total.store(total, Ordering::Relaxed);
             }
@@ -177,19 +188,25 @@ pub fn run_requested() -> Option<io::Result<()>> {
             // can tell a slow render from a wedged one.
             let progress_done = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
             let progress_total = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let progress_rendered = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
             let finished = std::sync::Arc::new(AtomicBool::new(false));
             let heartbeat = progress_path.as_ref().map(|path| {
                 let path = path.clone();
                 let done = std::sync::Arc::clone(&progress_done);
                 let total = std::sync::Arc::clone(&progress_total);
+                let rendered = std::sync::Arc::clone(&progress_rendered);
                 let finished = std::sync::Arc::clone(&finished);
                 std::thread::spawn(move || {
-                    let mut last_written: Option<(u64, u64)> = None;
+                    let mut last_written: Option<(u64, u64, u64)> = None;
                     while !finished.load(Ordering::Relaxed) {
                         let total_now = total.load(Ordering::Relaxed);
-                        let seen = (done.load(Ordering::Relaxed), total_now);
-                        if total_now > 0 && Some(seen) != last_written {
-                            let text = format!("{}/{}", seen.0, seen.1);
+                        let seen = (
+                            done.load(Ordering::Relaxed),
+                            total_now,
+                            rendered.load(Ordering::Relaxed),
+                        );
+                        if (total_now > 0 || seen.2 > 0) && Some(seen) != last_written {
+                            let text = format!("{}/{}/{}", seen.0, seen.1, seen.2);
                             if daw_core::file_io::write_atomically(&path, text.as_bytes(), true)
                                 .is_ok()
                             {
@@ -206,25 +223,45 @@ pub fn run_requested() -> Option<io::Result<()>> {
                 project_path: job.origin.as_deref(),
                 progress_done: Some(&progress_done),
                 progress_total: Some(&progress_total),
+                progress_rendered: Some(&progress_rendered),
             };
             let rendered = if let Some(stems) = job.stems.clone() {
                 // Stems: render each track to its own file, publishing
                 // cumulative progress across the whole set.
                 let rate = job.config.sample_rate.clamp(8_000, 192_000);
-                let (start_tick, end_tick) = job.config.range.bounds(&job.project);
                 let tempo = job.project.tempo_map();
-                let song_frames = tempo
-                    .tick_to_sample(end_tick, rate)
-                    .saturating_sub(tempo.tick_to_sample(start_tick, rate));
                 let tail_secs = if job.config.tail_secs.is_finite() {
                     job.config.tail_secs.clamp(0.0, 10.0)
                 } else {
                     0.0
                 };
-                let per_stem =
-                    song_frames + (f64::from(tail_secs) * f64::from(rate)).round() as u64;
-                progress_total.store(per_stem * stems.len() as u64, Ordering::Relaxed);
+                let tail_frames = (f64::from(tail_secs) * f64::from(rate)).round() as u64;
+                // Total from each stem's own bounds (a group stem includes
+                // its members), not the full project's — otherwise the
+                // percentage stalls below 100% for subset stem exports.
+                let total_frames: u64 = stems
+                    .iter()
+                    .map(|(track_id, _)| {
+                        let mut single = job.project.clone();
+                        let group_selected = single
+                            .tracks
+                            .iter()
+                            .find(|track| track.id == *track_id)
+                            .is_some_and(|track| track.is_group());
+                        single.tracks.retain(|track| {
+                            track.id == *track_id
+                                || (group_selected && track.output_bus == Some(*track_id))
+                        });
+                        let (start_tick, end_tick) = job.config.range.bounds(&single);
+                        tempo
+                            .tick_to_sample(end_tick, rate)
+                            .saturating_sub(tempo.tick_to_sample(start_tick, rate))
+                            .saturating_add(tail_frames)
+                    })
+                    .sum();
+                progress_total.store(total_frames, Ordering::Relaxed);
                 let mut completed = 0_u64;
+                let mut completed_rendered = 0_u64;
                 let mut aggregate = ExportSummary {
                     frames_written: 0,
                     duration_secs: 0.0,
@@ -244,16 +281,24 @@ pub fn run_requested() -> Option<io::Result<()>> {
                     }
                     let stem_done = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
                     let stem_total = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+                    let stem_rendered = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
                     let stem_finished = std::sync::Arc::new(AtomicBool::new(false));
                     let forwarder = {
                         let done = std::sync::Arc::clone(&progress_done);
                         let stem_done = std::sync::Arc::clone(&stem_done);
+                        let rendered = std::sync::Arc::clone(&progress_rendered);
+                        let stem_rendered = std::sync::Arc::clone(&stem_rendered);
                         let stop = std::sync::Arc::clone(&stem_finished);
                         let base = completed;
+                        let base_rendered = completed_rendered;
                         std::thread::spawn(move || {
                             while !stop.load(Ordering::Relaxed) {
                                 done.store(
                                     base + stem_done.load(Ordering::Relaxed),
+                                    Ordering::Relaxed,
+                                );
+                                rendered.store(
+                                    base_rendered + stem_rendered.load(Ordering::Relaxed),
                                     Ordering::Relaxed,
                                 );
                                 std::thread::sleep(Duration::from_millis(50));
@@ -266,6 +311,7 @@ pub fn run_requested() -> Option<io::Result<()>> {
                         project_path: job.origin.as_deref(),
                         progress_done: Some(&stem_done),
                         progress_total: Some(&stem_total),
+                        progress_rendered: Some(&stem_rendered),
                     };
                     let result = daw_engine::export_tracks_to_wav(
                         &job.project,
@@ -280,6 +326,9 @@ pub fn run_requested() -> Option<io::Result<()>> {
                         Ok(summary) => {
                             completed += summary.frames_written;
                             progress_done.store(completed, Ordering::Relaxed);
+                            completed_rendered = completed_rendered
+                                .saturating_add(stem_rendered.load(Ordering::Relaxed));
+                            progress_rendered.store(completed_rendered, Ordering::Relaxed);
                             aggregate.frames_written += summary.frames_written;
                             aggregate.duration_secs += summary.duration_secs;
                             aggregate.peak_amplitude =
@@ -512,21 +561,22 @@ mod tests {
         let mut watchdog = IdleWatchdog::new(Duration::from_secs(120));
         let start = Instant::now();
         // First pulse after setup resets the clock.
-        assert!(!watchdog.observe(start + Duration::from_secs(60), Some((0, 48000))));
+        assert!(!watchdog.observe(start + Duration::from_secs(60), Some((0, 48000, 0))));
         // Repeating the same value does not reset it.
-        assert!(!watchdog.observe(start + Duration::from_secs(179), Some((0, 48000))));
-        assert!(watchdog.observe(start + Duration::from_secs(180), Some((0, 48000))));
+        assert!(!watchdog.observe(start + Duration::from_secs(179), Some((0, 48000, 0))));
+        assert!(watchdog.observe(start + Duration::from_secs(180), Some((0, 48000, 0))));
         // Advancing progress (even after the deadline passed for the old value)
         // resets the clock again.
-        assert!(!watchdog.observe(start + Duration::from_secs(180), Some((512, 48000))));
-        assert!(!watchdog.observe(start + Duration::from_secs(299), Some((512, 48000))));
-        assert!(watchdog.observe(start + Duration::from_secs(300), Some((512, 48000))));
+        assert!(!watchdog.observe(start + Duration::from_secs(180), Some((512, 48000, 512))));
+        assert!(!watchdog.observe(start + Duration::from_secs(299), Some((512, 48000, 512))));
+        assert!(watchdog.observe(start + Duration::from_secs(300), Some((512, 48000, 512))));
     }
 
     #[test]
     fn progress_text_parses_done_over_total() {
-        assert_eq!(parse_progress("512/48000"), Some((512, 48000)));
-        assert_eq!(parse_progress(" 0 / 48000\n"), Some((0, 48000)));
+        assert_eq!(parse_progress("512/48000"), Some((512, 48000, 512)));
+        assert_eq!(parse_progress(" 0 / 48000\n"), Some((0, 48000, 0)));
+        assert_eq!(parse_progress("0/48000/96000"), Some((0, 48000, 96000)));
         assert_eq!(parse_progress(""), None);
         assert_eq!(parse_progress("512"), None);
         assert_eq!(parse_progress("a/b"), None);

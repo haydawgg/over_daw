@@ -349,6 +349,7 @@ impl AudioHost {
                 Ok((stream, engine_channels))
             };
 
+        let mut effective_buffer_size = requested_buffer_size;
         let (stream, engine_channels) = match build_once(config) {
             Ok(pair) => pair,
             Err(_err) if requested_buffer_size.is_some() => {
@@ -358,6 +359,7 @@ impl AudioHost {
                 ));
                 let mut fallback_config = config;
                 fallback_config.buffer_size = cpal::BufferSize::Default;
+                effective_buffer_size = None;
                 build_once(fallback_config)?
             }
             Err(err) => return Err(err),
@@ -371,7 +373,7 @@ impl AudioHost {
                 channels,
                 device_name: resolved_name,
                 error_count,
-                requested_buffer_size,
+                requested_buffer_size: effective_buffer_size,
                 fallback_note: (!fallback_notes.is_empty()).then(|| fallback_notes.join(" ")),
             },
             engine_channels,
