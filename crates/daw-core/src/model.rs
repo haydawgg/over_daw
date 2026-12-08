@@ -1527,14 +1527,17 @@ impl Project {
         Some(id)
     }
 
-    /// Deletes `track_id`, refusing if `self.tracks.len() <= 1`. Returns `true` if removed.
+    /// Deletes `track_id`, refusing to delete the last non-return track (a
+    /// project must keep at least one instrument track). Returns `true` if removed.
     pub fn delete_track(&mut self, track_id: u64) -> bool {
-        if self.tracks.len() <= 1 {
-            return false;
-        }
         let Some(pos) = self.tracks.iter().position(|t| t.id == track_id) else {
             return false;
         };
+        if !self.tracks[pos].is_return()
+            && self.tracks.iter().filter(|t| !t.is_return()).count() <= 1
+        {
+            return false;
+        }
         self.tracks.remove(pos);
         for track in &mut self.tracks {
             if track.sends.iter().any(|send| send.return_id == track_id) {
@@ -1548,12 +1551,14 @@ impl Project {
     ///
     /// Returns the IDs of the newly created tracks.
     pub fn import_midi(&mut self, imported: ImportedMidi) -> Vec<u64> {
-        let has_existing_notes = self
-            .tracks
-            .iter()
-            .flat_map(|t| t.clips.iter())
-            .any(|c| !c.notes.is_empty());
-        if !has_existing_notes
+        // Existing audio is musical content too: adopting the imported tempo
+        // would retime its clips and fades even when there are no MIDI notes.
+        let has_musical_content = self.tracks.iter().any(|t| {
+            t.frozen.is_some()
+                || !t.audio_clips.is_empty()
+                || t.clips.iter().any(|c| !c.notes.is_empty())
+        });
+        if !has_musical_content
             && self.tempo_points.is_empty()
             && let Some(bpm) = imported.bpm
         {
@@ -2856,6 +2861,67 @@ mod tests {
         assert_eq!(project.tracks.len(), 1);
         assert_eq!(project.tracks[0].id, t2);
         assert!(!project.delete_track(t2));
+    }
+
+    #[test]
+    fn return_track_does_not_shield_the_last_instrument_track() {
+        let mut project = Project::demo_4bar();
+        let only = project.tracks[0].id;
+        let reverb = project.add_return_track("Reverb").unwrap();
+        assert_eq!(project.tracks.len(), 2);
+        // The return track does not count as the project's instrument track.
+        assert!(!project.delete_track(only));
+        // ...but the return itself can always go.
+        assert!(project.delete_track(reverb));
+        assert!(!project.delete_track(only));
+    }
+
+    #[test]
+    fn midi_import_keeps_tempo_when_project_has_audio_but_no_notes() {
+        use crate::midi::{ImportedMidi, ImportedMidiTrack};
+
+        let imported = || ImportedMidi {
+            bpm: Some(90.0),
+            tempo_points: Vec::new(),
+            tracks: vec![ImportedMidiTrack {
+                name: "Imported".to_owned(),
+                notes: Vec::new(),
+                length_ticks: 3_840,
+            }],
+        };
+
+        // Audio-only project: tempo, clip length, and fades all stay intact.
+        let mut project = Project::demo_4bar();
+        for track in &mut project.tracks {
+            for clip in &mut track.clips {
+                clip.notes.clear();
+            }
+        }
+        let track_id = project.tracks[0].id;
+        let audio_id = project
+            .add_audio_clip(track_id, "Take", "take.wav", 0, 3_840)
+            .unwrap();
+        let clip = project.audio_clip_mut(track_id, audio_id).unwrap();
+        clip.fade_in_ticks = 240;
+        clip.fade_out_ticks = 480;
+        let bpm_before = project.transport.bpm;
+
+        let created = project.import_midi(imported());
+        assert_eq!(created.len(), 1);
+        assert_eq!(project.transport.bpm, bpm_before);
+        let clip = project.audio_clip(track_id, audio_id).unwrap();
+        assert_eq!(clip.length_ticks, 3_840);
+        assert_eq!((clip.fade_in_ticks, clip.fade_out_ticks), (240, 480));
+
+        // Control: with no musical content at all, the imported tempo is adopted.
+        let mut empty = Project::demo_4bar();
+        for track in &mut empty.tracks {
+            for clip in &mut track.clips {
+                clip.notes.clear();
+            }
+        }
+        empty.import_midi(imported());
+        assert_eq!(empty.transport.bpm, 90.0);
     }
 
     #[test]

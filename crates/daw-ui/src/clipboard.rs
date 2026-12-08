@@ -353,7 +353,7 @@ pub(crate) fn paste_notes(
     let mut extended_to = None;
     if end > length {
         let bar = project.transport.time_signature.ticks_per_bar().max(1);
-        let new_length = end.div_ceil(bar) * bar;
+        let new_length = end.div_ceil(bar).saturating_mul(bar);
         if project.resize_clip(track, clip, new_length) {
             extended_to = Some(new_length);
         }
@@ -443,6 +443,24 @@ mod tests {
             .unwrap();
         assert_eq!((second.start_tick, second.duration_ticks), (1_920, 480));
         assert!(!pasted.ids.contains(&a) && !pasted.ids.contains(&b));
+    }
+
+    #[test]
+    fn pasted_note_near_the_tick_limit_saturates_the_bar_growth() {
+        let mut project = crate::empty_project();
+        let track = project.tracks[0].id;
+        let clip = project.add_clip(track, "A", 0, 1_920).unwrap();
+        let notes = vec![MidiNote {
+            id: 9,
+            pitch: 60,
+            velocity: 90,
+            start_tick: u64::MAX - 100,
+            duration_ticks: 50,
+        }];
+        // Rounding the end up to the next bar must saturate, not overflow.
+        let pasted = paste_notes(&mut project, track, clip, 0, &notes);
+        assert_eq!(pasted.extended_to, Some(u64::MAX));
+        assert_eq!(project.clip(track, clip).unwrap().length_ticks, u64::MAX);
     }
 
     #[test]
