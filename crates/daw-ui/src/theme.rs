@@ -1,4 +1,4 @@
-//! OverDAW design system: Material 3ΓÇôinspired dark tonal surfaces, semantic role colors,
+//! OverDAW design system: Material 3–inspired dark tonal surfaces, semantic role colors,
 //! typography, vector icons, and reusable workstation widgets.
 //!
 //! Rules of thumb:
@@ -8,6 +8,9 @@
 //!   destructive actions (red appears on hover / focus, not at rest).
 //! - Each on-state color has exactly one meaning (see [`role`]).
 //! - Heights come from [`Size`] (20 / 24 / 32 pt); radii from [`radius`] (4 / 8 / 12 / 16 pt).
+
+// The full kit is ported ahead of the surfaces that use it; later passes adopt the rest.
+#![allow(dead_code)]
 
 use std::sync::Arc;
 
@@ -60,9 +63,9 @@ pub mod palette {
     pub const BORDER_STRONG: Color32 = Color32::from_rgba_premultiplied(72, 72, 72, 72);
     /// Primary text.
     pub const TEXT: Color32 = Color32::from_rgb(228, 233, 241);
-    /// Secondary text and labels (ΓëÑ 7:1 on BG1).
+    /// Secondary text and labels (≥ 7:1 on BG1).
     pub const TEXT_MUTED: Color32 = Color32::from_rgb(166, 176, 194);
-    /// Hints and disabled text (ΓëÑ 4.5:1 on BG0 through BG3).
+    /// Hints and disabled text (≥ 4.5:1 on BG0 through BG3).
     pub const TEXT_FAINT: Color32 = Color32::from_rgb(146, 156, 176);
     /// Text on light fills (amber, gold, teal).
     pub const TEXT_ON_LIGHT: Color32 = Color32::from_rgb(16, 19, 25);
@@ -409,7 +412,7 @@ pub enum Icon {
     Music,
     #[allow(dead_code)] // Part of the icon set; kept available for audio input headers.
     Mic,
-    /// Vertical 3-dot overflow menu (`Γï«`).
+    /// Vertical 3-dot overflow menu (`⋮`).
     MoreVert,
     /// Horizontal faders: Track Inspector toggle.
     Sliders,
@@ -429,7 +432,7 @@ pub struct Button {
     min_width: f32,
     pill: bool,
     toggle: Option<(bool, Color32, OnStyle)>,
-    /// PlayΓåöpause morph amount for [`Icon::Play`] (0 = play, 1 = pause).
+    /// Play↔pause morph amount for [`Icon::Play`] (0 = play, 1 = pause).
     morph: Option<f32>,
     /// 0..=1 glow added on top of the fill (recording pulse, count-in beat).
     glow: f32,
@@ -557,14 +560,14 @@ impl Button {
         self
     }
 
-    /// Adds a Γû╛ chevron (for buttons that open a menu).
+    /// Adds a ▾ chevron (for buttons that open a menu).
     pub fn menu(mut self) -> Self {
         self.chevron = true;
         self
     }
 }
 
-/// Mixes two colors in gamma space (`t = 0` ΓåÆ `a`).
+/// Mixes two colors in gamma space (`t = 0` → `a`).
 pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     a.lerp_to_gamma(b, t.clamp(0.0, 1.0))
 }
@@ -877,7 +880,7 @@ fn emath_ease_out(t: f32) -> f32 {
     1.0 - (1.0 - t) * (1.0 - t)
 }
 
-/// Material 3ΓÇôstyle tonal card container for inspector sections, dialog groups, and empty states.
+/// Material 3–style tonal card container for inspector sections, dialog groups, and empty states.
 pub fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
     card_with_margin(ui, Margin::same(12), add)
 }
@@ -901,7 +904,7 @@ pub fn divider_v(ui: &mut Ui, height: f32) {
     ui.painter().rect_filled(rect, 0.0, palette::DIVIDER);
 }
 
-/// Pill-shaped search input with a leading magnifying glass and trailing clear (`├ù`) button.
+/// Pill-shaped search input with a leading magnifying glass and trailing clear (`×`) button.
 pub fn search_field(ui: &mut Ui, id_salt: &str, query: &mut String, hint: &str) -> Response {
     let mut cleared = false;
     let mut edit_resp = None;
@@ -954,7 +957,7 @@ pub fn search_field(ui: &mut Ui, id_salt: &str, query: &mut String, hint: &str) 
     resp
 }
 
-/// Google WorkspaceΓÇôstyle rounded search trigger pill for the header bar (`Search commandsΓÇª`).
+/// Google Workspace–style rounded search trigger pill for the header bar (`Search commands…`).
 /// Shrinks cleanly to an icon-only search button when `width < 64.0`.
 pub fn search_trigger(ui: &mut Ui, placeholder: &str, shortcut: &str, width: f32) -> Response {
     let compact = width < 64.0;
@@ -1108,13 +1111,6 @@ pub fn badge(ui: &mut Ui, text: &str, color: Color32) -> Response {
 
 /// Segmented control: one frame, equal-height segments, animated M3 tonal sliding indicator.
 /// Returns `true` when the value changed.
-/// Lightweight text tabs used by the workspace switcher. Rendered with the same
-/// animated tonal indicator as [`segmented`], without a surrounding frame.
-pub fn tabs<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]) -> bool {
-    segmented(ui, "workspace-tabs", value, options, Size::Medium)
-}
-
-/// Animated segmented control.
 pub fn segmented<T: PartialEq + Copy>(
     ui: &mut Ui,
     id_salt: &str,
@@ -1233,7 +1229,7 @@ pub fn segmented_with_tips<T: PartialEq + Copy>(
     changed
 }
 
-/// Material 3 Switch (`34├ù18` pill track + animated circular thumb).
+/// Material 3 Switch (`34×18` pill track + animated circular thumb).
 #[must_use = "add it with `ui.add(...)`"]
 pub struct Switch<'a> {
     on: &'a mut bool,
@@ -1631,7 +1627,7 @@ pub fn linear_progress(ui: &mut Ui, fraction: f32) {
     }
 }
 
-/// A themed button that opens a dropdown menu (adds a Γû╛ chevron).
+/// A themed button that opens a dropdown menu (adds a ▾ chevron).
 pub fn menu_button<R>(
     ui: &mut Ui,
     button: Button,
@@ -1665,7 +1661,7 @@ pub fn status_dot(ui: &mut Ui, color: Color32) {
 /// Shared caption column width across Inspector and Settings rails.
 pub const CAPTION_WIDTH: f32 = 76.0;
 
-/// Muted caption placed before a control ("Snap", "Range", ΓÇª).
+/// Muted caption placed before a control ("Snap", "Range", …).
 pub fn caption(ui: &mut Ui, text: &str) -> Response {
     ui.label(
         egui::RichText::new(text)
@@ -1963,7 +1959,7 @@ pub fn readout(ui: &mut Ui, text: &str, min_width: f32) -> Response {
     response
 }
 
-/// Themed horizontal slider: recessed 4 px rail, lit fill, `10├ù14` pill thumb, optional
+/// Themed horizontal slider: recessed 4 px rail, lit fill, `10×14` pill thumb, optional
 /// unity tick, double-click reset, keyboard nudging, and automation tinting. Use
 /// [`Slider::bipolar`] for center-out values such as pan.
 #[must_use = "add it with `ui.add(...)`"]
@@ -2078,7 +2074,7 @@ impl<'a> Slider<'a> {
         }
     }
 
-    fn from_norm(&self, t: f32) -> f32 {
+    fn denormalize(&self, t: f32) -> f32 {
         let (lo, hi) = (*self.range.start(), *self.range.end());
         let t = t.clamp(0.0, 1.0);
         if self.logarithmic && lo > 0.0 {
@@ -2111,7 +2107,7 @@ impl Widget for Slider<'_> {
                 && let Some(pos) = response.interact_pointer_pos()
             {
                 let t = (pos.x - travel.min) / travel.span().max(1.0);
-                *self.value = self.from_norm(t);
+                *self.value = self.denormalize(t);
             }
             if response.has_focus() {
                 let steps = ui.input_mut(|i| {
@@ -2134,7 +2130,7 @@ impl Widget for Slider<'_> {
                     steps
                 });
                 if steps != 0.0 {
-                    *self.value = self.from_norm(self.to_norm(*self.value) + steps * 0.01);
+                    *self.value = self.denormalize(self.to_norm(*self.value) + steps * 0.01);
                 }
             }
             let (lo, hi) = (*self.range.start(), *self.range.end());
@@ -2263,7 +2259,7 @@ impl Widget for Slider<'_> {
     }
 }
 
-/// Paints the play triangle morphing into pause bars (`t` 0 ΓåÆ 1).
+/// Paints the play triangle morphing into pause bars (`t` 0 → 1).
 pub fn paint_play_pause(painter: &egui::Painter, center: Pos2, size: f32, color: Color32, t: f32) {
     let p = |x: f32, y: f32| center + vec2(x, y) * size;
     let lerp = |a: (f32, f32), b: (f32, f32)| p(a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);

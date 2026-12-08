@@ -3,7 +3,8 @@
 //! `OVERDAW_CAPTURE=out.ppm` opens a maximized, non-activated window, renders a few frames,
 //! writes the window's own framebuffer to `out.ppm`, and exits. It never touches other
 //! windows. `OVERDAW_CAPTURE_SCENARIO` picks the starting state (see [`Scenario`]).
-//! `OVERDAW_CAPTURE_SCALE` overrides pixels per UI point for display-scale checks.
+//! `OVERDAW_CAPTURE_SCALE` overrides pixels per UI point for display-scale checks, and
+//! `OVERDAW_CAPTURE_SIZE=1280x720` sizes the window instead of maximizing it.
 
 use std::path::PathBuf;
 use std::sync::Arc;

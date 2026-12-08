@@ -283,10 +283,6 @@ impl DawApp {
                         .clap_instrument
                         .as_ref()
                         .map(|cfg| if cfg.plugin_name.is_empty() { cfg.plugin_id.clone() } else { cfg.plugin_name.clone() });
-                    let header = match &clap_instrument {
-                        Some(name) => format!("Built-in Synth (bypassed by {name})"),
-                        None => "Built-in Synth".to_owned(),
-                    };
                     if !track.is_return() {
                     theme::card(ui, |ui| {
                     ui.horizontal(|ui| {

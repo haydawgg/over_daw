@@ -2310,11 +2310,11 @@ impl PianoRollView {
             let is_black = matches!(pitch % 12, 1 | 3 | 6 | 8 | 10);
             let is_active = active_key == Some(pitch);
             let fill = if is_active {
-                egui::Color32::from_rgb(104, 212, 255)
+                theme::role::ACCENT
             } else if is_black {
-                egui::Color32::from_rgb(32, 36, 44)
+                egui::Color32::from_rgb(26, 31, 40)
             } else {
-                egui::Color32::from_rgb(225, 230, 238)
+                egui::Color32::from_rgb(203, 210, 222)
             };
             gp.rect_filled(key_rect, 1.0, fill);
             gp.line_segment(
@@ -2341,20 +2341,7 @@ impl PianoRollView {
                     },
                 );
             }
-            // Name every key once rows are tall enough (C keeps its octave badge below).
-            if self.row_height >= 13.0 && pitch % 12 != 0 && !is_active {
-                gp.text(
-                    egui::pos2(key_rect.right() - 4.0, key_rect.center().y),
-                    egui::Align2::RIGHT_CENTER,
-                    pitch_name(pitch),
-                    egui::FontId::monospace(9.5),
-                    if is_black {
-                        egui::Color32::from_rgb(160, 170, 186)
-                    } else {
-                        egui::Color32::from_rgb(64, 72, 86)
-                    },
-                );
-            }
+            // Only C octaves carry a badge (drawn below); other rows stay clean.
         }
         // Keep octave labels readable even when several pitch rows fit under one label.
         for pitch in (MIN_PITCH..=MAX_PITCH).step_by(12) {

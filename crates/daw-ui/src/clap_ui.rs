@@ -203,13 +203,17 @@ impl DawApp {
                     });
                 }
             });
-            let current = slot.as_ref().map_or("None", |cfg| {
-                if cfg.plugin_name.is_empty() {
-                    &cfg.plugin_id
-                } else {
-                    &cfg.plugin_name
+            let current = match (slot.as_ref(), role) {
+                (None, ClapPluginRole::Effect(_)) => "Add Insert Effect…",
+                (None, _) => "None",
+                (Some(cfg), _) => {
+                    if cfg.plugin_name.is_empty() {
+                        &cfg.plugin_id
+                    } else {
+                        &cfg.plugin_name
+                    }
                 }
-            });
+            };
             let mut replacement = None;
             egui::ComboBox::from_id_salt((track_id, role))
                 .selected_text(current)

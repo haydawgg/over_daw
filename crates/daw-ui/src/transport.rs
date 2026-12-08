@@ -70,7 +70,7 @@ fn readout_group<R>(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::
         .fill(palette::BG0)
         .stroke(egui::Stroke::new(1.0, palette::BORDER))
         .corner_radius(8.0)
-        .inner_margin(egui::Margin::symmetric(10, 3))
+        .inner_margin(egui::Margin::symmetric(8, 3))
         .show(ui, |ui| {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
@@ -568,7 +568,7 @@ impl TransportBar {
                             !recording,
                             Button::new("Loop")
                                 .with_icon(Icon::Loop)
-                                .large()
+                                .small()
                                 .toggled(loop_on, role::LOOP, OnStyle::Solid)
                                 .tooltip("Loop playback between the bars on the right"),
                         )
@@ -580,7 +580,6 @@ impl TransportBar {
                         }
                         out.discrete_edited = true;
                     }
-                    theme::caption(ui, "From");
                     let start_resp = ui
                         .add(
                             egui::DragValue::new(&mut start_beat)
@@ -590,7 +589,6 @@ impl TransportBar {
                                 .custom_parser(|text| parse_loop_start(text, beats_per_bar)),
                         )
                         .on_hover_text("Loop start: bar or bar.beat (2 or 2.3)");
-                    theme::caption(ui, "To");
                     let end_resp = ui
                         .add(
                             egui::DragValue::new(&mut end_beat)
