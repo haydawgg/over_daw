@@ -26,6 +26,8 @@ pub struct TransportRecordUi<'a> {
     pub armed_track_name: Option<String>,
     /// Display name of the active audio input ("System default" when unset).
     pub audio_input_name: Option<String>,
+    /// Active input channel label, e.g. `Input 2 (Mono)`.
+    pub audio_channel_label: Option<String>,
 }
 
 /// Master output shown at the right end of the transport row, visible in every view.
@@ -375,8 +377,12 @@ impl TransportBar {
                             .audio_input_name
                             .as_deref()
                             .unwrap_or("System default");
+                        let channel_label = record
+                            .audio_channel_label
+                            .as_deref()
+                            .unwrap_or("Stereo 1–2");
                         ui.weak(format!(
-                            "Records the audio input ({input_name}) onto {armed}."
+                            "Records the audio input ({input_name} · {channel_label}) onto {armed}."
                         ));
                         ui.horizontal(|ui| {
                             let (icon_rect, _) = ui
@@ -1164,6 +1170,7 @@ mod tests {
                             count_in_flash: 1.0,
                             armed_track_name: None,
                             audio_input_name: None,
+                            audio_channel_label: None,
                         },
                         TransportMasterUi {
                             volume: &mut master_volume,

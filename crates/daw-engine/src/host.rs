@@ -20,11 +20,13 @@ pub struct AudioHostInfo {
     pub is_default: bool,
 }
 
-/// Summary of an available system audio output device.
+/// Summary of an available system audio device (input or output).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutputDeviceInfo {
     pub name: String,
     pub is_default: bool,
+    /// Channel count of the device's default stream config (0 when unknown).
+    pub channels: u16,
 }
 
 /// Errors that can occur while enumerating or opening an audio output stream.
@@ -105,7 +107,15 @@ pub fn list_output_devices(
         if let Ok(desc) = device.description() {
             let name = desc.name().to_owned();
             let is_default = default_name.as_deref() == Some(name.as_str());
-            out.push(OutputDeviceInfo { name, is_default });
+            let channels = device
+                .default_output_config()
+                .map(|config| config.channels())
+                .unwrap_or(0);
+            out.push(OutputDeviceInfo {
+                name,
+                is_default,
+                channels,
+            });
         }
     }
     Ok(out)
@@ -127,7 +137,15 @@ pub fn list_input_devices(
         if let Ok(desc) = device.description() {
             let name = desc.name().to_owned();
             let is_default = default_name.as_deref() == Some(name.as_str());
-            out.push(OutputDeviceInfo { name, is_default });
+            let channels = device
+                .default_input_config()
+                .map(|config| config.channels())
+                .unwrap_or(0);
+            out.push(OutputDeviceInfo {
+                name,
+                is_default,
+                channels,
+            });
         }
     }
     Ok(out)

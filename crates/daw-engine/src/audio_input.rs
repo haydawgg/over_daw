@@ -15,6 +15,52 @@ use crate::host::{AudioHostError, resolve_host};
 /// Seconds of stereo audio the ring buffer holds between UI drains.
 const BUFFER_SECONDS: usize = 4;
 
+/// Which of the input device's channels feed the stereo take.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum InputChannelMap {
+    /// A stereo pair starting at the given 0-based channel (duplicating the
+    /// left channel when the pair's right side is out of range).
+    StereoPair(u16),
+    /// One 0-based channel, duplicated equally to L and R.
+    Mono(u16),
+}
+
+impl Default for InputChannelMap {
+    fn default() -> Self {
+        Self::StereoPair(0)
+    }
+}
+
+impl InputChannelMap {
+    /// Atomic encoding for live switching from the UI thread: the top bit
+    /// marks a stereo pair, the low bits carry the channel index.
+    fn encode(self) -> u32 {
+        match self {
+            Self::Mono(channel) => u32::from(channel),
+            Self::StereoPair(channel) => u32::from(channel) | 0x8000_0000,
+        }
+    }
+
+    fn decode(value: u32) -> Self {
+        if value & 0x8000_0000 != 0 {
+            Self::StereoPair((value & 0x7fff_ffff) as u16)
+        } else {
+            Self::Mono(value as u16)
+        }
+    }
+
+    /// Human label for pickers, e.g. `Input 2 (Mono)` or `Inputs 1–2 (Stereo)`.
+    #[must_use]
+    pub fn label(self) -> String {
+        match self {
+            Self::Mono(channel) => format!("Input {} (Mono)", channel + 1),
+            Self::StereoPair(channel) => {
+                format!("Inputs {}–{} (Stereo)", channel + 1, channel + 2)
+            }
+        }
+    }
+}
+
 /// A running input stream. Dropping it stops capture.
 pub struct AudioInput {
     _stream: cpal::Stream,
@@ -29,6 +75,8 @@ pub struct AudioInput {
     errors: Arc<AtomicU64>,
     /// The low-latency copy of the input for monitoring, until handed to the engine.
     monitor_feed: Option<MonitorFeed>,
+    /// Live channel map, shared with the capture callback.
+    channel_map: Arc<AtomicU32>,
 }
 
 impl AudioInput {
@@ -36,6 +84,7 @@ impl AudioInput {
     pub fn start(
         host_id: Option<HostId>,
         device_name: Option<&str>,
+        channel_map: InputChannelMap,
     ) -> Result<Self, AudioHostError> {
         let host = resolve_host(host_id)?;
         let device = match device_name {
@@ -64,6 +113,7 @@ impl AudioInput {
         let dropped = Arc::new(AtomicU64::new(0));
         let peak = Arc::new(AtomicU32::new(0));
         let errors = Arc::new(AtomicU64::new(0));
+        let channel_map = Arc::new(AtomicU32::new(channel_map.encode()));
         let (monitor_producer, monitor_consumer) = RingBuffer::new(MONITOR_CAPACITY_FRAMES * 2);
         let shared = Capture {
             producer,
@@ -71,6 +121,7 @@ impl AudioInput {
             channels: usize::from(channels.max(1)),
             dropped: Arc::clone(&dropped),
             peak: Arc::clone(&peak),
+            channel_map: Arc::clone(&channel_map),
         };
         let stream = match sample_format {
             SampleFormat::F32 => build::<f32>(&device, config, shared, Arc::clone(&errors))?,
@@ -96,7 +147,20 @@ impl AudioInput {
             peak,
             errors,
             monitor_feed: Some(MonitorFeed::new(monitor_consumer, sample_rate)),
+            channel_map,
         })
+    }
+
+    /// Switches which device channels feed the stereo take, live and without
+    /// reopening the stream.
+    pub fn set_channel_map(&self, map: InputChannelMap) {
+        self.channel_map.store(map.encode(), Ordering::Relaxed);
+    }
+
+    /// The channel map currently feeding the take.
+    #[must_use]
+    pub fn channel_map(&self) -> InputChannelMap {
+        InputChannelMap::decode(self.channel_map.load(Ordering::Relaxed))
     }
 
     /// The input's monitoring feed, for [`crate::clap_host::ClapTrackCommand::SetMonitor`]
@@ -150,22 +214,38 @@ struct Capture {
     channels: usize,
     dropped: Arc<AtomicU64>,
     peak: Arc<AtomicU32>,
+    channel_map: Arc<AtomicU32>,
 }
 
 impl Capture {
-    /// Folds the device's channels to stereo (mono doubles; extra channels are ignored).
+    /// Folds the selected device channels to stereo: a mono pick duplicates
+    /// one channel to L+R; a stereo pair reads its two channels (duplicating
+    /// the left when the pair's right side is out of range).
     fn push<T>(&mut self, data: &[T])
     where
         T: SizedSample,
         f32: FromSample<T>,
     {
+        let map = InputChannelMap::decode(self.channel_map.load(Ordering::Relaxed));
+        let sample_at = |frame: &[T], index: usize| {
+            sanitize(<f32 as FromSample<T>>::from_sample_(frame[index]))
+        };
         let mut peak = 0.0_f32;
         for frame in data.chunks_exact(self.channels) {
-            let left = <f32 as FromSample<T>>::from_sample_(frame[0]);
-            let right = frame
-                .get(1)
-                .map_or(left, |&s| <f32 as FromSample<T>>::from_sample_(s));
-            let (left, right) = (sanitize(left), sanitize(right));
+            let (left, right) = match map {
+                InputChannelMap::Mono(channel) => {
+                    let sample = sample_at(frame, (channel as usize).min(self.channels - 1));
+                    (sample, sample)
+                }
+                InputChannelMap::StereoPair(channel) => {
+                    let left_index = (channel as usize).min(self.channels - 1);
+                    let left = sample_at(frame, left_index);
+                    let right = frame
+                        .get(channel as usize + 1)
+                        .map_or(left, |&s| sanitize(<f32 as FromSample<T>>::from_sample_(s)));
+                    (left, right)
+                }
+            };
             peak = peak.max(left.abs()).max(right.abs());
             if self.monitor.slots() >= 2 {
                 let _ = self.monitor.push(left);
@@ -482,6 +562,51 @@ mod tests {
     }
 
     #[test]
+    fn capture_folds_selected_channels_to_stereo() {
+        fn capture_with(map: InputChannelMap) -> (Capture, Consumer<f32>) {
+            let (producer, consumer) = RingBuffer::new(16);
+            let (monitor, _sink) = RingBuffer::new(16);
+            (
+                Capture {
+                    producer,
+                    monitor,
+                    channels: 4,
+                    dropped: Arc::new(AtomicU64::new(0)),
+                    peak: Arc::new(AtomicU32::new(0)),
+                    channel_map: Arc::new(AtomicU32::new(map.encode())),
+                },
+                consumer,
+            )
+        }
+        let frame = [0.5_f32, 0.0, -0.25, 0.75];
+        let drain = |consumer: &mut Consumer<f32>| {
+            let mut out = Vec::new();
+            while let Ok(sample) = consumer.pop() {
+                out.push(sample);
+            }
+            out
+        };
+        for (map, expected) in [
+            (InputChannelMap::Mono(0), vec![0.5, 0.5]),
+            (InputChannelMap::Mono(2), vec![-0.25, -0.25]),
+            (InputChannelMap::StereoPair(0), vec![0.5, 0.0]),
+            (InputChannelMap::StereoPair(2), vec![-0.25, 0.75]),
+            // Out-of-range indices clamp instead of panicking.
+            (InputChannelMap::Mono(9), vec![0.75, 0.75]),
+            (InputChannelMap::StereoPair(9), vec![0.75, 0.75]),
+        ] {
+            let (mut capture, mut consumer) = capture_with(map);
+            capture.push::<f32>(&frame);
+            assert_eq!(drain(&mut consumer), expected, "{map:?}");
+        }
+        assert_eq!(InputChannelMap::Mono(1).label(), "Input 2 (Mono)");
+        assert_eq!(
+            InputChannelMap::StereoPair(2).label(),
+            "Inputs 3–4 (Stereo)"
+        );
+    }
+
+    #[test]
     fn monitor_resamples_a_slower_input_to_the_output_rate() {
         let (mut producer, consumer) = RingBuffer::new(MONITOR_CAPACITY_FRAMES * 2);
         // A 24 kHz ramp heard through a 48 kHz output: every input frame lasts two frames.
@@ -509,7 +634,8 @@ mod tests {
     #[test]
     #[ignore = "opens the default audio input device"]
     fn live_input_captures_frames() {
-        let mut input = AudioInput::start(None, None).expect("an input device");
+        let mut input =
+            AudioInput::start(None, None, InputChannelMap::default()).expect("an input device");
         std::thread::sleep(std::time::Duration::from_millis(500));
         let mut take = Vec::new();
         input.drain_into(&mut take);

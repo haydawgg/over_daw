@@ -575,6 +575,7 @@ impl DawApp {
             mixer_tab: self.bottom_tab == BottomTab::Mixer,
             record_audio: self.recording.record_audio,
             input_device: self.recording.input_device.clone(),
+            input_channels: self.recording.input_channel_map,
             record_offset_ms: self.recording.offset_ms,
         }
     }
@@ -1921,6 +1922,7 @@ impl eframe::App for DawApp {
                                 .or_else(|| self.recording.input_device.clone())
                                 .unwrap_or_else(|| "System default".to_owned()),
                         ),
+                        audio_channel_label: Some(self.recording.input_channel_map.label()),
                     },
                     transport::TransportMasterUi {
                         volume: &mut self.project.master_volume,

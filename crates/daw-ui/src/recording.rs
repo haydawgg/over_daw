@@ -65,6 +65,8 @@ pub(crate) struct RecordingState {
     pub(crate) count_in_bars: u8,
     pub(crate) record_audio: bool,
     pub(crate) input_device: Option<String>,
+    /// Which device channels feed the stereo take.
+    pub(crate) input_channel_map: daw_engine::InputChannelMap,
     pub(crate) offset_ms: f32,
     /// The one open audio input, shared by recording, monitoring, and the settings test;
     /// opened while any of them needs it (see `update_live_input`).
@@ -96,6 +98,7 @@ impl RecordingState {
             count_in_bars: settings.count_in_bars,
             record_audio: settings.record_audio,
             input_device: settings.input_device.clone(),
+            input_channel_map: settings.input_channels,
             offset_ms: settings.record_offset_ms,
             live_input: None,
             input_testing: false,
@@ -508,7 +511,11 @@ impl DawApp {
             .as_ref()
             .map(|host| host.host_id)
             .or(self.selected_host_id);
-        match daw_engine::AudioInput::start(host_id, self.recording.input_device.as_deref()) {
+        match daw_engine::AudioInput::start(
+            host_id,
+            self.recording.input_device.as_deref(),
+            self.recording.input_channel_map,
+        ) {
             Ok(mut input) => {
                 let output_rate = self.audio_host.as_ref().map(|host| host.sample_rate);
                 if let Some(mut feed) = input.take_monitor_feed()
