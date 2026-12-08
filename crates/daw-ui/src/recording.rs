@@ -47,6 +47,18 @@ struct AudioTake {
     dropped_at_start: u64,
 }
 
+/// A finished audio take that could not be saved yet. The record session is
+/// already gone (transport is unlocked); the take waits here until it is
+/// retried, saved to a chosen path, or discarded.
+pub(super) struct UnsavedTake {
+    track_id: u64,
+    start_tick: u64,
+    /// Interleaved stereo samples, already drained and offset-adjusted.
+    samples: Vec<f32>,
+    sample_rate: u32,
+    dropped: u64,
+}
+
 /// Audio input and recording state: the shared input stream, monitoring, the
 /// record settings, and the take in progress.
 pub(crate) struct RecordingState {
@@ -69,6 +81,8 @@ pub(crate) struct RecordingState {
     /// Input devices were listed once (the list is fetched lazily; it can be slow).
     pub(crate) inputs_listed: bool,
     pub(crate) session: Option<RecordSession>,
+    /// A finished take that failed to save; parked until retried or discarded.
+    pub(crate) unsaved_take: Option<UnsavedTake>,
 }
 
 impl RecordingState {
@@ -87,6 +101,7 @@ impl RecordingState {
             available_inputs: Vec::new(),
             inputs_listed: false,
             session: None,
+            unsaved_take: None,
         }
     }
 }
@@ -640,6 +655,54 @@ impl DawApp {
             self.set_status("Recording stopped (no audio captured)", false, ui_time);
             return false;
         }
+        if self
+            .commit_audio_take(
+                track_id,
+                start_tick,
+                &samples,
+                sample_rate,
+                dropped,
+                None,
+                ui_time,
+            )
+            .is_ok()
+        {
+            return true;
+        }
+        // The take failed to land: park it instead of dropping it on the
+        // floor. The session is already gone, so transport is unlocked; the
+        // banner offers Retry / Save Take As… / Discard.
+        self.recording.unsaved_take = Some(UnsavedTake {
+            track_id,
+            start_tick,
+            samples,
+            sample_rate,
+            dropped,
+        });
+        self.set_status(
+            "Recording couldn't be saved — Retry, Save Take As…, or Discard in the banner above",
+            true,
+            ui_time,
+        );
+        false
+    }
+
+    /// Writes `samples` to a WAV file and places them as an audio clip at
+    /// `start_tick`. With `forced_path` the picker already confirmed the
+    /// destination, so it is overwritten; otherwise a fresh take filename is
+    /// picked and existing takes are never clobbered.
+    #[allow(clippy::too_many_arguments)]
+    fn commit_audio_take(
+        &mut self,
+        track_id: u64,
+        start_tick: u64,
+        samples: &[f32],
+        sample_rate: u32,
+        dropped: u64,
+        forced_path: Option<&std::path::Path>,
+        ui_time: f64,
+    ) -> Result<(), ()> {
+        let frames = samples.len() / 2;
         let track_name = self
             .project
             .track(track_id)
@@ -658,31 +721,36 @@ impl DawApp {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         let dir = recordings_dir(self.current_project_path.as_deref());
-        // Never overwrite an earlier take (two takes can start in the same second).
-        let path = (0..)
-            .map(|n| {
-                let suffix = if n == 0 {
-                    String::new()
-                } else {
-                    format!("-{n}")
-                };
-                dir.join(format!("{} {stamp}{suffix}.wav", safe.trim()))
-            })
-            .find(|path| !path.exists() && self.audio_cache.get_cached(path).is_none())
-            .unwrap_or_else(|| dir.join(format!("{} {stamp}.wav", safe.trim())));
         // The path is only a unique-name guess; the atomic write enforces
         // no-clobber at commit time, so an earlier take can never be lost.
+        let (path, overwrite) = match forced_path {
+            Some(path) => (path.to_path_buf(), true),
+            None => {
+                let path = (0..)
+                    .map(|n| {
+                        let suffix = if n == 0 {
+                            String::new()
+                        } else {
+                            format!("-{n}")
+                        };
+                        dir.join(format!("{} {stamp}{suffix}.wav", safe.trim()))
+                    })
+                    .find(|path| !path.exists() && self.audio_cache.get_cached(path).is_none())
+                    .unwrap_or_else(|| dir.join(format!("{} {stamp}.wav", safe.trim())));
+                (path, false)
+            }
+        };
         if let Err(err) =
-            daw_engine::write_recording_wav_with_overwrite(&path, sample_rate, &samples, false)
+            daw_engine::write_recording_wav_with_overwrite(&path, sample_rate, samples, overwrite)
         {
             self.set_status(
                 format!("Could not save the recording to {}: {err}", path.display()),
                 true,
                 ui_time,
             );
-            return false;
+            return Err(());
         }
-        let decoded = daw_engine::recording_to_decoded(sample_rate, &samples);
+        let decoded = daw_engine::recording_to_decoded(sample_rate, samples);
         let tempo = self.project.tempo_map();
         let end_sample = tempo
             .tick_to_sample(start_tick, sample_rate)
@@ -698,7 +766,7 @@ impl DawApp {
             start_tick,
             length_ticks,
         ) else {
-            return false;
+            return Err(());
         };
         if let Some(clip) = self.project.audio_clip_mut(track_id, clip_id) {
             clip.duration_secs = Some(frames as f64 / f64::from(sample_rate));
@@ -721,7 +789,80 @@ impl DawApp {
                 ui_time,
             );
         }
-        true
+        Ok(())
+    }
+
+    /// Retries committing the parked failed take to a fresh take filename.
+    pub(super) fn retry_unsaved_take(&mut self, ui_time: f64) -> bool {
+        self.commit_unsaved_take(None, ui_time)
+    }
+
+    /// Commits the parked failed take to a picker-chosen path.
+    pub(super) fn commit_unsaved_take_to(&mut self, path: &std::path::Path, ui_time: f64) -> bool {
+        self.commit_unsaved_take(Some(path), ui_time)
+    }
+
+    fn commit_unsaved_take(&mut self, forced_path: Option<&std::path::Path>, ui_time: f64) -> bool {
+        let Some(take) = self.recording.unsaved_take.take() else {
+            return false;
+        };
+        let before = self.project.clone();
+        match self.commit_audio_take(
+            take.track_id,
+            take.start_tick,
+            &take.samples,
+            take.sample_rate,
+            take.dropped,
+            forced_path,
+            ui_time,
+        ) {
+            Ok(()) => {
+                self.history.record_snapshot(&before);
+                self.update_dirty_state();
+                true
+            }
+            Err(()) => {
+                self.recording.unsaved_take = Some(take);
+                self.set_status(
+                    "Still couldn't save the recording — Retry, Save Take As…, or Discard",
+                    true,
+                    ui_time,
+                );
+                false
+            }
+        }
+    }
+
+    /// Banner for a parked failed take: retry the save, pick a destination,
+    /// or discard the take. Shown at the top of the central panel.
+    pub(super) fn draw_unsaved_take_banner(&mut self, ui: &mut egui::Ui, ui_time: f64) {
+        if self.recording.unsaved_take.is_none() {
+            return;
+        }
+        egui::Frame::new()
+            .fill(crate::theme::role::DANGER_CONTAINER)
+            .corner_radius(8.0)
+            .inner_margin(egui::Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    use crate::theme::Button;
+                    ui.label(
+                        egui::RichText::new("A recording couldn't be saved.")
+                            .color(crate::theme::role::ON_DANGER_CONTAINER),
+                    );
+                    if ui.add(Button::primary("Retry").small()).clicked() {
+                        self.retry_unsaved_take(ui_time);
+                    }
+                    if ui.add(Button::new("Save Take As…").small()).clicked() {
+                        self.files.picker = Some(crate::project_files::FilePicker::SaveTakeAs);
+                    }
+                    if ui.add(Button::danger("Discard").small()).clicked() {
+                        self.recording.unsaved_take = None;
+                        self.set_status("Discarded the unsaved recording", false, ui_time);
+                    }
+                });
+            });
+        ui.add_space(4.0);
     }
 
     pub(super) fn poll_recording(&mut self, ctx: &egui::Context, ui_time: f64) {
@@ -959,6 +1100,49 @@ mod tests {
             recordings_dir(Some(std::path::Path::new("/music/Song.overdaw"))),
             std::path::PathBuf::from("/music/Song Recordings")
         );
+    }
+
+    #[test]
+    fn failed_take_is_parked_and_retry_commits_it() {
+        let mut app = DawApp::new();
+        let track_id = app.project.tracks[0].id;
+        let dir = std::env::temp_dir().join(format!("overdaw-parked-take-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Block the recordings directory: its parent is a regular file, so the
+        // take write fails and the finished take must be parked, not dropped.
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, b"x").unwrap();
+        app.current_project_path = Some(blocker.join("Song.overdaw.json"));
+        app.recording.session = Some(RecordSession {
+            track_id,
+            phase: RecordPhase::Recording {
+                start_tick: 0,
+                active_notes: HashMap::new(),
+                notes: Vec::new(),
+            },
+            audio: Some(AudioTake {
+                samples: vec![0.25; 48_000 * 2],
+                started: true,
+                sample_rate: 48_000,
+                dropped_at_start: 0,
+            }),
+        });
+
+        assert!(!app.finish_recording(0.0, true), "the save fails");
+        assert!(app.recording.session.is_none(), "transport is unlocked");
+        assert!(app.recording.unsaved_take.is_some(), "the take is parked");
+        assert!(app.project.track(track_id).unwrap().audio_clips.is_empty());
+
+        // Point the project at a writable folder and retry: the same parked
+        // samples land as a clip, with one undo step.
+        app.current_project_path = Some(dir.join("Song.overdaw.json"));
+        let undo_before = app.history.undo_len();
+        assert!(app.retry_unsaved_take(0.0));
+        assert!(app.recording.unsaved_take.is_none());
+        assert_eq!(app.project.track(track_id).unwrap().audio_clips.len(), 1);
+        assert_eq!(app.history.undo_len(), undo_before + 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

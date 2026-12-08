@@ -16,13 +16,17 @@ const AUDIO_EXTENSIONS: &[&str] = &["wav", "flac", "mp3", "ogg"];
 #[derive(Debug)]
 pub(crate) enum FilePicker {
     OpenProject,
-    SaveProject { before_action: bool },
+    SaveProject {
+        before_action: bool,
+    },
     ImportMidi,
     ExportMidi,
     ImportAudio,
     ImportMedia,
     RelinkAudio(PathBuf),
     ExportWav,
+    /// Save a parked failed take to a chosen WAV destination.
+    SaveTakeAs,
 }
 
 #[derive(Debug)]
@@ -106,6 +110,10 @@ struct RecoverySnapshot {
 pub(crate) struct Recovery {
     path: PathBuf,
     previous: Option<PathBuf>,
+    /// Project name and save time of the previous session's snapshot, read
+    /// once at discovery so the dialog never re-parses JSON per frame.
+    previous_name: Option<String>,
+    previous_saved_at: Option<std::time::SystemTime>,
     _session_lock: std::fs::File,
     previous_lock: Option<std::fs::File>,
     next_save: f64,
@@ -144,6 +152,31 @@ fn recovery_lock(snapshot: &Path) -> Option<std::fs::File> {
     Some(file)
 }
 
+/// Formats a snapshot time as `YYYY-MM-DD HH:MM` (UTC) without a date library.
+fn format_snapshot_time(at: std::time::SystemTime) -> String {
+    let secs = at
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs()) as i64;
+    let days = secs.div_euclid(86_400);
+    let tod = secs.rem_euclid(86_400);
+    // Civil-from-days conversion (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!(
+        "{year:04}-{m:02}-{d:02} {:02}:{:02}",
+        tod / 3_600,
+        (tod % 3_600) / 60
+    )
+}
+
 impl Recovery {
     pub fn discover() -> Option<Self> {
         let dir = crate::app_settings::data_dir()?.join("Recovery");
@@ -165,8 +198,19 @@ impl Recovery {
                 Some((modified, (path, lock)))
             })
             .max_by_key(|(modified, _)| *modified)
-            .map(|(_, pair)| pair);
-        let (previous, previous_lock) = previous.unzip();
+            .map(|(modified, (path, lock))| (modified, path, lock));
+        let (previous, previous_lock, previous_saved_at) = match previous {
+            Some((modified, path, lock)) => (Some(path), Some(lock), Some(modified)),
+            None => (None, None, None),
+        };
+        // Read the snapshot once, here at discovery, to learn which project it
+        // belongs to; the dialog only shows the cached name and timestamp.
+        let previous_name = previous.as_deref().and_then(|path| {
+            let bytes = std::fs::read(path).ok()?;
+            serde_json::from_slice::<RecoverySnapshot>(&bytes)
+                .ok()
+                .map(|snapshot| snapshot.project.name)
+        });
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .ok()?
@@ -178,6 +222,8 @@ impl Recovery {
             previous_lock,
             path,
             previous,
+            previous_name,
+            previous_saved_at,
             next_save: 0.0,
             writer: None,
         })
@@ -251,6 +297,7 @@ impl DawApp {
         self.is_dirty = dirty;
         self.audio_cache = AudioBufferCache::default();
         self.recording.session = None;
+        self.recording.unsaved_take = None;
         self.clap.editor_slot = None;
         self.files.show_missing_media = false;
         if !self.files.export.is_running() {
@@ -524,6 +571,11 @@ impl DawApp {
                 if ui.add(Button::danger("Don't Save")).clicked() {
                     choice = Some("Discard Changes");
                 }
+                if self.recording.unsaved_take.is_some()
+                    && ui.add(Button::new("Discard Take Only")).clicked()
+                {
+                    choice = Some("Discard Take Only");
+                }
                 if ui.add(Button::new("Cancel")).clicked() {
                     choice = Some("Cancel");
                 }
@@ -533,6 +585,18 @@ impl DawApp {
             Some("Save") => self.save_project_or_pick(true, ui_time),
             Some("Discard Changes") => {
                 if let Some(action) = self.files.pending_action.take() {
+                    self.apply_project_action(action, ui_time);
+                }
+            }
+            Some("Discard Take Only") => {
+                self.recording.unsaved_take = None;
+                self.set_status("Discarded the unsaved recording", false, ui_time);
+                // Keep the pending action: with unsaved project edits the modal
+                // redraws next frame with the normal Save prompt; without any,
+                // the action can proceed right away.
+                if !self.is_dirty
+                    && let Some(action) = self.files.pending_action.take()
+                {
                     self.apply_project_action(action, ui_time);
                 }
             }
@@ -562,6 +626,31 @@ impl DawApp {
                 )
                 .color(crate::theme::palette::TEXT_MUTED),
             );
+            if let Some(name) = self
+                .files
+                .recovery
+                .as_ref()
+                .and_then(|recovery| recovery.previous_name.as_deref())
+            {
+                ui.label(
+                    egui::RichText::new(format!("Project: {name}"))
+                        .color(crate::theme::palette::TEXT),
+                );
+            }
+            if let Some(saved_at) = self
+                .files
+                .recovery
+                .as_ref()
+                .and_then(|recovery| recovery.previous_saved_at)
+            {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Snapshot saved {}",
+                        format_snapshot_time(saved_at)
+                    ))
+                    .color(crate::theme::palette::TEXT_MUTED),
+                );
+            }
             ui.add_space(12.0);
             crate::theme::footer(ui, |ui| {
                 use crate::theme::Button;
@@ -652,6 +741,12 @@ impl DawApp {
                     &["wav"][..],
                     Some("OverDAW.wav"),
                 ),
+                SaveTakeAs => (
+                    "Save Recording",
+                    "WAV audio",
+                    &["wav"][..],
+                    Some("Take.wav"),
+                ),
             };
             let dialog = dialog.set_title(title).add_filter(filter, extensions);
             let future = async move {
@@ -685,7 +780,10 @@ impl DawApp {
         };
         let save_name = matches!(
             request,
-            FilePicker::SaveProject { .. } | FilePicker::ExportMidi | FilePicker::ExportWav
+            FilePicker::SaveProject { .. }
+                | FilePicker::ExportMidi
+                | FilePicker::ExportWav
+                | FilePicker::SaveTakeAs
         );
 
         let overwrite = path.exists();
@@ -750,6 +848,9 @@ impl DawApp {
                 self.files.export.destination = Some(path);
                 self.files.export.overwrite = overwrite;
                 self.files.export.state = ExportState::Idle;
+            }
+            SaveTakeAs => {
+                self.commit_unsaved_take_to(&path, ui_time);
             }
         }
     }
@@ -1183,6 +1284,16 @@ fn check_destination(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_times_format_as_utc_dates() {
+        let epoch = std::time::UNIX_EPOCH;
+        assert_eq!(format_snapshot_time(epoch), "1970-01-01 00:00");
+        assert_eq!(
+            format_snapshot_time(epoch + std::time::Duration::from_secs(1_700_000_000)),
+            "2023-11-14 22:13"
+        );
+    }
 
     #[test]
     fn export_dialog_enables_export_after_a_destination_is_chosen() {
