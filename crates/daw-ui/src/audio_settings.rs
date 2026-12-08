@@ -162,6 +162,54 @@ impl DawApp {
                     // Reopens on the new device next frame if anything still needs it.
                     self.close_live_input();
                 }
+                // Channels of the chosen device (system default when none picked).
+                let device_channels = self
+                    .recording
+                    .available_inputs
+                    .iter()
+                    .find(|device| {
+                        self.recording.input_device.as_deref() == Some(device.name.as_str())
+                    })
+                    .map(|device| device.channels)
+                    .unwrap_or(2)
+                    .max(1);
+                let mut picked_map = self.recording.input_channel_map;
+                ui.horizontal(|ui| {
+                    crate::theme::caption_fixed(ui, "Channels");
+                    ui.add_enabled_ui(!recording_audio, |ui| {
+                        crate::theme::Dropdown::new("Input channels", picked_map.label())
+                            .width(260.0)
+                            .show(ui, |ui| {
+                                for channel in (0..device_channels).step_by(2) {
+                                    if channel + 1 < device_channels {
+                                        ui.selectable_value(
+                                            &mut picked_map,
+                                            daw_engine::InputChannelMap::StereoPair(channel),
+                                            daw_engine::InputChannelMap::StereoPair(channel)
+                                                .label(),
+                                        );
+                                    }
+                                }
+                                for channel in 0..device_channels {
+                                    ui.selectable_value(
+                                        &mut picked_map,
+                                        daw_engine::InputChannelMap::Mono(channel),
+                                        daw_engine::InputChannelMap::Mono(channel).label(),
+                                    );
+                                }
+                            });
+                    })
+                    .response
+                    .on_disabled_hover_text("Stop recording to change the input channels");
+                });
+                if picked_map != self.recording.input_channel_map {
+                    self.recording.input_channel_map = picked_map;
+                    // Live-switchable: the capture callback reads the map atomically.
+                    if let Some(input) = &self.recording.live_input {
+                        input.set_channel_map(picked_map);
+                    }
+                    self.save_settings();
+                }
                 ui.horizontal(|ui| {
                     crate::theme::caption_fixed(ui, "Latency");
                     let tip = "Moves recorded audio earlier by this much to cancel the interface's round-trip delay. \

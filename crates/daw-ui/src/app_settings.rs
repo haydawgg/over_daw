@@ -43,6 +43,9 @@ pub(crate) struct AppSettings {
     pub record_audio: bool,
     /// Audio input device for recording (`None` = system default).
     pub input_device: Option<String>,
+    /// Which of the input device's channels feed the stereo take.
+    #[serde(default)]
+    pub input_channels: daw_engine::InputChannelMap,
     /// Shifts recorded audio earlier by this many milliseconds to cancel interface latency.
     pub record_offset_ms: f32,
 }
@@ -62,6 +65,7 @@ impl Default for AppSettings {
             mixer_tab: false,
             record_audio: false,
             input_device: None,
+            input_channels: daw_engine::InputChannelMap::default(),
             record_offset_ms: 0.0,
         }
     }
@@ -144,6 +148,7 @@ mod tests {
             keyboard_open: true,
             record_audio: true,
             input_device: Some("Mic".to_owned()),
+            input_channels: daw_engine::InputChannelMap::Mono(2),
             record_offset_ms: 12.0,
             mixer_tab: true,
         };
@@ -162,6 +167,12 @@ mod tests {
         assert_eq!(loaded.inspector_width, 240.0);
         assert!(loaded.inspector_open);
         assert!(!loaded.metronome_enabled);
+        // Settings saved by older builds have no channel map: default to the
+        // first stereo pair.
+        assert_eq!(
+            loaded.input_channels,
+            daw_engine::InputChannelMap::StereoPair(0)
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }
