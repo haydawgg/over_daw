@@ -113,8 +113,10 @@ pub enum GridDivision {
     Bar,
     Beat,
     Eighth,
+    EighthTriplet,
     #[default]
     Sixteenth,
+    SixteenthTriplet,
     ThirtySecond,
     Off,
 }
@@ -127,10 +129,18 @@ impl GridDivision {
             Self::Bar => sig.ticks_per_bar().max(1),
             Self::Beat => sig.ticks_per_beat().max(1),
             Self::Eighth => (u64::from(PPQ) / 2).max(1),
+            Self::EighthTriplet => (u64::from(PPQ) / 3).max(1),
             Self::Sixteenth => (u64::from(PPQ) / 4).max(1),
+            Self::SixteenthTriplet => (u64::from(PPQ) / 6).max(1),
             Self::ThirtySecond => (u64::from(PPQ) / 8).max(1),
             Self::Off => 1,
         }
+    }
+
+    /// Whether this is a triplet subdivision (swing does not apply to it).
+    #[must_use]
+    pub const fn is_triplet(self) -> bool {
+        matches!(self, Self::EighthTriplet | Self::SixteenthTriplet)
     }
 
     /// Compact label suitable for UI toolbars.
@@ -141,7 +151,9 @@ impl GridDivision {
             // One beat of the time signature: a quarter in 4/4, an eighth in 6/8.
             Self::Beat => "Beat",
             Self::Eighth => "1/8",
+            Self::EighthTriplet => "1/8T",
             Self::Sixteenth => "1/16",
+            Self::SixteenthTriplet => "1/16T",
             Self::ThirtySecond => "1/32",
             Self::Off => "Off",
         }
@@ -160,6 +172,43 @@ pub const fn snap_tick(tick: u64, step: u64) -> u64 {
     } else {
         rounded as u64
     }
+}
+
+/// Quantizes `tick` to `step` with `swing` in `0.0..=1.0`.
+/// Odd grid subdivisions shift later by `swing * (step / 3)` (0.0 = straight 50/50, 1.0 = triplet 2:1).
+#[must_use]
+pub fn snap_tick_with_swing(tick: u64, step: u64, swing: f32) -> u64 {
+    if step <= 1 || !swing.is_finite() || swing <= 0.0 {
+        return snap_tick(tick, step);
+    }
+    let swing = swing.min(1.0);
+    // u128 math keeps even the widest step / latest tick overflow-safe.
+    let step128 = u128::from(step);
+    let delay = ((step as f64 / 3.0) * f64::from(swing)).round() as u128;
+    let period = step128 * 2;
+    let tick128 = u128::from(tick);
+    let pair_start = (tick128 / period) * period;
+    // Candidates in ascending order; on a distance tie the later line wins
+    // (matching `snap_tick`'s round-half-up behaviour).
+    let mut candidates = [
+        pair_start.saturating_sub(period) + step128 + delay,
+        pair_start,
+        pair_start + step128 + delay,
+        pair_start + period,
+    ];
+    if pair_start == 0 {
+        candidates[0] = pair_start;
+    }
+    let mut best = candidates[0];
+    let mut best_dist = tick128.abs_diff(best);
+    for &candidate in &candidates[1..] {
+        let dist = tick128.abs_diff(candidate);
+        if dist <= best_dist {
+            best = candidate;
+            best_dist = dist;
+        }
+    }
+    best.min(u128::from(u64::MAX)) as u64
 }
 
 /// Floors `tick` down to the previous multiple of `step` (returns `tick` unchanged if `step <= 1`).
@@ -546,7 +595,9 @@ mod tests {
         assert_eq!(GridDivision::Bar.ticks(sig), 3_840);
         assert_eq!(GridDivision::Beat.ticks(sig), 960);
         assert_eq!(GridDivision::Eighth.ticks(sig), 480);
+        assert_eq!(GridDivision::EighthTriplet.ticks(sig), 320);
         assert_eq!(GridDivision::Sixteenth.ticks(sig), 240);
+        assert_eq!(GridDivision::SixteenthTriplet.ticks(sig), 160);
         assert_eq!(GridDivision::ThirtySecond.ticks(sig), 120);
         assert_eq!(GridDivision::Off.ticks(sig), 1);
 
@@ -564,5 +615,61 @@ mod tests {
         assert_eq!(snap_tick_floor(240, 240), 240);
         assert_eq!(snap_tick_floor(479, 240), 240);
         assert_eq!(snap_tick_floor(479, 0), 479);
+    }
+
+    #[test]
+    fn triplet_grids_divide_the_beat_by_three_without_swing() {
+        let sig = TimeSignature::FOUR_FOUR;
+        assert_eq!(GridDivision::EighthTriplet.ticks(sig), 320);
+        assert_eq!(GridDivision::SixteenthTriplet.ticks(sig), 160);
+        assert_eq!(GridDivision::EighthTriplet.label(), "1/8T");
+        assert_eq!(GridDivision::SixteenthTriplet.label(), "1/16T");
+        assert!(GridDivision::EighthTriplet.is_triplet());
+        assert!(GridDivision::SixteenthTriplet.is_triplet());
+        assert!(!GridDivision::Eighth.is_triplet());
+        assert!(!GridDivision::Off.is_triplet());
+        // Three triplet steps fit exactly in one beat.
+        assert_eq!(
+            3 * GridDivision::EighthTriplet.ticks(sig),
+            sig.ticks_per_beat()
+        );
+        assert_eq!(
+            6 * GridDivision::SixteenthTriplet.ticks(sig),
+            sig.ticks_per_beat()
+        );
+    }
+
+    #[test]
+    fn swing_snap_matches_straight_snap_at_zero_and_triplets_at_full() {
+        for tick in (0_u64..2_000).step_by(37) {
+            assert_eq!(snap_tick_with_swing(tick, 240, 0.0), snap_tick(tick, 240));
+            assert_eq!(snap_tick_with_swing(tick, 240, -1.0), snap_tick(tick, 240));
+            assert_eq!(snap_tick_with_swing(tick, 1, 1.0), tick);
+        }
+        // Step 240 (1/16), swing 1.0: odd slots land on the triplet position.
+        assert_eq!(snap_tick_with_swing(0, 240, 1.0), 0);
+        assert_eq!(snap_tick_with_swing(240, 240, 1.0), 320);
+        assert_eq!(snap_tick_with_swing(480, 240, 1.0), 480);
+        assert_eq!(snap_tick_with_swing(720, 240, 1.0), 800);
+        assert_eq!(snap_tick_with_swing(960, 240, 1.0), 960);
+        // Half swing delays odd slots by half of step/3 = 40 ticks.
+        assert_eq!(snap_tick_with_swing(240, 240, 0.5), 280);
+        // Swing above 1.0 clamps to full swing.
+        assert_eq!(snap_tick_with_swing(240, 240, 9.0), 320);
+    }
+
+    #[test]
+    fn swing_snap_is_monotonic_and_overflow_safe() {
+        let mut previous = 0;
+        for tick in 0_u64..5_000 {
+            let snapped = snap_tick_with_swing(tick, 240, 0.75);
+            assert!(snapped >= previous, "not monotonic at {tick}");
+            previous = snapped;
+        }
+        // Near the top of the tick range (and with a huge step) nothing wraps.
+        let _ = snap_tick_with_swing(u64::MAX, 240, 1.0);
+        let _ = snap_tick_with_swing(u64::MAX - 10, 240, 0.5);
+        let _ = snap_tick_with_swing(u64::MAX, u64::MAX, 1.0);
+        let _ = snap_tick_with_swing(123, u64::MAX, 0.5);
     }
 }

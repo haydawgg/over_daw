@@ -7,7 +7,8 @@
 use std::time::Duration;
 
 use daw_core::{
-    GridDivision, MidiNote, Project, snap_tick, snap_tick_floor, tick_to_musical_position,
+    GridDivision, MidiNote, Project, snap_tick, snap_tick_floor, snap_tick_with_swing,
+    tick_to_musical_position,
 };
 use eframe::egui;
 
@@ -160,6 +161,8 @@ fn scale_degree(pitch: u8, root: u8, kind: ScaleKind) -> Option<bool> {
 /// Interactive Piano Roll editor state.
 pub struct PianoRollView {
     pub snap: GridDivision,
+    /// Quantize swing (`0.0` straight .. `1.0` triplet 2:1) for 1/8 and 1/16 grids.
+    pub swing: f32,
     pub pixels_per_beat: f32,
     pub row_height: f32,
     last_duration_ticks: u64,
@@ -194,6 +197,7 @@ impl Default for PianoRollView {
     fn default() -> Self {
         Self {
             snap: GridDivision::Sixteenth,
+            swing: 0.0,
             pixels_per_beat: 88.0,
             row_height: 15.0,
             last_duration_ticks: 240,
@@ -403,13 +407,15 @@ impl PianoRollView {
             ui.add_space(10.0);
             theme::Dropdown::new("piano_roll_snap", self.snap.label())
                 .small()
-                .width(62.0)
+                .width(72.0)
                 .tooltip("Snap notes to the grid")
                 .show(ui, |ui| {
                     for div in [
                         GridDivision::Beat,
                         GridDivision::Eighth,
+                        GridDivision::EighthTriplet,
                         GridDivision::Sixteenth,
+                        GridDivision::SixteenthTriplet,
                         GridDivision::ThirtySecond,
                         GridDivision::Off,
                     ] {
@@ -1220,6 +1226,27 @@ impl PianoRollView {
             }
         }
         ui.separator();
+        // Swing amount for Quantize on straight 1/8 and 1/16 grids.
+        if !self.swing.is_finite() {
+            self.swing = 0.0;
+        }
+        self.swing = self.swing.clamp(0.0, 1.0);
+        ui.horizontal(|ui| {
+            theme::caption_fixed(ui, "Swing");
+            let percent = (self.swing * 100.0).round();
+            let resp = ui
+                .add(
+                    theme::Slider::new(&mut self.swing, 0.0..=1.0)
+                        .width(120.0)
+                        .label("Swing")
+                        .reset(0.0),
+                )
+                .on_hover_text("Swing applied by Quantize (Q) on 1/8 and 1/16 grids");
+            if resp.changed() {
+                *editor_focus = EditorFocus::PianoRoll;
+            }
+            ui.weak(format!("{percent:.0}%"));
+        });
         let ctx = ui.ctx().clone();
         let shortcut = |key| clipboard::shortcut_text(&ctx, key);
         let pasteable =
@@ -1337,11 +1364,17 @@ impl PianoRollView {
             NoteAction::Delete => self.delete_selected(project, track_id, clip_id, out),
             NoteAction::Quantize => {
                 // With snap off, quantize to 1/16 so the command still does something useful.
-                let step = if snap_step > 1 {
+                let effective_step = if snap_step > 1 {
                     snap_step
                 } else {
                     GridDivision::Sixteenth.ticks(project.transport.time_signature)
                 };
+                // Swing only applies to straight 1/8 and 1/16 grids (with snap
+                // off, quantize falls back to 1/16, so swing applies there too);
+                // triplet, bar, and beat grids snap straight.
+                let use_swing = snap_step <= 1
+                    || matches!(self.snap, GridDivision::Eighth | GridDivision::Sixteenth);
+                let step = effective_step;
                 let Some(clip) = project.clip(track_id, clip_id) else {
                     return;
                 };
@@ -1356,7 +1389,12 @@ impl PianoRollView {
                     .collect();
                 let mut moved = 0;
                 for (id, start, pitch) in &targets {
-                    let snapped = snap_tick(*start, step).min(length.saturating_sub(1));
+                    let raw_snapped = if use_swing {
+                        snap_tick_with_swing(*start, step, self.swing)
+                    } else {
+                        snap_tick(*start, step)
+                    };
+                    let snapped = raw_snapped.min(length.saturating_sub(1));
                     if project.move_note(track_id, clip_id, *id, snapped, *pitch) {
                         moved += 1;
                     }
@@ -3480,6 +3518,56 @@ mod tests {
         let dur = |id| notes.iter().find(|n| n.id == id).unwrap().duration_ticks;
         assert_eq!(dur(a), 720);
         assert_eq!(dur(b), 960);
+    }
+
+    #[test]
+    fn quantize_applies_swing_on_sixteenth_grids_only() {
+        let mut editor = Editor::new();
+        let (track, clip) = (editor.track, editor.clip);
+        editor.view.snap = GridDivision::Sixteenth;
+        editor.view.swing = 1.0;
+        editor
+            .project
+            .add_note(track, clip, 60, 100, 240, 120)
+            .unwrap();
+        editor
+            .project
+            .add_note(track, clip, 64, 100, 720, 120)
+            .unwrap();
+        editor.frame(vec![]);
+        let (out, _) = editor.frame(vec![egui::Event::Key {
+            key: egui::Key::Q,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert!(out.sequence_dirty && out.discrete_edited);
+        let starts: Vec<_> = editor.project.tracks[0].clips[0]
+            .notes
+            .iter()
+            .map(|n| n.start_tick)
+            .collect();
+        // Full swing pushes odd 1/16 slots to the triplet position (+80).
+        assert_eq!(starts, vec![320, 800]);
+
+        // Triplet grids ignore swing: 1/8T step is 320 ticks, notes already
+        // on that grid stay put.
+        editor.view.snap = GridDivision::EighthTriplet;
+        let (out, _) = editor.frame(vec![egui::Event::Key {
+            key: egui::Key::Q,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert!(!out.sequence_dirty, "triplet quantize is a no-op here");
+        let starts: Vec<_> = editor.project.tracks[0].clips[0]
+            .notes
+            .iter()
+            .map(|n| n.start_tick)
+            .collect();
+        assert_eq!(starts, vec![320, 800]);
     }
 
     #[test]
