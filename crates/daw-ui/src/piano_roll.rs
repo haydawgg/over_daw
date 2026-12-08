@@ -355,7 +355,7 @@ impl PianoRollView {
         let Some(track_name) = project.track(track_id).map(|t| t.name.clone()) else {
             return out;
         };
-        let Some((clip_name, clip_start_tick, clip_length_ticks, has_notes)) =
+        let Some((clip_name, clip_start_tick, clip_length_ticks, _has_notes)) =
             project.clip(track_id, clip_id).map(|c| {
                 (
                     c.name.clone(),
@@ -510,127 +510,10 @@ impl PianoRollView {
             }
             ui.add_space(6.0);
             theme::menu_button(ui, Button::new("Notes").small(), |ui| {
-                ui.set_min_width(240.0);
-                let has_selection = !self.selected_notes.is_empty();
-                if has_selection {
-                    ui.weak(format!(
-                        "Selection ({} selected)",
-                        self.selected_notes.len()
-                    ));
-                    for (label, semitones) in [
-                        ("Transpose Selected Down 1 Semitone", -1),
-                        ("Transpose Selected Up 1 Semitone", 1),
-                    ] {
-                        if ui.button(label).clicked() {
-                            *editor_focus = EditorFocus::PianoRoll;
-                            out.sequence_dirty |= project.transpose_notes(
-                                track_id,
-                                clip_id,
-                                &self.selected_notes,
-                                semitones,
-                            );
-                            out.discrete_edited |= out.sequence_dirty;
-                            ui.close();
-                        }
-                    }
-                    ui.separator();
-                    ui.weak("Whole Clip");
-                }
-                for (label, semitones) in [
-                    (
-                        if has_selection {
-                            "Transpose Whole Clip Down 1 Semitone"
-                        } else {
-                            "Transpose Clip Down 1 Semitone"
-                        },
-                        -1,
-                    ),
-                    (
-                        if has_selection {
-                            "Transpose Whole Clip Up 1 Semitone"
-                        } else {
-                            "Transpose Clip Up 1 Semitone"
-                        },
-                        1,
-                    ),
-                ] {
-                    if ui.button(label).clicked() {
-                        *editor_focus = EditorFocus::PianoRoll;
-                        out.sequence_dirty |= project.transpose_clip(track_id, clip_id, semitones);
-                        out.discrete_edited |= out.sequence_dirty;
-                        ui.close();
-                    }
-                }
-                ui.separator();
-                let ctx = ui.ctx().clone();
-                let shortcut = |key| clipboard::shortcut_text(&ctx, key);
-                let pasteable = clipboard::in_app(&ctx)
-                    .filter(|item| matches!(item, ClipboardItem::Notes(_)));
-                let entries = [
-                    ("Select All", shortcut(egui::Key::A), has_notes),
-                    ("Copy", shortcut(egui::Key::C), has_selection),
-                    ("Cut", shortcut(egui::Key::X), has_selection),
-                    ("Paste", shortcut(egui::Key::V), pasteable.is_some()),
-                    ("Duplicate", shortcut(egui::Key::D), has_selection),
-                    (
-                        if has_selection { "Quantize Selected" } else { "Quantize Clip" },
-                        "Q".to_owned(),
-                        has_notes,
-                    ),
-                    (
-                        if has_selection { "Legato Selected" } else { "Legato Clip" },
-                        String::new(),
-                        has_notes,
-                    ),
-                    (
-                        if has_selection { "Humanize Selected" } else { "Humanize Clip" },
-                        String::new(),
-                        has_notes,
-                    ),
-                    ("Delete Selected", "Del".to_owned(), has_selection),
-                ];
-                for (label, keys, enabled) in entries {
-                    if ui
-                        .add_enabled(enabled, egui::Button::new(label).shortcut_text(keys))
-                        .clicked()
-                    {
-                        *editor_focus = EditorFocus::PianoRoll;
-                        let action = match label {
-                            "Select All" => NoteAction::SelectAll,
-                            "Copy" => NoteAction::Copy,
-                            "Cut" => NoteAction::Cut,
-                            "Duplicate" => NoteAction::Duplicate,
-                            "Quantize Selected" | "Quantize Clip" => NoteAction::Quantize,
-                            "Legato Selected" | "Legato Clip" => NoteAction::Legato,
-                            "Humanize Selected" | "Humanize Clip" => NoteAction::Humanize,
-                            "Delete Selected" => NoteAction::Delete,
-                            _ => match pasteable.clone() {
-                                Some(item) => NoteAction::Paste(item),
-                                None => continue,
-                            },
-                        };
-                        let paste_at = paste_anchor(
-                            playhead_tick,
-                            clip_start_tick,
-                            clip_length_ticks,
-                            snap_step,
-                        );
-                        self.apply_note_action(
-                            &ctx, project, track_id, clip_id, action, paste_at, snap_step, &mut out,
-                        );
-                        ui.close();
-                    }
-                }
-                if ui
-                    .add_enabled(has_notes, egui::Button::new("Clear Clip"))
-                    .clicked()
-                {
-                    *editor_focus = EditorFocus::PianoRoll;
-                    out.sequence_dirty |= project.clear_clip(track_id, clip_id);
-                    out.discrete_edited |= out.sequence_dirty;
-                    self.selected_notes.clear();
-                    ui.close();
-                }
+                self.draw_notes_menu(
+                    ui, project, track_id, clip_id, editor_focus, playhead_tick, snap_step,
+                    &mut out,
+                );
             });
         });
 
@@ -754,6 +637,7 @@ impl PianoRollView {
                         &grid_resp,
                         px_per_tick,
                         snap_step,
+                        playhead_tick,
                         ui_time,
                         &mut out,
                     );
@@ -890,6 +774,7 @@ impl PianoRollView {
             let modifiers = ui.input(|i| i.modifiers);
             if !self.selected_notes.is_empty()
                 && (modifiers.is_none() || modifiers == egui::Modifiers::SHIFT)
+                && !theme::slider_has_focus(ui.ctx())
                 && let Some(key) = [
                     egui::Key::ArrowUp,
                     egui::Key::ArrowDown,
@@ -1272,6 +1157,149 @@ impl PianoRollView {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn draw_notes_menu(
+        &mut self,
+        ui: &mut egui::Ui,
+        project: &mut Project,
+        track_id: u64,
+        clip_id: u64,
+        editor_focus: &mut EditorFocus,
+        playhead_tick: u64,
+        snap_step: u64,
+        out: &mut PianoRollOutput,
+    ) {
+        let (clip_start_tick, clip_length_ticks, has_notes) =
+            project.clip(track_id, clip_id).map_or((0, 0, false), |c| {
+                (c.start_tick, c.length_ticks, !c.notes.is_empty())
+            });
+        ui.set_min_width(240.0);
+        let has_selection = !self.selected_notes.is_empty();
+        if has_selection {
+            ui.weak(format!(
+                "Selection ({} selected)",
+                self.selected_notes.len()
+            ));
+            for (label, semitones) in [
+                ("Transpose Selected Down 1 Semitone", -1),
+                ("Transpose Selected Up 1 Semitone", 1),
+            ] {
+                if ui.button(label).clicked() {
+                    *editor_focus = EditorFocus::PianoRoll;
+                    out.sequence_dirty |=
+                        project.transpose_notes(track_id, clip_id, &self.selected_notes, semitones);
+                    out.discrete_edited |= out.sequence_dirty;
+                    ui.close();
+                }
+            }
+            ui.separator();
+            ui.weak("Whole Clip");
+        }
+        for (label, semitones) in [
+            (
+                if has_selection {
+                    "Transpose Whole Clip Down 1 Semitone"
+                } else {
+                    "Transpose Clip Down 1 Semitone"
+                },
+                -1,
+            ),
+            (
+                if has_selection {
+                    "Transpose Whole Clip Up 1 Semitone"
+                } else {
+                    "Transpose Clip Up 1 Semitone"
+                },
+                1,
+            ),
+        ] {
+            if ui.button(label).clicked() {
+                *editor_focus = EditorFocus::PianoRoll;
+                out.sequence_dirty |= project.transpose_clip(track_id, clip_id, semitones);
+                out.discrete_edited |= out.sequence_dirty;
+                ui.close();
+            }
+        }
+        ui.separator();
+        let ctx = ui.ctx().clone();
+        let shortcut = |key| clipboard::shortcut_text(&ctx, key);
+        let pasteable =
+            clipboard::in_app(&ctx).filter(|item| matches!(item, ClipboardItem::Notes(_)));
+        let entries = [
+            ("Select All", shortcut(egui::Key::A), has_notes),
+            ("Copy", shortcut(egui::Key::C), has_selection),
+            ("Cut", shortcut(egui::Key::X), has_selection),
+            ("Paste", shortcut(egui::Key::V), pasteable.is_some()),
+            ("Duplicate", shortcut(egui::Key::D), has_selection),
+            (
+                if has_selection {
+                    "Quantize Selected"
+                } else {
+                    "Quantize Clip"
+                },
+                "Q".to_owned(),
+                has_notes,
+            ),
+            (
+                if has_selection {
+                    "Legato Selected"
+                } else {
+                    "Legato Clip"
+                },
+                String::new(),
+                has_notes,
+            ),
+            (
+                if has_selection {
+                    "Humanize Selected"
+                } else {
+                    "Humanize Clip"
+                },
+                String::new(),
+                has_notes,
+            ),
+            ("Delete Selected", "Del".to_owned(), has_selection),
+        ];
+        for (label, keys, enabled) in entries {
+            if ui
+                .add_enabled(enabled, egui::Button::new(label).shortcut_text(keys))
+                .clicked()
+            {
+                *editor_focus = EditorFocus::PianoRoll;
+                let action = match label {
+                    "Select All" => NoteAction::SelectAll,
+                    "Copy" => NoteAction::Copy,
+                    "Cut" => NoteAction::Cut,
+                    "Duplicate" => NoteAction::Duplicate,
+                    "Quantize Selected" | "Quantize Clip" => NoteAction::Quantize,
+                    "Legato Selected" | "Legato Clip" => NoteAction::Legato,
+                    "Humanize Selected" | "Humanize Clip" => NoteAction::Humanize,
+                    "Delete Selected" => NoteAction::Delete,
+                    _ => match pasteable.clone() {
+                        Some(item) => NoteAction::Paste(item),
+                        None => continue,
+                    },
+                };
+                let paste_at =
+                    paste_anchor(playhead_tick, clip_start_tick, clip_length_ticks, snap_step);
+                self.apply_note_action(
+                    &ctx, project, track_id, clip_id, action, paste_at, snap_step, out,
+                );
+                ui.close();
+            }
+        }
+        if ui
+            .add_enabled(has_notes, egui::Button::new("Clear Clip"))
+            .clicked()
+        {
+            *editor_focus = EditorFocus::PianoRoll;
+            out.sequence_dirty |= project.clear_clip(track_id, clip_id);
+            out.discrete_edited |= out.sequence_dirty;
+            self.selected_notes.clear();
+            ui.close();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn apply_note_action(
         &mut self,
         ctx: &egui::Context,
@@ -1490,6 +1518,7 @@ impl PianoRollView {
         grid_resp: &egui::Response,
         px_per_tick: f32,
         snap_step: u64,
+        playhead_tick: u64,
         ui_time: f64,
         out: &mut PianoRollOutput,
     ) {
@@ -1560,19 +1589,16 @@ impl PianoRollView {
             }
         }
         grid_resp.context_menu(|ui| {
-            if ui
-                .add_enabled(
-                    !self.selected_notes.is_empty(),
-                    egui::Button::new("Delete Selected Notes"),
-                )
-                .clicked()
-            {
-                out.sequence_dirty |=
-                    project.delete_notes(track_id, clip_id, &self.selected_notes) > 0;
-                self.selected_notes.clear();
-                out.discrete_edited = true;
-                ui.close();
-            }
+            self.draw_notes_menu(
+                ui,
+                project,
+                track_id,
+                clip_id,
+                editor_focus,
+                playhead_tick,
+                snap_step,
+                out,
+            );
         });
 
         // Erase tool: every note the pointer touches while the button is held is deleted.
@@ -1760,9 +1786,10 @@ impl PianoRollView {
             } else if shift {
                 // Shift-click on empty grid deselects without drawing.
                 self.selected_notes.clear();
-            } else {
-                // A plain click on empty grid always draws (one click per note); the new
-                // note replaces the selection. Drag on empty grid to box-select instead.
+            } else if self.tool == NoteTool::Draw || grid_resp.double_clicked() {
+                // The Draw tool draws on a plain click; in Edit a double-click
+                // draws (a plain click only deselects, below). The new note
+                // replaces the selection. Drag on empty grid to box-select.
                 self.selected_notes.clear();
                 let raw_tick = x_to_tick(grid_rect.left(), pos.x, px_per_tick);
                 if raw_tick >= clip_len {
@@ -1785,6 +1812,9 @@ impl PianoRollView {
                         Some((track_id, pitch, ui_time + CLICK_AUDITION_SECS));
                     ui.ctx().request_repaint_after(Duration::from_millis(16));
                 }
+            } else {
+                // Edit tool: a plain click on empty grid deselects.
+                self.selected_notes.clear();
             }
             return;
         }
@@ -1803,8 +1833,13 @@ impl PianoRollView {
                     ..
                 } => {
                     let raw_dur = pointer_tick.saturating_sub(*anchor_tick);
-                    let new_dur = snap_tick(raw_dur, snap_step)
-                        .max(min_note_len)
+                    // Alt held while sizing bypasses snap entirely (step 1), so
+                    // the minimum length follows the effective step as well.
+                    let bypass = ui.input(|i| i.modifiers.alt);
+                    let step = if bypass { 1 } else { snap_step };
+                    let min_len = if bypass { step } else { min_note_len };
+                    let new_dur = snap_tick(raw_dur, step)
+                        .max(min_len)
                         .min(clip_len.saturating_sub(*anchor_tick).max(1));
                     if project.resize_note(track_id, clip_id, *note_id, new_dur) {
                         self.last_duration_ticks = new_dur;
@@ -2902,6 +2937,11 @@ mod tests {
             self.frame(input(true));
             self.frame(input(false)).0
         }
+
+        fn double_click(&mut self, pos: egui::Pos2) -> PianoRollOutput {
+            self.click(pos);
+            self.click(pos)
+        }
     }
 
     #[test]
@@ -2935,7 +2975,8 @@ mod tests {
         let mut editor = Editor::new();
         editor.frame(vec![]);
         let pos = egui::pos2(112.0, 160.0);
-        editor.click(pos);
+        // In Edit, creation takes a double-click (a plain click only deselects).
+        editor.double_click(pos);
         assert_eq!(editor.project.tracks[0].clips[0].notes.len(), 1);
 
         let key = |key| {
@@ -3021,11 +3062,17 @@ mod tests {
     fn click_inside_clip_marks_edit_and_click_outside_creates_no_note() {
         let mut editor = Editor::new();
         editor.frame(vec![]);
+        // Edit tool: a plain click inside the clip only deselects/draws nothing.
         let response = editor.click(egui::pos2(112.0, 160.0));
-        assert!(response.sequence_dirty && response.discrete_edited);
+        assert!(!response.sequence_dirty && !response.discrete_edited);
+        assert_eq!(editor.project.tracks[0].clips[0].notes.len(), 0);
+        // A double-click inside draws the note. (With the frozen test clock
+        // the pair's first click already counts as the second click, so
+        // creation is asserted via the note count, not the last output.)
+        editor.double_click(egui::pos2(112.0, 160.0));
         assert_eq!(editor.project.tracks[0].clips[0].notes.len(), 1);
         editor.view.selected_notes.clear();
-        let response = editor.click(egui::pos2(435.0, 160.0));
+        let response = editor.double_click(egui::pos2(435.0, 160.0));
         assert!(!response.sequence_dirty && !response.discrete_edited);
         assert_eq!(editor.project.tracks[0].clips[0].notes.len(), 1);
     }
@@ -3103,7 +3150,7 @@ mod tests {
     }
 
     #[test]
-    fn drag_on_empty_grid_box_selects_and_click_draws_without_extra_deselect_click() {
+    fn drag_on_empty_grid_box_selects_and_plain_click_deselects_but_double_click_draws() {
         let mut editor = Editor::new();
         let (track, clip) = (editor.track, editor.clip);
         let _a = editor
@@ -3133,10 +3180,16 @@ mod tests {
         assert!(!out.sequence_dirty, "box selection must not edit notes");
         assert_eq!(editor.project.tracks[0].clips[0].notes.len(), 2);
 
-        // A plain click on empty grid with a selection draws straight away, and the
-        // new note becomes the only selected one.
+        // A plain click on empty grid in Edit only deselects; it draws nothing.
         let out = editor.click(egui::pos2(150.0, 100.0));
-        assert!(out.sequence_dirty, "the click must draw a note");
+        assert!(!out.sequence_dirty, "a plain Edit click must not draw");
+        assert!(editor.view.selected_notes.is_empty());
+        assert_eq!(editor.project.tracks[0].clips[0].notes.len(), 2);
+
+        // A double-click draws straight away (on the pair's first click here,
+        // since the plain click just before counts as the first of the pair),
+        // and the new note becomes the only selected one.
+        let _out = editor.double_click(egui::pos2(150.0, 100.0));
         let notes = &editor.project.tracks[0].clips[0].notes;
         assert_eq!(notes.len(), 3);
         let drawn = notes.iter().find(|n| n.id != b && n.id != _a).unwrap().id;

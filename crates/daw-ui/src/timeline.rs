@@ -445,7 +445,7 @@ impl TimelineView {
                     project.add_clip(tid, format!("Clip {}", clip_count + 1), start_tick, len)
                 {
                     *selected_clip = Some(SelectedClip::Midi(cid));
-                    *editor_focus = EditorFocus::Timeline;
+                    *editor_focus = EditorFocus::PianoRoll;
                     out.sequence_dirty = true;
                     out.discrete_edited = true;
                 }
@@ -2654,7 +2654,8 @@ Double-click or press F2 to rename · right-click for track options"
                     Some("Added a marker at the playhead (drag its flag to move it)".to_owned());
             }
             for (key, forward) in [(egui::Key::ArrowLeft, false), (egui::Key::ArrowRight, true)] {
-                if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, key))
+                if !theme::slider_has_focus(ui.ctx())
+                    && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, key))
                     && let Some(marker) = project.adjacent_marker(playhead_tick, forward)
                 {
                     out.seek_tick = Some(marker.tick);
@@ -2711,7 +2712,7 @@ Double-click or press F2 to rename · right-click for track options"
                 &mut out,
             );
         }
-        if owns_shortcuts {
+        if owns_shortcuts && !theme::slider_has_focus(ui.ctx()) {
             if selected_clip.is_some() && crate::key_pressed_once(ui, egui::Key::Enter) {
                 out.open_clip_editor = true;
             }
@@ -3875,6 +3876,9 @@ impl TimelineView {
                     .clicked()
                 {
                     lane.points.clear();
+                    // Clearing the points also clears Read, so an emptied lane
+                    // does not keep driving the track.
+                    lane.enabled = false;
                     changed = true;
                     ui.close();
                 }
