@@ -351,6 +351,11 @@ impl DawApp {
                     }
                 }
             }
+            for plugin in &mut saved.master_effects {
+                if let Ok(relative) = Path::new(&plugin.bundle_path).strip_prefix(&folder) {
+                    plugin.bundle_path = relative.to_string_lossy().into_owned();
+                }
+            }
         }
         match check_destination(&self.project, &path, None)
             .and_then(|()| saved.save_to_file_with_overwrite(&path, overwrite))
@@ -1277,6 +1282,9 @@ fn resolve_project_paths(project: &mut Project, path: &Path) {
             resolve(&mut plugin.bundle_path);
         }
     }
+    for plugin in &mut project.master_effects {
+        resolve(&mut plugin.bundle_path);
+    }
 }
 
 fn check_destination(
@@ -1298,7 +1306,14 @@ fn check_destination(
                         .map(|plugin| Path::new(&plugin.bundle_path))
                         .filter(|path| !daw_engine::clap_host::is_builtin_bundle(path)),
                 )
-        }));
+        }))
+        .chain(
+            project
+                .master_effects
+                .iter()
+                .map(|plugin| Path::new(&plugin.bundle_path))
+                .filter(|path| !daw_engine::clap_host::is_builtin_bundle(path)),
+        );
     for input in inputs {
         if paths_refer_to_same_file(destination, input)? {
             return Err(std::io::Error::other(

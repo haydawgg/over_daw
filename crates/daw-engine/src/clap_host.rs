@@ -1827,6 +1827,8 @@ impl ClapTrackSlot {
 #[derive(Debug)]
 pub struct ClapPluginRack {
     slots: Vec<ClapTrackSlot>,
+    /// Dedicated master-bus slot, so master inserts never consume a track slot.
+    master_slot: ClapTrackSlot,
     scratch_l: Vec<f32>,
     scratch_r: Vec<f32>,
 }
@@ -1839,12 +1841,20 @@ impl ClapPluginRack {
         let slots = (0..MAX_TRACKS).map(|_| ClapTrackSlot::default()).collect();
         Self {
             slots,
+            master_slot: ClapTrackSlot {
+                track_id: daw_core::MASTER_BUS_ID,
+                instrument: None,
+                effects: Default::default(),
+            },
             scratch_l: vec![0.0_f32; frames],
             scratch_r: vec![0.0_f32; frames],
         }
     }
 
     fn find_slot_mut(&mut self, track_id: u64) -> Option<&mut ClapTrackSlot> {
+        if track_id == daw_core::MASTER_BUS_ID {
+            return Some(&mut self.master_slot);
+        }
         if track_id == 0 {
             return None;
         }
@@ -1852,6 +1862,9 @@ impl ClapPluginRack {
     }
 
     fn find_slot(&self, track_id: u64) -> Option<&ClapTrackSlot> {
+        if track_id == daw_core::MASTER_BUS_ID {
+            return Some(&self.master_slot);
+        }
         if track_id == 0 {
             return None;
         }
@@ -1882,7 +1895,16 @@ impl ClapPluginRack {
         })
     }
 
+    /// Total latency of the master-bus insert chain, in samples.
+    #[must_use]
+    pub fn master_latency(&self) -> usize {
+        self.master_slot.effect_latency()
+    }
+
     fn ensure_slot_mut(&mut self, track_id: u64) -> Option<&mut ClapTrackSlot> {
+        if track_id == daw_core::MASTER_BUS_ID {
+            return Some(&mut self.master_slot);
+        }
         if track_id == 0 {
             return None;
         }
@@ -1909,7 +1931,7 @@ impl ClapPluginRack {
                 return Ok(None);
             };
             let prev = slot.node_mut(role).and_then(Option::take);
-            if slot.is_empty() {
+            if slot.is_empty() && track_id != daw_core::MASTER_BUS_ID {
                 slot.track_id = 0;
             }
             return Ok(prev);
@@ -2145,10 +2167,14 @@ impl ClapPluginRack {
         if frames == 0 {
             return;
         }
-        let Some(idx) = self.slots.iter().position(|s| s.track_id == track_id) else {
-            return;
+        let slot = if track_id == daw_core::MASTER_BUS_ID {
+            &mut self.master_slot
+        } else {
+            let Some(idx) = self.slots.iter().position(|s| s.track_id == track_id) else {
+                return;
+            };
+            &mut self.slots[idx]
         };
-        let slot = &mut self.slots[idx];
         for fx in slot.effects.iter_mut().flatten() {
             if fx.is_bypassed() {
                 fx.flush_bypassed();

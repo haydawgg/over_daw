@@ -2534,6 +2534,7 @@ impl eframe::App for DawApp {
                         &mut self.project,
                         &mut self.selected_track_id,
                         compact,
+                        &self.clap.discovered,
                     );
                     for cmd in m_out.commands {
                         self.send_command(cmd);
@@ -2548,6 +2549,13 @@ impl eframe::App for DawApp {
                     if let Some(delay) = m_out.add_return {
                         self.add_return(delay, ui_time);
                         frame_discrete_edited = true;
+                    }
+                    if m_out.master_effects_changed {
+                        self.sync_clap_plugins_to_engine(Some(ui_time));
+                        self.sync_sequence_to_engine();
+                    }
+                    if let Some(role) = m_out.open_master_editor {
+                        self.clap.editor_slot = Some((daw_core::MASTER_BUS_ID, role));
                     }
                     if m_out.show_inspector {
                         if compact {
@@ -2868,6 +2876,7 @@ fn projects_differ_ignoring_runtime(a: &Project, b: &Project) -> bool {
         master_volume,
         master_delay,
         master_reverb,
+        master_effects,
         markers,
     } = a;
     let daw_core::TransportState {
@@ -2883,6 +2892,7 @@ fn projects_differ_ignoring_runtime(a: &Project, b: &Project) -> bool {
         || *master_volume != b.master_volume
         || *master_delay != b.master_delay
         || *master_reverb != b.master_reverb
+        || *master_effects != b.master_effects
         || *markers != b.markers
         || *bpm != b.transport.bpm
         || *tempo_points != b.tempo_points

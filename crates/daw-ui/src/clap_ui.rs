@@ -513,11 +513,14 @@ impl DawApp {
         } else {
             rec.config.plugin_name.clone()
         };
-        let track_name = self
-            .project
-            .track(track_id)
-            .map(|t| t.name.clone())
-            .unwrap_or_else(|| format!("Track {track_id}"));
+        let track_name = if track_id == daw_core::MASTER_BUS_ID {
+            "Master".to_owned()
+        } else {
+            self.project
+                .track(track_id)
+                .map(|t| t.name.clone())
+                .unwrap_or_else(|| format!("Track {track_id}"))
+        };
         let role_label = match role {
             ClapPluginRole::Instrument => "Instrument",
             ClapPluginRole::Effect(_) => "Insert Effect",
@@ -579,8 +582,8 @@ impl DawApp {
             .max_height((ctx.input(|i| i.content_rect().height()) - 100.0).max(200.0))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    if let Some(track) = self.project.track_mut(track_id)
-                        && let Some(cfg) = plugin_slot_mut(track, role)
+                    if let Some(cfg) =
+                        project_plugin_slot_mut(&mut self.project, track_id, role)
                     {
                         bypass_changed = ui
                             .add(theme::Switch::new(&mut cfg.bypassed).text("Bypass"))
@@ -695,9 +698,7 @@ impl DawApp {
         // This window draws after the frame's undo bookkeeping, so it records its own steps.
         if bypass_changed {
             let mut before = self.project.clone();
-            if let Some(track) = before.track_mut(track_id)
-                && let Some(cfg) = plugin_slot_mut(track, role)
-            {
+            if let Some(cfg) = project_plugin_slot_mut(&mut before, track_id, role) {
                 cfg.bypassed = !cfg.bypassed;
             }
             self.history.record_snapshot(&before);
@@ -835,6 +836,23 @@ fn plugin_slot_mut(
         ClapPluginRole::Instrument => track.clap_instrument.as_mut(),
         ClapPluginRole::Effect(index) => track.clap_effects.get_mut(usize::from(index)),
     }
+}
+
+/// Like [`plugin_slot_mut`] but project-wide, routing the master bus to
+/// `master_effects`.
+fn project_plugin_slot_mut(
+    project: &mut daw_core::Project,
+    track_id: u64,
+    role: ClapPluginRole,
+) -> Option<&mut ClapPluginConfig> {
+    if track_id == daw_core::MASTER_BUS_ID {
+        return match role {
+            ClapPluginRole::Effect(index) => project.master_effects.get_mut(usize::from(index)),
+            ClapPluginRole::Instrument => None,
+        };
+    }
+    let track = project.track_mut(track_id)?;
+    plugin_slot_mut(track, role)
 }
 
 #[cfg(test)]

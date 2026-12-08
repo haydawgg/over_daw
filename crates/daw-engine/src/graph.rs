@@ -233,7 +233,7 @@ impl TrackMixer {
             scratch_r: vec![0.0; MAX_BLOCK_FRAMES],
             gain_smooth_coeff: compute_gain_smooth_coeff(sample_rate),
             signature: TimeSignature::FOUR_FOUR,
-            metronome: Metronome::new(sample_rate, MAX_BLOCK_FRAMES, MAX_CHAIN_LATENCY * 2),
+            metronome: Metronome::new(sample_rate, MAX_BLOCK_FRAMES, MAX_CHAIN_LATENCY * 3),
             param_sent: vec![(u64::MAX, 0, 0, f64::NAN); MAX_TRACKS * daw_core::MAX_PARAM_LANES],
             monitor: None,
             monitor_track: 0,
@@ -280,6 +280,15 @@ impl TrackMixer {
     fn total_latency(&self) -> usize {
         let (tracks, returns) = self.latencies();
         tracks + returns
+    }
+
+    /// Master-bus insert latency, clamped to the compensation limit.
+    fn master_latency(&self) -> usize {
+        self.clap_rack.master_latency().min(MAX_CHAIN_LATENCY)
+    }
+
+    fn master_latency_capped(&self) -> bool {
+        self.clap_rack.master_latency() > MAX_CHAIN_LATENCY
     }
 
     /// Makes the next automation pass resend every parameter lane.
@@ -962,7 +971,7 @@ impl AudioEngine {
 
     /// Longest active plug-in chain in samples, including the compensation on other tracks.
     pub fn output_latency_frames(&self) -> usize {
-        self.mixer.total_latency()
+        self.mixer.total_latency() + self.mixer.master_latency()
     }
 
     /// Total active synth voices across all track channels.
@@ -1065,7 +1074,17 @@ impl AudioEngine {
                 &mut self.scratch_right,
                 chunk_frames,
             );
-            let latency = self.mixer.total_latency();
+            // Master-bus inserts run after the built-in delay/reverb and
+            // before the master gain, so the click (mixed in below, delayed
+            // by the full output latency) is never colored by them.
+            self.mixer.clap_rack.process_effect_in_place(
+                daw_core::MASTER_BUS_ID,
+                &mut self.scratch_left,
+                &mut self.scratch_right,
+                chunk_frames,
+                None,
+            );
+            let latency = self.output_latency_frames();
             self.mixer.metronome.mix_into(
                 &mut self.scratch_left,
                 &mut self.scratch_right,
@@ -1139,8 +1158,8 @@ impl AudioEngine {
             timing,
         );
         self.telemetry.publish_output_latency(
-            u32::try_from(self.mixer.total_latency()).unwrap_or(u32::MAX),
-            self.mixer.latency_capped(),
+            u32::try_from(self.output_latency_frames()).unwrap_or(u32::MAX),
+            self.mixer.latency_capped() || self.mixer.master_latency_capped(),
         );
     }
 
@@ -1423,7 +1442,11 @@ impl AudioEngine {
                     let was_instrument = self.mixer.clap_rack.has_active_instrument(track_id);
                     let replacing = node.is_some();
                     // Track removal runs on the main command queue and can overtake a queued mount.
-                    let result = if node.is_some() && self.mixer.find_slot_mut(track_id).is_none() {
+                    // The master bus has no channel slot, but its rack slot always exists.
+                    let result = if node.is_some()
+                        && track_id != daw_core::MASTER_BUS_ID
+                        && self.mixer.find_slot_mut(track_id).is_none()
+                    {
                         node.map_or(Ok(None), Err)
                     } else {
                         self.mixer.clap_rack.swap_node(track_id, role, node)
@@ -3150,6 +3173,63 @@ mod tests {
             nonzero,
             vec![256 + 37],
             "dry and wet arrive on the same frame"
+        );
+        drop(engine);
+        drop(loaded);
+    }
+
+    #[test]
+    fn master_limiter_adds_its_lookahead_to_output_latency_without_allocating() {
+        use crate::clap_host::LoadedClapPlugin;
+
+        let project = Project::demo_4bar();
+        let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+        let (loaded, node) = LoadedClapPlugin::load_from_path(
+            std::path::Path::new(crate::clap_host::BUILTIN_BUNDLE_PATH),
+            "org.overdaw.limiter",
+            "",
+            ClapPluginRole::Effect(0),
+            48_000,
+            MAX_BLOCK_FRAMES,
+            None,
+        )
+        .unwrap();
+        channels
+            .clap_cmd_tx
+            .push(ClapTrackCommand::SetNode {
+                track_id: daw_core::MASTER_BUS_ID,
+                role: ClapPluginRole::Effect(0),
+                node: Some(node),
+            })
+            .unwrap();
+        channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+        let mut output = vec![0.0; 4096];
+        assert_no_alloc(|| {
+            for block in output.chunks_mut(256) {
+                engine.render_interleaved_f32(block, 2);
+            }
+        });
+        assert_eq!(engine.output_latency_frames(), 240);
+
+        // Detach cleanly: the retired node lands on the garbage queue.
+        channels
+            .clap_cmd_tx
+            .push(ClapTrackCommand::SetNode {
+                track_id: daw_core::MASTER_BUS_ID,
+                role: ClapPluginRole::Effect(0),
+                node: None,
+            })
+            .unwrap();
+        let mut sink = [0.0_f32; 512];
+        assert_no_alloc(|| engine.render_interleaved_f32(&mut sink, 2));
+        assert_eq!(engine.output_latency_frames(), 0);
+        let mut retired = 0;
+        while channels.clap_garbage_rx.pop().is_ok() {
+            retired += 1;
+        }
+        assert_eq!(
+            retired, 1,
+            "the detached limiter node is retired off-thread"
         );
         drop(engine);
         drop(loaded);

@@ -162,6 +162,27 @@ impl DawApp {
                 cfg.state_blob = blob;
             }
         }
+        // Master-bus inserts snapshot into master_effects the same way.
+        let mut master_changes = Vec::new();
+        for (index, cfg) in self.project.master_effects.iter().enumerate() {
+            let role = ClapPluginRole::Effect(index as u8);
+            if let Some(rec) = self.clap.mounted.get_mut(&(daw_core::MASTER_BUS_ID, role))
+                && rec.config.bundle_path == cfg.bundle_path
+                && rec.config.plugin_id == cfg.plugin_id
+                && rec.config.state_blob == cfg.state_blob
+                && let Some(loaded) = self.clap.instances.get_mut(&rec.instance_id)
+                && let Ok(blob) = loaded.save_state()
+                && cfg.state_blob.as_ref() != blob.as_slice()
+            {
+                rec.config.state_blob = blob.into();
+                master_changes.push((index, rec.config.state_blob.clone()));
+            }
+        }
+        for (index, blob) in master_changes {
+            if let Some(cfg) = self.project.master_effects.get_mut(index) {
+                cfg.state_blob = blob;
+            }
+        }
     }
 
     pub(crate) fn sync_clap_plugins_to_engine(&mut self, ui_time: Option<f64>) {
@@ -189,6 +210,18 @@ impl DawApp {
             {
                 desired.insert((track.id, ClapPluginRole::Effect(index as u8)), cfg);
             }
+        }
+        for (index, cfg) in self
+            .project
+            .master_effects
+            .iter()
+            .take(daw_core::MAX_TRACK_EFFECTS)
+            .enumerate()
+        {
+            desired.insert(
+                (daw_core::MASTER_BUS_ID, ClapPluginRole::Effect(index as u8)),
+                cfg,
+            );
         }
 
         // Allow one command per existing and desired slot. The audio thread only frees slots.
