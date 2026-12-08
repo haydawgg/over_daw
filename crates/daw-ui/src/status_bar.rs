@@ -11,6 +11,9 @@ pub(super) struct StatusBar {
     info: Option<(String, f64)>,
     /// Unread errors, newest last. They stay until dismissed.
     errors: Vec<String>,
+    /// Contextual hover hint for this frame (cleared at frame start, set by
+    /// the timeline / piano roll / mixer under the cursor).
+    pub hover_hint: Option<&'static str>,
     /// Audio-callback load with peak hold and slow decay.
     dsp_load: f32,
     /// Engine overrun count most recently read, and the count the user last cleared to.
@@ -22,6 +25,7 @@ pub(super) struct StatusBar {
 
 impl StatusBar {
     pub(super) fn expire_info(&mut self, ui_time: f64) {
+        self.hover_hint = None;
         if self
             .info
             .as_ref()
@@ -163,6 +167,12 @@ impl DawApp {
                                     self.status_bar.info = None;
                                 }
                             });
+                    } else if let Some(hint) = self.status_bar.hover_hint {
+                        ui.label(
+                            egui::RichText::new(hint)
+                                .size(11.0)
+                                .color(palette::TEXT_FAINT),
+                        );
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let detail = self.audio_host.as_ref().map_or_else(

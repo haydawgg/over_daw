@@ -344,6 +344,8 @@ pub struct PianoRollView {
     pub pitch_view_mode: PitchViewMode,
     /// Row-major visible pitches (highest first), rebuilt each frame for the open clip.
     visible_pitches: Vec<u8>,
+    /// Contextual hint for the status bar while hovering the grid.
+    pub hover_hint: Option<&'static str>,
 }
 
 impl Default for PianoRollView {
@@ -374,6 +376,7 @@ impl Default for PianoRollView {
             controller_lane: ControllerLane::Velocity,
             pitch_view_mode: PitchViewMode::Piano,
             visible_pitches: (MIN_PITCH..=MAX_PITCH).rev().collect(),
+            hover_hint: None,
         }
     }
 }
@@ -493,6 +496,7 @@ impl PianoRollView {
         playhead_tick: u64,
     ) -> PianoRollOutput {
         let mut out = PianoRollOutput::default();
+        self.hover_hint = None;
         let pane_top = ui.cursor().top();
         let sig = project.transport.time_signature;
         let ticks_per_beat = sig.ticks_per_beat().max(1);
@@ -869,6 +873,11 @@ impl PianoRollView {
                         egui::vec2(canvas_width, canvas_height),
                         egui::Sense::click_and_drag(),
                     );
+                    if grid_resp.hovered() {
+                        self.hover_hint = Some(
+                            "Click: draw · Drag: move · Edges: resize · Right-click: delete · Ctrl+U: Chop",
+                        );
+                    }
 
                     self.handle_grid_interactions(
                         ui,
@@ -2480,6 +2489,23 @@ impl PianoRollView {
         let mut tick = vis_start_tick;
         while tick <= vis_end_tick {
             let x = grid_rect.left() + (tick as f32) * px_per_tick;
+            if tick.is_multiple_of(ticks_per_bar) {
+                // Zebra bar shading (theme tokens), translucent over row colors.
+                let bar_idx = tick / ticks_per_bar.max(1);
+                let x1 = x + ticks_per_bar as f32 * px_per_tick;
+                painter.rect_filled(
+                    egui::Rect::from_min_max(
+                        egui::pos2(x, vis.top()),
+                        egui::pos2(x1.min(vis.right()), vis.bottom()),
+                    ),
+                    0.0,
+                    if bar_idx.is_multiple_of(2) {
+                        theme::palette::CANVAS.gamma_multiply(0.45)
+                    } else {
+                        theme::palette::CANVAS_ALT.gamma_multiply(0.45)
+                    },
+                );
+            }
             let (width, color) = if tick.is_multiple_of(ticks_per_bar) {
                 (1.0, egui::Color32::from_rgb(84, 96, 118))
             } else if tick.is_multiple_of(ticks_per_beat) {

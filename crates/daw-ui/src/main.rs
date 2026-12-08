@@ -2299,6 +2299,9 @@ impl eframe::App for DawApp {
                     if let Some(path) = t_out.relink_path {
                         self.files.picker = Some(FilePicker::RelinkAudio(path));
                     }
+                    if let Some(hint) = self.timeline.hover_hint {
+                        self.status_bar.hover_hint = Some(hint);
+                    }
                     if let Some(message) = t_out.status.take() {
                         timeline_status = Some(message);
                     }
@@ -2523,6 +2526,9 @@ impl eframe::App for DawApp {
                             self.transport.playhead_tick,
                         );
 
+                        if let Some(hint) = self.piano_roll.hover_hint {
+                            self.status_bar.hover_hint = Some(hint);
+                        }
                         for (track_id, is_on, pitch, vel) in p_out.audition_events {
                             if is_on {
                                 self.send_command(Command::NoteOn {

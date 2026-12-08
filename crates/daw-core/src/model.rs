@@ -2691,6 +2691,184 @@ impl Project {
         true
     }
 
+    /// Swipe-comp: within `[start_tick, end_tick)` of MIDI clip `clip_id`,
+    /// activate take `take` (splitting the clip at the range bounds).
+    /// Returns `true` if the clip changed. One undo step at the UI layer.
+    pub fn comp_midi_take_range(
+        &mut self,
+        track_id: u64,
+        clip_id: u64,
+        take: usize,
+        start_tick: u64,
+        end_tick: u64,
+    ) -> bool {
+        let Some(original) = self.clip(track_id, clip_id).cloned() else {
+            return false;
+        };
+        if take >= original.takes.len() || original.takes.is_empty() {
+            return false;
+        }
+        let clip_start = original.start_tick;
+        let clip_end = clip_start.saturating_add(original.length_ticks);
+        let range_start = start_tick.clamp(clip_start, clip_end);
+        let range_end = end_tick.clamp(range_start, clip_end);
+        if range_end <= range_start {
+            return false;
+        }
+        let local_start = range_start - clip_start;
+        let local_end = range_end - clip_start;
+        let sliced_takes = |from: u64, to: u64| -> Vec<MidiTake> {
+            original
+                .takes
+                .iter()
+                .map(|t| MidiTake {
+                    name: t.name.clone(),
+                    notes: Self::notes_in_range(&t.notes, from, to),
+                    control_events: Self::controls_in_range(&t.control_events, from, to),
+                })
+                .collect()
+        };
+        let mut next_id = self.next_id.max(1);
+        let mut allocate = || {
+            let id = next_id;
+            next_id = next_id.saturating_add(1);
+            id
+        };
+        // Split into [before, rest) then [middle, after).
+        let mut pieces: Vec<(Clip, u64, u64)> = Vec::new(); // (clip, local_from, local_to)
+        let (head, tail) = if local_start > 0 {
+            let (l, r) = Self::split_midi_at(&mut allocate, &original, local_start);
+            pieces.push((l, 0, local_start));
+            (r, local_start)
+        } else {
+            (original.clone(), 0)
+        };
+        let middle_id = if local_end < original.length_ticks {
+            let (mid, right) = Self::split_midi_at(&mut allocate, &head, local_end - tail);
+            let mid_id = mid.id;
+            pieces.push((mid, local_start, local_end));
+            pieces.push((right, local_end, original.length_ticks));
+            mid_id
+        } else {
+            let id = head.id;
+            pieces.push((head, local_start, local_end));
+            id
+        };
+        let orig_active = original.active_take;
+        let Some(track) = self.track_mut(track_id) else {
+            return false;
+        };
+        let Some(pos) = track.clips.iter().position(|c| c.id == clip_id) else {
+            return false;
+        };
+        let mut new_pieces: Vec<Clip> = pieces
+            .into_iter()
+            .map(|(mut clip, from, to)| {
+                clip.takes = sliced_takes(from, to);
+                clip.active_take = orig_active.min(clip.takes.len().saturating_sub(1));
+                clip
+            })
+            .collect();
+        track.clips.splice(pos..pos + 1, new_pieces.drain(..));
+        self.next_id = next_id;
+        // Activate the comped take on the middle piece (mirrors its notes in).
+        if take != orig_active {
+            self.set_midi_clip_take(track_id, middle_id, take);
+        }
+        true
+    }
+
+    /// Swipe-comp for audio clips: see [`Project::comp_midi_take_range`].
+    pub fn comp_audio_take_range(
+        &mut self,
+        track_id: u64,
+        clip_id: u64,
+        take: usize,
+        start_tick: u64,
+        end_tick: u64,
+    ) -> bool {
+        let Some(original) = self.audio_clip(track_id, clip_id).cloned() else {
+            return false;
+        };
+        if take >= original.takes.len() || original.takes.is_empty() {
+            return false;
+        }
+        let clip_start = original.start_tick;
+        let clip_end = clip_start.saturating_add(original.length_ticks);
+        let range_start = start_tick.clamp(clip_start, clip_end);
+        let range_end = end_tick.clamp(range_start, clip_end);
+        if range_end <= range_start {
+            return false;
+        }
+        let tempo = self.tempo_map();
+        let offset_delta = |abs_from: u64, abs_to: u64| {
+            Self::source_secs_between(&original, &tempo, abs_from, abs_to)
+        };
+        let sliced_takes = |piece_start: u64| -> Vec<AudioTake> {
+            let delta = offset_delta(clip_start, piece_start);
+            original
+                .takes
+                .iter()
+                .map(|t| AudioTake {
+                    name: t.name.clone(),
+                    file_path: t.file_path.clone(),
+                    offset_secs: (t.offset_secs + delta).max(0.0),
+                })
+                .collect()
+        };
+        let mut next_id = self.next_id.max(1);
+        let mut allocate = || {
+            let id = next_id;
+            next_id = next_id.saturating_add(1);
+            id
+        };
+        let mut pieces: Vec<(AudioClip, u64)> = Vec::new(); // (clip, absolute start)
+        let (head, head_start) = if range_start > clip_start {
+            let (l, r) = Self::split_audio_at(&mut allocate, &original, range_start, &tempo);
+            pieces.push((l, clip_start));
+            (r, range_start)
+        } else {
+            (original.clone(), clip_start)
+        };
+        let middle_id = if range_end < clip_end {
+            let (mid, right) = Self::split_audio_at(&mut allocate, &head, range_end, &tempo);
+            let mid_id = mid.id;
+            pieces.push((mid, range_start));
+            pieces.push((right, range_end));
+            mid_id
+        } else {
+            let id = head.id;
+            pieces.push((head, head_start));
+            id
+        };
+        let orig_active = original.active_take;
+        let Some(track) = self.track_mut(track_id) else {
+            return false;
+        };
+        let Some(pos) = track.audio_clips.iter().position(|c| c.id == clip_id) else {
+            return false;
+        };
+        let mut new_pieces: Vec<AudioClip> = pieces
+            .into_iter()
+            .map(|(mut clip, abs_start)| {
+                clip.takes = sliced_takes(abs_start);
+                clip.active_take = orig_active.min(clip.takes.len().saturating_sub(1));
+                clip
+            })
+            .collect();
+        track.audio_clips.splice(pos..pos + 1, new_pieces.drain(..));
+        self.next_id = next_id;
+        // Mirror the comped take onto the middle piece.
+        if let Some(clip) = self.audio_clip_mut(track_id, middle_id)
+            && let Some(chosen) = clip.takes.get(take).cloned()
+        {
+            clip.file_path = chosen.file_path;
+            clip.offset_secs = chosen.offset_secs;
+            clip.active_take = take;
+        }
+        true
+    }
+
     /// Deletes an audio clip by ID from `track_id`. Returns `true` if removed.
     pub fn delete_audio_clip(&mut self, track_id: u64, clip_id: u64) -> bool {
         let Some(track) = self.track_mut(track_id).filter(|t| !t.is_frozen()) else {
@@ -5133,6 +5311,52 @@ mod tests {
         assert!(!track.phase_invert);
         assert_eq!(track.stereo_width, 1.0);
         assert!(track.clips.iter().all(|c| !c.muted && c.color.is_none()));
+    }
+
+    #[test]
+    fn swipe_comp_splits_clip_and_activates_take_on_middle() {
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let clip_id = project.tracks[0].clips[0].id;
+        // Give the clip two takes with distinguishable single notes.
+        let mk_take = |name: &str, pitch: u8, start: u64| MidiTake {
+            name: name.to_owned(),
+            notes: vec![MidiNote {
+                id: 900_000 + u64::from(pitch),
+                pitch,
+                velocity: 100,
+                start_tick: start,
+                duration_ticks: 240,
+            }],
+            control_events: Vec::new(),
+        };
+        {
+            let clip = project.clip_mut(track, clip_id).unwrap();
+            clip.takes = vec![mk_take("T1", 60, 0), mk_take("T2", 72, 2_880)];
+            clip.active_take = 0;
+            clip.notes = clip.takes[0].notes.clone();
+        }
+        let clip_start = project.clip(track, clip_id).unwrap().start_tick;
+        // Comp bar 2 (ticks [clip_start+1920, +3840)) from Take 2.
+        assert!(project.comp_midi_take_range(
+            track,
+            clip_id,
+            1,
+            clip_start + 1_920,
+            clip_start + 3_840,
+        ));
+        let clips = &project.tracks[0].clips;
+        assert_eq!(clips.len(), 3, "comp should split into three clips");
+        assert_eq!(clips[0].active_take, 0);
+        assert_eq!(clips[1].active_take, 1, "middle must carry the comped take");
+        assert_eq!(clips[1].start_tick, clip_start + 1_920);
+        assert_eq!(clips[1].length_ticks, 1_920);
+        // Middle notes mirror Take 2's sliced note at 2880-1920=960.
+        assert_eq!(clips[1].notes.len(), 1);
+        assert_eq!(clips[1].notes[0].pitch, 72);
+        assert_eq!(clips[1].notes[0].start_tick, 960);
+        // Out-of-range comp is a no-op.
+        assert!(!project.comp_midi_take_range(track, clips[0].id, 5, clip_start, clip_start + 10));
     }
 
     #[test]
