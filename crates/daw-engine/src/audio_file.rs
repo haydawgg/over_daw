@@ -491,19 +491,41 @@ impl AudioBufferCache {
                     Err(error) => (Err(error), 0.0),
                 };
                 match buffer {
-                    Ok(buffer) => clips.push(ScheduledAudioClip {
-                        track_id: track.id,
-                        clip_id: clip.id,
-                        start_tick: clip.start_tick,
-                        end_tick: clip.end_tick(),
-                        offset_secs,
-                        gain: clip.gain,
-                        fade_in_ticks: clip.fade_in_ticks,
-                        fade_out_ticks: clip.fade_out_ticks,
-                        fade_in_curve: clip.fade_in_curve,
-                        fade_out_curve: clip.fade_out_curve,
-                        buffer,
-                    }),
+                    Ok(buffer) => {
+                        // Looped clips expand into one scheduled entry per
+                        // cycle (same source window each time); edge fades
+                        // only apply on the first/last iteration.
+                        let cycle = clip.loop_cycle_ticks();
+                        let iterations = if clip.looped {
+                            clip.length_ticks.div_ceil(cycle).max(1)
+                        } else {
+                            1
+                        };
+                        for iter in 0..iterations {
+                            let start_tick = clip.start_tick.saturating_add(iter * cycle);
+                            let end_tick = start_tick.saturating_add(cycle).min(clip.end_tick());
+                            if end_tick <= start_tick {
+                                break;
+                            }
+                            clips.push(ScheduledAudioClip {
+                                track_id: track.id,
+                                clip_id: clip.id,
+                                start_tick,
+                                end_tick,
+                                offset_secs,
+                                gain: clip.gain,
+                                fade_in_ticks: if iter == 0 { clip.fade_in_ticks } else { 0 },
+                                fade_out_ticks: if iter + 1 == iterations {
+                                    clip.fade_out_ticks
+                                } else {
+                                    0
+                                },
+                                fade_in_curve: clip.fade_in_curve,
+                                fade_out_curve: clip.fade_out_curve,
+                                buffer: Arc::clone(&buffer),
+                            });
+                        }
+                    }
                     Err(error) => {
                         if !warnings
                             .iter()
@@ -663,6 +685,46 @@ mod tests {
         assert_eq!(a_sched.fade_out_ticks, 960);
         assert_eq!(a_sched.fade_out_curve, daw_core::FadeCurve::SmoothS);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn looped_audio_clip_expands_to_one_scheduled_entry_per_cycle() {
+        let path = std::env::temp_dir().join(format!("overdaw_looped_{}.wav", std::process::id()));
+        std::fs::write(&path, make_test_wav_bytes(8_000, 8_000)).unwrap();
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let clip = project
+            .add_audio_clip(track, "Loop", path.to_string_lossy(), 0, 1_920)
+            .unwrap();
+        let ac = project.audio_clip_mut(track, clip).unwrap();
+        ac.fade_in_ticks = 240;
+        ac.fade_out_ticks = 240;
+        assert!(project.set_audio_clip_looped(track, clip, true));
+        project
+            .audio_clip_mut(track, clip)
+            .unwrap()
+            .loop_length_ticks = Some(960);
+
+        let (schedule, warnings) = AudioBufferCache::default().build_schedule(&project);
+        let _ = std::fs::remove_file(&path);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let entries: Vec<_> = schedule
+            .clips
+            .iter()
+            .filter(|c| c.clip_id == clip)
+            .collect();
+        assert_eq!(entries.len(), 2);
+        assert_eq!((entries[0].start_tick, entries[0].end_tick), (0, 960));
+        assert_eq!((entries[1].start_tick, entries[1].end_tick), (960, 1_920));
+        // Edge fades only on the outer iterations.
+        assert_eq!(
+            (entries[0].fade_in_ticks, entries[0].fade_out_ticks),
+            (240, 0)
+        );
+        assert_eq!(
+            (entries[1].fade_in_ticks, entries[1].fade_out_ticks),
+            (0, 240)
+        );
     }
 
     #[test]

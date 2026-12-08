@@ -321,9 +321,24 @@ pub struct Clip {
     /// Expressive controller events (sustain, mod wheel, pitch bend, …) in clip-local ticks.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub control_events: Vec<MidiControlPoint>,
+    /// Repeat the clip's pattern (notes / audio window) across its full length.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub looped: bool,
+    /// Length of one loop cycle in ticks when `looped == true`. `None` uses `length_ticks`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_length_ticks: Option<u64>,
 }
 
 impl Clip {
+    /// Length of one loop cycle in ticks (`length_ticks` when unset/zero).
+    #[must_use]
+    pub fn loop_cycle_ticks(&self) -> u64 {
+        self.loop_length_ticks
+            .filter(|&cycle| cycle > 0)
+            .unwrap_or(self.length_ticks)
+            .max(1)
+    }
+
     /// Assigns fresh IDs while keeping the two pieces of a note crossing the trim boundary linked.
     /// Controller points get fresh IDs from the same allocation.
     pub fn reassign_note_ids(&mut self, mut allocate: impl FnMut() -> u64) {
@@ -479,9 +494,24 @@ pub struct AudioClip {
     /// Fade-out curve shape.
     #[serde(default)]
     pub fade_out_curve: FadeCurve,
+    /// Repeat the clip's audio window across its full length.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub looped: bool,
+    /// Length of one loop cycle in ticks when `looped == true`. `None` uses `length_ticks`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_length_ticks: Option<u64>,
 }
 
 impl AudioClip {
+    /// Length of one loop cycle in ticks (`length_ticks` when unset/zero).
+    #[must_use]
+    pub fn loop_cycle_ticks(&self) -> u64 {
+        self.loop_length_ticks
+            .filter(|&cycle| cycle > 0)
+            .unwrap_or(self.length_ticks)
+            .max(1)
+    }
+
     pub fn end_tick(&self) -> u64 {
         self.start_tick.saturating_add(self.length_ticks)
     }
@@ -1188,6 +1218,7 @@ impl Project {
             for clip in &mut track.clips {
                 repair_unique_id(&mut clip.id, &mut seen_ids, &mut next_fresh);
                 clip.length_ticks = clip.length_ticks.max(1);
+                clip.loop_length_ticks = clip.loop_length_ticks.filter(|&cycle| cycle > 0);
                 let mut repaired = std::collections::HashMap::new();
                 for note in &mut clip.notes {
                     let old = note.id;
@@ -1219,6 +1250,8 @@ impl Project {
             for audio_clip in track.audio_clips.iter_mut().chain(&mut track.frozen) {
                 repair_unique_id(&mut audio_clip.id, &mut seen_ids, &mut next_fresh);
                 audio_clip.length_ticks = audio_clip.length_ticks.max(1);
+                audio_clip.loop_length_ticks =
+                    audio_clip.loop_length_ticks.filter(|&cycle| cycle > 0);
                 audio_clip.duration_secs = audio_clip
                     .duration_secs
                     .filter(|s| s.is_finite() && *s > 0.0);
@@ -1439,6 +1472,8 @@ impl Project {
             length_ticks: total_ticks,
             notes,
             control_events: Vec::new(),
+            looped: false,
+            loop_length_ticks: None,
         };
 
         let track = Track {
@@ -1749,6 +1784,8 @@ impl Project {
             length_ticks: length_ticks.max(1),
             notes: Vec::new(),
             control_events: Vec::new(),
+            looped: false,
+            loop_length_ticks: None,
         });
         Some(clip_id)
     }
@@ -1834,6 +1871,8 @@ impl Project {
             fade_out_ticks: 0,
             fade_in_curve: FadeCurve::EqualPower,
             fade_out_curve: FadeCurve::EqualPower,
+            looped: false,
+            loop_length_ticks: None,
         });
         Some(clip_id)
     }
@@ -1874,6 +1913,37 @@ impl Project {
             return false;
         }
         clip.gain = clamped;
+        true
+    }
+
+    /// Toggles pattern looping on a MIDI clip. Enabling for the first time
+    /// captures the current length as the loop cycle. Returns `true` if changed.
+    pub fn set_clip_looped(&mut self, track_id: u64, clip_id: u64, looped: bool) -> bool {
+        let Some(clip) = self.clip_mut(track_id, clip_id) else {
+            return false;
+        };
+        if clip.looped == looped {
+            return false;
+        }
+        clip.looped = looped;
+        if looped && clip.loop_length_ticks.is_none() {
+            clip.loop_length_ticks = Some(clip.length_ticks.max(1));
+        }
+        true
+    }
+
+    /// Toggles pattern looping on an audio clip (see [`Self::set_clip_looped`]).
+    pub fn set_audio_clip_looped(&mut self, track_id: u64, clip_id: u64, looped: bool) -> bool {
+        let Some(clip) = self.audio_clip_mut(track_id, clip_id) else {
+            return false;
+        };
+        if clip.looped == looped {
+            return false;
+        }
+        clip.looped = looped;
+        if looped && clip.loop_length_ticks.is_none() {
+            clip.loop_length_ticks = Some(clip.length_ticks.max(1));
+        }
         true
     }
 
@@ -2297,6 +2367,498 @@ impl Project {
         true
     }
 
+    /// Notes clipped to clip-local `[from, to)`, rebased to start at 0.
+    fn notes_in_range(notes: &[MidiNote], from: u64, to: u64) -> Vec<MidiNote> {
+        notes
+            .iter()
+            .filter_map(|note| {
+                let start = note.start_tick.max(from);
+                let end = note.end_tick().min(to);
+                (start < end).then(|| MidiNote {
+                    start_tick: start - from,
+                    duration_ticks: end - start,
+                    ..*note
+                })
+            })
+            .collect()
+    }
+
+    /// Control points in clip-local `[from, to)`, rebased to start at 0.
+    fn controls_in_range(points: &[MidiControlPoint], from: u64, to: u64) -> Vec<MidiControlPoint> {
+        points
+            .iter()
+            .filter(|point| point.tick >= from && point.tick < to)
+            .map(|point| MidiControlPoint {
+                tick: point.tick - from,
+                ..*point
+            })
+            .collect()
+    }
+
+    /// Source-audio seconds between two song ticks of `clip` (slip/section splits).
+    fn source_secs_between(clip: &AudioClip, tempo: &TempoMap, from: u64, to: u64) -> f64 {
+        if clip.follow_tempo {
+            clip.source_duration_secs(tempo) * (to - from) as f64 / clip.length_ticks.max(1) as f64
+        } else {
+            (tempo.tick_to_seconds(to) - tempo.tick_to_seconds(from)).max(0.0)
+        }
+    }
+
+    /// Splits a MIDI clip at clip-local `cut`: left keeps IDs, right gets fresh ones.
+    fn split_midi_at(allocate: &mut impl FnMut() -> u64, clip: &Clip, cut: u64) -> (Clip, Clip) {
+        let mut left = clip.clone();
+        left.length_ticks = cut;
+        left.notes = Self::notes_in_range(&clip.notes, 0, cut);
+        left.control_events.retain(|p| p.tick < cut);
+        left.trimmed_notes.clear();
+        left.looped = false;
+        left.loop_length_ticks = None;
+
+        let mut right = clip.clone();
+        right.id = allocate();
+        right.start_tick = clip.start_tick + cut;
+        right.length_ticks = clip.length_ticks - cut;
+        right.notes = Self::notes_in_range(&clip.notes, cut, clip.length_ticks);
+        for note in &mut right.notes {
+            note.id = allocate();
+        }
+        right.control_events =
+            Self::controls_in_range(&clip.control_events, cut, clip.length_ticks);
+        for point in &mut right.control_events {
+            point.id = allocate();
+        }
+        right.trimmed_notes.clear();
+        right.offset_ticks = 0;
+        right.looped = false;
+        right.loop_length_ticks = None;
+        (left, right)
+    }
+
+    /// Splits an audio clip at absolute `cut_tick`: left keeps the ID, right gets a fresh one.
+    fn split_audio_at(
+        allocate: &mut impl FnMut() -> u64,
+        clip: &AudioClip,
+        cut: u64,
+        tempo: &TempoMap,
+    ) -> (AudioClip, AudioClip) {
+        let mut left = clip.clone();
+        left.length_ticks = cut - clip.start_tick;
+        left.fade_out_ticks = 0;
+        left.looped = false;
+        left.loop_length_ticks = None;
+
+        let mut right = clip.clone();
+        right.id = allocate();
+        right.start_tick = cut;
+        right.length_ticks = clip.end_tick() - cut;
+        right.offset_secs =
+            clip.offset_secs + Self::source_secs_between(clip, tempo, clip.start_tick, cut);
+        right.fade_in_ticks = 0;
+        right.looped = false;
+        right.loop_length_ticks = None;
+        (left, right)
+    }
+
+    /// Inserts `length_ticks` of silence at `at_tick`: clips straddling the
+    /// point are split, and everything at/after it (clips, markers, tempo
+    /// points, automation) shifts later by the inserted length.
+    pub fn insert_time(&mut self, at_tick: u64, length_ticks: u64) {
+        if length_ticks == 0 {
+            return;
+        }
+        let tempo = self.tempo_map();
+        for track_idx in 0..self.tracks.len() {
+            let mut fresh: Vec<u64> = (0..self.tracks[track_idx].clips.len() * 2
+                + self.tracks[track_idx].audio_clips.len() * 2)
+                .map(|_| self.allocate_id())
+                .collect();
+            let mut allocate = || fresh.pop().unwrap_or(0);
+            let track = &mut *self.tracks[track_idx];
+
+            let mut clips = Vec::new();
+            for clip in std::mem::take(&mut track.clips) {
+                let end = clip.start_tick.saturating_add(clip.length_ticks);
+                if end <= at_tick {
+                    clips.push(clip);
+                } else if clip.start_tick >= at_tick {
+                    let mut clip = clip;
+                    clip.start_tick += length_ticks;
+                    clips.push(clip);
+                } else {
+                    let (left, right) =
+                        Self::split_midi_at(&mut allocate, &clip, at_tick - clip.start_tick);
+                    clips.push(left);
+                    let mut right = right;
+                    right.start_tick += length_ticks;
+                    clips.push(right);
+                }
+            }
+            track.clips = clips;
+
+            let mut audio = Vec::new();
+            for clip in std::mem::take(&mut track.audio_clips) {
+                let end = clip.end_tick();
+                if end <= at_tick {
+                    audio.push(clip);
+                } else if clip.start_tick >= at_tick {
+                    let mut clip = clip;
+                    clip.start_tick += length_ticks;
+                    audio.push(clip);
+                } else {
+                    let (left, right) = Self::split_audio_at(&mut allocate, &clip, at_tick, &tempo);
+                    audio.push(left);
+                    let mut right = right;
+                    right.start_tick += length_ticks;
+                    audio.push(right);
+                }
+            }
+            track.audio_clips = audio;
+
+            for lane in [&mut track.volume_automation, &mut track.pan_automation] {
+                for point in &mut lane.points {
+                    if point.tick >= at_tick {
+                        point.tick += length_ticks;
+                    }
+                }
+            }
+            for param in &mut track.param_automation {
+                for point in &mut param.lane.points {
+                    if point.tick >= at_tick {
+                        point.tick += length_ticks;
+                    }
+                }
+            }
+        }
+        for marker in &mut self.markers {
+            if marker.tick >= at_tick {
+                marker.tick += length_ticks;
+            }
+        }
+        self.markers.sort_by_key(|m| m.tick);
+        for point in &mut self.tempo_points {
+            if point.tick >= at_tick {
+                point.tick += length_ticks;
+            }
+        }
+        normalize_tempo_points(&mut self.tempo_points);
+    }
+
+    /// Ripple-deletes `[start_tick, end_tick)`: content inside is removed
+    /// (clips are split at both edges), everything after shifts earlier.
+    pub fn delete_time(&mut self, start_tick: u64, end_tick: u64) {
+        if end_tick <= start_tick {
+            return;
+        }
+        let removed = end_tick - start_tick;
+        let tempo = self.tempo_map();
+        for track_idx in 0..self.tracks.len() {
+            let mut fresh: Vec<u64> = (0..self.tracks[track_idx].clips.len() * 2
+                + self.tracks[track_idx].audio_clips.len() * 2)
+                .map(|_| self.allocate_id())
+                .collect();
+            let mut allocate = || fresh.pop().unwrap_or(0);
+            let track = &mut *self.tracks[track_idx];
+
+            let mut clips = Vec::new();
+            for clip in std::mem::take(&mut track.clips) {
+                let clip_end = clip.start_tick.saturating_add(clip.length_ticks);
+                if clip_end <= start_tick {
+                    clips.push(clip);
+                    continue;
+                }
+                if clip.start_tick >= end_tick {
+                    let mut clip = clip;
+                    clip.start_tick -= removed;
+                    clips.push(clip);
+                    continue;
+                }
+                // Overlapping the deleted range: keep the surviving edges.
+                if clip.start_tick < start_tick {
+                    let cut = start_tick - clip.start_tick;
+                    let mut left = clip.clone();
+                    left.length_ticks = cut;
+                    left.notes = Self::notes_in_range(&clip.notes, 0, cut);
+                    left.control_events.retain(|p| p.tick < cut);
+                    left.trimmed_notes.clear();
+                    left.looped = false;
+                    left.loop_length_ticks = None;
+                    clips.push(left);
+                }
+                if clip_end > end_tick {
+                    let cut = end_tick - clip.start_tick;
+                    let mut right = clip.clone();
+                    if clip.start_tick >= start_tick {
+                        // No left survivor: the right part keeps the clip ID.
+                    } else {
+                        right.id = allocate();
+                    }
+                    right.start_tick = end_tick - removed;
+                    right.length_ticks = clip_end - end_tick;
+                    right.notes = Self::notes_in_range(&clip.notes, cut, clip.length_ticks);
+                    if clip.start_tick < start_tick {
+                        for note in &mut right.notes {
+                            note.id = allocate();
+                        }
+                    }
+                    right.control_events =
+                        Self::controls_in_range(&clip.control_events, cut, clip.length_ticks);
+                    if clip.start_tick < start_tick {
+                        for point in &mut right.control_events {
+                            point.id = allocate();
+                        }
+                    }
+                    right.trimmed_notes.clear();
+                    right.offset_ticks = 0;
+                    right.looped = false;
+                    right.loop_length_ticks = None;
+                    clips.push(right);
+                }
+            }
+            track.clips = clips;
+
+            let mut audio = Vec::new();
+            for clip in std::mem::take(&mut track.audio_clips) {
+                let clip_end = clip.end_tick();
+                if clip_end <= start_tick {
+                    audio.push(clip);
+                    continue;
+                }
+                if clip.start_tick >= end_tick {
+                    let mut clip = clip;
+                    clip.start_tick -= removed;
+                    audio.push(clip);
+                    continue;
+                }
+                if clip.start_tick < start_tick {
+                    let mut left = clip.clone();
+                    left.length_ticks = start_tick - clip.start_tick;
+                    left.fade_out_ticks = 0;
+                    left.looped = false;
+                    left.loop_length_ticks = None;
+                    audio.push(left);
+                }
+                if clip_end > end_tick {
+                    let mut right = clip.clone();
+                    if clip.start_tick < start_tick {
+                        right.id = allocate();
+                    }
+                    right.offset_secs = clip.offset_secs
+                        + Self::source_secs_between(&clip, &tempo, clip.start_tick, end_tick);
+                    right.start_tick = end_tick - removed;
+                    right.length_ticks = clip_end - end_tick;
+                    right.fade_in_ticks = 0;
+                    right.looped = false;
+                    right.loop_length_ticks = None;
+                    audio.push(right);
+                }
+            }
+            track.audio_clips = audio;
+
+            for lane in [&mut track.volume_automation, &mut track.pan_automation] {
+                lane.points
+                    .retain(|p| !(start_tick..end_tick).contains(&p.tick));
+                for point in &mut lane.points {
+                    if point.tick >= end_tick {
+                        point.tick -= removed;
+                    }
+                }
+            }
+            for param in &mut track.param_automation {
+                param
+                    .lane
+                    .points
+                    .retain(|p| !(start_tick..end_tick).contains(&p.tick));
+                for point in &mut param.lane.points {
+                    if point.tick >= end_tick {
+                        point.tick -= removed;
+                    }
+                }
+            }
+        }
+        self.markers
+            .retain(|marker| !(start_tick..end_tick).contains(&marker.tick));
+        for marker in &mut self.markers {
+            if marker.tick >= end_tick {
+                marker.tick -= removed;
+            }
+        }
+        self.tempo_points
+            .retain(|point| !(start_tick..end_tick).contains(&point.tick));
+        for point in &mut self.tempo_points {
+            if point.tick >= end_tick {
+                point.tick -= removed;
+            }
+        }
+        normalize_tempo_points(&mut self.tempo_points);
+    }
+
+    /// Duplicates `[start_tick, end_tick)`: inserts the section length at
+    /// `end_tick` and copies the section (clips sliced to the range, markers,
+    /// tempo points, automation) into the inserted space.
+    pub fn duplicate_time(&mut self, start_tick: u64, end_tick: u64) {
+        if end_tick <= start_tick {
+            return;
+        }
+        let len = end_tick - start_tick;
+        let tempo = self.tempo_map();
+
+        // Snapshot the section (IDs are placeholders, reassigned on insert).
+        let mut midi_copies: Vec<(usize, Clip)> = Vec::new();
+        let mut audio_copies: Vec<(usize, AudioClip)> = Vec::new();
+        let mut auto_copies: Vec<(usize, u8, Option<usize>, AutomationPoint)> = Vec::new();
+        for (index, track) in self.tracks.iter().enumerate() {
+            let track = &**track;
+            for clip in &track.clips {
+                let clip_end = clip.start_tick.saturating_add(clip.length_ticks);
+                let from = clip.start_tick.max(start_tick);
+                let to = clip_end.min(end_tick);
+                if from >= to {
+                    continue;
+                }
+                let mut copy = clip.clone();
+                copy.id = 0;
+                copy.start_tick = from + len;
+                copy.length_ticks = to - from;
+                copy.notes =
+                    Self::notes_in_range(&clip.notes, from - clip.start_tick, to - clip.start_tick);
+                copy.control_events = Self::controls_in_range(
+                    &clip.control_events,
+                    from - clip.start_tick,
+                    to - clip.start_tick,
+                );
+                copy.trimmed_notes.clear();
+                copy.offset_ticks = 0;
+                if from != clip.start_tick || to != clip_end {
+                    copy.looped = false;
+                    copy.loop_length_ticks = None;
+                }
+                midi_copies.push((index, copy));
+            }
+            for clip in &track.audio_clips {
+                let clip_end = clip.end_tick();
+                let from = clip.start_tick.max(start_tick);
+                let to = clip_end.min(end_tick);
+                if from >= to {
+                    continue;
+                }
+                let mut copy = clip.clone();
+                copy.id = 0;
+                copy.start_tick = from + len;
+                copy.length_ticks = to - from;
+                copy.offset_secs = clip.offset_secs
+                    + Self::source_secs_between(clip, &tempo, clip.start_tick, from);
+                if from != clip.start_tick {
+                    copy.fade_in_ticks = 0;
+                }
+                if to != clip_end {
+                    copy.fade_out_ticks = 0;
+                }
+                if from != clip.start_tick || to != clip_end {
+                    copy.looped = false;
+                    copy.loop_length_ticks = None;
+                }
+                audio_copies.push((index, copy));
+            }
+            for (slot, _, lane) in [
+                (0_u8, None::<usize>, &track.volume_automation),
+                (1_u8, None, &track.pan_automation),
+            ] {
+                for point in lane
+                    .points
+                    .iter()
+                    .filter(|p| (start_tick..end_tick).contains(&p.tick))
+                {
+                    auto_copies.push((
+                        index,
+                        slot,
+                        None,
+                        AutomationPoint {
+                            tick: point.tick + len,
+                            ..*point
+                        },
+                    ));
+                }
+            }
+            for (param_index, param) in track.param_automation.iter().enumerate() {
+                for point in param
+                    .lane
+                    .points
+                    .iter()
+                    .filter(|p| (start_tick..end_tick).contains(&p.tick))
+                {
+                    auto_copies.push((
+                        index,
+                        2,
+                        Some(param_index),
+                        AutomationPoint {
+                            tick: point.tick + len,
+                            ..*point
+                        },
+                    ));
+                }
+            }
+        }
+        let marker_copies: Vec<Marker> = self
+            .markers
+            .iter()
+            .filter(|m| (start_tick..end_tick).contains(&m.tick))
+            .map(|m| Marker {
+                tick: m.tick + len,
+                ..m.clone()
+            })
+            .collect();
+        let tempo_copies: Vec<TempoPoint> = self
+            .tempo_points
+            .iter()
+            .filter(|p| (start_tick..end_tick).contains(&p.tick))
+            .map(|p| TempoPoint {
+                tick: p.tick + len,
+                ..*p
+            })
+            .collect();
+
+        self.insert_time(end_tick, len);
+
+        for (index, mut copy) in midi_copies {
+            copy.id = self.allocate_id();
+            let mut notes = std::mem::take(&mut copy.notes);
+            for note in &mut notes {
+                note.id = self.allocate_id();
+            }
+            copy.notes = notes;
+            let mut points = std::mem::take(&mut copy.control_events);
+            for point in &mut points {
+                point.id = self.allocate_id();
+            }
+            copy.control_events = points;
+            self.tracks[index].clips.push(copy);
+        }
+        for (index, mut copy) in audio_copies {
+            copy.id = self.allocate_id();
+            self.tracks[index].audio_clips.push(copy);
+        }
+        for (index, slot, param_index, point) in auto_copies {
+            let track = &mut *self.tracks[index];
+            let lane = match (slot, param_index) {
+                (0, _) => &mut track.volume_automation,
+                (1, _) => &mut track.pan_automation,
+                _ => match param_index.and_then(|i| track.param_automation.get_mut(i)) {
+                    Some(param) => &mut param.lane,
+                    None => continue,
+                },
+            };
+            lane.points.push(point);
+            lane.points.sort_by_key(|p| p.tick);
+        }
+        for mut marker in marker_copies {
+            marker.id = self.allocate_id();
+            self.markers.push(marker);
+        }
+        self.markers.sort_by_key(|m| m.tick);
+        self.tempo_points.extend(tempo_copies);
+        normalize_tempo_points(&mut self.tempo_points);
+    }
+
     /// Flattens all project track clips into a sorted immutable [`SequenceData`] snapshot.
     ///
     /// Includes events from all tracks regardless of `muted` or `solo` flags because the
@@ -2314,45 +2876,79 @@ impl Project {
                     continue;
                 }
                 let clip_end = clip.start_tick.saturating_add(clip.length_ticks);
+                // Looped clips tile their pattern (notes + controls) every cycle.
+                let cycle = if clip.looped {
+                    clip.loop_cycle_ticks()
+                } else {
+                    clip.length_ticks.max(1)
+                };
+                let iterations = if clip.looped {
+                    clip.length_ticks.div_ceil(cycle).max(1)
+                } else {
+                    1
+                };
                 for point in &clip.control_events {
-                    if point.tick < clip.length_ticks && point.kind.is_persistable() {
-                        control_events.push(crate::command::ControlEvent {
-                            tick: clip.start_tick.saturating_add(point.tick),
-                            track_id: track.id,
-                            kind: point.kind,
-                            value: point.kind.clamp_value(point.value),
-                        });
+                    if point.tick < cycle && point.kind.is_persistable() {
+                        for iter in 0..iterations {
+                            let local = iter * cycle + point.tick;
+                            if local >= clip.length_ticks {
+                                break;
+                            }
+                            control_events.push(crate::command::ControlEvent {
+                                tick: clip.start_tick.saturating_add(local),
+                                track_id: track.id,
+                                kind: point.kind,
+                                value: point.kind.clamp_value(point.value),
+                            });
+                        }
                     }
                 }
                 for note in &clip.notes {
-                    if note.start_tick >= clip.length_ticks {
-                        continue;
-                    }
-                    let start = clip.start_tick.saturating_add(note.start_tick);
-                    let raw_end = start.saturating_add(note.duration_ticks.max(1));
-                    let end = raw_end.min(clip_end);
-                    if end <= start {
+                    if note.start_tick >= cycle {
                         continue;
                     }
                     let velocity = note.velocity.clamp(1, 127);
                     let pitch = note.pitch.min(127);
 
-                    events.push(NoteEvent {
-                        tick: start,
-                        kind: NoteEventKind::NoteOn,
-                        track_id: track.id,
-                        note_id: note.id,
-                        pitch,
-                        velocity,
-                    });
-                    events.push(NoteEvent {
-                        tick: end,
-                        kind: NoteEventKind::NoteOff,
-                        track_id: track.id,
-                        note_id: note.id,
-                        pitch,
-                        velocity: 0,
-                    });
+                    for iter in 0..iterations {
+                        let iter_offset = iter * cycle;
+                        let start = clip
+                            .start_tick
+                            .saturating_add(iter_offset + note.start_tick);
+                        let cycle_end = clip
+                            .start_tick
+                            .saturating_add(iter_offset + cycle)
+                            .min(clip_end);
+                        let end = start
+                            .saturating_add(note.duration_ticks.max(1))
+                            .min(cycle_end);
+                        if end <= start {
+                            continue;
+                        }
+                        // Iterations get deterministic collision-free IDs so the
+                        // index/synth never confuse overlapping repeats.
+                        let note_id = if iter == 0 {
+                            note.id
+                        } else {
+                            ((iter) << 44) ^ (note.id & 0x0FFF_FFFF_FFFF) | (1_u64 << 63)
+                        };
+                        events.push(NoteEvent {
+                            tick: start,
+                            kind: NoteEventKind::NoteOn,
+                            track_id: track.id,
+                            note_id,
+                            pitch,
+                            velocity,
+                        });
+                        events.push(NoteEvent {
+                            tick: end,
+                            kind: NoteEventKind::NoteOff,
+                            track_id: track.id,
+                            note_id,
+                            pitch,
+                            velocity: 0,
+                        });
+                    }
                 }
             }
         }
@@ -2483,6 +3079,8 @@ mod tests {
             trimmed_notes: Vec::new(),
             offset_ticks: 0,
             control_events: Vec::new(),
+            looped: false,
+            loop_length_ticks: None,
         }
     }
 
@@ -2730,6 +3328,261 @@ mod tests {
             clean.next_id > 9003,
             "control point IDs stay in the global space"
         );
+    }
+
+    #[test]
+    fn looped_clip_compiles_tiled_notes_with_distinct_ids() {
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let clip = project.add_clip(track, "Loop", 0, 1_920).unwrap();
+        let n1 = project.add_note(track, clip, 90, 100, 0, 240).unwrap();
+        let n2 = project.add_note(track, clip, 91, 100, 480, 960).unwrap();
+        assert!(project.set_clip_looped(track, clip, true));
+        assert!(
+            !project.set_clip_looped(track, clip, true),
+            "no-op recounts"
+        );
+        assert_eq!(
+            project.clip(track, clip).unwrap().loop_length_ticks,
+            Some(1_920),
+            "first enable captures the clip length as the cycle"
+        );
+        project.clip_mut(track, clip).unwrap().loop_length_ticks = Some(960);
+
+        let seq = project.compile_sequence();
+        let ons = |pitch: u8| -> Vec<(u64, u64)> {
+            seq.events
+                .iter()
+                .filter(|e| e.pitch == pitch && e.kind == NoteEventKind::NoteOn && e.tick < 1_920)
+                .map(|e| (e.tick, e.note_id))
+                .collect()
+        };
+        let iter1 = ((1_u64) << 44) ^ (n1 & 0x0FFF_FFFF_FFFF) | (1_u64 << 63);
+        assert_eq!(ons(90), vec![(0, n1), (960, iter1)]);
+        assert_eq!(
+            ons(91).iter().map(|(tick, _)| *tick).collect::<Vec<_>>(),
+            vec![480, 1_440]
+        );
+        // The crossing note clamps to each cycle end (960, then clip end 1920).
+        let offs91: Vec<u64> = seq
+            .events
+            .iter()
+            .filter(|e| e.pitch == 91 && e.kind == NoteEventKind::NoteOff && e.tick <= 1_920)
+            .map(|e| e.tick)
+            .collect();
+        assert_eq!(offs91, vec![960, 1_920]);
+        let _ = n2;
+    }
+
+    fn section_fixture() -> (Project, u64, u64, u64, u64) {
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let demo_clip = project.tracks[0].clips[0].id;
+        project.tracks[0].clips[0].notes.clear();
+        project.tracks[0].clips[0].control_events.clear();
+        let a = project.add_clip(track, "A", 0, 3_840).unwrap();
+        project.add_note(track, a, 60, 100, 0, 480).unwrap();
+        project.add_note(track, a, 62, 100, 1_920, 480).unwrap();
+        let b = project.add_clip(track, "B", 3_840, 3_840).unwrap();
+        project.add_note(track, b, 64, 100, 0, 480).unwrap();
+        let audio = project
+            .add_audio_clip(track, "AU", "take.wav", 960, 3_840)
+            .unwrap();
+        project.tracks[0].clips.retain(|c| c.id != demo_clip);
+        project.audio_clip_mut(track, audio).unwrap().offset_secs = 0.25;
+        project.add_marker(1_920);
+        project.add_marker(3_840);
+        project.tempo_points = vec![
+            TempoPoint {
+                tick: 1_920,
+                bpm: 100.0,
+            },
+            TempoPoint {
+                tick: 3_840,
+                bpm: 140.0,
+            },
+        ];
+        let track_mut = project.track_mut(track).unwrap();
+        track_mut.volume_automation = AutomationLane {
+            enabled: true,
+            points: vec![
+                AutomationPoint {
+                    tick: 0,
+                    value: 0.5,
+                    curve: 0.0,
+                },
+                AutomationPoint {
+                    tick: 1_920,
+                    value: 0.8,
+                    curve: 0.0,
+                },
+                AutomationPoint {
+                    tick: 7_680,
+                    value: 0.2,
+                    curve: 0.0,
+                },
+            ],
+        };
+        (project, track, a, b, audio)
+    }
+
+    #[test]
+    fn insert_time_splits_straddlers_and_shifts_everything_after() {
+        let (mut project, track, a, b, audio) = section_fixture();
+        project.insert_time(1_920, 960);
+
+        let clips: Vec<_> = project
+            .track(track)
+            .unwrap()
+            .clips
+            .iter()
+            .map(|c| (c.start_tick, c.length_ticks))
+            .collect();
+        // A split at 1920 (left 0..1920, right shifted to 2880), B shifted to 4800.
+        assert!(clips.contains(&(0, 1_920)), "{clips:?}");
+        assert!(clips.contains(&(2_880, 1_920)), "{clips:?}");
+        assert!(clips.contains(&(4_800, 3_840)), "{clips:?}");
+        let _ = b;
+        // Audio straddler at 1920: right half slips by 960 ticks = 0.5 s at 120 BPM.
+        let audio_clips: Vec<_> = project
+            .track(track)
+            .unwrap()
+            .audio_clips
+            .iter()
+            .map(|c| (c.start_tick, c.length_ticks, c.offset_secs))
+            .collect();
+        assert_eq!(audio_clips.len(), 2);
+        assert_eq!(audio_clips[0].0, 960);
+        assert_eq!(audio_clips[1].0, 2_880);
+        assert!((audio_clips[1].2 - 0.75).abs() < 1e-9, "{audio_clips:?}");
+        let _ = (a, audio);
+
+        assert_eq!(
+            project.markers.iter().map(|m| m.tick).collect::<Vec<_>>(),
+            vec![2_880, 4_800]
+        );
+        assert_eq!(
+            project
+                .tempo_points
+                .iter()
+                .map(|p| p.tick)
+                .collect::<Vec<_>>(),
+            vec![2_880, 4_800]
+        );
+        let auto_ticks: Vec<u64> = project
+            .track(track)
+            .unwrap()
+            .volume_automation
+            .points
+            .iter()
+            .map(|p| p.tick)
+            .collect();
+        assert_eq!(auto_ticks, vec![0, 2_880, 8_640]);
+    }
+
+    #[test]
+    fn delete_time_ripples_and_removes_inside_content() {
+        let (mut project, track, _, _, audio) = section_fixture();
+        project.delete_time(960, 2_880);
+
+        let clips: Vec<_> = project
+            .track(track)
+            .unwrap()
+            .clips
+            .iter()
+            .map(|c| (c.start_tick, c.length_ticks))
+            .collect();
+        // A edges survive: 0..960 and shifted 960..1920; B shifts to 1920.
+        assert!(clips.contains(&(0, 960)), "{clips:?}");
+        assert!(clips.contains(&(960, 960)), "{clips:?}");
+        assert!(clips.contains(&(1_920, 3_840)), "{clips:?}");
+        // The note at local 1920 fell inside the deleted range.
+        let surviving_pitches: Vec<u8> = project
+            .track(track)
+            .unwrap()
+            .clips
+            .iter()
+            .flat_map(|c| c.notes.iter().map(|n| n.pitch))
+            .collect();
+        assert_eq!(surviving_pitches, vec![60, 64]);
+        let _ = audio;
+
+        assert_eq!(
+            project.markers.iter().map(|m| m.tick).collect::<Vec<_>>(),
+            vec![1_920]
+        );
+        assert_eq!(
+            project
+                .tempo_points
+                .iter()
+                .map(|p| (p.tick, p.bpm))
+                .collect::<Vec<_>>(),
+            vec![(1_920, 140.0)]
+        );
+        let auto_ticks: Vec<u64> = project
+            .track(track)
+            .unwrap()
+            .volume_automation
+            .points
+            .iter()
+            .map(|p| p.tick)
+            .collect();
+        assert_eq!(auto_ticks, vec![0, 5_760]);
+    }
+
+    #[test]
+    fn duplicate_time_copies_the_section_into_inserted_space() {
+        let (mut project, track, _, b, audio) = section_fixture();
+        project.duplicate_time(960, 2_880);
+
+        // Original B shifted by the insert; the copy of A's [960,2880) slice sits at 2880.
+        let clip_b = project.clip(track, b).unwrap();
+        assert_eq!(clip_b.start_tick, 5_760);
+        let copies: Vec<_> = project
+            .track(track)
+            .unwrap()
+            .clips
+            .iter()
+            .filter(|c| c.start_tick == 2_880 && c.length_ticks == 1_920)
+            .collect();
+        assert_eq!(copies.len(), 1);
+        assert_eq!(copies[0].notes.len(), 1);
+        assert_eq!(
+            (copies[0].notes[0].start_tick, copies[0].notes[0].pitch),
+            (960, 62)
+        );
+        // Audio copy restarts the window at the slice start with no fade-out.
+        let audio_copies: Vec<_> = project
+            .track(track)
+            .unwrap()
+            .audio_clips
+            .iter()
+            .filter(|c| c.start_tick == 2_880)
+            .collect();
+        assert_eq!(audio_copies.len(), 1);
+        assert_eq!(audio_copies[0].length_ticks, 1_920);
+        assert_eq!(audio_copies[0].fade_out_ticks, 0);
+        let _ = audio;
+
+        assert_eq!(
+            project.markers.iter().map(|m| m.tick).collect::<Vec<_>>(),
+            vec![1_920, 3_840, 5_760]
+        );
+        assert!(
+            project
+                .tempo_points
+                .iter()
+                .any(|p| p.tick == 3_840 && p.bpm == 100.0)
+        );
+        let auto_ticks: Vec<u64> = project
+            .track(track)
+            .unwrap()
+            .volume_automation
+            .points
+            .iter()
+            .map(|p| p.tick)
+            .collect();
+        assert!(auto_ticks.contains(&3_840), "{auto_ticks:?}");
     }
 
     #[test]
@@ -3107,6 +3960,8 @@ mod tests {
                     value: 4096,
                 },
             ],
+            looped: false,
+            loop_length_ticks: None,
         };
         let clip_empty = Clip {
             trimmed_notes: Vec::new(),
@@ -3123,6 +3978,8 @@ mod tests {
                 duration_ticks: 480,
             }],
             control_events: Vec::new(),
+            looped: false,
+            loop_length_ticks: None,
         };
 
         let mut project = Project::demo_4bar();
