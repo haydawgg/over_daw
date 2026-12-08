@@ -1589,21 +1589,62 @@ impl eframe::App for DawApp {
                         self.show_shortcuts = !self.show_shortcuts;
                     }
 
-                    // The workspace switcher lives in the menu bar rather than in a row of
-                    // its own, leaving that height to the editors.
-                    ui.add_space(10.0);
-                    theme::tabs(
-                        ui,
-                        &mut self.bottom_tab,
-                        &[
-                            (BottomTab::PianoRoll, "Arrange"),
-                            (BottomTab::Mixer, "Mixer"),
-                        ],
-                    );
+                    ui.add_space(8.0);
+                    theme::divider_v(ui, 16.0);
+                    ui.add_space(4.0);
 
-                    ui.add_space(10.0);
+                    // Quick undo/redo with live step names, matching the editor shortcuts.
+                    let undo_tip = self
+                        .history
+                        .undo_labels(&self.project)
+                        .last()
+                        .map(|label| format!("Undo: {label} ({})", shortcut(&ctx, egui::Key::Z)))
+                        .unwrap_or_else(|| {
+                            format!("Nothing to undo ({})", shortcut(&ctx, egui::Key::Z))
+                        });
+                    if ui
+                        .add_enabled(
+                            self.history.can_undo(),
+                            theme::Button::icon(theme::Icon::Undo)
+                                .kind(theme::Kind::Ghost)
+                                .tooltip(undo_tip),
+                        )
+                        .clicked()
+                    {
+                        self.perform_undo(ui_time);
+                        skip_frame_undo = true;
+                    }
+                    let redo_tip = self
+                        .history
+                        .redo_labels(&self.project)
+                        .first()
+                        .map(|label| {
+                            format!("Redo: {label} ({})", shift_shortcut(&ctx, egui::Key::Z))
+                        })
+                        .unwrap_or_else(|| {
+                            format!("Nothing to redo ({})", shift_shortcut(&ctx, egui::Key::Z))
+                        });
+                    if ui
+                        .add_enabled(
+                            self.history.can_redo(),
+                            theme::Button::icon(theme::Icon::Redo)
+                                .kind(theme::Kind::Ghost)
+                                .tooltip(redo_tip),
+                        )
+                        .clicked()
+                    {
+                        self.perform_redo(ui_time);
+                        skip_frame_undo = true;
+                    }
+
+                    ui.add_space(6.0);
+
                     if let Some(draft) = &mut self.project_title_draft {
-                        let edit = ui.add(egui::TextEdit::singleline(draft).desired_width(130.0));
+                        let edit = ui.add(
+                            egui::TextEdit::singleline(draft)
+                                .desired_width(140.0)
+                                .font(theme::typography::body_medium()),
+                        );
                         if !edit.has_focus() && !edit.lost_focus() {
                             edit.request_focus();
                         }
@@ -1618,79 +1659,128 @@ impl eframe::App for DawApp {
                             }
                             self.project_title_draft = None;
                         }
-                    } else if ui
-                        .button(&self.project.name)
-                        .on_hover_text("Rename project")
-                        .clicked()
-                    {
-                        self.project_title_draft = Some(self.project.name.clone());
-                    }
-                    if self.is_dirty {
-                        let save_hint = format!(
-                            "Unsaved changes. Click to save ({}).",
-                            shortcut(&ctx, egui::Key::S)
-                        );
+                    } else {
+                        let max_chars = if compact { 14 } else { 24 };
+                        let title: String = if self.project.name.chars().count() > max_chars {
+                            let short: String =
+                                self.project.name.chars().take(max_chars - 2).collect();
+                            format!("{short}…")
+                        } else {
+                            self.project.name.clone()
+                        };
+                        let save_state = if self.is_dirty {
+                            "Unsaved changes"
+                        } else if self.current_project_path.is_some() {
+                            "All changes saved"
+                        } else {
+                            "Not saved yet"
+                        };
                         if ui
                             .add(
-                                egui::Label::new(
-                                    egui::RichText::new("Unsaved · Ctrl+S")
-                                        .size(11.0)
-                                        .color(theme::role::SOLO),
-                                )
-                                .sense(egui::Sense::click()),
+                                theme::Button::new(title)
+                                    .kind(theme::Kind::Ghost)
+                                    .pill()
+                                    .tooltip(format!(
+                                        "{} · {save_state} · click to rename",
+                                        self.project.name
+                                    )),
                             )
+                            .clicked()
+                        {
+                            self.project_title_draft = Some(self.project.name.clone());
+                        }
+                    }
+                    if self.is_dirty {
+                        let save_key = shortcut(&ctx, egui::Key::S);
+                        let (dot_rect, dot) =
+                            ui.allocate_exact_size(egui::vec2(10.0, 20.0), egui::Sense::click());
+                        dot.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::Role::Button, true, "Unsaved changes")
+                        });
+                        let radius = if dot.hovered() { 4.0 } else { 3.0 };
+                        ui.painter()
+                            .circle_filled(dot_rect.center(), radius, theme::role::SOLO);
+                        if dot
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text(save_hint)
+                            .on_hover_text(format!("Unsaved changes — click to save ({save_key})"))
                             .clicked()
                         {
                             self.save_project_or_pick(false, ui_time);
                         }
-                    } else if self.current_project_path.is_some() {
-                        ui.weak("Saved");
+                    }
+
+                    // Center: command/search bar. Collapses to a compact icon at narrow widths.
+                    let narrow = ui.max_rect().width() < 1180.0;
+                    let right_reserve = if compact {
+                        280.0
+                    } else if narrow {
+                        336.0
+                    } else {
+                        360.0
+                    };
+                    let search_avail =
+                        (ui.max_rect().right() - ui.cursor().left() - right_reserve - 16.0)
+                            .max(0.0);
+                    let search_w = if search_avail >= 180.0 {
+                        search_avail.min(220.0)
+                    } else {
+                        24.0
+                    };
+                    let center_gap = ((search_avail - search_w) * 0.5).max(6.0);
+                    ui.add_space(center_gap);
+                    if theme::search_trigger(
+                        ui,
+                        "Search commands…",
+                        &shortcut(&ctx, egui::Key::K),
+                        search_w,
+                    )
+                    .on_hover_text("Search commands, tracks, and plug-ins (Ctrl+K)")
+                    .clicked()
+                    {
+                        self.palette.open();
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        use theme::{Button, Icon, OnStyle, palette, role};
+                        use theme::{Button, Icon, Kind, OnStyle, role};
                         let online = self.audio_host.is_some();
+                        let audio_label = match (online, narrow) {
+                            (true, false) => "Audio & MIDI",
+                            (true, true) => "Audio",
+                            (false, false) => "Audio Offline",
+                            (false, true) => "Offline",
+                        };
                         if ui
                             .add(
-                                Button::new(if online {
-                                    "Audio & MIDI"
-                                } else {
-                                    "Audio Offline"
-                                })
-                                .small()
-                                .toggled(self.show_audio_settings, role::ACCENT, OnStyle::Tint)
-                                .tooltip("Audio output and MIDI input settings"),
+                                Button::new(audio_label)
+                                    .pill()
+                                    .leading_dot(if online { role::ONLINE } else { role::DANGER })
+                                    .toggled(self.show_audio_settings, role::ACCENT, OnStyle::Tint)
+                                    .tooltip("Audio output and MIDI input settings"),
                             )
                             .clicked()
                         {
                             self.show_audio_settings = !self.show_audio_settings;
                         }
-                        theme::status_dot(ui, if online { role::ONLINE } else { role::DANGER });
                         if ui
                             .add(
-                                // Exporting is an end-of-session task, not what the main view
-                                // is for, so it doesn't take the one Primary button.
                                 Button::new("Export")
-                                    .small()
+                                    .pill()
                                     .tooltip("Render the song to a WAV file"),
                             )
                             .clicked()
                         {
                             self.files.export.open = !self.files.export.open;
                         }
-                        ui.add_space(6.0);
-                        let (rect, _) =
-                            ui.allocate_exact_size(egui::vec2(1.0, 16.0), egui::Sense::hover());
-                        ui.painter().rect_filled(rect, 0.0, palette::BORDER);
-                        ui.add_space(6.0);
+                        ui.add_space(2.0);
+                        theme::divider_v(ui, 16.0);
+                        ui.add_space(2.0);
                         if ui
                             .add(
-                                Button::new("Keyboard")
-                                    .small()
+                                Button::icon(Icon::Piano)
+                                    .kind(Kind::Ghost)
                                     .toggled(self.show_keyboard_panel, role::ACCENT, OnStyle::Tint)
-                                    .tooltip("Show the on-screen keyboard"),
+                                    .accessible_label("Keyboard Panel")
+                                    .tooltip("Show or hide the on-screen keyboard"),
                             )
                             .clicked()
                         {
@@ -1703,16 +1793,34 @@ impl eframe::App for DawApp {
                         };
                         if ui
                             .add(
-                                Button::new("Inspector")
-                                    .small()
+                                Button::icon(Icon::Sliders)
+                                    .kind(Kind::Ghost)
                                     .toggled(*inspector, role::ACCENT, OnStyle::Tint)
-                                    .tooltip("Show the track inspector"),
+                                    .accessible_label("Track Inspector")
+                                    .tooltip("Show or hide the Track Inspector"),
                             )
                             .clicked()
                         {
                             *inspector = !*inspector;
                         }
-                        let _ = Icon::Window;
+                        ui.add_space(2.0);
+                        theme::divider_v(ui, 16.0);
+                        ui.add_space(2.0);
+                        let options = [
+                            (BottomTab::PianoRoll, "Arrange"),
+                            (BottomTab::Mixer, "Mixer"),
+                        ];
+                        let mut tab = self.bottom_tab;
+                        if theme::segmented_with_tips(
+                            ui,
+                            "workspace_view",
+                            &mut tab,
+                            &options,
+                            &["Arrangement and editors", "Mixing console"],
+                            theme::Size::Medium,
+                        ) {
+                            self.bottom_tab = tab;
+                        }
                     });
                 });
 
