@@ -31,6 +31,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("Toggle ghost notes", ""),
     ("Open instrument parameters", ""),
     ("Open effect parameters", ""),
+    ("Scan CLAP Plug-ins", ""),
     ("Open project", ""),
     ("Save project", "Ctrl+S"),
     ("Open demo", ""),
@@ -142,6 +143,16 @@ impl DawApp {
                 }
             }
             "Release all notes" => self.panic_all_notes(),
+            "Scan CLAP Plug-ins" => {
+                if self.clap.scan_rx.is_none() {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    self.clap.scan_rx = Some(rx);
+                    std::thread::spawn(move || {
+                        let _ = tx.send(crate::plugin_worker::scan());
+                    });
+                    self.set_status("Scanning CLAP plug-ins…", false, time);
+                }
+            }
             "Toggle metronome" => {
                 self.metronome_enabled = !self.metronome_enabled;
                 self.send_metronome_params();
@@ -192,14 +203,21 @@ impl DawApp {
                                 .add_clip(id, "MIDI clip", self.transport.playhead_tick, length)
                                 .map(SelectedClip::Midi);
                             self.bottom_tab = BottomTab::PianoRoll;
+                            self.editor_focus = EditorFocus::PianoRoll;
                         }
                     }
                     "Add marker" => {
                         self.project.add_marker(self.transport.playhead_tick);
                     }
                     "Toggle volume automation" => {
-                        if let Some(track) = self.active_track_mut() {
+                        let toggled = self.active_track_mut().map(|track| {
                             track.volume_automation.enabled = !track.volume_automation.enabled;
+                            (track.id, track.volume_automation.enabled)
+                        });
+                        if let Some((track_id, true)) = toggled {
+                            self.timeline
+                                .automation_view
+                                .insert(track_id, crate::timeline::AutoParam::Volume);
                         }
                     }
                     _ => {}

@@ -2148,6 +2148,14 @@ impl Widget for Slider<'_> {
                 *self.value = self.denormalize(t);
             }
             if response.has_focus() {
+                // Editors drawn before this slider's panel consult
+                // `slider_has_focus` so their arrow shortcuts don't steal keys.
+                ui.ctx().data_mut(|data| {
+                    data.insert_persisted(
+                        egui::Id::NULL.with("theme_slider_focus"),
+                        response.id.value(),
+                    );
+                });
                 let steps = ui.input_mut(|i| {
                     let modifiers = i.modifiers;
                     if modifiers.command || modifiers.ctrl || modifiers.alt {
@@ -2365,6 +2373,20 @@ impl Widget for Slider<'_> {
         }
         response
     }
+}
+
+/// Whether a themed slider currently owns keyboard focus. Editors drawn
+/// before the panel containing the focused slider (the audio-clip panel and
+/// floating plug-in windows paint after the editors) consult this so their
+/// arrow-key shortcuts do not steal keys from the slider. The focused
+/// widget's id is compared live, so a stale registration can never match a
+/// widget that does not currently hold focus.
+pub fn slider_has_focus(ctx: &egui::Context) -> bool {
+    let Some(focused) = ctx.memory(|memory| memory.focused()) else {
+        return false;
+    };
+    ctx.data_mut(|data| data.get_persisted::<u64>(egui::Id::NULL.with("theme_slider_focus")))
+        .is_some_and(|slider| slider == focused.value())
 }
 
 /// Paints the play triangle morphing into pause bars (`t` 0 → 1).

@@ -748,6 +748,21 @@ impl DawApp {
             // first so undo returns to exactly what was heard.
             self.snapshot_clap_states_into_project();
             self.history.record_snapshot(&self.project);
+            // The snapshot holds the pre-edit state (lane still Read); switching
+            // the lane Off now folds into the same single undo step.
+            let mut switched_off = false;
+            for (param_id, _) in &edited_params {
+                switched_off |=
+                    switch_param_lane_off(&mut self.project, track_id, automation_slot, *param_id);
+            }
+            if switched_off {
+                self.set_status(
+                    "Parameter edited by hand; its automation lane is Off (Read) — \
+                     re-enable Read in the lane to let automation drive it again",
+                    false,
+                    ui_time,
+                );
+            }
         }
         if !edited_params.is_empty() {
             if let Some(ch) = &mut self.channels {
@@ -763,6 +778,34 @@ impl DawApp {
             self.is_dirty = true;
         }
         self.clap.param_gesture = param_held;
+    }
+}
+
+/// Hand-editing a parameter overrides its automation: switch the lane Off
+/// (points are kept) so the ear wins over Read. Returns whether a lane was
+/// switched. Callers must snapshot the pre-edit project *before* calling
+/// this, so one Undo restores both the value and Read.
+fn switch_param_lane_off(
+    project: &mut daw_core::Project,
+    track_id: u64,
+    slot: u8,
+    param_id: u32,
+) -> bool {
+    let Some(track) = project.track_mut(track_id) else {
+        return false;
+    };
+    let Some(lane) = track
+        .param_automation
+        .iter_mut()
+        .find(|lane| lane.slot == slot && lane.param_id == param_id)
+    else {
+        return false;
+    };
+    if lane.lane.is_active() {
+        lane.lane.enabled = false;
+        true
+    } else {
+        false
     }
 }
 
@@ -828,5 +871,81 @@ mod tests {
         let track = app.project.track(track_id).unwrap();
         assert_eq!(track.param_automation.len(), 1, "lane survives a redraw");
         assert!(track.clap_instrument.is_some());
+    }
+
+    fn app_with_read_lane() -> (DawApp, u64) {
+        let mut app = DawApp::new();
+        app.project = daw_core::Project::demo_4bar();
+        let track_id = app.project.tracks[0].id;
+        let mut lane = daw_core::AutomationLane {
+            enabled: true,
+            points: Vec::new(),
+        };
+        lane.insert_point(0, 0.25);
+        app.project
+            .track_mut(track_id)
+            .unwrap()
+            .param_automation
+            .push(daw_core::ParamLane {
+                slot: 1,
+                param_id: 5,
+                name: "Makeup".to_owned(),
+                min: 0.0,
+                max: 24.0,
+                stepped: false,
+                lane,
+            });
+        (app, track_id)
+    }
+
+    #[test]
+    fn floating_param_edit_switches_lane_off_in_the_same_undo_step() {
+        // The floating Parameters… window records its snapshot first (pre-edit
+        // state, lane still Read), then switches the lane Off.
+        let (mut app, track_id) = app_with_read_lane();
+        let before = app.project.clone();
+        app.history.record_snapshot(&before);
+        assert!(switch_param_lane_off(&mut app.project, track_id, 1, 5));
+        assert!(
+            !app.project.track(track_id).unwrap().param_automation[0]
+                .lane
+                .enabled
+        );
+        assert_eq!(app.history.undo_len(), 1);
+
+        let restored = app.history.undo(&app.project).unwrap();
+        assert!(
+            restored.track(track_id).unwrap().param_automation[0]
+                .lane
+                .enabled,
+            "one Undo restores the lane to Read"
+        );
+        assert_eq!(app.history.undo_len(), 0);
+    }
+
+    #[test]
+    fn in_frame_param_edit_switches_lane_off_without_double_recording() {
+        // The in-frame (inline) ordering: the frame clone is the pre-edit
+        // snapshot, so commit_frame_undo must record exactly one step.
+        let (mut app, track_id) = app_with_read_lane();
+        let frame_before = app.project.clone();
+        assert!(switch_param_lane_off(&mut app.project, track_id, 1, 5));
+        let mut gesture = false;
+        crate::commit_frame_undo(
+            &mut app.history,
+            &mut gesture,
+            &app.project,
+            Some(&frame_before),
+            false,
+            true,
+        );
+        assert_eq!(app.history.undo_len(), 1);
+        let restored = app.history.undo(&app.project).unwrap();
+        assert!(
+            restored.track(track_id).unwrap().param_automation[0]
+                .lane
+                .enabled,
+            "one Undo restores the lane to Read"
+        );
     }
 }

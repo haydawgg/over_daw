@@ -43,6 +43,22 @@ impl DawApp {
             self.selected_clip = None;
             self.update_dirty_state();
         }
+        // Ctrl+Shift+D duplicates in the Mixer too (its context menu advertises
+        // the shortcut; the timeline only handles it when it owns focus).
+        if self.bottom_tab == BottomTab::Mixer
+            && !self.gesture_in_progress
+            && ctx.input_mut(|i| {
+                i.consume_key(
+                    egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                    egui::Key::D,
+                )
+            })
+            && let Some(id) = self.active_track_id()
+        {
+            self.history.record_snapshot(&self.project);
+            self.duplicate_track(id, ui_time);
+            self.update_dirty_state();
+        }
 
         ctx.input_mut(|input| {
             // Check Ctrl/Cmd chords FIRST so Z/Y/S shortcuts never trigger QWERTY piano or octave shifts.

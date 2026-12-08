@@ -308,6 +308,11 @@ impl DawApp {
         self.selected_track_id = self.project.tracks.first().map(|track| track.id);
         self.selected_clip = first_selected_clip(&self.project, self.selected_track_id);
         self.bottom_tab = crate::BottomTab::PianoRoll;
+        // A project switch can land here from the recovery dialog, after the
+        // central panel already ran its tab-change focus reset.
+        if self.editor_focus == crate::EditorFocus::Mixer {
+            self.editor_focus = crate::EditorFocus::Timeline;
+        }
         self.sync_project_to_engine(true, Some(ui_time));
     }
 
