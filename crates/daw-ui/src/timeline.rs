@@ -299,6 +299,9 @@ pub struct TimelineView {
     /// Ruler right-click target: `(marker under the pointer, snapped tick)`.
     ruler_menu: (Option<u64>, u64),
     pub(crate) file_drop_target: Option<(u64, u64)>,
+    /// Pointer is below the last track lane: dropping imports onto a new
+    /// track created at this snapped tick.
+    pub(crate) file_drop_new_track_tick: Option<u64>,
     pub(crate) viewport_ticks: Option<(u64, u64)>,
     pub(crate) follow_playhead: bool,
     /// Automation points move/duplicate/delete along with their clips.
@@ -312,6 +315,12 @@ pub struct TimelineView {
     /// First track header's rect from the last frame (test positioning).
     #[cfg(test)]
     pub(crate) last_track_header_rect: Option<egui::Rect>,
+    /// Per-track header rects from the last frame (test positioning).
+    #[cfg(test)]
+    pub(crate) last_track_header_rects: Vec<(u64, egui::Rect)>,
+    /// Per-track lane rects from the last frame (test positioning).
+    #[cfg(test)]
+    pub(crate) last_lane_rects: Vec<(u64, egui::Rect)>,
 }
 
 impl Default for TimelineView {
@@ -342,6 +351,7 @@ impl Default for TimelineView {
             marker_renaming: None,
             ruler_menu: (None, 0),
             file_drop_target: None,
+            file_drop_new_track_tick: None,
             viewport_ticks: None,
             follow_playhead: false,
             auto_follow: true,
@@ -350,6 +360,10 @@ impl Default for TimelineView {
             zoom_anchor: None,
             #[cfg(test)]
             last_track_header_rect: None,
+            #[cfg(test)]
+            last_track_header_rects: Vec::new(),
+            #[cfg(test)]
+            last_lane_rects: Vec::new(),
         }
     }
 }
@@ -448,6 +462,7 @@ impl TimelineView {
             self.last_ruler_seek = None;
         }
         self.file_drop_target = None;
+        self.file_drop_new_track_tick = None;
 
         // Toolbar row.
         let view_width = ui.available_width();
@@ -837,6 +852,11 @@ Shift+drag: draw a new loop · right-click: add a marker (or press M)",
         let mut lanes_viewport = egui::Rect::NOTHING;
         let mut clip_has_focus = false;
         let mut lane_rects = Vec::with_capacity(project.tracks.len());
+        #[cfg(test)]
+        {
+            self.last_track_header_rects.clear();
+            self.last_lane_rects.clear();
+        }
         let mut horizontal_scroll = egui::ScrollArea::horizontal()
             .id_salt("timeline_horizontal_scroll")
             .auto_shrink([false, false]);
@@ -869,9 +889,14 @@ Shift+drag: draw a new loop · right-click: add a marker (or press M)",
                             let muted = project.tracks[idx].muted;
                             let solo = project.tracks[idx].solo;
                             // Silent because another track is soloed (not muted itself).
-                            let solo_silenced =
-                                !solo && !muted && !project.tracks[idx].is_return()
-                                    && project.tracks.iter().any(|t| t.solo && !t.is_return());
+                            let solo_silenced = !solo
+                                && !muted
+                                && !project.tracks[idx].is_return()
+                                && project.tracks.iter().any(|t| t.solo && !t.is_return())
+                                && !daw_core::Track::solo_audible(
+                                    &project.tracks[idx],
+                                    &project.tracks,
+                                );
                             let armed = project.tracks[idx].armed;
                             let monitor = project.tracks[idx].monitor_input;
                             let accepts_clips = project.tracks[idx].accepts_clips();
@@ -890,6 +915,8 @@ Shift+drag: draw a new loop · right-click: add a marker (or press M)",
                                     self.last_track_header_rect = Some(row_rect);
                                 }
                             }
+                            #[cfg(test)]
+                            self.last_track_header_rects.push((track_id, row_rect));
                             if row_resp.drag_started() {
                                 self.track_drag = Some(track_id);
                             }
@@ -1138,17 +1165,29 @@ Double-click or press F2 to rename · right-click for track options"
                                         if compact_rows { btn.small() } else { btn }
                                     };
                                     if !accepts_clips {
-                                        let (label, tip) = if is_return {
-                                            ("RETURN", "Return track: fed by other tracks' sends")
+                                        let (label, tip, color) = if is_return {
+                                            (
+                                                "RETURN",
+                                                "Return track: fed by other tracks' sends",
+                                                theme::role::MONITOR,
+                                            )
                                         } else if project.tracks[idx].is_group() {
-                                            ("GROUP", "Group bus: sums its member tracks")
+                                            (
+                                                "GROUP",
+                                                "Group bus: sums its member tracks",
+                                                theme::role::ACCENT,
+                                            )
                                         } else {
-                                            ("FROZEN", "Frozen track: plays its rendered audio; unfreeze to edit")
+                                            (
+                                                "FROZEN",
+                                                "Frozen track: plays its rendered audio; unfreeze to edit",
+                                                theme::palette::TEXT_MUTED,
+                                            )
                                         };
                                         ui.label(
                                             egui::RichText::new(label)
                                                 .size(10.0)
-                                                .color(theme::palette::TEXT_MUTED),
+                                                .color(color),
                                         )
                                         .on_hover_text(tip);
                                     } else {
@@ -1473,7 +1512,11 @@ Double-click or press F2 to rename · right-click for track options"
                                 let track_muted = project.tracks[track_idx].muted
                                     || (!project.tracks[track_idx].solo
                                         && !project.tracks[track_idx].is_return()
-                                        && project.tracks.iter().any(|t| t.solo && !t.is_return()));
+                                        && project.tracks.iter().any(|t| t.solo && !t.is_return())
+                                        && !daw_core::Track::solo_audible(
+                                            &project.tracks[track_idx],
+                                            &project.tracks,
+                                        ));
 
                                 let (lane_rect, lane_resp) = ui.allocate_exact_size(
                                     egui::vec2(canvas_width, lane_height),
@@ -1494,6 +1537,8 @@ Double-click or press F2 to rename · right-click for track options"
                                     lane_rect,
                                     lane_rect.intersect(ui.clip_rect()),
                                 ));
+                                #[cfg(test)]
+                                self.last_lane_rects.push((track_id, lane_rect));
 
                                 // An open automation lane takes the lane's mouse input.
                                 let frozen = project.tracks[track_idx].is_frozen();
@@ -2357,6 +2402,40 @@ Double-click or press F2 to rename · right-click for track options"
                                         format!(
                                             "Drop on {} · {}",
                                             project.track(track).unwrap().name,
+                                            daw_core::tick_to_musical_position(tick, sig)
+                                        ),
+                                        egui::FontId::proportional(12.0),
+                                        theme::role::DROP_TARGET,
+                                    );
+                                }
+                            } else if project.tracks.len() < MAX_TRACKS
+                                && let Some(pos) = pointer
+                                && let Some((_, last_rect, _)) = lane_rects.last()
+                                && pos.y > last_rect.bottom()
+                                && last_rect.contains(egui::pos2(pos.x, last_rect.center().y))
+                            {
+                                // Below the last lane: dropping creates a new
+                                // track with the imported clip.
+                                let tick = snap_tick_floor(
+                                    pointer_tick(pos, *last_rect, px_per_tick),
+                                    snap_step,
+                                );
+                                self.file_drop_new_track_tick = Some(tick);
+                                if ui.input(|input| !input.raw.hovered_files.is_empty()) {
+                                    let zone = egui::Rect::from_min_max(
+                                        egui::pos2(last_rect.left(), last_rect.bottom()),
+                                        egui::pos2(last_rect.right(), last_rect.bottom() + 28.0),
+                                    );
+                                    ui.painter().rect_filled(
+                                        zone,
+                                        2.0,
+                                        theme::role::ACCENT.gamma_multiply(0.18),
+                                    );
+                                    ui.painter().text(
+                                        egui::pos2(zone.left() + 6.0, zone.center().y),
+                                        egui::Align2::LEFT_CENTER,
+                                        format!(
+                                            "Drop to create a new track · {}",
                                             daw_core::tick_to_musical_position(tick, sig)
                                         ),
                                         egui::FontId::proportional(12.0),
@@ -6744,5 +6823,53 @@ mod tests {
         run(&mut view, &mut project, tap(clip_bounds.center()));
         assert_eq!(selected_clip, Some(SelectedClip::Midi(clip)));
         assert!(view.selection.contains(&(t1, SelectedClip::Midi(clip))));
+    }
+
+    #[test]
+    fn open_sub_lanes_do_not_shift_the_next_track_header_or_lane() {
+        // Regression test (audit P0-5 / test #3): gutter sub-headers used
+        // to allocate AUTO_LANE_HEIGHT twice, pushing track 2's header
+        // 44px per open lane below its clip lane.
+        let ctx = egui::Context::default();
+        let mut view = TimelineView::default();
+        let mut project = crate::empty_project();
+        let t1 = project.tracks[0].id;
+        let t2 = project.add_track("Second").unwrap();
+        project.add_clip(t1, "A", 0, 1_920).unwrap();
+        project.add_clip(t2, "B", 0, 1_920).unwrap();
+        let mut selected_track = Some(t1);
+        let mut selected_clip = None;
+        let mut focus = EditorFocus::Timeline;
+        view.automation_lanes
+            .insert(t1, vec![AutoParam::Volume, AutoParam::Pan]);
+
+        run_timeline_frame(
+            &ctx,
+            &mut view,
+            &mut project,
+            &mut selected_track,
+            &mut selected_clip,
+            &mut focus,
+            vec![],
+        );
+
+        let header2 = view
+            .last_track_header_rects
+            .iter()
+            .find(|(id, _)| *id == t2)
+            .map(|(_, rect)| *rect)
+            .expect("track 2 header rect captured");
+        let lane2 = view
+            .last_lane_rects
+            .iter()
+            .find(|(id, _)| *id == t2)
+            .map(|(_, rect)| *rect)
+            .expect("track 2 lane rect captured");
+        assert!(
+            (header2.center().y - lane2.center().y).abs() < 1.0,
+            "track 2 header center {} vs lane center {}",
+            header2.center().y,
+            lane2.center().y
+        );
     }
 }

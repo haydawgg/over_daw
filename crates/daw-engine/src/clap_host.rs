@@ -3364,4 +3364,64 @@ pub(crate) mod tests {
         );
         assert!(missing.is_err());
     }
+
+    #[test]
+    fn sampler_full_state_loads_sample_and_honours_start() {
+        // Regression test (audit P0-1 / test #1): a full ODP1+ODX1 blob
+        // live-loaded into an already-mounted sampler must request a
+        // restart, and after reactivation the loaded PCM must sound from
+        // the Start parameter (0.5), not from frame 0.
+        let frames = 48_000usize;
+        let left: Vec<f32> = (0..frames)
+            .map(|i| if i < frames / 2 { 0.0 } else { 0.8 })
+            .collect();
+        let right = left.clone();
+        let existing = daw_plugins::preset_state("org.overdaw.sampler", &[(2, 0.5), (3, 1.0)])
+            .expect("sampler preset state");
+        let blob = pack_full_state(&existing, 48_000, &left, &right);
+
+        let (mut loaded, node) = LoadedClapPlugin::load_from_path(
+            Path::new(BUILTIN_BUNDLE_PATH),
+            "org.overdaw.sampler",
+            "",
+            ClapPluginRole::Instrument,
+            48_000,
+            512,
+            None,
+        )
+        .unwrap();
+        let mut rack = ClapPluginRack::new(512);
+        rack.swap_node(1, ClapPluginRole::Instrument, Some(node))
+            .unwrap();
+
+        loaded.load_state(&blob).unwrap();
+        loaded.poll_main_thread();
+        assert!(
+            loaded.take_restart_requested(),
+            "an extra-state change must request reactivation"
+        );
+        let (retired, _) = rack.take_track(1);
+        loaded.deactivate_node(retired.expect("mounted sampler node"));
+        let node = loaded.reactivate(48_000, 512).unwrap();
+        rack.swap_node(1, ClapPluginRole::Instrument, Some(node))
+            .unwrap();
+
+        rack.queue_note_on(1, 0, 60, 127, Some(1));
+        let mut out_l = [0.0_f32; 512];
+        let mut out_r = [0.0_f32; 512];
+        rack.process_instrument_add(1, &mut out_l, &mut out_r, 512, None);
+        // Start=0.5 lands in the loud half immediately: after the 5 ms
+        // attack the settled constant PCM sits near +0.8 (the fallback
+        // bass would oscillate through zero instead).
+        assert!(
+            out_l[256..].iter().all(|s| *s > 0.2),
+            "loaded sample should sound from Start=0.5 in the first block"
+        );
+        assert!(out_r[256..].iter().all(|s| *s > 0.2));
+
+        let (retired, _) = rack.take_track(1);
+        if let Some(node) = retired {
+            loaded.deactivate_node(node);
+        }
+    }
 }

@@ -12,6 +12,9 @@ These ship inside OverDAW and appear in every track's **Plug-ins** list without 
 | OverDAW Compressor | Effect | Stereo-linked soft-knee compressor with makeup gain and parallel mix. |
 | OverDAW Reverb | Effect | Stereo Freeverb-style room with size, damping, pre-delay, width and mix. |
 | OverDAW Delay | Effect | Stereo echo with time, feedback, ping-pong, a darkening tone filter and mix. |
+| OverDAW EQ | Effect | Parametric equalizer with high-pass, peaking bands, low/high shelves and low-pass. |
+| OverDAW Limiter | Effect | Brick-wall limiter with input gain, release and ceiling; reports gain reduction. |
+| OverDAW Sampler | Instrument | Plays a loaded audio file with start/end, loop and one-shot modes, pitch and level. |
 
 All parameters are automatable and saved with the project. The source is in `crates/daw-plugins`.
 They pass every applicable [clap-validator](https://github.com/free-audio/clap-validator) test.

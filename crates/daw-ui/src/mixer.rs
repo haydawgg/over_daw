@@ -226,6 +226,12 @@ impl MixerView {
         // Arming touches every track, so it is applied after the strip loop.
         let mut arm_request: Option<(u64, bool)> = None;
         let any_solo = project.tracks.iter().any(|t| t.solo && !t.is_return());
+        let solo_audible_ids: std::collections::HashSet<u64> = project
+            .tracks
+            .iter()
+            .filter(|t| daw_core::Track::solo_audible(t, &project.tracks))
+            .map(|t| t.id)
+            .collect();
         let returns: Vec<(u64, String)> = project
             .tracks
             .iter()
@@ -294,7 +300,13 @@ impl MixerView {
                                                     egui::Sense::hover(),
                                                 );
                                                 // Dim the identity bar when the track can't be heard.
-                                                let audible = !track.muted && (track.solo || !any_solo);
+                                                // Groups stay bright when a member is soloed and
+                                                // members stay bright when their group is soloed
+                                                // (matches the engine's solo_audible).
+                                                let audible = !track.muted
+                                                    && (track.solo
+                                                        || !any_solo
+                                                        || solo_audible_ids.contains(&track.id));
                                                 ui.painter().rect_filled(
                                                     bar_rect,
                                                     2.0,
@@ -311,6 +323,8 @@ impl MixerView {
                                                         |ui| {
                                                             if track.is_return() {
                                                                 theme::badge(ui, "RET", role::MONITOR);
+                                                            } else if track.is_group() {
+                                                                theme::badge(ui, "GRP", role::ACCENT);
                                                             }
                                                             let title = ui
                                                                 .add(
@@ -403,7 +417,7 @@ impl MixerView {
                                                 let instrument = if track.is_return() {
                                                     "Sends"
                                                 } else if track.is_group() {
-                                                    "Tracks"
+                                                    "Submix (Bus)"
                                                 } else {
                                                     track
                                                         .clap_instrument
