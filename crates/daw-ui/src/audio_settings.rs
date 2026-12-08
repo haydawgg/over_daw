@@ -87,6 +87,76 @@ impl DawApp {
                     self.start_audio_device(self.selected_host_id, picked_device.as_deref());
                 }
 
+                let caps = daw_engine::query_output_capabilities(
+                    self.selected_host_id,
+                    self.selected_device.as_deref(),
+                );
+                let mut picked_rate = self.output_sample_rate;
+                ui.horizontal(|ui| {
+                    crate::theme::caption_fixed(ui, "Sample rate");
+                    crate::theme::Dropdown::new(
+                        "Output sample rate",
+                        picked_rate
+                            .map_or_else(|| "Device default".to_owned(), |rate| format!("{rate} Hz")),
+                    )
+                    .width(260.0)
+                    .show(ui, |ui| {
+                        ui.selectable_value(&mut picked_rate, None, "Device default");
+                        for rate in &caps.supported_rates {
+                            ui.selectable_value(&mut picked_rate, Some(*rate), format!("{rate} Hz"));
+                        }
+                    });
+                });
+                if picked_rate != self.output_sample_rate {
+                    self.output_sample_rate = picked_rate;
+                    self.save_settings();
+                    let device = self.selected_device.clone();
+                    self.start_audio_device(self.selected_host_id, device.as_deref());
+                }
+                let effective_rate = self
+                    .audio_host
+                    .as_ref()
+                    .map_or(picked_rate.unwrap_or(48_000), |host| host.sample_rate);
+                let buffer_label = |frames: u32| {
+                    format!(
+                        "{frames} samples ({:.1} ms)",
+                        frames as f32 * 1000.0 / effective_rate as f32
+                    )
+                };
+                let mut picked_buffer = self.output_buffer_size;
+                ui.horizontal(|ui| {
+                    crate::theme::caption_fixed(ui, "Buffer size");
+                    crate::theme::Dropdown::new(
+                        "Output buffer size",
+                        picked_buffer.map_or_else(
+                            || "Driver default".to_owned(),
+                            buffer_label,
+                        ),
+                    )
+                    .width(260.0)
+                    .show(ui, |ui| {
+                        ui.selectable_value(&mut picked_buffer, None, "Driver default");
+                        for frames in [64_u32, 128, 256, 512, 1024, 2048] {
+                            if caps.min_buffer_size.is_some_and(|min| frames < min)
+                                || caps.max_buffer_size.is_some_and(|max| frames > max)
+                            {
+                                continue;
+                            }
+                            ui.selectable_value(
+                                &mut picked_buffer,
+                                Some(frames),
+                                buffer_label(frames),
+                            );
+                        }
+                    });
+                });
+                if picked_buffer != self.output_buffer_size {
+                    self.output_buffer_size = picked_buffer;
+                    self.save_settings();
+                    let device = self.selected_device.clone();
+                    self.start_audio_device(self.selected_host_id, device.as_deref());
+                }
+
                 ui.horizontal(|ui| {
                     if ui.add(crate::theme::Button::new("Refresh").small().tooltip("Look for new audio and MIDI devices")).clicked() {
                         self.available_hosts = list_available_hosts();

@@ -35,8 +35,9 @@ pub use export::{
 pub use fx::{StereoDelay, StereoReverb, StereoSvfFilter};
 pub use graph::{AudioEngine, EngineChannels, MAX_BLOCK_FRAMES};
 pub use host::{
-    AudioHost, AudioHostError, AudioHostInfo, HostId, OutputDeviceInfo, list_available_hosts,
-    list_input_devices, list_output_devices,
+    AudioHost, AudioHostError, AudioHostInfo, AudioOutputOptions, DeviceCapabilities, HostId,
+    OutputDeviceInfo, STANDARD_SAMPLE_RATES, clamp_buffer_size, list_available_hosts,
+    list_input_devices, list_output_devices, query_output_capabilities,
 };
 pub use midi_in::{
     MidiInputError, MidiInputHost, TimedMidiEvent, list_midi_input_ports, parse_midi_bytes,
