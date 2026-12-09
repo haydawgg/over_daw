@@ -326,6 +326,9 @@ pub enum Command {
     SetMasterDelay(MasterDelayParams),
     /// Update master bus reverb parameters.
     SetMasterReverb(MasterReverbParams),
+    /// Clear master delay/reverb tails immediately (sent when switching
+    /// projects so the previous song's echoes never ring into the new one).
+    ResetMasterEffects,
     /// Create or synchronize a track DSP channel strip inside the engine mixer.
     UpsertTrack {
         frozen: bool,
@@ -469,7 +472,7 @@ pub struct TelemetrySnapshot {
     /// Plug-in delay compensation applied to the whole mix: what is heard lags the
     /// playhead by this many frames.
     pub output_latency_frames: u32,
-    /// A plug-in chain is longer than the mixer compensates for, so it plays early.
+    /// A plug-in chain is longer than the mixer compensates for, so it plays late.
     pub latency_capped: bool,
     /// Highest audio-callback load since the previous UI read: render time divided by the
     /// time the buffer lasts (`1.0` means the engine only just kept up).

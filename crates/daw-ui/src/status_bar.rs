@@ -53,6 +53,16 @@ impl StatusBar {
 }
 
 impl DawApp {
+    #[cfg(test)]
+    pub(crate) fn status_messages_for_test(&self) -> Vec<String> {
+        self.status_bar
+            .errors
+            .iter()
+            .cloned()
+            .chain(self.status_bar.info.as_ref().map(|(msg, _)| msg.clone()))
+            .collect()
+    }
+
     pub(super) fn set_status(&mut self, msg: impl Into<String>, is_error: bool, ui_time: f64) {
         const MAX_ERRORS: usize = 5;
         let msg = msg.into();

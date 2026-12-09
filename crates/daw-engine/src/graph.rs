@@ -106,6 +106,7 @@ struct ModRuntime {
 struct TrackChannel {
     in_use: bool,
     track_id: u64,
+    sample_rate: u32,
     synth: Synth,
     filter: StereoSvfFilter,
     dry_compensation: CompensationDelay,
@@ -168,9 +169,15 @@ struct TrackChannel {
     /// Post-fader (or pre-fader) sends `(return_id, target level, pre_fader)`; id 0 is unused.
     sends: [(u64, f32, bool); MAX_RETURNS],
     send_current: [f32; MAX_RETURNS],
-    /// This block's rendered post-fader output (sidechain taps read it).
+    /// This block's rendered post-fader output (aligned/metered path).
     out_l: Vec<f32>,
     out_r: Vec<f32>,
+    /// Sidechain tap: this block's post-fader output captured *before*
+    /// track compensation, so an unrelated latent track delaying every
+    /// track's compensation cannot shift this track's sidechain trigger
+    /// relative to a zero-latency consumer's inserts.
+    sc_tap_l: Vec<f32>,
+    sc_tap_r: Vec<f32>,
 }
 
 /// Summed send input for one return bus during a block.
@@ -197,6 +204,7 @@ impl TrackChannel {
         Self {
             in_use: false,
             track_id: 0,
+            sample_rate: sample_rate.max(1),
             synth: Synth::new(sample_rate),
             filter: StereoSvfFilter::new(sample_rate),
             dry_compensation: CompensationDelay::new(MAX_PLUGIN_LATENCY),
@@ -218,7 +226,7 @@ impl TrackChannel {
             util_width_current: 1.0,
             modulators: [None; MAX_MODULATORS],
             mod_runtime: [ModRuntime::default(); MAX_MODULATORS],
-            note_fx: TrackNoteFxChain::new(),
+            note_fx: TrackNoteFxChain::new(sample_rate),
             auto_volume: None,
             auto_pan: None,
             muted: false,
@@ -239,6 +247,8 @@ impl TrackChannel {
             send_current: [0.0; MAX_RETURNS],
             out_l: vec![0.0; MAX_BLOCK_FRAMES],
             out_r: vec![0.0; MAX_BLOCK_FRAMES],
+            sc_tap_l: vec![0.0; MAX_BLOCK_FRAMES],
+            sc_tap_r: vec![0.0; MAX_BLOCK_FRAMES],
         }
     }
 
@@ -279,7 +289,7 @@ impl TrackChannel {
         // note-FX holds, or utility state.
         self.modulators = [None; MAX_MODULATORS];
         self.mod_runtime = [ModRuntime::default(); MAX_MODULATORS];
-        self.note_fx = TrackNoteFxChain::new();
+        self.note_fx = TrackNoteFxChain::new(self.sample_rate);
         self.util_trim_target = 1.0;
         self.util_trim_current = 1.0;
         self.util_phase_target = 1.0;
@@ -293,6 +303,8 @@ impl TrackChannel {
         self.send_current = [0.0; MAX_RETURNS];
         self.out_l.fill(0.0);
         self.out_r.fill(0.0);
+        self.sc_tap_l.fill(0.0);
+        self.sc_tap_r.fill(0.0);
     }
 
     fn target_gains(&self, any_solo: bool, solo_audible: bool) -> (f32, f32) {
@@ -423,7 +435,7 @@ impl TrackMixer {
     /// in samples. A grouped instrument's output is delayed by their sum.
     fn latencies(&self) -> (usize, usize, usize) {
         let (tracks, groups, returns) = self.uncapped_latencies();
-        // A chain longer than the compensation buffers is clamped: it plays slightly early
+        // A chain longer than the compensation buffers is clamped: it plays slightly late
         // instead of overrunning a buffer on the audio thread.
         (
             tracks.min(MAX_CHAIN_LATENCY),
@@ -585,6 +597,18 @@ impl TrackMixer {
                     *dt = *st;
                 }
                 *dst = Some(compiled);
+            }
+        }
+    }
+
+    /// Syncs every channel's note-FX arp clock to the current tempo so a
+    /// note-on landing before the next chunk's `tick` sizes its first step
+    /// at the right rate/BPM.
+    fn sync_note_fx_tempo(&mut self, sample_rate: u32, bpm: f64) {
+        let bpm = bpm as f32;
+        for slot in &mut self.channels {
+            if slot.in_use {
+                slot.note_fx.set_tempo(sample_rate, bpm);
             }
         }
     }
@@ -1047,7 +1071,7 @@ impl TrackMixer {
             // clean (activate also resets, belt and braces).
             slot.modulators = [None; MAX_MODULATORS];
             slot.mod_runtime = [ModRuntime::default(); MAX_MODULATORS];
-            slot.note_fx = TrackNoteFxChain::new();
+            slot.note_fx = TrackNoteFxChain::new(slot.sample_rate);
             slot.last_chunk_peak = 0.0;
             slot.util_trim_target = 1.0;
             slot.util_trim_current = 1.0;
@@ -1374,21 +1398,33 @@ impl NoteSink for TrackMixer {
                 if slot_pass == pass {
                     slot.out_l[..frames].fill(0.0);
                     slot.out_r[..frames].fill(0.0);
+                    slot.sc_tap_l[..frames].fill(0.0);
+                    slot.sc_tap_r[..frames].fill(0.0);
                 }
             }
-            // Pass 0 renders in sidechain dependency order (sources before
-            // consumers, cycles broken cleanly) so a consumer never taps a
-            // source that has not rendered yet this chunk. Fixed stack
-            // arrays only — this runs on the audio callback. Slot count is
-            // bounded by MAX_TRACKS (16), far under the array size.
+            // Passes 0 and 1 render in sidechain dependency order (sources
+            // before consumers, cycles broken cleanly) so a consumer never
+            // taps a source that has not rendered yet this chunk. This
+            // matters for groups too: pass 1 zeroes every group's taps at
+            // its start, so a group sidechaining from a later-slotted group
+            // would otherwise read silence. Fixed stack arrays only — this
+            // runs on the audio callback. Slot count is bounded by
+            // MAX_TRACKS (16), far under the array size.
             let slot_count = self.channels.len().min(64);
             let mut order = [0_usize; 64];
             let mut order_len = slot_count;
-            if pass == 0 && slot_count == self.channels.len() {
+            if pass <= 1 && slot_count == self.channels.len() {
                 let mut eligible = [false; 64];
                 let mut eligible_count = 0_usize;
                 for (idx, slot) in self.channels.iter().enumerate() {
-                    if slot.in_use && !slot.is_return && !slot.is_group {
+                    let slot_pass = if slot.is_return {
+                        2
+                    } else if slot.is_group {
+                        1
+                    } else {
+                        0
+                    };
+                    if slot.in_use && slot_pass == pass {
                         eligible[idx] = true;
                         eligible_count += 1;
                     }
@@ -1588,10 +1624,12 @@ impl NoteSink for TrackMixer {
                                 .position(|c| c.in_use && c.track_id == source_id)
                             {
                                 Some(src_index) => {
-                                    self.sc_scratch_l[..frames]
-                                        .copy_from_slice(&self.channels[src_index].out_l[..frames]);
-                                    self.sc_scratch_r[..frames]
-                                        .copy_from_slice(&self.channels[src_index].out_r[..frames]);
+                                    self.sc_scratch_l[..frames].copy_from_slice(
+                                        &self.channels[src_index].sc_tap_l[..frames],
+                                    );
+                                    self.sc_scratch_r[..frames].copy_from_slice(
+                                        &self.channels[src_index].sc_tap_r[..frames],
+                                    );
                                     Some((
                                         &self.sc_scratch_l[..frames] as &[f32],
                                         &self.sc_scratch_r[..frames] as &[f32],
@@ -1613,6 +1651,28 @@ impl NoteSink for TrackMixer {
                         );
                     }
                 }
+                // Snapshot the pre-compensation signal for sidechain taps.
+                // Utility + fader gains are replayed onto it after the dry
+                // path's gain loops (see below), yielding a post-fader tap
+                // that compensation delays cannot shift.
+                let (
+                    saved_util_trim,
+                    saved_util_phase,
+                    saved_util_width,
+                    saved_gain_l,
+                    saved_gain_r,
+                ) = {
+                    let slot = &mut self.channels[slot_index];
+                    slot.sc_tap_l[..frames].copy_from_slice(&self.scratch_l[..frames]);
+                    slot.sc_tap_r[..frames].copy_from_slice(&self.scratch_r[..frames]);
+                    (
+                        slot.util_trim_current,
+                        slot.util_phase_current,
+                        slot.util_width_current,
+                        slot.current_gain_l,
+                        slot.current_gain_r,
+                    )
+                };
                 // Align to this stage's compensation point (sends tap here).
                 let compensation = match pass {
                     2 => return_latency.saturating_sub(effect_latency),
@@ -1765,9 +1825,53 @@ impl NoteSink for TrackMixer {
                             }
                         }
                     }
-                    // Rendered output for sidechain taps (post-fader, aligned).
+                    // Rendered output (post-fader, aligned) for metering.
                     slot.out_l[..frames].copy_from_slice(&self.scratch_l[..frames]);
                     slot.out_r[..frames].copy_from_slice(&self.scratch_r[..frames]);
+                }
+                // Replay utility + fader gains onto the pre-compensation
+                // snapshot: restoring the saved smoothing currents and
+                // running the identical loops lands both paths at the same
+                // end state, so the tap is post-fader yet unshifted by any
+                // compensation delay (zero allocation, fixed loops).
+                {
+                    let slot = &mut self.channels[slot_index];
+                    slot.util_trim_current = saved_util_trim;
+                    slot.util_phase_current = saved_util_phase;
+                    slot.util_width_current = saved_util_width;
+                    slot.current_gain_l = saved_gain_l;
+                    slot.current_gain_r = saved_gain_r;
+                    if !frozen
+                        && (slot.util_trim_current != slot.util_trim_target
+                            || slot.util_phase_current != slot.util_phase_target
+                            || slot.util_width_current != slot.util_width_target
+                            || slot.util_trim_current != 1.0
+                            || slot.util_phase_current != 1.0
+                            || slot.util_width_current != 1.0)
+                    {
+                        for i in 0..frames {
+                            slot.util_trim_current +=
+                                (slot.util_trim_target - slot.util_trim_current) * coeff;
+                            slot.util_phase_current +=
+                                (slot.util_phase_target - slot.util_phase_current) * coeff;
+                            slot.util_width_current +=
+                                (slot.util_width_target - slot.util_width_current) * coeff;
+                            let l =
+                                slot.sc_tap_l[i] * slot.util_trim_current * slot.util_phase_current;
+                            let r =
+                                slot.sc_tap_r[i] * slot.util_trim_current * slot.util_phase_current;
+                            let mid = 0.5 * (l + r);
+                            let side = 0.5 * (l - r) * slot.util_width_current;
+                            slot.sc_tap_l[i] = mid + side;
+                            slot.sc_tap_r[i] = mid - side;
+                        }
+                    }
+                    for i in 0..frames {
+                        slot.current_gain_l += (target_gl - slot.current_gain_l) * coeff;
+                        slot.current_gain_r += (target_gr - slot.current_gain_r) * coeff;
+                        slot.sc_tap_l[i] *= slot.current_gain_l;
+                        slot.sc_tap_r[i] *= slot.current_gain_r;
+                    }
                 }
 
                 if pass == 0 && output_bus != 0 && group_target.is_some() {
@@ -1919,6 +2023,9 @@ impl AudioEngine {
             .store(initial_armed, Ordering::Relaxed);
 
         let _ = engine.sequencer.swap_tempo_map(project.tempo_map());
+        engine
+            .mixer
+            .sync_note_fx_tempo(sample_rate, engine.sequencer.bpm());
         engine.mixer.signature = project.transport.time_signature;
         let mv = sanitize_volume(project.master_volume);
         engine.current_master_gain = mv;
@@ -2061,6 +2168,12 @@ impl AudioEngine {
     /// Longest active plug-in chain in samples, including the compensation on other tracks.
     pub fn output_latency_frames(&self) -> usize {
         self.mixer.total_latency() + self.mixer.master_latency()
+    }
+
+    /// Whether some plug-in chain exceeds max latency compensation (so it
+    /// plays late). Used by offline export to flag capped renders.
+    pub(crate) fn latency_capped(&self) -> bool {
+        self.mixer.latency_capped() || self.mixer.master_latency_capped()
     }
 
     /// Total active synth voices across all track channels.
@@ -2506,10 +2619,14 @@ impl AudioEngine {
                 }
                 Command::SetBpm(bpm) => {
                     self.sequencer.set_bpm(bpm);
+                    self.mixer
+                        .sync_note_fx_tempo(self.sample_rate, self.sequencer.bpm());
                 }
                 Command::SwapTempoMap(tempo_map) => {
                     let old = self.sequencer.swap_tempo_map(tempo_map);
                     self.retire_garbage(Garbage::TempoMap(old));
+                    self.mixer
+                        .sync_note_fx_tempo(self.sample_rate, self.sequencer.bpm());
                 }
                 Command::SetTimeSignature(signature) => {
                     self.mixer.signature = signature;
@@ -2533,6 +2650,10 @@ impl AudioEngine {
                 }
                 Command::SetMasterReverb(reverb) => {
                     self.master_reverb.set_params(reverb);
+                }
+                Command::ResetMasterEffects => {
+                    self.master_delay.reset();
+                    self.master_reverb.reset();
                 }
                 Command::UpsertTrack {
                     track_id,
@@ -2635,6 +2756,8 @@ impl AudioEngine {
                 }
                 Command::SetTrackNoteFx { track_id, note_fx } => {
                     self.mixer.set_note_fx(track_id, &note_fx);
+                    self.mixer
+                        .sync_note_fx_tempo(self.sample_rate, self.sequencer.bpm());
                 }
                 Command::SwapSequence(new_seq) => {
                     let old = self.sequencer.swap_sequence(new_seq, &mut self.mixer);
@@ -2938,8 +3061,20 @@ fn render_track_audio_clips(
                 continue;
             }
             let frac = (src_pos - (idx0 as f64)) as f32;
-            let interp_l = hermite_at(&clip.buffer.left, idx0, frac);
-            let interp_r = hermite_at(&clip.buffer.right, idx0, frac);
+            // Downsampling decimates without filtering in the Hermite
+            // path, folding ultrasonic energy into the audible band;
+            // use a windowed sinc there (Hermite stays for step <= 1).
+            let (interp_l, interp_r) = if ratio > 1.0 {
+                (
+                    sinc_at(&clip.buffer.left, src_pos, ratio),
+                    sinc_at(&clip.buffer.right, src_pos, ratio),
+                )
+            } else {
+                (
+                    hermite_at(&clip.buffer.left, idx0, frac),
+                    hermite_at(&clip.buffer.right, idx0, frac),
+                )
+            };
 
             // ~2 ms de-click envelope at clip boundaries and active loop edges.
             let mut env = 1.0_f32;
@@ -3003,6 +3138,42 @@ fn render_track_audio_clips(
                 .saturating_add(2);
             schedule.visit(track_id, first_tick, last_tick, &mut mix_clip);
         }
+    }
+}
+
+/// Fixed-size (32-tap) Hann-windowed sinc interpolation at `src_pos`
+/// (source-sample units) for downsampling by `step > 1.0`: the cutoff
+/// scales with the output Nyquist (`0.45 / step` cycles per source
+/// sample) and weights are normalized by their sum, so passband gain
+/// stays ~unity while energy above output Nyquist is rejected instead
+/// of aliasing. Stack-only, allocation-free; taps outside the buffer
+/// are skipped (the clip-edge de-click envelope covers the boundary).
+#[inline]
+fn sinc_at(samples: &[f32], src_pos: f64, step: f64) -> f32 {
+    const HALF: isize = 16;
+    let fc = 0.45 / step.max(1.0);
+    let center = src_pos.floor() as isize;
+    let mut acc = 0.0_f64;
+    let mut weight_sum = 0.0_f64;
+    for tap in (center - HALF + 1)..=(center + HALF) {
+        if tap < 0 || tap as usize >= samples.len() {
+            continue;
+        }
+        let d = src_pos - tap as f64;
+        if d.abs() >= HALF as f64 {
+            continue;
+        }
+        let window = 0.5 + 0.5 * (core::f64::consts::PI * d / HALF as f64).cos();
+        let x = core::f64::consts::PI * fc * d;
+        let sinc = if x.abs() < 1e-6 { 1.0 } else { x.sin() / x };
+        let weight = sinc * window;
+        acc += f64::from(samples[tap as usize]) * weight;
+        weight_sum += weight;
+    }
+    if weight_sum.abs() < 1e-12 {
+        0.0
+    } else {
+        (acc / weight_sum) as f32
     }
 }
 
@@ -5838,6 +6009,315 @@ mod tests {
             "notes stuck after stop: peak {}",
             peak_range(&tail, 36_000, 48_000)
         );
+        drop(engine);
+        drop(loaded);
+    }
+    #[test]
+    fn group_sidechaining_from_later_group_ducks() {
+        use crate::clap_host::LoadedClapPlugin;
+
+        // Group A is added before Group B. Pass 1 zeroes all group taps at
+        // its start, so without dependency ordering A (earlier slot) would
+        // read B's tap as silence and never duck.
+        let build = |with_sidechain: bool| {
+            let mut project = Project::demo_4bar();
+            let pad = project.tracks[0].id;
+            project.tracks[0].clips[0].notes.clear();
+            project
+                .add_note(pad, project.tracks[0].clips[0].id, 60, 127, 0, 15_360)
+                .unwrap();
+            project.track_mut(pad).unwrap().volume = 0.25;
+            let group_a = project.add_group_track("A").unwrap();
+            assert!(project.set_output_bus(pad, Some(group_a)));
+            let kick = project.add_track("Kick").unwrap();
+            let kclip = project.add_clip(kick, "K", 0, 15_360).unwrap();
+            for tick in (0..15_360).step_by(960) {
+                project.add_note(kick, kclip, 36, 127, tick, 480).unwrap();
+            }
+            project.track_mut(kick).unwrap().volume = 1.5;
+            project.track_mut(kick).unwrap().patch.gain = 1.0;
+            let group_b = project.add_group_track("B").unwrap();
+            assert!(project.set_output_bus(kick, Some(group_b)));
+
+            let (loaded, node) = LoadedClapPlugin::load_from_path(
+                std::path::Path::new(crate::clap_host::BUILTIN_BUNDLE_PATH),
+                "org.overdaw.compressor",
+                "",
+                ClapPluginRole::Effect(0),
+                48_000,
+                MAX_BLOCK_FRAMES,
+                None,
+            )
+            .unwrap();
+            let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+            // B is only a sidechain source here: keep it out of the master
+            // sum so the comparison measures the pad alone.
+            for slot in &mut engine.mixer.channels {
+                if slot.track_id == group_b {
+                    slot.dry_muted = true;
+                }
+            }
+            channels
+                .clap_cmd_tx
+                .push(ClapTrackCommand::SetNode {
+                    track_id: group_a,
+                    role: ClapPluginRole::Effect(0),
+                    node: Some(node),
+                })
+                .unwrap();
+            if with_sidechain {
+                channels
+                    .clap_cmd_tx
+                    .push(ClapTrackCommand::SetSidechain {
+                        track_id: group_a,
+                        role: ClapPluginRole::Effect(0),
+                        source_track_id: Some(group_b),
+                    })
+                    .unwrap();
+            }
+            channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+            let mut output = vec![0.0_f32; 48_000 * 2];
+            assert_no_alloc(|| {
+                for block in output.chunks_mut(512) {
+                    engine.render_interleaved_f32(block, 2);
+                }
+            });
+            drop(engine);
+            drop(loaded);
+            output
+        };
+
+        let ducked = build(true);
+        let plain = build(false);
+        let ducked_rms = rms_range(&ducked, 6_000, 18_000);
+        let plain_rms = rms_range(&plain, 6_000, 18_000);
+        assert!(
+            ducked_rms < plain_rms * 0.8,
+            "group A did not duck from later group B: {ducked_rms} vs {plain_rms}"
+        );
+    }
+
+    #[test]
+    fn sidechain_trigger_ignores_unrelated_latent_track() {
+        use crate::clap_host::LoadedClapPlugin;
+
+        // With an unrelated 240-sample-latent limiter track present, every
+        // zero-latency track's compensation delay becomes 240. The pad's
+        // ducking must still align with the kick (musically identical
+        // render, shifted by exactly the compensation), not fire 240
+        // samples late.
+        let build = |with_latent: bool| {
+            let mut project = Project::demo_4bar();
+            let pad = project.tracks[0].id;
+            project.tracks[0].clips[0].notes.clear();
+            project
+                .add_note(pad, project.tracks[0].clips[0].id, 60, 127, 0, 15_360)
+                .unwrap();
+            project.track_mut(pad).unwrap().volume = 0.25;
+            let kick = project.add_track("Kick").unwrap();
+            let kclip = project.add_clip(kick, "K", 0, 15_360).unwrap();
+            for tick in (0..15_360).step_by(960) {
+                project.add_note(kick, kclip, 36, 127, tick, 480).unwrap();
+            }
+            project.track_mut(kick).unwrap().volume = 1.5;
+            project.track_mut(kick).unwrap().patch.gain = 1.0;
+            let group = project.add_group_track("Muted Bus").unwrap();
+            assert!(project.set_output_bus(kick, Some(group)));
+            project.track_mut(group).unwrap().volume = 0.0;
+            let latent = with_latent.then(|| project.add_track("Latent").unwrap());
+
+            let (loaded, node) = LoadedClapPlugin::load_from_path(
+                std::path::Path::new(crate::clap_host::BUILTIN_BUNDLE_PATH),
+                "org.overdaw.compressor",
+                "",
+                ClapPluginRole::Effect(0),
+                48_000,
+                MAX_BLOCK_FRAMES,
+                None,
+            )
+            .unwrap();
+            let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+            channels
+                .clap_cmd_tx
+                .push(ClapTrackCommand::SetNode {
+                    track_id: pad,
+                    role: ClapPluginRole::Effect(0),
+                    node: Some(node),
+                })
+                .unwrap();
+            channels
+                .clap_cmd_tx
+                .push(ClapTrackCommand::SetSidechain {
+                    track_id: pad,
+                    role: ClapPluginRole::Effect(0),
+                    source_track_id: Some(kick),
+                })
+                .unwrap();
+            let mut latent_loaded = None;
+            if let Some(track_id) = latent {
+                let (loaded, node) = LoadedClapPlugin::load_from_path(
+                    std::path::Path::new(crate::clap_host::BUILTIN_BUNDLE_PATH),
+                    "org.overdaw.limiter",
+                    "",
+                    ClapPluginRole::Effect(0),
+                    48_000,
+                    MAX_BLOCK_FRAMES,
+                    None,
+                )
+                .unwrap();
+                latent_loaded = Some(loaded);
+                channels
+                    .clap_cmd_tx
+                    .push(ClapTrackCommand::SetNode {
+                        track_id,
+                        role: ClapPluginRole::Effect(0),
+                        node: Some(node),
+                    })
+                    .unwrap();
+            }
+            channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+            let mut output = vec![0.0_f32; 48_000 * 2];
+            assert_no_alloc(|| {
+                for block in output.chunks_mut(512) {
+                    engine.render_interleaved_f32(block, 2);
+                }
+            });
+            drop(engine);
+            drop(loaded);
+            drop(latent_loaded);
+            output
+        };
+
+        let plain = build(false);
+        let latent = build(true);
+        // The latent render is the plain render delayed by the 240-sample
+        // compensation. Compare them aligned by that shift over a kick
+        // region: a late sidechain trigger would smear the ducking edges
+        // and blow up the difference.
+        let shift_frames = 240_usize;
+        let mut diff_energy = 0.0_f64;
+        let mut plain_energy = 0.0_f64;
+        let mut count = 0_usize;
+        for frame in 6_000..18_000_usize {
+            let latent_frame = frame + shift_frames;
+            for channel in 0..2_usize {
+                let expected = f64::from(plain[frame * 2 + channel]);
+                let actual = f64::from(latent[latent_frame * 2 + channel]);
+                diff_energy += (actual - expected).powi(2);
+                plain_energy += expected.powi(2);
+                count += 1;
+            }
+        }
+        let _ = count;
+        let diff_rms = (diff_energy / count as f64).sqrt();
+        let plain_rms = (plain_energy / count as f64).sqrt();
+        assert!(
+            diff_rms < plain_rms * 0.35,
+            "ducking shifted with unrelated latent track: diff {diff_rms} vs plain {plain_rms}"
+        );
+    }
+    #[test]
+    fn hi_res_clip_downsampling_rejects_aliases() {
+        use daw_core::ScheduledAudioClip;
+
+        // 96 kHz clip on a 48 kHz engine: 36 kHz aliases to 12 kHz
+        // unfiltered and must be rejected (>24 dB); 1 kHz passes ~unity.
+        let render_rms = |freq_hz: f32| -> f64 {
+            let source_rate = 96_000_u32;
+            let frames = source_rate as usize;
+            let left: Vec<f32> = (0..frames)
+                .map(|i| {
+                    (2.0 * core::f32::consts::PI * freq_hz * i as f32 / source_rate as f32).sin()
+                })
+                .collect();
+            let buffer = Arc::new(DecodedAudio {
+                sample_rate: source_rate,
+                right: left.clone(),
+                left,
+                peaks: Vec::new(),
+            });
+            let mut project = Project::demo_4bar();
+            let track_id = project.tracks[0].id;
+            project.tracks[0].clips.clear();
+            project.tracks[0].volume = 1.0;
+            project.tracks[0].pan = 0.0;
+            // Compensate equal-power pan (0.707/channel) so a unity sine
+            // reads at unity RMS on the master bus.
+            project.master_volume = 1.5;
+            let schedule = AudioClipSchedule {
+                clips: vec![ScheduledAudioClip {
+                    track_id,
+                    clip_id: 910,
+                    start_tick: 0,
+                    end_tick: 1_920,
+                    offset_secs: 0.0,
+                    gain: 1.0,
+                    fade_in_ticks: 0,
+                    fade_out_ticks: 0,
+                    fade_in_curve: daw_core::FadeCurve::EqualPower,
+                    fade_out_curve: daw_core::FadeCurve::EqualPower,
+                    buffer,
+                }],
+            };
+            let (mut engine, mut channels) =
+                AudioEngine::from_project_with_audio(48_000, &project, schedule);
+            channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+            let mut out = vec![0.0_f32; 48_000 * 2];
+            assert_no_alloc(|| {
+                for block in out.chunks_mut(512) {
+                    engine.render_interleaved_f32(block, 2);
+                }
+            });
+            drop(engine);
+            let region = &out[4_800 * 2..43_200 * 2];
+            (region.iter().map(|s| f64::from(*s * *s)).sum::<f64>() / region.len() as f64).sqrt()
+        };
+        let aliased = render_rms(36_000.0);
+        assert!(
+            aliased < 0.06,
+            "36 kHz alias at 48 kHz must be attenuated, rms {aliased}"
+        );
+        let passband = render_rms(1_000.0);
+        assert!(
+            passband > 0.65,
+            "1 kHz passband stays near unity, rms {passband}"
+        );
+    }
+    #[test]
+    fn latency_capped_helper_reports_overlong_chain() {
+        use crate::clap_host::LoadedClapPlugin;
+
+        let project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let entry = crate::clap_host::tests::load_long_latency_entry();
+        let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+        let mut loaded = Vec::new();
+        for slot in 0..crate::clap_host::MAX_TRACK_EFFECTS as u8 {
+            let (plugin, node) = LoadedClapPlugin::load_from_entry(
+                &entry,
+                "/virtual/long-latency.clap",
+                "org.overdaw.test.latency",
+                "Long Delay",
+                ClapPluginRole::Effect(slot),
+                48_000,
+                MAX_BLOCK_FRAMES,
+                None,
+            )
+            .unwrap();
+            loaded.push(plugin);
+            channels
+                .clap_cmd_tx
+                .push(ClapTrackCommand::SetNode {
+                    track_id: track,
+                    role: ClapPluginRole::Effect(slot),
+                    node: Some(node),
+                })
+                .unwrap();
+        }
+        channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+        let mut output = vec![0.0; 512];
+        engine.render_interleaved_f32(&mut output, 2);
+        assert!(engine.latency_capped(), "overlong chain reports capped");
         drop(engine);
         drop(loaded);
     }

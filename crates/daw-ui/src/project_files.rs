@@ -275,6 +275,7 @@ impl DawApp {
             || self.gesture_in_progress
             || self.recording.session.is_some()
             || self.recording.unsaved_take.is_some()
+            || self.auto_session.is_some()
         {
             self.files.pending_action = Some(action);
             self.files.action_error = None;
@@ -293,12 +294,21 @@ impl DawApp {
                 self.replace_project(Project::demo_4bar(), None, false, ui_time);
                 self.set_status("Opened the OverDAW demo", false, ui_time);
             }
-            ProjectAction::Open(path) => match Project::load_from_file(&path) {
-                Ok(mut project) => {
+            ProjectAction::Open(path) => match Project::load_from_file_with_report(&path) {
+                Ok((mut project, repair_notes)) => {
                     resolve_project_paths(&mut project, &path);
                     self.remember_recent_project(&path);
                     self.replace_project(project, Some(path.clone()), false, ui_time);
-                    self.set_status(format!("Opened {}", path.display()), false, ui_time);
+                    if repair_notes.is_empty() {
+                        self.set_status(format!("Opened {}", path.display()), false, ui_time);
+                    } else {
+                        // The file needed automatic repairs: keep the
+                        // original untouched until the user saves, and say
+                        // why the project is dirty.
+                        self.saved_project = None;
+                        self.is_dirty = true;
+                        self.set_status(repair_warning_message(&repair_notes), true, ui_time);
+                    }
                 }
                 Err(err) => self.set_status(format!("Open failed: {err}"), true, ui_time),
             },
@@ -366,6 +376,9 @@ impl DawApp {
             crate::EditorFocus::Timeline
         };
         self.sync_project_to_engine(true, Some(ui_time));
+        // The new project's master params were just synced; clear any
+        // delay/reverb tail ringing from the previous project.
+        self.send_command(daw_core::Command::ResetMasterEffects);
     }
 
     pub(crate) fn save_project_or_pick(&mut self, before_action: bool, ui_time: f64) {
@@ -380,33 +393,7 @@ impl DawApp {
         self.snapshot_clap_states_into_project();
         let mut saved = self.project.clone();
         if let Some(folder) = path.parent().and_then(|dir| std::path::absolute(dir).ok()) {
-            for track in &mut saved.tracks {
-                let track = &mut **track;
-                for reference in track
-                    .audio_clips
-                    .iter_mut()
-                    .chain(&mut track.frozen)
-                    .map(|clip| &mut clip.file_path)
-                    .chain(
-                        track
-                            .clap_instrument
-                            .iter_mut()
-                            .chain(&mut track.clap_effects)
-                            .map(|plugin| &mut plugin.bundle_path),
-                    )
-                {
-                    if let Ok(relative) = Path::new(reference).strip_prefix(&folder) {
-                        *reference = relative.to_string_lossy().into_owned();
-                    }
-                }
-                for clip in track.audio_clips.iter_mut().chain(&mut track.frozen) {
-                    for take in &mut clip.takes {
-                        if let Ok(relative) = Path::new(&take.file_path).strip_prefix(&folder) {
-                            take.file_path = relative.to_string_lossy().into_owned();
-                        }
-                    }
-                }
-            }
+            relativize_saved_project_paths(&mut saved, &folder);
             for plugin in &mut saved.master_effects {
                 if let Ok(relative) = Path::new(&plugin.bundle_path).strip_prefix(&folder) {
                     plugin.bundle_path = relative.to_string_lossy().into_owned();
@@ -560,6 +547,7 @@ impl DawApp {
                         Err(err) => Some(format!("Export failed: {err}")),
                     };
                     let missing_media = matches!(result, Err(ExportError::MissingMedia(_)));
+                    let latency_capped = matches!(&result, Ok(summary) if summary.latency_capped);
                     let stale_origin =
                         self.files.export.bound_generation != self.project_generation;
                     self.files.export.state = ExportState::Finished(result);
@@ -577,7 +565,18 @@ impl DawApp {
                         } else {
                             self.files.export.overwrite = true;
                         }
-                        self.set_status(format!("Exported {path_text}"), false, ui_time);
+                        if latency_capped {
+                            self.set_status(
+                                format!(
+                                    "Exported {path_text} with a warning: a plug-in chain \
+                                     exceeded max latency compensation and played late"
+                                ),
+                                true,
+                                ui_time,
+                            );
+                        } else {
+                            self.set_status(format!("Exported {path_text}"), false, ui_time);
+                        }
                     } else if let Some(message) = failure {
                         if missing_media && !stale_origin {
                             // Surface the dialog (with its per-file Locate
@@ -626,9 +625,11 @@ impl DawApp {
         recovery.next_save = ui_time + 10.0;
         let path = recovery.path.clone();
         self.snapshot_clap_states_into_project();
+        let mut backup_project = self.project.clone();
+        backup_project.sanitize_floats_for_save();
         let backup = RecoverySnapshot {
             origin: self.current_project_path.clone(),
-            project: self.project.clone(),
+            project: backup_project,
         };
         let spawned = std::thread::Builder::new()
             .name("overdaw-recovery".into())
@@ -816,12 +817,17 @@ impl DawApp {
                     self.set_status("Save the unsaved recording take first", true, ui_time);
                     return;
                 }
+                // Finalize any live Touch/Latch write into the project
+                // first, so the save captures the thinned lane.
+                self.finish_auto_write(ui_time);
                 self.save_project_or_pick(true, ui_time);
             }
             "Discard Changes" => {
                 if self.recording.session.is_some() {
                     self.finish_recording(ui_time, false);
                 }
+                self.auto_session = None;
+                self.auto_write_request = None;
                 if let Some(action) = self.files.pending_action.take() {
                     self.apply_project_action(action, ui_time);
                 }
@@ -835,6 +841,7 @@ impl DawApp {
                 if !self.is_dirty
                     && !self.gesture_in_progress
                     && self.recording.session.is_none()
+                    && self.auto_session.is_none()
                     && let Some(action) = self.files.pending_action.take()
                 {
                     self.apply_project_action(action, ui_time);
@@ -911,12 +918,30 @@ impl DawApp {
                 });
                 match result {
                     Ok(snapshot) => {
-                        self.replace_project(
-                            snapshot.project.sanitized(),
-                            snapshot.origin,
-                            true,
-                            ui_time,
-                        );
+                        if snapshot.project.format_version > daw_core::CURRENT_FORMAT_VERSION {
+                            self.set_status(
+                                format!(
+                                    "Recovery snapshot requires a newer version of OverDAW \
+                                     (format_version {}, current {})",
+                                    snapshot.project.format_version,
+                                    daw_core::CURRENT_FORMAT_VERSION
+                                ),
+                                true,
+                                ui_time,
+                            );
+                            return;
+                        }
+                        let (sanitized, repair_notes) = snapshot.project.sanitized_with_report();
+                        if let Err(err) = sanitized.validate_loop_budgets() {
+                            self.set_status(
+                                format!("Recovery snapshot is invalid: {err}"),
+                                true,
+                                ui_time,
+                            );
+                            return;
+                        }
+                        let recovered_with_repairs = !repair_notes.is_empty();
+                        self.replace_project(sanitized, snapshot.origin, true, ui_time);
                         // Written synchronously: the old file is only removed once this exists.
                         self.write_recovery(ui_time, true);
                         if self
@@ -927,7 +952,11 @@ impl DawApp {
                         {
                             let _ = std::fs::remove_file(path);
                         }
-                        self.set_status("Recovered unsaved edits", false, ui_time);
+                        if recovered_with_repairs {
+                            self.set_status(repair_warning_message(&repair_notes), true, ui_time);
+                        } else {
+                            self.set_status("Recovered unsaved edits", false, ui_time);
+                        }
                     }
                     Err(err) => self.set_status(
                         format!("Could not read recovery snapshot: {err}"),
@@ -1123,6 +1152,7 @@ impl DawApp {
                     );
                 }
                 Ok(decoded) => {
+                    self.snapshot_clap_states_into_project();
                     let before = self.project.clone();
                     let mut applied = false;
                     if let Some(cfg) =
@@ -1871,6 +1901,71 @@ fn collect_media_files(
     Ok(mapping)
 }
 
+/// One-line summary shown when a loaded project needed automatic repairs.
+fn repair_warning_message(notes: &[String]) -> String {
+    format!(
+        "Opened project with {} automatic repairs ({}). Save As to keep the original.",
+        notes.len(),
+        notes.first().map_or("see log", String::as_str)
+    )
+}
+
+/// Whether any path on `track` would actually be rewritten by
+/// relativizing against `folder` (read-only check, so untouched
+/// `Shared<Track>`s are never COW-cloned on save).
+fn track_needs_path_rewrite(track: &daw_core::Track, folder: &Path) -> bool {
+    let under_folder = |path: &str| Path::new(path).strip_prefix(folder).is_ok();
+    track
+        .audio_clips
+        .iter()
+        .chain(track.frozen.iter())
+        .any(|clip| {
+            under_folder(&clip.file_path)
+                || clip.takes.iter().any(|take| under_folder(&take.file_path))
+        })
+        || track
+            .clap_instrument
+            .iter()
+            .chain(&track.clap_effects)
+            .any(|plugin| under_folder(&plugin.bundle_path))
+}
+
+/// Rewrites absolute-under-`folder` paths on `track` to folder-relative
+/// ones. Caller must have confirmed a rewrite is needed (see
+/// [`track_needs_path_rewrite`]) so `Shared<Track>` COW clones stay rare.
+fn relativize_track_paths(track: &mut daw_core::Track, folder: &Path) {
+    fn relativize(reference: &mut String, folder: &Path) {
+        if let Ok(relative) = Path::new(&*reference).strip_prefix(folder) {
+            *reference = relative.to_string_lossy().into_owned();
+        }
+    }
+    for clip in track.audio_clips.iter_mut().chain(&mut track.frozen) {
+        relativize(&mut clip.file_path, folder);
+        for take in &mut clip.takes {
+            relativize(&mut take.file_path, folder);
+        }
+    }
+    for plugin in track
+        .clap_instrument
+        .iter_mut()
+        .chain(&mut track.clap_effects)
+    {
+        relativize(&mut plugin.bundle_path, folder);
+    }
+}
+
+/// Relativizes every track path in `saved` that points under `folder`,
+/// skipping the `Shared<Track>` COW clone for tracks with nothing to
+/// rewrite (the common case when paths are already relative).
+fn relativize_saved_project_paths(saved: &mut Project, folder: &Path) {
+    for track in &mut saved.tracks {
+        if track_needs_path_rewrite(track, folder) {
+            let track = &mut **track;
+            relativize_track_paths(track, folder);
+        }
+    }
+}
+
 fn resolve_project_paths(project: &mut Project, path: &Path) {
     let folder = path.parent().unwrap_or_else(|| Path::new("."));
     let resolve = |reference: &mut String| {
@@ -2139,11 +2234,134 @@ mod tests {
             before: app.project.clone(),
         });
         app.auto_write_request = Some((track_id, crate::auto_write::AutoLaneKind::Volume, 0.5));
+        app.project.name = "Guarded song".to_owned();
         assert!(!app.is_dirty);
 
+        // A clean project with a live write session is guarded: New queues
+        // instead of silently replacing (which would drop the gesture).
         app.request_project_action(ProjectAction::New, 0.0);
+        assert!(
+            matches!(app.files.pending_action, Some(ProjectAction::New)),
+            "New must queue behind the guard dialog"
+        );
+        assert!(
+            app.auto_session.is_some(),
+            "session survives until a choice"
+        );
+        assert_eq!(app.project.name, "Guarded song");
+
+        app.apply_project_guard_choice("Discard Changes", 0.1);
 
         assert!(app.auto_session.is_none(), "stale write session cleared");
         assert!(app.auto_write_request.is_none(), "queued write cleared");
+    }
+    #[test]
+    fn guard_save_finalizes_latch_session_into_project() {
+        let mut app = DawApp::new();
+        app.timeline.auto_write_mode = crate::timeline::AutoWriteMode::Latch;
+        app.project.transport.playing = true;
+        let track_id = app.project.tracks[0].id;
+        app.transport.playhead_tick = 0;
+        app.note_auto_write(track_id, crate::auto_write::AutoLaneKind::Volume, 0.5, 0.0);
+        app.transport.playhead_tick = 480;
+        app.note_auto_write(track_id, crate::auto_write::AutoLaneKind::Volume, 0.6, 0.01);
+        assert!(app.auto_session.is_some());
+        app.request_project_action(ProjectAction::New, 0.02);
+        assert!(matches!(app.files.pending_action, Some(ProjectAction::New)));
+        // Save finalizes the live write (thins into the lane) before saving.
+        app.apply_project_guard_choice("Save", 0.03);
+        assert!(app.auto_session.is_none(), "session finalized by Save");
+        let lane = &app.project.track(track_id).unwrap().volume_automation;
+        assert!(lane.enabled);
+        assert!(
+            lane.points.iter().any(|p| p.tick == 480 && p.value == 0.6),
+            "written lane finalized into project: {:?}",
+            lane.points
+        );
+    }
+    #[test]
+    fn opening_repaired_project_marks_dirty_and_warns() {
+        let mut project = daw_core::Project::demo_4bar();
+        let first_id = project.tracks[0].id;
+        let second = project.add_track("Second").unwrap();
+        project.track_mut(second).unwrap().id = first_id;
+        while project.tracks.len() < daw_core::MAX_TRACKS + 2 {
+            let mut extra = project.tracks[0].clone();
+            extra.id = 100_000 + project.tracks.len() as u64;
+            project.tracks.push(extra);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("repaired.overdaw.json");
+        std::fs::write(&path, project.to_json_pretty().unwrap()).unwrap();
+
+        let mut app = DawApp::new();
+        assert!(!app.is_dirty);
+        app.apply_project_action(ProjectAction::Open(path), 0.0);
+
+        assert!(app.is_dirty, "repaired load must mark the project dirty");
+        assert!(
+            app.status_messages_for_test()
+                .iter()
+                .any(|msg| msg.contains("automatic repairs")),
+            "warning status set: {:?}",
+            app.status_messages_for_test()
+        );
+        assert_eq!(app.project.tracks.len(), daw_core::MAX_TRACKS);
+    }
+    #[test]
+    fn save_relativization_skips_cow_clone_for_normalized_tracks() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().to_path_buf();
+        let mut project = daw_core::Project::demo_4bar();
+        let plain = project.tracks[0].id;
+        let plain_clip = project
+            .add_audio_clip(plain, "Take", "Media/take.wav", 0, 960)
+            .unwrap();
+        project
+            .audio_clip_mut(plain, plain_clip)
+            .unwrap()
+            .takes
+            .push(daw_core::AudioTake {
+                name: "Alt".to_owned(),
+                file_path: "Media/alt.wav".to_owned(),
+                offset_secs: 0.0,
+            });
+        let absolute_track = project.add_track("Absolute").unwrap();
+        let absolute_path = folder.join("Media").join("abs.wav");
+        let abs_clip = project
+            .add_audio_clip(
+                absolute_track,
+                "Take",
+                absolute_path.to_string_lossy(),
+                0,
+                960,
+            )
+            .unwrap();
+
+        let mut saved = project.clone();
+        relativize_saved_project_paths(&mut saved, &folder);
+
+        assert!(
+            daw_core::Shared::ptr_eq(&saved.tracks[0], &project.tracks[0]),
+            "normalized track must not be COW-cloned on save"
+        );
+        assert!(
+            !daw_core::Shared::ptr_eq(&saved.tracks[1], &project.tracks[1]),
+            "track with an absolute path is cloned for rewriting"
+        );
+        let rewritten = saved.audio_clip(absolute_track, abs_clip).unwrap();
+        assert_eq!(
+            Path::new(&rewritten.file_path),
+            Path::new("Media/abs.wav"),
+            "absolute path relativized in the saved copy"
+        );
+        assert_eq!(
+            project
+                .audio_clip(absolute_track, abs_clip)
+                .unwrap()
+                .file_path,
+            absolute_path.to_string_lossy(),
+            "live project untouched by save relativization"
+        );
     }
 }

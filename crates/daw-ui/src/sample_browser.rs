@@ -344,12 +344,10 @@ impl DawApp {
                     && !ui.ctx().text_edit_focused()
                     && !files.is_empty()
                 {
-                    let (down, up) = ui.input_mut(|input| {
-                        (
-                            input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
-                            input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
-                        )
-                    });
+                    // Ignore key repeats: holding an arrow must not enqueue
+                    // a redundant full-file decode on every repeat tick.
+                    let down = crate::key_pressed_once(ui, egui::Key::ArrowDown);
+                    let up = crate::key_pressed_once(ui, egui::Key::ArrowUp);
                     if down || up {
                         let current = self
                             .samples

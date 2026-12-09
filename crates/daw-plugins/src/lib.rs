@@ -610,4 +610,82 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn ping_pong_delay_bounces_mono_impulse_between_channels() {
+        let mut params = defaults::<Delay>();
+        params[0] = 100.0; // 100 ms = 4_800 samples at 48 kHz
+        params[1] = 0.5;
+        params[2] = 1.0;
+        params[4] = 1.0;
+        let mut delay = Delay::new(SR, 512);
+        // Settle the time/mix smoothers before the impulse.
+        let (mut silence_l, mut silence_r) = (vec![0.0_f32; 512], vec![0.0_f32; 512]);
+        for _ in 0..96 {
+            delay.render(&params, &mut silence_l, &mut silence_r);
+        }
+        let mut out_l = Vec::new();
+        let mut out_r = Vec::new();
+        for block in 0..48 {
+            let (mut l, mut r) = (vec![0.0_f32; 512], vec![0.0_f32; 512]);
+            if block == 0 {
+                l[0] = 1.0;
+                r[0] = 1.0;
+            }
+            delay.render(&params, &mut l, &mut r);
+            out_l.extend_from_slice(&l);
+            out_r.extend_from_slice(&r);
+        }
+        let peak = |data: &[f32], range: std::ops::Range<usize>| {
+            data[range]
+                .iter()
+                .fold(0.0_f32, |peak, &s| peak.max(s.abs()))
+        };
+        let echo1_l = peak(&out_l, 4_000..7_500);
+        let echo1_r = peak(&out_r, 4_000..7_500);
+        let echo2_r = peak(&out_r, 8_500..12_500);
+        let echo2_l = peak(&out_l, 8_500..12_500);
+        let echo3_l = peak(&out_l, 13_500..18_000);
+        let echo3_r = peak(&out_r, 13_500..18_000);
+        assert!(echo1_l > 0.3, "echo 1 on L: {echo1_l}");
+        assert!(
+            echo1_r < echo1_l * 0.15,
+            "echo 1 must not leak to R at full ping-pong: L {echo1_l} R {echo1_r}"
+        );
+        assert!(
+            echo2_r > echo1_l * 0.04 && echo2_r < echo1_l * 0.9,
+            "echo 2 bounces to R at feedback level: {echo2_r} vs {echo1_l}"
+        );
+        assert!(echo2_l < echo2_r * 0.3, "echo 2 stays off L");
+        assert!(
+            echo3_l > echo1_l * 0.01 && echo3_l < echo1_l * 0.6,
+            "echo 3 bounces back to L: {echo3_l} vs {echo1_l}"
+        );
+        assert!(echo3_r < echo3_l * 0.3, "echo 3 stays off R");
+    }
+
+    #[test]
+    fn reverb_dc_input_stays_bounded() {
+        let mut params = defaults::<Reverb>();
+        params[0] = 1.0; // Size
+        params[4] = 1.0; // Mix (wet only)
+        let mut reverb = Reverb::new(SR, 512);
+        let mut last_l = vec![0.0_f32; 512];
+        let mut last_r = vec![0.0_f32; 512];
+        for _ in 0..288 {
+            let (mut l, mut r) = (vec![0.5_f32; 512], vec![0.5_f32; 512]);
+            reverb.render(&params, &mut l, &mut r);
+            last_l = l;
+            last_r = r;
+        }
+        let mean_abs = last_l
+            .iter()
+            .chain(&last_r)
+            .map(|s| f64::from(s.abs()))
+            .sum::<f64>()
+            / (last_l.len() + last_r.len()) as f64;
+        assert!(
+            mean_abs < 0.1,
+            "steady DC through reverb must stay bounded, mean abs {mean_abs}"
+        );
+    }
 }

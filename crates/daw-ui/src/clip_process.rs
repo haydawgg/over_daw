@@ -72,6 +72,9 @@ struct ClipOutput {
 
 pub(crate) struct ClipProcessJob {
     process: ClipProcess,
+    /// Project generation at request time; a result landing after a
+    /// project switch is discarded instead of applied to the new project.
+    project_generation: u64,
     result: mpsc::Receiver<Vec<Result<ClipOutput, String>>>,
 }
 
@@ -165,7 +168,11 @@ impl DawApp {
                 .collect();
             let _ = send.send(outputs);
         });
-        self.clip_process = Some(ClipProcessJob { process, result });
+        self.clip_process = Some(ClipProcessJob {
+            process,
+            project_generation: self.project_generation,
+            result,
+        });
         self.set_status("Processing audio…", false, ui_time);
     }
 
@@ -181,7 +188,16 @@ impl DawApp {
                 vec![Err("the audio worker stopped".to_owned())]
             }
         };
-        let process = self.clip_process.take().expect("checked job").process;
+        let job = self.clip_process.take().expect("checked job");
+        let process = job.process;
+        if job.project_generation != self.project_generation {
+            self.set_status(
+                "A clip changed during processing. Apply the edit again.",
+                true,
+                ui_time,
+            );
+            return;
+        }
         if self.gesture_in_progress {
             self.history.end_gesture(&self.project);
             self.gesture_in_progress = false;
@@ -208,13 +224,21 @@ impl DawApp {
                 }
             };
             let duration = output.audio.duration_secs();
-            let clip = self
-                .project
-                .audio_clip_mut(output.track_id, output.clip.id)
-                .expect("checked clip");
+            // The track may have been frozen while the worker ran:
+            // `audio_clip_mut` refuses frozen tracks, so drop the result
+            // gracefully instead of panicking.
+            let Some(clip) = self.project.audio_clip_mut(output.track_id, output.clip.id) else {
+                stale += 1;
+                continue;
+            };
             clip.file_path = path.to_string_lossy().into_owned();
             clip.offset_secs = 0.0;
             clip.duration_secs = Some(duration);
+            if matches!(process, ClipProcess::Reverse | ClipProcess::Pitch(_)) {
+                // Warp pins describe the previous file's timing; never
+                // apply them to the reversed/pitch-shifted audio.
+                clip.warp_markers.clear();
+            }
             self.audio_cache.insert(path, output.audio);
             applied += 1;
         }
@@ -299,5 +323,38 @@ mod tests {
             .chain(&normalized.audio.right)
             .fold(0.0_f32, |peak, s| peak.max(s.abs()));
         assert!((peak - 1.0).abs() < 1e-6, "peak {peak}");
+    }
+    #[test]
+    fn poll_clip_process_after_freeze_does_not_panic() {
+        let mut app = crate::DawApp::new();
+        let track = app.project.tracks[0].id;
+        let id = app
+            .project
+            .add_audio_clip(track, "Take", "take.wav", 0, 960)
+            .unwrap();
+        app.audio_cache.insert("take.wav", source(2_000));
+        app.request_clip_process(ClipProcess::Reverse, &[(track, id)], 0.0);
+        assert!(app.clip_process.is_some(), "job queued");
+        // Freeze the track while the worker runs: the finished result
+        // must be dropped as stale, never applied (or panicked on).
+        let rendered = app.project.audio_clip(track, id).unwrap().clone();
+        app.project.track_mut(track).unwrap().frozen = Some(rendered);
+        for _ in 0..300 {
+            app.poll_clip_process(0.1);
+            if app.clip_process.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.clip_process.is_none(), "job completed");
+        let clip = app
+            .project
+            .track(track)
+            .unwrap()
+            .audio_clips
+            .iter()
+            .find(|c| c.id == id)
+            .unwrap();
+        assert_eq!(clip.file_path, "take.wav", "frozen clip untouched");
     }
 }

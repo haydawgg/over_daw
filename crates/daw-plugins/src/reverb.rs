@@ -72,6 +72,9 @@ pub struct Reverb {
     predelay_write: usize,
     mix: Smoothed,
     width: Smoothed,
+    /// 1-pole DC blocker state per wet channel (`x1`, `y1`).
+    dc_x1: [f32; 2],
+    dc_y1: [f32; 2],
 }
 
 impl Kernel for Reverb {
@@ -115,6 +118,8 @@ impl Kernel for Reverb {
             predelay_write: 0,
             mix: Smoothed::new(0.02, sample_rate),
             width: Smoothed::new(0.02, sample_rate),
+            dc_x1: [0.0; 2],
+            dc_y1: [0.0; 2],
         }
     }
 
@@ -129,6 +134,8 @@ impl Kernel for Reverb {
         self.predelay.fill(0.0);
         self.mix.reset();
         self.width.reset();
+        self.dc_x1 = [0.0; 2];
+        self.dc_y1 = [0.0; 2];
     }
 
     fn render(&mut self, params: &[f32], left: &mut [f32], right: &mut [f32]) {
@@ -164,6 +171,19 @@ impl Kernel for Reverb {
             let mid = (wet_l + wet_r) * 0.5;
             let wet_l = mid + (wet_l - mid) * width;
             let wet_r = mid + (wet_r - mid) * width;
+            // 1-pole DC blocker on the wet output: constant DC input
+            // otherwise accumulates ~36x inside the comb bank.
+            let block = |x: f32, x1: &mut f32, y1: &mut f32| {
+                let mut y = x - *x1 + 0.995 * *y1;
+                if y.abs() < 1e-20 {
+                    y = 0.0;
+                }
+                *x1 = x;
+                *y1 = y;
+                y
+            };
+            let wet_l = block(wet_l, &mut self.dc_x1[0], &mut self.dc_y1[0]);
+            let wet_r = block(wet_r, &mut self.dc_x1[1], &mut self.dc_y1[1]);
 
             let mix = self.mix.next(params[MIX]);
             *l = dry_l * (1.0 - mix) + wet_l * WET_SCALE * mix;

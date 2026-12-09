@@ -32,9 +32,18 @@ jobs:
       - run: cargo test --workspace
       - name: Check the CLAP bundle crate
         run: cargo check -p overdaw-clap
+      # NOTE: no `cargo check --workspace --all-features` here: it would
+      # also enable `realtime-dbus` (system dbus headers not installed
+      # above), even though cpal's `asio` sys dep is Windows-target-gated.
+      # The explicit per-backend checks below cover the optional backends.
       - name: Check Linux JACK/PipeWire backends
         if: runner.os == 'Linux'
         run: cargo check -p daw-ui --features jack,pipewire
+      - name: Release-build the CLAP bundle and verify its entry symbol (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --release -p overdaw-clap
+          nm -D target/release/liboverdaw_clap.so | grep clap_entry
       - name: Check Windows ASIO backend
         if: runner.os == 'Windows'
         run: cargo check -p daw-ui --features asio

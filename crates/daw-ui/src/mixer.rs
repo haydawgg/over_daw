@@ -126,7 +126,7 @@ fn track_continuous_undo(
     gesture_active: &mut bool,
     discrete_edited: &mut bool,
 ) {
-    if resp.drag_started() || resp.dragged() || resp.is_pointer_button_down_on() {
+    if resp.drag_started() || resp.dragged() || resp.dragged_by(egui::PointerButton::Primary) {
         *gesture_active = true;
     } else if resp.double_clicked() || resp.changed() {
         *discrete_edited = true;
@@ -633,7 +633,11 @@ impl MixerView {
                                                             track_id: track.id,
                                                             pan: 0.0,
                                                         });
-                                                    } else if pan_resp.changed() {
+                                                    } else if pan_resp.changed()
+                                                        || pan_resp.dragged()
+                                                        || (pan_resp.is_pointer_button_down_on()
+                                                            && ui.input(|i| i.pointer.primary_down()))
+                                                    {
                                                         out.commands.push(Command::SetTrackPan {
                                                             track_id: track.id,
                                                             pan: track.pan,
@@ -676,6 +680,14 @@ impl MixerView {
                                                     }
                                                     if pan_value.changed() {
                                                         track.pan = (percent / 100.0).clamp(-1.0, 1.0);
+                                                        out.commands.push(Command::SetTrackPan {
+                                                            track_id: track.id,
+                                                            pan: track.pan,
+                                                        });
+                                                    } else if pan_value.dragged()
+                                                        || (pan_value.is_pointer_button_down_on()
+                                                            && ui.input(|i| i.pointer.primary_down()))
+                                                    {
                                                         out.commands.push(Command::SetTrackPan {
                                                             track_id: track.id,
                                                             pan: track.pan,
@@ -773,7 +785,11 @@ impl MixerView {
                                                                 volume: 1.0,
                                                             },
                                                         );
-                                                    } else if vol_resp.changed() {
+                                                    } else if vol_resp.changed()
+                                                        || vol_resp.dragged()
+                                                        || (vol_resp.is_pointer_button_down_on()
+                                                            && ui.input(|i| i.pointer.primary_down()))
+                                                    {
                                                         out.commands.push(
                                                             Command::SetTrackVolume {
                                                                 track_id: track.id,
@@ -867,6 +883,14 @@ impl MixerView {
                                                 }
                                                 if db_value.changed() {
                                                     track.volume = db_to_gain(db);
+                                                    out.commands.push(Command::SetTrackVolume {
+                                                        track_id: track.id,
+                                                        volume: track.volume,
+                                                    });
+                                                } else if db_value.dragged()
+                                                    || (db_value.is_pointer_button_down_on()
+                                                        && ui.input(|i| i.pointer.primary_down()))
+                                                {
                                                     out.commands.push(Command::SetTrackVolume {
                                                         track_id: track.id,
                                                         volume: track.volume,

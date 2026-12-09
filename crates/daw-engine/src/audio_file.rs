@@ -70,6 +70,37 @@ pub fn decode_audio_bytes(
     decode_media_source(mss, extension_hint)
 }
 
+/// How far short of the container's declared frame count an EOF may fall
+/// and still count as a clean end (codec priming/padding tolerance).
+const EOF_FRAME_TOLERANCE: u64 = 4096;
+
+/// Whether an `UnexpectedEof` after `decoded_frames` frames means the file
+/// was truncated mid-stream: nothing decoded at all, or materially short
+/// of the declared `n_frames` (beyond normal priming/padding tolerance).
+fn eof_is_truncated(decoded_frames: usize, expected_frames: Option<u64>) -> bool {
+    if decoded_frames == 0 {
+        return true;
+    }
+    match expected_frames {
+        Some(expected) => (decoded_frames as u64).saturating_add(EOF_FRAME_TOLERANCE) < expected,
+        None => false,
+    }
+}
+
+fn truncation_error(decoded_frames: usize, expected_frames: Option<u64>) -> AudioDecodeError {
+    AudioDecodeError::Decode(format!(
+        "audio file is truncated: decoded {decoded_frames} of {} frames",
+        expected_frames.map_or_else(|| "?".to_owned(), |expected| expected.to_string())
+    ))
+}
+
+/// Whether a decoded frame's `(sample_rate, channel_count)` no longer
+/// matches the stream's first frame (e.g. an incompatible chained stream
+/// after `ResetRequired`).
+fn stream_spec_changed(first: Option<(u32, usize)>, sample_rate: u32, channels: usize) -> bool {
+    first.is_some_and(|(rate, count)| rate != sample_rate || count != channels)
+}
+
 fn decode_media_source(
     mss: MediaSourceStream,
     extension_hint: Option<&str>,
@@ -106,6 +137,9 @@ fn decode_media_source(
     let mut left = Vec::new();
     let mut right = Vec::new();
     let mut sample_buf: Option<SampleBuffer<f32>> = None;
+    // (sample_rate, channel_count) of the first decoded frame; chained
+    // streams (ResetRequired) must keep compatible parameters.
+    let mut stream_params: Option<(u32, usize)> = None;
 
     loop {
         let packet = match format.next_packet() {
@@ -113,8 +147,12 @@ fn decode_media_source(
             Err(SymphoniaError::IoError(err))
                 if err.kind() == std::io::ErrorKind::UnexpectedEof =>
             {
+                if eof_is_truncated(left.len(), codec_params.n_frames) {
+                    return Err(truncation_error(left.len(), codec_params.n_frames));
+                }
                 break;
             }
+            Err(SymphoniaError::IoError(err)) => return Err(AudioDecodeError::Io(err)),
             Err(SymphoniaError::ResetRequired) => {
                 decoder.reset();
                 continue;
@@ -129,7 +167,15 @@ fn decode_media_source(
         let decoded = match decoder.decode(&packet) {
             Ok(decoded) => decoded,
             Err(SymphoniaError::DecodeError(_)) => continue,
-            Err(SymphoniaError::IoError(_)) => break,
+            Err(SymphoniaError::IoError(err))
+                if err.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                if eof_is_truncated(left.len(), codec_params.n_frames) {
+                    return Err(truncation_error(left.len(), codec_params.n_frames));
+                }
+                break;
+            }
+            Err(SymphoniaError::IoError(err)) => return Err(AudioDecodeError::Io(err)),
             Err(SymphoniaError::ResetRequired) => {
                 decoder.reset();
                 continue;
@@ -138,6 +184,14 @@ fn decode_media_source(
         };
 
         let spec = *decoded.spec();
+        if stream_spec_changed(stream_params, spec.rate, spec.channels.count()) {
+            return Err(AudioDecodeError::Decode(
+                "audio stream sample rate/channel count changed mid-file".into(),
+            ));
+        }
+        if stream_params.is_none() {
+            stream_params = Some((spec.rate, spec.channels.count()));
+        }
         if sample_rate == 0 {
             sample_rate = spec.rate;
         }
@@ -265,6 +319,31 @@ struct CachedTempoAudio {
     result: Result<Arc<DecodedAudio>, String>,
 }
 
+/// Canonical cache iteration for each cycle's stretch: cycles whose
+/// `(source_start, spans)` are identical share the first such cycle's
+/// `iter_index`. Used identically by `pending_tempo_renders` (which jobs
+/// to queue) and `build_schedule_for` (which cache entry to read), so a
+/// queued job's cache key always matches the key later cycles look up —
+/// even when cycle 0 is unstretched and the first stretch is cycle 1.
+fn canonical_tempo_iters(requests: &[Option<crate::TempoClipRender>]) -> Vec<u64> {
+    requests
+        .iter()
+        .enumerate()
+        .map(|(iter, request)| match request {
+            None => iter as u64,
+            Some(request) => (0..iter)
+                .find_map(|earlier| {
+                    requests[earlier].as_ref().and_then(|first| {
+                        (first.source_start() == request.source_start()
+                            && first.spans == request.spans)
+                            .then_some(earlier as u64)
+                    })
+                })
+                .unwrap_or(iter as u64),
+        })
+        .collect()
+}
+
 /// A clip's source file that could not be loaded.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MissingMedia {
@@ -286,7 +365,7 @@ impl std::fmt::Display for MissingMedia {
 pub struct AudioBufferCache {
     entries: HashMap<PathBuf, Arc<DecodedAudio>>,
     failed: HashMap<PathBuf, String>,
-    tempo_audio: HashMap<u64, CachedTempoAudio>,
+    tempo_audio: HashMap<(u64, u64), CachedTempoAudio>,
 }
 
 impl AudioBufferCache {
@@ -296,11 +375,53 @@ impl AudioBufferCache {
         clip: &daw_core::AudioClip,
         tempo: &daw_core::TempoMap,
     ) -> Option<crate::TempoClipRender> {
-        let source = self.entries.get(Path::new(&clip.file_path))?;
-        let request = crate::TempoClipRender::new(clip, tempo, source)?;
-        self.cached_tempo_audio(&request)
-            .is_none()
-            .then_some(request)
+        self.pending_tempo_renders(clip, tempo).into_iter().next()
+    }
+
+    /// All render jobs (one per distinct loop-cycle stretch) the cache has
+    /// no matching result for. Cycles sharing identical spans reuse the
+    /// first cycle's render, so constant-tempo loops stay one job.
+    pub fn pending_tempo_renders(
+        &self,
+        clip: &daw_core::AudioClip,
+        tempo: &daw_core::TempoMap,
+    ) -> Vec<crate::TempoClipRender> {
+        let Some(source) = self.entries.get(Path::new(&clip.file_path)) else {
+            return Vec::new();
+        };
+        let cycle = clip.loop_cycle_ticks().max(1);
+        let iterations = if clip.looped {
+            clip.length_ticks
+                .div_ceil(cycle)
+                .clamp(1, daw_core::MAX_LOOP_ITERATIONS_PER_CLIP)
+        } else {
+            1
+        };
+        let mut requests: Vec<Option<crate::TempoClipRender>> = Vec::new();
+        for iter in 0..iterations {
+            let iter_start = clip.start_tick.saturating_add(iter.saturating_mul(cycle));
+            let iter_end = iter_start.saturating_add(cycle).min(clip.end_tick());
+            if iter_end <= iter_start {
+                break;
+            }
+            requests.push(crate::TempoClipRender::for_cycle(
+                clip, tempo, source, iter_start, iter_end,
+            ));
+        }
+        let canonical = canonical_tempo_iters(&requests);
+        let mut pending = Vec::new();
+        for (iter, request) in requests.into_iter().enumerate() {
+            let Some(request) = request else { continue };
+            // Only the canonical (first) cycle of each distinct stretch
+            // needs a render; later identical cycles reuse its cache entry.
+            if request.iter_index != canonical[iter] {
+                continue;
+            }
+            if self.cached_tempo_audio(&request).is_none() {
+                pending.push(request);
+            }
+        }
+        pending
     }
 
     fn cached_tempo_audio(
@@ -308,9 +429,22 @@ impl AudioBufferCache {
         request: &crate::TempoClipRender,
     ) -> Option<&Result<Arc<DecodedAudio>, String>> {
         self.tempo_audio
-            .get(&request.clip_id)
+            .get(&(request.clip_id, request.iter_index))
             .filter(|entry| entry.request.matches(request))
             .map(|entry| &entry.result)
+    }
+
+    /// Any cached result for a clip (the stale-stretch fallback while a
+    /// new render is in flight), preferring the requested iteration.
+    fn any_cached_tempo_audio(
+        &self,
+        request: &crate::TempoClipRender,
+    ) -> Option<&Result<Arc<DecodedAudio>, String>> {
+        self.cached_tempo_audio(request).or_else(|| {
+            self.tempo_audio
+                .get(&(request.clip_id, 0))
+                .map(|entry| &entry.result)
+        })
     }
 
     pub fn cache_tempo_audio(
@@ -318,8 +452,10 @@ impl AudioBufferCache {
         request: crate::TempoClipRender,
         result: Result<Arc<DecodedAudio>, String>,
     ) {
-        self.tempo_audio
-            .insert(request.clip_id, CachedTempoAudio { request, result });
+        self.tempo_audio.insert(
+            (request.clip_id, request.iter_index),
+            CachedTempoAudio { request, result },
+        );
     }
 
     /// Returns a cached buffer if already loaded (never performs disk I/O).
@@ -393,7 +529,7 @@ impl AudioBufferCache {
             .filter(|clip| clip.follow_tempo || !clip.warp_markers.is_empty())
             .map(|clip| clip.id)
             .collect::<std::collections::HashSet<_>>();
-        self.tempo_audio.retain(|id, _| follows.contains(id));
+        self.tempo_audio.retain(|(id, _), _| follows.contains(id));
     }
 
     /// Clears all cached missing/failed path entries (e.g., when opening a project).
@@ -468,38 +604,15 @@ impl AudioBufferCache {
                 } else {
                     continue;
                 };
-                let (buffer, offset_secs) = match source {
+                match source {
                     Ok(source) => {
-                        if let Some(request) = crate::TempoClipRender::new(clip, &tempo, &source) {
-                            let rendered = if let Some(cached) = self.cached_tempo_audio(&request) {
-                                cached.clone()
-                            } else if decode {
-                                let result = request.render().map_err(|error| error.to_string());
-                                self.cache_tempo_audio(request, result.clone());
-                                result
-                            } else if let Some(Ok(stale)) =
-                                self.tempo_audio.get(&clip.id).map(|entry| &entry.result)
-                            {
-                                // The stretch for the new tempo is still rendering (e.g. while
-                                // the tempo is dragged): keep playing the previous stretch
-                                // rather than dropping the clip to silence.
-                                Ok(Arc::clone(stale))
-                            } else {
-                                continue;
-                            };
-                            (rendered, 0.0)
-                        } else {
-                            (Ok(source), clip.offset_secs)
-                        }
-                    }
-                    Err(error) => (Err(error), 0.0),
-                };
-                match buffer {
-                    Ok(buffer) => {
                         // Looped clips expand into one scheduled entry per
-                        // cycle (same source window each time); edge fades
-                        // only apply on the first/last iteration.
-                        let cycle = clip.loop_cycle_ticks();
+                        // cycle; each cycle renders against its own tempo
+                        // window (a tempo point in a later cycle changes
+                        // that cycle's length). Cycles whose stretch spans
+                        // match the first cycle reuse its cached render.
+                        // Edge fades only apply on first/last iteration.
+                        let cycle = clip.loop_cycle_ticks().max(1);
                         let iterations = if clip.looped {
                             clip.length_ticks
                                 .div_ceil(cycle)
@@ -507,16 +620,77 @@ impl AudioBufferCache {
                         } else {
                             1
                         };
+                        let mut requests: Vec<Option<crate::TempoClipRender>> = Vec::new();
                         for iter in 0..iterations {
+                            let iter_start =
+                                clip.start_tick.saturating_add(iter.saturating_mul(cycle));
+                            let iter_end = iter_start.saturating_add(cycle).min(clip.end_tick());
+                            if iter_end <= iter_start {
+                                break;
+                            }
+                            requests.push(crate::TempoClipRender::for_cycle(
+                                clip, &tempo, &source, iter_start, iter_end,
+                            ));
+                        }
+                        let canonical_iters = canonical_tempo_iters(&requests);
+                        let iteration_count = requests.len();
+                        let mut added = 0usize;
+                        let mut first_error: Option<String> = None;
+                        for (iter, request) in requests.into_iter().enumerate() {
                             if clips.len() >= daw_core::MAX_SCHEDULED_AUDIO_CLIPS {
                                 break;
                             }
-                            let start_tick =
-                                clip.start_tick.saturating_add(iter.saturating_mul(cycle));
+                            let start_tick = clip
+                                .start_tick
+                                .saturating_add((iter as u64).saturating_mul(cycle));
                             let end_tick = start_tick.saturating_add(cycle).min(clip.end_tick());
                             if end_tick <= start_tick {
                                 break;
                             }
+                            let (buffer, offset_secs) = match request {
+                                None => {
+                                    let offset = if clip.looped {
+                                        let phase = start_tick - clip.start_tick;
+                                        let in_cycle = phase % cycle;
+                                        clip.source_secs_at_cycle_offset(in_cycle, &tempo)
+                                    } else {
+                                        clip.offset_secs
+                                    };
+                                    (Arc::clone(&source), offset)
+                                }
+                                Some(request) => {
+                                    let effective_iter = canonical_iters[iter];
+                                    let mut cache_request = request.clone();
+                                    cache_request.iter_index = effective_iter;
+                                    let rendered = if let Some(cached) =
+                                        self.cached_tempo_audio(&cache_request)
+                                    {
+                                        cached.clone()
+                                    } else if decode {
+                                        let result =
+                                            request.render().map_err(|error| error.to_string());
+                                        self.cache_tempo_audio(cache_request, result.clone());
+                                        result
+                                    } else if let Some(Ok(stale)) =
+                                        self.any_cached_tempo_audio(&cache_request).cloned()
+                                    {
+                                        // The stretch for the new tempo is still rendering
+                                        // (e.g. while the tempo is dragged): keep playing
+                                        // the previous stretch rather than dropping the
+                                        // clip to silence.
+                                        Ok(Arc::clone(&stale))
+                                    } else {
+                                        continue;
+                                    };
+                                    match rendered {
+                                        Ok(buffer) => (buffer, 0.0),
+                                        Err(error) => {
+                                            first_error.get_or_insert(error);
+                                            continue;
+                                        }
+                                    }
+                                }
+                            };
                             clips.push(ScheduledAudioClip {
                                 track_id: track.id,
                                 clip_id: clip.id,
@@ -525,14 +699,26 @@ impl AudioBufferCache {
                                 offset_secs,
                                 gain: clip.gain,
                                 fade_in_ticks: if iter == 0 { clip.fade_in_ticks } else { 0 },
-                                fade_out_ticks: if iter + 1 == iterations {
+                                fade_out_ticks: if iter + 1 == iteration_count {
                                     clip.fade_out_ticks
                                 } else {
                                     0
                                 },
                                 fade_in_curve: clip.fade_in_curve,
                                 fade_out_curve: clip.fade_out_curve,
-                                buffer: Arc::clone(&buffer),
+                                buffer,
+                            });
+                            added += 1;
+                        }
+                        if added == 0
+                            && let Some(error) = first_error
+                            && !warnings
+                                .iter()
+                                .any(|w: &MissingMedia| w.path == clip.file_path)
+                        {
+                            warnings.push(MissingMedia {
+                                path: clip.file_path.clone(),
+                                reason: error,
                             });
                         }
                     }
@@ -893,5 +1079,101 @@ mod tests {
 
         let _ = std::fs::remove_file(&missing_path_1);
         let _ = std::fs::remove_file(&missing_path_2);
+    }
+    #[test]
+    fn pending_tempo_renders_cover_later_identical_cycles() {
+        // 3-cycle looped follow clip: cycle 0 at 120 BPM (unstretched),
+        // cycles 1+2 at 60 BPM. Rendering ONLY the pending jobs must be
+        // enough for build_cached_schedule (decode=false) to schedule all
+        // 3 cycles, with cycles 1+2 sharing the 60 BPM stretch.
+        let mut project = Project::demo_4bar();
+        project.transport.bpm = 120.0;
+        project.tempo_points = vec![daw_core::TempoPoint {
+            tick: 1_920,
+            bpm: 60.0,
+        }];
+        let track = project.tracks[0].id;
+        let clip_id = project
+            .add_audio_clip(track, "Loop", "loop.wav", 0, 5_760)
+            .unwrap();
+        {
+            let clip = project.audio_clip_mut(track, clip_id).unwrap();
+            clip.looped = true;
+            clip.loop_length_ticks = Some(1_920);
+            clip.set_follow_tempo(true, &daw_core::TempoMap::constant(120.0));
+        }
+        assert_eq!(
+            project.audio_clip(track, clip_id).unwrap().duration_secs,
+            Some(1.0)
+        );
+        let left: Vec<f32> = (0..1_000).map(|i| (i as f32 * 0.01).sin() * 0.5).collect();
+        let source = Arc::new(DecodedAudio {
+            sample_rate: 1_000,
+            right: left.clone(),
+            left,
+            peaks: Vec::new(),
+        });
+        let mut cache = AudioBufferCache::default();
+        cache.insert("loop.wav", Arc::clone(&source));
+        let clip = project.audio_clip(track, clip_id).unwrap().clone();
+        let pending = cache.pending_tempo_renders(&clip, &project.tempo_map());
+        assert_eq!(
+            pending.len(),
+            1,
+            "one distinct stretch to render: {pending:?}"
+        );
+        assert_eq!(pending[0].iter_index, 1);
+        for job in pending {
+            let result = job.render().map_err(|error| error.to_string());
+            cache.cache_tempo_audio(job, result);
+        }
+        let (schedule, warnings) = cache.build_cached_schedule(&project);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let entries: Vec<_> = schedule
+            .clips
+            .iter()
+            .filter(|c| c.clip_id == clip_id)
+            .collect();
+        assert_eq!(entries.len(), 3, "all cycles scheduled from cache");
+        assert_eq!(entries[0].buffer.left.len(), 1_000, "cycle 0 at 120 BPM");
+        assert_eq!(entries[1].buffer.left.len(), 2_000, "cycle 1 at 60 BPM");
+        assert_eq!(entries[2].buffer.left.len(), 2_000, "cycle 2 at 60 BPM");
+        assert!(
+            Arc::ptr_eq(&entries[1].buffer, &entries[2].buffer),
+            "identical cycles share the canonical cached buffer"
+        );
+    }
+    #[test]
+    fn truncated_wav_is_rejected_and_complete_wav_decodes_exactly() {
+        let path = std::env::temp_dir().join(format!("overdaw_trunc_{}.wav", std::process::id()));
+        std::fs::write(&path, make_test_wav_bytes(8_000, 16_000)).unwrap();
+        let complete = decode_audio_file(&path).expect("complete WAV decodes");
+        assert_eq!(complete.frame_count(), 16_000, "exact frame count");
+
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &bytes[..bytes.len() / 2]).unwrap();
+        let err = decode_audio_file(&path).unwrap_err();
+        assert!(
+            err.to_string().contains("truncated") || matches!(err, AudioDecodeError::Io(_)),
+            "mid-stream truncation must error, got: {err}"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn eof_and_stream_spec_classification() {
+        // EOF short of the declared count (past priming tolerance) is
+        // truncation; within tolerance (or unknown length) is clean.
+        assert!(eof_is_truncated(0, Some(16_000)));
+        assert!(eof_is_truncated(8_000, Some(16_000)));
+        assert!(!eof_is_truncated(13_000, Some(16_000)));
+        assert!(!eof_is_truncated(16_000, Some(16_000)));
+        assert!(!eof_is_truncated(100, None));
+        // Chained-stream compatibility: same rate/channels pass, any
+        // change after the first frame is flagged.
+        assert!(!stream_spec_changed(None, 48_000, 2));
+        assert!(!stream_spec_changed(Some((48_000, 2)), 48_000, 2));
+        assert!(stream_spec_changed(Some((48_000, 2)), 44_100, 2));
+        assert!(stream_spec_changed(Some((48_000, 2)), 48_000, 1));
     }
 }

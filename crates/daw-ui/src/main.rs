@@ -1511,7 +1511,7 @@ impl DawApp {
         self.latest_telemetry = Some(snap);
         if newly_capped {
             self.set_status(
-                "A plug-in chain's latency is too long to compensate fully; that track plays early",
+                "A plug-in chain's latency is too long to compensate fully; that track plays late",
                 true,
                 self.last_ui_time,
             );
@@ -1553,7 +1553,8 @@ impl eframe::App for DawApp {
         }
         self.poll_clap_scan(ctx, ui_time);
         self.poll_recording(ctx, ui_time);
-        self.poll_auto_write(ui_time);
+        let control_held = ctx.input(|i| i.pointer.any_down());
+        self.poll_auto_write(ui_time, control_held);
 
         if self.midi.poll_activity(ui_time) {
             self.set_status("MIDI input overflowed; some notes were lost", true, ui_time);
@@ -3200,6 +3201,7 @@ fn projects_differ_ignoring_runtime(a: &Project, b: &Project) -> bool {
     // Destructured so a new persistent field fails to compile until it is listed here.
     let Project {
         name,
+        format_version: _,
         transport,
         tempo_points,
         tracks,
