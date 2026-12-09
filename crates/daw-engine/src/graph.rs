@@ -7,8 +7,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use daw_core::{
     AudioClipSchedule, Command, DecodedAudio, FilterParams, Garbage, LiveMidiEvent, LoopRegion,
-    MAX_RETURNS, MAX_TRACKS, PreparedAudioClips, Project, SequenceData, SharedTelemetry,
-    SynthPatch, TimeSignature, TrackPeakSnapshot, monotonic_ns,
+    MAX_MOD_TARGETS, MAX_MODULATORS, MAX_RETURNS, MAX_TRACKS, ModSource, ModTarget, NoteFxConfig,
+    PreparedAudioClips, Project, SequenceData, SharedTelemetry, SynthPatch, TimeSignature,
+    TrackModulator, TrackPeakSnapshot, monotonic_ns,
 };
 use rtrb::{Consumer, Producer, RingBuffer};
 
@@ -19,10 +20,20 @@ use crate::clap_host::{
 };
 use crate::fx::{CompensationDelay, StereoDelay, StereoReverb, StereoSvfFilter};
 use crate::metronome::Metronome;
+use crate::note_fx::{FxOut, TrackNoteFxChain};
 use crate::sequencer::{AudioRenderContext, NoteSink, Sequencer};
 use crate::synth::{NoteSource, Synth};
 
 /// Linear gain for a sanitized trim in dB (`-24..=24`; non-finite → unity).
+fn triangle_lfo(phase: f32) -> f32 {
+    let p = phase.rem_euclid(1.0);
+    if p < 0.5 {
+        4.0 * p - 1.0
+    } else {
+        3.0 - 4.0 * p
+    }
+}
+
 fn db_to_gain_sanitized(trim_db: f32) -> f32 {
     if trim_db.is_finite() {
         10f32.powf(trim_db.clamp(-24.0, 24.0) / 20.0)
@@ -63,6 +74,35 @@ pub struct EngineChannels {
 /// the ~300 MB a naive 64-track × 131k raise would have cost.
 pub(crate) const MAX_CHAIN_LATENCY: usize = 32_768;
 
+/// Fixed-size compiled modulator (no heap on the audio thread).
+#[derive(Clone, Copy)]
+struct CompiledModulator {
+    source: ModSource,
+    targets: [ModTarget; MAX_MOD_TARGETS],
+    target_count: usize,
+}
+
+impl Default for CompiledModulator {
+    fn default() -> Self {
+        Self {
+            source: ModSource::Macro { value: 0.0 },
+            targets: [ModTarget {
+                slot: 0,
+                param_id: 0,
+                depth: 0.0,
+            }; MAX_MOD_TARGETS],
+            target_count: 0,
+        }
+    }
+}
+
+/// Per-modulator runtime state.
+#[derive(Clone, Copy, Default)]
+struct ModRuntime {
+    phase: f32,
+    env: f32,
+}
+
 struct TrackChannel {
     in_use: bool,
     track_id: u64,
@@ -91,6 +131,11 @@ struct TrackChannel {
     util_phase_current: f32,
     util_width_target: f32,
     util_width_current: f32,
+    /// Compiled host modulators + runtime state (fixed-size, RT-safe).
+    modulators: [Option<CompiledModulator>; MAX_MODULATORS],
+    mod_runtime: [ModRuntime; MAX_MODULATORS],
+    /// Pre-instrument note FX chain.
+    note_fx: TrackNoteFxChain,
     /// Automation overrides for `volume` / `pan` (set per render chunk).
     auto_volume: Option<f32>,
     auto_pan: Option<f32>,
@@ -156,6 +201,9 @@ impl TrackChannel {
             util_phase_current: 1.0,
             util_width_target: 1.0,
             util_width_current: 1.0,
+            modulators: [None; MAX_MODULATORS],
+            mod_runtime: [ModRuntime::default(); MAX_MODULATORS],
+            note_fx: TrackNoteFxChain::new(),
             auto_volume: None,
             auto_pan: None,
             muted: false,
@@ -262,6 +310,12 @@ struct TrackMixer {
     /// Live audio input heard on `monitor_track` (`0` = nobody).
     monitor: Option<Box<MonitorFeed>>,
     monitor_track: u64,
+    /// Fixed-size pending queues filled during `advance_modulation` and
+    /// replayed after channel borrows end (no RT allocation).
+    pending_fx: [(u64, FxOut); 8],
+    pending_fx_count: usize,
+    pending_mods: [(u64, f32, [ModTarget; MAX_MOD_TARGETS], usize); 64],
+    pending_mods_count: usize,
 }
 
 enum AudioClips {
@@ -313,6 +367,19 @@ impl TrackMixer {
             param_sent: vec![(u64::MAX, 0, 0, f64::NAN); MAX_TRACKS * daw_core::MAX_PARAM_LANES],
             monitor: None,
             monitor_track: 0,
+            pending_fx: [(0, FxOut::new()); 8],
+            pending_fx_count: 0,
+            pending_mods: [(
+                0,
+                0.0,
+                [ModTarget {
+                    slot: 0,
+                    param_id: 0,
+                    depth: 0.0,
+                }; MAX_MOD_TARGETS],
+                0,
+            ); 64],
+            pending_mods_count: 0,
         }
     }
 
@@ -422,6 +489,222 @@ impl TrackMixer {
                 1.0
             };
         }
+    }
+
+    fn set_modulators(&mut self, track_id: u64, modulators: &[TrackModulator]) {
+        if let Some(slot) = self.find_slot_mut(track_id) {
+            slot.modulators = [None; MAX_MODULATORS];
+            for (dst, src) in slot
+                .modulators
+                .iter_mut()
+                .zip(modulators.iter().take(MAX_MODULATORS))
+            {
+                let mut compiled = CompiledModulator {
+                    source: src.source,
+                    ..CompiledModulator::default()
+                };
+                compiled.target_count = src.targets.len().min(MAX_MOD_TARGETS);
+                for (dt, st) in compiled
+                    .targets
+                    .iter_mut()
+                    .zip(src.targets.iter().take(MAX_MOD_TARGETS))
+                {
+                    *dt = *st;
+                }
+                *dst = Some(compiled);
+            }
+        }
+    }
+
+    fn set_note_fx(&mut self, track_id: u64, note_fx: &[NoteFxConfig]) {
+        // Collect release offs first (the chain mutates under the slot borrow).
+        let (mut out, found) = {
+            let Some(slot) = self.find_slot_mut(track_id) else {
+                return;
+            };
+            let mut out = FxOut::new();
+            slot.note_fx.set_configs(note_fx, &mut out);
+            (out, true)
+        };
+        if found {
+            let source = crate::synth::NoteSource::Sequencer;
+            self.dispatch_fx_out(track_id, &out, source);
+            let _ = &mut out;
+        }
+    }
+
+    /// Dispatches chain-emitted notes to the synth or CLAP instrument.
+    fn dispatch_fx_out(&mut self, track_id: u64, out: &FxOut, _source: crate::synth::NoteSource) {
+        for note in out.iter() {
+            if note.on {
+                if self.clap_rack.has_active_instrument(track_id) {
+                    self.clap_rack
+                        .queue_note_on(track_id, 0, note.pitch, note.velocity, None);
+                } else if let Some(slot) = self.find_slot_mut(track_id) {
+                    slot.synth.note_on(note.pitch, note.velocity, _source, None);
+                }
+            } else if let Some(slot) = self.find_slot_mut(track_id) {
+                slot.synth.note_off(note.pitch, _source, None);
+            }
+            if !note.on {
+                self.clap_rack.queue_note_off(track_id, 0, note.pitch, None);
+            }
+        }
+    }
+
+    /// Advances host modulators and note-FX arpeggiator clocks for this chunk.
+    fn advance_modulation(&mut self, frames: usize, audio_ctx: Option<AudioRenderContext<'_>>) {
+        let sample_rate = audio_ctx.map_or(48_000, |ctx| ctx.sample_rate.max(1)) as f32;
+        let now_tick = audio_ctx.map_or(0, |ctx| {
+            ctx.tempo_map
+                .sample_to_tick(ctx.start_sample, ctx.sample_rate)
+        });
+        let bpm = audio_ctx.map_or(120.0, |ctx| {
+            ctx.tempo_map
+                .bpm_at_sample(ctx.start_sample, ctx.sample_rate)
+        });
+        let dt = frames as f32 / sample_rate;
+        let mut peaks: [(u64, f32); MAX_TRACKS] = [(0, 0.0); MAX_TRACKS];
+        let mut peak_count = 0_usize;
+        for slot in self.channels.iter().filter(|s| s.in_use) {
+            if peak_count < MAX_TRACKS {
+                peaks[peak_count] = (slot.track_id, slot.block_peak_l.max(slot.block_peak_r));
+                peak_count += 1;
+            }
+        }
+        for slot in self.channels.iter_mut().filter(|s| s.in_use) {
+            let track_id = slot.track_id;
+            if slot.note_fx.has_enabled() {
+                let mut out = FxOut::new();
+                slot.note_fx.tick(now_tick, self.signature, &mut out);
+                if out.len > 0 {
+                    for note in out.iter() {
+                        if !self.clap_rack.has_active_instrument(track_id) {
+                            if note.on {
+                                slot.synth.note_on(
+                                    note.pitch,
+                                    note.velocity,
+                                    crate::synth::NoteSource::Sequencer,
+                                    None,
+                                );
+                            } else {
+                                slot.synth.note_off(
+                                    note.pitch,
+                                    crate::synth::NoteSource::Sequencer,
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                    if self.pending_fx_count < self.pending_fx.len() {
+                        self.pending_fx[self.pending_fx_count] = (track_id, out);
+                        self.pending_fx_count += 1;
+                    }
+                }
+            }
+            for (mod_idx, compiled) in slot.modulators.iter().enumerate() {
+                let Some(compiled) = compiled else {
+                    continue;
+                };
+                if compiled.target_count == 0 {
+                    continue;
+                }
+                let runtime = &mut slot.mod_runtime[mod_idx];
+                let value = match compiled.source {
+                    ModSource::Lfo {
+                        shape,
+                        rate_hz,
+                        sync_beats,
+                        phase,
+                    } => {
+                        let cycles = match sync_beats {
+                            Some(beats) if beats > 0.0 => dt * (bpm as f32 / 60.0) / beats,
+                            _ => dt * rate_hz,
+                        };
+                        runtime.phase = (runtime.phase + cycles).rem_euclid(1.0);
+                        let p = (runtime.phase + phase).rem_euclid(1.0);
+                        match shape {
+                            daw_core::LfoShape::Sine => (2.0 * core::f32::consts::PI * p).sin(),
+                            daw_core::LfoShape::Triangle => triangle_lfo(p),
+                            daw_core::LfoShape::Square => {
+                                if p < 0.5 {
+                                    1.0
+                                } else {
+                                    -1.0
+                                }
+                            }
+                            daw_core::LfoShape::Saw => 2.0 * p - 1.0,
+                        }
+                    }
+                    ModSource::EnvFollower {
+                        source_track_id,
+                        attack_ms,
+                        release_ms,
+                    } => {
+                        let level = match source_track_id {
+                            Some(src) => peaks[..peak_count]
+                                .iter()
+                                .find(|(id, _)| *id == src)
+                                .map_or(0.0, |(_, peak)| *peak),
+                            None => slot.block_peak_l.max(slot.block_peak_r),
+                        };
+                        let secs = if level > runtime.env {
+                            attack_ms * 0.001
+                        } else {
+                            release_ms * 0.001
+                        };
+                        let coeff = 1.0 - (-1.0 / (secs * sample_rate).max(1.0)).exp();
+                        for _ in 0..frames.min(MAX_BLOCK_FRAMES) {
+                            runtime.env += (level - runtime.env) * coeff;
+                        }
+                        (runtime.env * 2.0 - 1.0).clamp(-1.0, 1.0)
+                    }
+                    ModSource::Macro { value } => value * 2.0 - 1.0,
+                };
+                if self.pending_mods_count < self.pending_mods.len() {
+                    let idx = self.pending_mods_count;
+                    self.pending_mods[idx] =
+                        (track_id, value, compiled.targets, compiled.target_count);
+                    self.pending_mods_count += 1;
+                }
+            }
+        }
+        // Replay rack-side note-FX notes (synth-direct ones already played).
+        for idx in 0..self.pending_fx_count {
+            let (track_id, out) = self.pending_fx[idx];
+            if self.clap_rack.has_active_instrument(track_id) {
+                for note in out.iter() {
+                    if note.on {
+                        self.clap_rack
+                            .queue_note_on(track_id, 0, note.pitch, note.velocity, None);
+                    } else {
+                        self.clap_rack.queue_note_off(track_id, 0, note.pitch, None);
+                    }
+                }
+            }
+        }
+        self.pending_fx_count = 0;
+        // Replay modulation deltas.
+        for idx in 0..self.pending_mods_count {
+            let (track_id, value, targets, count) = self.pending_mods[idx];
+            for target in targets.iter().take(count) {
+                let role = if target.slot == 0 {
+                    crate::clap_host::ClapPluginRole::Instrument
+                } else {
+                    crate::clap_host::ClapPluginRole::Effect(target.slot - 1)
+                };
+                if let Some((min, max)) =
+                    self.clap_rack.param_range(track_id, role, target.param_id)
+                {
+                    let amount = f64::from(value * target.depth) * (max - min);
+                    if amount != 0.0 {
+                        self.clap_rack
+                            .queue_param_mod(track_id, role, target.param_id, amount);
+                    }
+                }
+            }
+        }
+        self.pending_mods_count = 0;
     }
 
     fn set_routing(
@@ -672,6 +955,30 @@ impl NoteSink for TrackMixer {
         else {
             return;
         };
+        if slot.note_fx.has_enabled() {
+            let mut out = FxOut::new();
+            let tick = slot.note_fx.last_tick();
+            slot.note_fx.note_on(pitch, velocity, tick, &mut out);
+            let has_inst = self.clap_rack.has_active_instrument(track_id);
+            for note in out.iter() {
+                if note.on {
+                    if has_inst {
+                        self.clap_rack
+                            .queue_note_on(track_id, 0, note.pitch, note.velocity, None);
+                    } else {
+                        slot.synth.note_on(note.pitch, note.velocity, source, None);
+                    }
+                } else if !has_inst {
+                    slot.synth.note_off(note.pitch, source, None);
+                }
+            }
+            if has_inst {
+                for note in out.iter().filter(|n| !n.on) {
+                    self.clap_rack.queue_note_off(track_id, 0, note.pitch, None);
+                }
+            }
+            return;
+        }
         if self.clap_rack.has_active_instrument(track_id) {
             self.clap_rack
                 .queue_note_on(track_id, 0, pitch, velocity, note_id);
@@ -681,6 +988,28 @@ impl NoteSink for TrackMixer {
     }
 
     fn note_off(&mut self, track_id: u64, pitch: u8, source: NoteSource, note_id: Option<u64>) {
+        let fx_active = self
+            .find_slot_mut(track_id)
+            .is_some_and(|slot| slot.note_fx.has_enabled());
+        if fx_active {
+            let has_inst = self.clap_rack.has_active_instrument(track_id);
+            let Some(slot) = self.find_slot_mut(track_id) else {
+                return;
+            };
+            let mut out = FxOut::new();
+            slot.note_fx.note_off(pitch, &mut out);
+            for note in out.iter() {
+                if !has_inst {
+                    slot.synth.note_off(note.pitch, source, None);
+                }
+            }
+            if has_inst {
+                for note in out.iter() {
+                    self.clap_rack.queue_note_off(track_id, 0, note.pitch, None);
+                }
+            }
+            return;
+        }
         if let Some(slot) = self.find_slot_mut(track_id) {
             slot.synth.note_off(pitch, source, note_id);
         }
@@ -705,6 +1034,13 @@ impl NoteSink for TrackMixer {
         for slot in &mut self.channels {
             if slot.in_use {
                 slot.synth.release_source(source);
+                if slot.note_fx.has_enabled() {
+                    let mut out = FxOut::new();
+                    slot.note_fx.release_all(&mut out);
+                    for note in out.iter() {
+                        slot.synth.note_off(note.pitch, source, None);
+                    }
+                }
             }
         }
         if source == NoteSource::Sequencer {
@@ -738,6 +1074,7 @@ impl NoteSink for TrackMixer {
             return;
         }
         self.metronome.render(frames, audio_ctx, self.signature);
+        self.advance_modulation(frames, audio_ctx);
 
         let any_solo = self.any_solo();
         let coeff = self.gain_smooth_coeff;
@@ -1333,6 +1670,8 @@ impl AudioEngine {
                 track.phase_invert,
                 track.stereo_width,
             );
+            engine.mixer.set_modulators(track.id, &track.modulators);
+            engine.mixer.set_note_fx(track.id, &track.note_fx);
         }
         engine.master_mono = project.master_mono;
         engine.master_mono_current = if project.master_mono { 1.0 } else { 0.0 };
@@ -1958,6 +2297,15 @@ impl AudioEngine {
                 }
                 Command::SetMasterMono(mono) => {
                     self.master_mono = mono;
+                }
+                Command::SetTrackModulators {
+                    track_id,
+                    modulators,
+                } => {
+                    self.mixer.set_modulators(track_id, &modulators);
+                }
+                Command::SetTrackNoteFx { track_id, note_fx } => {
+                    self.mixer.set_note_fx(track_id, &note_fx);
                 }
                 Command::SwapSequence(new_seq) => {
                     let old = self.sequencer.swap_sequence(new_seq, &mut self.mixer);
@@ -4169,6 +4517,46 @@ mod tests {
             max_diff = max_diff.max((frame[0] - frame[1]).abs());
         }
         assert!(max_diff < 1e-6, "width 0 not mono: {max_diff}");
+    }
+
+    #[test]
+    fn modulators_and_arp_note_fx_render_without_allocating() {
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        project.tracks[0].clips[0].notes.clear();
+        project
+            .add_note(track, project.tracks[0].clips[0].id, 60, 127, 0, 7_680)
+            .unwrap();
+        project
+            .add_note(track, project.tracks[0].clips[0].id, 64, 127, 0, 7_680)
+            .unwrap();
+        let t = project.track_mut(track).unwrap();
+        t.modulators = vec![daw_core::TrackModulator {
+            source: daw_core::ModSource::Lfo {
+                shape: daw_core::LfoShape::Sine,
+                rate_hz: 2.0,
+                sync_beats: None,
+                phase: 0.0,
+            },
+            targets: vec![daw_core::ModTarget {
+                slot: 0,
+                param_id: 0,
+                depth: 0.5,
+            }],
+        }];
+        t.note_fx = vec![daw_core::NoteFxConfig::Arpeggiator {
+            enabled: true,
+            rate: daw_core::GridDivision::Eighth,
+            mode: daw_core::ArpMode::Up,
+            octaves: 1,
+            gate: 0.5,
+        }];
+        // render_project_no_alloc asserts zero allocations during rendering.
+        let out = render_project_no_alloc(&project, 24_000);
+        assert!(
+            peak_range(&out, 1_000, 24_000) > 0.01,
+            "arpeggiated notes should sound"
+        );
     }
 
     #[test]

@@ -9,7 +9,14 @@ use crate::command::{NoteEvent, NoteEventKind, ParamAutomation, SequenceData, Tr
 use crate::midi::ImportedMidi;
 use crate::shared::Shared;
 use crate::tempo::{TempoMap, TempoPoint, normalize_tempo_points};
-use crate::time::{DEFAULT_BPM, LoopRegion, PPQ, TimeSignature, clamp_bpm};
+use crate::time::{DEFAULT_BPM, GridDivision, LoopRegion, PPQ, TimeSignature, clamp_bpm};
+
+/// Maximum number of host modulators per track.
+pub const MAX_MODULATORS: usize = 4;
+/// Maximum modulation targets per modulator.
+pub const MAX_MOD_TARGETS: usize = 4;
+/// Maximum pre-instrument note-FX modules per track.
+pub const MAX_NOTE_FX: usize = 4;
 
 /// Maximum number of pre-allocated instrument tracks supported by the audio mixer.
 pub const MAX_TRACKS: usize = 64;
@@ -551,6 +558,9 @@ pub struct AudioClip {
     /// Per-clip color override (palette slot); `None` inherits the track color.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<u8>,
+    /// Warp markers pinning source positions to clip ticks, strictly increasing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warp_markers: Vec<WarpMarker>,
 }
 
 impl AudioClip {
@@ -701,6 +711,107 @@ pub struct TrackSend {
     pub pre_fader: bool,
 }
 
+/// LFO waveform shapes for host modulators.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum LfoShape {
+    #[default]
+    Sine,
+    Triangle,
+    Square,
+    Saw,
+}
+
+/// A modulation source evaluated on the audio thread (normalized `-1..=1`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum ModSource {
+    Lfo {
+        shape: LfoShape,
+        rate_hz: f32,
+        /// Tempo-synced rate in beats, overriding `rate_hz` when set.
+        sync_beats: Option<f32>,
+        phase: f32,
+    },
+    EnvFollower {
+        source_track_id: Option<u64>,
+        attack_ms: f32,
+        release_ms: f32,
+    },
+    Macro {
+        value: f32,
+    },
+}
+
+/// One modulation destination: plug-in `slot` (0 = instrument, n+1 = effect n),
+/// parameter id, and bipolar depth (`-1..=1` of the parameter range).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ModTarget {
+    pub slot: u8,
+    pub param_id: u32,
+    pub depth: f32,
+}
+
+/// A host modulator and its targets.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrackModulator {
+    pub source: ModSource,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<ModTarget>,
+}
+
+/// Arpeggiator direction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ArpMode {
+    #[default]
+    Up,
+    Down,
+    UpDown,
+    Random,
+}
+
+/// A pre-instrument note effect (runs before synth / CLAP instrument dispatch).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum NoteFxConfig {
+    Arpeggiator {
+        enabled: bool,
+        rate: GridDivision,
+        mode: ArpMode,
+        octaves: u8,
+        gate: f32,
+    },
+    Chord {
+        enabled: bool,
+        intervals: [i8; 4],
+    },
+    ScaleEnforcer {
+        enabled: bool,
+        root: u8,
+        kind: u8,
+    },
+    NoteChance {
+        enabled: bool,
+        probability: f32,
+    },
+}
+
+impl NoteFxConfig {
+    #[must_use]
+    pub const fn is_enabled(&self) -> bool {
+        match self {
+            Self::Arpeggiator { enabled, .. }
+            | Self::Chord { enabled, .. }
+            | Self::ScaleEnforcer { enabled, .. }
+            | Self::NoteChance { enabled, .. } => *enabled,
+        }
+    }
+}
+
+/// A warp marker: source-audio position pinned to a clip tick.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct WarpMarker {
+    pub source_secs: f64,
+    pub clip_tick: u64,
+}
+
 /// A single instrument/MIDI + audio clip track in a project.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Track {
@@ -762,6 +873,12 @@ pub struct Track {
     /// Stereo width via M/S scaling (`0.0` = mono, `1.0` = natural, `2.0` = wide).
     #[serde(default = "default_stereo_width")]
     pub stereo_width: f32,
+    /// Host modulators driving CLAP PARAM_MOD targets (at most [`MAX_MODULATORS`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modulators: Vec<TrackModulator>,
+    /// Pre-instrument note effects (arp/chord/scale/chance), at most [`MAX_NOTE_FX`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub note_fx: Vec<NoteFxConfig>,
 }
 
 const fn default_stereo_width() -> f32 {
@@ -799,6 +916,8 @@ impl Track {
             input_trim_db: 0.0,
             phase_invert: false,
             stereo_width: 1.0,
+            modulators: Vec::new(),
+            note_fx: Vec::new(),
         }
     }
 
@@ -1383,6 +1502,8 @@ impl Project {
                 input_trim_db: 0.0,
                 phase_invert: false,
                 stereo_width: 1.0,
+                modulators: Vec::new(),
+                note_fx: Vec::new(),
             }));
         }
         // Older projects have no stored colors: hand out palette slots in track order.
@@ -1492,6 +1613,89 @@ impl Project {
             } else {
                 1.0
             };
+            track.modulators.truncate(MAX_MODULATORS);
+            for modulator in &mut track.modulators {
+                match &mut modulator.source {
+                    ModSource::Lfo {
+                        rate_hz,
+                        sync_beats,
+                        phase,
+                        ..
+                    } => {
+                        *rate_hz = if rate_hz.is_finite() {
+                            rate_hz.clamp(0.01, 64.0)
+                        } else {
+                            1.0
+                        };
+                        *sync_beats = sync_beats.filter(|b| b.is_finite() && *b > 0.0);
+                        *phase = if phase.is_finite() {
+                            phase.rem_euclid(1.0)
+                        } else {
+                            0.0
+                        };
+                    }
+                    ModSource::EnvFollower {
+                        attack_ms,
+                        release_ms,
+                        ..
+                    } => {
+                        *attack_ms = if attack_ms.is_finite() {
+                            attack_ms.clamp(0.1, 1_000.0)
+                        } else {
+                            10.0
+                        };
+                        *release_ms = if release_ms.is_finite() {
+                            release_ms.clamp(1.0, 5_000.0)
+                        } else {
+                            100.0
+                        };
+                    }
+                    ModSource::Macro { value } => {
+                        *value = if value.is_finite() {
+                            value.clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                    }
+                }
+                modulator.targets.truncate(MAX_MOD_TARGETS);
+                for target in &mut modulator.targets {
+                    target.depth = if target.depth.is_finite() {
+                        target.depth.clamp(-1.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                }
+            }
+            track.note_fx.truncate(MAX_NOTE_FX);
+            for fx in &mut track.note_fx {
+                match fx {
+                    NoteFxConfig::Arpeggiator { octaves, gate, .. } => {
+                        *octaves = (*octaves).clamp(1, 4);
+                        *gate = if gate.is_finite() {
+                            gate.clamp(0.05, 1.0)
+                        } else {
+                            0.9
+                        };
+                    }
+                    NoteFxConfig::ScaleEnforcer { root, kind, .. } => {
+                        *root %= 12;
+                        *kind = (*kind).min(7);
+                    }
+                    NoteFxConfig::NoteChance { probability, .. } => {
+                        *probability = if probability.is_finite() {
+                            probability.clamp(0.0, 1.0)
+                        } else {
+                            1.0
+                        };
+                    }
+                    NoteFxConfig::Chord { intervals, .. } => {
+                        for interval in intervals {
+                            *interval = (*interval).clamp(-24, 24);
+                        }
+                    }
+                }
+            }
             track.patch.adsr = track.patch.adsr.sanitized();
             track.patch.gain = if track.patch.gain.is_finite() {
                 track.patch.gain.clamp(0.0, 1.0)
@@ -1568,6 +1772,21 @@ impl Project {
                 if audio_clip.color.is_some_and(|c| c >= TRACK_COLOR_COUNT) {
                     audio_clip.color = None;
                 }
+                // Warp markers: finite, sorted, strictly increasing in both axes.
+                audio_clip
+                    .warp_markers
+                    .retain(|m| m.source_secs.is_finite() && m.source_secs >= 0.0);
+                audio_clip.warp_markers.sort_by_key(|m| m.clip_tick);
+                let mut last: Option<WarpMarker> = None;
+                audio_clip.warp_markers.retain(|m| {
+                    let keep = last.is_none_or(|prev| {
+                        m.clip_tick > prev.clip_tick && m.source_secs > prev.source_secs
+                    });
+                    if keep {
+                        last = Some(*m);
+                    }
+                    keep
+                });
                 audio_clip.loop_length_ticks =
                     audio_clip.loop_length_ticks.filter(|&cycle| cycle > 0);
                 audio_clip.duration_secs = audio_clip
@@ -1897,6 +2116,8 @@ impl Project {
             input_trim_db: 0.0,
             phase_invert: false,
             stereo_width: 1.0,
+            modulators: Vec::new(),
+            note_fx: Vec::new(),
         };
 
         Self {
@@ -1983,6 +2204,8 @@ impl Project {
             input_trim_db: 0.0,
             phase_invert: false,
             stereo_width: 1.0,
+            modulators: Vec::new(),
+            note_fx: Vec::new(),
         }));
         Some(id)
     }
@@ -2576,6 +2799,7 @@ impl Project {
             active_take: 0,
             muted: false,
             color: None,
+            warp_markers: Vec::new(),
         });
         Some(clip_id)
     }
@@ -5769,6 +5993,8 @@ mod tests {
             input_trim_db: 0.0,
             phase_invert: false,
             stereo_width: 1.0,
+            modulators: Vec::new(),
+            note_fx: Vec::new(),
         })];
 
         let seq = project.compile_sequence();

@@ -1007,6 +1007,30 @@ impl DawApp {
         for cmd in utility_cmds {
             self.send_command(cmd);
         }
+        let mod_cmds: Vec<Command> = self
+            .project
+            .tracks
+            .iter()
+            .map(|t| Command::SetTrackModulators {
+                track_id: t.id,
+                modulators: t.modulators.clone(),
+            })
+            .collect();
+        for cmd in mod_cmds {
+            self.send_command(cmd);
+        }
+        let fx_cmds: Vec<Command> = self
+            .project
+            .tracks
+            .iter()
+            .map(|t| Command::SetTrackNoteFx {
+                track_id: t.id,
+                note_fx: t.note_fx.clone(),
+            })
+            .collect();
+        for cmd in fx_cmds {
+            self.send_command(cmd);
+        }
 
         self.sync_tempo_to_engine();
         self.send_command(Command::SetTimeSignature(
@@ -2450,6 +2474,9 @@ impl eframe::App for DawApp {
                             &self.audio_cache,
                             self.transport.playhead_tick,
                         );
+                        if editor_out.slice_to_sampler {
+                            self.slice_clip_to_sampler(tid, ac_id, ui_time);
+                        }
                         if editor_out.delete_clip && self.project.delete_audio_clip(tid, ac_id) {
                             self.selected_clip = first_selected_clip(&self.project, Some(tid));
                             audio_clips_dirty = true;

@@ -27,12 +27,13 @@ pub use midi::{
     export_project_to_midi_file, import_midi_bytes, import_midi_file,
 };
 pub use model::{
-    AdsrParams, AudioClip, AudioTake, AutomationLane, AutomationPoint, ClapPluginConfig, Clip,
-    FadeCurve, FilterParams, MASTER_BUS_ID, MAX_GROUPS, MAX_PARAM_LANES, MAX_RETURNS,
-    MAX_TRACK_EFFECTS, MAX_TRACKS, Marker, MasterDelayParams, MasterReverbParams, MidiControlKind,
-    MidiControlPoint, MidiNote, MidiTake, ParamLane, Project, SynthPatch, TRACK_COLOR_COUNT, Track,
-    TrackKind, TrackSend, TransportState, Waveform, automation_curve, automation_value,
-    thin_automation_points,
+    AdsrParams, ArpMode, AudioClip, AudioTake, AutomationLane, AutomationPoint, ClapPluginConfig,
+    Clip, FadeCurve, FilterParams, LfoShape, MASTER_BUS_ID, MAX_GROUPS, MAX_MOD_TARGETS,
+    MAX_MODULATORS, MAX_NOTE_FX, MAX_PARAM_LANES, MAX_RETURNS, MAX_TRACK_EFFECTS, MAX_TRACKS,
+    Marker, MasterDelayParams, MasterReverbParams, MidiControlKind, MidiControlPoint, MidiNote,
+    MidiTake, ModSource, ModTarget, NoteFxConfig, ParamLane, Project, SynthPatch,
+    TRACK_COLOR_COUNT, Track, TrackKind, TrackModulator, TrackSend, TransportState, WarpMarker,
+    Waveform, automation_curve, automation_value, thin_automation_points,
 };
 pub use shared::Shared;
 pub use tempo::{TempoMap, TempoPoint, normalize_tempo_points};

@@ -252,9 +252,101 @@ impl AudioOutput<f64> for StereoOutput {
     }
 }
 
+/// Detects transients by high-frequency energy flux: per-hop block energies
+/// are differenced, and local flux peaks above a sensitivity-scaled
+/// threshold (with a 100 ms refractory) are returned as frame indices.
+///
+/// `sensitivity` is `0.0..=1.0` (higher = more sensitive).
+#[must_use]
+pub fn detect_transients(audio: &DecodedAudio, sensitivity: f32) -> Vec<usize> {
+    let frames = audio.left.len().min(audio.right.len());
+    let sr = audio.sample_rate.max(1) as usize;
+    if frames == 0 || sr == 0 {
+        return Vec::new();
+    }
+    let hop = 128_usize.min(frames.max(1));
+    let n_blocks = frames.div_ceil(hop);
+    // Energy flux per block (mono mix, plus a simple first-difference HF emphasis).
+    let mut flux: Vec<f32> = Vec::with_capacity(n_blocks);
+    let mut prev_energy = 0.0_f32;
+    let mut prev_sample = 0.0_f32;
+    for block in 0..n_blocks {
+        let start = block * hop;
+        let end = ((block + 1) * hop).min(frames);
+        let mut energy = 0.0_f32;
+        for i in start..end {
+            let mono = 0.5 * (audio.left[i] + audio.right[i]);
+            let hf = mono - prev_sample;
+            prev_sample = mono;
+            energy += hf * hf;
+        }
+        flux.push((energy - prev_energy).max(0.0));
+        prev_energy = energy;
+    }
+    if flux.is_empty() {
+        return Vec::new();
+    }
+    let mean = flux.iter().sum::<f32>() / flux.len() as f32;
+    let peak = flux.iter().copied().fold(0.0_f32, f32::max);
+    let sens = if sensitivity.is_finite() {
+        sensitivity.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    // Threshold blends between a multiple of the mean flux and a fraction
+    // of the loudest flux, so very sensitive settings still ignore noise.
+    let threshold = (mean * (2.0 + 8.0 * (1.0 - sens))).max(peak * (0.5 - 0.4 * sens));
+    let refractory_blocks = (sr / 10 / hop).max(1);
+    let mut out: Vec<usize> = Vec::new();
+    let mut last_block: Option<usize> = None;
+    for (i, &f) in flux.iter().enumerate() {
+        if f < threshold {
+            continue;
+        }
+        let is_local_max =
+            (i == 0 || f >= flux[i - 1]) && (i + 1 >= flux.len() || f >= flux[i + 1]);
+        if is_local_max && last_block.is_none_or(|l| i - l >= refractory_blocks) {
+            out.push((i * hop).min(frames - 1));
+            last_block = Some(i);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use std::f32::consts::TAU;
+
+    #[test]
+    fn detect_transients_finds_spaced_impulses() {
+        let sr = 48_000usize;
+        let mut left = vec![0.0_f32; sr * 3];
+        let mut right = vec![0.0_f32; sr * 3];
+        for at in [sr / 4, sr / 4 + sr / 2, sr / 4 + sr, sr / 4 + 3 * sr / 2] {
+            for i in 0..2000 {
+                let env = 0.9 * (1.0 - i as f32 / 2000.0);
+                left[at + i] = env * ((i as f32) * 0.7).sin();
+                right[at + i] = env * ((i as f32) * 0.7).sin();
+            }
+        }
+        let audio = DecodedAudio {
+            sample_rate: sr as u32,
+            left,
+            right,
+            peaks: Vec::new(),
+        };
+        let hits = detect_transients(&audio, 0.5);
+        assert_eq!(hits.len(), 4, "expected 4 transients, got {hits:?}");
+        for (hit, expect) in
+            hits.iter()
+                .zip([sr / 4, sr / 4 + sr / 2, sr / 4 + sr, sr / 4 + 3 * sr / 2])
+        {
+            assert!(
+                (*hit as i64 - expect as i64).abs() < sr as i64 / 20,
+                "hit {hit} far from impulse {expect}"
+            );
+        }
+    }
 
     use super::*;
 

@@ -22,6 +22,9 @@ impl TempoClipRender {
         tempo: &TempoMap,
         source: &Arc<DecodedAudio>,
     ) -> Option<Self> {
+        if !clip.warp_markers.is_empty() {
+            return Self::from_warp_markers(clip, tempo, source);
+        }
         if !clip.follow_tempo {
             return None;
         }
@@ -59,6 +62,54 @@ impl TempoClipRender {
             end.saturating_sub(output_offset).max(1) as usize,
         ));
         if spans.iter().all(|&(input, output)| input == output) {
+            return None;
+        }
+        Some(Self {
+            clip_id: clip.id,
+            source: Arc::clone(source),
+            source_start,
+            spans,
+        })
+    }
+
+    /// Warp-marker spans: each adjacent marker pair (plus clip bounds)
+    /// defines a `(source_frames, target_frames)` span for the stretcher.
+    fn from_warp_markers(
+        clip: &AudioClip,
+        tempo: &TempoMap,
+        source: &Arc<DecodedAudio>,
+    ) -> Option<Self> {
+        let rate = source.sample_rate;
+        let source_start = (clip.offset_secs * f64::from(rate)).round() as usize;
+        let source_frames_total =
+            ((clip.source_duration_secs(tempo) * f64::from(rate)).round() as usize).max(1);
+        // Boundary points (absolute tick, source secs within the clip window).
+        let mut points: Vec<(u64, f64)> = Vec::with_capacity(clip.warp_markers.len() + 2);
+        points.push((clip.start_tick, clip.offset_secs));
+        for marker in &clip.warp_markers {
+            if marker.clip_tick > clip.start_tick && marker.clip_tick < clip.end_tick() {
+                points.push((marker.clip_tick, marker.source_secs));
+            }
+        }
+        points.push((
+            clip.end_tick(),
+            clip.offset_secs + clip.source_duration_secs(tempo),
+        ));
+        points.sort_by_key(|(tick, _)| *tick);
+        let mut spans: Vec<(usize, usize)> = Vec::new();
+        for pair in points.windows(2) {
+            let (tick0, secs0) = pair[0];
+            let (tick1, secs1) = pair[1];
+            let src = ((secs1 - secs0) * f64::from(rate)).round() as usize;
+            let dst = tempo
+                .tick_to_sample(tick1, rate)
+                .saturating_sub(tempo.tick_to_sample(tick0, rate)) as usize;
+            if src > 0 && dst > 0 {
+                spans.push((src, dst));
+            }
+        }
+        let _ = source_frames_total;
+        if spans.is_empty() || spans.iter().all(|&(input, output)| input == output) {
             return None;
         }
         Some(Self {
@@ -151,6 +202,22 @@ mod tests {
         let mut clip = project.audio_clip(track, id).unwrap().clone();
         clip.set_follow_tempo(true, tempo);
         clip
+    }
+
+    #[test]
+    fn warp_markers_define_stretch_spans() {
+        let tempo = TempoMap::constant(120.0);
+        let mut clip = following_clip(&tempo);
+        // Pin the source midpoint (1.0 s) to tick 960 (one beat): the first
+        // half compresses to 0.5 s of timeline, the second stretches to 1.5 s.
+        clip.warp_markers = vec![daw_core::WarpMarker {
+            source_secs: 1.0,
+            clip_tick: u64::from(PPQ),
+        }];
+        let render = TempoClipRender::new(&clip, &tempo, &source(2)).unwrap();
+        assert_eq!(render.spans, vec![(1_000, 500), (1_000, 1_500)]);
+        let audio = render.render().unwrap();
+        assert_eq!(audio.left.len(), 2_000);
     }
 
     #[test]

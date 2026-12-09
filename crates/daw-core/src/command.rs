@@ -396,6 +396,16 @@ pub enum Command {
     },
     /// Enable or disable the master mono compatibility check.
     SetMasterMono(bool),
+    /// Replace a track's host modulators (compiled to fixed-size RT state by the engine).
+    SetTrackModulators {
+        track_id: u64,
+        modulators: Vec<crate::model::TrackModulator>,
+    },
+    /// Replace a track's pre-instrument note-FX chain configuration.
+    SetTrackNoteFx {
+        track_id: u64,
+        note_fx: Vec<crate::model::NoteFxConfig>,
+    },
     /// Swap a newly compiled sequence into the engine; the old one is returned via [`Garbage`].
     SwapSequence(Box<SequenceData>),
     SwapPreparedSequence(PreparedSequence),
