@@ -42,6 +42,9 @@ const PARAMS: &[ParamSpec] = &[
 
 /// Magic prefix of a packed sample payload (inside the extra state section).
 pub const SAMPLE_MAGIC: &[u8; 4] = b"ODS1";
+/// Magic prefix of the optional slice table trailing the sample payload:
+/// `ODSL` + base key (u8) + count (u8) + `(start_frame, end_frame)` u32 pairs.
+pub const SLICE_MAGIC: &[u8; 4] = b"ODSL";
 /// Upper bound on sample frames accepted from a state blob (~85 s at 48 kHz stereo).
 const MAX_SAMPLE_FRAMES: usize = 4_000_000;
 const MAX_VOICES: usize = 12;
@@ -121,6 +124,42 @@ pub fn pack_full_state(
     out
 }
 
+/// Like [`pack_full_state`], plus an `ODSL` slice table appended after the
+/// sample payload (still inside the extra section): triggering key
+/// `base_key + i` plays slice `i` at unity pitch; other keys fall back to
+/// chromatic playback. At most 255 slices are stored.
+#[must_use]
+pub fn pack_sliced_sampler_state(
+    existing_state: &[u8],
+    sample_rate: u32,
+    left: &[f32],
+    right: &[f32],
+    base_key: u8,
+    slices: &[(u32, u32)],
+) -> Vec<u8> {
+    let mut out = pack_full_state(existing_state, sample_rate, left, right);
+    let count = slices.len().min(255);
+    let mut table = Vec::with_capacity(6 + count * 8);
+    table.extend_from_slice(SLICE_MAGIC);
+    table.push(base_key);
+    table.push(count as u8);
+    for &(start, end) in &slices[..count] {
+        table.extend_from_slice(&start.to_le_bytes());
+        table.extend_from_slice(&end.to_le_bytes());
+    }
+    // The ODX1 length prefix must cover sample + table, or the framework
+    // loader would truncate the table before the kernel ever sees it.
+    let params_len = 8 + u32::from_le_bytes(out[4..8].try_into().unwrap_or([0; 4])) as usize * 12;
+    let extra_len_at = params_len + 4;
+    if out.get(params_len..params_len + 4) == Some(b"ODX1") && extra_len_at + 4 <= out.len() {
+        let extra_len = u32::from_le_bytes(out[extra_len_at..extra_len_at + 4].try_into().unwrap());
+        let new_len = extra_len + table.len() as u32;
+        out[extra_len_at..extra_len_at + 4].copy_from_slice(&new_len.to_le_bytes());
+        out.extend_from_slice(&table);
+    }
+    out
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stage {
     Idle,
@@ -140,6 +179,9 @@ struct Voice {
     stage: Stage,
     filter_l: Svf,
     filter_r: Svf,
+    /// Slice region `(start_frame, end_frame)` when the triggering key maps
+    /// into the loaded slice table; `None` = chromatic Start/End playback.
+    slice: Option<(u32, u32)>,
 }
 
 impl Voice {
@@ -153,6 +195,7 @@ impl Voice {
             stage: Stage::Idle,
             filter_l: Svf::default(),
             filter_r: Svf::default(),
+            slice: None,
         }
     }
 }
@@ -183,6 +226,10 @@ pub struct Sampler {
     pcm_rate: u32,
     voices: [Voice; MAX_VOICES],
     bend_semitones: f32,
+    /// Optional slice table from the extra-state trailing `ODSL` section:
+    /// key `slice_base_key + i` plays slice `i` at unity pitch.
+    slices: Vec<(u32, u32)>,
+    slice_base_key: u8,
 }
 
 impl Sampler {
@@ -230,6 +277,8 @@ impl Kernel for Sampler {
             pcm_rate,
             voices: std::array::from_fn(|_| Voice::new()),
             bend_semitones: 0.0,
+            slices: Vec::new(),
+            slice_base_key: 0,
         }
     }
 
@@ -238,6 +287,7 @@ impl Kernel for Sampler {
             voice.active = false;
             voice.stage = Stage::Idle;
             voice.env = 0.0;
+            voice.slice = None;
             voice.filter_l.reset();
             voice.filter_r.reset();
         }
@@ -270,6 +320,25 @@ impl Kernel for Sampler {
         }
         self.pcm = pcm.into_boxed_slice();
         self.pcm_rate = rate;
+        // Optional trailing slice table after the ODS1 payload:
+        // "ODSL" + base_key u8 + count u8 + (start_frame, end_frame) pairs.
+        self.slices.clear();
+        let tail = &data[needed..];
+        if tail.len() >= 6 && &tail[..4] == b"ODSL" {
+            self.slice_base_key = tail[4];
+            let count = usize::from(tail[5]);
+            for index in 0..count {
+                let offset = 6 + index * 8;
+                if offset + 8 > tail.len() {
+                    break;
+                }
+                let start = u32::from_le_bytes(tail[offset..offset + 4].try_into().unwrap());
+                let end = u32::from_le_bytes(tail[offset + 4..offset + 8].try_into().unwrap());
+                if end > start {
+                    self.slices.push((start, end));
+                }
+            }
+        }
         self.reset();
     }
 
@@ -288,10 +357,14 @@ impl Kernel for Sampler {
                     .min_by(|(_, a), (_, b)| a.env.total_cmp(&b.env))
                     .map(|(index, _)| index)
             });
+        let slice = key
+            .checked_sub(self.slice_base_key)
+            .and_then(|idx| self.slices.get(usize::from(idx)).copied());
         if let Some(index) = target {
             let voice = &mut self.voices[index];
             voice.active = true;
             voice.key = key;
+            voice.slice = slice;
             // -1.0 = "not yet positioned": render() snaps to the Start frame
             // (Start is a render-time param the kernel does not see here).
             voice.pos = -1.0;
@@ -394,9 +467,18 @@ impl Kernel for Sampler {
                 }
                 let semitones =
                     (f32::from(voice.key) - root) + tune_semitones + self.bend_semitones;
-                let ratio = 2.0_f64.powf(f64::from(semitones) / 12.0) * rate_ratio;
+                // Sliced notes play their region at unity pitch; chromatic
+                // notes use the global Start/End window and pitch ratio.
+                let (v_start, v_end, ratio) = match voice.slice {
+                    Some((s, e)) => (s as usize, e as usize, rate_ratio),
+                    None => (
+                        start_frame,
+                        end_frame,
+                        2.0_f64.powf(f64::from(semitones) / 12.0) * rate_ratio,
+                    ),
+                };
                 if voice.pos < 0.0 {
-                    voice.pos = start_frame as f64;
+                    voice.pos = v_start as f64;
                 }
                 let frame_index = voice.pos.floor() as usize;
                 let frac = voice.pos - frame_index as f64;
@@ -406,10 +488,10 @@ impl Kernel for Sampler {
                 mix_l += voice.filter_l.process(raw_l).low * env.max(0.0);
                 mix_r += voice.filter_r.process(raw_r).low * env.max(0.0);
                 voice.pos += ratio;
-                if voice.pos >= end_frame as f64 {
-                    if looping && !one_shot && end_frame > start_frame {
-                        let span = (end_frame - start_frame) as f64;
-                        voice.pos = start_frame as f64 + (voice.pos - start_frame as f64) % span;
+                if voice.pos >= v_end as f64 {
+                    if looping && !one_shot && v_end > v_start {
+                        let span = (v_end - v_start) as f64;
+                        voice.pos = v_start as f64 + (voice.pos - v_start as f64) % span;
                     } else {
                         voice.active = false;
                         voice.stage = Stage::Idle;
@@ -487,6 +569,80 @@ mod tests {
         }
         let tail = left.iter().fold(0.0_f32, |peak, s| peak.max(s.abs()));
         assert!(tail < 1e-3, "one-shot voice never finished: {tail}");
+    }
+
+    #[test]
+    fn slice_table_plays_each_region_at_unity_pitch() {
+        // Regression test (audit #14 / test #3): ODSL slices play their own
+        // regions at unity pitch under assert_no_alloc.
+        let frames = 4_000usize;
+        let left: Vec<f32> = (0..frames)
+            .map(|i| {
+                if i < 1_000 {
+                    0.6
+                } else if i < 2_000 {
+                    -0.6
+                } else {
+                    0.9
+                }
+            })
+            .collect();
+        let right = left.clone();
+        let packed = pack_sliced_sampler_state(
+            &[],
+            48_000,
+            &left,
+            &right,
+            36,
+            &[(0, 1_000), (1_000, 2_000)],
+        );
+        let params: Vec<f32> = PARAMS.iter().map(|s| s.default as f32).collect();
+        let render_key = |key: u8| -> Vec<f32> {
+            let mut sampler = Sampler::new(48_000.0, 512);
+            // The framework hands kernels only the ODX1 extra section.
+            let param_count = u32::from_le_bytes(packed[4..8].try_into().unwrap()) as usize;
+            let extra_at = 8 + param_count * 12;
+            assert_eq!(&packed[extra_at..extra_at + 4], b"ODX1");
+            let extra_len =
+                u32::from_le_bytes(packed[extra_at + 4..extra_at + 8].try_into().unwrap()) as usize;
+            let extra = &packed[extra_at + 8..extra_at + 8 + extra_len];
+            sampler.load_extra(extra);
+            assert_eq!(sampler.slices.len(), 2, "slice table must parse");
+            assert_eq!(sampler.slice_base_key, 36);
+            let mut out_l = vec![0.0_f32; 4_096];
+            let mut out_r = vec![0.0_f32; 4_096];
+            assert_no_alloc(|| {
+                sampler.note_on(key, 1.0);
+                for block in 0..8 {
+                    sampler.render(
+                        &params,
+                        &mut out_l[block * 512..(block + 1) * 512],
+                        &mut out_r[block * 512..(block + 1) * 512],
+                    );
+                }
+            });
+            out_l
+        };
+        let slice0 = render_key(36);
+        assert!(
+            slice0[400..900].iter().all(|s| *s > 0.25),
+            "key 36 should play slice 0 (+0.6 region)"
+        );
+        assert!(
+            slice0[2_500..].iter().all(|s| s.abs() < 0.05),
+            "key 36 voice should end at its slice end"
+        );
+        let slice1 = render_key(37);
+        assert!(
+            slice1[400..900].iter().all(|s| *s < -0.25),
+            "key 37 should play slice 1 (-0.6 region)"
+        );
+        // Outside the slice map: chromatic fallback plays through regions.
+        let chromatic = render_key(60);
+        assert!(
+            chromatic.iter().take(2_500).any(|s| *s < -0.3),
+            "key 60 should fall back to chromatic playback through slice 1's region"
+        );
     }
 
     #[test]

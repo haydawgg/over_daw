@@ -6,10 +6,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use daw_core::{
-    AudioClipSchedule, Command, DecodedAudio, FilterParams, Garbage, LiveMidiEvent, LoopRegion,
-    MAX_MOD_TARGETS, MAX_MODULATORS, MAX_RETURNS, MAX_TRACKS, ModSource, ModTarget, NoteFxConfig,
-    PreparedAudioClips, Project, SequenceData, SharedTelemetry, SynthPatch, TimeSignature,
-    TrackModulator, TrackPeakSnapshot, monotonic_ns,
+    AudioClipSchedule, Command, DecodedAudio, FilterParams, FixedTrackModulator, Garbage,
+    LiveMidiEvent, LoopRegion, MAX_MOD_TARGETS, MAX_MODULATORS, MAX_RETURNS, MAX_TRACKS, ModSource,
+    ModTarget, NoteFxConfig, PreparedAudioClips, Project, SequenceData, SharedTelemetry,
+    SynthPatch, TimeSignature, TrackPeakSnapshot, monotonic_ns,
 };
 use rtrb::{Consumer, Producer, RingBuffer};
 
@@ -312,9 +312,9 @@ struct TrackMixer {
     monitor_track: u64,
     /// Fixed-size pending queues filled during `advance_modulation` and
     /// replayed after channel borrows end (no RT allocation).
-    pending_fx: [(u64, FxOut); 8],
+    pending_fx: [(u64, FxOut); MAX_TRACKS],
     pending_fx_count: usize,
-    pending_mods: [(u64, f32, [ModTarget; MAX_MOD_TARGETS], usize); 64],
+    pending_mods: [(u64, f32, [ModTarget; MAX_MOD_TARGETS], usize); MAX_TRACKS * MAX_MODULATORS],
     pending_mods_count: usize,
 }
 
@@ -367,7 +367,7 @@ impl TrackMixer {
             param_sent: vec![(u64::MAX, 0, 0, f64::NAN); MAX_TRACKS * daw_core::MAX_PARAM_LANES],
             monitor: None,
             monitor_track: 0,
-            pending_fx: [(0, FxOut::new()); 8],
+            pending_fx: [(0, FxOut::new()); MAX_TRACKS],
             pending_fx_count: 0,
             pending_mods: [(
                 0,
@@ -378,7 +378,7 @@ impl TrackMixer {
                     depth: 0.0,
                 }; MAX_MOD_TARGETS],
                 0,
-            ); 64],
+            ); MAX_TRACKS * MAX_MODULATORS],
             pending_mods_count: 0,
         }
     }
@@ -491,23 +491,57 @@ impl TrackMixer {
         }
     }
 
-    fn set_modulators(&mut self, track_id: u64, modulators: &[TrackModulator]) {
+    fn set_modulators(
+        &mut self,
+        track_id: u64,
+        modulators: &[Option<FixedTrackModulator>; MAX_MODULATORS],
+    ) {
+        // Zero any previously targeted parameter that this update no longer
+        // drives, so removed/retargeted modulators cannot leave a stale
+        // PARAM_MOD offset summed into the plug-in forever.
+        let mut old_targets: [(u8, u32); MAX_MODULATORS * MAX_MOD_TARGETS] =
+            [(0, 0); MAX_MODULATORS * MAX_MOD_TARGETS];
+        let mut old_len = 0_usize;
+        if let Some(slot) = self.find_slot_mut(track_id) {
+            for compiled in slot.modulators.iter().flatten() {
+                for target in compiled.targets[..compiled.target_count].iter() {
+                    if old_len < old_targets.len() {
+                        old_targets[old_len] = (target.slot, target.param_id);
+                        old_len += 1;
+                    }
+                }
+            }
+        }
+        for &(target_slot, param_id) in &old_targets[..old_len] {
+            let still_driven = modulators.iter().flatten().any(|modulator| {
+                modulator.targets[..modulator.target_count as usize]
+                    .iter()
+                    .any(|target| target.slot == target_slot && target.param_id == param_id)
+            });
+            if !still_driven {
+                let role = if target_slot == 0 {
+                    ClapPluginRole::Instrument
+                } else {
+                    ClapPluginRole::Effect(target_slot - 1)
+                };
+                self.clap_rack
+                    .queue_param_mod(track_id, role, param_id, 0.0);
+            }
+        }
         if let Some(slot) = self.find_slot_mut(track_id) {
             slot.modulators = [None; MAX_MODULATORS];
-            for (dst, src) in slot
-                .modulators
-                .iter_mut()
-                .zip(modulators.iter().take(MAX_MODULATORS))
-            {
+            for (dst, src) in slot.modulators.iter_mut().zip(modulators.iter()) {
+                let Some(src) = src else {
+                    continue;
+                };
                 let mut compiled = CompiledModulator {
                     source: src.source,
                     ..CompiledModulator::default()
                 };
-                compiled.target_count = src.targets.len().min(MAX_MOD_TARGETS);
-                for (dt, st) in compiled
-                    .targets
+                compiled.target_count = usize::from(src.target_count).min(MAX_MOD_TARGETS);
+                for (dt, st) in compiled.targets[..compiled.target_count]
                     .iter_mut()
-                    .zip(src.targets.iter().take(MAX_MOD_TARGETS))
+                    .zip(src.targets[..compiled.target_count].iter())
                 {
                     *dt = *st;
                 }
@@ -516,14 +550,28 @@ impl TrackMixer {
         }
     }
 
-    fn set_note_fx(&mut self, track_id: u64, note_fx: &[NoteFxConfig]) {
+    fn set_note_fx(
+        &mut self,
+        track_id: u64,
+        note_fx: &[Option<NoteFxConfig>; daw_core::MAX_NOTE_FX],
+    ) {
+        // Flatten the fixed array into a stack slice for the chain (no alloc).
+        let mut flat = [NoteFxConfig::NoteChance {
+            enabled: false,
+            probability: 0.0,
+        }; daw_core::MAX_NOTE_FX];
+        let mut flat_len = 0_usize;
+        for config in note_fx.iter().flatten() {
+            flat[flat_len] = *config;
+            flat_len += 1;
+        }
         // Collect release offs first (the chain mutates under the slot borrow).
         let (mut out, found) = {
             let Some(slot) = self.find_slot_mut(track_id) else {
                 return;
             };
             let mut out = FxOut::new();
-            slot.note_fx.set_configs(note_fx, &mut out);
+            slot.note_fx.set_configs(&flat[..flat_len], &mut out);
             (out, true)
         };
         if found {
@@ -576,7 +624,14 @@ impl TrackMixer {
             let track_id = slot.track_id;
             if slot.note_fx.has_enabled() {
                 let mut out = FxOut::new();
-                slot.note_fx.tick(now_tick, self.signature, &mut out);
+                slot.note_fx.tick(
+                    frames,
+                    sample_rate.max(1.0) as u32,
+                    bpm as f32,
+                    self.signature,
+                    now_tick,
+                    &mut out,
+                );
                 if out.len > 0 {
                     for note in out.iter() {
                         if !self.clap_rack.has_active_instrument(track_id) {
@@ -684,7 +739,13 @@ impl TrackMixer {
             }
         }
         self.pending_fx_count = 0;
-        // Replay modulation deltas.
+        // Replay modulation deltas, summing amounts that target the same
+        // (track, slot, param) first — the plug-in stores one offset per
+        // parameter, so separate events would overwrite instead of sum.
+        // Always emit the combined amount (even 0.0) so a modulator that
+        // crosses zero clears the plug-in's offset cleanly.
+        let mut summed: [(u64, u8, u32, f64); 256] = [(0, 0, 0, 0.0); 256];
+        let mut summed_count = 0_usize;
         for idx in 0..self.pending_mods_count {
             let (track_id, value, targets, count) = self.pending_mods[idx];
             for target in targets.iter().take(count) {
@@ -697,12 +758,31 @@ impl TrackMixer {
                     self.clap_rack.param_range(track_id, role, target.param_id)
                 {
                     let amount = f64::from(value * target.depth) * (max - min);
-                    if amount != 0.0 {
-                        self.clap_rack
-                            .queue_param_mod(track_id, role, target.param_id, amount);
+                    let existing_idx = summed[..summed_count].iter().position(|(t, s, p, _)| {
+                        *t == track_id && *s == target.slot && *p == target.param_id
+                    });
+                    match existing_idx {
+                        Some(index) => summed[index].3 += amount,
+                        None if summed_count < summed.len() => {
+                            summed[summed_count] = (track_id, target.slot, target.param_id, amount);
+                            summed_count += 1;
+                        }
+                        None => {
+                            self.clap_rack
+                                .queue_param_mod(track_id, role, target.param_id, amount);
+                        }
                     }
                 }
             }
+        }
+        for &(track_id, slot, param_id, amount) in &summed[..summed_count] {
+            let role = if slot == 0 {
+                crate::clap_host::ClapPluginRole::Instrument
+            } else {
+                crate::clap_host::ClapPluginRole::Effect(slot - 1)
+            };
+            self.clap_rack
+                .queue_param_mod(track_id, role, param_id, amount);
         }
         self.pending_mods_count = 0;
     }
@@ -749,6 +829,8 @@ impl TrackMixer {
             channel.dry_compensation.reset();
             channel.track_compensation.reset();
             channel.return_alignment.reset();
+            channel.send_pre_delay.reset();
+            channel.send_post_delay.reset();
         }
         self.metronome.clear_delay();
     }
@@ -778,6 +860,8 @@ impl TrackMixer {
                 slot.dry_compensation.reset();
                 slot.track_compensation.reset();
                 slot.return_alignment.reset();
+                slot.send_pre_delay.reset();
+                slot.send_post_delay.reset();
                 slot.frozen = params.frozen;
             }
             if immediate {
@@ -844,9 +928,13 @@ impl TrackMixer {
                 let stage_delay = match param.slot {
                     0 => 0,
                     n => {
-                        // Groups/returns are fed after the tracks' compensation.
-                        let fed_at = if is_return || is_group {
+                        // Returns are fed after the tracks' compensation; a
+                        // group's inserts sit at the tracks' compensation
+                        // point (the group latency is compensated after them).
+                        let fed_at = if is_return {
                             track_latency + group_latency
+                        } else if is_group {
+                            track_latency
                         } else {
                             0
                         };
@@ -1035,10 +1123,21 @@ impl NoteSink for TrackMixer {
             if slot.in_use {
                 slot.synth.release_source(source);
                 if slot.note_fx.has_enabled() {
+                    let track_id = slot.track_id;
                     let mut out = FxOut::new();
                     slot.note_fx.release_all(&mut out);
                     for note in out.iter() {
                         slot.synth.note_off(note.pitch, source, None);
+                    }
+                    // Notes the chain generated may live on a CLAP
+                    // instrument, which the synth release above cannot
+                    // reach: send its note-offs too or they stick.
+                    if self.clap_rack.has_active_instrument(track_id) {
+                        for note in out.iter() {
+                            if !note.on {
+                                self.clap_rack.queue_note_off(track_id, 0, note.pitch, None);
+                            }
+                        }
                     }
                 }
             }
@@ -1670,8 +1769,10 @@ impl AudioEngine {
                 track.phase_invert,
                 track.stereo_width,
             );
-            engine.mixer.set_modulators(track.id, &track.modulators);
-            engine.mixer.set_note_fx(track.id, &track.note_fx);
+            engine
+                .mixer
+                .set_modulators(track.id, &track.fixed_modulators());
+            engine.mixer.set_note_fx(track.id, &track.fixed_note_fx());
         }
         engine.master_mono = project.master_mono;
         engine.master_mono_current = if project.master_mono { 1.0 } else { 0.0 };
@@ -4944,6 +5045,307 @@ mod tests {
             nonzero[0].0,
             256 + 37,
             "send/dry alignment off by group latency"
+        );
+        drop(engine);
+        drop(loaded);
+    }
+
+    #[test]
+    fn modulator_and_note_fx_commands_allocate_nothing_on_audio_thread() {
+        // Regression test (audit #1 / test #1): fixed-size Copy payloads
+        // must not allocate or deallocate when pushed/processed on the
+        // audio thread.
+        let project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+        let mut out = [0.0_f32; 512];
+        assert_no_alloc(|| {
+            channels
+                .cmd_tx
+                .push(Command::SetTrackModulators {
+                    track_id: track,
+                    modulators: [Some(daw_core::FixedTrackModulator {
+                        source: daw_core::ModSource::Macro { value: 0.75 },
+                        targets: [daw_core::ModTarget {
+                            slot: 0,
+                            param_id: 9,
+                            depth: 0.5,
+                        }; daw_core::MAX_MOD_TARGETS],
+                        target_count: 1,
+                    }); daw_core::MAX_MODULATORS],
+                })
+                .unwrap();
+            channels
+                .cmd_tx
+                .push(Command::SetTrackNoteFx {
+                    track_id: track,
+                    note_fx: [Some(daw_core::NoteFxConfig::Arpeggiator {
+                        enabled: true,
+                        rate: daw_core::GridDivision::Eighth,
+                        mode: daw_core::ArpMode::Up,
+                        octaves: 1,
+                        gate: 0.5,
+                    }); daw_core::MAX_NOTE_FX],
+                })
+                .unwrap();
+            engine.render_interleaved_f32(&mut out, 2);
+        });
+        drop(engine);
+    }
+
+    #[test]
+    fn modulator_removal_zeroes_offsets_and_two_modulators_sum() {
+        // Regression test (audit #7 / test #1): retarget/removal emits a
+        // zero offset (output returns to baseline) and two modulators on
+        // one parameter sum rather than overwrite.
+        use crate::clap_host::LoadedClapPlugin;
+
+        let build = || {
+            let mut project = Project::demo_4bar();
+            let track = project.tracks[0].id;
+            project.tracks[0].clips[0].notes.clear();
+            project
+                .add_note(track, project.tracks[0].clips[0].id, 60, 127, 0, 15_360)
+                .unwrap();
+            let (loaded, node) = LoadedClapPlugin::load_from_path(
+                std::path::Path::new(crate::clap_host::BUILTIN_BUNDLE_PATH),
+                "org.overdaw.fm-keys",
+                "",
+                ClapPluginRole::Instrument,
+                48_000,
+                MAX_BLOCK_FRAMES,
+                None,
+            )
+            .unwrap();
+            let (engine, mut channels) = AudioEngine::from_project(48_000, &project);
+            channels
+                .clap_cmd_tx
+                .push(ClapTrackCommand::SetNode {
+                    track_id: track,
+                    role: ClapPluginRole::Instrument,
+                    node: Some(node),
+                })
+                .unwrap();
+            channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+            (engine, channels, loaded, track)
+        };
+        let macro_mod = |depth: f32| {
+            let mut mods = [None; daw_core::MAX_MODULATORS];
+            mods[0] = Some(daw_core::FixedTrackModulator {
+                source: daw_core::ModSource::Macro { value: 1.0 },
+                targets: [daw_core::ModTarget {
+                    slot: 0,
+                    param_id: 9,
+                    depth,
+                }; daw_core::MAX_MOD_TARGETS],
+                target_count: 1,
+            });
+            mods
+        };
+        let render_rms = |engine: &mut AudioEngine, frames: usize| {
+            let mut out = vec![0.0_f32; frames * 2];
+            for block in out.chunks_mut(512) {
+                engine.render_interleaved_f32(block, 2);
+            }
+            let skip = out.len() / 10;
+            (out[skip..].iter().map(|s| f64::from(*s * *s)).sum::<f64>()
+                / (out.len() - skip) as f64)
+                .sqrt() as f32
+        };
+
+        // Fresh engine per segment so the synth envelope phase matches.
+        let segment = |mods: [Option<daw_core::FixedTrackModulator>; daw_core::MAX_MODULATORS]| {
+            let (mut engine, mut channels, loaded, track) = build();
+            channels
+                .cmd_tx
+                .push(Command::SetTrackModulators {
+                    track_id: track,
+                    modulators: mods,
+                })
+                .unwrap();
+            let rms = render_rms(&mut engine, 24_000);
+            drop(engine);
+            drop(loaded);
+            rms
+        };
+        let baseline = segment([None; daw_core::MAX_MODULATORS]);
+        let modulated = segment(macro_mod(1.0));
+        assert!(
+            modulated > baseline * 1.5,
+            "level macro should raise output: {modulated} vs {baseline}"
+        );
+        // Removal: apply the macro, render briefly, then remove it; the
+        // offset must zero and output return to (near) baseline.
+        let restored = {
+            let (mut engine, mut channels, loaded, track) = build();
+            channels
+                .cmd_tx
+                .push(Command::SetTrackModulators {
+                    track_id: track,
+                    modulators: macro_mod(1.0),
+                })
+                .unwrap();
+            let _ = render_rms(&mut engine, 2_000);
+            channels
+                .cmd_tx
+                .push(Command::SetTrackModulators {
+                    track_id: track,
+                    modulators: [None; daw_core::MAX_MODULATORS],
+                })
+                .unwrap();
+            let rms = render_rms(&mut engine, 24_000);
+            drop(engine);
+            drop(loaded);
+            rms
+        };
+        assert!(
+            (restored / baseline - 1.0).abs() < 0.2,
+            "removal must zero offsets: {restored} vs baseline {baseline}"
+        );
+        // Two depth-0.25 macros sum to the single depth-0.5 result.
+        let single = segment(macro_mod(0.5));
+        let mut two = macro_mod(0.25);
+        two[1] = two[0];
+        let summed = segment(two);
+        assert!(
+            (summed / single - 1.0).abs() < 0.15,
+            "two modulators must sum: {summed} vs single {single}"
+        );
+    }
+
+    #[test]
+    fn group_insert_automation_reads_at_track_latency() {
+        // Regression test (audit #9 / test #1): group inserts sit at the
+        // tracks' compensation point; only returns sit behind group latency.
+        use crate::clap_host::LoadedClapPlugin;
+        use daw_core::{AutomationPoint, ParamAutomation, TrackAutomation};
+        use std::cell::RefCell;
+
+        let mut project = Project::demo_4bar();
+        let member = project.tracks[0].id;
+        let group = project.add_group_track("Bus").unwrap();
+        assert!(project.set_output_bus(member, Some(group)));
+        let entry = crate::clap_host::tests::load_latency_entry();
+        let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+        let mut loaded = Vec::new();
+        for (track_id, role) in [
+            (member, ClapPluginRole::Effect(0)),
+            (member, ClapPluginRole::Effect(1)),
+            (group, ClapPluginRole::Effect(0)),
+            (group, ClapPluginRole::Effect(1)),
+        ] {
+            let (plugin, node) = LoadedClapPlugin::load_from_entry(
+                &entry,
+                "/virtual/latency.clap",
+                "org.overdaw.test.latency",
+                "Test Delay",
+                role,
+                48_000,
+                MAX_BLOCK_FRAMES,
+                None,
+            )
+            .unwrap();
+            loaded.push(plugin);
+            channels
+                .clap_cmd_tx
+                .push(ClapTrackCommand::SetNode {
+                    track_id,
+                    role,
+                    node: Some(node),
+                })
+                .unwrap();
+        }
+        let mut output = vec![0.0; 256];
+        engine.render_interleaved_f32(&mut output, 2);
+
+        let point = vec![AutomationPoint {
+            tick: 0,
+            value: 0.5,
+            curve: 0.0,
+        }];
+        let param = |slot| ParamAutomation {
+            slot,
+            param_id: 0,
+            points: point.clone(),
+            ..Default::default()
+        };
+        let lanes = [TrackAutomation {
+            track_id: group,
+            volume: point.clone(),
+            pan: Vec::new(),
+            params: vec![param(1), param(2)],
+        }];
+        let delays = RefCell::new(Vec::new());
+        engine.mixer.apply_automation(&lanes, |delay| {
+            delays.borrow_mut().push(delay);
+            0
+        });
+        // Member chain = 74 (two inserts), group chain = 74:
+        // group fader at 74+74, insert 1 at track latency 74, insert 2 at 74+37.
+        assert_eq!(*delays.borrow(), vec![148, 74, 111]);
+        drop(engine);
+        drop(loaded);
+    }
+
+    #[test]
+    fn note_fx_clap_instrument_notes_release_on_stop() {
+        // Regression test (audit #5 / test #1): arpeggiated notes into a
+        // CLAP instrument must receive note-offs on stop (no stuck notes).
+        use crate::clap_host::LoadedClapPlugin;
+
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        project.tracks[0].clips[0].notes.clear();
+        project
+            .add_note(track, project.tracks[0].clips[0].id, 60, 127, 0, 7_680)
+            .unwrap();
+        project
+            .add_note(track, project.tracks[0].clips[0].id, 64, 127, 0, 7_680)
+            .unwrap();
+        project.track_mut(track).unwrap().note_fx = vec![daw_core::NoteFxConfig::Arpeggiator {
+            enabled: true,
+            rate: daw_core::GridDivision::Eighth,
+            mode: daw_core::ArpMode::Up,
+            octaves: 1,
+            gate: 0.9,
+        }];
+        let (loaded, node) = LoadedClapPlugin::load_from_path(
+            std::path::Path::new(crate::clap_host::BUILTIN_BUNDLE_PATH),
+            "org.overdaw.fm-keys",
+            "",
+            ClapPluginRole::Instrument,
+            48_000,
+            MAX_BLOCK_FRAMES,
+            None,
+        )
+        .unwrap();
+        let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+        channels
+            .clap_cmd_tx
+            .push(ClapTrackCommand::SetNode {
+                track_id: track,
+                role: ClapPluginRole::Instrument,
+                node: Some(node),
+            })
+            .unwrap();
+        channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+        let mut out = vec![0.0_f32; 24_000 * 2];
+        for block in out.chunks_mut(512) {
+            engine.render_interleaved_f32(block, 2);
+        }
+        assert!(
+            peak_range(&out, 2_000, 24_000) > 0.01,
+            "arpeggiated CLAP notes should sound while playing"
+        );
+        channels.cmd_tx.push(Command::SetPlaying(false)).unwrap();
+        let mut tail = vec![0.0_f32; 48_000 * 2];
+        for block in tail.chunks_mut(512) {
+            engine.render_interleaved_f32(block, 2);
+        }
+        assert!(
+            peak_range(&tail, 36_000, 48_000) < 0.01,
+            "notes stuck after stop: peak {}",
+            peak_range(&tail, 36_000, 48_000)
         );
         drop(engine);
         drop(loaded);

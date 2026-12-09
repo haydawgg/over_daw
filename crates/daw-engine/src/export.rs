@@ -766,7 +766,10 @@ fn normalization_gain(collected: &[f32], sample_rate: u32, config: ExportConfig)
     if let Some(ceiling_db) = config.normalize_peak_ceiling_db
         && peak > 0.0
     {
-        gain = 10f32.powf(ceiling_db / 20.0) / peak;
+        // Cap the LUFS gain at the peak ceiling instead of replacing it:
+        // overwriting boosted quiet signals all the way to the ceiling.
+        let ceiling_gain = 10f32.powf(ceiling_db / 20.0) / peak;
+        gain = gain.min(ceiling_gain);
     }
     if gain.is_finite() && gain > 0.0 {
         gain
@@ -1545,6 +1548,39 @@ mod tests {
         // 24-bit quantization scales cleanly.
         assert_eq!(quantize_pcm24(0.5, 1.0), 4_194_304);
         assert_eq!(quantize_pcm24(-1.0, 1.0), -8_388_607);
+    }
+
+    #[test]
+    fn normalization_gain_caps_lufs_gain_at_peak_ceiling() {
+        // Regression test (audit #17 / test #2): with both targets set,
+        // the peak ceiling caps the LUFS gain instead of replacing it.
+        let mut samples = Vec::new();
+        for i in 0..48_000_usize {
+            let s = 0.05 * (2.0 * std::f32::consts::PI * 1_000.0 * i as f32 / 48_000.0).sin();
+            samples.push(s);
+            samples.push(s);
+        }
+        let mut meter = crate::loudness::LoudnessMeter::new(48_000);
+        for pair in samples.as_chunks::<2>().0 {
+            meter.push_frame(pair[0], pair[1]);
+        }
+        let integrated = meter.integrated_lufs();
+        let config = ExportConfig {
+            normalize_target_lufs: Some(-14.0),
+            normalize_peak_ceiling_db: Some(-1.0),
+            ..ExportConfig::default()
+        };
+        let gain = normalization_gain(&samples, 48_000, config);
+        let expected = 10f32.powf((-14.0 - integrated) / 20.0);
+        let ceiling_only = 10f32.powf(-1.0 / 20.0) / 0.05;
+        assert!(
+            (gain / expected - 1.0).abs() < 0.2,
+            "LUFS gain must be preserved: {gain} vs expected {expected}"
+        );
+        assert!(
+            gain < ceiling_only * 0.9,
+            "gain must not be overwritten to the ceiling: {gain} vs ceiling-only {ceiling_only}"
+        );
     }
 
     #[test]

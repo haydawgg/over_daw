@@ -1013,7 +1013,7 @@ impl DawApp {
             .iter()
             .map(|t| Command::SetTrackModulators {
                 track_id: t.id,
-                modulators: t.modulators.clone(),
+                modulators: t.fixed_modulators(),
             })
             .collect();
         for cmd in mod_cmds {
@@ -1025,7 +1025,7 @@ impl DawApp {
             .iter()
             .map(|t| Command::SetTrackNoteFx {
                 track_id: t.id,
-                note_fx: t.note_fx.clone(),
+                note_fx: t.fixed_note_fx(),
             })
             .collect();
         for cmd in fx_cmds {
@@ -2375,18 +2375,23 @@ impl eframe::App for DawApp {
             }
 
             // A sample-browser drag released this frame lands on the target
-            // the timeline computed from the pointer position.
-            if let Some(path) = self.samples.drop_candidate.take()
-                && let Some((track_id, tick)) = self.timeline.file_drop_target
-            {
-                self.import_audio_at(path, track_id, tick);
-            } else if let Some(path) = self.samples.drop_candidate.take()
-                && let Some(tick) = self.timeline.file_drop_new_track_tick
-                && let Some(track_id) =
-                    self.project.add_track(format!("Track {}", self.project.tracks.len() + 1))
-            {
-                self.selected_track_id = Some(track_id);
-                self.import_audio_at(path, track_id, tick);
+            // the timeline computed from the pointer position. Take the
+            // candidate once and branch inside it: taking again in an
+            // else-if made the new-track branch unreachable.
+            if let Some(path) = self.samples.drop_candidate.take() {
+                if let Some((track_id, tick)) = self.timeline.file_drop_target {
+                    self.stop_sample_preview();
+                    self.import_audio_at(path, track_id, tick);
+                } else if let Some(tick) = self.timeline.file_drop_new_track_tick
+                    && self.project.tracks.len() < daw_core::MAX_TRACKS
+                {
+                    let (track_id, cmd) = append_track(&mut self.project);
+                    self.send_command(cmd);
+                    self.selected_track_id = Some(track_id);
+                    frame_discrete_edited = true;
+                    self.stop_sample_preview();
+                    self.import_audio_at(path, track_id, tick);
+                }
             }
 
             if open_audio_modal {
@@ -2630,7 +2635,9 @@ impl eframe::App for DawApp {
                     }
                 }
                 BottomTab::Devices => {
-                    self.draw_device_chain(ui, ui_time);
+                    let (dc_gesture, dc_discrete) = self.draw_device_chain(ui, ui_time);
+                    frame_gesture_active |= dc_gesture;
+                    frame_discrete_edited |= dc_discrete;
                     if timeline_dirty {
                         self.sync_sequence_to_engine();
                     }
@@ -2734,6 +2741,31 @@ impl eframe::App for DawApp {
                     }
                     if m_out.add_group {
                         self.add_group(ui_time);
+                        frame_discrete_edited = true;
+                    }
+                    // Deferred mixer FX edits: snapshot live CLAP state
+                    // before mutating, so unsaved plug-in state survives
+                    // remove/move/copy (matching clap_ui.rs ordering).
+                    let mut fx_deferred_changed = false;
+                    if let Some((track_id, fx_idx)) = m_out.fx_remove_request {
+                        self.snapshot_clap_states_into_project();
+                        fx_deferred_changed |= self.apply_fx_remove(track_id, fx_idx);
+                    }
+                    if let Some((src_track, src_idx, dst_track, dst_idx, clone)) =
+                        m_out.fx_drop_request
+                    {
+                        self.snapshot_clap_states_into_project();
+                        fx_deferred_changed |= self.apply_fx_drop(
+                            src_track,
+                            src_idx,
+                            dst_track,
+                            dst_idx,
+                            clone,
+                        );
+                    }
+                    if fx_deferred_changed {
+                        self.sync_clap_plugins_to_engine(Some(ui_time));
+                        self.sync_sequence_to_engine();
                         frame_discrete_edited = true;
                     }
                     if m_out.master_effects_changed {

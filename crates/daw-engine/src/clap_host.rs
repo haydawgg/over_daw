@@ -317,6 +317,27 @@ pub fn pack_full_state(
     daw_plugins::sampler::pack_full_state(existing_state, sample_rate, left, right)
 }
 
+/// Like [`pack_full_state`], plus an `ODSL` slice table: key `base_key + i`
+/// plays slice `i` at unity pitch.
+#[must_use]
+pub fn pack_sliced_sampler_state(
+    existing_state: &[u8],
+    sample_rate: u32,
+    left: &[f32],
+    right: &[f32],
+    base_key: u8,
+    slices: &[(u32, u32)],
+) -> Vec<u8> {
+    daw_plugins::sampler::pack_sliced_sampler_state(
+        existing_state,
+        sample_rate,
+        left,
+        right,
+        base_key,
+        slices,
+    )
+}
+
 /// One factory preset ready to apply: display name plus a full state blob.
 pub struct FactoryPresetInfo {
     pub name: String,

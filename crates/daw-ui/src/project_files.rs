@@ -96,9 +96,9 @@ pub(crate) enum ExportMode {
 pub(crate) struct ExportDialog {
     pub open: bool,
     config: ExportConfig,
-    destination: Option<PathBuf>,
+    pub(crate) destination: Option<PathBuf>,
     overwrite: bool,
-    state: ExportState,
+    pub(crate) state: ExportState,
     /// Set to stop the render worker (e.g. a plug-in hangs).
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Render progress counters published by the worker while an export runs.
@@ -113,7 +113,7 @@ pub(crate) struct ExportDialog {
 }
 
 #[derive(Default)]
-enum ExportState {
+pub(crate) enum ExportState {
     #[default]
     Idle,
     Rendering(Receiver<Result<ExportSummary, ExportError>>),

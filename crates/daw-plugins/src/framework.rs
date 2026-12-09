@@ -739,6 +739,7 @@ impl<'a, K: Kernel> PluginAudioProcessor<'a, SharedParams, BuiltinMainThread<'a,
     }
 
     fn reset(&mut self) {
+        self.mod_offsets.fill(0.0);
         self.kernel.reset();
     }
 }

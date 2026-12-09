@@ -388,7 +388,9 @@ impl AudioBufferCache {
             .tracks
             .iter()
             .flat_map(|t| t.media_clips())
-            .filter(|clip| clip.follow_tempo)
+            // Warped clips render through the tempo cache too: evicting
+            // their entries here loops sync -> re-stretch -> silence.
+            .filter(|clip| clip.follow_tempo || !clip.warp_markers.is_empty())
             .map(|clip| clip.id)
             .collect::<std::collections::HashSet<_>>();
         self.tempo_audio.retain(|id, _| follows.contains(id));
@@ -632,6 +634,43 @@ mod tests {
             during_drag.clips.len(),
             1,
             "not silenced while re-stretching"
+        );
+    }
+
+    #[test]
+    fn warped_clip_without_follow_tempo_keeps_its_tempo_cache_entry() {
+        // Regression test (audit #2 / test #2): warped clips render through
+        // the tempo cache even with follow_tempo off, so retain must not
+        // evict them (that looped re-stretch -> silence on every sync).
+        let path = std::env::temp_dir().join(format!("overdaw_warped_{}.wav", std::process::id()));
+        std::fs::write(&path, make_test_wav_bytes(8_000, 8_000)).unwrap();
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let clip = project
+            .add_audio_clip(track, "clip", path.to_string_lossy(), 0, 1_920)
+            .unwrap();
+        let ac = project.audio_clip_mut(track, clip).unwrap();
+        assert!(!ac.follow_tempo);
+        ac.warp_markers = vec![
+            daw_core::WarpMarker {
+                source_secs: 0.0,
+                clip_tick: 0,
+            },
+            daw_core::WarpMarker {
+                source_secs: 0.5,
+                clip_tick: 960,
+            },
+        ];
+        let mut cache = AudioBufferCache::default();
+        let (first, _) = cache.build_schedule(&project);
+        assert_eq!(first.clips.len(), 1, "warped clip should render initially");
+        cache.retain_project_media(&project);
+        let (cached, _) = cache.build_cached_schedule(&project);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            cached.clips.len(),
+            1,
+            "warped clip evicted from tempo cache"
         );
     }
 

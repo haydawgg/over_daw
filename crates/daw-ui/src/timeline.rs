@@ -2844,6 +2844,7 @@ Double-click or press F2 to rename · right-click for track options"
                                                             )
                                                         {
                                                             comped = true;
+                                                            out.sequence_dirty = true;
                                                             break;
                                                         }
                                                     }
@@ -2887,10 +2888,22 @@ Double-click or press F2 to rename · right-click for track options"
                                                             sub_rect,
                                                             px_per_tick,
                                                         );
+                                                        // Only the clip covering the clicked tick switches.
                                                         for &(cid, active, tc) in
                                                             &midi_takes
                                                         {
-                                                            if take_idx < tc
+                                                            let covers = project
+                                                                .clip(track_id, cid)
+                                                                .is_some_and(|c| {
+                                                                    c.start_tick <= tick
+                                                                        && tick
+                                                                            < c.start_tick
+                                                                                .saturating_add(
+                                                                                    c.length_ticks,
+                                                                                )
+                                                                });
+                                                            if covers
+                                                                && take_idx < tc
                                                                 && take_idx != active
                                                                 && project.set_midi_clip_take(
                                                                     track_id,
@@ -2898,11 +2911,34 @@ Double-click or press F2 to rename · right-click for track options"
                                                                     take_idx,
                                                                 )
                                                             {
+                                                                out.sequence_dirty = true;
                                                                 out.discrete_edited = true;
                                                                 break;
                                                             }
                                                         }
-                                                        let _ = tick;
+                                                        for &(cid, active, tc) in
+                                                            &audio_takes
+                                                        {
+                                                            let covers = project
+                                                                .audio_clip(track_id, cid)
+                                                                .is_some_and(|c| {
+                                                                    c.start_tick <= tick
+                                                                        && tick < c.end_tick()
+                                                                });
+                                                            if covers
+                                                                && take_idx < tc
+                                                                && take_idx != active
+                                                                && project.set_audio_clip_take(
+                                                                    track_id,
+                                                                    cid,
+                                                                    take_idx,
+                                                                )
+                                                            {
+                                                                out.audio_clips_dirty = true;
+                                                                out.discrete_edited = true;
+                                                                break;
+                                                            }
+                                                        }
                                                     }
                                                 }
                                             }
@@ -3024,21 +3060,30 @@ Double-click or press F2 to rename · right-click for track options"
                                         } else {
                                             vec![(track_id, clip)]
                                         };
-                                        let index_of = |id: u64| {
-                                            lane_rects.iter().position(|(t, _, _)| *t == id)
+                                        // Track delta is in project.tracks index space
+                                        // (what `move_clips` expects), NOT lane-rect
+                                        // space: collapsed-group members have no lane,
+                                        // so lane indices diverge from track indices.
+                                        let proj_index_of = |id: u64| {
+                                            project.tracks.iter().position(|t| t.id == id)
                                         };
-                                        let track_delta = index_of(target).unwrap_or(0) as i64
-                                            - index_of(track_id).unwrap_or(0) as i64;
+                                        let track_delta = proj_index_of(target).unwrap_or(0) as i64
+                                            - proj_index_of(track_id).unwrap_or(0) as i64;
                                         let earliest = clipboard::group_span(project, &group)
                                             .map_or(0, |(start, _)| start);
                                         let tick_delta = (tick as i64 - old_start as i64)
                                             .max(-(earliest as i64));
-                                        // Return tracks take no clips (they play their sends).
+                                        // Drops must land on visible, clip-accepting tracks.
                                         let fits = group.iter().all(|&(t, _)| {
-                                            index_of(t).is_some_and(|i| {
+                                            proj_index_of(t).is_some_and(|i| {
                                                 let to = i as i64 + track_delta;
-                                                (0..lane_rects.len() as i64).contains(&to)
+                                                (0..project.tracks.len() as i64).contains(&to)
                                                     && project.tracks[to as usize].accepts_clips()
+                                                    && !self.track_hidden(project, to as usize)
+                                                    && lane_rects.iter().any(|(lane_track, _, _)| {
+                                                        *lane_track
+                                                            == project.tracks[to as usize].id
+                                                    })
                                             })
                                         });
                                         if fits {
@@ -3048,15 +3093,28 @@ Double-click or press F2 to rename · right-click for track options"
                                                 else {
                                                     continue;
                                                 };
-                                                let lane = (index_of(member_track).unwrap_or(0)
-                                                    as i64
-                                                    + track_delta)
-                                                    as usize;
+                                                let Some(dest_idx) = proj_index_of(member_track)
+                                                    .and_then(|i| {
+                                                        usize::try_from(i as i64 + track_delta)
+                                                            .ok()
+                                                    })
+                                                else {
+                                                    continue;
+                                                };
+                                                let dest_track_id = project.tracks[dest_idx].id;
+                                                let Some(lane) = lane_rects
+                                                    .iter()
+                                                    .position(|(t, _, _)| *t == dest_track_id)
+                                                else {
+                                                    continue;
+                                                };
                                                 let at = (start as i64 + tick_delta) as u64;
                                                 let label = if member == clip {
                                                     format!(
                                                         "{} · {}",
-                                                        project.tracks[lane].name,
+                                                        project
+                                                            .track(lane_rects[lane].0)
+                                                            .map_or("", |t| t.name.as_str()),
                                                         daw_core::tick_to_musical_position(at, sig)
                                                     )
                                                 } else {
@@ -4558,6 +4616,12 @@ Double-click or press F2 to rename · right-click for track options"
                         .any(|(_, c)| matches!(c, SelectedClip::Audio(_)))
                     {
                         out.audio_clips_dirty = true;
+                    }
+                    if targets
+                        .iter()
+                        .any(|(_, c)| matches!(c, SelectedClip::Midi(_)))
+                    {
+                        out.sequence_dirty = true;
                     }
                     out.discrete_edited = true;
                     out.status = Some("Toggled clip mute (0)".to_owned());
@@ -7485,6 +7549,49 @@ mod tests {
         run(&mut view, &mut project, tap(clip_bounds.center()));
         assert_eq!(selected_clip, Some(SelectedClip::Midi(clip)));
         assert!(view.selection.contains(&(t1, SelectedClip::Midi(clip))));
+    }
+
+    #[test]
+    fn zero_key_mutes_selected_midi_clip_and_marks_sequence_dirty() {
+        // Regression test (audit #4 / test #4): muting a MIDI clip changes
+        // the compiled sequence, so the engine must be resynced.
+        let ctx = egui::Context::default();
+        let mut view = TimelineView::default();
+        let mut project = crate::empty_project();
+        let t1 = project.tracks[0].id;
+        let a = project.add_clip(t1, "A", 0, 1_920).unwrap();
+        let mut selected_track = Some(t1);
+        let mut selected_clip = Some(SelectedClip::Midi(a));
+        let mut focus = EditorFocus::Timeline;
+        run_timeline_frame(
+            &ctx,
+            &mut view,
+            &mut project,
+            &mut selected_track,
+            &mut selected_clip,
+            &mut focus,
+            vec![],
+        );
+        let (out, _) = run_timeline_frame(
+            &ctx,
+            &mut view,
+            &mut project,
+            &mut selected_track,
+            &mut selected_clip,
+            &mut focus,
+            vec![egui::Event::Key {
+                key: egui::Key::Num0,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(project.clip(t1, a).unwrap().muted, "0 key must mute");
+        assert!(
+            out.sequence_dirty,
+            "MIDI clip mute must sync the engine sequence"
+        );
     }
 
     #[test]

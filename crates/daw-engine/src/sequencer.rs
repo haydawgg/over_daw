@@ -111,7 +111,7 @@ impl Sequencer {
                 end_tick: loop_end_tick,
                 ..loop_region
             },
-            chase_scratch: std::cell::RefCell::new(Vec::with_capacity(16 * 129)),
+            chase_scratch: std::cell::RefCell::new(Vec::with_capacity(daw_core::MAX_TRACKS * 129)),
             playhead_sample: 0,
             next_event_idx: 0,
             next_control_idx: 0,
@@ -680,7 +680,8 @@ impl Sequencer {
         let controls = &self.sequence.control_events;
         let before = controls.partition_point(|ev| position(ev.tick) < target_sample);
         let latest = {
-            let mut seen: [(u64, [u64; 3]); 16] = [(0, [0; 3]); 16];
+            let mut seen: [(u64, [u64; 3]); daw_core::MAX_TRACKS] =
+                [(0, [0; 3]); daw_core::MAX_TRACKS];
             let mut seen_count = 0_usize;
             let mut scratch = self.chase_scratch.borrow_mut();
             scratch.clear();
@@ -1603,6 +1604,56 @@ mod tests {
                 (0, MidiControlKind::ControlChange(1), 30),
                 (0, MidiControlKind::ControlChange(1), 31),
             ]
+        );
+    }
+
+    #[test]
+    fn chase_covers_tracks_beyond_sixteen() {
+        // Regression test (audit #6 / test #2): MAX_TRACKS is 64 now; the
+        // chase seen-set and scratch must cover track 25 accurately.
+        let mut control_events = Vec::new();
+        for track in 1..=25_u64 {
+            control_events.push(ControlEvent {
+                tick: track * 100,
+                track_id: track,
+                kind: MidiControlKind::ControlChange(1),
+                value: 10,
+            });
+            control_events.push(ControlEvent {
+                tick: track * 100 + 50,
+                track_id: track,
+                kind: MidiControlKind::ControlChange(1),
+                value: if track == 25 { 77 } else { 20 },
+            });
+        }
+        control_events.sort_by_key(|e| e.tick);
+        let sequence = SequenceData {
+            events: Vec::new(),
+            control_events,
+            ..Default::default()
+        };
+        let loop_region = LoopRegion {
+            enabled: false,
+            start_tick: 0,
+            end_tick: 200_000,
+        };
+        let mut sequencer = Sequencer::new(48_000, sequence, loop_region);
+        let mut sink = RecordingSink::default();
+        sequencer.set_playing(true, &mut sink);
+        sink.controls.clear();
+        sequencer.seek_tick(2_600, 1, &mut sink);
+        sink.controls.clear();
+        let mut left = vec![0.0_f32; 512];
+        let mut right = vec![0.0_f32; 512];
+        sequencer.process_block(&mut sink, &mut left, &mut right, 512);
+        // One chased event per track (25), track 25's latest value is 77.
+        assert_eq!(sink.controls.len(), 25, "{:?}", sink.controls);
+        assert!(
+            sink.controls
+                .iter()
+                .any(|(_, kind, value)| *kind == MidiControlKind::ControlChange(1) && *value == 77),
+            "track 25 latest CC1 must chase: {:?}",
+            sink.controls
         );
     }
 }
