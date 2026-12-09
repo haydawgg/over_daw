@@ -30,7 +30,14 @@ impl TempoClipRender {
         }
         let rate = source.sample_rate;
         let start = tempo.tick_to_sample(clip.start_tick, rate);
-        let end = tempo.tick_to_sample(clip.end_tick(), rate);
+        // Looped clips render one loop cycle cleanly; the engine repeats
+        // the rendered cycle across the clip's full length.
+        let window_end_tick = if clip.looped {
+            clip.start_tick.saturating_add(clip.loop_cycle_ticks())
+        } else {
+            clip.end_tick()
+        };
+        let end = tempo.tick_to_sample(window_end_tick, rate);
         let source_start = (clip.offset_secs * f64::from(rate)).round() as usize;
         let source_frames =
             ((clip.source_duration_secs(tempo) * f64::from(rate)).round() as usize).max(1);
@@ -46,7 +53,7 @@ impl TempoClipRender {
             let tick_offset = tempo
                 .sample_to_tick(change, rate)
                 .saturating_sub(clip.start_tick);
-            let fraction = tick_offset as f64 / clip.length_ticks.max(1) as f64;
+            let fraction = tick_offset as f64 / (window_end_tick - clip.start_tick).max(1) as f64;
             let source_boundary = (source_frames as f64 * fraction).round() as usize;
             if source_boundary > source_offset && source_boundary < source_frames {
                 spans.push((
@@ -84,15 +91,20 @@ impl TempoClipRender {
         let source_frames_total =
             ((clip.source_duration_secs(tempo) * f64::from(rate)).round() as usize).max(1);
         // Boundary points (absolute tick, source secs within the clip window).
+        let window_end_tick = if clip.looped {
+            clip.start_tick.saturating_add(clip.loop_cycle_ticks())
+        } else {
+            clip.end_tick()
+        };
         let mut points: Vec<(u64, f64)> = Vec::with_capacity(clip.warp_markers.len() + 2);
         points.push((clip.start_tick, clip.offset_secs));
         for marker in &clip.warp_markers {
-            if marker.clip_tick > clip.start_tick && marker.clip_tick < clip.end_tick() {
+            if marker.clip_tick > clip.start_tick && marker.clip_tick < window_end_tick {
                 points.push((marker.clip_tick, marker.source_secs));
             }
         }
         points.push((
-            clip.end_tick(),
+            window_end_tick,
             clip.offset_secs + clip.source_duration_secs(tempo),
         ));
         points.sort_by_key(|(tick, _)| *tick);

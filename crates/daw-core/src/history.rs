@@ -79,6 +79,12 @@ impl UndoHistory {
         }
     }
 
+    /// Drops any in-progress gesture snapshot without recording it (used
+    /// when another path already recorded the gesture's undo step).
+    pub fn cancel_gesture(&mut self) {
+        self.gesture_start = None;
+    }
+
     /// Completes an active gesture, pushing one coalesced undo entry if `after_edit` changed.
     ///
     /// Returns `true` if a new undo entry was recorded.
@@ -236,6 +242,20 @@ fn describe_track_change(b: &Track, a: &Track) -> String {
         }
         return if old.notes != clip.notes {
             "Edit Notes"
+        } else if old.control_events != clip.control_events {
+            "Edit Controllers"
+        } else if old.takes != clip.takes || old.active_take != clip.active_take {
+            "Comp Take"
+        } else if old.muted != clip.muted {
+            if clip.muted {
+                "Mute Clip"
+            } else {
+                "Unmute Clip"
+            }
+        } else if old.looped != clip.looped || old.loop_length_ticks != clip.loop_length_ticks {
+            "Loop Clip"
+        } else if old.color != clip.color {
+            "Clip Color"
         } else if old.name != clip.name {
             "Rename Clip"
         } else if old.start_tick != clip.start_tick {
@@ -254,6 +274,24 @@ fn describe_track_change(b: &Track, a: &Track) -> String {
         }
         return if old.warp_markers != clip.warp_markers {
             "Warp Markers"
+        } else if old.follow_tempo != clip.follow_tempo {
+            "Follow Tempo"
+        } else if old.muted != clip.muted {
+            if clip.muted {
+                "Mute Clip"
+            } else {
+                "Unmute Clip"
+            }
+        } else if old.looped != clip.looped || old.loop_length_ticks != clip.loop_length_ticks {
+            "Loop Clip"
+        } else if old.color != clip.color {
+            "Clip Color"
+        } else if old.takes != clip.takes || old.active_take != clip.active_take {
+            "Comp Take"
+        } else if (old.offset_secs - clip.offset_secs).abs() > f64::EPSILON
+            && old.length_ticks == clip.length_ticks
+        {
+            "Slip Clip"
         } else if old.name != clip.name {
             "Rename Clip"
         } else if old.start_tick != clip.start_tick {
@@ -442,6 +480,28 @@ mod tests {
         let mut faded = with_audio.clone();
         faded.audio_clip_mut(track, ac_id).unwrap().fade_in_ticks = 240;
         assert_eq!(describe_change(&with_audio, &faded), "Edit Fades");
+    }
+
+    #[test]
+    fn clip_toggle_labels_do_not_fall_through_to_resize() {
+        let project = Project::demo_4bar();
+
+        let mut muted = project.clone();
+        muted.tracks[0].clips[0].muted = true;
+        assert_eq!(describe_change(&project, &muted), "Mute Clip");
+
+        let mut looped = project.clone();
+        looped.tracks[0].clips[0].looped = true;
+        assert_eq!(describe_change(&project, &looped), "Loop Clip");
+
+        let mut controlled = project.clone();
+        controlled.tracks[0].clips[0].control_events = vec![crate::model::MidiControlPoint {
+            id: 42_424,
+            tick: 0,
+            kind: crate::model::MidiControlKind::ControlChange(64),
+            value: 127,
+        }];
+        assert_eq!(describe_change(&project, &controlled), "Edit Controllers");
     }
 
     #[test]

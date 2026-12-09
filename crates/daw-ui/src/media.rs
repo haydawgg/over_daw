@@ -15,6 +15,11 @@ pub(crate) enum MediaUse {
         track_id: u64,
         tick: u64,
     },
+    /// Drop-to-new-track: appends the track and clip atomically (one undo
+    /// step) only after the decode succeeds.
+    ImportNewTrack {
+        tick: u64,
+    },
     Relink {
         previous: PathBuf,
     },
@@ -168,6 +173,11 @@ impl DawApp {
             .request(path, MediaUse::Import { track_id, tick });
     }
 
+    pub(crate) fn import_audio_new_track(&mut self, path: PathBuf, tick: u64) {
+        self.media_loader
+            .request(path, MediaUse::ImportNewTrack { tick });
+    }
+
     pub(crate) fn relink_audio(&mut self, previous: PathBuf, path: PathBuf) {
         self.media_loader
             .request(path, MediaUse::Relink { previous });
@@ -217,6 +227,9 @@ impl DawApp {
                     if matches!(usage, MediaUse::Session) {
                         self.audio_cache.record_failure(path, error);
                     }
+                    if matches!(usage, MediaUse::Preview) {
+                        self.samples.preview_pending = None;
+                    }
                     continue;
                 }
             };
@@ -229,6 +242,47 @@ impl DawApp {
                         self.samples.previewing = Some(path.clone());
                         self.send_command(Command::PreviewAudio(Some(Arc::clone(&buffer))));
                     }
+                    // Audition buffers never enter the session cache.
+                    continue;
+                }
+                MediaUse::ImportNewTrack { tick } => {
+                    if self.project.tracks.len() >= daw_core::MAX_TRACKS {
+                        continue;
+                    }
+                    if self.gesture_in_progress {
+                        self.history.end_gesture(&self.project);
+                        self.gesture_in_progress = false;
+                    }
+                    let before = self.project.clone();
+                    let tempo = self.project.tempo_map();
+                    let end =
+                        tempo.seconds_to_tick(tempo.tick_to_seconds(tick) + buffer.duration_secs());
+                    let length_ticks = end.saturating_sub(tick).max(1);
+                    let name = path
+                        .file_stem()
+                        .and_then(|stem| stem.to_str())
+                        .unwrap_or("Audio Clip");
+                    let (track_id, cmd) = crate::append_track(&mut self.project);
+                    let Some(id) = self.project.add_audio_clip(
+                        track_id,
+                        name,
+                        path.to_string_lossy(),
+                        tick,
+                        length_ticks,
+                    ) else {
+                        continue;
+                    };
+                    if let Some(clip) = self.project.audio_clip_mut(track_id, id) {
+                        clip.duration_secs = Some(buffer.duration_secs());
+                    }
+                    // Track + clip land as one atomic undo step.
+                    self.history.record_snapshot(&before);
+                    self.update_dirty_state();
+                    self.send_command(cmd);
+                    self.selected_track_id = Some(track_id);
+                    self.selected_clip = Some(SelectedClip::Audio(id));
+                    self.bottom_tab = crate::BottomTab::PianoRoll;
+                    self.set_status(format!("Imported {name}"), false, ui_time);
                 }
                 MediaUse::Tempo(_) => unreachable!("tempo render handled before media import"),
                 MediaUse::Import { track_id, tick } => {

@@ -22,6 +22,9 @@ pub(crate) struct DeviceChainState {
     meters: HashMap<u64, f32>,
     /// Sampler waveform peaks cache: `(instance_id, blob_len, hash) -> peaks`.
     sampler_peaks: HashMap<u64, SamplerPeakCache>,
+    /// EQ handle being dragged: `(track_id, handle_index)`, locked at grab
+    /// time so the band cannot switch mid-drag.
+    eq_drag: Option<(u64, usize)>,
 }
 
 type SamplerPeakCache = (usize, u64, Vec<(f32, f32)>);
@@ -38,11 +41,14 @@ enum ChainRequest {
 
 impl DawApp {
     fn chain_params(&mut self, instance_id: u64, ui_time: f64) -> Vec<ClapParamInfo> {
-        let stale = self
-            .device_chain
-            .param_cache
-            .get(&instance_id)
-            .is_none_or(|(fetched, _)| ui_time - fetched >= 0.25);
+        // Pause refresh mid-drag: a stale engine listing would snap the
+        // dragged slider back to its pre-drag value.
+        let stale = !self.clap.param_gesture
+            && self
+                .device_chain
+                .param_cache
+                .get(&instance_id)
+                .is_none_or(|(fetched, _)| ui_time - fetched >= 0.25);
         if stale {
             let fresh = self
                 .clap
@@ -72,6 +78,76 @@ impl DawApp {
             .get(&instance_id)
             .copied()
             .unwrap_or(0.0)
+    }
+
+    /// Queues a Touch/Latch live-write for a plug-in parameter drag, mirroring
+    /// the floating editor window (`clap_ui.rs`). `note_auto_write` ignores
+    /// the request unless a write mode is active and the transport plays.
+    fn queue_param_auto_write(
+        &mut self,
+        track_id: u64,
+        role_slot: ClapPluginRole,
+        info: &ClapParamInfo,
+        value: f64,
+    ) {
+        let slot = match role_slot {
+            ClapPluginRole::Instrument => 0,
+            ClapPluginRole::Effect(i) => i + 1,
+        };
+        let norm = if info.max_value > info.min_value {
+            ((value - info.min_value) / (info.max_value - info.min_value)).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        self.auto_write_request = Some((
+            track_id,
+            crate::auto_write::AutoLaneKind::Param {
+                slot,
+                param_id: info.id,
+                min: info.min_value,
+                max: info.max_value,
+                stepped: info.is_stepped,
+                name: info.name.clone(),
+            },
+            norm,
+        ));
+    }
+
+    /// Undo bookkeeping for device-chain parameter edits, mirroring the
+    /// floating editor window: snapshot the pre-edit project once per
+    /// gesture (drag *or* arrow-key edit), switch edited parameters' lanes
+    /// Off in the same step (unless Touch/Latch is writing), and push the
+    /// recompiled sequence so the engine stops overriding the hand edit.
+    fn apply_device_param_edits(
+        &mut self,
+        track_id: u64,
+        edited_params: &[(ClapPluginRole, u32, f64)],
+        param_held: bool,
+    ) {
+        let writing = self.auto_session.is_some()
+            && self.timeline.auto_write_mode != crate::timeline::AutoWriteMode::Read;
+        if (param_held || !edited_params.is_empty()) && !self.clap.param_gesture {
+            self.snapshot_clap_states_into_project();
+            self.history.record_snapshot(&self.project);
+            let mut switched_off = false;
+            if !writing {
+                for (role_slot, param_id, _) in edited_params {
+                    let slot = match role_slot {
+                        ClapPluginRole::Instrument => 0,
+                        ClapPluginRole::Effect(i) => i + 1,
+                    };
+                    switched_off |= crate::clap_ui::switch_param_lane_off(
+                        &mut self.project,
+                        track_id,
+                        slot,
+                        *param_id,
+                    );
+                }
+            }
+            if switched_off {
+                self.sync_sequence_to_engine();
+            }
+        }
     }
 
     /// Returns `(gesture_active, discrete_edited)` for the frame undo
@@ -159,8 +235,8 @@ impl DawApp {
                         }
                     }
 
-                    // Track filter card.
-                    {
+                    // Track filter card (frozen renders carry it baked in).
+                    if !frozen {
                         let track = self.project.track(track_id).unwrap();
                         let mut filter = track.filter;
                         let mut changed = false;
@@ -185,15 +261,21 @@ impl DawApp {
                                         .text("Cutoff"),
                                 );
                                 changed |= resp.changed();
-                                gesture_active |= resp.dragged();
-                                discrete_edited |= resp.changed() && !resp.dragged();
+                                crate::track_slider_undo(
+                                    &resp,
+                                    &mut gesture_active,
+                                    &mut discrete_edited,
+                                );
                                 let resp2 = ui.add(
                                     theme::Slider::new(&mut filter.resonance, 0.0..=0.9)
                                         .label("Resonance"),
                                 );
                                 changed |= resp2.changed();
-                                gesture_active |= resp2.dragged();
-                                discrete_edited |= resp2.changed() && !resp2.dragged();
+                                crate::track_slider_undo(
+                                    &resp2,
+                                    &mut gesture_active,
+                                    &mut discrete_edited,
+                                );
                             }
                         });
                         if changed && let Some(track) = self.project.track_mut(track_id) {
@@ -208,22 +290,24 @@ impl DawApp {
                         .track(track_id)
                         .map_or_else(Vec::new, |t| t.clap_effects.clone());
                     let effect_count = effects.len();
-                    for (index, cfg) in effects.iter().enumerate() {
-                        self.device_card(
-                            ui,
-                            ui_time,
-                            track_id,
-                            ClapPluginRole::Effect(index as u8),
-                            cfg,
-                            Some((index, effect_count)),
-                            &mut request,
-                            &mut edited_params,
-                            &mut param_held,
-                        );
+                    if !frozen {
+                        for (index, cfg) in effects.iter().enumerate() {
+                            self.device_card(
+                                ui,
+                                ui_time,
+                                track_id,
+                                ClapPluginRole::Effect(index as u8),
+                                cfg,
+                                Some((index, effect_count)),
+                                &mut request,
+                                &mut edited_params,
+                                &mut param_held,
+                            );
+                        }
                     }
 
                     // Add FX slot.
-                    if effect_count < MAX_TRACK_EFFECTS {
+                    if !frozen && effect_count < MAX_TRACK_EFFECTS {
                         theme::card(ui, |ui| {
                             ui.set_width(150.0);
                             ui.label(theme::micro_heading("Insert"));
@@ -250,7 +334,7 @@ impl DawApp {
                                 request = Some(ChainRequest::AddEffect(idx));
                             }
                         });
-                    } else {
+                    } else if !frozen {
                         ui.label(format!("Max {MAX_TRACK_EFFECTS} inserts"));
                     }
                 });
@@ -259,12 +343,20 @@ impl DawApp {
         // Depth/Probability/Filter drags report gesture/discrete to the
         // frame undo framework instead of snapshotting per frame here.
 
-        // Parameter edits: one undo step per drag gesture, like the editor window.
-        if param_held && !self.clap.param_gesture {
-            self.snapshot_clap_states_into_project();
-            self.history.record_snapshot(&self.project);
-        }
+        // Parameter edits: one undo step per drag gesture, like the editor
+        // window; keyboard (arrow-key) edits snapshot too, not just drags.
+        self.apply_device_param_edits(track_id, &edited_params, param_held);
         self.clap.param_gesture = param_held;
+        // Reflect edits in the cached listings immediately so the next
+        // frame's sliders show the dragged value, not the engine's stale one.
+        for (role_slot, param_id, value) in &edited_params {
+            if let Some(rec) = self.clap.mounted.get(&(track_id, *role_slot))
+                && let Some((_, params)) = self.device_chain.param_cache.get_mut(&rec.instance_id)
+                && let Some(param) = params.iter_mut().find(|p| p.id == *param_id)
+            {
+                param.value = *value;
+            }
+        }
         if !edited_params.is_empty() {
             if let Some(ch) = &mut self.channels {
                 for (role_slot, param_id, value) in edited_params {
@@ -367,11 +459,8 @@ impl DawApp {
                         } else {
                             ui.add(theme::Slider::new(&mut rate, 0.05..=20.0).label("Rate Hz"))
                         };
-                        gesture |= slider_resp.dragged();
+                        crate::track_slider_undo(&slider_resp, &mut gesture, &mut discrete);
                         let slider_changed = slider_resp.changed();
-                        if slider_changed && !slider_resp.dragged() {
-                            discrete = true;
-                        }
                         if (slider_changed
                             || chosen_shape.is_some()
                             || synced != sync_beats.is_some())
@@ -385,6 +474,7 @@ impl DawApp {
                                 phase,
                             };
                             changed = true;
+                            discrete |= chosen_shape.is_some();
                         }
                     }
                     daw_core::ModSource::EnvFollower {
@@ -396,13 +486,11 @@ impl DawApp {
                         let mut release = release_ms;
                         let ra =
                             ui.add(theme::Slider::new(&mut attack, 0.1..=200.0).label("Attack ms"));
-                        gesture |= ra.dragged();
-                        discrete |= ra.changed() && !ra.dragged();
+                        crate::track_slider_undo(&ra, &mut gesture, &mut discrete);
                         let rr = ui.add(
                             theme::Slider::new(&mut release, 1.0..=2000.0).label("Release ms"),
                         );
-                        gesture |= rr.dragged();
-                        discrete |= rr.changed() && !rr.dragged();
+                        crate::track_slider_undo(&rr, &mut gesture, &mut discrete);
                         if (ra.changed() || rr.changed())
                             && let Some(track) = self.project.track_mut(track_id)
                             && let Some(m) = track.modulators.get_mut(idx)
@@ -424,8 +512,7 @@ impl DawApp {
                     daw_core::ModSource::Macro { value } => {
                         let mut v = value;
                         let resp = ui.add(theme::Slider::new(&mut v, 0.0..=1.0).label("Value"));
-                        gesture |= resp.dragged();
-                        discrete |= resp.changed() && !resp.dragged();
+                        crate::track_slider_undo(&resp, &mut gesture, &mut discrete);
                         if resp.changed()
                             && let Some(track) = self.project.track_mut(track_id)
                             && let Some(m) = track.modulators.get_mut(idx)
@@ -458,7 +545,7 @@ impl DawApp {
                         });
                     let mut depth = target.depth;
                     let resp = ui.add(egui::Slider::new(&mut depth, -1.0..=1.0).text("Depth"));
-                    gesture |= resp.dragged();
+                    crate::track_slider_undo(&resp, &mut gesture, &mut discrete);
                     if (resp.changed() || chosen.is_some())
                         && let Some(track) = self.project.track_mut(track_id)
                         && let Some(m) = track.modulators.get_mut(idx)
@@ -469,7 +556,7 @@ impl DawApp {
                             t.param_id = id;
                         }
                         changed = true;
-                        discrete |= chosen.is_some() || !resp.dragged();
+                        discrete |= chosen.is_some();
                     }
                 } else {
                     ui.weak("No targets yet");
@@ -668,8 +755,7 @@ impl DawApp {
             if chance_on {
                 let mut p = probability;
                 let resp = ui.add(egui::Slider::new(&mut p, 0.0..=1.0).text("Probability"));
-                gesture |= resp.dragged();
-                discrete |= resp.changed() && !resp.dragged();
+                crate::track_slider_undo(&resp, &mut gesture, &mut discrete);
                 if resp.changed()
                     && let Some(track) = self.project.track_mut(track_id)
                 {
@@ -791,7 +877,7 @@ impl DawApp {
             };
             match crate::clap_ui::builtin_kind(&cfg.plugin_id) {
                 crate::clap_ui::BuiltinKind::Eq => {
-                    self.eq_face(ui, &params, edited, param_held, role_slot);
+                    self.eq_face(ui, track_id, &params, edited, param_held, role_slot);
                 }
                 crate::clap_ui::BuiltinKind::Compressor => {
                     self.dynamics_face(ui, &params, instance_id, false);
@@ -802,15 +888,15 @@ impl DawApp {
                 crate::clap_ui::BuiltinKind::Drums => {
                     let meter = self.chain_meter(instance_id);
                     self.drums_face(ui, meter, request);
-                    self.compact_sliders(ui, &params, edited, param_held, role_slot);
+                    self.compact_sliders(ui, track_id, &params, edited, param_held, role_slot);
                 }
                 crate::clap_ui::BuiltinKind::Sampler => {
                     self.sampler_face(ui, instance_id, cfg, &params);
-                    self.compact_sliders(ui, &params, edited, param_held, role_slot);
+                    self.compact_sliders(ui, track_id, &params, edited, param_held, role_slot);
                 }
                 crate::clap_ui::BuiltinKind::Other => {
                     let _ = by_id;
-                    self.compact_sliders(ui, &params, edited, param_held, role_slot);
+                    self.compact_sliders(ui, track_id, &params, edited, param_held, role_slot);
                 }
             }
         });
@@ -819,6 +905,7 @@ impl DawApp {
     fn compact_sliders(
         &mut self,
         ui: &mut egui::Ui,
+        track_id: u64,
         params: &[ClapParamInfo],
         edited: &mut Vec<(ClapPluginRole, u32, f64)>,
         param_held: &mut bool,
@@ -831,6 +918,9 @@ impl DawApp {
             );
             *param_held |= resp.dragged();
             if resp.changed() {
+                if resp.dragged() || resp.is_pointer_button_down_on() {
+                    self.queue_param_auto_write(track_id, role_slot, param, value);
+                }
                 edited.push((role_slot, param.id, value));
             }
         }
@@ -839,6 +929,7 @@ impl DawApp {
     fn eq_face(
         &mut self,
         ui: &mut egui::Ui,
+        track_id: u64,
         params: &[ClapParamInfo],
         edited: &mut Vec<(ClapPluginRole, u32, f64)>,
         held: &mut bool,
@@ -895,37 +986,64 @@ impl DawApp {
                 let scroll = ui.input(|i| i.smooth_scroll_delta.y);
                 if scroll != 0.0 {
                     let q = by_id(q_id, q_fb).clamp(0.3, 8.0);
-                    edited.push((
-                        role_slot,
-                        q_id,
-                        (q * (1.0 + f64::from(scroll) * 0.02)).clamp(0.3, 8.0),
-                    ));
+                    let new_q = (q * (1.0 + f64::from(scroll) * 0.02)).clamp(0.3, 8.0);
+                    edited.push((role_slot, q_id, new_q));
+                    if let Some(info) = params.iter().find(|p| p.id == q_id) {
+                        self.queue_param_auto_write(track_id, role_slot, info, new_q);
+                    }
                     *held = true;
                 }
             }
+        }
+        // Lock onto the grabbed handle for the whole drag: re-picking the
+        // nearest handle per frame lets the band switch (and edits stop)
+        // when the pointer outruns the handle's current position.
+        if resp.drag_started()
+            && let Some(pos) = resp.interact_pointer_pos()
+        {
+            let mut best: Option<(usize, f32)> = None;
+            for (index, (freq_id, gain_id, _, freq_fb, _)) in handles.iter().enumerate() {
+                let center = handle_pos(
+                    by_id(*freq_id, *freq_fb) as f32,
+                    by_id(*gain_id, 0.0) as f32,
+                );
+                let dist = pos.distance(center);
+                if best.is_none_or(|(_, d)| dist < d) {
+                    best = Some((index, dist));
+                }
+            }
+            self.device_chain.eq_drag = match best {
+                Some((index, dist)) if dist < 26.0 => Some((track_id, index)),
+                _ => None,
+            };
         }
         if resp.dragged()
             && let Some(pos) = resp.interact_pointer_pos()
         {
             *held = true;
-            let mut best: Option<(u32, u32, f32)> = None;
-            for (freq_id, gain_id, _, freq_fb, _) in handles {
-                let center = handle_pos(by_id(freq_id, freq_fb) as f32, by_id(gain_id, 0.0) as f32);
-                let dist = pos.distance(center);
-                if best.is_none_or(|(_, _, d)| dist < d) {
-                    best = Some((freq_id, gain_id, dist));
-                }
-            }
-            if let Some((freq_id, gain_id, dist)) = best
-                && dist < 26.0
-            {
+            let active = self
+                .device_chain
+                .eq_drag
+                .filter(|(drag_track, _)| *drag_track == track_id)
+                .map(|(_, index)| index);
+            if let Some(index) = active {
+                let (freq_id, gain_id, _, _, _) = handles[index];
                 let frac_x = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
                 let freq = 20.0 * (1000.0_f32).powf(frac_x);
                 let gain =
                     ((rect.center().y - pos.y) / (rect.height() * 0.45)).clamp(-1.0, 1.0) * 18.0;
                 edited.push((role_slot, freq_id, f64::from(freq)));
                 edited.push((role_slot, gain_id, f64::from(gain)));
+                // One live-write session at a time: the drag writes the gain
+                // lane; the freq edit still lands via SetParam and its lane
+                // switch-off is handled with the other edited params.
+                if let Some(info) = params.iter().find(|p| p.id == gain_id) {
+                    self.queue_param_auto_write(track_id, role_slot, info, f64::from(gain));
+                }
             }
+        }
+        if resp.drag_stopped() {
+            self.device_chain.eq_drag = None;
         }
         ui.weak("Drag a band handle: freq/gain · wheel on a handle: Q");
     }
@@ -1096,6 +1214,9 @@ impl DawApp {
                 self.sync_sequence_to_engine();
             }
             ChainRequest::RemoveEffect(index) => {
+                // Capture live plug-in state before the chain mutates, so
+                // undo restores the removed effect's settings too.
+                self.snapshot_clap_states_into_project();
                 let before = self.project.clone();
                 if let Some(track) = self.project.track_mut(track_id)
                     && index < track.clap_effects.len()
@@ -1111,6 +1232,15 @@ impl DawApp {
                             Some(s)
                         }
                     });
+                    track.remap_modulator_slots(|s| {
+                        if s == removed + 1 {
+                            None
+                        } else if s > removed + 1 {
+                            Some(s - 1)
+                        } else {
+                            Some(s)
+                        }
+                    });
                 }
                 self.history.record_snapshot(&before);
                 self.update_dirty_state();
@@ -1118,6 +1248,7 @@ impl DawApp {
                 self.sync_sequence_to_engine();
             }
             ChainRequest::MoveEffect(index, dir) => {
+                self.snapshot_clap_states_into_project();
                 let before = self.project.clone();
                 if let Some(track) = self.project.track_mut(track_id) {
                     let len = track.clap_effects.len();
@@ -1131,6 +1262,15 @@ impl DawApp {
                         let a = index as u8 + 1;
                         let b = (index as i32 + dir) as u8 + 1;
                         track.remap_param_slots(|s| {
+                            Some(if s == a {
+                                b
+                            } else if s == b {
+                                a
+                            } else {
+                                s
+                            })
+                        });
+                        track.remap_modulator_slots(|s| {
                             Some(if s == a {
                                 b
                             } else if s == b {
@@ -1348,5 +1488,84 @@ mod tests {
         );
         let far = eq_response_db(&boosted, 12_000.0, 48_000.0);
         assert!(far.abs() < 1.5, "far from band reads {far} dB, want ~0");
+    }
+
+    fn app_with_read_param_lane() -> (DawApp, u64) {
+        let mut app = DawApp::new();
+        app.project = daw_core::Project::demo_4bar();
+        let track_id = app.project.tracks[0].id;
+        let mut lane = daw_core::AutomationLane {
+            enabled: true,
+            points: Vec::new(),
+        };
+        lane.insert_point(0, 0.25);
+        app.project
+            .track_mut(track_id)
+            .unwrap()
+            .param_automation
+            .push(daw_core::ParamLane {
+                slot: 1,
+                param_id: 5,
+                name: "Makeup".to_owned(),
+                min: 0.0,
+                max: 24.0,
+                stepped: false,
+                lane,
+            });
+        (app, track_id)
+    }
+
+    #[test]
+    fn device_param_edit_switches_lane_off_and_snapshots_even_without_drag() {
+        // Arrow-key edits never set `param_held`; they must still snapshot
+        // (undoable) and switch the lane Off in the same step.
+        let (mut app, track_id) = app_with_read_param_lane();
+
+        app.apply_device_param_edits(track_id, &[(ClapPluginRole::Effect(0), 5, 12.0)], false);
+
+        let track = app.project.track(track_id).unwrap();
+        assert!(
+            !track.param_automation[0].lane.enabled,
+            "hand edit switches the lane Off"
+        );
+        assert_eq!(app.history.undo_len(), 1, "keyboard edit is undoable");
+        let restored = app.history.undo(&app.project).unwrap();
+        assert!(
+            restored.track(track_id).unwrap().param_automation[0]
+                .lane
+                .enabled,
+            "one Undo restores Read"
+        );
+    }
+
+    #[test]
+    fn device_param_edit_keeps_lane_read_while_touch_writing() {
+        let (mut app, track_id) = app_with_read_param_lane();
+        app.timeline.auto_write_mode = crate::timeline::AutoWriteMode::Touch;
+        app.auto_session = Some(crate::auto_write::AutoWriteSession {
+            track_id,
+            kind: crate::auto_write::AutoLaneKind::Param {
+                slot: 1,
+                param_id: 5,
+                min: 0.0,
+                max: 24.0,
+                stepped: false,
+                name: "Makeup".to_owned(),
+            },
+            start_tick: 0,
+            last_write_tick: 0,
+            last_value: 0.0,
+            last_call: 0.0,
+            before: app.project.clone(),
+        });
+
+        app.apply_device_param_edits(track_id, &[(ClapPluginRole::Effect(0), 5, 12.0)], true);
+
+        assert!(
+            app.project.track(track_id).unwrap().param_automation[0]
+                .lane
+                .enabled,
+            "lane stays Read while Touch writes it"
+        );
     }
 }

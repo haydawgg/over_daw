@@ -424,7 +424,9 @@ impl AudioBufferCache {
             project,
             |track, clip| {
                 !track.muted
-                    && (!any_solo || track.solo || track.is_return())
+                    && (!any_solo
+                        || track.is_return()
+                        || daw_core::Track::solo_audible(track, &project.tracks))
                     && clip.gain > 0.0
                     && clip.start_tick < end_tick
                     && clip.start_tick.saturating_add(clip.length_ticks) > start_tick

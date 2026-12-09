@@ -269,14 +269,26 @@ impl DawApp {
                 "Import audio" => self.files.picker = Some(FilePicker::ImportAudio),
                 "Import MIDI" => self.files.picker = Some(FilePicker::ImportMidi),
                 "Export MIDI" => self.files.picker = Some(FilePicker::ExportMidi),
-                "Export WAV" => self.files.export.open = true,
-                "Export stems" => {
-                    if self.files.export.mode != crate::project_files::ExportMode::Stems {
-                        // Switching modes invalidates the old destination/state.
-                        self.files.export.destination = None;
-                        self.files.export.state = crate::project_files::ExportState::Idle;
+                "Export WAV" => {
+                    if !self.files.export.is_running() {
+                        if self.files.export.mode != crate::project_files::ExportMode::MasterMix {
+                            // Switching modes invalidates the old destination/state.
+                            self.files.export.destination = None;
+                            self.files.export.state = crate::project_files::ExportState::Idle;
+                        }
+                        self.files.export.mode = crate::project_files::ExportMode::MasterMix;
                     }
-                    self.files.export.mode = crate::project_files::ExportMode::Stems;
+                    self.files.export.open = true;
+                }
+                "Export stems" => {
+                    if !self.files.export.is_running() {
+                        if self.files.export.mode != crate::project_files::ExportMode::Stems {
+                            // Switching modes invalidates the old destination/state.
+                            self.files.export.destination = None;
+                            self.files.export.state = crate::project_files::ExportState::Idle;
+                        }
+                        self.files.export.mode = crate::project_files::ExportMode::Stems;
+                    }
                     self.files.export.open = true;
                 }
                 "Undo" => self.perform_undo(time),
@@ -329,7 +341,9 @@ impl DawApp {
                             track.param_automation.retain(|lane| lane.slot != 0);
                             mounted = true;
                         }
-                    } else if track.clap_effects.len() < daw_core::MAX_TRACK_EFFECTS {
+                    } else if !track.is_frozen()
+                        && track.clap_effects.len() < daw_core::MAX_TRACK_EFFECTS
+                    {
                         track.clap_effects.push(config);
                         mounted = true;
                     }

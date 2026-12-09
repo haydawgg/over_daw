@@ -268,19 +268,28 @@ impl DawApp {
                 });
                 if picked_input != self.recording.input_device {
                     self.recording.input_device = picked_input;
+                    // A cached failure belongs to the previous device.
+                    self.recording.input_failure = None;
                     // Reopens on the new device next frame if anything still needs it.
                     self.close_live_input();
                 }
-                // Channels of the chosen device (system default when none picked).
+                // Channels of the chosen device (the default device's real
+                // count when none is picked explicitly).
                 let device_channels = self
                     .recording
                     .available_inputs
                     .iter()
-                    .find(|device| {
-                        self.recording.input_device.as_deref() == Some(device.name.as_str())
+                    .find(|device| match &self.recording.input_device {
+                        Some(name) => device.name == *name,
+                        None => device.is_default,
                     })
                     .map(|device| device.channels)
-                    .unwrap_or(2)
+                    .unwrap_or_else(|| {
+                        self.recording
+                            .live_input
+                            .as_ref()
+                            .map_or(2_u16, |input| input.channels)
+                    })
                     .max(1);
                 let mut picked_map = self.recording.input_channel_map;
                 ui.horizontal(|ui| {

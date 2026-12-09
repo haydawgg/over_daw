@@ -523,7 +523,7 @@ mod tests {
         let mut right = vec![0.0_f32; 256];
         assert_no_alloc(|| drums.render(&params, &mut left, &mut right));
         assert!(
-            drums.publish_meter() & 1 != 0,
+            (f32::from_bits(drums.publish_meter()) as u32) & 1 != 0,
             "kick bit should be set after trigger, got {:#x}",
             drums.publish_meter()
         );

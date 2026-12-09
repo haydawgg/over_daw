@@ -79,8 +79,8 @@ pub struct Sequencer {
     loop_region: LoopRegion,
     /// Preallocated latest-per-key control events collected during a chase
     /// (reverse scan), fired in forward order afterwards. Capacity covers
-    /// the maximum distinct keys from a sanitized project (16 tracks ×
-    /// 129 kinds), so chasing never allocates.
+    /// the maximum distinct keys from a sanitized project (`MAX_TRACKS`
+    /// (64) tracks × 129 kinds), so chasing never allocates.
     chase_scratch: std::cell::RefCell<Vec<ControlEvent>>,
     playhead_sample: u64,
     next_event_idx: usize,
@@ -671,7 +671,7 @@ impl Sequencer {
         // the target, so a mid-clip start inherits pedal down / bent pitch.
         // Reverse scan: the first event met per (track, kind) is the latest.
         // Seen-set is a fixed per-track kind bitset (CC 0..=127 + pitch bend
-        // = 129 kinds, <=16 tracks) on the stack — linear in event count,
+        // = 129 kinds, <= MAX_TRACKS (64) tracks) on the stack — linear in event count,
         // zero allocation. Latest events are collected (reverse order) into
         // the preallocated scratch, then fired in forward tick order as
         // before. Tracks beyond the cap (impossible from a sanitized

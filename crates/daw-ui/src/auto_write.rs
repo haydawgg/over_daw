@@ -135,32 +135,23 @@ impl DawApp {
             return;
         };
         if touch_release {
-            // Underlying value: the lane as it sounded just before the
-            // written segment (or the fader/knob default).
-            let underlying = {
-                let before: Vec<daw_core::AutomationPoint> =
-                    Self::auto_lane_mut(&mut self.project, session.track_id, &session.kind)
-                        .map(|lane| {
-                            lane.points
-                                .iter()
-                                .filter(|p| p.tick < session.start_tick)
-                                .copied()
-                                .collect::<Vec<_>>()
-                        })
-                        .unwrap_or_default();
-                daw_core::automation_value(&before, session.start_tick).unwrap_or_else(|| {
-                    match &session.kind {
-                        AutoLaneKind::Volume => self
-                            .project
-                            .track(session.track_id)
-                            .map_or(0.8, |t| t.volume),
-                        AutoLaneKind::Pan => {
-                            self.project.track(session.track_id).map_or(0.0, |t| t.pan)
-                        }
-                        AutoLaneKind::Param { .. } => session.last_value,
-                    }
-                })
-            };
+            // Underlying value: what the pre-gesture lane sounded at the
+            // last written tick (evaluated on the session's `before`
+            // snapshot, so written points never pollute the ramp target),
+            // or the fader/knob default when the lane was empty.
+            let underlying = Self::auto_lane_ref(&session.before, session.track_id, &session.kind)
+                .and_then(|lane| daw_core::automation_value(&lane.points, session.last_write_tick))
+                .unwrap_or_else(|| match &session.kind {
+                    AutoLaneKind::Volume => session
+                        .before
+                        .track(session.track_id)
+                        .map_or(0.8, |t| t.volume),
+                    AutoLaneKind::Pan => session
+                        .before
+                        .track(session.track_id)
+                        .map_or(0.0, |t| t.pan),
+                    AutoLaneKind::Param { .. } => session.last_value,
+                });
             if let Some(lane) =
                 Self::auto_lane_mut(&mut self.project, session.track_id, &session.kind)
             {
@@ -213,6 +204,10 @@ impl DawApp {
         };
         if lane_changed {
             self.history.record_snapshot(&session.before);
+            // The slider drag that drove this write may also have a
+            // coalesced gesture entry pending; cancel it so the frame
+            // commit does not record a second, slightly different step.
+            self.history.cancel_gesture();
             self.update_dirty_state();
         }
         self.sync_sequence_to_engine();
@@ -311,6 +306,22 @@ mod tests {
         assert!(ticks.contains(&480));
         assert!(ticks.contains(&961), "return ramp at 961: {ticks:?}");
         assert_eq!(lane.points[0].value, 0.5);
+    }
+
+    #[test]
+    fn touch_finish_does_not_double_record_with_slider_gesture() {
+        let (mut app, track) = playing_app(AutoWriteMode::Touch);
+        // The fader drag that drives the write also has a coalesced
+        // gesture pending; finishing the write must cancel it so the
+        // frame commit records exactly one undo step.
+        app.history.begin_gesture(&app.project);
+        app.transport.playhead_tick = 0;
+        app.note_auto_write(track, AutoLaneKind::Volume, 0.5, 0.0);
+        app.project.track_mut(track).unwrap().volume = 0.5;
+        app.poll_auto_write(0.2);
+        assert_eq!(app.history.undo_len(), 1);
+        assert!(!app.history.end_gesture(&app.project));
+        assert_eq!(app.history.undo_len(), 1);
     }
 
     #[test]

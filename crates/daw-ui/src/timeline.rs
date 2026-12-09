@@ -2833,6 +2833,8 @@ Double-click or press F2 to rename · right-click for track options"
                                                     && t1 > t0
                                                 {
                                                     let mut comped = false;
+                                                    // No early exit: a swipe spanning
+                                                    // several clips comps them all.
                                                     for &(cid, _, tc) in &midi_takes {
                                                         if take_idx < tc
                                                             && project.comp_midi_take_range(
@@ -2845,7 +2847,6 @@ Double-click or press F2 to rename · right-click for track options"
                                                         {
                                                             comped = true;
                                                             out.sequence_dirty = true;
-                                                            break;
                                                         }
                                                     }
                                                     if !comped {
@@ -2862,7 +2863,6 @@ Double-click or press F2 to rename · right-click for track options"
                                                                 comped = true;
                                                                 out.audio_clips_dirty =
                                                                     true;
-                                                                break;
                                                             }
                                                         }
                                                     }
@@ -2956,7 +2956,12 @@ Double-click or press F2 to rename · right-click for track options"
                             let drop_lane = pointer.and_then(|pos| {
                                 lane_rects
                                     .iter()
-                                    .find(|(_, _, visible)| visible.contains(pos))
+                                    .find(|(track, _, visible)| {
+                                        visible.contains(pos)
+                                            && project
+                                                .track(*track)
+                                                .is_some_and(daw_core::Track::accepts_clips)
+                                    })
                                     .map(|&(track, rect, _)| (track, rect, pos))
                             });
                             if let Some((track, rect, pos)) = drop_lane {
@@ -4673,11 +4678,14 @@ Double-click or press F2 to rename · right-click for track options"
                         let Some(source) = project.clip(track, id).cloned() else {
                             return;
                         };
-                        for index in 1..source.takes.len() {
+                        for (position, index) in (0..source.takes.len())
+                            .filter(|&i| i != source.active_take)
+                            .enumerate()
+                        {
                             let mut copy = source.clone();
                             copy.id = project.allocate_id();
                             copy.start_tick =
-                                source.start_tick + index as u64 * source.length_ticks;
+                                source.start_tick + (position as u64 + 1) * source.length_ticks;
                             copy.name = format!("{} (Take {})", source.name, index + 1);
                             copy.reassign_note_ids(|| project.allocate_id());
                             let new_id = copy.id;
@@ -4695,11 +4703,14 @@ Double-click or press F2 to rename · right-click for track options"
                         let Some(source) = project.audio_clip(track, id).cloned() else {
                             return;
                         };
-                        for index in 1..source.takes.len() {
+                        for (position, index) in (0..source.takes.len())
+                            .filter(|&i| i != source.active_take)
+                            .enumerate()
+                        {
                             let mut copy = source.clone();
                             copy.id = project.allocate_id();
                             copy.start_tick =
-                                source.start_tick + index as u64 * source.length_ticks;
+                                source.start_tick + (position as u64 + 1) * source.length_ticks;
                             copy.name = format!("{} (Take {})", source.name, index + 1);
                             let new_id = copy.id;
                             project.track_mut(track).unwrap().audio_clips.push(copy);
@@ -4951,8 +4962,11 @@ fn draw_arranged_waveform(
                 egui::pos2(x0, rect.top()),
                 egui::pos2(x1.max(x0 + 1.0), rect.bottom()),
             );
-            let src_start = clip.offset_secs + (seg_start as f64 / len as f64) * window;
-            let src_len = ((seg_end - seg_start) as f64 / len as f64) * window;
+            // Every loop segment replays the same source window from the
+            // clip offset (matching engine playback), scaled if the final
+            // segment is partial.
+            let src_start = clip.offset_secs;
+            let src_len = ((seg_end - seg_start) as f64 / cycle as f64) * window;
             draw_waveform_peaks(
                 painter,
                 sub,
@@ -5489,6 +5503,17 @@ impl TimelineView {
                         .param_automation
                         .remove(usize::from(index));
                     self.close_auto_lane(track_id, param);
+                    // Sibling plug-in lanes keep pointing at their own
+                    // parameters after the removal shift.
+                    if let Some(lanes) = self.automation_lanes.get_mut(&track_id) {
+                        for lane in lanes.iter_mut() {
+                            if let AutoParam::Plugin(i) = lane
+                                && *i > index
+                            {
+                                *i -= 1;
+                            }
+                        }
+                    }
                     let lanes = self.automation_lanes.entry(track_id).or_default();
                     if !lanes.contains(&AutoParam::Volume) {
                         lanes.push(AutoParam::Volume);

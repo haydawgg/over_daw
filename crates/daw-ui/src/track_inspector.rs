@@ -337,8 +337,12 @@ impl DawApp {
                         ui.spacing_mut().slider_width =
                             (ui.available_width() - 90.0).max(48.0);
                         let mut trim = track.input_trim_db;
+                        // `theme::Slider` (not plain egui) so a focused
+                        // slider consumes Arrow keys instead of also moving
+                        // piano-roll/timeline selection, and double-click
+                        // resets to 0 dB.
                         let slider = ui
-                            .add(egui::Slider::new(&mut trim, -24.0..=24.0).text(""))
+                            .add(theme::Slider::new(&mut trim, -24.0..=24.0).reset(0.0))
                             .on_hover_text("Input trim in dB (pre-fader)");
                         track_slider_undo(&slider, &mut synth_gesture, &mut synth_discrete);
                         if slider.changed() {
@@ -353,7 +357,7 @@ impl DawApp {
                             (ui.available_width() - 150.0).max(48.0);
                         let mut width = track.stereo_width;
                         let slider = ui
-                            .add(egui::Slider::new(&mut width, 0.0..=2.0).text(""))
+                            .add(theme::Slider::new(&mut width, 0.0..=2.0).reset(1.0))
                             .on_hover_text("Stereo width: 0 = mono · 1 = natural · 2 = wide");
                         track_slider_undo(&slider, &mut synth_gesture, &mut synth_discrete);
                         if slider.changed() {

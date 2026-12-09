@@ -88,7 +88,13 @@ impl DawApp {
             if record.instance_id != loaded.instance_id() {
                 continue;
             }
-            if ch.clap_cmd_tx.slots() == 0 {
+            // Effects need a second slot to re-send their sidechain route.
+            let needed = if matches!(slot.1, ClapPluginRole::Effect(_)) {
+                2
+            } else {
+                1
+            };
+            if ch.clap_cmd_tx.slots() < needed {
                 remaining.push((slot, loaded));
                 continue;
             }
@@ -103,6 +109,15 @@ impl DawApp {
                             node: Some(node),
                         })
                         .expect("reserved a command slot for the reactivated plug-in");
+                    if matches!(slot.1, ClapPluginRole::Effect(_)) {
+                        ch.clap_cmd_tx
+                            .push(ClapTrackCommand::SetSidechain {
+                                track_id: slot.0,
+                                role: slot.1,
+                                source_track_id: record.config.sidechain_track_id,
+                            })
+                            .expect("reserved a command slot for the sidechain route");
+                    }
                     record.instance_id = id;
                     self.clap.instances.insert(id, loaded);
                 }
@@ -126,12 +141,24 @@ impl DawApp {
         let Some(track) = self.project.track_mut(track_id) else {
             return false;
         };
+        if track.is_frozen() {
+            return false;
+        }
         if fx_idx >= track.clap_effects.len() {
             return false;
         }
         track.clap_effects.remove(fx_idx);
         let removed = fx_idx as u8;
         track.remap_param_slots(|s| {
+            if s == removed + 1 {
+                None
+            } else if s > removed + 1 {
+                Some(s - 1)
+            } else {
+                Some(s)
+            }
+        });
+        track.remap_modulator_slots(|s| {
             if s == removed + 1 {
                 None
             } else if s > removed + 1 {
@@ -154,13 +181,23 @@ impl DawApp {
         dst_idx: usize,
         clone: bool,
     ) -> bool {
-        let Some(cfg) = self
+        // Frozen source/destination tracks reject chain edits outright.
+        if self.project.track(src_track).is_some_and(|t| t.is_frozen())
+            || self.project.track(dst_track).is_some_and(|t| t.is_frozen())
+        {
+            return false;
+        }
+        let Some(mut cfg) = self
             .project
             .track(src_track)
             .and_then(|t| t.clap_effects.get(src_idx).cloned())
         else {
             return false;
         };
+        // An effect cannot sidechain from its own destination track.
+        if cfg.sidechain_track_id == Some(dst_track) {
+            cfg.sidechain_track_id = None;
+        }
         if clone {
             let Some(track) = self.project.track_mut(dst_track) else {
                 return false;
@@ -172,6 +209,7 @@ impl DawApp {
             track.clap_effects.insert(at, cfg);
             let inserted = at as u8;
             track.remap_param_slots(|s| Some(if s > inserted { s + 1 } else { s }));
+            track.remap_modulator_slots(|s| Some(if s > inserted { s + 1 } else { s }));
             return true;
         }
         if src_track == dst_track {
@@ -187,6 +225,17 @@ impl DawApp {
             track.clap_effects.insert(to, item);
             let (a, b) = (src_idx as u8 + 1, to as u8 + 1);
             track.remap_param_slots(|s| {
+                Some(if s == a {
+                    b
+                } else if a < b && s > a && s <= b {
+                    s - 1
+                } else if b < a && s >= b && s < a {
+                    s + 1
+                } else {
+                    s
+                })
+            });
+            track.remap_modulator_slots(|s| {
                 Some(if s == a {
                     b
                 } else if a < b && s > a && s <= b {
@@ -218,6 +267,7 @@ impl DawApp {
         track.clap_effects.insert(at, cfg);
         let inserted = at as u8;
         track.remap_param_slots(|s| Some(if s > inserted { s + 1 } else { s }));
+        track.remap_modulator_slots(|s| Some(if s > inserted { s + 1 } else { s }));
         true
     }
 
@@ -359,20 +409,27 @@ impl DawApp {
                 && rec.config.bundle_path == cfg.bundle_path
                 && rec.config.plugin_id == cfg.plugin_id
                 && (rec.config.state_blob == cfg.state_blob || {
-                    let target = if cfg.state_blob.is_empty() {
-                        rec.initial_state.clone()
+                    if cfg.state_blob.is_empty() && !rec.config.state_blob.is_empty() {
+                        // Undo restored "no state" (e.g. a sampler back to
+                        // no sample): a clean reload below drops any stale
+                        // extra the mounted instance still holds.
+                        false
                     } else {
-                        Some(cfg.state_blob.clone())
-                    };
-                    let loaded = target.is_some_and(|blob| {
-                        self.clap
-                            .instances
-                            .get_mut(&rec.instance_id)
-                            .is_some_and(|instance| instance.load_state(&blob).is_ok())
-                    });
-                    // Parameter values changed under the editor; re-read them.
-                    state_loaded |= loaded;
-                    loaded
+                        let target = if cfg.state_blob.is_empty() {
+                            rec.initial_state.clone()
+                        } else {
+                            Some(cfg.state_blob.clone())
+                        };
+                        let loaded = target.is_some_and(|blob| {
+                            self.clap
+                                .instances
+                                .get_mut(&rec.instance_id)
+                                .is_some_and(|instance| instance.load_state(&blob).is_ok())
+                        });
+                        // Parameter values changed under the editor; re-read them.
+                        state_loaded |= loaded;
+                        loaded
+                    }
                 })
             {
                 rec.config.state_blob = cfg.state_blob.clone();

@@ -146,6 +146,10 @@ struct TrackChannel {
     current_gain_r: f32,
     block_peak_l: f32,
     block_peak_r: f32,
+    /// Previous chunk's peak, read by modulation at chunk start (block
+    /// peaks are reset before rendering, so they always read 0 there).
+    /// Deliberately NOT cleared by `reset_block_peaks`.
+    last_chunk_peak: f32,
     /// Return buses take their input from sends instead of the synth, clips and instrument.
     is_return: bool,
     /// Group buses sum member tracks' outputs instead of the synth/clips.
@@ -213,6 +217,7 @@ impl TrackChannel {
             current_gain_r: 0.0,
             block_peak_l: 0.0,
             block_peak_r: 0.0,
+            last_chunk_peak: 0.0,
             is_return: false,
             is_group: false,
             output_bus: 0,
@@ -252,6 +257,18 @@ impl TrackChannel {
         self.current_gain_r = gr;
         self.block_peak_l = 0.0;
         self.block_peak_r = 0.0;
+        self.last_chunk_peak = 0.0;
+        // A reused slot must not inherit the previous track's modulators,
+        // note-FX holds, or utility state.
+        self.modulators = [None; MAX_MODULATORS];
+        self.mod_runtime = [ModRuntime::default(); MAX_MODULATORS];
+        self.note_fx = TrackNoteFxChain::new();
+        self.util_trim_target = 1.0;
+        self.util_trim_current = 1.0;
+        self.util_phase_target = 1.0;
+        self.util_phase_current = 1.0;
+        self.util_width_target = 1.0;
+        self.util_width_current = 1.0;
         self.is_return = false;
         self.is_group = false;
         self.output_bus = 0;
@@ -616,7 +633,9 @@ impl TrackMixer {
         let mut peak_count = 0_usize;
         for slot in self.channels.iter().filter(|s| s.in_use) {
             if peak_count < MAX_TRACKS {
-                peaks[peak_count] = (slot.track_id, slot.block_peak_l.max(slot.block_peak_r));
+                // Previous chunk's peak: block peaks were just reset for
+                // this chunk and render_chunk has not run yet.
+                peaks[peak_count] = (slot.track_id, slot.last_chunk_peak);
                 peak_count += 1;
             }
         }
@@ -639,15 +658,11 @@ impl TrackMixer {
                                 slot.synth.note_on(
                                     note.pitch,
                                     note.velocity,
-                                    crate::synth::NoteSource::Sequencer,
-                                    None,
+                                    note.source,
+                                    note.note_id,
                                 );
                             } else {
-                                slot.synth.note_off(
-                                    note.pitch,
-                                    crate::synth::NoteSource::Sequencer,
-                                    None,
-                                );
+                                slot.synth.note_off(note.pitch, note.source, note.note_id);
                             }
                         }
                     }
@@ -701,18 +716,19 @@ impl TrackMixer {
                                 .iter()
                                 .find(|(id, _)| *id == src)
                                 .map_or(0.0, |(_, peak)| *peak),
-                            None => slot.block_peak_l.max(slot.block_peak_r),
+                            None => slot.last_chunk_peak,
                         };
                         let secs = if level > runtime.env {
                             attack_ms * 0.001
                         } else {
                             release_ms * 0.001
                         };
-                        let coeff = 1.0 - (-1.0 / (secs * sample_rate).max(1.0)).exp();
-                        for _ in 0..frames.min(MAX_BLOCK_FRAMES) {
-                            runtime.env += (level - runtime.env) * coeff;
-                        }
-                        (runtime.env * 2.0 - 1.0).clamp(-1.0, 1.0)
+                        // Closed-form one-pole over the whole chunk (the
+                        // per-sample loop this replaces was equivalent);
+                        // output is unipolar so silence rests at 0.0.
+                        let alpha = 1.0 - (-dt / secs.max(1e-5)).exp();
+                        runtime.env += (level - runtime.env) * alpha;
+                        runtime.env.clamp(0.0, 1.0)
                     }
                     ModSource::Macro { value } => value * 2.0 - 1.0,
                 };
@@ -730,10 +746,16 @@ impl TrackMixer {
             if self.clap_rack.has_active_instrument(track_id) {
                 for note in out.iter() {
                     if note.on {
-                        self.clap_rack
-                            .queue_note_on(track_id, 0, note.pitch, note.velocity, None);
+                        self.clap_rack.queue_note_on(
+                            track_id,
+                            0,
+                            note.pitch,
+                            note.velocity,
+                            note.note_id,
+                        );
                     } else {
-                        self.clap_rack.queue_note_off(track_id, 0, note.pitch, None);
+                        self.clap_rack
+                            .queue_note_off(track_id, 0, note.pitch, note.note_id);
                     }
                 }
             }
@@ -969,27 +991,73 @@ impl TrackMixer {
             if self.channels[index].in_use {
                 let audible = self.solo_audible(&self.channels[index]);
                 let (gl, gr) = self.channels[index].target_gains(any_solo, audible);
-                self.channels[index].current_gain_l = gl;
-                self.channels[index].current_gain_r = gr;
+                let slot = &mut self.channels[index];
+                slot.current_gain_l = gl;
+                slot.current_gain_r = gr;
+                // Offline renders start from snapped send levels, not a
+                // slow ramp from whatever the live engine last smoothed to.
+                for i in 0..MAX_RETURNS {
+                    slot.send_current[i] = slot.sends[i].1;
+                }
             }
         }
     }
 
     fn remove_track(&mut self, track_id: u64) {
+        // Release note-FX-held pitches first: the synth reset below covers
+        // synth voices, but CLAP-held notes need explicit offs queued.
+        let mut fx_out = FxOut::new();
         if let Some(slot) = self.find_slot_mut(track_id) {
             slot.synth.hard_reset();
             slot.filter.reset();
+            if slot.note_fx.has_enabled() {
+                slot.note_fx.release_all(&mut fx_out);
+            }
+            // Clear slot-reuse state so the next track upserted here starts
+            // clean (activate also resets, belt and braces).
+            slot.modulators = [None; MAX_MODULATORS];
+            slot.mod_runtime = [ModRuntime::default(); MAX_MODULATORS];
+            slot.note_fx = TrackNoteFxChain::new();
+            slot.last_chunk_peak = 0.0;
+            slot.util_trim_target = 1.0;
+            slot.util_trim_current = 1.0;
+            slot.util_phase_target = 1.0;
+            slot.util_phase_current = 1.0;
+            slot.util_width_target = 1.0;
+            slot.util_width_current = 1.0;
             slot.in_use = false;
             slot.track_id = 0;
             slot.block_peak_l = 0.0;
             slot.block_peak_r = 0.0;
         }
+        if fx_out.len > 0 && self.clap_rack.has_active_instrument(track_id) {
+            for note in fx_out.iter().filter(|note| !note.on) {
+                self.clap_rack
+                    .queue_note_off(track_id, 0, note.pitch, note.note_id);
+            }
+        }
     }
 
     fn all_notes_off(&mut self) {
-        for slot in &mut self.channels {
-            if slot.in_use {
-                slot.synth.all_notes_off();
+        for index in 0..self.channels.len() {
+            if !self.channels[index].in_use {
+                continue;
+            }
+            let track_id = self.channels[index].track_id;
+            self.channels[index].synth.all_notes_off();
+            // Held/arpeggiated pitches must not re-sound after the panic.
+            let mut out = FxOut::new();
+            self.channels[index].note_fx.release_all(&mut out);
+            for note in out.iter() {
+                self.channels[index]
+                    .synth
+                    .note_off(note.pitch, note.source, note.note_id);
+            }
+            if self.clap_rack.has_active_instrument(track_id) {
+                for note in out.iter().filter(|note| !note.on) {
+                    self.clap_rack
+                        .queue_note_off(track_id, 0, note.pitch, note.note_id);
+                }
             }
         }
         self.clap_rack.queue_all_notes_off();
@@ -1046,23 +1114,31 @@ impl NoteSink for TrackMixer {
         if slot.note_fx.has_enabled() {
             let mut out = FxOut::new();
             let tick = slot.note_fx.last_tick();
-            slot.note_fx.note_on(pitch, velocity, tick, &mut out);
+            slot.note_fx
+                .note_on(pitch, velocity, tick, source, note_id, &mut out);
             let has_inst = self.clap_rack.has_active_instrument(track_id);
             for note in out.iter() {
                 if note.on {
                     if has_inst {
-                        self.clap_rack
-                            .queue_note_on(track_id, 0, note.pitch, note.velocity, None);
+                        self.clap_rack.queue_note_on(
+                            track_id,
+                            0,
+                            note.pitch,
+                            note.velocity,
+                            note.note_id,
+                        );
                     } else {
-                        slot.synth.note_on(note.pitch, note.velocity, source, None);
+                        slot.synth
+                            .note_on(note.pitch, note.velocity, note.source, note.note_id);
                     }
                 } else if !has_inst {
-                    slot.synth.note_off(note.pitch, source, None);
+                    slot.synth.note_off(note.pitch, note.source, note.note_id);
                 }
             }
             if has_inst {
                 for note in out.iter().filter(|n| !n.on) {
-                    self.clap_rack.queue_note_off(track_id, 0, note.pitch, None);
+                    self.clap_rack
+                        .queue_note_off(track_id, 0, note.pitch, note.note_id);
                 }
             }
             return;
@@ -1085,15 +1161,16 @@ impl NoteSink for TrackMixer {
                 return;
             };
             let mut out = FxOut::new();
-            slot.note_fx.note_off(pitch, &mut out);
+            slot.note_fx.note_off(pitch, source, note_id, &mut out);
             for note in out.iter() {
                 if !has_inst {
-                    slot.synth.note_off(note.pitch, source, None);
+                    slot.synth.note_off(note.pitch, note.source, note.note_id);
                 }
             }
             if has_inst {
                 for note in out.iter() {
-                    self.clap_rack.queue_note_off(track_id, 0, note.pitch, None);
+                    self.clap_rack
+                        .queue_note_off(track_id, 0, note.pitch, note.note_id);
                 }
             }
             return;
@@ -1119,24 +1196,30 @@ impl NoteSink for TrackMixer {
     }
 
     fn release_source(&mut self, source: NoteSource) {
-        for slot in &mut self.channels {
-            if slot.in_use {
-                slot.synth.release_source(source);
-                if slot.note_fx.has_enabled() {
-                    let track_id = slot.track_id;
-                    let mut out = FxOut::new();
-                    slot.note_fx.release_all(&mut out);
+        for index in 0..self.channels.len() {
+            if !self.channels[index].in_use {
+                continue;
+            }
+            let track_id = self.channels[index].track_id;
+            self.channels[index].synth.release_source(source);
+            if self.channels[index].note_fx.has_enabled() {
+                let mut out = FxOut::new();
+                self.channels[index]
+                    .note_fx
+                    .release_source(source, &mut out);
+                for note in out.iter() {
+                    self.channels[index]
+                        .synth
+                        .note_off(note.pitch, note.source, note.note_id);
+                }
+                // Notes the chain generated may live on a CLAP
+                // instrument, which the synth release above cannot
+                // reach: send its note-offs too or they stick.
+                if self.clap_rack.has_active_instrument(track_id) {
                     for note in out.iter() {
-                        slot.synth.note_off(note.pitch, source, None);
-                    }
-                    // Notes the chain generated may live on a CLAP
-                    // instrument, which the synth release above cannot
-                    // reach: send its note-offs too or they stick.
-                    if self.clap_rack.has_active_instrument(track_id) {
-                        for note in out.iter() {
-                            if !note.on {
-                                self.clap_rack.queue_note_off(track_id, 0, note.pitch, None);
-                            }
+                        if !note.on {
+                            self.clap_rack
+                                .queue_note_off(track_id, 0, note.pitch, note.note_id);
                         }
                     }
                 }
@@ -1148,11 +1231,30 @@ impl NoteSink for TrackMixer {
     }
 
     fn release_sequencer_voices_except(&mut self, mut keep: impl FnMut(u64, u64, u8) -> bool) {
-        for slot in &mut self.channels {
-            if slot.in_use {
-                let tid = slot.track_id;
-                slot.synth
-                    .release_sequencer_voices_except(|nid, pitch| keep(tid, nid, pitch));
+        for index in 0..self.channels.len() {
+            if !self.channels[index].in_use {
+                continue;
+            }
+            let tid = self.channels[index].track_id;
+            self.channels[index]
+                .synth
+                .release_sequencer_voices_except(|nid, pitch| keep(tid, nid, pitch));
+            if self.channels[index].note_fx.has_enabled() {
+                let mut out = FxOut::new();
+                self.channels[index]
+                    .note_fx
+                    .release_sequencer_except(tid, &mut keep, &mut out);
+                for note in out.iter() {
+                    self.channels[index]
+                        .synth
+                        .note_off(note.pitch, note.source, note.note_id);
+                }
+                if self.clap_rack.has_active_instrument(tid) {
+                    for note in out.iter().filter(|note| !note.on) {
+                        self.clap_rack
+                            .queue_note_off(tid, 0, note.pitch, note.note_id);
+                    }
+                }
             }
         }
         self.clap_rack.release_sequencer_notes_except(&mut keep);
@@ -1215,17 +1317,31 @@ impl NoteSink for TrackMixer {
             }
         }
 
-        // Sidechain taps read rendered outputs from this chunk; zero every
-        // slot first so skipped/silent slots tap silence, never last chunk.
-        for slot in &mut self.channels {
-            slot.out_l[..frames].fill(0.0);
-            slot.out_r[..frames].fill(0.0);
-        }
-
         let mut monitored = false;
         // Pass 0: instruments (feed groups, returns, master). Pass 1: groups
         // (feed returns/master). Pass 2: returns (feed master).
         for pass in 0..3_u8 {
+            // Zero this pass's sidechain taps at its start so skipped/silent
+            // slots of this pass tap silence. Later-pass slots keep the
+            // previous chunk's rendered audio until their pass runs, so a
+            // pass-0 instrument sidechaining from a group bus hears the
+            // group's last rendered block rather than fresh silence.
+            for slot in &mut self.channels {
+                if !slot.in_use {
+                    continue;
+                }
+                let slot_pass = if slot.is_return {
+                    2
+                } else if slot.is_group {
+                    1
+                } else {
+                    0
+                };
+                if slot_pass == pass {
+                    slot.out_l[..frames].fill(0.0);
+                    slot.out_r[..frames].fill(0.0);
+                }
+            }
             // Pass 0 renders in sidechain dependency order (sources before
             // consumers, cycles broken cleanly) so a consumer never taps a
             // source that has not rendered yet this chunk. Fixed stack
@@ -1353,6 +1469,13 @@ impl NoteSink for TrackMixer {
                         && slot.current_gain_r < 1e-6
                         && target_gl == 0.0
                         && target_gr == 0.0
+                        // A live pre-fader send (or a send still ringing
+                        // out) must not be skipped into silence.
+                        && !slot
+                            .sends
+                            .iter()
+                            .any(|&(id, level, pre)| id != 0 && pre && level > 0.0)
+                        && !slot.send_current.iter().any(|&s| s >= 1e-6)
                     {
                         slot.current_gain_l = 0.0;
                         slot.current_gain_r = 0.0;
@@ -1501,9 +1624,17 @@ impl NoteSink for TrackMixer {
                 // group latency to re-align (group-track sends already sit
                 // past that point and are not delayed).
                 let align_sends = pass == 0 && group_latency > 0 && has_sends;
-                {
+                if !align_sends {
+                    // Stale aligned-send content must not replay when send
+                    // alignment turns back on (N -> 0 -> N latency).
+                    let slot = &mut self.channels[slot_index];
+                    slot.send_pre_delay.reset();
+                    slot.send_post_delay.reset();
+                }
+                if !frozen {
                     // Pre-fader utility (trim → phase → M/S width), smoothed
                     // per sample; runs before sends tap and the fader gain.
+                    // Frozen renders already carry utility baked in.
                     let slot = &mut self.channels[slot_index];
                     if slot.util_trim_current != slot.util_trim_target
                         || slot.util_phase_current != slot.util_phase_target
@@ -1623,6 +1754,7 @@ impl NoteSink for TrackMixer {
                         slot.block_peak_l = slot.block_peak_l.max(self.scratch_l[i].abs());
                         slot.block_peak_r = slot.block_peak_r.max(self.scratch_r[i].abs());
                     }
+                    slot.return_alignment.reset();
                     continue;
                 }
                 let align_delay = match pass {
@@ -1636,6 +1768,10 @@ impl NoteSink for TrackMixer {
                         &mut self.scratch_l[..frames],
                         &mut self.scratch_r[..frames],
                     );
+                } else {
+                    // No alignment delay this chunk: drop stale content so
+                    // it cannot replay when the delay returns (N -> 0 -> N).
+                    self.channels[slot_index].return_alignment.reset();
                 }
                 {
                     let slot = &mut self.channels[slot_index];
@@ -1648,6 +1784,11 @@ impl NoteSink for TrackMixer {
                     }
                 }
             }
+        }
+        // Latch this chunk's peaks for next chunk's modulation (env
+        // followers read them at chunk start, after the block reset).
+        for slot in &mut self.channels {
+            slot.last_chunk_peak = slot.block_peak_l.max(slot.block_peak_r);
         }
         if !monitored && let Some(feed) = &mut self.monitor {
             feed.discard();
@@ -2201,10 +2342,11 @@ impl AudioEngine {
                     }
                 }
                 LiveMidiEvent::AllNotesOff => {
+                    // Hardware CC 123 releases only live damper/keys;
+                    // sequencer voices keep their own damper state.
                     for slot in &mut self.mixer.channels {
                         if slot.in_use {
                             slot.synth.set_damper(false);
-                            slot.synth.set_sequencer_damper(false);
                         }
                     }
                     for (pitch, track) in self.midi_held_track.iter_mut().enumerate() {
@@ -3750,6 +3892,229 @@ mod tests {
             peak == 0.0,
             "expected exact zero output from reused slot with no frozen release tail, got {peak}"
         );
+    }
+
+    #[test]
+    fn slot_reuse_clears_modulators_note_fx_and_phase_invert() {
+        let mut project = Project::demo_4bar();
+        let t1 = project.tracks[0].id;
+        {
+            let track = project.track_mut(t1).unwrap();
+            track.phase_invert = true;
+            track.modulators = vec![daw_core::TrackModulator {
+                source: daw_core::ModSource::Macro { value: 0.75 },
+                targets: vec![daw_core::ModTarget {
+                    slot: 0,
+                    param_id: 0,
+                    depth: 1.0,
+                }],
+            }];
+            track.note_fx = vec![daw_core::NoteFxConfig::Arpeggiator {
+                enabled: true,
+                rate: daw_core::GridDivision::Eighth,
+                mode: daw_core::ArpMode::Up,
+                octaves: 1,
+                gate: 0.5,
+            }];
+        }
+        let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+        channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+        let mut buf = [0.0_f32; 256 * 2];
+        engine.render_interleaved_f32(&mut buf, 2);
+        channels.cmd_tx.push(Command::SetPlaying(false)).unwrap();
+        channels
+            .cmd_tx
+            .push(Command::RemoveTrack { track_id: t1 })
+            .unwrap();
+        channels
+            .cmd_tx
+            .push(Command::UpsertTrack {
+                track_id: 999,
+                frozen: false,
+                patch: SynthPatch::default(),
+                volume: 1.0,
+                pan: 0.0,
+                muted: false,
+                solo: false,
+                filter: FilterParams::default(),
+            })
+            .unwrap();
+        engine.render_interleaved_f32(&mut buf, 2);
+
+        let slot = engine
+            .mixer
+            .channels
+            .iter()
+            .find(|slot| slot.in_use && slot.track_id == 999)
+            .expect("reused slot hosts the new track");
+        assert!(
+            slot.modulators.iter().all(|m| m.is_none()),
+            "modulators cleared"
+        );
+        assert!(
+            slot.mod_runtime
+                .iter()
+                .all(|r| r.env == 0.0 && r.phase == 0.0),
+            "modulator runtime cleared"
+        );
+        assert!(!slot.note_fx.has_enabled(), "note FX cleared");
+        assert_eq!(slot.util_phase_target, 1.0);
+        assert_eq!(slot.util_phase_current, 1.0);
+        assert_eq!(slot.util_trim_current, 1.0);
+        assert_eq!(slot.util_width_current, 1.0);
+    }
+
+    #[test]
+    fn env_follower_reads_previous_chunk_peak_and_rests_in_silence() {
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        project.tracks[0].clips[0].notes.clear();
+        project
+            .add_note(track, project.tracks[0].clips[0].id, 60, 127, 0, 7_680)
+            .unwrap();
+        project.track_mut(track).unwrap().modulators = vec![daw_core::TrackModulator {
+            source: daw_core::ModSource::EnvFollower {
+                source_track_id: Some(track),
+                attack_ms: 1.0,
+                release_ms: 10.0,
+            },
+            targets: vec![daw_core::ModTarget {
+                slot: 0,
+                param_id: 0,
+                depth: 1.0,
+            }],
+        }];
+        let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+        channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+        let mut buf = [0.0_f32; 512 * 2];
+        for _ in 0..12 {
+            engine.render_interleaved_f32(&mut buf, 2);
+        }
+        let slot = engine
+            .mixer
+            .channels
+            .iter()
+            .find(|slot| slot.in_use && slot.track_id == track)
+            .unwrap();
+        assert!(
+            slot.mod_runtime[0].env > 0.01,
+            "follower env rose from previous-chunk peak, got {}",
+            slot.mod_runtime[0].env
+        );
+        assert!(slot.last_chunk_peak > 0.0);
+    }
+
+    #[test]
+    fn arp_voices_release_cleanly_on_all_notes_off() {
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        project.tracks[0].clips[0].notes.clear();
+        project
+            .add_note(track, project.tracks[0].clips[0].id, 60, 127, 0, 7_680)
+            .unwrap();
+        project
+            .add_note(track, project.tracks[0].clips[0].id, 64, 127, 0, 7_680)
+            .unwrap();
+        project.track_mut(track).unwrap().note_fx = vec![daw_core::NoteFxConfig::Arpeggiator {
+            enabled: true,
+            rate: daw_core::GridDivision::Eighth,
+            mode: daw_core::ArpMode::Up,
+            octaves: 1,
+            gate: 0.9,
+        }];
+        let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+        channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+        let mut buf = [0.0_f32; 512 * 2];
+        assert_no_alloc(|| {
+            for _ in 0..30 {
+                engine.render_interleaved_f32(&mut buf, 2);
+            }
+        });
+        assert!(engine.active_voice_count() > 0, "arp is sounding");
+
+        channels.cmd_tx.push(Command::AllNotesOff).unwrap();
+        let mut tail_peak = 0.0_f32;
+        assert_no_alloc(|| {
+            // Let release tails die out (~0.65 s), then measure: the arp
+            // must not re-sound held pitches after the panic.
+            for _ in 0..120 {
+                engine.render_interleaved_f32(&mut buf, 2);
+            }
+            for _ in 0..30 {
+                engine.render_interleaved_f32(&mut buf, 2);
+                tail_peak = tail_peak.max(buf.iter().fold(0.0_f32, |a, &x| a.max(x.abs())));
+            }
+        });
+        assert_eq!(engine.active_voice_count(), 0, "all arp voices released");
+        assert!(
+            tail_peak < 0.01,
+            "arp must not re-sound after AllNotesOff, tail peak {tail_peak}"
+        );
+    }
+
+    #[test]
+    fn frozen_track_renders_unity_without_double_utility() {
+        use daw_core::{DecodedAudio, ScheduledAudioClip};
+
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        for other in project.tracks.iter_mut().skip(1) {
+            other.muted = true;
+            other.clips.clear();
+        }
+        let clip_id = project
+            .add_audio_clip(track, "FrozenSrc", "frozen.wav", 0, 960)
+            .unwrap();
+        {
+            let t = project.track_mut(track).unwrap();
+            t.clips.clear();
+            t.volume = 1.0;
+            t.input_trim_db = 6.0;
+            t.phase_invert = true;
+            let frozen = t
+                .audio_clips
+                .iter()
+                .find(|c| c.id == clip_id)
+                .unwrap()
+                .clone();
+            t.frozen = Some(frozen);
+        }
+        let buffer = Arc::new(DecodedAudio {
+            sample_rate: 48_000,
+            left: vec![0.2; 48_000],
+            right: vec![0.2; 48_000],
+            peaks: Vec::new(),
+        });
+        let schedule = AudioClipSchedule {
+            clips: vec![ScheduledAudioClip {
+                track_id: track,
+                clip_id,
+                start_tick: 0,
+                end_tick: 960,
+                offset_secs: 0.0,
+                gain: 1.0,
+                fade_in_ticks: 0,
+                fade_out_ticks: 0,
+                fade_in_curve: daw_core::FadeCurve::EqualPower,
+                fade_out_curve: daw_core::FadeCurve::EqualPower,
+                buffer,
+            }],
+        };
+        let (mut engine, mut channels) =
+            AudioEngine::from_project_with_audio(48_000, &project, schedule);
+        channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+        let mut out = vec![0.0_f32; 24_000 * 2];
+        for block in out.chunks_mut(512) {
+            engine.render_interleaved_f32(block, 2);
+        }
+        let window = &out[4_000 * 2..20_000 * 2];
+        let peak = window.iter().fold(0.0_f32, |a, &x| a.max(x.abs()));
+        let sum: f32 = window.iter().sum();
+        assert!(
+            (0.15..0.25).contains(&peak),
+            "frozen renders at unity (no doubled +6 dB trim), peak {peak}"
+        );
+        assert!(sum > 0.0, "phase not inverted a second time, sum {sum}");
     }
 
     #[test]

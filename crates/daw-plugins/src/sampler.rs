@@ -226,6 +226,9 @@ pub struct Sampler {
     pcm_rate: u32,
     voices: [Voice; MAX_VOICES],
     bend_semitones: f32,
+    /// Cached One-Shot parameter (kept current by `sync_params`/`render`)
+    /// so `note_off` can ignore releases while one-shot is armed.
+    one_shot: bool,
     /// Optional slice table from the extra-state trailing `ODSL` section:
     /// key `slice_base_key + i` plays slice `i` at unity pitch.
     slices: Vec<(u32, u32)>,
@@ -277,6 +280,7 @@ impl Kernel for Sampler {
             pcm_rate,
             voices: std::array::from_fn(|_| Voice::new()),
             bend_semitones: 0.0,
+            one_shot: false,
             slices: Vec::new(),
             slice_base_key: 0,
         }
@@ -334,8 +338,11 @@ impl Kernel for Sampler {
                 }
                 let start = u32::from_le_bytes(tail[offset..offset + 4].try_into().unwrap());
                 let end = u32::from_le_bytes(tail[offset + 4..offset + 8].try_into().unwrap());
-                if end > start {
-                    self.slices.push((start, end));
+                // Clamp to the loaded audio: slices starting at/past the
+                // end (or collapsing to empty) are dropped, never played.
+                let clamped_end = end.min(frames as u32);
+                if (start as usize) < frames && clamped_end > start {
+                    self.slices.push((start, clamped_end));
                 }
             }
         }
@@ -376,9 +383,16 @@ impl Kernel for Sampler {
         }
     }
 
+    fn sync_params(&mut self, params: &[f32]) {
+        self.one_shot = params.get(ONE_SHOT).is_some_and(|value| *value >= 0.5);
+    }
+
     fn note_off(&mut self, key: u8) {
-        // One-shot voices ignore note-off (handled in render via params, but
-        // the stage transition is deferred there for the same reason).
+        // One-shot voices ignore note-off entirely, so releasing a short
+        // trigger during Attack still finishes the full envelope.
+        if self.one_shot {
+            return;
+        }
         for voice in &mut self.voices {
             if voice.active && voice.key == key && voice.stage != Stage::Release {
                 voice.stage = Stage::Release;
@@ -404,6 +418,7 @@ impl Kernel for Sampler {
         }
         let looping = params[LOOP] >= 0.5;
         let one_shot = params[ONE_SHOT] >= 0.5;
+        self.one_shot = one_shot;
         let attack = params[ATTACK].max(0.0);
         let decay = params[DECAY].max(0.001);
         let sustain_level = params[SUSTAIN].clamp(0.0, 1.0);
@@ -660,5 +675,54 @@ mod tests {
         // Garbage payloads are ignored.
         sampler.load_extra(b"garbage");
         assert_eq!(sampler.frame_count(), 1_000);
+    }
+
+    #[test]
+    fn one_shot_released_during_attack_still_reaches_full_peak() {
+        let mut params: Vec<f32> = PARAMS.iter().map(|spec| spec.default as f32).collect();
+        params[ONE_SHOT] = 1.0;
+        params[ATTACK] = 0.05; // 50 ms attack at 48 kHz = 2400 frames
+        let (left_data, right_data) = sine_pcm(4_800);
+        let packed = pack_sample_state(48_000, &left_data, &right_data);
+        let mut sampler = Sampler::new(48_000.0, 512);
+        sampler.load_extra(&packed);
+        sampler.sync_params(&params);
+        sampler.note_on(60, 1.0);
+        sampler.note_off(60); // released during Attack: must be ignored
+
+        let mut left = vec![0.0_f32; 512];
+        let mut right = vec![0.0_f32; 512];
+        let mut peak_env = 0.0_f32;
+        for _ in 0..8 {
+            left.fill(0.0);
+            right.fill(0.0);
+            sampler.render(&params, &mut left, &mut right);
+            peak_env = peak_env.max(sampler.voices[0].env);
+        }
+        assert!(
+            peak_env >= 0.99,
+            "attack completed despite early release, env peak {peak_env}"
+        );
+    }
+
+    #[test]
+    fn load_extra_clamps_slice_ends_to_loaded_frames() {
+        let frames = 1_000_u32;
+        let (left_data, right_data) = sine_pcm(frames as usize);
+        let mut packed = pack_sample_state(48_000, &left_data, &right_data);
+        packed.extend_from_slice(b"ODSL");
+        packed.push(36); // slice base key
+        packed.push(3); // slice count
+        for (start, end) in [(0_u32, frames + 999), (frames + 10, frames + 20), (500, 5)] {
+            packed.extend_from_slice(&start.to_le_bytes());
+            packed.extend_from_slice(&end.to_le_bytes());
+        }
+        let mut sampler = Sampler::new(48_000.0, 512);
+        sampler.load_extra(&packed);
+        assert_eq!(
+            sampler.slices,
+            vec![(0, frames)],
+            "end clamps to frames; out-of-range/empty slices drop"
+        );
     }
 }

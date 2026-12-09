@@ -72,33 +72,100 @@ impl SelectedClip {
         match self {
             Self::Midi(id) => {
                 let mut right = project.clip(track, id)?.clone();
+                let source_clip = right.clone();
                 right.id = project.allocate_id();
                 right.start_tick = tick;
                 right.length_ticks = length - cut;
                 right.trimmed_notes.clear();
                 right.offset_ticks = 0;
-                right.notes = notes_in_range(&right.notes, cut, length);
+                // Looped clips store one pattern cycle: unroll it across the
+                // full length first so both halves materialize every repeat
+                // (the halves themselves are unlooped). Repeat occurrences
+                // get fresh ids so no two notes share one.
+                let looped = source_clip.looped;
+                let cycle = source_clip.loop_cycle_ticks();
+                let full_notes = if looped {
+                    unrolled_notes(&source_clip.notes, cycle, length, &mut || {
+                        project.allocate_id()
+                    })
+                } else {
+                    source_clip.notes.clone()
+                };
+                let full_controls = if looped {
+                    unrolled_controls(&source_clip.control_events, cycle, length, &mut || {
+                        project.allocate_id()
+                    })
+                } else {
+                    source_clip.control_events.clone()
+                };
+                right.notes = notes_in_range(&full_notes, cut, length);
                 for note in &mut right.notes {
                     note.id = project.allocate_id();
                 }
-                right.control_events = control_points_in_range(&right.control_events, cut, length);
+                right.control_events = control_points_in_range(&full_controls, cut, length);
                 for point in &mut right.control_events {
                     point.id = project.allocate_id();
                 }
                 // Takes split with the clip so each half can comp independently.
-                for take in &mut right.takes {
-                    take.notes = notes_in_range(&take.notes, cut, length);
-                    take.control_events =
-                        control_points_in_range(&take.control_events, cut, length);
+                for (take, source_take) in right.takes.iter_mut().zip(&source_clip.takes) {
+                    let take_notes = if looped {
+                        unrolled_notes(&source_take.notes, cycle, length, &mut || {
+                            project.allocate_id()
+                        })
+                    } else {
+                        source_take.notes.clone()
+                    };
+                    let take_controls = if looped {
+                        unrolled_controls(&source_take.control_events, cycle, length, &mut || {
+                            project.allocate_id()
+                        })
+                    } else {
+                        source_take.control_events.clone()
+                    };
+                    take.notes = notes_in_range(&take_notes, cut, length);
+                    take.control_events = control_points_in_range(&take_controls, cut, length);
                 }
+                right.looped = false;
+                right.loop_length_ticks = None;
                 right.reassign_note_ids(|| project.allocate_id());
+                // Precompute the left takes' slices before borrowing the
+                // clip mutably (unrolling needs fresh-id allocation).
+                let left_takes: Vec<(Vec<MidiNote>, Vec<MidiControlPoint>)> = source_clip
+                    .takes
+                    .iter()
+                    .map(|source_take| {
+                        let take_notes = if looped {
+                            unrolled_notes(&source_take.notes, cycle, length, &mut || {
+                                project.allocate_id()
+                            })
+                        } else {
+                            source_take.notes.clone()
+                        };
+                        let take_controls = if looped {
+                            unrolled_controls(
+                                &source_take.control_events,
+                                cycle,
+                                length,
+                                &mut || project.allocate_id(),
+                            )
+                        } else {
+                            source_take.control_events.clone()
+                        };
+                        (
+                            notes_in_range(&take_notes, 0, cut),
+                            control_points_in_range(&take_controls, 0, cut),
+                        )
+                    })
+                    .collect();
                 let left = project.clip_mut(track, id)?;
                 left.length_ticks = cut;
-                left.notes = notes_in_range(&left.notes, 0, cut);
-                left.control_events.retain(|p| p.tick < cut);
-                for take in &mut left.takes {
-                    take.notes = notes_in_range(&take.notes, 0, cut);
-                    take.control_events.retain(|p| p.tick < cut);
+                left.looped = false;
+                left.loop_length_ticks = None;
+                left.notes = notes_in_range(&full_notes, 0, cut);
+                left.control_events = control_points_in_range(&full_controls, 0, cut);
+                for (take, (notes, controls)) in left.takes.iter_mut().zip(left_takes) {
+                    take.notes = notes;
+                    take.control_events = controls;
                 }
                 let selected = Self::Midi(right.id);
                 project.track_mut(track)?.clips.push(right);
@@ -109,8 +176,19 @@ impl SelectedClip {
                 right.id = project.allocate_id();
                 right.start_tick = tick;
                 let tempo = project.tempo_map();
-                let delta_secs = source_seconds(&right, &tempo, start, tick);
+                // Looped clips repeat one source window: the right half's
+                // offset advances only within the cycle (modulo), not by
+                // the full multi-cycle delta. Halves are unlooped slices.
+                let delta_secs = if right.looped {
+                    let cycle = right.loop_cycle_ticks();
+                    let within = (tick - start) % cycle.max(1);
+                    source_seconds(&right, &tempo, start, start + within)
+                } else {
+                    source_seconds(&right, &tempo, start, tick)
+                };
                 right.offset_secs += delta_secs;
+                right.looped = false;
+                right.loop_length_ticks = None;
                 // Takes ride the same slip so switching stays aligned.
                 for take in &mut right.takes {
                     take.offset_secs += delta_secs;
@@ -120,6 +198,8 @@ impl SelectedClip {
                 right.set_length_ticks(length - cut);
                 let left = project.audio_clip_mut(track, id)?;
                 left.fade_out_ticks = 0;
+                left.looped = false;
+                left.loop_length_ticks = None;
                 left.set_length_ticks(cut);
                 let selected = Self::Audio(right.id);
                 project.track_mut(track)?.audio_clips.push(right);
@@ -172,11 +252,18 @@ impl SelectedClip {
                 let tempo = project.tempo_map();
                 let clip = project.audio_clip_mut(track, id).unwrap();
                 let elapsed = source_seconds(clip, &tempo, start.min(next), start.max(next));
-                clip.offset_secs = if next > start {
-                    clip.offset_secs + elapsed
+                // Every take rides the same slip so switching stays aligned.
+                if next > start {
+                    clip.offset_secs += elapsed;
+                    for take in &mut clip.takes {
+                        take.offset_secs += elapsed;
+                    }
                 } else {
-                    (clip.offset_secs - elapsed).max(0.0)
-                };
+                    clip.offset_secs = (clip.offset_secs - elapsed).max(0.0);
+                    for take in &mut clip.takes {
+                        take.offset_secs = (take.offset_secs - elapsed).max(0.0);
+                    }
+                }
                 clip.start_tick = next;
                 clip.set_length_ticks(new_len);
             }
@@ -211,6 +298,80 @@ fn control_points_in_range(
             ..*point
         })
         .collect()
+}
+
+/// Materializes one loop cycle of notes across `[0, length)`: every
+/// occurrence is clipped at the clip end; repeats past the first get
+/// fresh ids from `allocate` so no two notes share an id.
+fn unrolled_notes(
+    notes: &[MidiNote],
+    cycle: u64,
+    length: u64,
+    allocate: &mut impl FnMut() -> u64,
+) -> Vec<MidiNote> {
+    let mut out = Vec::new();
+    let cycle = cycle.max(1);
+    for note in notes {
+        if note.start_tick >= cycle {
+            continue;
+        }
+        let mut base = 0_u64;
+        let mut first = true;
+        while base < length {
+            let occ_start = base + note.start_tick;
+            if occ_start >= length {
+                break;
+            }
+            let occ_end = occ_start
+                .saturating_add(note.duration_ticks.max(1))
+                .min(length);
+            if occ_end > occ_start {
+                out.push(MidiNote {
+                    id: if first { note.id } else { allocate() },
+                    start_tick: occ_start,
+                    duration_ticks: occ_end - occ_start,
+                    ..*note
+                });
+            }
+            first = false;
+            base += cycle;
+        }
+    }
+    out.sort_by_key(|note| note.start_tick);
+    out
+}
+
+/// Materializes one loop cycle of control points across `[0, length)`.
+fn unrolled_controls(
+    points: &[MidiControlPoint],
+    cycle: u64,
+    length: u64,
+    allocate: &mut impl FnMut() -> u64,
+) -> Vec<MidiControlPoint> {
+    let mut out = Vec::new();
+    let cycle = cycle.max(1);
+    for point in points {
+        if point.tick >= cycle {
+            continue;
+        }
+        let mut base = 0_u64;
+        let mut first = true;
+        while base < length {
+            let tick = base + point.tick;
+            if tick >= length {
+                break;
+            }
+            out.push(MidiControlPoint {
+                id: if first { point.id } else { allocate() },
+                tick,
+                ..*point
+            });
+            first = false;
+            base += cycle;
+        }
+    }
+    out.sort_by_key(|point| point.tick);
+    out
 }
 
 fn notes_in_range(notes: &[MidiNote], start: u64, end: u64) -> Vec<MidiNote> {
@@ -389,5 +550,107 @@ mod tests {
         assert_eq!(project.clip(track, right).unwrap().notes[0].pitch, 62);
         assert_eq!(project.clip(track, clip).unwrap().active_take, 0);
         let _ = main_id;
+    }
+
+    #[test]
+    fn split_looped_midi_materializes_repeats_in_both_halves() {
+        let mut project = crate::empty_project();
+        let track = project.tracks[0].id;
+        let clip = project.add_clip(track, "Loop", 0, 3_840).unwrap();
+        project.add_note(track, clip, 60, 100, 0, 240).unwrap();
+        project.add_note(track, clip, 64, 100, 960, 240).unwrap();
+        {
+            let c = project.clip_mut(track, clip).unwrap();
+            c.looped = true;
+            c.loop_length_ticks = Some(1_920);
+        }
+        let SelectedClip::Midi(right) = SelectedClip::Midi(clip)
+            .split(&mut project, track, 1_920)
+            .unwrap()
+        else {
+            panic!("expected MIDI clip");
+        };
+        let left = project.clip(track, clip).unwrap();
+        let right_clip = project.clip(track, right).unwrap();
+        assert!(!left.looped && !right_clip.looped, "halves are unlooped");
+        assert_eq!(left.notes.len(), 2, "first cycle in the left half");
+        assert_eq!(right_clip.notes.len(), 2, "second cycle materialized right");
+        assert_eq!(
+            right_clip
+                .notes
+                .iter()
+                .map(|n| (n.start_tick, n.pitch))
+                .collect::<Vec<_>>(),
+            vec![(0, 60), (960, 64)]
+        );
+        let mut ids: Vec<u64> = left
+            .notes
+            .iter()
+            .chain(right_clip.notes.iter())
+            .map(|n| n.id)
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), 4, "repeat occurrences get unique ids");
+    }
+
+    #[test]
+    fn split_looped_audio_offsets_by_cycle_modulo_and_unloops() {
+        let mut project = crate::empty_project();
+        let track = project.tracks[0].id;
+        let clip = project
+            .add_audio_clip(track, "Loop", "loop.wav", 0, 3_840)
+            .unwrap();
+        {
+            let c = project.audio_clip_mut(track, clip).unwrap();
+            c.looped = true;
+            c.loop_length_ticks = Some(1_920);
+            c.duration_secs = Some(2.0);
+        }
+        let SelectedClip::Audio(right) = SelectedClip::Audio(clip)
+            .split(&mut project, track, 2_880)
+            .unwrap()
+        else {
+            panic!("expected Audio clip");
+        };
+        let right_clip = project.audio_clip(track, right).unwrap();
+        assert!(!right_clip.looped && right_clip.loop_length_ticks.is_none());
+        // 2880 ticks into a 1920-tick cycle = 960 ticks in: 0.5 s at 120 BPM.
+        assert!(
+            (right_clip.offset_secs - 0.5).abs() < 1e-9,
+            "offset advances within the cycle only, got {}",
+            right_clip.offset_secs
+        );
+    }
+
+    #[test]
+    fn trim_start_shifts_every_take_offset() {
+        let mut project = crate::empty_project();
+        let track = project.tracks[0].id;
+        let clip = project
+            .add_audio_clip(track, "Take", "take.wav", 0, 3_840)
+            .unwrap();
+        {
+            let c = project.audio_clip_mut(track, clip).unwrap();
+            c.offset_secs = 0.0;
+            c.takes = vec![
+                daw_core::AudioTake {
+                    name: "T1".to_owned(),
+                    file_path: "take.wav".to_owned(),
+                    offset_secs: 0.1,
+                },
+                daw_core::AudioTake {
+                    name: "T2".to_owned(),
+                    file_path: "take.wav".to_owned(),
+                    offset_secs: 0.2,
+                },
+            ];
+            c.active_take = 0;
+        }
+        assert!(SelectedClip::Audio(clip).trim_start(&mut project, track, 960));
+        let c = project.audio_clip(track, clip).unwrap();
+        assert!((c.offset_secs - 0.5).abs() < 1e-9);
+        assert!((c.takes[0].offset_secs - 0.6).abs() < 1e-9);
+        assert!((c.takes[1].offset_secs - 0.7).abs() < 1e-9);
     }
 }

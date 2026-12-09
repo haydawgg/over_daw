@@ -109,6 +109,9 @@ pub(crate) struct ExportDialog {
     bound_generation: u64,
     /// Track ids included in a stem export (seeded with all non-returns).
     stem_selection: std::collections::HashSet<u64>,
+    /// Whether the stem selection has been seeded for this dialog/project;
+    /// once true, an empty selection stays empty (zero-stem export).
+    stem_selection_initialized: bool,
     include_returns: bool,
 }
 
@@ -344,14 +347,24 @@ impl DawApp {
         }
         self.media_loader.reset();
         self.track_render = None;
+        // Transient gesture state belonging to the old project must not
+        // leak into the new one (stale `before` snapshots / write targets).
+        self.auto_session = None;
+        self.auto_write_request = None;
+        self.clip_process = None;
         self.selected_track_id = self.project.tracks.first().map(|track| track.id);
         self.selected_clip = first_selected_clip(&self.project, self.selected_track_id);
         self.bottom_tab = crate::BottomTab::PianoRoll;
-        // A project switch can land here from the recovery dialog, after the
-        // central panel already ran its tab-change focus reset.
-        if self.editor_focus == crate::EditorFocus::Mixer {
-            self.editor_focus = crate::EditorFocus::Timeline;
-        }
+        // Mirror the startup rule (see `DawApp::new`): with no clip to edit,
+        // focus lands on the Arrangement so its shortcuts own the keys —
+        // stale Piano Roll focus would swallow Delete/arrows/Ctrl+Shift+D.
+        // A project switch can also land here from the recovery dialog,
+        // after the central panel already ran its tab-change focus reset.
+        self.editor_focus = if self.selected_clip.is_some() {
+            crate::EditorFocus::PianoRoll
+        } else {
+            crate::EditorFocus::Timeline
+        };
         self.sync_project_to_engine(true, Some(ui_time));
     }
 
@@ -684,10 +697,13 @@ impl DawApp {
             return;
         }
         let target = self.timeline.file_drop_target;
+        let new_track_tick = self.timeline.file_drop_new_track_tick;
         for path in paths {
             if extension_is(&path, AUDIO_EXTENSIONS) {
                 if let Some((track, tick)) = target {
                     self.import_audio_at(path, track, tick);
+                } else if let Some(tick) = new_track_tick {
+                    self.import_audio_new_track(path, tick);
                 } else {
                     self.import_audio(path, ui_time);
                 }
@@ -754,27 +770,68 @@ impl DawApp {
                 }
             });
         });
+        if let Some(choice) = choice {
+            self.apply_project_guard_choice(choice, ui_time);
+        } else if modal.should_close() {
+            self.files.pending_action = None;
+        }
+    }
+
+    /// Applies a button choice from the project-action guard dialog. An
+    /// active recording session must be resolved first: Save commits the
+    /// take into the project before saving (and cancels the action if the
+    /// take can only be parked), Don't Save ends it without writing audio.
+    pub(crate) fn apply_project_guard_choice(&mut self, choice: &str, ui_time: f64) {
         match choice {
-            Some("Save") => self.save_project_or_pick(true, ui_time),
-            Some("Discard Changes") => {
+            "Save" => {
+                if self.recording.session.is_some() {
+                    self.finish_recording(ui_time, true);
+                    if self.recording.unsaved_take.is_some() {
+                        // The take could not land and is parked in the
+                        // banner; replacing the project now would drop it.
+                        self.files.pending_action = None;
+                        self.set_status(
+                            "Recording couldn't be saved — action cancelled; \
+                             Retry or Discard the take in the banner above",
+                            true,
+                            ui_time,
+                        );
+                        return;
+                    }
+                }
+                if self.recording.unsaved_take.is_some() {
+                    // A previously parked take is not part of the project:
+                    // saving/replacing now would silently drop it. Route to
+                    // Save Take As first (the pending action stays queued).
+                    self.files.picker = Some(FilePicker::SaveTakeAs);
+                    self.set_status("Save the unsaved recording take first", true, ui_time);
+                    return;
+                }
+                self.save_project_or_pick(true, ui_time);
+            }
+            "Discard Changes" => {
+                if self.recording.session.is_some() {
+                    self.finish_recording(ui_time, false);
+                }
                 if let Some(action) = self.files.pending_action.take() {
                     self.apply_project_action(action, ui_time);
                 }
             }
-            Some("Discard Take Only") => {
+            "Discard Take Only" => {
                 self.recording.unsaved_take = None;
                 self.set_status("Discarded the unsaved recording", false, ui_time);
                 // Keep the pending action: with unsaved project edits the modal
-                // redraws next frame with the normal Save prompt; without any,
-                // the action can proceed right away.
+                // redraws next frame with the normal Save prompt; without any
+                // (and no active recording), the action can proceed right away.
                 if !self.is_dirty
+                    && !self.gesture_in_progress
+                    && self.recording.session.is_none()
                     && let Some(action) = self.files.pending_action.take()
                 {
                     self.apply_project_action(action, ui_time);
                 }
             }
-            Some("Cancel") => self.files.pending_action = None,
-            _ if modal.should_close() => self.files.pending_action = None,
+            "Cancel" => self.files.pending_action = None,
             _ => {}
         }
     }
@@ -1205,7 +1262,7 @@ impl DawApp {
                                 changed
                             });
                             if export.mode == ExportMode::Stems {
-                                if export.stem_selection.is_empty() {
+                                if !export.stem_selection_initialized {
                                     export.stem_selection = self
                                         .project
                                         .tracks
@@ -1213,8 +1270,24 @@ impl DawApp {
                                         .filter(|t| !t.is_return())
                                         .map(|t| t.id)
                                         .collect();
+                                    export.stem_selection_initialized = true;
                                 }
-                                ui.checkbox(&mut export.include_returns, "Include return tracks");
+                                if ui
+                                    .checkbox(&mut export.include_returns, "Include return tracks")
+                                    .changed()
+                                    && !export.include_returns
+                                {
+                                    // Unchecking drops any selected returns
+                                    // from the stem list immediately.
+                                    let return_ids: std::collections::HashSet<u64> = self
+                                        .project
+                                        .tracks
+                                        .iter()
+                                        .filter(|t| t.is_return())
+                                        .map(|t| t.id)
+                                        .collect();
+                                    export.stem_selection.retain(|id| !return_ids.contains(id));
+                                }
                                 let mut preview: Vec<String> = Vec::new();
                                 for track in &self.project.tracks {
                                     let enabled = !track.is_return() || export.include_returns;
@@ -1505,15 +1578,9 @@ impl DawApp {
                     });
             });
         export.open = open;
-        if show_folder
-            && let Some(folder) = export.destination.as_deref().and_then(Path::parent)
-            && let Err(err) = open_folder(folder)
-        {
-            self.set_status(
-                format!("Could not open export folder: {err}"),
-                true,
-                ctx.input(|input| input.time),
-            );
+        if show_folder {
+            // Stems mode: destination IS the folder; Master Mix: its parent.
+            self.show_export_folder(ctx.input(|input| input.time));
         }
         if let Some(allow_missing_media) = start {
             self.start_wav_export(allow_missing_media, ctx.clone());
@@ -2004,5 +2071,46 @@ mod tests {
         assert!(app.files.pending_action.is_none());
         assert!(!app.is_dirty);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn new_project_without_clip_resets_piano_roll_focus_to_arrangement() {
+        // Startup already starts clipless projects in Arrangement focus;
+        // replacing the project must do the same instead of leaving stale
+        // Piano Roll focus swallowing arrangement shortcuts.
+        let mut app = DawApp::new();
+        app.editor_focus = crate::EditorFocus::PianoRoll;
+        assert!(!app.is_dirty);
+
+        app.request_project_action(ProjectAction::New, 0.0);
+
+        assert_eq!(app.project.name, "Untitled", "New was applied (clean)");
+        assert_eq!(
+            app.editor_focus,
+            crate::EditorFocus::Timeline,
+            "no clip to edit: Arrangement owns the keys"
+        );
+    }
+
+    #[test]
+    fn replace_project_clears_auto_write_transients() {
+        let mut app = DawApp::new();
+        let track_id = app.project.tracks[0].id;
+        app.auto_session = Some(crate::auto_write::AutoWriteSession {
+            track_id,
+            kind: crate::auto_write::AutoLaneKind::Volume,
+            start_tick: 0,
+            last_write_tick: 0,
+            last_value: 0.5,
+            last_call: 0.0,
+            before: app.project.clone(),
+        });
+        app.auto_write_request = Some((track_id, crate::auto_write::AutoLaneKind::Volume, 0.5));
+        assert!(!app.is_dirty);
+
+        app.request_project_action(ProjectAction::New, 0.0);
+
+        assert!(app.auto_session.is_none(), "stale write session cleared");
+        assert!(app.auto_write_request.is_none(), "queued write cleared");
     }
 }
