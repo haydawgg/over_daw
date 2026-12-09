@@ -356,8 +356,8 @@ impl DawApp {
     }
 
     /// Cumulative tick relative to the recording start: loop wraps observed
-    /// in timestamps advance the base by the loop length so each pass keeps
-    /// increasing ticks (pass N = `[N*loop_len, (N+1)*loop_len)`).
+    /// by per-frame polling advance the base by the loop length so each pass
+    /// keeps increasing ticks (pass N = `[N*loop_len, (N+1)*loop_len)`).
     pub(super) fn record_rel_tick(&mut self, at_ns: u64) -> u64 {
         let raw = self.tick_at_ns(at_ns);
         let Some(session) = &mut self.recording.session else {
@@ -373,14 +373,48 @@ impl DawApp {
         else {
             return 0;
         };
-        if *loop_len_ticks > 0
-            && raw < *last_raw_tick
-            && *last_raw_tick - raw >= (*loop_len_ticks / 8).max(1)
-        {
-            *wrap_count += 1;
-        }
+        // Wrap counting lives in `poll_loop_wraps` (per-frame playhead
+        // polling); event timestamps only sample the current pass here.
         *last_raw_tick = raw;
         (raw + *wrap_count * *loop_len_ticks).saturating_sub(*start_tick)
+    }
+
+    /// Counts loop wraps from the playhead every frame while recording, so
+    /// silent passes between MIDI events are not undercounted. Audio loop
+    /// passes are stamped at the same moment.
+    fn poll_loop_wraps(&mut self) {
+        let playhead = self.transport.playhead_tick;
+        let Some(session) = &mut self.recording.session else {
+            return;
+        };
+        let RecordSession {
+            phase,
+            audio,
+            track_id: _,
+        } = session;
+        let RecordPhase::Recording {
+            loop_len_ticks,
+            wrap_count,
+            last_raw_tick,
+            prev_playhead_tick,
+            audio_pass_frames,
+            ..
+        } = phase
+        else {
+            return;
+        };
+        if *loop_len_ticks > 0
+            && playhead < *last_raw_tick
+            && *last_raw_tick - playhead >= (*loop_len_ticks / 8).max(1)
+        {
+            *wrap_count += 1;
+            if audio.is_some() {
+                let frames = audio.as_ref().map_or(0, |take| take.samples.len() / 2);
+                audio_pass_frames.push(frames);
+            }
+        }
+        *last_raw_tick = playhead;
+        *prev_playhead_tick = playhead;
     }
 
     /// Song tick for retrospective events played right now (playing only).
@@ -488,22 +522,19 @@ impl DawApp {
         if self.channels.is_none() {
             return;
         }
-        let target_track = self
-            .project
-            .tracks
-            .iter()
-            .find(|t| t.armed && !t.is_frozen())
-            .map(|t| t.id)
-            .or_else(|| {
-                let id = self.active_track_id()?;
-                if let Some(t) = self.project.track_mut(id) {
-                    t.armed = true;
-                }
-                Some(id)
-            });
-        let Some(track_id) = target_track else {
-            return;
+        let target_track = match recording_target(&self.project, self.active_track_id()) {
+            Ok(id) => id,
+            Err(message) => {
+                self.set_status(message, true, ui_time);
+                return;
+            }
         };
+        if let Some(track) = self.project.track_mut(target_track)
+            && !track.armed
+        {
+            track.armed = true;
+        }
+        let track_id = target_track;
         if self
             .project
             .track(track_id)
@@ -676,19 +707,15 @@ impl DawApp {
             && region.length_ticks() == loop_len_ticks
         {
             let loop_len = loop_len_ticks;
-            let max_cum_end = notes
-                .iter()
-                .map(|n| n.end_tick())
-                .max()
-                .unwrap_or(0)
-                .max(
-                    control_events
-                        .iter()
-                        .map(|p| p.tick.saturating_add(1))
-                        .max()
-                        .unwrap_or(0),
-                )
-                .max(rel_end);
+            let max_cum_end = notes.iter().map(|n| n.end_tick()).max().unwrap_or(0).max(
+                control_events
+                    .iter()
+                    .map(|p| p.tick.saturating_add(1))
+                    .max()
+                    .unwrap_or(0),
+            );
+            // The active take is the last pass with content; stopping just
+            // after a wrap must not select the new empty pass.
             let pass_count = (max_cum_end.div_ceil(loop_len)).max(1) as usize;
             let active_pass = pass_count - 1;
             let note_total = notes.len();
@@ -696,6 +723,11 @@ impl DawApp {
                 self.project
                     .add_clip(track_id, "Recorded MIDI", region.start_tick, loop_len)
             else {
+                self.set_status(
+                    "Recording target can no longer accept clips — the take could not be placed",
+                    true,
+                    ui_time,
+                );
                 return false;
             };
             let mut takes = Vec::new();
@@ -906,6 +938,11 @@ impl DawApp {
             );
             return true;
         }
+        self.set_status(
+            "Recording target can no longer accept clips — the take could not be placed",
+            true,
+            ui_time,
+        );
         false
     }
 
@@ -1095,6 +1132,16 @@ impl DawApp {
         }
         apply_record_offset(&mut samples, self.recording.offset_ms, sample_rate);
         let frames = samples.len() / 2;
+        // Pass frames were stamped against the unadjusted buffer; shift
+        // them by the same latency trim/pad just applied to the samples.
+        let offset_frames = (f64::from(self.recording.offset_ms) * f64::from(sample_rate.max(1))
+            / 1000.0)
+            .round() as i64;
+        let pass_frames: Vec<usize> = pass_frames
+            .iter()
+            .map(|&frame| (frame as i64 - offset_frames).max(0) as usize)
+            .collect();
+        let pass_frames: &[usize] = &pass_frames;
         if frames < sample_rate as usize / 20 {
             self.set_status("Recording stopped (no audio captured)", false, ui_time);
             return false;
@@ -1468,27 +1515,9 @@ impl DawApp {
         }
         self.capture_audio_input();
 
-        // Audio loop passes: a backward playhead jump is a wrap; remember
-        // where the new pass starts in the continuous take buffer.
-        if self.is_recording()
-            && let Some(session) = &mut self.recording.session
-            && session.audio.is_some()
-            && let RecordPhase::Recording {
-                loop_len_ticks,
-                prev_playhead_tick,
-                audio_pass_frames,
-                ..
-            } = &mut session.phase
-        {
-            if *loop_len_ticks > 0 && playhead < *prev_playhead_tick {
-                let frames = session
-                    .audio
-                    .as_ref()
-                    .map_or(0, |take| take.samples.len() / 2);
-                audio_pass_frames.push(frames);
-            }
-            *prev_playhead_tick = playhead;
-        }
+        // Loop wraps are counted from per-frame playhead polling (MIDI and
+        // audio passes alike); this also stamps audio pass frames.
+        self.poll_loop_wraps();
 
         if self.is_recording() {
             for (ev, at_ns) in hw_events {
@@ -1737,6 +1766,25 @@ impl DawApp {
         self.mouse_held_note = None;
         let _ = self.piano_roll.cancel_active_drag();
         self.send_command(Command::AllNotesOff);
+    }
+}
+
+/// Recording target: the armed clip-accepting track, else the selected
+/// track when it can accept clips. Group/return/frozen selections are
+/// refused by name instead of silently capturing into a track that cannot
+/// hold the take.
+fn recording_target(project: &Project, selected: Option<u64>) -> Result<u64, &'static str> {
+    if let Some(track) = project.tracks.iter().find(|t| t.armed && t.accepts_clips()) {
+        return Ok(track.id);
+    }
+    let Some(id) = selected else {
+        return Err("Arm an instrument track to record");
+    };
+    match project.track(id) {
+        Some(track) if track.is_frozen() => Err("Unfreeze the track before recording"),
+        Some(track) if track.accepts_clips() => Ok(id),
+        Some(_) => Err("Group and return tracks can't record: select an instrument track"),
+        None => Err("Arm an instrument track to record"),
     }
 }
 
@@ -2061,6 +2109,7 @@ mod tests {
         app.transport.playhead_tick = 480;
         app.record_note_off(60, 0);
         app.transport.playhead_tick = 0;
+        app.poll_loop_wraps();
         app.record_note_on(62, 100, 0);
         app.transport.playhead_tick = 480;
         app.record_note_off(62, 0);
@@ -2474,5 +2523,211 @@ mod tests {
         assert!(app.commit_unsaved_take_to(&safe, false, 0.0));
         assert!(app.recording.unsaved_take.is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recording_target_rejects_group_and_return_tracks() {
+        let mut app = DawApp::new();
+        let group = app.project.add_group_track("Bus").unwrap();
+        let instrument = app.project.tracks[0].id;
+        for track in &mut app.project.tracks {
+            track.armed = false;
+        }
+        assert_eq!(
+            recording_target(&app.project, Some(group)),
+            Err("Group and return tracks can't record: select an instrument track")
+        );
+        assert_eq!(
+            recording_target(&app.project, Some(instrument)),
+            Ok(instrument)
+        );
+        app.project.track_mut(instrument).unwrap().armed = true;
+        assert_eq!(recording_target(&app.project, Some(group)), Ok(instrument));
+    }
+
+    #[test]
+    fn guard_save_without_path_keeps_take_dirty_and_undoable() {
+        let mut app = DawApp::new();
+        let name_before = app.project.name.clone();
+        let track_id = app.project.tracks[0].id;
+        app.recording.session = Some(midi_recording_session(track_id));
+        app.files.pending_action = Some(crate::project_files::ProjectAction::New);
+
+        app.apply_project_guard_choice("Save", 0.0);
+
+        assert!(app.recording.session.is_none(), "session resolved");
+        assert!(app.is_dirty, "committed take must mark the project dirty");
+        assert_eq!(app.history.undo_len(), 1, "take commit is one undo step");
+        assert_eq!(app.project.name, name_before, "project not replaced yet");
+        assert!(
+            matches!(
+                app.files.picker,
+                Some(crate::project_files::FilePicker::SaveProject { .. })
+            ),
+            "save picker opens for the unsaved project"
+        );
+        assert!(
+            app.project
+                .track(track_id)
+                .unwrap()
+                .clips
+                .iter()
+                .any(|c| c.notes.iter().any(|n| n.pitch == 60)),
+            "take clip is in the project awaiting save"
+        );
+    }
+
+    #[test]
+    fn loop_stop_after_wrap_selects_last_nonempty_pass() {
+        let mut app = DawApp::new();
+        let track_id = app.project.tracks[0].id;
+        let sig = app.project.transport.time_signature;
+        app.project.transport.loop_region = daw_core::LoopRegion::bars(0, 1, sig, true);
+        app.recording.session = Some(RecordSession {
+            track_id,
+            phase: RecordPhase::Recording {
+                start_tick: 0,
+                active_notes: HashMap::new(),
+                notes: Vec::new(),
+                control_events: Vec::new(),
+                loop_len_ticks: 3_840,
+                wrap_count: 0,
+                last_raw_tick: 0,
+                prev_playhead_tick: 0,
+                audio_pass_frames: Vec::new(),
+            },
+            audio: None,
+        });
+        app.transport.playhead_tick = 0;
+        app.record_note_on(60, 100, 0);
+        app.transport.playhead_tick = 480;
+        app.record_note_off(60, 0);
+        app.transport.playhead_tick = 3_000;
+        app.poll_loop_wraps();
+        app.transport.playhead_tick = 100;
+        app.poll_loop_wraps();
+
+        assert!(app.finish_recording(0.0, true));
+        let recorded = app
+            .project
+            .track(track_id)
+            .unwrap()
+            .clips
+            .iter()
+            .find(|clip| !clip.takes.is_empty())
+            .expect("recorded loop clip");
+        assert_eq!(recorded.takes.len(), 1, "no empty trailing take");
+        assert_eq!(recorded.active_take, 0, "last non-empty pass is active");
+        assert_eq!(recorded.notes.len(), 1);
+        assert_eq!(recorded.notes[0].pitch, 60);
+    }
+
+    #[test]
+    fn audio_loop_take_offsets_follow_record_latency() {
+        let dir = std::env::temp_dir().join(format!("overdaw-loop-offset-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = DawApp::new();
+        app.current_project_path = Some(dir.join("Song.overdaw.json"));
+        app.recording.offset_ms = 500.0;
+        let track_id = app.project.tracks[0].id;
+        let sig = app.project.transport.time_signature;
+        app.project.transport.loop_region = daw_core::LoopRegion::bars(0, 1, sig, true);
+        app.recording.session = Some(RecordSession {
+            track_id,
+            phase: RecordPhase::Recording {
+                start_tick: 0,
+                active_notes: HashMap::new(),
+                notes: Vec::new(),
+                control_events: Vec::new(),
+                loop_len_ticks: 3_840,
+                wrap_count: 1,
+                last_raw_tick: 0,
+                prev_playhead_tick: 0,
+                audio_pass_frames: vec![48_000],
+            },
+            audio: Some(AudioTake {
+                samples: vec![0.1; 96_000 * 2],
+                started: true,
+                sample_rate: 48_000,
+                dropped_at_start: 0,
+            }),
+        });
+
+        assert!(app.finish_recording(0.0, true));
+        let clip = &app.project.track(track_id).unwrap().audio_clips[0];
+        let offsets: Vec<f64> = clip.takes.iter().map(|take| take.offset_secs).collect();
+        assert_eq!(offsets.len(), 2);
+        assert!(
+            (offsets[1] - 0.5).abs() < 1e-9,
+            "500 ms trim shifts pass 2, got {offsets:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn escape_with_popup_open_leaves_recording_alone() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut app = DawApp::new();
+        let track_id = app.project.tracks[0].id;
+        app.recording.session = Some(midi_recording_session(track_id));
+        // One frame: open a popup (context-menu stand-in), then run the
+        // keyboard handler with Escape pressed.
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 480.0),
+                )),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                let resp = ui.button("menu");
+                egui::Popup::menu(&resp).open(true).show(|ui| {
+                    ui.label("menu");
+                });
+                assert!(ui.ctx().any_popup_open(), "popup registered open");
+                app.handle_keyboard_input(ui.ctx(), 0.0);
+            },
+        );
+        output.textures_delta.clear();
+        assert!(
+            app.recording.session.is_some(),
+            "first Escape only dismisses the menu"
+        );
+
+        // Previous-frame tracking: the real handler runs before menus draw,
+        // so a popup tracked from last frame also owns Escape.
+        app.popup_open_last_frame = true;
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 480.0),
+                )),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| app.handle_keyboard_input(ui.ctx(), 0.0),
+        );
+        output.textures_delta.clear();
+        assert!(
+            app.recording.session.is_some(),
+            "tracked popup state also owns Escape"
+        );
     }
 }

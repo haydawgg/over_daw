@@ -185,6 +185,10 @@ struct DawApp {
     /// Keyboard Shortcuts window (F1).
     project_title_draft: Option<String>,
     show_shortcuts: bool,
+    /// An egui popup/context menu was open at the end of last frame. The
+    /// keyboard handler runs before editors draw, so it cannot ask egui
+    /// directly; Escape ownership uses this tracked state.
+    popup_open_last_frame: bool,
     palette: command_palette::Palette,
     /// Settings as last written to disk; layout changes are saved when they differ.
     persisted_settings: app_settings::AppSettings,
@@ -317,6 +321,7 @@ impl DawApp {
             is_dirty: false,
             project_title_draft: None,
             show_shortcuts: false,
+            popup_open_last_frame: false,
             palette: Default::default(),
             tips_dismissed: settings.tips_dismissed,
             tip_index: 0,
@@ -2867,6 +2872,9 @@ impl eframe::App for DawApp {
         }
         self.handle_dropped_files(&ctx, ui_time);
         self.show_file_workflows(&ctx, frame, ui_time);
+        // Record popup/menu state for next frame's Escape ownership (the
+        // keyboard handler runs before editors draw this frame's menus).
+        self.popup_open_last_frame = ctx.any_popup_open();
     }
 }
 
