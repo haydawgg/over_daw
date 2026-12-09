@@ -69,6 +69,9 @@ impl DawApp {
             };
         }
 
+        // An open egui popup/context menu owns the first Escape: closing
+        // the menu must never also cancel a live recording take.
+        let popup_open = ctx.any_popup_open();
         ctx.input_mut(|input| {
             // Check Ctrl/Cmd chords FIRST so Z/Y/S shortcuts never trigger QWERTY piano or octave shifts.
             if input.consume_key(
@@ -96,7 +99,9 @@ impl DawApp {
                 // inline track/clip renames) receives it first. Next, an
                 // active count-in or take is cancelled without saving.
                 // Anything else just releases stuck notes.
-                let dialog_owns_escape = self.show_shortcuts
+                let dialog_owns_escape = popup_open
+                    || self.popup_open_last_frame
+                    || self.show_shortcuts
                     || self.project_title_draft.is_some()
                     || self.timeline.is_renaming()
                     || self.mixer.is_renaming();

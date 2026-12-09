@@ -529,6 +529,8 @@ impl DawApp {
             && (self.is_dirty
                 || self.gesture_in_progress
                 || self.files.export.is_running()
+                || self.files.pending_action.is_some()
+                || self.auto_session.is_some()
                 || self.recording.session.is_some()
                 || self.recording.unsaved_take.is_some())
         {
@@ -785,7 +787,14 @@ impl DawApp {
         match choice {
             "Save" => {
                 if self.recording.session.is_some() {
-                    self.finish_recording(ui_time, true);
+                    let before = self.project.clone();
+                    if self.finish_recording(ui_time, true) {
+                        // The committed take is a project edit like any
+                        // other: one undo step + dirty tracking, so a
+                        // cancelled/failed save cannot lose it silently.
+                        self.history.record_snapshot(&before);
+                        self.update_dirty_state();
+                    }
                     if self.recording.unsaved_take.is_some() {
                         // The take could not land and is parked in the
                         // banner; replacing the project now would drop it.
