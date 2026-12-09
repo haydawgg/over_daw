@@ -26,6 +26,14 @@ pub const MAX_TRACK_EFFECTS: usize = 8;
 pub const MAX_RETURNS: usize = 8;
 /// Most plug-in parameter automation lanes per track.
 pub const MAX_PARAM_LANES: usize = 16;
+/// Maximum loop repetitions expanded for any single clip.
+pub const MAX_LOOP_ITERATIONS_PER_CLIP: u64 = 4_096;
+/// Maximum compiled note events (on/off pairs count as two) per project.
+pub const MAX_COMPILED_NOTE_EVENTS: usize = 250_000;
+/// Maximum compiled control events per project.
+pub const MAX_COMPILED_CONTROL_EVENTS: usize = 250_000;
+/// Maximum scheduled audio-clip entries per project schedule.
+pub const MAX_SCHEDULED_AUDIO_CLIPS: usize = 65_536;
 /// Pseudo track id for the master bus plug-in rack (never a real track).
 pub const MASTER_BUS_ID: u64 = u64::MAX;
 
@@ -2113,10 +2121,100 @@ impl Project {
         serde_json::to_string_pretty(self)
     }
 
+    /// Estimates expanded loop note/control/audio-schedule sizes without
+    /// allocating them. Rejects projects whose tiling would hang or exhaust
+    /// memory when the sequence or audio schedule is prepared.
+    pub fn validate_loop_budgets(&self) -> Result<(), String> {
+        let mut note_events: u128 = 0;
+        let mut control_events: u128 = 0;
+        let mut audio_entries: u128 = 0;
+        let max_iterations = u128::from(MAX_LOOP_ITERATIONS_PER_CLIP);
+
+        for track in &self.tracks {
+            if !track.is_frozen() {
+                for clip in &track.clips {
+                    if clip.length_ticks == 0 || clip.muted {
+                        continue;
+                    }
+                    let cycle = if clip.looped {
+                        clip.loop_cycle_ticks()
+                    } else {
+                        clip.length_ticks.max(1)
+                    };
+                    let iterations: u128 = if clip.looped {
+                        u128::from(clip.length_ticks.div_ceil(cycle).max(1))
+                    } else {
+                        1
+                    };
+                    if iterations > max_iterations {
+                        return Err(format!(
+                            "looped MIDI clip on track {} expands to {iterations} repetitions (max {MAX_LOOP_ITERATIONS_PER_CLIP})",
+                            track.id
+                        ));
+                    }
+                    let notes_in_cycle = clip
+                        .notes
+                        .iter()
+                        .filter(|note| note.start_tick < cycle)
+                        .count() as u128;
+                    note_events = note_events.saturating_add(
+                        notes_in_cycle.saturating_mul(iterations).saturating_mul(2),
+                    );
+                    if note_events > MAX_COMPILED_NOTE_EVENTS as u128 {
+                        return Err(format!(
+                            "project expands to more than {MAX_COMPILED_NOTE_EVENTS} compiled note events"
+                        ));
+                    }
+                    let controls_in_cycle = clip
+                        .control_events
+                        .iter()
+                        .filter(|point| point.tick < cycle && point.kind.is_persistable())
+                        .count() as u128;
+                    control_events =
+                        control_events.saturating_add(controls_in_cycle.saturating_mul(iterations));
+                    if control_events > MAX_COMPILED_CONTROL_EVENTS as u128 {
+                        return Err(format!(
+                            "project expands to more than {MAX_COMPILED_CONTROL_EVENTS} compiled control events"
+                        ));
+                    }
+                }
+            }
+
+            for clip in track.playback_audio_clips() {
+                if clip.length_ticks == 0 || clip.muted {
+                    continue;
+                }
+                let cycle = clip.loop_cycle_ticks();
+                let iterations: u128 = if clip.looped {
+                    u128::from(clip.length_ticks.div_ceil(cycle).max(1))
+                } else {
+                    1
+                };
+                if iterations > max_iterations {
+                    return Err(format!(
+                        "looped audio clip on track {} expands to {iterations} repetitions (max {MAX_LOOP_ITERATIONS_PER_CLIP})",
+                        track.id
+                    ));
+                }
+                audio_entries = audio_entries.saturating_add(iterations);
+                if audio_entries > MAX_SCHEDULED_AUDIO_CLIPS as u128 {
+                    return Err(format!(
+                        "project expands to more than {MAX_SCHEDULED_AUDIO_CLIPS} scheduled audio clips"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Parses a project from JSON and sanitizes all fields, IDs, and playback state.
     pub fn from_json(json: &str) -> Result<Self, serde_json::Error> {
         let parsed: Self = serde_json::from_str(json)?;
-        Ok(parsed.sanitized())
+        let sanitized = parsed.sanitized();
+        sanitized
+            .validate_loop_budgets()
+            .map_err(<serde_json::Error as serde::de::Error>::custom)?;
+        Ok(sanitized)
     }
 
     /// Writes pretty-printed JSON to `path`.
@@ -2434,8 +2532,81 @@ impl Project {
         span_end: u64,
         delta_ticks: i64,
     ) {
-        let moved = self.take_automation_in_span(from_track, span_start, span_end, delta_ticks);
+        let mut new_lanes = std::collections::HashMap::new();
+        let allowed = self.transferable_param_keys(
+            from_track,
+            to_track,
+            span_start,
+            span_end,
+            &mut new_lanes,
+        );
+        let moved = self.take_automation_in_span_filtered(
+            from_track,
+            span_start,
+            span_end,
+            delta_ticks,
+            (from_track != to_track).then_some(&allowed),
+        );
         self.insert_automation_points(to_track, moved);
+    }
+
+    /// Parameter-lane keys that may move `from_track -> to_track` for points
+    /// inside the span: the destination slot must host the same plug-in, and
+    /// creating a new destination lane must stay within `MAX_PARAM_LANES`
+    /// after accounting for lanes already allocated earlier in the batch.
+    fn transferable_param_keys(
+        &self,
+        from_track: u64,
+        to_track: u64,
+        span_start: u64,
+        span_end: u64,
+        new_lanes: &mut std::collections::HashMap<u64, HashSet<(u8, u32)>>,
+    ) -> HashSet<(u8, u32)> {
+        let mut allowed = HashSet::new();
+        let Some(src) = self.track(from_track) else {
+            return allowed;
+        };
+        if from_track == to_track {
+            for param in &src.param_automation {
+                allowed.insert((param.slot, param.param_id));
+            }
+            return allowed;
+        }
+        let Some(dst) = self.track(to_track) else {
+            return allowed;
+        };
+        let dst_keys: HashSet<(u8, u32)> = dst
+            .param_automation
+            .iter()
+            .map(|param| (param.slot, param.param_id))
+            .collect();
+        let projected = new_lanes.entry(to_track).or_default();
+        for param in &src.param_automation {
+            if !param
+                .lane
+                .points
+                .iter()
+                .any(|point| (span_start..span_end).contains(&point.tick))
+            {
+                continue;
+            }
+            let key = (param.slot, param.param_id);
+            let src_plugin = src.plugin_id_at_slot(param.slot);
+            let dst_plugin = dst.plugin_id_at_slot(param.slot);
+            if src_plugin.is_none() || src_plugin != dst_plugin {
+                continue;
+            }
+            if dst_keys.contains(&key) {
+                allowed.insert(key);
+                continue;
+            }
+            if dst.param_automation.len() + projected.len() >= MAX_PARAM_LANES {
+                continue;
+            }
+            projected.insert(key);
+            allowed.insert(key);
+        }
+        allowed
     }
 
     /// Moves automation for several clip moves at once
@@ -2443,14 +2614,28 @@ impl Project {
     /// every source span is extracted first, then all destination points
     /// are inserted in a second pass. Per-clip `carry_automation_on_move`
     /// calls would shift Clip A's already-moved points a second time when
-    /// Clip B's span overlaps them.
+    /// Clip B's span overlaps them. Parameter points the destination cannot
+    /// accept are left on the source track rather than drained and dropped.
     pub fn carry_automation_batch(&mut self, moves: &[(u64, u64, u64, u64, i64)]) {
+        let mut new_lanes: std::collections::HashMap<u64, HashSet<(u8, u32)>> =
+            std::collections::HashMap::new();
         let mut staged: Vec<(u64, Vec<AutomationTransfer>)> = Vec::new();
         for &(from_track, to_track, span_start, span_end, delta_ticks) in moves {
-            staged.push((
+            let allowed = self.transferable_param_keys(
+                from_track,
                 to_track,
-                self.take_automation_in_span(from_track, span_start, span_end, delta_ticks),
-            ));
+                span_start,
+                span_end,
+                &mut new_lanes,
+            );
+            let points = self.take_automation_in_span_filtered(
+                from_track,
+                span_start,
+                span_end,
+                delta_ticks,
+                (from_track != to_track).then_some(&allowed),
+            );
+            staged.push((to_track, points));
         }
         for (to_track, points) in staged {
             self.insert_automation_points(to_track, points);
@@ -2520,6 +2705,17 @@ impl Project {
         span_end: u64,
         delta_ticks: i64,
     ) -> Vec<AutomationTransfer> {
+        self.take_automation_in_span_filtered(from_track, span_start, span_end, delta_ticks, None)
+    }
+
+    fn take_automation_in_span_filtered(
+        &mut self,
+        from_track: u64,
+        span_start: u64,
+        span_end: u64,
+        delta_ticks: i64,
+        allowed_params: Option<&HashSet<(u8, u32)>>,
+    ) -> Vec<AutomationTransfer> {
         let mut moved = Vec::new();
         let Some(track) = self.track_mut(from_track) else {
             return moved;
@@ -2576,6 +2772,11 @@ impl Project {
             &mut moved,
         );
         for param in &mut track.param_automation {
+            if let Some(allowed) = allowed_params
+                && !allowed.contains(&(param.slot, param.param_id))
+            {
+                continue;
+            }
             let key = AutoLaneKey::Param {
                 slot: param.slot,
                 param_id: param.param_id,
@@ -4573,13 +4774,18 @@ impl Project {
                     clip.length_ticks.max(1)
                 };
                 let iterations = if clip.looped {
-                    clip.length_ticks.div_ceil(cycle).max(1)
+                    clip.length_ticks
+                        .div_ceil(cycle)
+                        .clamp(1, MAX_LOOP_ITERATIONS_PER_CLIP)
                 } else {
                     1
                 };
                 for point in &clip.control_events {
                     if point.tick < cycle && point.kind.is_persistable() {
                         for iter in 0..iterations {
+                            if control_events.len() >= MAX_COMPILED_CONTROL_EVENTS {
+                                break;
+                            }
                             let local = iter.saturating_mul(cycle).saturating_add(point.tick);
                             if local >= clip.length_ticks {
                                 break;
@@ -4601,6 +4807,9 @@ impl Project {
                     let pitch = note.pitch.min(127);
 
                     for iter in 0..iterations {
+                        if events.len() + 2 > MAX_COMPILED_NOTE_EVENTS {
+                            break;
+                        }
                         let iter_offset = iter.saturating_mul(cycle);
                         let start = clip
                             .start_tick
@@ -7085,6 +7294,159 @@ mod tests {
         assert!(
             project.track(other).unwrap().param_automation.is_empty(),
             "different plug-in at the slot must not inherit the lane"
+        );
+    }
+
+    #[test]
+    fn automation_batch_to_incompatible_plugin_keeps_source_param_points() {
+        fn cfg_with_plugin(id: &str) -> ClapPluginConfig {
+            ClapPluginConfig {
+                plugin_id: id.to_owned(),
+                ..Default::default()
+            }
+        }
+        fn param_lane() -> ParamLane {
+            let mut lane = ParamLane {
+                slot: 1,
+                param_id: 5,
+                name: "Makeup".to_owned(),
+                min: 0.0,
+                max: 24.0,
+                stepped: false,
+                lane: AutomationLane {
+                    enabled: true,
+                    points: Vec::new(),
+                },
+            };
+            lane.lane.insert_point(0, 0.5);
+            lane
+        }
+        let mut project = Project::demo_4bar();
+        let src = project.tracks[0].id;
+        let other = project.add_track("Other").unwrap();
+        project.track_mut(src).unwrap().clap_effects = vec![cfg_with_plugin("com.example.a")];
+        project.track_mut(other).unwrap().clap_effects = vec![cfg_with_plugin("com.example.b")];
+        project
+            .track_mut(src)
+            .unwrap()
+            .param_automation
+            .push(param_lane());
+        {
+            let lane = &mut project.track_mut(src).unwrap().volume_automation;
+            lane.enabled = true;
+            lane.insert_point(0, 0.7);
+        }
+
+        project.carry_automation_batch(&[(src, other, 0, 960, 960)]);
+
+        let src_track = project.track(src).unwrap();
+        assert_eq!(
+            src_track.param_automation[0].lane.points[0].tick, 0,
+            "non-transferable param points stay on the source"
+        );
+        assert!(
+            src_track.volume_automation.points.is_empty(),
+            "volume still transfers"
+        );
+        let dest = project.track(other).unwrap();
+        assert!(dest.param_automation.is_empty());
+        assert_eq!(dest.volume_automation.points[0].tick, 960);
+    }
+
+    #[test]
+    fn automation_batch_at_lane_capacity_keeps_source_param_points() {
+        fn cfg_with_plugin(id: &str) -> ClapPluginConfig {
+            ClapPluginConfig {
+                plugin_id: id.to_owned(),
+                ..Default::default()
+            }
+        }
+        let mut project = Project::demo_4bar();
+        let src = project.tracks[0].id;
+        let dest_id = project.add_track("Full").unwrap();
+        project.track_mut(src).unwrap().clap_effects = vec![cfg_with_plugin("com.example.a")];
+        project.track_mut(dest_id).unwrap().clap_effects = vec![cfg_with_plugin("com.example.a")];
+        for i in 0..MAX_PARAM_LANES {
+            project
+                .track_mut(dest_id)
+                .unwrap()
+                .param_automation
+                .push(ParamLane {
+                    slot: 1,
+                    param_id: 100 + i as u32,
+                    name: format!("P{i}"),
+                    min: 0.0,
+                    max: 1.0,
+                    stepped: false,
+                    lane: AutomationLane::default(),
+                });
+        }
+        let mut lane = ParamLane {
+            slot: 1,
+            param_id: 5,
+            name: "Makeup".to_owned(),
+            min: 0.0,
+            max: 24.0,
+            stepped: false,
+            lane: AutomationLane {
+                enabled: true,
+                points: Vec::new(),
+            },
+        };
+        lane.lane.insert_point(0, 0.5);
+        project.track_mut(src).unwrap().param_automation.push(lane);
+        {
+            let volume = &mut project.track_mut(src).unwrap().volume_automation;
+            volume.enabled = true;
+            volume.insert_point(0, 0.7);
+        }
+
+        project.carry_automation_batch(&[(src, dest_id, 0, 960, 960)]);
+
+        let src_track = project.track(src).unwrap();
+        assert_eq!(
+            src_track.param_automation[0].lane.points[0].tick, 0,
+            "lane-capacity-blocked param points stay on the source"
+        );
+        let dest = project.track(dest_id).unwrap();
+        assert_eq!(dest.param_automation.len(), MAX_PARAM_LANES);
+        assert_eq!(dest.volume_automation.points[0].tick, 960);
+    }
+
+    #[test]
+    fn extreme_loop_project_is_rejected_and_valid_loop_compiles() {
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let extreme = project.add_clip(track, "Extreme", 0, u64::MAX).unwrap();
+        project.add_note(track, extreme, 60, 100, 0, 1).unwrap();
+        {
+            let clip = project.clip_mut(track, extreme).unwrap();
+            clip.looped = true;
+            clip.loop_length_ticks = Some(1);
+        }
+        assert!(project.validate_loop_budgets().is_err());
+        let json = project.to_json_pretty().unwrap();
+        assert!(
+            Project::from_json(&json).is_err(),
+            "extreme loop expansion must be rejected on load"
+        );
+
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let valid = project.add_clip(track, "Valid", 0, 3_840).unwrap();
+        project.add_note(track, valid, 60, 100, 0, 480).unwrap();
+        {
+            let clip = project.clip_mut(track, valid).unwrap();
+            clip.looped = true;
+            clip.loop_length_ticks = Some(960);
+        }
+        assert!(project.validate_loop_budgets().is_ok());
+        assert!(
+            project
+                .compile_sequence()
+                .events
+                .iter()
+                .any(|event| event.track_id == track && event.pitch == 60)
         );
     }
 

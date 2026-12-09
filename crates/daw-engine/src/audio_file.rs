@@ -501,12 +501,18 @@ impl AudioBufferCache {
                         // only apply on the first/last iteration.
                         let cycle = clip.loop_cycle_ticks();
                         let iterations = if clip.looped {
-                            clip.length_ticks.div_ceil(cycle).max(1)
+                            clip.length_ticks
+                                .div_ceil(cycle)
+                                .clamp(1, daw_core::MAX_LOOP_ITERATIONS_PER_CLIP)
                         } else {
                             1
                         };
                         for iter in 0..iterations {
-                            let start_tick = clip.start_tick.saturating_add(iter * cycle);
+                            if clips.len() >= daw_core::MAX_SCHEDULED_AUDIO_CLIPS {
+                                break;
+                            }
+                            let start_tick =
+                                clip.start_tick.saturating_add(iter.saturating_mul(cycle));
                             let end_tick = start_tick.saturating_add(cycle).min(clip.end_tick());
                             if end_tick <= start_tick {
                                 break;
