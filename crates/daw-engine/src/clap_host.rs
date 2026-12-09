@@ -11,7 +11,8 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use clack_extensions::audio_ports::{
-    AudioPortInfoBuffer, AudioPortRescanFlags, HostAudioPorts, HostAudioPortsImpl, PluginAudioPorts,
+    AudioPortFlags, AudioPortInfoBuffer, AudioPortRescanFlags, HostAudioPorts, HostAudioPortsImpl,
+    PluginAudioPorts,
 };
 use clack_extensions::gui::{
     GuiApiType, GuiConfiguration, GuiSize, HostGui, HostGuiImpl, PluginGui,
@@ -27,7 +28,7 @@ use clack_extensions::params::{
     ParamInfoFlags, ParamRescanFlags, PluginParams,
 };
 use clack_extensions::state::{HostState, HostStateImpl, PluginState};
-use clack_extensions::tail::{HostTail, HostTailImpl, PluginTail};
+use clack_extensions::tail::{HostTail, HostTailImpl, PluginTail, TailLength};
 use clack_host::events::event_types::{
     MidiEvent, NoteChokeEvent, NoteOffEvent, NoteOnEvent, ParamModEvent, ParamValueEvent,
     TransportEvent, TransportFlags,
@@ -746,6 +747,12 @@ impl HostHandlers for OverDawClapHost {
     }
 }
 
+/// CLAP's infinite-tail sentinel (`clap/ext/tail.h`): any reported tail
+/// `>= i32::MAX` means the plug-in rings forever. Tail queries in this module
+/// are normalized so they never exceed this value; callers must cap it to a
+/// finite render length instead of rendering that many frames.
+pub const CLAP_INFINITE_TAIL: u32 = i32::MAX as u32;
+
 /// Main-thread owner of an instantiated CLAP plugin and its metadata/state handles.
 pub struct LoadedClapPlugin {
     instance_id: u64,
@@ -758,6 +765,8 @@ pub struct LoadedClapPlugin {
     has_sidechain: bool,
     /// Whether the plug-in's own floating editor window currently exists.
     gui_open: bool,
+    /// CLAP `tail` reported at the last activation (see [`Self::tail_frames`]).
+    tail_frames: u32,
 }
 
 impl Drop for LoadedClapPlugin {
@@ -905,6 +914,7 @@ impl LoadedClapPlugin {
             instance,
             has_sidechain: node.has_sidechain(),
             gui_open: false,
+            tail_frames: node.tail_frames(),
         };
         Ok((loaded, Box::new(node)))
     }
@@ -921,13 +931,28 @@ impl LoadedClapPlugin {
         self.has_sidechain
     }
 
-    /// Saves the plugin's opaque state via the CLAP `state` extension if supported.
+    /// Tail length in frames reported through the plug-in's CLAP `tail`
+    /// extension, `0` when the plug-in does not implement it.
+    ///
+    /// `clack-host` only exposes `tail.get` through the audio-processor
+    /// handle, so the value is queried on this (main/export) thread right
+    /// after activation, before the node ever reaches the audio thread, and
+    /// reflects the state loaded at that point. Infinite tails are normalized
+    /// to [`CLAP_INFINITE_TAIL`]; finite values are always below it.
+    #[must_use]
+    pub fn tail_frames(&mut self) -> u32 {
+        self.tail_frames
+    }
+
+    /// Saves the plugin's opaque state via the CLAP `state` extension if supported;
+    /// otherwise a snapshot of its parameter values (see [`PARAM_SNAPSHOT_MAGIC`]), empty
+    /// when it has neither extension.
     pub fn save_state(&mut self) -> Result<Vec<u8>, ClapHostError> {
         let Some(state_ext) = self
             .instance
             .access_shared_handler(|h| h.state.get().copied().flatten())
         else {
-            return Ok(Vec::new());
+            return Ok(snapshot_param_values(&mut self.instance));
         };
         let mut buf = Vec::new();
         let handle = self.instance.plugin_handle();
@@ -938,6 +963,10 @@ impl LoadedClapPlugin {
     }
 
     /// Restores the plugin's opaque state via the CLAP `state` extension if supported.
+    ///
+    /// A parameter snapshot from a plug-in without `state` can only be replayed while the
+    /// instance is inactive; on an active instance this fails, so the caller reloads the
+    /// plug-in with the blob as its initial state.
     pub fn load_state(&mut self, blob: &[u8]) -> Result<(), ClapHostError> {
         try_load_instance_state(&mut self.instance, blob)
     }
@@ -990,6 +1019,7 @@ impl LoadedClapPlugin {
             max_frames,
         )?;
         self.instance_id = node.instance_id();
+        self.tail_frames = node.tail_frames();
         Ok(Box::new(node))
     }
 
@@ -1203,19 +1233,127 @@ impl LoadedClapPlugin {
     }
 }
 
+/// Queries the optional CLAP `tail` extension of a freshly activated (not yet
+/// started) plug-in. Runs on the thread that owns `instance`, never on the
+/// audio thread. Returns `0` without the extension and [`CLAP_INFINITE_TAIL`]
+/// for infinite tails.
+fn query_tail_frames(
+    instance: &mut PluginInstance<OverDawClapHost>,
+    stopped: &mut StoppedPluginAudioProcessor<OverDawClapHost>,
+) -> u32 {
+    let Some(tail_ext) = instance.access_shared_handler(|h| h.tail.get().copied().flatten()) else {
+        return 0;
+    };
+    let tail = tail_ext.get(&stopped.plugin_handle());
+    // `to_raw` maps `Infinite` to `i32::MAX`; finite values are already below it.
+    TailLength::to_raw(&tail).min(CLAP_INFINITE_TAIL)
+}
+
 fn try_load_instance_state(
     instance: &mut PluginInstance<OverDawClapHost>,
     blob: &[u8],
 ) -> Result<(), ClapHostError> {
     let Some(state_ext) = instance.access_shared_handler(|h| h.state.get().copied().flatten())
     else {
-        return Ok(());
+        return replay_param_values(instance, blob);
     };
     let mut reader = Cursor::new(blob);
     let handle = instance.plugin_handle();
     state_ext
         .load(&handle, &mut reader)
         .map_err(|err| ClapHostError::State(err.to_string()))
+}
+
+/// Header of the parameter-value snapshot saved for plug-ins without the CLAP `state`
+/// extension: `ODPV`, then a little-endian `u32` count and `count` pairs of `u32` id and
+/// `f64` value.
+pub const PARAM_SNAPSHOT_MAGIC: &[u8; 4] = b"ODPV";
+
+/// Captures every writable parameter so a plug-in without `state` still keeps its
+/// settings across save, undo and reload. Empty without the `params` extension.
+fn snapshot_param_values(instance: &mut PluginInstance<OverDawClapHost>) -> Vec<u8> {
+    let Some(params_ext) = instance.access_shared_handler(|h| h.params.get().copied().flatten())
+    else {
+        return Vec::new();
+    };
+    let handle = instance.plugin_handle();
+    let count = params_ext.count(&handle).min(MAX_PARAM_COUNT);
+    let mut info_buf = ParamInfoBuffer::new();
+    let mut values = Vec::new();
+    for idx in 0..count {
+        let Some(info) = params_ext.get_info(&handle, idx, &mut info_buf) else {
+            continue;
+        };
+        if info.flags.contains(ParamInfoFlags::IS_READONLY) {
+            continue;
+        }
+        if let Some(value) = params_ext.get_value(&handle, info.id)
+            && value.is_finite()
+        {
+            values.push((info.id.get(), value));
+        }
+    }
+    if values.is_empty() {
+        return Vec::new();
+    }
+    let mut blob = Vec::with_capacity(8 + values.len() * 12);
+    blob.extend_from_slice(PARAM_SNAPSHOT_MAGIC);
+    blob.extend_from_slice(&(values.len() as u32).to_le_bytes());
+    for (id, value) in values {
+        blob.extend_from_slice(&id.to_le_bytes());
+        blob.extend_from_slice(&value.to_le_bytes());
+    }
+    blob
+}
+
+/// Parses a [`PARAM_SNAPSHOT_MAGIC`] blob; `None` when it is not one or is truncated.
+fn parse_param_snapshot(blob: &[u8]) -> Option<Vec<(u32, f64)>> {
+    let rest = blob.strip_prefix(PARAM_SNAPSHOT_MAGIC.as_slice())?;
+    let (count, mut rest) = rest.split_first_chunk::<4>()?;
+    let count = u32::from_le_bytes(*count);
+    if count > MAX_PARAM_COUNT || rest.len() != count as usize * 12 {
+        return None;
+    }
+    let mut values = Vec::with_capacity(count as usize);
+    while let Some((id, tail)) = rest.split_first_chunk::<4>() {
+        let (value, tail) = tail.split_first_chunk::<8>()?;
+        values.push((u32::from_le_bytes(*id), f64::from_le_bytes(*value)));
+        rest = tail;
+    }
+    Some(values)
+}
+
+/// Replays a parameter snapshot on a plug-in without the `state` extension. Blobs that
+/// are not snapshots are ignored, as before, for plug-ins that have no way to load them.
+fn replay_param_values(
+    instance: &mut PluginInstance<OverDawClapHost>,
+    blob: &[u8],
+) -> Result<(), ClapHostError> {
+    let Some(values) = parse_param_snapshot(blob) else {
+        return Ok(());
+    };
+    let Some(params_ext) = instance.access_shared_handler(|h| h.params.get().copied().flatten())
+    else {
+        return Ok(());
+    };
+    let mut events = EventBuffer::with_capacity(values.len());
+    for (id, value) in values {
+        if value.is_finite() {
+            events.push(&ParamValueEvent::new(
+                0,
+                ClapId::new(id),
+                Pckn::match_all(),
+                value,
+            ));
+        }
+    }
+    let Some(mut handle) = instance.inactive_plugin_handle() else {
+        return Err(ClapHostError::State(
+            "parameter snapshot needs an inactive plug-in".into(),
+        ));
+    };
+    params_ext.flush(&mut handle, &events.as_input(), &mut OutputEvents::void());
+    Ok(())
 }
 
 /// Upper bound on parameters collected from a plug-in descriptor: a buggy
@@ -1273,6 +1411,9 @@ pub struct ClapAudioNode {
     role: ClapPluginRole,
     bypassed: bool,
     latency_samples: usize,
+    /// CLAP `tail` queried right after activation (normalized, see
+    /// [`CLAP_INFINITE_TAIL`]).
+    tail_frames: u32,
     /// Parameter ranges (id, min, max, default, stepped) captured at
     /// activation, sorted by id for binary-search clamping on the audio
     /// thread. Plugins that rescan parameters dynamically can make this
@@ -1292,6 +1433,8 @@ pub struct ClapAudioNode {
     output_ports: AudioPorts,
     in_bufs: Vec<Vec<Vec<f32>>>,
     out_bufs: Vec<Vec<Vec<f32>>>,
+    in_map: PortMap,
+    out_map: PortMap,
     input_events: EventBuffer,
     steady_time: u64,
     held_seq_notes: [Option<(u64, u8)>; 64],
@@ -1320,8 +1463,15 @@ impl ClapAudioNode {
         max_frames: usize,
     ) -> Result<Self, ClapHostError> {
         let max_frames = max_frames.max(1);
-        let (inputs, outputs, clap_notes, midi_notes) =
+        let (input_layout, output_layout, clap_notes, midi_notes) =
             inspect_plugin_capabilities(instance, role)?;
+        let in_map = PortMap::of(&input_layout, true);
+        let out_map = PortMap::of(&output_layout, false);
+        let inputs: Vec<usize> = input_layout.iter().map(|&(channels, _)| channels).collect();
+        let outputs: Vec<usize> = output_layout
+            .iter()
+            .map(|&(channels, _)| channels)
+            .collect();
 
         let config = PluginAudioConfiguration {
             sample_rate: f64::from(sample_rate.max(1)),
@@ -1329,7 +1479,7 @@ impl ClapAudioNode {
             max_frames_count: max_frames as u32,
         };
 
-        let stopped = instance
+        let mut stopped = instance
             .activate(|_, _| OverDawAudioProcessorHandler::default(), config)
             .map_err(|err| ClapHostError::ActivationFailed(err.to_string()))?;
         let latency_ext =
@@ -1347,6 +1497,7 @@ impl ClapAudioNode {
                 .store(false, Ordering::Release);
         });
         let param_specs = collect_param_specs(instance);
+        let tail_frames = query_tail_frames(instance, &mut stopped);
 
         let processor = PluginAudioProcessor::Stopped(stopped);
 
@@ -1372,6 +1523,7 @@ impl ClapAudioNode {
             role,
             bypassed: false,
             latency_samples: latency_samples as usize,
+            tail_frames,
             param_specs,
             params,
             param_pending: false,
@@ -1384,6 +1536,8 @@ impl ClapAudioNode {
             output_ports,
             in_bufs,
             out_bufs,
+            in_map,
+            out_map,
             input_events: EventBuffer::with_capacity(CLAP_EVENT_CAPACITY),
             steady_time: 0,
             held_seq_notes: [None; 64],
@@ -1413,6 +1567,13 @@ impl ClapAudioNode {
     #[must_use]
     pub const fn is_bypassed(&self) -> bool {
         self.bypassed
+    }
+
+    /// Tail length reported by the plug-in's CLAP `tail` extension at
+    /// activation, normalized to at most [`CLAP_INFINITE_TAIL`].
+    #[must_use]
+    pub const fn tail_frames(&self) -> u32 {
+        self.tail_frames
     }
 
     fn latency(&self) -> usize {
@@ -1711,7 +1872,7 @@ impl ClapAudioNode {
     /// Whether the plugin declared a second (sidechain) input port.
     #[must_use]
     pub fn has_sidechain(&self) -> bool {
-        self.in_bufs.len() > 1
+        self.in_map.sidechain.is_some()
     }
 
     /// Like [`Self::process_block`], additionally feeding `sidechain` into
@@ -1752,22 +1913,24 @@ impl ClapAudioNode {
             return;
         }
 
-        if let Some(main) = self.in_bufs.first_mut() {
-            for (buffer, input) in main.iter_mut().zip([in_l, in_r]) {
-                let n = frames.min(input.len());
-                buffer[..n].copy_from_slice(&input[..n]);
-                buffer[n..frames].fill(0.0);
+        // Ports outside the map (aux inputs) hear silence, never stale audio.
+        for channel in self.in_bufs.iter_mut().flatten() {
+            channel[..frames].fill(0.0);
+        }
+        let in_map = self.in_map;
+        if let Some(main) = in_map.main {
+            if let Some(right) = in_map.right {
+                // Stereo split across two mono ports.
+                feed_port(&mut self.in_bufs[main], in_l, in_l, frames);
+                feed_port(&mut self.in_bufs[right], in_r, in_r, frames);
+            } else {
+                feed_port(&mut self.in_bufs[main], in_l, in_r, frames);
             }
         }
-        if let Some(second) = self.in_bufs.get_mut(1) {
-            // Sidechain port: feed the routed source, or silence (never stale).
-            let empty: &[f32] = &[];
-            let (sc_l, sc_r) = sidechain.map_or((empty, empty), |(l, r)| (l, r));
-            for (buffer, input) in second.iter_mut().zip([sc_l, sc_r]) {
-                let n = frames.min(input.len());
-                buffer[..n].copy_from_slice(&input[..n]);
-                buffer[n..frames].fill(0.0);
-            }
+        if let Some(port) = in_map.sidechain
+            && let Some((sc_l, sc_r)) = sidechain
+        {
+            feed_port(&mut self.in_bufs[port], sc_l, sc_r, frames);
         }
         for channel in self.out_bufs.iter_mut().flatten() {
             channel[..frames].fill(0.0);
@@ -1783,11 +1946,13 @@ impl ClapAudioNode {
             // routed, variable when one is — plug-ins detect connection from
             // the constant mask, not from signal level.
             let sidechain_connected = sidechain.is_some();
+            let sidechain_port = in_map.sidechain;
             let input_audio =
                 self.input_ports
                     .with_input_buffers(self.in_bufs.iter_mut().enumerate().map(
                         |(port_index, port)| {
-                            let constant_port = port_index == 1 && !sidechain_connected;
+                            let constant_port =
+                                Some(port_index) == sidechain_port && !sidechain_connected;
                             AudioPortBuffer {
                                 latency: 0,
                                 channels: AudioPortBufferType::f32_input_only(port.iter_mut().map(
@@ -1837,8 +2002,15 @@ impl ClapAudioNode {
         self.input_events.clear();
         self.steady_time = self.steady_time.saturating_add(frames as u64);
 
-        if status_ok && let Some(main) = self.out_bufs.first() {
-            if main.len() == 1 {
+        if status_ok && let Some(main_port) = self.out_map.main {
+            let main = &self.out_bufs[main_port];
+            if let Some(right_port) = self.out_map.right {
+                let right = &self.out_bufs[right_port];
+                for i in 0..frames {
+                    out_l[i] = sanitize_sample(main[0][i]);
+                    out_r[i] = sanitize_sample(right[0][i]);
+                }
+            } else if main.len() == 1 {
                 for i in 0..frames {
                     let s = sanitize_sample(main[0][i]);
                     out_l[i] = s;
@@ -1880,10 +2052,67 @@ impl ClapAudioNode {
 }
 
 #[allow(clippy::type_complexity)]
+/// `(channel_count, is_main)` per audio port, in the plug-in's port order.
+type PortLayout = Vec<(usize, bool)>;
+
+/// Which of a plug-in's audio ports carry the track's stereo signal, decided once at
+/// activation from the port flags.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PortMap {
+    /// Port carrying the main signal (left only when `right` is set).
+    main: Option<usize>,
+    /// Mono port carrying the right channel when stereo is split across two ports.
+    right: Option<usize>,
+    /// Input only: the port fed from the routed sidechain source.
+    sidechain: Option<usize>,
+}
+
+impl PortMap {
+    /// The port flagged `IS_MAIN` is the main one (port 0 when none is). Two leading mono
+    /// ports with no main flag are read as a stereo pair split across ports; with a flag,
+    /// the first other input port is the sidechain.
+    fn of(layout: &[(usize, bool)], input: bool) -> Self {
+        if layout.is_empty() {
+            return Self::default();
+        }
+        let flagged = layout.iter().position(|&(_, is_main)| is_main);
+        let split = flagged.is_none() && matches!(layout, [(1, _), (1, _), ..]);
+        let main = flagged.unwrap_or(0);
+        let right = split.then_some(1);
+        let sidechain = input
+            .then(|| (0..layout.len()).find(|&port| port != main && Some(port) != right))
+            .flatten();
+        Self {
+            main: Some(main),
+            right,
+            sidechain,
+        }
+    }
+}
+
+/// Copies a stereo source into `port`; a mono port hears both sides (an L-only feed
+/// would drop everything panned right). Missing input reads as silence.
+#[inline]
+fn feed_port(port: &mut [Vec<f32>], left: &[f32], right: &[f32], frames: usize) {
+    if let [mono] = port {
+        let n = frames.min(left.len()).min(right.len());
+        for ((out, l), r) in mono[..n].iter_mut().zip(&left[..n]).zip(&right[..n]) {
+            *out = 0.5 * (l + r);
+        }
+        mono[n..frames].fill(0.0);
+    } else {
+        for (buffer, input) in port.iter_mut().zip([left, right]) {
+            let n = frames.min(input.len());
+            buffer[..n].copy_from_slice(&input[..n]);
+            buffer[n..frames].fill(0.0);
+        }
+    }
+}
+
 fn inspect_plugin_capabilities(
     instance: &mut PluginInstance<OverDawClapHost>,
     role: ClapPluginRole,
-) -> Result<(Vec<usize>, Vec<usize>, bool, bool), ClapHostError> {
+) -> Result<(PortLayout, PortLayout, bool, bool), ClapHostError> {
     let (audio_ports_ext, note_ports_ext) = instance.access_shared_handler(|h| {
         (
             *h.audio_ports.get().unwrap_or(&None),
@@ -1893,12 +2122,12 @@ fn inspect_plugin_capabilities(
 
     let handle = instance.plugin_handle();
 
-    let layout = |input| -> Result<Vec<usize>, ClapHostError> {
+    let layout = |input| -> Result<PortLayout, ClapHostError> {
         let Some(ext) = audio_ports_ext else {
             return Ok(if input && role == ClapPluginRole::Instrument {
                 Vec::new()
             } else {
-                vec![2]
+                vec![(2, true)]
             });
         };
         let count = ext.count(&handle, input);
@@ -1910,11 +2139,13 @@ fn inspect_plugin_capabilities(
         let mut buf = AudioPortInfoBuffer::new();
         (0..count)
             .map(|i| {
-                let channels = ext
-                    .get(&handle, i, input, &mut buf)
-                    .map(|info| info.channel_count as usize);
-                channels
-                    .filter(|n| (1..=MAX_PLUGIN_CHANNELS).contains(n))
+                let port = ext.get(&handle, i, input, &mut buf).map(|info| {
+                    (
+                        info.channel_count as usize,
+                        info.flags.contains(AudioPortFlags::IS_MAIN),
+                    )
+                });
+                port.filter(|(n, _)| (1..=MAX_PLUGIN_CHANNELS).contains(n))
                     .ok_or_else(|| {
                         ClapHostError::InvalidInput("Unsupported CLAP channel layout".into())
                     })
@@ -1949,9 +2180,18 @@ fn inspect_plugin_capabilities(
     Ok((inputs, outputs, supports_clap_notes, supports_midi_notes))
 }
 
+/// Ceiling for plug-in output (+24 dBFS, matching decoded media): a huge
+/// finite sample from one plug-in must not overflow the feedback state of
+/// effects downstream (e.g. a reverb's comb sum reaching `Inf`).
+const MAX_PLUGIN_SAMPLE: f32 = 16.0;
+
 #[inline]
 fn sanitize_sample(s: f32) -> f32 {
-    if s.is_finite() { s } else { 0.0 }
+    if s.is_finite() {
+        s.clamp(-MAX_PLUGIN_SAMPLE, MAX_PLUGIN_SAMPLE)
+    } else {
+        0.0
+    }
 }
 
 pub(crate) fn transport_event(
@@ -3026,6 +3266,599 @@ pub(crate) mod tests {
             }
             Ok(ProcessStatus::Continue)
         }
+    }
+
+    /// Pass-through effect with one `CHANNELS`-channel main port whose CLAP
+    /// `tail` extension reports a raw `u32::MAX` (CLAP's "infinite tail").
+    struct TestPassThroughPlugin<const CHANNELS: u32>;
+    struct TestPassThroughMainThread<const CHANNELS: u32>;
+    struct TestPassThroughProcessor<const CHANNELS: u32>;
+
+    impl<const CHANNELS: u32> Plugin for TestPassThroughPlugin<CHANNELS> {
+        type AudioProcessor<'a> = TestPassThroughProcessor<CHANNELS>;
+        type Shared<'a> = ();
+        type MainThread<'a> = TestPassThroughMainThread<CHANNELS>;
+
+        fn declare_extensions(
+            builder: &mut PluginExtensions<Self>,
+            _shared: Option<&Self::Shared<'_>>,
+        ) {
+            builder
+                .register::<PluginAudioPorts>()
+                .register::<PluginTail>();
+        }
+    }
+
+    impl<const CHANNELS: u32> PluginMainThread<'_, ()> for TestPassThroughMainThread<CHANNELS> {}
+
+    impl<const CHANNELS: u32> PluginAudioPortsImpl for TestPassThroughMainThread<CHANNELS> {
+        fn count(&self, _is_input: bool) -> u32 {
+            1
+        }
+
+        fn get(&self, index: u32, _is_input: bool, writer: &mut AudioPortInfoWriter) {
+            if index == 0 {
+                writer.set(&AudioPortInfo {
+                    id: ClapId::new(1),
+                    name: b"Main",
+                    channel_count: CHANNELS,
+                    flags: AudioPortFlags::IS_MAIN,
+                    port_type: Some(if CHANNELS == 1 {
+                        AudioPortType::MONO
+                    } else {
+                        AudioPortType::STEREO
+                    }),
+                    in_place_pair: None,
+                });
+            }
+        }
+    }
+
+    impl<const CHANNELS: u32> clack_extensions::tail::PluginTailImpl
+        for TestPassThroughProcessor<CHANNELS>
+    {
+        fn get(&self) -> TailLength {
+            TailLength::from_raw(u32::MAX)
+        }
+    }
+
+    impl<const CHANNELS: u32> DefaultPluginFactory for TestPassThroughPlugin<CHANNELS> {
+        fn get_descriptor() -> PluginDescriptor {
+            use clack_plugin::plugin::features::{AUDIO_EFFECT, STEREO};
+            PluginDescriptor::new("org.overdaw.test.pass-through", "Test Pass-Through")
+                .with_features([AUDIO_EFFECT, STEREO])
+        }
+
+        fn new_shared(_host: HostSharedHandle<'_>) -> Result<Self::Shared<'_>, PluginError> {
+            Ok(())
+        }
+
+        fn new_main_thread<'a>(
+            _host: HostMainThreadHandle<'a>,
+            _shared: &'a Self::Shared<'a>,
+        ) -> Result<Self::MainThread<'a>, PluginError> {
+            Ok(TestPassThroughMainThread)
+        }
+    }
+
+    impl<'a, const CHANNELS: u32>
+        ClapPluginAudioProcessor<'a, (), TestPassThroughMainThread<CHANNELS>>
+        for TestPassThroughProcessor<CHANNELS>
+    {
+        fn activate(
+            _host: HostAudioProcessorHandle<'a>,
+            _main_thread: &TestPassThroughMainThread<CHANNELS>,
+            _shared: &'a (),
+            _audio_config: PluginAudioConfiguration,
+        ) -> Result<Self, PluginError> {
+            Ok(Self)
+        }
+
+        fn process(
+            &mut self,
+            _process: Process,
+            mut audio: Audio,
+            _events: Events,
+        ) -> Result<ProcessStatus, PluginError> {
+            let mut input = [[0.0_f32; 256]; 2];
+            let frames = {
+                let port = audio.input_port(0).unwrap();
+                let channels = port.channels().unwrap().into_f32().unwrap();
+                let n = (channels.frames_count() as usize).min(256);
+                for (index, buffer) in input.iter_mut().enumerate().take(CHANNELS as usize) {
+                    buffer[..n].copy_from_slice(&channels.channel(index as u32).unwrap()[..n]);
+                }
+                n
+            };
+            let mut port = audio.output_port(0).unwrap();
+            let mut channels = port.channels().unwrap().into_f32().unwrap();
+            for (index, buffer) in input.iter().enumerate().take(CHANNELS as usize) {
+                channels.channel_mut(index as u32).unwrap()[..frames]
+                    .copy_from_slice(&buffer[..frames]);
+            }
+            Ok(ProcessStatus::Continue)
+        }
+    }
+
+    static INFINITE_TAIL_ENTRY: EntryDescriptor =
+        clack_entry!(SinglePluginEntry<TestPassThroughPlugin<2>>);
+    static MONO_ENTRY: EntryDescriptor = clack_entry!(SinglePluginEntry<TestPassThroughPlugin<1>>);
+
+    pub(crate) fn load_infinite_tail_entry() -> PluginEntry {
+        unsafe { PluginEntry::load_from_raw(&INFINITE_TAIL_ENTRY, c"/virtual/infinite-tail.clap") }
+            .unwrap()
+    }
+
+    #[test]
+    fn mono_main_input_hears_both_channels() {
+        let entry =
+            unsafe { PluginEntry::load_from_raw(&MONO_ENTRY, c"/virtual/mono.clap") }.unwrap();
+        let (mut loaded, mut node) = LoadedClapPlugin::load_from_entry(
+            &entry,
+            "/virtual/mono.clap",
+            "org.overdaw.test.pass-through",
+            "Test Pass-Through",
+            ClapPluginRole::Effect(0),
+            48_000,
+            256,
+            None,
+        )
+        .unwrap();
+        // Hard-right input must still reach a mono plug-in.
+        let (in_l, in_r) = (vec![0.0_f32; 64], vec![0.8_f32; 64]);
+        let (mut out_l, mut out_r) = (vec![0.0; 64], vec![0.0; 64]);
+        node.process_block(&in_l, &in_r, &mut out_l, &mut out_r, 64, None);
+        assert!(
+            out_l.iter().chain(&out_r).all(|s| (*s - 0.4).abs() < 1e-6),
+            "{out_l:?}"
+        );
+        loaded.deactivate_node(node);
+    }
+
+    /// Effect whose stereo signal is split across two unflagged mono ports in each
+    /// direction; it swaps left and right so a wrong port map is audible.
+    struct TestSplitStereoPlugin;
+    struct TestSplitStereoMainThread;
+    struct TestSplitStereoProcessor;
+
+    impl Plugin for TestSplitStereoPlugin {
+        type AudioProcessor<'a> = TestSplitStereoProcessor;
+        type Shared<'a> = ();
+        type MainThread<'a> = TestSplitStereoMainThread;
+
+        fn declare_extensions(
+            builder: &mut PluginExtensions<Self>,
+            _shared: Option<&Self::Shared<'_>>,
+        ) {
+            builder.register::<PluginAudioPorts>();
+        }
+    }
+
+    impl PluginMainThread<'_, ()> for TestSplitStereoMainThread {}
+
+    impl PluginAudioPortsImpl for TestSplitStereoMainThread {
+        fn count(&self, _is_input: bool) -> u32 {
+            2
+        }
+
+        fn get(&self, index: u32, _is_input: bool, writer: &mut AudioPortInfoWriter) {
+            if index < 2 {
+                writer.set(&AudioPortInfo {
+                    id: ClapId::new(index + 1),
+                    name: if index == 0 { b"Left" } else { b"Right" },
+                    channel_count: 1,
+                    flags: AudioPortFlags::empty(),
+                    port_type: Some(AudioPortType::MONO),
+                    in_place_pair: None,
+                });
+            }
+        }
+    }
+
+    impl DefaultPluginFactory for TestSplitStereoPlugin {
+        fn get_descriptor() -> PluginDescriptor {
+            use clack_plugin::plugin::features::{AUDIO_EFFECT, STEREO};
+            PluginDescriptor::new("org.overdaw.test.split-stereo", "Test Split Stereo")
+                .with_features([AUDIO_EFFECT, STEREO])
+        }
+
+        fn new_shared(_host: HostSharedHandle<'_>) -> Result<Self::Shared<'_>, PluginError> {
+            Ok(())
+        }
+
+        fn new_main_thread<'a>(
+            _host: HostMainThreadHandle<'a>,
+            _shared: &'a Self::Shared<'a>,
+        ) -> Result<Self::MainThread<'a>, PluginError> {
+            Ok(TestSplitStereoMainThread)
+        }
+    }
+
+    impl<'a> ClapPluginAudioProcessor<'a, (), TestSplitStereoMainThread> for TestSplitStereoProcessor {
+        fn activate(
+            _host: HostAudioProcessorHandle<'a>,
+            _main_thread: &TestSplitStereoMainThread,
+            _shared: &'a (),
+            _audio_config: PluginAudioConfiguration,
+        ) -> Result<Self, PluginError> {
+            Ok(Self)
+        }
+
+        fn process(
+            &mut self,
+            _process: Process,
+            mut audio: Audio,
+            _events: Events,
+        ) -> Result<ProcessStatus, PluginError> {
+            let mut input = [[0.0_f32; 256]; 2];
+            let mut frames = 0;
+            for (port, buffer) in input.iter_mut().enumerate() {
+                let port = audio.input_port(port).unwrap();
+                let channels = port.channels().unwrap().into_f32().unwrap();
+                frames = (channels.frames_count() as usize).min(256);
+                buffer[..frames].copy_from_slice(&channels.channel(0).unwrap()[..frames]);
+            }
+            for (port, buffer) in input.iter().rev().enumerate() {
+                let mut port = audio.output_port(port).unwrap();
+                let mut channels = port.channels().unwrap().into_f32().unwrap();
+                channels.channel_mut(0).unwrap()[..frames].copy_from_slice(&buffer[..frames]);
+            }
+            Ok(ProcessStatus::Continue)
+        }
+    }
+
+    static SPLIT_STEREO_ENTRY: EntryDescriptor =
+        clack_entry!(SinglePluginEntry<TestSplitStereoPlugin>);
+
+    #[test]
+    fn stereo_split_across_two_mono_ports_keeps_both_channels() {
+        let entry =
+            unsafe { PluginEntry::load_from_raw(&SPLIT_STEREO_ENTRY, c"/virtual/split.clap") }
+                .unwrap();
+        let (mut loaded, mut node) = LoadedClapPlugin::load_from_entry(
+            &entry,
+            "/virtual/split.clap",
+            "org.overdaw.test.split-stereo",
+            "Test Split Stereo",
+            ClapPluginRole::Effect(0),
+            48_000,
+            256,
+            None,
+        )
+        .unwrap();
+        // The second port is the right channel, not a sidechain.
+        assert!(!node.has_sidechain());
+        let (in_l, in_r) = (vec![0.25_f32; 64], vec![-0.5_f32; 64]);
+        let (mut out_l, mut out_r) = (vec![0.0; 64], vec![0.0; 64]);
+        node.process_block(&in_l, &in_r, &mut out_l, &mut out_r, 64, None);
+        // The plug-in swaps its ports, so a correct map hears the swap.
+        assert!(out_l.iter().all(|s| *s == -0.5), "{out_l:?}");
+        assert!(out_r.iter().all(|s| *s == 0.25), "{out_r:?}");
+        loaded.deactivate_node(node);
+    }
+
+    #[test]
+    fn port_map_honours_the_main_flag() {
+        // Flagged mono main plus a mono aux: aux is the sidechain, not the right channel.
+        let flagged = PortMap::of(&[(1, true), (1, false)], true);
+        assert_eq!(
+            flagged,
+            PortMap {
+                main: Some(0),
+                right: None,
+                sidechain: Some(1)
+            }
+        );
+        // A main port that is not first is still the main port.
+        let late_main = PortMap::of(&[(2, false), (2, true)], true);
+        assert_eq!(late_main.main, Some(1));
+        assert_eq!(late_main.sidechain, Some(0));
+        // Outputs never get a sidechain; instruments have no main input.
+        assert_eq!(PortMap::of(&[(2, true), (2, false)], false).sidechain, None);
+        assert_eq!(PortMap::of(&[], true), PortMap::default());
+    }
+
+    /// Effect with one writable parameter (id 7, 0..=10, default 1), one read-only
+    /// parameter (id 8) and no CLAP `state` extension.
+    struct TestStatelessPlugin;
+    struct TestStatelessMainThread {
+        value: Cell<f64>,
+    }
+    struct TestStatelessProcessor;
+
+    impl Plugin for TestStatelessPlugin {
+        type AudioProcessor<'a> = TestStatelessProcessor;
+        type Shared<'a> = ();
+        type MainThread<'a> = TestStatelessMainThread;
+
+        fn declare_extensions(
+            builder: &mut PluginExtensions<Self>,
+            _shared: Option<&Self::Shared<'_>>,
+        ) {
+            builder
+                .register::<PluginAudioPorts>()
+                .register::<clack_extensions::params::PluginParams>();
+        }
+    }
+
+    impl PluginMainThread<'_, ()> for TestStatelessMainThread {}
+
+    impl PluginAudioPortsImpl for TestStatelessMainThread {
+        fn count(&self, _is_input: bool) -> u32 {
+            1
+        }
+
+        fn get(&self, index: u32, _is_input: bool, writer: &mut AudioPortInfoWriter) {
+            if index == 0 {
+                writer.set(&AudioPortInfo {
+                    id: ClapId::new(1),
+                    name: b"Main",
+                    channel_count: 2,
+                    flags: AudioPortFlags::IS_MAIN,
+                    port_type: Some(AudioPortType::STEREO),
+                    in_place_pair: None,
+                });
+            }
+        }
+    }
+
+    impl clack_extensions::params::PluginMainThreadParams for TestStatelessMainThread {
+        fn count(&self) -> u32 {
+            2
+        }
+
+        fn get_info(&self, param_index: u32, info: &mut clack_extensions::params::ParamInfoWriter) {
+            let (id, flags, name) = match param_index {
+                0 => (7, ParamInfoFlags::IS_AUTOMATABLE, b"Amount".as_slice()),
+                1 => (8, ParamInfoFlags::IS_READONLY, b"Meter".as_slice()),
+                _ => return,
+            };
+            info.set(&clack_extensions::params::ParamInfo {
+                id: ClapId::new(id),
+                flags,
+                cookie: Default::default(),
+                name,
+                module: b"",
+                min_value: 0.0,
+                max_value: 10.0,
+                default_value: 1.0,
+            });
+        }
+
+        fn get_value(&self, param_id: ClapId) -> Option<f64> {
+            match param_id.get() {
+                7 => Some(self.value.get()),
+                8 => Some(3.0),
+                _ => None,
+            }
+        }
+
+        fn value_to_text(
+            &self,
+            _param_id: ClapId,
+            value: f64,
+            writer: &mut clack_extensions::params::ParamDisplayWriter,
+        ) -> core::fmt::Result {
+            use core::fmt::Write as _;
+            write!(writer, "{value}")
+        }
+
+        fn text_to_value(&self, _param_id: ClapId, text: &std::ffi::CStr) -> Option<f64> {
+            text.to_str().ok()?.parse().ok()
+        }
+
+        fn flush(&self, input: &InputEvents, _output: &mut OutputEvents) {
+            for event in input {
+                if let Some(CoreEventSpace::ParamValue(change)) = event.as_core_event()
+                    && change.param_id().map(ClapId::get) == Some(7)
+                {
+                    self.value.set(change.value().clamp(0.0, 10.0));
+                }
+            }
+        }
+    }
+
+    impl clack_extensions::params::PluginAudioProcessorParams for TestStatelessProcessor {
+        fn flush(&mut self, _input: &InputEvents, _output: &mut OutputEvents) {}
+    }
+
+    impl DefaultPluginFactory for TestStatelessPlugin {
+        fn get_descriptor() -> PluginDescriptor {
+            use clack_plugin::plugin::features::{AUDIO_EFFECT, STEREO};
+            PluginDescriptor::new("org.overdaw.test.stateless", "Test Stateless")
+                .with_features([AUDIO_EFFECT, STEREO])
+        }
+
+        fn new_shared(_host: HostSharedHandle<'_>) -> Result<Self::Shared<'_>, PluginError> {
+            Ok(())
+        }
+
+        fn new_main_thread<'a>(
+            _host: HostMainThreadHandle<'a>,
+            _shared: &'a Self::Shared<'a>,
+        ) -> Result<Self::MainThread<'a>, PluginError> {
+            Ok(TestStatelessMainThread {
+                value: Cell::new(1.0),
+            })
+        }
+    }
+
+    impl<'a> ClapPluginAudioProcessor<'a, (), TestStatelessMainThread> for TestStatelessProcessor {
+        fn activate(
+            _host: HostAudioProcessorHandle<'a>,
+            _main_thread: &TestStatelessMainThread,
+            _shared: &'a (),
+            _audio_config: PluginAudioConfiguration,
+        ) -> Result<Self, PluginError> {
+            Ok(Self)
+        }
+
+        fn process(
+            &mut self,
+            _process: Process,
+            _audio: Audio,
+            _events: Events,
+        ) -> Result<ProcessStatus, PluginError> {
+            Ok(ProcessStatus::Continue)
+        }
+    }
+
+    static STATELESS_ENTRY: EntryDescriptor = clack_entry!(SinglePluginEntry<TestStatelessPlugin>);
+
+    #[test]
+    fn stateless_plugins_keep_parameter_values_through_a_snapshot() {
+        let entry =
+            unsafe { PluginEntry::load_from_raw(&STATELESS_ENTRY, c"/virtual/stateless.clap") }
+                .unwrap();
+        let load = |state: Option<&[u8]>| {
+            LoadedClapPlugin::load_from_entry(
+                &entry,
+                "/virtual/stateless.clap",
+                "org.overdaw.test.stateless",
+                "Test Stateless",
+                ClapPluginRole::Effect(0),
+                48_000,
+                256,
+                state,
+            )
+            .unwrap()
+        };
+        let value_of = |loaded: &mut LoadedClapPlugin| {
+            loaded
+                .list_params()
+                .into_iter()
+                .find(|param| param.id == 7)
+                .unwrap()
+                .value
+        };
+
+        let (mut fresh, node) = load(None);
+        let defaults = fresh.save_state().unwrap();
+        assert!(defaults.starts_with(PARAM_SNAPSHOT_MAGIC), "{defaults:?}");
+        // Only the writable parameter is captured.
+        assert_eq!(parse_param_snapshot(&defaults), Some(vec![(7, 1.0)]));
+        // An active instance cannot take the snapshot; the caller reloads instead.
+        let edited = [
+            PARAM_SNAPSHOT_MAGIC.as_slice(),
+            &1_u32.to_le_bytes(),
+            &7_u32.to_le_bytes(),
+            &4.5_f64.to_le_bytes(),
+        ]
+        .concat();
+        assert!(fresh.load_state(&edited).is_err());
+        fresh.deactivate_node(node);
+
+        let (mut reloaded, node) = load(Some(&edited));
+        assert_eq!(value_of(&mut reloaded), 4.5);
+        assert_eq!(reloaded.save_state().unwrap(), edited);
+        reloaded.deactivate_node(node);
+
+        // Truncated or foreign blobs are ignored, not misread.
+        assert_eq!(parse_param_snapshot(&edited[..edited.len() - 1]), None);
+        let (mut ignored, node) = load(Some(b"not a snapshot"));
+        assert_eq!(value_of(&mut ignored), 1.0);
+        ignored.deactivate_node(node);
+    }
+
+    #[test]
+    fn builtin_delay_and_reverb_report_tails_through_clap() {
+        for (id, name) in [
+            ("org.overdaw.delay", "OverDAW Delay"),
+            ("org.overdaw.reverb", "OverDAW Reverb"),
+        ] {
+            let (mut loaded, node) = LoadedClapPlugin::load_from_path(
+                Path::new(BUILTIN_BUNDLE_PATH),
+                id,
+                name,
+                ClapPluginRole::Effect(0),
+                48_000,
+                256,
+                None,
+            )
+            .unwrap();
+            let tail = loaded.tail_frames();
+            assert!(tail > 0, "{id} reports a tail through CLAP");
+            assert!(tail < CLAP_INFINITE_TAIL, "{id} tail is finite");
+            assert_eq!(node.tail_frames(), tail);
+            loaded.deactivate_node(node);
+        }
+        let (mut loaded, node) = LoadedClapPlugin::load_from_path(
+            Path::new(BUILTIN_BUNDLE_PATH),
+            "org.overdaw.eq",
+            "OverDAW EQ",
+            ClapPluginRole::Effect(0),
+            48_000,
+            256,
+            None,
+        )
+        .unwrap();
+        assert_eq!(loaded.tail_frames(), 0, "EQ has no tail");
+        loaded.deactivate_node(node);
+    }
+
+    #[test]
+    fn huge_or_non_finite_input_cannot_poison_builtin_effects() {
+        for (id, name) in [
+            ("org.overdaw.reverb", "OverDAW Reverb"),
+            ("org.overdaw.chorus", "OverDAW Chorus"),
+            ("org.overdaw.compressor", "OverDAW Compressor"),
+            ("org.overdaw.delay", "OverDAW Delay"),
+        ] {
+            let (mut loaded, mut node) = LoadedClapPlugin::load_from_path(
+                Path::new(BUILTIN_BUNDLE_PATH),
+                id,
+                name,
+                ClapPluginRole::Effect(0),
+                48_000,
+                256,
+                None,
+            )
+            .unwrap();
+            // A sustained burst of huge finite samples (as a misbehaving
+            // upstream plug-in might emit), plus Inf/NaN.
+            let mut burst = vec![3e38_f32; 256];
+            burst[4] = f32::INFINITY;
+            burst[5] = f32::NAN;
+            let (mut out_l, mut out_r) = (vec![0.0; 256], vec![0.0; 256]);
+            for _ in 0..40 {
+                node.process_block(&burst, &burst, &mut out_l, &mut out_r, 256, None);
+            }
+            // Then ordinary audio: every output stays finite and bounded.
+            let steady = vec![0.25_f32; 256];
+            for _ in 0..190 {
+                node.process_block(&steady, &steady, &mut out_l, &mut out_r, 256, None);
+                assert!(
+                    out_l
+                        .iter()
+                        .chain(&out_r)
+                        .all(|s| s.is_finite() && s.abs() <= 16.0),
+                    "{id} output poisoned"
+                );
+            }
+            assert!(
+                out_l.iter().any(|s| s.abs() > 1e-4),
+                "{id} recovers to audible output"
+            );
+            loaded.deactivate_node(node);
+        }
+    }
+
+    #[test]
+    fn infinite_plugin_tail_is_normalized_to_the_clap_sentinel() {
+        let entry = load_infinite_tail_entry();
+        let (mut loaded, node) = LoadedClapPlugin::load_from_entry(
+            &entry,
+            "/virtual/infinite-tail.clap",
+            "org.overdaw.test.pass-through",
+            "Test Pass-Through",
+            ClapPluginRole::Effect(0),
+            48_000,
+            256,
+            None,
+        )
+        .unwrap();
+        assert_eq!(loaded.tail_frames(), CLAP_INFINITE_TAIL);
+        loaded.deactivate_node(node);
     }
 
     static SYNTH_ENTRY: EntryDescriptor = clack_entry!(SinglePluginEntry<TestSynthPlugin>);

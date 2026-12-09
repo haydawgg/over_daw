@@ -688,4 +688,49 @@ mod tests {
             "steady DC through reverb must stay bounded, mean abs {mean_abs}"
         );
     }
+
+    #[test]
+    fn delay_tail_tracks_feedback_and_mix() {
+        let delay = Delay::new(SR, 512);
+        let mut params = defaults::<Delay>();
+        params[0] = 100.0;
+        params[1] = 0.5;
+        params[4] = 1.0;
+        let half = delay.tail_frames(&params);
+        assert!(half > 0, "delay tail {half}");
+        params[1] = 0.8;
+        let longer = delay.tail_frames(&params);
+        assert!(
+            longer > half,
+            "more feedback rings longer ({longer} vs {half})"
+        );
+        assert!(f64::from(longer) <= 30.0 * f64::from(SR));
+        params[4] = 0.0;
+        assert_eq!(delay.tail_frames(&params), 0, "a dry delay has no tail");
+    }
+
+    #[test]
+    fn reverb_tail_is_bounded_and_silent_when_dry() {
+        let reverb = Reverb::new(SR, 512);
+        let mut params = defaults::<Reverb>();
+        params[0] = 0.8;
+        params[4] = 1.0;
+        let tail = reverb.tail_frames(&params);
+        assert!(tail > 0, "reverb tail {tail}");
+        assert!(
+            f64::from(tail) <= 30.0 * f64::from(SR),
+            "capped tail {tail}"
+        );
+        params[4] = 0.0;
+        assert_eq!(reverb.tail_frames(&params), 0, "a dry reverb has no tail");
+    }
+
+    #[test]
+    fn zero_tail_kernels_report_no_tail() {
+        assert_eq!(Eq::new(SR, 512).tail_frames(&defaults::<Eq>()), 0);
+        assert_eq!(
+            Compressor::new(SR, 512).tail_frames(&defaults::<Compressor>()),
+            0
+        );
+    }
 }

@@ -47,6 +47,9 @@ pub const MAX_BLOCK_FRAMES: usize = 8192;
 /// Render chunk while automation is active (about 5 ms at 48 kHz).
 const AUTOMATION_BLOCK_FRAMES: usize = 256;
 
+/// Plug-in node swaps (mount/replace/detach) applied per live audio callback.
+const MAX_CLAP_SWAPS_PER_CALLBACK: usize = 4;
+
 const RING_CAPACITY: usize = 2048;
 const GARBAGE_OVERFLOW_SLOTS: usize = 16;
 
@@ -1955,6 +1958,8 @@ pub struct AudioEngine {
     master_mono: bool,
     master_mono_current: f32,
     output_soft_clip: bool,
+    /// Plug-in node swaps applied per callback (see `drain_clap_commands`).
+    clap_swaps_per_callback: usize,
     gain_smooth_coeff: f32,
     scratch_left: Vec<f32>,
     scratch_right: Vec<f32>,
@@ -2118,6 +2123,7 @@ impl AudioEngine {
             master_mono: false,
             master_mono_current: 0.0,
             output_soft_clip: true,
+            clap_swaps_per_callback: MAX_CLAP_SWAPS_PER_CALLBACK,
             gain_smooth_coeff: compute_gain_smooth_coeff(sample_rate),
             scratch_left: vec![0.0; MAX_BLOCK_FRAMES],
             scratch_right: vec![0.0; MAX_BLOCK_FRAMES],
@@ -2188,6 +2194,12 @@ impl AudioEngine {
     /// zero locks, and zero logging.
     pub fn render_interleaved_f32(&mut self, output: &mut [f32], channels: usize) {
         self.render_interleaved_with(output, channels, |s| s);
+    }
+
+    /// Offline renders only: apply every queued plug-in swap at once, so all
+    /// plug-ins are mounted before the first rendered frame.
+    pub(crate) fn disable_clap_swap_budget(&mut self) {
+        self.clap_swaps_per_callback = usize::MAX;
     }
 
     /// Preserve pre-master headroom for floating-point track renders.
@@ -2799,7 +2811,24 @@ impl AudioEngine {
     }
 
     fn drain_clap_commands(&mut self) {
-        while let Ok(cmd) = self.clap_cmd_rx.pop() {
+        // Mounting/retiring a node runs plug-in lifecycle code
+        // (`stop_processing`, first `start_processing`), so a project switch
+        // that queues dozens of swaps must not run them all in one callback.
+        // Past the budget, the swap and everything behind it stay queued in
+        // order for the next callback.
+        let mut swaps = 0_usize;
+        loop {
+            match self.clap_cmd_rx.peek() {
+                Ok(ClapTrackCommand::SetNode { .. }) if swaps >= self.clap_swaps_per_callback => {
+                    break;
+                }
+                Ok(ClapTrackCommand::SetNode { .. }) => swaps += 1,
+                Ok(_) => {}
+                Err(_) => break,
+            }
+            let Ok(cmd) = self.clap_cmd_rx.pop() else {
+                break;
+            };
             match cmd {
                 ClapTrackCommand::SetNode {
                     track_id,
@@ -6320,5 +6349,63 @@ mod tests {
         assert!(engine.latency_capped(), "overlong chain reports capped");
         drop(engine);
         drop(loaded);
+    }
+
+    #[test]
+    fn plugin_swaps_are_spread_across_callbacks_in_order() {
+        let project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let entry = crate::clap_host::tests::load_latency_entry();
+        let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+        let mut loaded = Vec::new();
+        let mut ids = Vec::new();
+        // Six successive mounts into one slot: each one retires the previous.
+        for _ in 0..6 {
+            let (plugin, node) = crate::clap_host::LoadedClapPlugin::load_from_entry(
+                &entry,
+                "/virtual/latency.clap",
+                "org.overdaw.test.latency",
+                "Test Delay",
+                ClapPluginRole::Effect(0),
+                48_000,
+                MAX_BLOCK_FRAMES,
+                None,
+            )
+            .unwrap();
+            ids.push(plugin.instance_id());
+            loaded.push(plugin);
+            channels
+                .clap_cmd_tx
+                .push(ClapTrackCommand::SetNode {
+                    track_id: track,
+                    role: ClapPluginRole::Effect(0),
+                    node: Some(node),
+                })
+                .unwrap();
+        }
+        let mut output = vec![0.0; 256];
+        let mut retired = Vec::new();
+        let mut drain = |retired: &mut Vec<u64>, channels: &mut EngineChannels| {
+            while let Ok(ClapPluginGarbage::Node(node)) = channels.clap_garbage_rx.pop() {
+                retired.push(node.instance_id());
+                for plugin in &mut loaded {
+                    if plugin.instance_id() == node.instance_id() {
+                        plugin.deactivate_node(node);
+                        break;
+                    }
+                }
+            }
+        };
+        engine.render_interleaved_f32(&mut output, 2);
+        drain(&mut retired, &mut channels);
+        assert_eq!(
+            retired.len(),
+            MAX_CLAP_SWAPS_PER_CALLBACK - 1,
+            "only the budgeted swaps ran in the first callback"
+        );
+        engine.render_interleaved_f32(&mut output, 2);
+        drain(&mut retired, &mut channels);
+        // All six landed, in queue order: the first five were each replaced.
+        assert_eq!(retired, ids[..5]);
     }
 }

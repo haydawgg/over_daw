@@ -104,6 +104,10 @@ struct MountedClapRecord {
 
 type ClapSlot = (u64, ClapPluginRole);
 
+/// How long closing or restarting the audio device waits for the engine to hand mounted
+/// CLAP plug-ins back for a main-thread stop/deactivate.
+const CLAP_TEARDOWN_TIMEOUT: Duration = Duration::from_secs(1);
+
 struct ActiveEngine {
     cmd_tx: EngineCommands,
     armed_track_id: Arc<AtomicU64>,
@@ -282,6 +286,7 @@ impl Drop for DawApp {
         if !self.is_dirty {
             self.clear_recovery();
         }
+        self.retire_all_clap_nodes(CLAP_TEARDOWN_TIMEOUT);
         self.audio_host = None;
         self.drain_clap_garbage();
         self.close_live_input();
@@ -694,6 +699,7 @@ impl DawApp {
         self.snapshot_clap_states_into_project();
         self.project.transport.playing = false;
 
+        self.retire_all_clap_nodes(CLAP_TEARDOWN_TIMEOUT);
         self.audio_host = None;
         self.drain_clap_garbage();
         // The monitor feed belongs to the old engine; the input reopens (and hands its new
@@ -831,6 +837,12 @@ impl DawApp {
             Command::RemoveTrack { track_id } => self.engine_track_ids.retain(|&id| id != track_id),
             _ => {}
         }
+        // While a take records, loop/tempo commands carry the values locked
+        // at record start (see `recording::TimingLock`).
+        let cmd = match &self.recording.timing_lock {
+            Some(lock) if self.recording.session.is_some() => lock.pin(cmd),
+            _ => cmd,
+        };
         if let Some(ch) = &mut self.channels {
             ch.cmd_tx.send(cmd);
         }

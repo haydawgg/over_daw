@@ -191,6 +191,15 @@ impl DecodedAudio {
     pub fn duration_secs(&self) -> f64 {
         (self.frame_count() as f64) / f64::from(self.sample_rate.max(1))
     }
+
+    /// Approximate heap footprint in bytes: the reserved capacity of every
+    /// owned buffer (PCM channels and waveform peaks).
+    #[must_use]
+    pub fn approx_bytes(&self) -> usize {
+        self.left.capacity() * std::mem::size_of::<f32>()
+            + self.right.capacity() * std::mem::size_of::<f32>()
+            + self.peaks.capacity() * std::mem::size_of::<(f32, f32)>()
+    }
 }
 
 /// Resolved audio clip entry inside an [`AudioClipSchedule`] snapshot.
