@@ -44,12 +44,27 @@ pub fn write_atomically(path: &Path, bytes: &[u8], overwrite: bool) -> io::Resul
 }
 
 /// Compares existing paths by file identity, including hard links and symlinks.
+/// Unrelated files that cannot be stat'ed (missing destination, offline or
+/// unreadable referenced media) report "not the same file" instead of
+/// failing the caller's save/export.
 pub fn paths_refer_to_same_file(a: &Path, b: &Path) -> io::Result<bool> {
     if std::path::absolute(a)? == std::path::absolute(b)? {
         return Ok(true);
     }
+    if !a.exists() {
+        return Ok(false);
+    }
     match same_file::is_same_file(a, b) {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound
+                    | io::ErrorKind::PermissionDenied
+                    | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(false)
+        }
         result => result,
     }
 }
@@ -72,5 +87,21 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"existing");
         write_atomically(&path, b"replacement", true).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
+    }
+    #[test]
+    fn same_file_check_tolerates_missing_other_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let existing = temp.path().join("song.json");
+        std::fs::write(&existing, b"{}").unwrap();
+        let missing = temp.path().join("no-such-dir").join("media.wav");
+        assert!(
+            !paths_refer_to_same_file(&existing, &missing).unwrap(),
+            "unrelated missing path must not fail the save/export check"
+        );
+        assert!(
+            !paths_refer_to_same_file(&missing, &existing).unwrap(),
+            "not-yet-existing destination is not the same file"
+        );
+        assert!(paths_refer_to_same_file(&existing, &existing).unwrap());
     }
 }

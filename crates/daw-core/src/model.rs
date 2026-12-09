@@ -809,6 +809,30 @@ impl AudioClip {
         } else {
             tick
         };
+        self.source_secs_at_mapped_tick(t, window_end, tempo)
+    }
+
+    /// Source position at `offset_in_cycle` ticks into the (first) loop
+    /// cycle. Unlike [`Self::source_secs_at_tick`], an offset exactly equal
+    /// to the cycle length evaluates at the window end
+    /// (`offset_secs + source_duration_secs`) instead of wrapping to the
+    /// cycle start — needed for intervals that end on a cycle boundary.
+    pub fn source_secs_at_cycle_offset(&self, offset_in_cycle: u64, tempo: &TempoMap) -> f64 {
+        let cycle = self.loop_cycle_ticks();
+        if offset_in_cycle >= cycle {
+            let window_end = self.start_tick.saturating_add(cycle);
+            return self.source_secs_at_mapped_tick(window_end, window_end, tempo);
+        }
+        let tick = self.start_tick.saturating_add(offset_in_cycle);
+        let window_end = if self.looped {
+            self.start_tick.saturating_add(cycle)
+        } else {
+            self.end_tick()
+        };
+        self.source_secs_at_mapped_tick(tick, window_end, tempo)
+    }
+
+    fn source_secs_at_mapped_tick(&self, t: u64, window_end: u64, tempo: &TempoMap) -> f64 {
         if self.warp_markers.is_empty() {
             if self.follow_tempo {
                 let span = window_end.saturating_sub(self.start_tick).max(1) as f64;
@@ -1023,13 +1047,70 @@ pub struct ClapPluginConfig {
     /// Bypass flag for this mounted plugin.
     #[serde(default)]
     pub bypassed: bool,
-    /// Opaque CLAP `state` extension binary preset blob.
-    #[serde(default)]
+    /// Opaque CLAP `state` extension binary preset blob. Serializes as a
+    /// base64 string; legacy integer-array JSON still deserializes.
+    #[serde(default, with = "state_blob_serde")]
     pub state_blob: std::sync::Arc<[u8]>,
     /// Track whose post-fader output duck-drives this effect's sidechain
     /// detector (overrides the effect's own input when set).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sidechain_track_id: Option<u64>,
+}
+
+/// Serde shim for `state_blob`: base64 string on write; base64 string,
+/// legacy `u8` array, or null/unit on read (all existing saves load).
+mod state_blob_serde {
+    use serde::de::{self, SeqAccess, Visitor};
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        blob: &std::sync::Arc<[u8]>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&crate::base64::encode(blob))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<std::sync::Arc<[u8]>, D::Error> {
+        struct BlobVisitor;
+
+        impl<'de> Visitor<'de> for BlobVisitor {
+            type Value = std::sync::Arc<[u8]>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a base64 string or array of bytes")
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                crate::base64::decode(value)
+                    .map(|bytes| std::sync::Arc::from(bytes.into_boxed_slice()))
+                    .map_err(|()| de::Error::custom("invalid base64 in state_blob"))
+            }
+
+            fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
+                self.visit_str(&value)
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut bytes = Vec::new();
+                while let Some(byte) = seq.next_element::<u8>()? {
+                    bytes.push(byte);
+                }
+                Ok(bytes.into())
+            }
+
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(std::sync::Arc::default())
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(std::sync::Arc::default())
+            }
+        }
+
+        deserializer.deserialize_any(BlobVisitor)
+    }
 }
 
 impl ClapPluginConfig {
@@ -1753,10 +1834,18 @@ impl Default for TransportState {
     }
 }
 
+/// Current on-disk project schema version. Legacy files without
+/// `format_version` deserialize as 0 and upgrade silently; files from a
+/// newer version are rejected so they cannot be silently downgraded.
+pub const CURRENT_FORMAT_VERSION: u32 = 1;
+
 /// Top-level DAW project document.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Project {
     pub name: String,
+    /// On-disk schema version (see [`CURRENT_FORMAT_VERSION`]).
+    #[serde(default)]
+    pub format_version: u32,
     pub transport: TransportState,
     /// Step changes after the base tempo at tick zero.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1912,7 +2001,36 @@ impl Project {
     /// Sanitizes deserialized or imported project values into safe finite ranges, guarantees
     /// at least one track exists, and repairs any zero (`id == 0`) or duplicate entity IDs.
     #[must_use]
-    pub fn sanitized(mut self) -> Self {
+    pub fn sanitized(self) -> Self {
+        self.sanitized_with_report().0
+    }
+
+    /// Like [`Self::sanitized`], but also returns concise repair notes for
+    /// every category of loaded data sanitization actually changed
+    /// (non-finite floats, truncated tracks, duplicate/zero IDs, invalid
+    /// output buses, stripped orphan lanes/targets, missing send targets).
+    /// A legacy `format_version` of 0 upgrades silently with no note.
+    pub fn sanitized_with_report(mut self) -> (Self, Vec<String>) {
+        let mut notes: Vec<String> = Vec::new();
+        let mut id_repairs = 0usize;
+        let mut orphan_param_lanes = 0usize;
+        let mut truncated_mod_targets = 0usize;
+        let mut invalid_output_buses = 0usize;
+        let mut missing_send_targets = 0usize;
+        let repaired_floats = self.sanitize_floats_for_save();
+        if repaired_floats > 0 {
+            notes.push(format!(
+                "replaced {repaired_floats} non-finite float value(s)"
+            ));
+        }
+        self.format_version = CURRENT_FORMAT_VERSION;
+        if self.tracks.len() > MAX_TRACKS {
+            notes.push(format!(
+                "truncated {} extra track(s) past the {}-track limit",
+                self.tracks.len() - MAX_TRACKS,
+                MAX_TRACKS
+            ));
+        }
         self.tracks.truncate(MAX_TRACKS);
         // A project must always contain a non-return track: replace an empty
         // or all-Return track list with a fresh instrument track.
@@ -1954,6 +2072,9 @@ impl Project {
                 modulators: Vec::new(),
                 note_fx: Vec::new(),
             }));
+            notes.push(
+                "replaced empty or all-return track list with a fresh instrument track".to_owned(),
+            );
         }
         // Older projects have no stored colors: hand out palette slots in track order.
         for i in 0..self.tracks.len() {
@@ -2039,7 +2160,9 @@ impl Project {
 
         for track in &mut self.tracks {
             let track = &mut **track;
-            repair_unique_id(&mut track.id, &mut seen_ids, &mut next_fresh);
+            if repair_unique_id(&mut track.id, &mut seen_ids, &mut next_fresh) {
+                id_repairs += 1;
+            }
             track.volume = if track.volume.is_finite() {
                 track.volume.clamp(0.0, 1.5)
             } else {
@@ -2107,7 +2230,9 @@ impl Project {
                         };
                     }
                 }
+                let targets_before = modulator.targets.len();
                 modulator.targets.truncate(MAX_MOD_TARGETS);
+                truncated_mod_targets += targets_before - modulator.targets.len();
                 for target in &mut modulator.targets {
                     target.depth = if target.depth.is_finite() {
                         target.depth.clamp(-1.0, 1.0)
@@ -2153,7 +2278,9 @@ impl Project {
             };
             track.filter = track.filter.sanitized();
             for clip in &mut track.clips {
-                repair_unique_id(&mut clip.id, &mut seen_ids, &mut next_fresh);
+                if repair_unique_id(&mut clip.id, &mut seen_ids, &mut next_fresh) {
+                    id_repairs += 1;
+                }
                 clip.length_ticks = clip.length_ticks.max(1);
                 if clip.color.is_some_and(|c| c >= TRACK_COLOR_COUNT) {
                     clip.color = None;
@@ -2162,7 +2289,9 @@ impl Project {
                 let mut repaired = std::collections::HashMap::new();
                 for note in &mut clip.notes {
                     let old = note.id;
-                    repair_unique_id(&mut note.id, &mut seen_ids, &mut next_fresh);
+                    if repair_unique_id(&mut note.id, &mut seen_ids, &mut next_fresh) {
+                        id_repairs += 1;
+                    }
                     repaired.insert(old, note.id);
                     note.pitch = note.pitch.min(127);
                     note.velocity = note.velocity.clamp(1, 127);
@@ -2172,7 +2301,9 @@ impl Project {
                     if let Some(id) = repaired.remove(&note.id) {
                         note.id = id;
                     } else {
-                        repair_unique_id(&mut note.id, &mut seen_ids, &mut next_fresh);
+                        if repair_unique_id(&mut note.id, &mut seen_ids, &mut next_fresh) {
+                            id_repairs += 1;
+                        }
                     }
                     note.pitch = note.pitch.min(127);
                     note.velocity = note.velocity.clamp(1, 127);
@@ -2181,14 +2312,18 @@ impl Project {
                 clip.control_events
                     .retain(|point| point.kind.is_persistable());
                 for point in &mut clip.control_events {
-                    repair_unique_id(&mut point.id, &mut seen_ids, &mut next_fresh);
+                    if repair_unique_id(&mut point.id, &mut seen_ids, &mut next_fresh) {
+                        id_repairs += 1;
+                    }
                     point.value = point.kind.clamp_value(point.value);
                 }
                 clip.control_events
                     .sort_by_key(|point| (point.tick, point.kind.order_key()));
                 for take in &mut clip.takes {
                     for note in &mut take.notes {
-                        repair_unique_id(&mut note.id, &mut seen_ids, &mut next_fresh);
+                        if repair_unique_id(&mut note.id, &mut seen_ids, &mut next_fresh) {
+                            id_repairs += 1;
+                        }
                         note.pitch = note.pitch.min(127);
                         note.velocity = note.velocity.clamp(1, 127);
                         note.duration_ticks = note.duration_ticks.max(1);
@@ -2196,7 +2331,9 @@ impl Project {
                     take.control_events
                         .retain(|point| point.kind.is_persistable());
                     for point in &mut take.control_events {
-                        repair_unique_id(&mut point.id, &mut seen_ids, &mut next_fresh);
+                        if repair_unique_id(&mut point.id, &mut seen_ids, &mut next_fresh) {
+                            id_repairs += 1;
+                        }
                         point.value = point.kind.clamp_value(point.value);
                     }
                     take.control_events
@@ -2216,7 +2353,9 @@ impl Project {
                 }
             }
             for audio_clip in track.audio_clips.iter_mut().chain(&mut track.frozen) {
-                repair_unique_id(&mut audio_clip.id, &mut seen_ids, &mut next_fresh);
+                if repair_unique_id(&mut audio_clip.id, &mut seen_ids, &mut next_fresh) {
+                    id_repairs += 1;
+                }
                 audio_clip.length_ticks = audio_clip.length_ticks.max(1);
                 if audio_clip.color.is_some_and(|c| c >= TRACK_COLOR_COUNT) {
                     audio_clip.color = None;
@@ -2301,6 +2440,7 @@ impl Project {
             track.clap_effects.truncate(MAX_TRACK_EFFECTS);
             let effects = track.clap_effects.len();
             let has_instrument = track.clap_instrument.is_some();
+            let param_lanes_before = track.param_automation.len();
             let mut seen = Vec::new();
             track.param_automation.retain(|p| {
                 let slot_exists = if p.slot == 0 {
@@ -2318,6 +2458,7 @@ impl Project {
                 keep
             });
             track.param_automation.truncate(MAX_PARAM_LANES);
+            orphan_param_lanes += param_lanes_before - track.param_automation.len();
             for param in &mut track.param_automation {
                 param.lane.sanitize(0.0..=1.0);
             }
@@ -2374,6 +2515,9 @@ impl Project {
         let all_ids: Vec<u64> = self.tracks.iter().map(|t| t.id).collect();
         for track in &mut self.tracks {
             let track = &mut **track;
+            if track.output_bus.is_some_and(|id| !group_ids.contains(&id)) {
+                invalid_output_buses += 1;
+            }
             if track.is_group()
                 || track.is_return()
                 || track.output_bus.is_some_and(|id| !group_ids.contains(&id))
@@ -2411,12 +2555,14 @@ impl Project {
             .map(|t| t.id)
             .collect();
         for track in &mut self.tracks {
+            let sends_before = track.sends.len();
             let mut seen = Vec::new();
             track.sends.retain(|send| {
                 let keep = return_ids.contains(&send.return_id) && !seen.contains(&send.return_id);
                 seen.push(send.return_id);
                 keep
             });
+            missing_send_targets += sends_before - track.sends.len();
             for send in &mut track.sends {
                 send.level = if send.level.is_finite() {
                     send.level.clamp(0.0, 1.0)
@@ -2427,19 +2573,202 @@ impl Project {
         }
 
         for marker in &mut self.markers {
-            repair_unique_id(&mut marker.id, &mut seen_ids, &mut next_fresh);
+            if repair_unique_id(&mut marker.id, &mut seen_ids, &mut next_fresh) {
+                id_repairs += 1;
+            }
             if marker.name.trim().is_empty() {
                 marker.name = "Marker".into();
             }
         }
         self.markers.sort_by_key(|m| m.tick);
+        if id_repairs > 0 {
+            notes.push(format!(
+                "reassigned {id_repairs} zero/duplicate entity ID(s)"
+            ));
+        }
+        if orphan_param_lanes > 0 {
+            notes.push(format!(
+                "stripped {orphan_param_lanes} orphan param automation lane(s)"
+            ));
+        }
+        if truncated_mod_targets > 0 {
+            notes.push(format!(
+                "truncated {truncated_mod_targets} excess modulator target(s)"
+            ));
+        }
+        if invalid_output_buses > 0 {
+            notes.push(format!(
+                "cleared {invalid_output_buses} invalid output bus assignment(s)"
+            ));
+        }
+        if missing_send_targets > 0 {
+            notes.push(format!(
+                "stripped {missing_send_targets} send(s) to missing returns"
+            ));
+        }
         self.ensure_valid_next_id();
-        self
+        (self, notes)
     }
 
-    /// Serializes this project to pretty-printed JSON.
+    /// Replaces every non-finite float in the project with a finite
+    /// fallback. `serde_json` serializes NaN/infinity as `null`, which
+    /// fails to deserialize back into `f32`/`f64` fields — one corrupt
+    /// volume or param lane would brick the whole saved project (and any
+    /// recovery snapshot). Idempotent; safe to call before serializing.
+    /// Returns how many non-finite floats were replaced.
+    pub fn sanitize_floats_for_save(&mut self) -> usize {
+        fn finite32(value: &mut f32, fallback: f32) -> bool {
+            if !value.is_finite() {
+                *value = fallback;
+                true
+            } else {
+                false
+            }
+        }
+        fn finite64(value: &mut f64, fallback: f64) -> bool {
+            if !value.is_finite() {
+                *value = fallback;
+                true
+            } else {
+                false
+            }
+        }
+        fn sanitize_lane(lane: &mut AutomationLane) -> usize {
+            let mut repaired = 0usize;
+            for point in &mut lane.points {
+                repaired += usize::from(finite32(&mut point.value, 0.0));
+                repaired += usize::from(finite32(&mut point.curve, 0.0));
+            }
+            repaired
+        }
+        fn sanitize_audio_clip(clip: &mut AudioClip) -> usize {
+            let mut repaired = usize::from(finite64(&mut clip.offset_secs, 0.0));
+            repaired += usize::from(finite32(&mut clip.gain, 1.0));
+            if clip.duration_secs.is_some_and(|secs| !secs.is_finite()) {
+                clip.duration_secs = None;
+                repaired += 1;
+            }
+            for marker in &mut clip.warp_markers {
+                repaired += usize::from(finite64(&mut marker.source_secs, clip.offset_secs));
+            }
+            for take in &mut clip.takes {
+                repaired += usize::from(finite64(&mut take.offset_secs, 0.0));
+            }
+            repaired
+        }
+        let mut repaired = 0usize;
+
+        if !self.transport.bpm.is_finite() {
+            self.transport.bpm = DEFAULT_BPM;
+            repaired += 1;
+        }
+        for point in &mut self.tempo_points {
+            repaired += finite64(&mut point.bpm, DEFAULT_BPM) as usize;
+        }
+        repaired += finite32(&mut self.master_volume, default_master_volume()) as usize;
+        repaired += [
+            self.master_delay.time_ms,
+            self.master_delay.feedback,
+            self.master_delay.mix,
+            self.master_reverb.size,
+            self.master_reverb.damping,
+            self.master_reverb.mix,
+        ]
+        .iter()
+        .filter(|value| !value.is_finite())
+        .count();
+        self.master_delay = self.master_delay.sanitized();
+        self.master_reverb = self.master_reverb.sanitized();
+        for track in &mut self.tracks {
+            repaired += finite32(&mut track.volume, 0.8) as usize;
+            repaired += finite32(&mut track.pan, 0.0) as usize;
+            repaired += finite32(&mut track.input_trim_db, 0.0) as usize;
+            repaired += finite32(&mut track.stereo_width, 1.0) as usize;
+            repaired += finite32(&mut track.patch.gain, 0.25) as usize;
+            repaired += [
+                track.patch.adsr.attack_secs,
+                track.patch.adsr.decay_secs,
+                track.patch.adsr.sustain_level,
+                track.patch.adsr.release_secs,
+                track.filter.cutoff_hz,
+                track.filter.resonance,
+            ]
+            .iter()
+            .filter(|value| !value.is_finite())
+            .count();
+            track.patch.adsr = track.patch.adsr.sanitized();
+            track.filter = track.filter.sanitized();
+            for send in &mut track.sends {
+                repaired += finite32(&mut send.level, 0.0) as usize;
+            }
+            repaired += sanitize_lane(&mut track.volume_automation);
+            repaired += sanitize_lane(&mut track.pan_automation);
+            for lane in &mut track.param_automation {
+                repaired += finite64(&mut lane.min, 0.0) as usize;
+                if !lane.max.is_finite() {
+                    lane.max = lane.min + 1.0;
+                    repaired += 1;
+                }
+                repaired += sanitize_lane(&mut lane.lane);
+            }
+            for modulator in &mut track.modulators {
+                match &mut modulator.source {
+                    ModSource::Lfo {
+                        rate_hz,
+                        sync_beats,
+                        phase,
+                        ..
+                    } => {
+                        repaired += finite32(rate_hz, 1.0) as usize;
+                        repaired += finite32(phase, 0.0) as usize;
+                        if sync_beats.is_some_and(|beats| !beats.is_finite()) {
+                            *sync_beats = None;
+                            repaired += 1;
+                        }
+                    }
+                    ModSource::EnvFollower {
+                        attack_ms,
+                        release_ms,
+                        ..
+                    } => {
+                        repaired += finite32(attack_ms, 10.0) as usize;
+                        repaired += finite32(release_ms, 100.0) as usize;
+                    }
+                    ModSource::Macro { value } => repaired += finite32(value, 0.0) as usize,
+                }
+                for target in &mut modulator.targets {
+                    repaired += finite32(&mut target.depth, 0.0) as usize;
+                }
+            }
+            for cfg in &mut track.note_fx {
+                match cfg {
+                    NoteFxConfig::Arpeggiator { gate, .. } => {
+                        repaired += finite32(gate, 0.5) as usize
+                    }
+                    NoteFxConfig::NoteChance { probability, .. } => {
+                        repaired += finite32(probability, 1.0) as usize
+                    }
+                    NoteFxConfig::Chord { .. } | NoteFxConfig::ScaleEnforcer { .. } => {}
+                }
+            }
+            for clip in &mut track.audio_clips {
+                repaired += sanitize_audio_clip(clip);
+            }
+            if let Some(frozen) = &mut track.frozen {
+                repaired += sanitize_audio_clip(frozen);
+            }
+        }
+        repaired
+    }
+
+    /// Serializes this project to pretty-printed JSON. A sanitized clone
+    /// is serialized so non-finite floats can never be written as `null`
+    /// (which the loader would reject, bricking the project).
     pub fn to_json_pretty(&self) -> Result<String, serde_json::Error> {
-        serde_json::to_string_pretty(self)
+        let mut sanitized = self.clone();
+        sanitized.sanitize_floats_for_save();
+        sanitized.format_version = CURRENT_FORMAT_VERSION;
+        serde_json::to_string_pretty(&sanitized)
     }
 
     /// Estimates expanded loop note/control/audio-schedule sizes without
@@ -2530,12 +2859,27 @@ impl Project {
 
     /// Parses a project from JSON and sanitizes all fields, IDs, and playback state.
     pub fn from_json(json: &str) -> Result<Self, serde_json::Error> {
+        Ok(Self::from_json_with_report(json)?.0)
+    }
+
+    /// Like [`Self::from_json`], but also returns the repair notes
+    /// collected while sanitizing (empty for a clean load; a silent
+    /// legacy `format_version` 0 upgrade is not a repair). Files with a
+    /// `format_version` newer than [`CURRENT_FORMAT_VERSION`] are
+    /// rejected so they cannot be silently downgraded on re-save.
+    pub fn from_json_with_report(json: &str) -> Result<(Self, Vec<String>), serde_json::Error> {
         let parsed: Self = serde_json::from_str(json)?;
-        let sanitized = parsed.sanitized();
+        if parsed.format_version > CURRENT_FORMAT_VERSION {
+            return Err(<serde_json::Error as serde::de::Error>::custom(format!(
+                "project file requires a newer version of OverDAW                  (format_version {}, current {})",
+                parsed.format_version, CURRENT_FORMAT_VERSION
+            )));
+        }
+        let (sanitized, notes) = parsed.sanitized_with_report();
         sanitized
             .validate_loop_budgets()
             .map_err(<serde_json::Error as serde::de::Error>::custom)?;
-        Ok(sanitized)
+        Ok((sanitized, notes))
     }
 
     /// Writes pretty-printed JSON to `path`.
@@ -2553,8 +2897,14 @@ impl Project {
 
     /// Reads and sanitizes a saved project file from `path`.
     pub fn load_from_file(path: &Path) -> std::io::Result<Self> {
+        Ok(Self::load_from_file_with_report(path)?.0)
+    }
+
+    /// Like [`Self::load_from_file`], but also returns repair notes.
+    pub fn load_from_file_with_report(path: &Path) -> std::io::Result<(Self, Vec<String>)> {
         let json = std::fs::read_to_string(path)?;
-        Self::from_json(&json).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+        Self::from_json_with_report(&json)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
     }
 
     /// Allocates a globally unique positive identifier within this project.
@@ -2688,6 +3038,7 @@ impl Project {
 
         Self {
             name: "OverDAW Starter".to_owned(),
+            format_version: CURRENT_FORMAT_VERSION,
             transport: TransportState {
                 playing: false,
                 bpm: DEFAULT_BPM,
@@ -4642,7 +4993,23 @@ impl Project {
     /// Source-audio seconds between two song ticks of `clip` (slip/section
     /// splits), following warp markers and loop phase.
     fn source_secs_between(clip: &AudioClip, tempo: &TempoMap, from: u64, to: u64) -> f64 {
-        (clip.source_secs_at_tick(to, tempo) - clip.source_secs_at_tick(from, tempo)).max(0.0)
+        (Self::source_secs_at_interval_end(clip, tempo, from, to)
+            - clip.source_secs_at_tick(from, tempo))
+        .max(0.0)
+    }
+
+    /// Source position at the end of `[from, to)`: a `to` landing exactly
+    /// on a loop-cycle boundary evaluates at the cycle end instead of
+    /// wrapping back to the cycle start.
+    fn source_secs_at_interval_end(clip: &AudioClip, tempo: &TempoMap, from: u64, to: u64) -> f64 {
+        if clip.looped && to > from && to > clip.start_tick {
+            let cycle = clip.loop_cycle_ticks().max(1);
+            let rel = to.saturating_sub(clip.start_tick);
+            if rel.is_multiple_of(cycle) {
+                return clip.source_secs_at_cycle_offset(cycle, tempo);
+            }
+        }
+        clip.source_secs_at_tick(to, tempo)
     }
 
     /// One unlooped slice of `clip` covering `[from, to)`: source offset is
@@ -4663,8 +5030,10 @@ impl Project {
         piece.offset_secs = clip.source_secs_at_tick(from, tempo);
         let delta = piece.offset_secs - clip.offset_secs;
         if clip.follow_tempo || !clip.warp_markers.is_empty() {
-            piece.duration_secs =
-                Some((clip.source_secs_at_tick(to, tempo) - piece.offset_secs).max(0.0));
+            piece.duration_secs = Some(
+                (Self::source_secs_at_interval_end(clip, tempo, from, to) - piece.offset_secs)
+                    .max(0.0),
+            );
         }
         piece.takes = clip
             .takes
@@ -4890,6 +5259,149 @@ impl Project {
         track.audio_clips.splice(pos..pos + 1, pieces);
         self.next_id = next_id;
         Some(ids)
+    }
+
+    /// Left-trims (or extends) an audio clip so it starts at `next_start`.
+    ///
+    /// Looped clips trimmed inward are replaced by slice pieces
+    /// ([`Self::audio_slice_pieces`]): a partial lead-in stays unlooped at
+    /// its in-cycle phase and the cycle-aligned remainder keeps looping
+    /// from the original offset — shifting `offset_secs` on a still-looped
+    /// clip would replay the wrong window every cycle. Outward extension
+    /// of a looped clip is only clean by whole cycles (phase preserved),
+    /// or by backing into source before the loop window when available
+    /// (prepended as an unlooped piece). Non-looped clips slip `offset_secs`
+    /// along the warp curve, prune markers at/before `next_start`, and
+    /// keep the remaining warped `duration_secs`.
+    ///
+    /// Returns the ID of the piece that keeps the original clip ID (the
+    /// first piece when trimming inward, the looped remainder when
+    /// extending outward), or `None` when the trim is invalid (frozen
+    /// track, missing clip, `next_start` outside the clip, or an outward
+    /// extension beyond the available source).
+    pub fn trim_audio_clip_start(
+        &mut self,
+        track_id: u64,
+        clip_id: u64,
+        next_start: u64,
+    ) -> Option<u64> {
+        let tempo = self.tempo_map();
+        let clip = self.audio_clip(track_id, clip_id)?.clone();
+        if self.track(track_id).is_some_and(|t| t.is_frozen()) {
+            return None;
+        }
+        let start = clip.start_tick;
+        let end = clip.end_tick();
+        if next_start >= end || next_start == start {
+            return None;
+        }
+        let mut next_id = self.next_id.max(1);
+        let mut allocate = || {
+            let id = next_id;
+            next_id = next_id.saturating_add(1);
+            id
+        };
+
+        if clip.looped && next_start > start {
+            let mut pieces =
+                Self::audio_slice_pieces(&mut allocate, &clip, next_start, end, &tempo, clip.id);
+            // The original fade-in is trimmed away with the removed audio;
+            // inner boundaries already have their fades zeroed by slicing.
+            if let Some(first) = pieces.first_mut() {
+                let elapsed = next_start.saturating_sub(start);
+                first.fade_in_ticks = first.fade_in_ticks.saturating_sub(elapsed);
+            }
+            let first_id = pieces.first().map(|piece| piece.id)?;
+            let track = self.track_mut(track_id)?;
+            let pos = track.audio_clips.iter().position(|c| c.id == clip_id)?;
+            track.audio_clips.splice(pos..pos + 1, pieces);
+            self.next_id = next_id;
+            return Some(first_id);
+        }
+
+        if clip.looped && next_start < start {
+            let cycle = clip.loop_cycle_ticks().max(1);
+            let back = start - next_start;
+            if back.is_multiple_of(cycle) {
+                // Whole-cycle extension: phase and offset are unchanged.
+                let track = self.track_mut(track_id)?;
+                let pos = track.audio_clips.iter().position(|c| c.id == clip_id)?;
+                let extended = track.audio_clips[pos].length_ticks.saturating_add(back);
+                track.audio_clips[pos].start_tick = next_start;
+                track.audio_clips[pos].set_length_ticks(extended);
+                return Some(clip_id);
+            }
+            // Partial extension: back into the source before the loop
+            // window, if there is enough of it. Evaluate the de-looped
+            // clip's warp curve extrapolated before its start.
+            let mut probe = clip.clone();
+            probe.looped = false;
+            probe.loop_length_ticks = None;
+            probe.length_ticks = cycle;
+            let candidate = probe.source_secs_at_tick(next_start, &tempo);
+            if candidate < -1e-9 {
+                return None;
+            }
+            let candidate = candidate.max(0.0);
+            let back_secs = (clip.offset_secs - candidate).max(0.0);
+            let prepend_id = allocate();
+            let mut prepend = clip.clone();
+            prepend.id = prepend_id;
+            prepend.start_tick = next_start;
+            prepend.looped = false;
+            prepend.loop_length_ticks = None;
+            prepend.set_length_ticks(back);
+            prepend.offset_secs = candidate;
+            if clip.follow_tempo || !clip.warp_markers.is_empty() {
+                prepend.duration_secs = Some(back_secs);
+            }
+            let delta = candidate - clip.offset_secs;
+            for take in &mut prepend.takes {
+                take.offset_secs = (take.offset_secs + delta).max(0.0);
+            }
+            prepend
+                .warp_markers
+                .retain(|marker| marker.clip_tick > next_start && marker.clip_tick < start);
+            let mut remainder = clip.clone();
+            remainder.fade_in_ticks = 0;
+            let track = self.track_mut(track_id)?;
+            let pos = track.audio_clips.iter().position(|c| c.id == clip_id)?;
+            track.audio_clips.splice(pos..pos + 1, [prepend, remainder]);
+            self.next_id = next_id;
+            return Some(clip_id);
+        }
+
+        // Non-looped: slip along the warp curve, prune stale markers, and
+        // preserve the remaining warped duration (set_length_ticks would
+        // otherwise clear it for non-follow-tempo clips).
+        let new_offset = clip.source_secs_at_tick(next_start, &tempo);
+        if new_offset < -1e-9 {
+            return None;
+        }
+        let new_offset = new_offset.max(0.0);
+        let end_secs = clip.offset_secs + clip.source_duration_secs(&tempo);
+        let remaining_secs = (end_secs - new_offset).max(0.0);
+        let retained: Vec<WarpMarker> = clip
+            .warp_markers
+            .iter()
+            .copied()
+            .filter(|marker| marker.clip_tick > next_start && marker.clip_tick < end)
+            .collect();
+        let warp_duration = (!retained.is_empty() || clip.follow_tempo).then_some(remaining_secs);
+        let delta = new_offset - clip.offset_secs;
+        let track = self.track_mut(track_id)?;
+        let target = track.audio_clips.iter_mut().find(|c| c.id == clip_id)?;
+        target.start_tick = next_start;
+        target.set_length_ticks(end.saturating_sub(next_start).max(1));
+        target.offset_secs = new_offset;
+        for take in &mut target.takes {
+            take.offset_secs = (take.offset_secs + delta).max(0.0);
+        }
+        target.warp_markers = retained;
+        if let Some(duration) = warp_duration {
+            target.duration_secs = Some(duration);
+        }
+        Some(clip_id)
     }
 
     /// Inserts `length_ticks` of silence at `at_tick`: clips straddling the
@@ -5579,12 +6091,15 @@ const fn splitmix64(state: u64) -> u64 {
     z ^ (z >> 31)
 }
 
-fn repair_unique_id(id: &mut u64, seen_ids: &mut HashSet<u64>, next_fresh: &mut u64) {
+fn repair_unique_id(id: &mut u64, seen_ids: &mut HashSet<u64>, next_fresh: &mut u64) -> bool {
     if *id == 0 || !seen_ids.insert(*id) {
         let assigned = *next_fresh;
         *next_fresh = next_fresh.saturating_add(1);
         *id = assigned;
         seen_ids.insert(assigned);
+        true
+    } else {
+        false
     }
 }
 
@@ -8437,5 +8952,300 @@ mod tests {
             );
             seen.extend(piece_ids);
         }
+    }
+    fn looped_follow_fixture() -> (Project, u64, u64) {
+        let mut project = Project::default();
+        let track = project.add_track("Audio").unwrap();
+        let id = project
+            .add_audio_clip(track, "Loop", "loop.wav", 0, 3_840)
+            .unwrap();
+        let tempo = project.tempo_map();
+        let clip = project.audio_clip_mut(track, id).unwrap();
+        clip.looped = true;
+        clip.loop_length_ticks = Some(1_920);
+        clip.duration_secs = Some(1.0);
+        clip.set_follow_tempo(false, &tempo);
+        clip.follow_tempo = true;
+        (project, track, id)
+    }
+
+    #[test]
+    fn split_looped_follow_clip_at_half_cycle_keeps_slice_duration() {
+        let (mut project, track, id) = looped_follow_fixture();
+        let ids = project.split_audio_clip(track, id, 960).unwrap();
+        assert_eq!(ids.len(), 3);
+        let clips = &project.track(track).unwrap().audio_clips;
+        let lead = &clips[0];
+        assert!(lead.looped);
+        assert!((lead.offset_secs - 0.0).abs() < 1e-9);
+        assert_eq!(lead.duration_secs, Some(1.0));
+        let tail = &clips[1];
+        assert!(!tail.looped);
+        assert_eq!(tail.start_tick, 960);
+        assert!(
+            (tail.offset_secs - 0.5).abs() < 1e-9,
+            "got {}",
+            tail.offset_secs
+        );
+        assert_eq!(tail.duration_secs, Some(0.5));
+        let rest = &clips[2];
+        assert!(rest.looped);
+        assert_eq!(rest.start_tick, 1_920);
+        assert!((rest.offset_secs - 0.0).abs() < 1e-9);
+        assert_eq!(rest.duration_secs, Some(1.0));
+    }
+
+    #[test]
+    fn split_looped_warped_clip_at_half_cycle_keeps_warp_duration() {
+        let (mut project, track, id) = looped_follow_fixture();
+        project.audio_clip_mut(track, id).unwrap().warp_markers = vec![WarpMarker {
+            clip_tick: 960,
+            source_secs: 0.75,
+        }];
+        let _ids = project.split_audio_clip(track, id, 960).unwrap();
+        let clips = &project.track(track).unwrap().audio_clips;
+        let tail = &clips[1];
+        assert_eq!(tail.start_tick, 960);
+        assert!(
+            (tail.offset_secs - 0.75).abs() < 1e-9,
+            "got {}",
+            tail.offset_secs
+        );
+        assert_eq!(tail.duration_secs, Some(0.25));
+    }
+
+    #[test]
+    fn trim_looped_audio_inward_slices_into_partial_and_loop() {
+        let mut project = Project::default();
+        let track = project.add_track("Audio").unwrap();
+        let id = project
+            .add_audio_clip(track, "Loop", "loop.wav", 0, 7_680)
+            .unwrap();
+        {
+            let clip = project.audio_clip_mut(track, id).unwrap();
+            clip.looped = true;
+            clip.loop_length_ticks = Some(1_920);
+            clip.duration_secs = Some(1.0);
+            clip.follow_tempo = true;
+        }
+        assert_eq!(project.trim_audio_clip_start(track, id, 960), Some(id));
+        let clips = &project.track(track).unwrap().audio_clips;
+        assert_eq!(clips.len(), 2, "{clips:?}");
+        assert!(!clips[0].looped);
+        assert_eq!(clips[0].start_tick, 960);
+        assert!((clips[0].offset_secs - 0.5).abs() < 1e-9);
+        assert_eq!(clips[0].duration_secs, Some(0.5));
+        assert!(clips[1].looped);
+        assert_eq!(clips[1].start_tick, 1_920);
+        assert!((clips[1].offset_secs - 0.0).abs() < 1e-9);
+        assert_eq!(clips[1].duration_secs, Some(1.0));
+        assert_eq!(clips[1].length_ticks, 7_680 - 1_920);
+    }
+
+    #[test]
+    fn trim_warped_non_follow_clip_past_marker_prunes_and_keeps_duration() {
+        let mut project = Project::default();
+        let track = project.add_track("Audio").unwrap();
+        let id = project
+            .add_audio_clip(track, "Warp", "warp.wav", 0, 3_840)
+            .unwrap();
+        {
+            let clip = project.audio_clip_mut(track, id).unwrap();
+            clip.duration_secs = Some(2.0);
+            clip.follow_tempo = false;
+            clip.warp_markers = vec![
+                WarpMarker {
+                    clip_tick: 960,
+                    source_secs: 0.75,
+                },
+                WarpMarker {
+                    clip_tick: 2_880,
+                    source_secs: 1.75,
+                },
+            ];
+        }
+        assert_eq!(project.trim_audio_clip_start(track, id, 1_920), Some(id));
+        let clip = project.audio_clip(track, id).unwrap();
+        assert!(
+            (clip.offset_secs - 1.25).abs() < 1e-9,
+            "got {}",
+            clip.offset_secs
+        );
+        assert_eq!(clip.warp_markers.len(), 1);
+        assert_eq!(clip.warp_markers[0].clip_tick, 2_880);
+        assert_eq!(clip.duration_secs, Some(0.75));
+    }
+    #[test]
+    fn non_finite_floats_never_serialize_as_null() {
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        project.track_mut(track).unwrap().volume = f32::NAN;
+        project.tracks[0].param_automation.push(ParamLane {
+            slot: 1,
+            param_id: 7,
+            name: "Gain".to_owned(),
+            min: f64::NAN,
+            max: f64::INFINITY,
+            stepped: false,
+            lane: AutomationLane::default(),
+        });
+        let clip_id = project
+            .add_audio_clip(track, "Take", "take.wav", 0, 960)
+            .unwrap();
+        let clip = project.audio_clip_mut(track, clip_id).unwrap();
+        clip.gain = f32::NAN;
+        clip.offset_secs = f64::INFINITY;
+        clip.duration_secs = Some(f64::NAN);
+
+        let json = project.to_json_pretty().unwrap();
+        let reloaded = Project::from_json(&json).unwrap();
+        let track_ref = reloaded.track(track).unwrap();
+        assert!(track_ref.volume.is_finite());
+        assert!(
+            track_ref
+                .param_automation
+                .iter()
+                .all(|lane| lane.min.is_finite() && lane.max.is_finite()),
+            "surviving param lanes are finite (orphan lanes may be dropped)"
+        );
+        let clip_ref = reloaded.audio_clip(track, clip_id).unwrap();
+        assert!(clip_ref.gain.is_finite());
+        assert!(clip_ref.offset_secs.is_finite());
+    }
+    #[test]
+    fn trim_unwarped_follow_tempo_clip_updates_duration() {
+        let mut project = Project::default();
+        let track = project.add_track("Audio").unwrap();
+        let id = project
+            .add_audio_clip(track, "Take", "take.wav", 0, 3_840)
+            .unwrap();
+        {
+            let clip = project.audio_clip_mut(track, id).unwrap();
+            clip.follow_tempo = true;
+            clip.duration_secs = Some(2.0);
+        }
+        assert_eq!(project.trim_audio_clip_start(track, id, 1_920), Some(id));
+        let clip = project.audio_clip(track, id).unwrap();
+        assert!(
+            (clip.offset_secs - 1.0).abs() < 1e-9,
+            "got {}",
+            clip.offset_secs
+        );
+        assert_eq!(clip.duration_secs, Some(1.0));
+    }
+    #[test]
+    fn legacy_project_without_format_version_upgrades_silently() {
+        let json = Project::demo_4bar().to_json_pretty().unwrap();
+        assert!(json.contains("\"format_version\": 1"), "stamped on save");
+        let legacy = json.replace("\"format_version\": 1,\n", "");
+        assert!(!legacy.contains("format_version"));
+        let (loaded, notes) = Project::from_json_with_report(&legacy).unwrap();
+        assert!(
+            notes.is_empty(),
+            "0 -> 1 upgrade alone is not a repair: {notes:?}"
+        );
+        assert_eq!(loaded.format_version, CURRENT_FORMAT_VERSION);
+        let resaved = loaded.to_json_pretty().unwrap();
+        assert!(resaved.contains("\"format_version\": 1"));
+    }
+
+    #[test]
+    fn future_format_version_is_rejected() {
+        let json = Project::demo_4bar().to_json_pretty().unwrap();
+        let future = json.replace("\"format_version\": 1", "\"format_version\": 999");
+        let err = Project::from_json_with_report(&future).unwrap_err();
+        assert!(
+            err.to_string().contains("newer version of OverDAW"),
+            "clear version error: {err}"
+        );
+        assert!(Project::from_json(&future).is_err());
+    }
+
+    #[test]
+    fn sanitized_with_report_records_repairs() {
+        let mut project = Project::demo_4bar();
+        // Duplicate track ID (the added track takes tracks[0]'s id).
+        let first_id = project.tracks[0].id;
+        let second = project.add_track("Second").unwrap();
+        project.track_mut(second).unwrap().id = first_id;
+        // Invalid output bus.
+        project.tracks[0].output_bus = Some(999_999);
+        // MAX_TRACKS + 2 tracks.
+        while project.tracks.len() < MAX_TRACKS + 2 {
+            let mut extra = project.tracks[0].clone();
+            extra.id = 100_000 + project.tracks.len() as u64;
+            project.tracks.push(extra);
+        }
+        let (clean, notes) = project.sanitized_with_report();
+        assert_eq!(clean.tracks.len(), MAX_TRACKS);
+        assert!(
+            notes.iter().any(|n| n.contains("truncated")),
+            "truncation noted: {notes:?}"
+        );
+        assert!(
+            notes.iter().any(|n| n.contains("zero/duplicate")),
+            "duplicate IDs noted: {notes:?}"
+        );
+        assert!(
+            notes.iter().any(|n| n.contains("output bus")),
+            "invalid bus noted: {notes:?}"
+        );
+        // IDs are unique and nonzero after repair.
+        let mut ids: Vec<u64> = clean.tracks.iter().map(|t| t.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), clean.tracks.len());
+        assert!(ids.iter().all(|&id| id > 0));
+    }
+    #[test]
+    fn state_blob_serializes_as_base64_string() {
+        for len in [0_usize, 1, 2, 3, 1024] {
+            let data: Vec<u8> = (0..len)
+                .map(|i| {
+                    if i % 97 == 0 {
+                        0
+                    } else if i % 89 == 0 {
+                        0xFF
+                    } else {
+                        (i * 31 % 256) as u8
+                    }
+                })
+                .collect();
+            let config = ClapPluginConfig {
+                bundle_path: "x.clap".to_owned(),
+                plugin_id: "p".to_owned(),
+                state_blob: data.clone().into(),
+                ..Default::default()
+            };
+            let json = serde_json::to_string(&config).unwrap();
+            assert!(
+                json.contains("\"state_blob\":\""),
+                "len {len} serializes as a string: {json}"
+            );
+            assert!(!json.contains("\"state_blob\":["));
+            if len == 1024 {
+                let legacy_len = serde_json::to_string(&data).unwrap().len();
+                assert!(
+                    json.len() < legacy_len,
+                    "base64 ({}) smaller than legacy array ({legacy_len})",
+                    json.len()
+                );
+            }
+            let back: ClapPluginConfig = serde_json::from_str(&json).unwrap();
+            assert_eq!(&*back.state_blob, data.as_slice(), "len {len} round-trips");
+        }
+    }
+
+    #[test]
+    fn state_blob_deserializes_legacy_integer_array() {
+        let legacy =
+            r#"{"bundle_path":"x.clap","plugin_id":"p","state_blob":[79,68,83,76,0,255,42]}"#;
+        let config: ClapPluginConfig = serde_json::from_str(legacy).unwrap();
+        assert_eq!(&*config.state_blob, &[79, 68, 83, 76, 0, 255, 42]);
+        let resaved = serde_json::to_string(&config).unwrap();
+        assert!(
+            resaved.contains("\"state_blob\":\"T0RTTAD/Kg==\""),
+            "re-serializes as base64: {resaved}"
+        );
     }
 }

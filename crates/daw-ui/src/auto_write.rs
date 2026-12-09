@@ -107,10 +107,15 @@ impl DawApp {
         }
     }
 
-    /// Per-frame housekeeping: Touch finishes shortly after release (with a
+    /// Per-frame housekeeping: Touch finishes on pointer release (with a
     /// return ramp), Latch keeps writing the held value until playback
     /// stops, and any session finalizes when the transport stops.
-    pub(crate) fn poll_auto_write(&mut self, ui_time: f64) {
+    /// `control_held` is whether the pointer is currently down: while a
+    /// Touch control is held still, widgets stop emitting `changed()`
+    /// events, so the heartbeat here refreshes `last_call` and keeps
+    /// writing the held value at the playhead instead of letting the
+    /// session time out mid-drag.
+    pub(crate) fn poll_auto_write(&mut self, ui_time: f64, control_held: bool) {
         use crate::timeline::AutoWriteMode;
 
         let Some(session) = self.auto_session.clone() else {
@@ -118,6 +123,23 @@ impl DawApp {
         };
         if !self.project.transport.playing || self.timeline.auto_write_mode == AutoWriteMode::Read {
             self.finish_auto_write(ui_time);
+            return;
+        }
+        if self.timeline.auto_write_mode == AutoWriteMode::Touch {
+            if control_held {
+                if self.transport.playhead_tick == session.last_write_tick {
+                    if let Some(active) = &mut self.auto_session {
+                        active.last_call = ui_time;
+                    }
+                } else {
+                    let (track_id, kind, value) =
+                        (session.track_id, session.kind.clone(), session.last_value);
+                    self.note_auto_write(track_id, kind, value, ui_time);
+                }
+                return;
+            }
+            // Released: finalize now, no arbitrary 50 ms grace period.
+            self.finish_auto_write_touch(ui_time);
             return;
         }
         if ui_time - session.last_call < 0.05 {
@@ -312,7 +334,7 @@ mod tests {
         app.transport.playhead_tick = 960;
         app.note_auto_write(track, AutoLaneKind::Volume, 0.8, 0.02);
         // Released: poll finishes with a return ramp to the underlying value.
-        app.poll_auto_write(0.2);
+        app.poll_auto_write(0.2, false);
         assert!(app.auto_session.is_none());
         let lane = &app.project.track(track).unwrap().volume_automation;
         assert!(lane.enabled);
@@ -334,7 +356,7 @@ mod tests {
         app.project.track_mut(track).unwrap().volume = 0.5;
         app.transport.playhead_tick = 0;
         app.note_auto_write_with_snapshot(track, AutoLaneKind::Volume, 0.5, 0.0, Some(before));
-        app.poll_auto_write(0.2);
+        app.poll_auto_write(0.2, false);
         let lane = &app.project.track(track).unwrap().volume_automation;
         let ramp = lane.points.last().unwrap();
         assert_eq!(
@@ -353,7 +375,7 @@ mod tests {
         app.transport.playhead_tick = 0;
         app.note_auto_write(track, AutoLaneKind::Volume, 0.5, 0.0);
         app.project.track_mut(track).unwrap().volume = 0.5;
-        app.poll_auto_write(0.2);
+        app.poll_auto_write(0.2, false);
         assert_eq!(app.history.undo_len(), 1);
         assert!(!app.history.end_gesture(&app.project));
         assert_eq!(app.history.undo_len(), 1);
@@ -368,7 +390,7 @@ mod tests {
         app.note_auto_write(track, AutoLaneKind::Pan, -0.25, 0.01);
         // Slider released, playback continues: poll keeps writing the held value.
         app.transport.playhead_tick = 960;
-        app.poll_auto_write(0.1);
+        app.poll_auto_write(0.1, false);
         assert!(app.auto_session.is_some(), "latch session persists");
         let lane = &app.project.track(track).unwrap().pan_automation;
         assert!(
@@ -378,7 +400,44 @@ mod tests {
         );
         // Stopping finalizes (thins) and clears the session.
         app.project.transport.playing = false;
-        app.poll_auto_write(0.2);
+        app.poll_auto_write(0.2, false);
         assert!(app.auto_session.is_none());
+    }
+    #[test]
+    fn touch_held_still_does_not_finish_until_release() {
+        let (mut app, track) = playing_app(AutoWriteMode::Touch);
+        app.transport.playhead_tick = 0;
+        app.note_auto_write(track, AutoLaneKind::Volume, 0.5, 0.0);
+        // Held steady at 0.5 for 0.25 s of playback: no changed() events,
+        // only the held heartbeat. The session must survive and no return
+        // ramp may be written yet.
+        for step in 1..=5_u64 {
+            app.transport.playhead_tick = step * 480;
+            app.poll_auto_write(0.05 * step as f64, true);
+            assert!(
+                app.auto_session.is_some(),
+                "held Touch session finished early at step {step}"
+            );
+        }
+        let lane = &app.project.track(track).unwrap().volume_automation;
+        assert!(
+            lane.points.iter().all(|p| p.value == 0.5),
+            "no premature return ramp while held: {:?}",
+            lane.points
+        );
+        assert!(
+            lane.points.iter().any(|p| p.tick == 2_400),
+            "heartbeat kept writing at the playhead: {:?}",
+            lane.points
+        );
+        // Release finalizes immediately (next poll, no 50 ms wait).
+        app.poll_auto_write(0.26, false);
+        assert!(app.auto_session.is_none(), "release finalizes the session");
+        let lane = &app.project.track(track).unwrap().volume_automation;
+        assert!(
+            lane.points.iter().any(|p| p.tick == 2_401),
+            "return ramp written on release: {:?}",
+            lane.points
+        );
     }
 }

@@ -266,6 +266,7 @@ pub fn run_requested() -> Option<io::Result<()>> {
                     frames_written: 0,
                     duration_secs: 0.0,
                     peak_amplitude: 0.0,
+                    latency_capped: false,
                 };
                 // Pre-flight collision check: without overwrite consent, fail
                 // before rendering any stem rather than clobbering (or
@@ -382,6 +383,7 @@ pub fn run_requested() -> Option<io::Result<()>> {
                             aggregate.duration_secs += summary.duration_secs;
                             aggregate.peak_amplitude =
                                 aggregate.peak_amplitude.max(summary.peak_amplitude);
+                            aggregate.latency_capped |= summary.latency_capped;
                         }
                         Err(err) => {
                             failure = Some(err);

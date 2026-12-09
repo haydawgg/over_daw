@@ -44,7 +44,7 @@ pub(crate) struct MediaLoader {
     requests: Sender<Request>,
     replies: Receiver<Reply>,
     pending: HashSet<PathBuf>,
-    pending_tempo: HashSet<u64>,
+    pending_tempo: HashSet<(u64, u64)>,
     jobs: usize,
 }
 
@@ -127,13 +127,15 @@ impl DawApp {
             .iter()
             .flat_map(|t| t.playback_audio_clips())
         {
-            if !self.media_loader.pending_tempo.contains(&clip.id)
-                && let Some(render) = self.audio_cache.pending_tempo_render(clip, &tempo)
-                && self
-                    .media_loader
-                    .request(PathBuf::from(&clip.file_path), MediaUse::Tempo(render))
-            {
-                self.media_loader.pending_tempo.insert(clip.id);
+            for render in self.audio_cache.pending_tempo_renders(clip, &tempo) {
+                let key = (render.clip_id, render.iter_index);
+                if !self.media_loader.pending_tempo.contains(&key)
+                    && self
+                        .media_loader
+                        .request(PathBuf::from(&clip.file_path), MediaUse::Tempo(render))
+                {
+                    self.media_loader.pending_tempo.insert(key);
+                }
             }
         }
         let (schedule, _) = self.audio_cache.build_cached_schedule(&self.project);
@@ -196,7 +198,9 @@ impl DawApp {
             }
             self.media_loader.jobs -= 1;
             if let MediaUse::Tempo(render) = usage {
-                self.media_loader.pending_tempo.remove(&render.clip_id);
+                self.media_loader
+                    .pending_tempo
+                    .remove(&(render.clip_id, render.iter_index));
                 if references(&self.project, &path) {
                     if let Err(error) = &decoded {
                         self.set_status(
@@ -340,14 +344,16 @@ impl DawApp {
                             self.gesture_in_progress = false;
                         }
                         let before = self.project.clone();
+                        let new_path = path.to_string_lossy().into_owned();
+                        let new_duration = buffer.duration_secs();
                         for clip in self
                             .project
                             .tracks
                             .iter_mut()
                             .filter(|track| {
                                 track
-                                    .media_clips()
-                                    .any(|clip| Path::new(&clip.file_path) == previous)
+                                    .all_media_paths()
+                                    .any(|media| Path::new(media) == previous)
                             })
                             .flat_map(|track| {
                                 let track = &mut **track;
@@ -355,7 +361,22 @@ impl DawApp {
                             })
                         {
                             if Path::new(&clip.file_path) == previous {
-                                clip.file_path = path.to_string_lossy().into_owned();
+                                clip.file_path = new_path.clone();
+                                // Refresh a stale/absent duration against
+                                // the newly linked file's actual length.
+                                let refresh = match clip.duration_secs {
+                                    None => true,
+                                    Some(duration) => clip.offset_secs + duration > new_duration,
+                                };
+                                if refresh {
+                                    clip.duration_secs =
+                                        Some((new_duration - clip.offset_secs).max(0.0));
+                                }
+                            }
+                            for take in &mut clip.takes {
+                                if Path::new(&take.file_path) == previous {
+                                    take.file_path = new_path.clone();
+                                }
                             }
                         }
                         self.history.record_snapshot(&before);
@@ -380,4 +401,65 @@ fn references(project: &Project, path: &Path) -> bool {
         .iter()
         .flat_map(|t| t.all_media_paths())
         .any(|media_path| Path::new(media_path) == path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relink_updates_inactive_take_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let replacement = dir.path().join("replacement.wav");
+        let missing = dir.path().join("missing.wav");
+        daw_engine::write_recording_wav(&replacement, 8_000, &[0.1; 16_000]).unwrap();
+
+        let mut app = crate::DawApp::new();
+        let track = app.project.tracks[0].id;
+        let clip_id = app
+            .project
+            .add_audio_clip(track, "Take", "present.wav", 0, 960)
+            .unwrap();
+        let clip = app.project.audio_clip_mut(track, clip_id).unwrap();
+        clip.takes = vec![
+            daw_core::AudioTake {
+                name: "Take 1".to_owned(),
+                file_path: "present.wav".to_owned(),
+                offset_secs: 0.0,
+            },
+            daw_core::AudioTake {
+                name: "Take 2".to_owned(),
+                file_path: missing.to_string_lossy().into_owned(),
+                offset_secs: 0.2,
+            },
+        ];
+        clip.active_take = 0;
+
+        app.relink_audio(missing.clone(), replacement.clone());
+        for _ in 0..300 {
+            app.poll_media(0.0);
+            let updated = app
+                .project
+                .audio_clip(track, clip_id)
+                .unwrap()
+                .takes
+                .iter()
+                .any(|take| Path::new(&take.file_path) == replacement);
+            if updated {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let clip = app.project.audio_clip(track, clip_id).unwrap();
+        assert_eq!(clip.file_path, "present.wav", "active file untouched");
+        assert_eq!(
+            clip.takes[1].file_path,
+            replacement.to_string_lossy(),
+            "inactive take relinked"
+        );
+        assert!(
+            !references(&app.project, &missing),
+            "old missing path no longer referenced"
+        );
+    }
 }

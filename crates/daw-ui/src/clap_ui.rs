@@ -518,6 +518,22 @@ impl DawApp {
                 let slot = index as u8 + 1;
                 match edit {
                     ChainEdit::Remove if index < len => {
+                        match self.clap.editor_slot {
+                            Some((owner, daw_engine::clap_host::ClapPluginRole::Effect(i)))
+                                if owner == track_id && usize::from(i) == index =>
+                            {
+                                self.clap.editor_slot = None;
+                            }
+                            Some((owner, daw_engine::clap_host::ClapPluginRole::Effect(i)))
+                                if owner == track_id && usize::from(i) > index =>
+                            {
+                                self.clap.editor_slot = Some((
+                                    track_id,
+                                    daw_engine::clap_host::ClapPluginRole::Effect(i - 1),
+                                ));
+                            }
+                            _ => {}
+                        }
                         track.clap_effects.remove(index);
                         track.remap_param_slots(|s| match s.cmp(&slot) {
                             std::cmp::Ordering::Less => Some(s),
@@ -531,6 +547,27 @@ impl DawApp {
                         });
                     }
                     ChainEdit::MoveUp if index > 0 && index < len => {
+                        match self.clap.editor_slot {
+                            Some((owner, daw_engine::clap_host::ClapPluginRole::Effect(i)))
+                                if owner == track_id && usize::from(i) == index =>
+                            {
+                                self.clap.editor_slot = Some((
+                                    track_id,
+                                    daw_engine::clap_host::ClapPluginRole::Effect(
+                                        (index - 1) as u8,
+                                    ),
+                                ));
+                            }
+                            Some((owner, daw_engine::clap_host::ClapPluginRole::Effect(i)))
+                                if owner == track_id && usize::from(i) == index - 1 =>
+                            {
+                                self.clap.editor_slot = Some((
+                                    track_id,
+                                    daw_engine::clap_host::ClapPluginRole::Effect(index as u8),
+                                ));
+                            }
+                            _ => {}
+                        }
                         track.clap_effects.swap(index - 1, index);
                         track.remap_param_slots(|s| {
                             Some(if s == slot {
@@ -552,6 +589,27 @@ impl DawApp {
                         });
                     }
                     ChainEdit::MoveDown if index + 1 < len => {
+                        match self.clap.editor_slot {
+                            Some((owner, daw_engine::clap_host::ClapPluginRole::Effect(i)))
+                                if owner == track_id && usize::from(i) == index =>
+                            {
+                                self.clap.editor_slot = Some((
+                                    track_id,
+                                    daw_engine::clap_host::ClapPluginRole::Effect(
+                                        (index + 1) as u8,
+                                    ),
+                                ));
+                            }
+                            Some((owner, daw_engine::clap_host::ClapPluginRole::Effect(i)))
+                                if owner == track_id && usize::from(i) == index + 1 =>
+                            {
+                                self.clap.editor_slot = Some((
+                                    track_id,
+                                    daw_engine::clap_host::ClapPluginRole::Effect(index as u8),
+                                ));
+                            }
+                            _ => {}
+                        }
                         track.clap_effects.swap(index, index + 1);
                         track.remap_param_slots(|s| {
                             Some(if s == slot {
@@ -936,33 +994,34 @@ impl DawApp {
                                             slider = slider.step_by(1.0);
                                         }
                                         let resp = ui.add_enabled(!p.is_readonly, slider);
-                                        param_held |=
-                                            resp.is_pointer_button_down_on() || resp.dragged();
+                                        let primary_held = resp.is_pointer_button_down_on()
+                                            && ui.input(|i| i.pointer.primary_down());
+                                        param_held |= primary_held || resp.dragged();
                                         if resp.changed() {
                                             val = f64::from(val_f);
-                                            if (resp.dragged() || resp.is_pointer_button_down_on())
-                                                && track_id != daw_core::MASTER_BUS_ID
-                                            {
-                                                let norm = if p.max_value > p.min_value {
-                                                    ((val - p.min_value)
-                                                        / (p.max_value - p.min_value))
-                                                        .clamp(0.0, 1.0) as f32
-                                                } else {
-                                                    0.0
-                                                };
-                                                self.auto_write_request = Some((
-                                                    track_id,
-                                                    crate::auto_write::AutoLaneKind::Param {
-                                                        slot: automation_slot,
-                                                        param_id: p.id,
-                                                        min: p.min_value,
-                                                        max: p.max_value,
-                                                        stepped: p.is_stepped,
-                                                        name: p.name.clone(),
-                                                    },
-                                                    norm,
-                                                ));
-                                            }
+                                        }
+                                        if (resp.dragged() || primary_held)
+                                            && track_id != daw_core::MASTER_BUS_ID
+                                        {
+                                            let norm = if p.max_value > p.min_value {
+                                                ((val - p.min_value)
+                                                    / (p.max_value - p.min_value))
+                                                    .clamp(0.0, 1.0) as f32
+                                            } else {
+                                                0.0
+                                            };
+                                            self.auto_write_request = Some((
+                                                track_id,
+                                                crate::auto_write::AutoLaneKind::Param {
+                                                    slot: automation_slot,
+                                                    param_id: p.id,
+                                                    min: p.min_value,
+                                                    max: p.max_value,
+                                                    stepped: p.is_stepped,
+                                                    name: p.name.clone(),
+                                                },
+                                                norm,
+                                            ));
                                         }
                                         resp.changed()
                                     };

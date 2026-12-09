@@ -237,7 +237,7 @@ pub struct Sampler {
     one_shot: bool,
     /// Optional slice table from the extra-state trailing `ODSL` section:
     /// key `slice_base_key + i` plays slice `i` at unity pitch.
-    slices: Vec<(u32, u32)>,
+    slices: Vec<Option<(u32, u32)>>,
     slice_base_key: u8,
 }
 
@@ -247,12 +247,22 @@ impl Sampler {
         self.pcm.len() / 2
     }
 
-    fn hermite(pcm: &[f32], frame: usize, frac: f64, channel: usize) -> f32 {
+    fn hermite(
+        pcm: &[f32],
+        frame: usize,
+        frac: f64,
+        channel: usize,
+        v_start: usize,
+        v_end: usize,
+    ) -> f32 {
+        // Clamp every tap inside [v_start, v_end) so slice playback never
+        // bleeds frames from the neighbouring slice.
         let get = |index: isize| -> f32 {
-            if index < 0 {
+            if v_end <= v_start {
                 return 0.0;
             }
-            pcm.get(index as usize * 2 + channel)
+            let clamped = index.clamp(v_start as isize, v_end as isize - 1);
+            pcm.get(clamped as usize * 2 + channel)
                 .copied()
                 .unwrap_or(0.0)
         };
@@ -344,11 +354,14 @@ impl Kernel for Sampler {
                 }
                 let start = u32::from_le_bytes(tail[offset..offset + 4].try_into().unwrap());
                 let end = u32::from_le_bytes(tail[offset + 4..offset + 8].try_into().unwrap());
-                // Clamp to the loaded audio: slices starting at/past the
-                // end (or collapsing to empty) are dropped, never played.
+                // Clamp to the loaded audio. Invalid/empty entries keep
+                // their index as `None` so later slices stay on their
+                // own keys instead of shifting down in pitch.
                 let clamped_end = end.min(frames as u32);
                 if (start as usize) < frames && clamped_end > start {
-                    self.slices.push((start, clamped_end));
+                    self.slices.push(Some((start, clamped_end)));
+                } else {
+                    self.slices.push(None);
                 }
             }
         }
@@ -372,7 +385,8 @@ impl Kernel for Sampler {
             });
         let slice = key
             .checked_sub(self.slice_base_key)
-            .and_then(|idx| self.slices.get(usize::from(idx)).copied());
+            .and_then(|idx| self.slices.get(usize::from(idx)).copied())
+            .flatten();
         if let Some(index) = target {
             let voice = &mut self.voices[index];
             voice.active = true;
@@ -511,8 +525,8 @@ impl Kernel for Sampler {
                 }
                 let frame_index = voice.pos.floor() as usize;
                 let frac = voice.pos - frame_index as f64;
-                let raw_l = Self::hermite(&self.pcm, frame_index, frac, 0);
-                let raw_r = Self::hermite(&self.pcm, frame_index, frac, 1);
+                let raw_l = Self::hermite(&self.pcm, frame_index, frac, 0, v_start, v_end);
+                let raw_r = Self::hermite(&self.pcm, frame_index, frac, 1, v_start, v_end);
                 let env = voice.env * voice.vel * level;
                 mix_l += voice.filter_l.process(raw_l).low * env.max(0.0);
                 mix_r += voice.filter_r.process(raw_r).low * env.max(0.0);
@@ -767,8 +781,65 @@ mod tests {
         sampler.load_extra(&packed);
         assert_eq!(
             sampler.slices,
-            vec![(0, frames)],
-            "end clamps to frames; out-of-range/empty slices drop"
+            vec![Some((0, frames)), None, None],
+            "end clamps to frames; out-of-range/empty slices keep their index as None"
+        );
+    }
+    #[test]
+    fn slice_playback_does_not_bleed_adjacent_spike() {
+        // Slice 0 is constant 0.1; frame 1000 (first frame of slice 1) is
+        // a full-scale spike. Hermite taps near the slice end must clamp
+        // inside the slice instead of ringing the spike into slice 0.
+        let frames = 2_000usize;
+        let left: Vec<f32> = (0..frames)
+            .map(|i| {
+                if i == 1_000 {
+                    1.0
+                } else if i < 1_000 {
+                    0.1
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let right = left.clone();
+        let packed = pack_sliced_sampler_state(
+            &[],
+            22_050,
+            &left,
+            &right,
+            36,
+            &[(0, 1_000), (1_000, 2_000)],
+        );
+        let params: Vec<f32> = PARAMS.iter().map(|s| s.default as f32).collect();
+        let mut sampler = Sampler::new(48_000.0, 512);
+        let param_count = u32::from_le_bytes(packed[4..8].try_into().unwrap()) as usize;
+        let extra_at = 8 + param_count * 12;
+        let extra_len =
+            u32::from_le_bytes(packed[extra_at + 4..extra_at + 8].try_into().unwrap()) as usize;
+        let extra = &packed[extra_at + 8..extra_at + 8 + extra_len];
+        sampler.load_extra(extra);
+        let mut out_l = vec![0.0_f32; 3_072];
+        let mut out_r = vec![0.0_f32; 3_072];
+        sampler.note_on(36, 1.0);
+        for block in 0..6 {
+            sampler.render(
+                &params,
+                &mut out_l[block * 512..(block + 1) * 512],
+                &mut out_r[block * 512..(block + 1) * 512],
+            );
+        }
+        let peak = out_l
+            .iter()
+            .chain(&out_r)
+            .fold(0.0_f32, |peak, &s| peak.max(s.abs()));
+        assert!(
+            out_l[400..900].iter().any(|s| *s > 0.05),
+            "slice 0 actually played"
+        );
+        assert!(
+            peak < 0.25,
+            "adjacent spike bled into slice 0 playback: peak {peak}"
         );
     }
 }

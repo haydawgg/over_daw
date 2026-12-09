@@ -260,14 +260,19 @@ impl DawApp {
                             changed = true;
                         }
                         track_slider_undo(&value, &mut synth_gesture, &mut synth_discrete);
+                        if slider.dragged()
+                            || value.dragged()
+                            || ((slider.is_pointer_button_down_on()
+                                || value.is_pointer_button_down_on())
+                                && ui.input(|i| i.pointer.primary_down()))
+                        {
+                            auto_write_local = Some((
+                                tid,
+                                crate::auto_write::AutoLaneKind::Volume,
+                                track.volume,
+                            ));
+                        }
                         if changed {
-                            if slider.dragged() || value.dragged() {
-                                auto_write_local = Some((
-                                    tid,
-                                    crate::auto_write::AutoLaneKind::Volume,
-                                    track.volume,
-                                ));
-                            }
                             pending_cmds.push(Command::SetTrackVolume {
                                 track_id: tid,
                                 volume: track.volume,
@@ -316,14 +321,19 @@ impl DawApp {
                             changed = true;
                         }
                         track_slider_undo(&value, &mut synth_gesture, &mut synth_discrete);
+                        if slider.dragged()
+                            || value.dragged()
+                            || ((slider.is_pointer_button_down_on()
+                                || value.is_pointer_button_down_on())
+                                && ui.input(|i| i.pointer.primary_down()))
+                        {
+                            auto_write_local = Some((
+                                tid,
+                                crate::auto_write::AutoLaneKind::Pan,
+                                track.pan,
+                            ));
+                        }
                         if changed {
-                            if slider.dragged() || value.dragged() {
-                                auto_write_local = Some((
-                                    tid,
-                                    crate::auto_write::AutoLaneKind::Pan,
-                                    track.pan,
-                                ));
-                            }
                             pending_cmds.push(Command::SetTrackPan {
                                 track_id: tid,
                                 pan: track.pan,

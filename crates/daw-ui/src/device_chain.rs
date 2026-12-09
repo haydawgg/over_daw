@@ -22,9 +22,10 @@ pub(crate) struct DeviceChainState {
     meters: HashMap<u64, f32>,
     /// Sampler waveform peaks cache: `(instance_id, blob_len, hash) -> peaks`.
     sampler_peaks: HashMap<u64, SamplerPeakCache>,
-    /// EQ handle being dragged: `(track_id, handle_index)`, locked at grab
-    /// time so the band cannot switch mid-drag.
-    eq_drag: Option<(u64, usize)>,
+    /// EQ handle being dragged: `(track_id, effect role, handle_index)`,
+    /// locked at grab time so the band cannot switch mid-drag and two EQs
+    /// on one track cannot cross-drag.
+    eq_drag: Option<(u64, ClapPluginRole, usize)>,
     /// A Device Chain parameter slider is held. Separate from the floating
     /// editor's flag so the two surfaces never clobber each other.
     pub(crate) chain_param_gesture: bool,
@@ -405,6 +406,24 @@ impl DawApp {
             .map(|rec| rec.instance_id)
             .map(|id| self.chain_params(id, ui_time))
             .unwrap_or_default();
+        // Insert-effect params (slot = effect index + 1) so targets can
+        // address inserts as well as the instrument (slot 0).
+        let effect_count = self
+            .project
+            .track(track_id)
+            .map_or(0, |t| t.clap_effects.len());
+        let mut effect_params: Vec<Vec<ClapParamInfo>> = Vec::new();
+        for fx_index in 0..effect_count {
+            let role = ClapPluginRole::Effect(fx_index as u8);
+            let params = self
+                .clap
+                .mounted
+                .get(&(track_id, role))
+                .map(|rec| rec.instance_id)
+                .map(|id| self.chain_params(id, ui_time))
+                .unwrap_or_default();
+            effect_params.push(params);
+        }
         let mut changed = false;
         let mut gesture = false;
         let mut discrete = false;
@@ -538,22 +557,44 @@ impl DawApp {
                     }
                 }
                 if let Some(target) = modulator.targets.first() {
-                    // Target picker over the instrument's parameters.
-                    let param_name = inst_params
+                    // Target picker over the instrument's and inserts'
+                    // parameters (slot 0 = instrument, slot n+1 = insert n).
+                    let all_params: Vec<(u8, &ClapParamInfo)> =
+                        inst_params
+                            .iter()
+                            .map(|p| (0_u8, p))
+                            .chain(effect_params.iter().enumerate().flat_map(
+                                |(fx_index, params)| {
+                                    params.iter().map(move |p| ((fx_index + 1) as u8, p))
+                                },
+                            ))
+                            .collect();
+                    let param_name = all_params
                         .iter()
-                        .find(|p| p.id == target.param_id)
-                        .map_or_else(|| format!("Param {}", target.param_id), |p| p.name.clone());
-                    let mut chosen: Option<u32> = None;
+                        .find(|(slot, p)| *slot == target.slot && p.id == target.param_id)
+                        .map_or_else(
+                            || format!("Param {}", target.param_id),
+                            |(_, p)| p.name.clone(),
+                        );
+                    let mut chosen: Option<(u8, u32)> = None;
                     theme::Dropdown::new(format!("mod_target_{idx}"), param_name)
                         .small()
                         .width(140.0)
                         .show(ui, |ui| {
-                            for param in &inst_params {
+                            for (slot, param) in &all_params {
+                                let label = if *slot == 0 {
+                                    param.name.clone()
+                                } else {
+                                    format!("FX{}: {}", slot, param.name)
+                                };
                                 if ui
-                                    .selectable_label(param.id == target.param_id, &param.name)
+                                    .selectable_label(
+                                        *slot == target.slot && param.id == target.param_id,
+                                        label,
+                                    )
                                     .clicked()
                                 {
-                                    chosen = Some(param.id);
+                                    chosen = Some((*slot, param.id));
                                     ui.close();
                                 }
                             }
@@ -567,14 +608,35 @@ impl DawApp {
                         && let Some(t) = m.targets.first_mut()
                     {
                         t.depth = depth;
-                        if let Some(id) = chosen {
+                        if let Some((slot, id)) = chosen {
+                            t.slot = slot;
                             t.param_id = id;
                         }
                         changed = true;
                         discrete |= chosen.is_some();
                     }
-                } else {
-                    ui.weak("No targets yet");
+                } else if ui.add(Button::new("+ Add Target").small()).clicked()
+                    && let Some(track) = self.project.track_mut(track_id)
+                    && let Some(m) = track.modulators.get_mut(idx)
+                    && m.targets.len() < daw_core::MAX_MOD_TARGETS
+                {
+                    let (slot, param_id) = match inst_params.first() {
+                        Some(p) => (0_u8, p.id),
+                        None => effect_params
+                            .iter()
+                            .enumerate()
+                            .find_map(|(fx_index, params)| {
+                                params.first().map(|p| ((fx_index + 1) as u8, p.id))
+                            })
+                            .unwrap_or((0, 0)),
+                    };
+                    m.targets.push(daw_core::ModTarget {
+                        slot,
+                        param_id,
+                        depth: 0.5,
+                    });
+                    changed = true;
+                    discrete = true;
                 }
             }
             if let Some(idx) = remove_idx
@@ -931,11 +993,13 @@ impl DawApp {
             let resp = ui.add(
                 egui::Slider::new(&mut value, param.min_value..=param.max_value).text(&param.name),
             );
-            *param_held |= resp.dragged();
+            let primary_held =
+                resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down());
+            *param_held |= resp.dragged() || primary_held;
+            if resp.dragged() || primary_held {
+                self.queue_param_auto_write(track_id, role_slot, param, value);
+            }
             if resp.changed() {
-                if resp.dragged() || resp.is_pointer_button_down_on() {
-                    self.queue_param_auto_write(track_id, role_slot, param, value);
-                }
                 edited.push((role_slot, param.id, value));
             }
         }
@@ -1028,19 +1092,23 @@ impl DawApp {
                 }
             }
             self.device_chain.eq_drag = match best {
-                Some((index, dist)) if dist < 26.0 => Some((track_id, index)),
+                Some((index, dist)) if dist < 26.0 => Some((track_id, role_slot, index)),
                 _ => None,
             };
+        }
+        if !ui.input(|i| i.pointer.primary_down())
+            || self
+                .device_chain
+                .eq_drag
+                .is_some_and(|(drag_track, _, _)| drag_track != track_id)
+        {
+            self.device_chain.eq_drag = None;
         }
         if resp.dragged()
             && let Some(pos) = resp.interact_pointer_pos()
         {
             *held = true;
-            let active = self
-                .device_chain
-                .eq_drag
-                .filter(|(drag_track, _)| *drag_track == track_id)
-                .map(|(_, index)| index);
+            let active = eq_drag_active_handle(self.device_chain.eq_drag, track_id, role_slot);
             if let Some(index) = active {
                 let (freq_id, gain_id, _, _, _) = handles[index];
                 let frac_x = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
@@ -1257,6 +1325,21 @@ impl DawApp {
                         }
                     });
                 }
+                // Keep the floating editor attached to its plug-in (or
+                // close it when that plug-in was removed).
+                match self.clap.editor_slot {
+                    Some((owner, ClapPluginRole::Effect(i)))
+                        if owner == track_id && usize::from(i) == index =>
+                    {
+                        self.clap.editor_slot = None;
+                    }
+                    Some((owner, ClapPluginRole::Effect(i)))
+                        if owner == track_id && usize::from(i) > index =>
+                    {
+                        self.clap.editor_slot = Some((track_id, ClapPluginRole::Effect(i - 1)));
+                    }
+                    _ => {}
+                }
                 self.history.record_snapshot(&before);
                 self.update_dirty_state();
                 self.sync_clap_plugins_to_engine(Some(ui_time));
@@ -1295,6 +1378,23 @@ impl DawApp {
                                 s
                             })
                         });
+                        // Follow the moved plug-in in the floating editor.
+                        let other = (index as i32 + dir) as u8;
+                        match self.clap.editor_slot {
+                            Some((owner, ClapPluginRole::Effect(i)))
+                                if owner == track_id && usize::from(i) == index =>
+                            {
+                                self.clap.editor_slot =
+                                    Some((track_id, ClapPluginRole::Effect(other)));
+                            }
+                            Some((owner, ClapPluginRole::Effect(i)))
+                                if owner == track_id && i == other =>
+                            {
+                                self.clap.editor_slot =
+                                    Some((track_id, ClapPluginRole::Effect(index as u8)));
+                            }
+                            _ => {}
+                        }
                     }
                 }
                 self.history.record_snapshot(&before);
@@ -1370,6 +1470,18 @@ fn drum_piece_index(key: u8) -> usize {
 }
 
 /// Cascaded biquad magnitude response (dB) of the OverDAW EQ at `freq_hz`.
+/// The handle actively dragged for `(track_id, role)`, if any. Keyed by
+/// role as well as track so two EQs on one track never cross-drag, while
+/// rendering the non-dragged EQ leaves the other EQ's drag intact.
+pub(crate) fn eq_drag_active_handle(
+    drag: Option<(u64, ClapPluginRole, usize)>,
+    track_id: u64,
+    role: ClapPluginRole,
+) -> Option<usize> {
+    drag.filter(|(drag_track, drag_role, _)| *drag_track == track_id && *drag_role == role)
+        .map(|(_, _, index)| index)
+}
+
 pub(crate) fn eq_response_db(params: &[ClapParamInfo], freq_hz: f32, sample_rate: f32) -> f64 {
     use daw_plugins::dsp;
     let by_id = |id: u32, fallback: f64| {
@@ -1596,6 +1708,54 @@ mod tests {
                 .lane
                 .enabled,
             "frame-1 Touch keeps the lane Read before any session exists"
+        );
+    }
+    #[test]
+    fn editor_slot_follows_chain_remove_and_move() {
+        let mut app = DawApp::new();
+        let track_id = app.project.tracks[0].id;
+        app.project.track_mut(track_id).unwrap().clap_effects = vec![
+            ClapPluginConfig::default(),
+            ClapPluginConfig::default(),
+            ClapPluginConfig::default(),
+        ];
+        // Removing effect 0 shifts the editor from effect 2 to effect 1.
+        app.clap.editor_slot = Some((track_id, ClapPluginRole::Effect(2)));
+        app.apply_chain_request(track_id, ChainRequest::RemoveEffect(0), 0.0);
+        assert_eq!(
+            app.clap.editor_slot,
+            Some((track_id, ClapPluginRole::Effect(1)))
+        );
+        // Removing the edited effect itself closes the editor.
+        app.apply_chain_request(track_id, ChainRequest::RemoveEffect(1), 0.0);
+        assert_eq!(app.clap.editor_slot, None);
+        // Moving an effect carries the editor with it.
+        app.project.track_mut(track_id).unwrap().clap_effects =
+            vec![ClapPluginConfig::default(), ClapPluginConfig::default()];
+        app.clap.editor_slot = Some((track_id, ClapPluginRole::Effect(0)));
+        app.apply_chain_request(track_id, ChainRequest::MoveEffect(0, 1), 0.0);
+        assert_eq!(
+            app.clap.editor_slot,
+            Some((track_id, ClapPluginRole::Effect(1)))
+        );
+    }
+    #[test]
+    fn eq_drag_survives_rendering_second_eq_on_same_track() {
+        let drag = Some((7, ClapPluginRole::Effect(0), 1));
+        assert_eq!(
+            eq_drag_active_handle(drag, 7, ClapPluginRole::Effect(0)),
+            Some(1),
+            "dragged EQ keeps its handle"
+        );
+        assert_eq!(
+            eq_drag_active_handle(drag, 7, ClapPluginRole::Effect(1)),
+            None,
+            "second EQ on the same track does not steal the drag"
+        );
+        assert_eq!(
+            eq_drag_active_handle(drag, 8, ClapPluginRole::Effect(0)),
+            None,
+            "another track never inherits the drag"
         );
     }
 }

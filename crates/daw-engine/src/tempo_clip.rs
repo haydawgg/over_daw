@@ -8,41 +8,95 @@ use crate::audio_edit::{AudioEdit, AudioEditError, MAX_CLIP_FRAMES, process_audi
 use crate::audio_file::compute_waveform_peaks;
 
 /// A render job keyed by its source buffer and the frame counts at each tempo boundary.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct TempoClipRender {
     pub clip_id: u64,
+    /// Loop iteration this render covers (0 for non-looped clips and for
+    /// the first cycle). Later cycles render separately because a tempo
+    /// point in a later cycle changes that cycle's wall-clock length.
+    pub iter_index: u64,
     source: Arc<DecodedAudio>,
     source_start: usize,
-    spans: Vec<(usize, usize)>,
+    pub(crate) spans: Vec<(usize, usize)>,
 }
 
 impl TempoClipRender {
+    #[allow(dead_code)]
     pub(crate) fn new(
         clip: &AudioClip,
         tempo: &TempoMap,
         source: &Arc<DecodedAudio>,
     ) -> Option<Self> {
-        if !clip.warp_markers.is_empty() {
-            return Self::from_warp_markers(clip, tempo, source);
-        }
-        if !clip.follow_tempo {
-            return None;
-        }
-        let rate = source.sample_rate;
-        let start = tempo.tick_to_sample(clip.start_tick, rate);
-        // Looped clips render one loop cycle cleanly; the engine repeats
-        // the rendered cycle across the clip's full length.
         let window_end_tick = if clip.looped {
             clip.start_tick.saturating_add(clip.loop_cycle_ticks())
         } else {
             clip.end_tick()
         };
-        let end = tempo.tick_to_sample(window_end_tick, rate);
-        let source_start = (clip.offset_secs * f64::from(rate)).round() as usize;
-        let source_frames =
+        Self::for_cycle(clip, tempo, source, clip.start_tick, window_end_tick)
+    }
+
+    /// Render job for one loop iteration covering
+    /// `[iter_start_tick, iter_end_tick)`, stretched against the tempo map
+    /// spans inside that exact window. Returns `None` when the window
+    /// plays at natural rate (no stretch needed).
+    pub(crate) fn for_cycle(
+        clip: &AudioClip,
+        tempo: &TempoMap,
+        source: &Arc<DecodedAudio>,
+        iter_start_tick: u64,
+        iter_end_tick: u64,
+    ) -> Option<Self> {
+        if iter_end_tick <= iter_start_tick {
+            return None;
+        }
+        let cycle = clip.loop_cycle_ticks().max(1);
+        let (iter_index, cycle_start) = if clip.looped {
+            let index = iter_start_tick.saturating_sub(clip.start_tick) / cycle;
+            (
+                index,
+                clip.start_tick.saturating_add(index.saturating_mul(cycle)),
+            )
+        } else {
+            (0, clip.start_tick)
+        };
+        let window_full = if clip.looped {
+            cycle
+        } else {
+            clip.length_ticks.max(1)
+        };
+        let offset_start = iter_start_tick.saturating_sub(cycle_start);
+        let offset_end = offset_start.saturating_add(iter_end_tick - iter_start_tick);
+        if !clip.warp_markers.is_empty() {
+            return Self::from_warp_cycle(
+                clip,
+                tempo,
+                source,
+                iter_start_tick,
+                iter_end_tick,
+                cycle_start,
+                offset_start,
+                offset_end,
+                iter_index,
+            );
+        }
+        if !clip.follow_tempo {
+            return None;
+        }
+        let rate = source.sample_rate;
+        let start = tempo.tick_to_sample(iter_start_tick, rate);
+        let end = tempo.tick_to_sample(iter_end_tick, rate);
+        let source_frames_total =
             ((clip.source_duration_secs(tempo) * f64::from(rate)).round() as usize).max(1);
+        let within_start = (source_frames_total as f64 * offset_start as f64
+            / window_full.max(1) as f64)
+            .round() as usize;
+        let within_end = (source_frames_total as f64 * offset_end as f64
+            / window_full.max(1) as f64)
+            .round() as usize;
+        let source_frames = within_end.saturating_sub(within_start).max(1);
+        let source_start = (clip.offset_secs * f64::from(rate)).round() as usize + within_start;
         let mut spans = Vec::new();
-        let mut source_offset = 0;
+        let mut source_offset = 0usize;
         let mut output_offset = start;
         let mut sample = start;
         while let Some(change) = tempo
@@ -52,9 +106,10 @@ impl TempoClipRender {
             sample = change;
             let tick_offset = tempo
                 .sample_to_tick(change, rate)
-                .saturating_sub(clip.start_tick);
-            let fraction = tick_offset as f64 / (window_end_tick - clip.start_tick).max(1) as f64;
-            let source_boundary = (source_frames as f64 * fraction).round() as usize;
+                .saturating_sub(cycle_start);
+            let fraction = tick_offset as f64 / window_full.max(1) as f64;
+            let source_boundary = ((source_frames_total as f64 * fraction).round() as usize)
+                .saturating_sub(within_start);
             if source_boundary > source_offset && source_boundary < source_frames {
                 spans.push((
                     source_boundary - source_offset,
@@ -73,45 +128,51 @@ impl TempoClipRender {
         }
         Some(Self {
             clip_id: clip.id,
+            iter_index,
             source: Arc::clone(source),
             source_start,
             spans,
         })
     }
 
-    /// Warp-marker spans: each adjacent marker pair (plus clip bounds)
-    /// defines a `(source_frames, target_frames)` span for the stretcher.
-    fn from_warp_markers(
+    /// Warp-marker spans for one cycle: each adjacent marker pair (plus the
+    /// iteration bounds, evaluated at their in-cycle phase) defines a
+    /// `(source_frames, target_frames)` span for the stretcher.
+    #[allow(clippy::too_many_arguments)]
+    fn from_warp_cycle(
         clip: &AudioClip,
         tempo: &TempoMap,
         source: &Arc<DecodedAudio>,
+        iter_start_tick: u64,
+        iter_end_tick: u64,
+        cycle_start: u64,
+        offset_start: u64,
+        offset_end: u64,
+        iter_index: u64,
     ) -> Option<Self> {
         let rate = source.sample_rate;
-        let source_start = (clip.offset_secs * f64::from(rate)).round() as usize;
-        let source_frames_total =
-            ((clip.source_duration_secs(tempo) * f64::from(rate)).round() as usize).max(1);
-        // Boundary points (absolute tick, source secs within the clip window).
-        let window_end_tick = if clip.looped {
-            clip.start_tick.saturating_add(clip.loop_cycle_ticks())
-        } else {
-            clip.end_tick()
-        };
+        let secs_start = clip.source_secs_at_cycle_offset(offset_start, tempo);
+        let secs_end = clip.source_secs_at_cycle_offset(offset_end, tempo);
+        let first_cycle_end = clip.start_tick.saturating_add(clip.loop_cycle_ticks());
         let mut points: Vec<(u64, f64)> = Vec::with_capacity(clip.warp_markers.len() + 2);
-        points.push((clip.start_tick, clip.offset_secs));
+        points.push((iter_start_tick, secs_start));
         for marker in &clip.warp_markers {
-            if marker.clip_tick > clip.start_tick && marker.clip_tick < window_end_tick {
-                points.push((marker.clip_tick, marker.source_secs));
+            if marker.clip_tick > clip.start_tick && marker.clip_tick < first_cycle_end {
+                let shifted = cycle_start.saturating_add(marker.clip_tick - clip.start_tick);
+                if shifted > iter_start_tick && shifted < iter_end_tick {
+                    points.push((shifted, marker.source_secs));
+                }
             }
         }
-        points.push((
-            window_end_tick,
-            clip.offset_secs + clip.source_duration_secs(tempo),
-        ));
+        points.push((iter_end_tick, secs_end));
         points.sort_by_key(|(tick, _)| *tick);
         let mut spans: Vec<(usize, usize)> = Vec::new();
         for pair in points.windows(2) {
             let (tick0, secs0) = pair[0];
             let (tick1, secs1) = pair[1];
+            if tick1 <= tick0 {
+                continue;
+            }
             let src = ((secs1 - secs0) * f64::from(rate)).round() as usize;
             let dst = tempo
                 .tick_to_sample(tick1, rate)
@@ -120,20 +181,25 @@ impl TempoClipRender {
                 spans.push((src, dst));
             }
         }
-        let _ = source_frames_total;
         if spans.is_empty() || spans.iter().all(|&(input, output)| input == output) {
             return None;
         }
         Some(Self {
             clip_id: clip.id,
+            iter_index,
             source: Arc::clone(source),
-            source_start,
+            source_start: (secs_start * f64::from(rate)).round() as usize,
             spans,
         })
     }
 
+    pub(crate) fn source_start(&self) -> usize {
+        self.source_start
+    }
+
     pub(crate) fn matches(&self, other: &Self) -> bool {
         self.clip_id == other.clip_id
+            && self.iter_index == other.iter_index
             && Arc::ptr_eq(&self.source, &other.source)
             && self.source_start == other.source_start
             && self.spans == other.spans
@@ -216,6 +282,19 @@ mod tests {
         clip
     }
 
+    fn looped_following_clip(tempo: &TempoMap) -> AudioClip {
+        let mut project = Project::default();
+        let track = project.add_track("Audio").unwrap();
+        let id = project
+            .add_audio_clip(track, "Loop", "loop.wav", 0, 8 * u64::from(PPQ))
+            .unwrap();
+        let mut clip = project.audio_clip(track, id).unwrap().clone();
+        clip.looped = true;
+        clip.loop_length_ticks = Some(4 * u64::from(PPQ));
+        clip.set_follow_tempo(true, tempo);
+        clip
+    }
+
     #[test]
     fn warp_markers_define_stretch_spans() {
         let tempo = TempoMap::constant(120.0);
@@ -259,5 +338,60 @@ mod tests {
         assert_eq!(audio.left.len(), 3_000);
         // The unchanged first span is a straight copy of the source.
         assert_eq!(audio.left[..1_000], source(2).left[..1_000]);
+    }
+
+    #[test]
+    fn looped_follow_clip_renders_later_cycle_at_its_tempo() {
+        // Two-cycle looped clip, tempo drops 120 -> 60 BPM at the cycle
+        // boundary: cycle 2 must be twice as long as cycle 1.
+        let clip = looped_following_clip(&TempoMap::constant(120.0));
+        let cycle = clip.loop_cycle_ticks();
+        assert_eq!(clip.length_ticks, 2 * cycle);
+        assert_eq!(clip.duration_secs, Some(2.0));
+        let tempo = TempoMap::new(
+            120.0,
+            &[TempoPoint {
+                tick: cycle,
+                bpm: 60.0,
+            }],
+        );
+        let src = source(2);
+        let first = TempoClipRender::for_cycle(&clip, &tempo, &src, 0, cycle);
+        // Cycle 1 plays at its own tempo: no stretch needed.
+        assert!(first.is_none(), "cycle 1 is unstretched");
+        let second = TempoClipRender::for_cycle(&clip, &tempo, &src, cycle, 2 * cycle)
+            .expect("cycle 2 stretches against the slower tempo");
+        assert_eq!(second.iter_index, 1);
+        let audio = second.render().unwrap();
+        let cycle1_frames = tempo.tick_to_sample(cycle, RATE) as usize;
+        assert_eq!(cycle1_frames, 2_000);
+        assert_eq!(audio.left.len(), 2 * cycle1_frames);
+        assert!(
+            audio.left.iter().any(|&frame| frame.abs() > 0.01),
+            "cycle 2 renders audio through its full end"
+        );
+        // The whole clip through the schedule builder must agree.
+        let mut project = Project::default();
+        let track = project.add_track("Audio").unwrap();
+        let id = project
+            .add_audio_clip(track, "Loop", "loop.wav", 0, 2 * cycle)
+            .unwrap();
+        {
+            let stored = project.audio_clip_mut(track, id).unwrap();
+            *stored = clip.clone();
+            stored.id = id;
+        }
+        project.transport.bpm = 120.0;
+        project.tempo_points = vec![TempoPoint {
+            tick: cycle,
+            bpm: 60.0,
+        }];
+        let mut cache = crate::AudioBufferCache::default();
+        cache.insert("loop.wav", Arc::clone(&src));
+        let (schedule, _) = cache.build_schedule(&project);
+        assert_eq!(schedule.clips.len(), 2);
+        assert_eq!(schedule.clips[0].buffer.left.len(), 2_000);
+        assert_eq!(schedule.clips[1].buffer.left.len(), 4_000);
+        assert_eq!(schedule.clips[1].end_tick, 2 * cycle);
     }
 }

@@ -5,12 +5,26 @@ use core::f64::consts::PI;
 
 use daw_core::{FilterParams, MasterDelayParams, MasterReverbParams};
 
+/// Crossfade length (samples) when the compensation delay changes
+/// mid-stream: the output blends from the old-delay tap to the new-delay
+/// tap instead of jumping (click) or silencing (hole).
+const COMPENSATION_FADE_FRAMES: usize = 64;
+
 /// Preallocated integer delay for aligning paths with plug-in latency.
+/// Implemented as a fixed-size ring: `cursor` is the write position and
+/// a sample `d` frames ago is read at `cursor - d` (modulo capacity), so
+/// changing the delay preserves already-buffered samples. `reset()` is
+/// reserved for transport stops / project switches.
 pub(crate) struct CompensationDelay {
     buffer: Vec<[f32; 2]>,
+    /// Current target delay in frames.
     frames: usize,
     cursor: usize,
-    primed: bool,
+    /// Samples written since `reset()` (capped at buffer capacity).
+    filled: usize,
+    /// Delay being faded away from (valid while `fade_remaining > 0`).
+    fade_from: usize,
+    fade_remaining: usize,
 }
 
 impl CompensationDelay {
@@ -19,32 +33,70 @@ impl CompensationDelay {
             buffer: vec![[0.0; 2]; max_frames],
             frames: 0,
             cursor: 0,
-            primed: false,
+            filled: 0,
+            fade_from: 0,
+            fade_remaining: 0,
         }
     }
 
     pub(crate) fn reset(&mut self) {
         self.cursor = 0;
-        self.primed = false;
+        self.filled = 0;
+        self.fade_remaining = 0;
+    }
+
+    /// Sample `delay` frames ago (the current input when `delay == 0`,
+    /// silence when that far back has not been written yet).
+    fn tap(&self, delay: usize, current: [f32; 2]) -> [f32; 2] {
+        if delay == 0 {
+            return current;
+        }
+        if self.filled < delay {
+            return [0.0; 2];
+        }
+        let len = self.buffer.len();
+        let index = (self.cursor + len - delay % len) % len;
+        self.buffer[index]
     }
 
     pub(crate) fn process(&mut self, delay: usize, l: &mut [f32], r: &mut [f32]) {
         let delay = delay.min(self.buffer.len());
         if delay != self.frames {
+            // Mid-stream change while primed at the old delay: crossfade
+            // taps over a short fixed window instead of punching a
+            // silence hole. Same-delay calls never enter here.
+            if self.filled > self.frames {
+                self.fade_from = self.frames;
+                self.fade_remaining = COMPENSATION_FADE_FRAMES;
+            } else {
+                self.fade_remaining = 0;
+            }
             self.frames = delay;
-            self.reset();
         }
-        if delay == 0 {
+        if self.buffer.is_empty() {
             return;
         }
+        let len = self.buffer.len();
         for (l, r) in l.iter_mut().zip(r) {
-            let delayed = std::mem::replace(&mut self.buffer[self.cursor], [*l, *r]);
-            [*l, *r] = if self.primed { delayed } else { [0.0; 2] };
-            self.cursor += 1;
-            if self.cursor == delay {
-                self.cursor = 0;
-                self.primed = true;
-            }
+            let current = [*l, *r];
+            let delayed = self.tap(delay, current);
+            let out = if self.fade_remaining > 0 {
+                let old = self.tap(self.fade_from, current);
+                let step = COMPENSATION_FADE_FRAMES - self.fade_remaining + 1;
+                let t = step as f32 / COMPENSATION_FADE_FRAMES as f32;
+                self.fade_remaining -= 1;
+                [
+                    old[0] + (delayed[0] - old[0]) * t,
+                    old[1] + (delayed[1] - old[1]) * t,
+                ]
+            } else {
+                delayed
+            };
+            self.buffer[self.cursor] = current;
+            self.cursor = (self.cursor + 1) % len;
+            self.filled = (self.filled + 1).min(len);
+            *l = if out[0].abs() < 1e-20 { 0.0 } else { out[0] };
+            *r = if out[1].abs() < 1e-20 { 0.0 } else { out[1] };
         }
     }
 }
@@ -268,6 +320,27 @@ impl StereoDelay {
         self.buffer_cleared = true;
     }
 
+    /// Clears all ringing delay content and snaps smoothed parameters to
+    /// their targets (used when switching projects so the previous song's
+    /// echoes never ring into the new one).
+    pub fn reset(&mut self) {
+        self.buf_l.fill(0.0);
+        self.buf_r.fill(0.0);
+        self.write_idx = 0;
+        self.buffer_cleared = true;
+        self.current_time_ms = self.params.time_ms;
+        self.current_feedback = if self.params.enabled {
+            self.params.feedback
+        } else {
+            0.0
+        };
+        self.current_mix = if self.params.enabled {
+            self.params.mix
+        } else {
+            0.0
+        };
+    }
+
     /// Processes `frames` stereo samples in-place with zero heap allocations.
     pub fn process_block(&mut self, left: &mut [f32], right: &mut [f32], frames: usize) {
         let frames = frames.min(left.len()).min(right.len());
@@ -423,6 +496,9 @@ pub struct StereoReverb {
     current_mix: f32,
     smooth_coeff: f32,
     cleared: bool,
+    /// 1-pole DC blocker state per wet channel (`x1`, `y1`).
+    dc_x1: [f32; 2],
+    dc_y1: [f32; 2],
 }
 
 impl StereoReverb {
@@ -458,6 +534,8 @@ impl StereoReverb {
             current_mix: 0.0,
             smooth_coeff: compute_smooth_coeff(0.02, sr),
             cleared: true,
+            dc_x1: [0.0; 2],
+            dc_y1: [0.0; 2],
         }
     }
 
@@ -477,6 +555,18 @@ impl StereoReverb {
         self.clear();
     }
 
+    /// Clears all ringing reverb content and snaps the wet level to its
+    /// target (used when switching projects so the previous song's tail
+    /// never rings into the new one).
+    pub fn reset(&mut self) {
+        self.clear();
+        self.current_mix = if self.params.enabled {
+            self.params.mix
+        } else {
+            0.0
+        };
+    }
+
     fn clear(&mut self) {
         for comb in self.combs.iter_mut().flatten() {
             comb.buf.fill(0.0);
@@ -487,6 +577,8 @@ impl StereoReverb {
             allpass.buf.fill(0.0);
             allpass.idx = 0;
         }
+        self.dc_x1 = [0.0; 2];
+        self.dc_y1 = [0.0; 2];
         self.cleared = true;
     }
 
@@ -513,6 +605,8 @@ impl StereoReverb {
         let feedback = self.params.size * 0.28 + 0.7;
         let damp = self.params.damping * 0.4;
         let coeff = self.smooth_coeff;
+        let (mut dc_x1_l, mut dc_y1_l) = (self.dc_x1[0], self.dc_y1[0]);
+        let (mut dc_x1_r, mut dc_y1_r) = (self.dc_x1[1], self.dc_y1[1]);
         let [combs_l, combs_r] = &mut self.combs;
         let [allpasses_l, allpasses_r] = &mut self.allpasses;
         for i in 0..frames {
@@ -535,11 +629,28 @@ impl StereoReverb {
             for allpass in allpasses_r.iter_mut() {
                 wet_r = allpass.process(wet_r);
             }
+            // 1-pole DC blocker on the wet output: constant DC input
+            // otherwise accumulates ~36x inside the comb bank. Subnormals
+            // are flushed so silence cannot stall the CPU.
+            let mut blocked_l = wet_l - dc_x1_l + 0.995 * dc_y1_l;
+            if blocked_l.abs() < 1e-20 {
+                blocked_l = 0.0;
+            }
+            dc_x1_l = wet_l;
+            dc_y1_l = blocked_l;
+            let mut blocked_r = wet_r - dc_x1_r + 0.995 * dc_y1_r;
+            if blocked_r.abs() < 1e-20 {
+                blocked_r = 0.0;
+            }
+            dc_x1_r = wet_r;
+            dc_y1_r = blocked_r;
 
             let wet = self.current_mix * REVERB_WET_SCALE;
-            left[i] = dry_l + sanitize_f32(wet_l) * wet;
-            right[i] = dry_r + sanitize_f32(wet_r) * wet;
+            left[i] = dry_l + sanitize_f32(blocked_l) * wet;
+            right[i] = dry_r + sanitize_f32(blocked_r) * wet;
         }
+        self.dc_x1 = [dc_x1_l, dc_x1_r];
+        self.dc_y1 = [dc_y1_l, dc_y1_r];
     }
 }
 
@@ -811,6 +922,110 @@ mod tests {
         assert!(
             residual < 1e-6,
             "expected cleared delay buffer after bypass, got residual {residual}"
+        );
+    }
+    #[test]
+    fn master_fx_reset_clears_delay_and_reverb_tails() {
+        let sr = 48_000;
+        let mut delay = StereoDelay::new(sr);
+        delay.set_params_immediate(MasterDelayParams {
+            enabled: true,
+            time_ms: 50.0,
+            feedback: 0.5,
+            mix: 1.0,
+        });
+        let mut reverb = StereoReverb::new(sr);
+        reverb.set_params_immediate(MasterReverbParams {
+            enabled: true,
+            ..Default::default()
+        });
+        let mut l = vec![0.0_f32; 4_096];
+        let mut r = vec![0.0_f32; 4_096];
+        l[0] = 1.0;
+        r[0] = 1.0;
+        delay.process_block(&mut l, &mut r, 4_096);
+        assert!(l[1..].iter().any(|&s| s != 0.0), "delay tail must ring");
+        let mut l = vec![0.0_f32; 4_096];
+        let mut r = vec![0.0_f32; 4_096];
+        l[0] = 1.0;
+        r[0] = 1.0;
+        reverb.process_block(&mut l, &mut r, 4_096);
+        assert!(l[1..].iter().any(|&s| s != 0.0), "reverb tail must ring");
+
+        delay.reset();
+        reverb.reset();
+        let mut l = vec![0.0_f32; 512];
+        let mut r = vec![0.0_f32; 512];
+        delay.process_block(&mut l, &mut r, 512);
+        reverb.process_block(&mut l, &mut r, 512);
+        assert!(
+            l.iter().chain(&r).all(|&s| s == 0.0),
+            "no previous-project tail may ring after reset"
+        );
+    }
+    #[test]
+    fn stereo_reverb_dc_input_stays_bounded() {
+        let mut reverb = StereoReverb::new(48_000);
+        reverb.set_params_immediate(MasterReverbParams {
+            enabled: true,
+            size: 1.0,
+            damping: 0.45,
+            mix: 1.0,
+        });
+        let mut last = vec![0.0_f32; 512];
+        for _ in 0..384 {
+            let mut l = vec![0.5_f32; 512];
+            let mut r = vec![0.5_f32; 512];
+            reverb.process_block(&mut l, &mut r, 512);
+            last = l;
+        }
+        // Output is dry DC (0.5) plus blocked wet; the wet DC must settle
+        // near zero instead of the comb bank's ~36x amplification.
+        let mean_dev =
+            last.iter().map(|s| f64::from((s - 0.5).abs())).sum::<f64>() / last.len() as f64;
+        assert!(
+            mean_dev < 0.1,
+            "steady DC through StereoReverb must stay bounded, mean dev {mean_dev}"
+        );
+    }
+    #[test]
+    fn compensation_delay_change_crossfades_without_silence_hole() {
+        use assert_no_alloc::assert_no_alloc;
+
+        let sr = 48_000_f32;
+        let total = 20 * 512_usize;
+        let mut left: Vec<f32> = (0..total)
+            .map(|n| (2.0 * core::f32::consts::PI * 440.0 * n as f32 / sr).sin())
+            .collect();
+        let mut right = left.clone();
+        let mut delay = CompensationDelay::new(1_024);
+        let mut out: Vec<f32> = Vec::with_capacity(total);
+        assert_no_alloc(|| {
+            for (l, r) in left.chunks_mut(512).zip(right.chunks_mut(512)).take(10) {
+                delay.process(200, l, r);
+            }
+        });
+        out.extend_from_slice(&left[..10 * 512]);
+        let mut max_jump = 0.0_f32;
+        let mut prev = out[out.len() - 1];
+        assert_no_alloc(|| {
+            for (l, r) in left.chunks_mut(512).zip(right.chunks_mut(512)).skip(10) {
+                delay.process(50, l, r);
+                for &s in l.iter() {
+                    max_jump = max_jump.max((s - prev).abs());
+                    prev = s;
+                }
+            }
+        });
+        out.extend_from_slice(&left[10 * 512..]);
+        let transition = &out[10 * 512..10 * 512 + 512];
+        assert!(
+            transition.iter().any(|&s| s.abs() > 0.2),
+            "no silence hole after the delay switch"
+        );
+        assert!(
+            max_jump < 0.2,
+            "no step discontinuity click, max jump {max_jump}"
         );
     }
 }

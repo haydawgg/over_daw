@@ -51,7 +51,35 @@ impl ClipboardItem {
 
     fn decode(text: &str) -> Option<Self> {
         let body = text.strip_prefix(HEADER)?;
-        serde_json::from_str(body).ok()
+        let mut item: Self = serde_json::from_str(body).ok()?;
+        // Foreign clipboard JSON (or a NaN that serialized as 1e999) must
+        // not smuggle non-finite floats into pasted audio clips.
+        if let Self::Clips(clips) = &mut item {
+            for copied in clips {
+                if let CopiedClipData::Audio(clip) = &mut copied.data {
+                    if !clip.offset_secs.is_finite() {
+                        clip.offset_secs = 0.0;
+                    }
+                    if !clip.gain.is_finite() {
+                        clip.gain = 1.0;
+                    }
+                    if clip.duration_secs.is_some_and(|secs| !secs.is_finite()) {
+                        clip.duration_secs = None;
+                    }
+                    for marker in &mut clip.warp_markers {
+                        if !marker.source_secs.is_finite() {
+                            marker.source_secs = clip.offset_secs;
+                        }
+                    }
+                    for take in &mut clip.takes {
+                        if !take.offset_secs.is_finite() {
+                            take.offset_secs = 0.0;
+                        }
+                    }
+                }
+            }
+        }
+        Some(item)
     }
 
     /// Copies arrangement clips (MIDI notes included), keeping their relative layout.

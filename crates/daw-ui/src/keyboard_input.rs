@@ -102,6 +102,8 @@ impl DawApp {
                 let dialog_owns_escape = popup_open
                     || self.popup_open_last_frame
                     || self.show_shortcuts
+                    || self.show_audio_settings
+                    || self.clap.editor_slot.is_some()
                     || self.project_title_draft.is_some()
                     || self.timeline.is_renaming()
                     || self.mixer.is_renaming();

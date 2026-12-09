@@ -323,6 +323,14 @@ pub struct MonitorFeed {
     phase: f64,
     current: [f32; 2],
     next: [f32; 2],
+    /// Cascaded 4th-order Butterworth anti-aliasing biquads (two sections
+    /// per channel), active only when downsampling (`step > 1.0`).
+    /// Coefficients are precomputed in `set_output_rate`; state is
+    /// fixed-size and allocation-free.
+    aa_active: bool,
+    aa_coeffs: [[f32; 5]; 2],
+    /// `[channel][section] = [x1, x2, y1, y2]`.
+    aa_state: [[[f32; 4]; 2]; 2],
 }
 
 impl MonitorFeed {
@@ -335,12 +343,66 @@ impl MonitorFeed {
             phase: 0.0,
             current: [0.0; 2],
             next: [0.0; 2],
+            aa_active: false,
+            aa_coeffs: [[1.0, 0.0, 0.0, 0.0, 0.0]; 2],
+            aa_state: [[[0.0; 4]; 2]; 2],
         }
     }
 
     /// Sets the engine's output rate (call before handing the feed to the engine).
     pub fn set_output_rate(&mut self, output_rate: u32) {
         self.step = f64::from(self.input_rate) / f64::from(output_rate.max(1));
+        self.aa_state = [[[0.0; 4]; 2]; 2];
+        self.aa_active = self.step > 1.0;
+        if self.aa_active {
+            // 4th-order Butterworth as two biquad sections (Q values for
+            // an exact Butterworth response), cutoff at 0.45 x output
+            // rate expressed in the input domain.
+            let fs_in = f64::from(self.input_rate.max(1));
+            let w0 = 2.0 * core::f64::consts::PI * 0.45 * f64::from(output_rate.max(1)) / fs_in;
+            let (sin_w0, cos_w0) = w0.sin_cos();
+            for (section, q) in [0.541_196_100_146_197, 1.306_562_964_876_376]
+                .iter()
+                .enumerate()
+            {
+                let alpha = sin_w0 / (2.0 * q);
+                let a0 = 1.0 + alpha;
+                self.aa_coeffs[section] = [
+                    ((1.0 - cos_w0) / 2.0 / a0) as f32,
+                    ((1.0 - cos_w0) / a0) as f32,
+                    ((1.0 - cos_w0) / 2.0 / a0) as f32,
+                    ((-2.0 * cos_w0) / a0) as f32,
+                    ((1.0 - alpha) / a0) as f32,
+                ];
+            }
+        }
+    }
+
+    /// Runs one input frame through the anti-aliasing cascade (no-op
+    /// unless downsampling). Denormals are flushed to zero.
+    fn aa_process(&mut self, frame: [f32; 2]) -> [f32; 2] {
+        if !self.aa_active {
+            return frame;
+        }
+        let mut out = [0.0_f32; 2];
+        for channel in 0..2 {
+            let mut x = frame[channel];
+            for section in 0..2 {
+                let [b0, b1, b2, a1, a2] = self.aa_coeffs[section];
+                let state = &mut self.aa_state[channel][section];
+                let mut y = b0 * x + b1 * state[0] + b2 * state[1] - a1 * state[2] - a2 * state[3];
+                if y.abs() < 1e-20 {
+                    y = 0.0;
+                }
+                state[1] = state[0];
+                state[0] = x;
+                state[3] = state[2];
+                state[2] = y;
+                x = y;
+            }
+            out[channel] = x;
+        }
+        out
     }
 
     /// Cushion and backlog limits in input frames, scaled for faster inputs.
@@ -356,7 +418,8 @@ impl MonitorFeed {
         if self.consumer.slots() < 2 {
             return None;
         }
-        Some([self.consumer.pop().ok()?, self.consumer.pop().ok()?])
+        let frame = [self.consumer.pop().ok()?, self.consumer.pop().ok()?];
+        Some(self.aa_process(frame))
     }
 
     /// Adds up to `frames` frames of live input to `left` / `right` (allocation-free).
@@ -650,5 +713,44 @@ mod tests {
             take.len() / 2 > input.sample_rate as usize / 4,
             "captured about half a second"
         );
+    }
+    #[test]
+    fn monitor_downsampling_rejects_aliases() {
+        // 96 kHz input monitored at 48 kHz: 36 kHz must be filtered out
+        // before decimation; 1 kHz passes at ~unity.
+        let render_rms = |freq_hz: f32| -> f64 {
+            let (mut producer, consumer) = RingBuffer::new(MONITOR_CAPACITY_FRAMES * 2);
+            let mut feed = MonitorFeed::new(consumer, 96_000);
+            feed.set_output_rate(48_000);
+            let mut out: Vec<f32> = Vec::with_capacity(8 * 1_024);
+            let mut phase = 0_u64;
+            let (mut l, mut r) = (vec![0.0_f32; 512], vec![0.0_f32; 512]);
+            assert_no_alloc::assert_no_alloc(|| {
+                for _ in 0..8 {
+                    for _ in 0..1_024 {
+                        let s =
+                            (2.0 * core::f32::consts::PI * freq_hz * phase as f32 / 96_000.0).sin();
+                        phase += 1;
+                        let _ = producer.push(s);
+                        let _ = producer.push(s);
+                    }
+                    l.fill(0.0);
+                    r.fill(0.0);
+                    feed.add_into(&mut l, &mut r, 512);
+                    out.extend_from_slice(&l);
+                    out.extend_from_slice(&r);
+                }
+            });
+            drop(producer);
+            let region = &out[1_024..];
+            (region.iter().map(|s| f64::from(*s * *s)).sum::<f64>() / region.len() as f64).sqrt()
+        };
+        let aliased = render_rms(36_000.0);
+        assert!(
+            aliased < 0.06,
+            "36 kHz alias must be rejected, rms {aliased}"
+        );
+        let passband = render_rms(1_000.0);
+        assert!(passband > 0.65, "1 kHz passband near unity, rms {passband}");
     }
 }

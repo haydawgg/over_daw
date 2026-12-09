@@ -170,6 +170,10 @@ pub struct ExportSummary {
     pub frames_written: u64,
     pub duration_secs: f64,
     pub peak_amplitude: f32,
+    /// A plug-in chain exceeded max latency compensation during the
+    /// render, so that chain played late in the exported file.
+    #[serde(default)]
+    pub latency_capped: bool,
 }
 
 /// Explicit permissions for the destination and any media skipped during a render.
@@ -316,9 +320,12 @@ pub fn export_tracks_to_wav(
     let mut render_project = project.clone();
     // Selecting a return track stems its wet signal. Retention is a
     // fixpoint: the selected tracks and returns, every track sending to a
-    // retained return, every member of a retained group, and the group of
-    // every retained member — so group feeders keep their members (and
-    // their wet audio) instead of rendering silence.
+    // retained return, every member of a retained group, and every
+    // sidechain source of a retained track — so group feeders keep their
+    // members (and their wet audio) instead of rendering silence. The
+    // group of a retained member is NOT pulled in: a member sending
+    // directly to a return taps pre-group, and the group would otherwise
+    // leak its dry mix into the return stem.
     let selected_returns: Vec<u64> = project
         .tracks
         .iter()
@@ -339,12 +346,24 @@ pub fn export_tracks_to_wav(
                     .any(|send| selected_returns.contains(&send.return_id) && send.level > 0.0);
             let member_of_retained_group =
                 track.output_bus.is_some_and(|bus| retained.contains(&bus));
-            let group_of_retained_member = track.is_group()
-                && project
-                    .tracks
-                    .iter()
-                    .any(|m| m.output_bus == Some(track.id) && retained.contains(&m.id));
-            if sends_to_retained_return || member_of_retained_group || group_of_retained_member {
+            // Sidechain dependencies: a retained non-frozen track's active
+            // insert effects keyed by this track need it rendered (dry-muted
+            // below) so ducking survives the stem. A group source pulls its
+            // members in via `member_of_retained_group` on the next pass.
+            // Deliberately NOT retained: the group of a retained member —
+            // a member sending directly to a selected return taps pre-group,
+            // and retaining its group would leak the group's whole dry mix
+            // into the return stem.
+            let sidechain_source_of_retained = project.tracks.iter().any(|consumer| {
+                retained.contains(&consumer.id)
+                    && !consumer.is_frozen()
+                    && consumer
+                        .clap_effects
+                        .iter()
+                        .any(|cfg| !cfg.bypassed && cfg.sidechain_track_id == Some(track.id))
+            });
+            if sends_to_retained_return || member_of_retained_group || sidechain_source_of_retained
+            {
                 retained.push(track.id);
                 grew = true;
             }
@@ -368,10 +387,21 @@ pub fn export_tracks_to_wav(
         })
         .map(|track| track.id)
         .collect();
-    let dry_muted_ids: Vec<u64> = feeder_ids
+    // Every retained track that was not explicitly selected is dry-muted:
+    // feeders, pulled-in group members, and sidechain sources still render
+    // (sends, group summing, and sidechain taps are unaffected — `dry_muted`
+    // only gates the Master sum), but none of them can leak dry signal into
+    // a stem. Members routing into a selected group stay un-muted so they
+    // sum into that group exactly as in the full mix.
+    let dry_muted_ids: Vec<u64> = project
+        .tracks
         .iter()
-        .filter(|id| !track_ids.contains(id))
-        .copied()
+        .filter(|track| {
+            retained.contains(&track.id)
+                && !track_ids.contains(&track.id)
+                && !track.output_bus.is_some_and(|bus| track_ids.contains(&bus))
+        })
+        .map(|track| track.id)
         .collect();
     render_project.tracks.retain(|track| {
         retained.contains(&track.id) && (!track.is_return() || selected_returns.contains(&track.id))
@@ -617,6 +647,7 @@ fn render_to_wav(
     let mut peak_amplitude = 0.0_f32;
     let mut frames_written = 0_u64;
     let mut frames_rendered = 0_u64;
+    let latency_capped: bool;
     {
         let mut writer = if normalize {
             None
@@ -630,6 +661,7 @@ fn render_to_wav(
         let _ = channels.cmd_tx.push(Command::SetPlaying(true));
         engine.render_interleaved_f32(&mut [], 2);
         poll_offline_plugins(&mut engine, &mut channels, &mut mounted_claps, sample_rate)?;
+        latency_capped = engine.latency_capped();
         let output_latency = engine.output_latency_frames() as u64;
 
         // Media and plug-ins are set up: publish totals now so a progress consumer
@@ -734,6 +766,7 @@ fn render_to_wav(
         frames_written,
         duration_secs: (frames_written as f64) / f64::from(sample_rate),
         peak_amplitude,
+        latency_capped,
     })
 }
 
@@ -2130,5 +2163,172 @@ mod tests {
             rms(&ducked),
             rms(&plain)
         );
+    }
+    #[test]
+    fn return_stem_does_not_leak_group_dry_mix() {
+        // Track A lives in Group G (with Track B) and sends to Return R.
+        // Exporting [R] must contain only A's wet send — the group's dry
+        // mix (A+B) must not leak in via G being pulled into the render.
+        let source_path = temp_wav_path("return_group_leak_media");
+        crate::audio_input::write_recording_wav(&source_path, 8_000, &[0.2; 8_000]).unwrap();
+        let config = ExportConfig {
+            sample_rate: 8_000,
+            format: WavFormat::Float32,
+            range: ExportRange::FullSong,
+            tail_secs: 0.0,
+            ..ExportConfig::default()
+        };
+        let options = || ExportOptions {
+            project_path: None,
+            overwrite: true,
+            allow_missing_media: true,
+            progress_done: None,
+            progress_total: None,
+            progress_rendered: None,
+        };
+        let build = |with_group: bool| {
+            let mut project = Project::demo_4bar();
+            let track_a = project.tracks[0].id;
+            project.tracks[0].clips.clear();
+            project.tracks[0].volume = 1.0;
+            project
+                .add_audio_clip(track_a, "Take", source_path.to_string_lossy(), 0, 960)
+                .unwrap();
+            if with_group {
+                let group = project.add_group_track("Bus").unwrap();
+                assert!(project.set_output_bus(track_a, Some(group)));
+                let track_b = project.add_track("B").unwrap();
+                project
+                    .add_audio_clip(track_b, "Take B", source_path.to_string_lossy(), 0, 960)
+                    .unwrap();
+                assert!(project.set_output_bus(track_b, Some(group)));
+                project.track_mut(track_b).unwrap().volume = 1.0;
+            }
+            let ret = project.add_return_track("Return").unwrap();
+            assert!(project.set_send_level(track_a, ret, 1.0));
+            (project, ret)
+        };
+        let (grouped, ret) = build(true);
+        let grouped_path = temp_wav_path("return_group_leak_grouped");
+        let wet = export_tracks_to_wav(&grouped, &grouped_path, config, options(), &[ret]).unwrap();
+        let grouped_audio = crate::decode_audio_file(&grouped_path).unwrap();
+        let (isolated, ret) = build(false);
+        let isolated_path = temp_wav_path("return_group_leak_isolated");
+        let iso =
+            export_tracks_to_wav(&isolated, &isolated_path, config, options(), &[ret]).unwrap();
+        let isolated_audio = crate::decode_audio_file(&isolated_path).unwrap();
+        assert!(
+            wet.peak_amplitude > 0.005,
+            "wet stem audible: {}",
+            wet.peak_amplitude
+        );
+        assert_eq!(wet.frames_written, iso.frames_written);
+        assert_eq!(
+            grouped_audio.left, isolated_audio.left,
+            "group dry mix leaked into the return stem (grouped peak {})",
+            wet.peak_amplitude
+        );
+        assert_eq!(grouped_audio.right, isolated_audio.right);
+        for path in [source_path, grouped_path, isolated_path] {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    #[test]
+    fn track_stem_export_retains_sidechain_source_dry_muted() {
+        // Exporting [Pad] alone: the kick sidechain source must be retained
+        // (dry-muted) so the compressor still ducks, while the kick itself
+        // stays out of the exported WAV.
+        let build = |with_sidechain: bool| {
+            let mut project = Project::demo_4bar();
+            let pad = project.tracks[0].id;
+            project.tracks[0].clips[0].notes.clear();
+            project
+                .add_note(pad, project.tracks[0].clips[0].id, 60, 127, 0, 15_360)
+                .unwrap();
+            project.track_mut(pad).unwrap().volume = 0.25;
+            let kick = project.add_track("Kick").unwrap();
+            let kclip = project.add_clip(kick, "K", 0, 15_360).unwrap();
+            for tick in (0..15_360).step_by(960) {
+                project.add_note(kick, kclip, 36, 127, tick, 480).unwrap();
+            }
+            project.track_mut(kick).unwrap().volume = 1.5;
+            project.track_mut(kick).unwrap().patch.gain = 1.0;
+            project
+                .track_mut(pad)
+                .unwrap()
+                .clap_effects
+                .push(daw_core::ClapPluginConfig {
+                    bundle_path: crate::clap_host::BUILTIN_BUNDLE_PATH.to_owned(),
+                    plugin_id: "org.overdaw.compressor".to_owned(),
+                    plugin_name: "OverDAW Compressor".to_owned(),
+                    sidechain_track_id: with_sidechain.then_some(kick),
+                    ..daw_core::ClapPluginConfig::default()
+                });
+            (project, pad)
+        };
+        let render = |project: &Project, pad: u64, tag: &str| {
+            let path = temp_wav_path(tag);
+            export_tracks_to_wav(
+                project,
+                &path,
+                ExportConfig::default(),
+                ExportOptions {
+                    overwrite: true,
+                    ..ExportOptions::default()
+                },
+                &[pad],
+            )
+            .unwrap();
+            let audio = crate::decode_audio_file(&path).unwrap();
+            let _ = std::fs::remove_file(&path);
+            audio
+        };
+        let (ducked_project, pad) = build(true);
+        let ducked = render(&ducked_project, pad, "stem_sc_ducked");
+        let (plain_project, pad) = build(false);
+        let plain = render(&plain_project, pad, "stem_sc_plain");
+        let rms = |audio: &daw_core::DecodedAudio| {
+            let region = &audio.left[6_000..18_000];
+            (region.iter().map(|s| f64::from(*s * *s)).sum::<f64>() / region.len() as f64).sqrt()
+        };
+        assert!(
+            rms(&ducked) < rms(&plain) * 0.8,
+            "stem export lost sidechain ducking: {} vs {}",
+            rms(&ducked),
+            rms(&plain)
+        );
+        // The kick (volume 1.5) must not itself appear: the ducked stem's
+        // peak stays in the pad's range rather than the kick's.
+        let peak = |audio: &daw_core::DecodedAudio| {
+            audio
+                .left
+                .iter()
+                .chain(&audio.right)
+                .fold(0.0_f32, |peak, &s| peak.max(s.abs()))
+        };
+        assert!(
+            peak(&ducked) < peak(&plain) * 1.5,
+            "sidechain source leaked into stem: {} vs {}",
+            peak(&ducked),
+            peak(&plain)
+        );
+    }
+    #[test]
+    fn normal_export_reports_latency_not_capped() {
+        let project = Project::demo_4bar();
+        let path = temp_wav_path("export_latency_ok");
+        let summary = export_project_to_wav_with_options(
+            &project,
+            &path,
+            ExportConfig::default(),
+            ExportOptions {
+                overwrite: true,
+                ..ExportOptions::default()
+            },
+        )
+        .unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(!summary.latency_capped, "normal project is not capped");
     }
 }

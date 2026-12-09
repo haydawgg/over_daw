@@ -192,47 +192,19 @@ impl SelectedClip {
                 }
             }
             Self::Audio(id) => {
-                let tempo = project.tempo_map();
-                let clip = project.audio_clip_mut(track, id).unwrap();
-                if clip.looped {
-                    // Phase-aware slip: the new start hears the source at
-                    // its in-cycle position; every take rides the same delta.
-                    let delta = clip.source_secs_at_tick(next, &tempo)
-                        - clip.source_secs_at_tick(start, &tempo);
-                    clip.offset_secs = clip.source_secs_at_tick(next, &tempo);
-                    for take in &mut clip.takes {
-                        take.offset_secs = (take.offset_secs + delta).max(0.0);
-                    }
-                } else {
-                    let elapsed = source_seconds(clip, &tempo, start.min(next), start.max(next));
-                    // Every take rides the same slip so switching stays aligned.
-                    if next > start {
-                        clip.offset_secs += elapsed;
-                        for take in &mut clip.takes {
-                            take.offset_secs += elapsed;
-                        }
-                    } else {
-                        clip.offset_secs = (clip.offset_secs - elapsed).max(0.0);
-                        for take in &mut clip.takes {
-                            take.offset_secs = (take.offset_secs - elapsed).max(0.0);
-                        }
-                    }
+                // Model-level trim: looped clips slice into a partial
+                // lead-in plus a cycle-aligned looped remainder (never a
+                // shifted offset on a still-looped clip); warped clips
+                // prune stale markers and keep their remaining duration.
+                let _ = new_len;
+                match project.trim_audio_clip_start(track, id, next) {
+                    Some(_) => {}
+                    None => return false,
                 }
-                clip.start_tick = next;
-                clip.set_length_ticks(new_len);
             }
         }
         true
     }
-}
-
-fn source_seconds(
-    clip: &daw_core::AudioClip,
-    tempo: &daw_core::TempoMap,
-    from: u64,
-    to: u64,
-) -> f64 {
-    (clip.source_secs_at_tick(to, tempo) - clip.source_secs_at_tick(from, tempo)).max(0.0)
 }
 
 fn control_points_in_range(
@@ -541,5 +513,30 @@ mod tests {
         assert!((c.offset_secs - 0.5).abs() < 1e-9);
         assert!((c.takes[0].offset_secs - 0.6).abs() < 1e-9);
         assert!((c.takes[1].offset_secs - 0.7).abs() < 1e-9);
+    }
+
+    #[test]
+    fn trim_looped_audio_start_slices_partial_then_loop() {
+        let mut project = crate::empty_project();
+        let track = project.tracks[0].id;
+        let clip = project
+            .add_audio_clip(track, "Loop", "loop.wav", 0, 7_680)
+            .unwrap();
+        {
+            let c = project.audio_clip_mut(track, clip).unwrap();
+            c.looped = true;
+            c.loop_length_ticks = Some(1_920);
+            c.duration_secs = Some(1.0);
+            c.follow_tempo = true;
+        }
+        assert!(SelectedClip::Audio(clip).trim_start(&mut project, track, 960));
+        let clips = &project.track(track).unwrap().audio_clips;
+        assert_eq!(clips.len(), 2);
+        assert!(!clips[0].looped);
+        assert!((clips[0].offset_secs - 0.5).abs() < 1e-9);
+        assert_eq!(clips[0].duration_secs, Some(0.5));
+        assert!(clips[1].looped);
+        assert_eq!(clips[1].start_tick, 1_920);
+        assert!((clips[1].offset_secs - 0.0).abs() < 1e-9);
     }
 }

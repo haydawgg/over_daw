@@ -2730,4 +2730,174 @@ mod tests {
             "tracked popup state also owns Escape"
         );
     }
+    #[test]
+    fn sparse_loop_recording_keeps_pass_indices_across_silent_wrap() {
+        let mut app = DawApp::new();
+        let track_id = app.project.tracks[0].id;
+        let sig = app.project.transport.time_signature;
+        app.project.transport.loop_region = daw_core::LoopRegion::bars(0, 1, sig, true);
+        app.recording.session = Some(RecordSession {
+            track_id,
+            phase: RecordPhase::Recording {
+                start_tick: 0,
+                active_notes: HashMap::new(),
+                notes: Vec::new(),
+                control_events: Vec::new(),
+                loop_len_ticks: 3_840,
+                wrap_count: 0,
+                last_raw_tick: 0,
+                prev_playhead_tick: 0,
+                audio_pass_frames: Vec::new(),
+            },
+            audio: None,
+        });
+        // Pass 1: one note.
+        app.transport.playhead_tick = 0;
+        app.record_note_on(60, 100, 0);
+        app.transport.playhead_tick = 480;
+        app.record_note_off(60, 0);
+        // Wrap into pass 2, which stays silent, then wrap into pass 3.
+        app.transport.playhead_tick = 3_000;
+        app.poll_loop_wraps();
+        app.transport.playhead_tick = 100;
+        app.poll_loop_wraps();
+        app.transport.playhead_tick = 3_000;
+        app.poll_loop_wraps();
+        app.transport.playhead_tick = 100;
+        app.poll_loop_wraps();
+        app.record_note_on(62, 100, 0);
+        app.transport.playhead_tick = 480;
+        app.record_note_off(62, 0);
+
+        assert!(app.finish_recording(0.0, true));
+        let recorded = app
+            .project
+            .track(track_id)
+            .unwrap()
+            .clips
+            .iter()
+            .find(|clip| !clip.takes.is_empty())
+            .expect("recorded loop clip");
+        assert_eq!(
+            recorded.takes.len(),
+            3,
+            "silent middle pass kept as empty take"
+        );
+        assert_eq!(recorded.takes[0].notes[0].pitch, 60);
+        assert!(recorded.takes[1].notes.is_empty());
+        assert_eq!(recorded.active_take, 2, "last non-empty pass is active");
+        assert_eq!(recorded.notes[0].pitch, 62);
+        assert_eq!(recorded.notes[0].start_tick, 100);
+    }
+
+    #[test]
+    fn recording_target_refuses_frozen_return_and_group_arming() {
+        let mut app = DawApp::new();
+        let group = app.project.add_group_track("Bus").unwrap();
+        let ret = app.project.add_return_track("Return").unwrap();
+        let frozen_track = app.project.add_track("Frozen").unwrap();
+        let clip_id = app
+            .project
+            .add_audio_clip(frozen_track, "Take", "take.wav", 0, 960)
+            .unwrap();
+        let rendered = app
+            .project
+            .audio_clip(frozen_track, clip_id)
+            .unwrap()
+            .clone();
+        app.project.track_mut(frozen_track).unwrap().frozen = Some(rendered);
+        for track in &mut app.project.tracks {
+            track.armed = false;
+        }
+        assert_eq!(
+            recording_target(&app.project, Some(ret)),
+            Err("Group and return tracks can't record: select an instrument track")
+        );
+        assert_eq!(
+            recording_target(&app.project, Some(frozen_track)),
+            Err("Unfreeze the track before recording")
+        );
+        for track_id in [group, ret, frozen_track] {
+            set_track_armed(&mut app.project, track_id, true);
+            assert!(
+                !app.project.track(track_id).unwrap().armed,
+                "non-clip-accepting track must never arm"
+            );
+        }
+    }
+
+    #[test]
+    fn audio_loop_take_offsets_follow_negative_record_latency() {
+        let dir =
+            std::env::temp_dir().join(format!("overdaw-loop-neg-offset-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = DawApp::new();
+        app.current_project_path = Some(dir.join("Song.overdaw.json"));
+        app.recording.offset_ms = -500.0;
+        let track_id = app.project.tracks[0].id;
+        let sig = app.project.transport.time_signature;
+        app.project.transport.loop_region = daw_core::LoopRegion::bars(0, 1, sig, true);
+        app.recording.session = Some(RecordSession {
+            track_id,
+            phase: RecordPhase::Recording {
+                start_tick: 0,
+                active_notes: HashMap::new(),
+                notes: Vec::new(),
+                control_events: Vec::new(),
+                loop_len_ticks: 3_840,
+                wrap_count: 1,
+                last_raw_tick: 0,
+                prev_playhead_tick: 0,
+                audio_pass_frames: vec![48_000],
+            },
+            audio: Some(AudioTake {
+                samples: vec![0.1; 96_000 * 2],
+                started: true,
+                sample_rate: 48_000,
+                dropped_at_start: 0,
+            }),
+        });
+
+        assert!(app.finish_recording(0.0, true));
+        let clip = &app.project.track(track_id).unwrap().audio_clips[0];
+        let offsets: Vec<f64> = clip.takes.iter().map(|take| take.offset_secs).collect();
+        assert_eq!(offsets.len(), 2);
+        assert!(
+            (offsets[1] - 1.5).abs() < 1e-9,
+            "500 ms pad shifts pass 2 later, got {offsets:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn escape_with_clap_editor_open_leaves_recording_alone() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut app = DawApp::new();
+        let track_id = app.project.tracks[0].id;
+        app.recording.session = Some(midi_recording_session(track_id));
+        app.clap.editor_slot = Some((track_id, daw_engine::clap_host::ClapPluginRole::Instrument));
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 480.0),
+                )),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| app.handle_keyboard_input(ui.ctx(), 0.0),
+        );
+        output.textures_delta.clear();
+        assert!(
+            app.recording.session.is_some(),
+            "Escape closes the editor window first; the take survives"
+        );
+    }
 }

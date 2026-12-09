@@ -107,7 +107,7 @@ impl Kernel for Delay {
             let dry_l = if l.is_finite() { *l } else { 0.0 };
             let dry_r = if r.is_finite() { *r } else { 0.0 };
             let input_l = dry_l * (1.0 - cross * 0.5) + dry_r * cross * 0.5;
-            let input_r = dry_r * (1.0 - cross * 0.5);
+            let input_r = dry_r * (1.0 - cross);
             self.buffer_l[self.write] = (input_l + back_l * feedback).clamp(-4.0, 4.0);
             self.buffer_r[self.write] = (input_r + back_r * feedback).clamp(-4.0, 4.0);
             self.write = (self.write + 1) % len;

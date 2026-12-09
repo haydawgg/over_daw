@@ -449,7 +449,9 @@ impl<K: Kernel> PluginMainThreadParams for BuiltinMainThread<'_, K> {
                 name: b"Meter",
                 module: b"",
                 min_value: 0.0,
-                max_value: 1.0,
+                // Meter payloads exceed 1.0: dynamics GR in dB and the
+                // drum voice bitmask (up to 2^16) must stay in range.
+                max_value: 65536.0,
                 default_value: 0.0,
             });
             return;

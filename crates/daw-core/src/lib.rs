@@ -22,20 +22,22 @@ pub use command::{
     TrackPeakSnapshot, monotonic_ns,
 };
 pub use history::{UndoHistory, describe_change};
+pub(crate) mod base64;
+
 pub use midi::{
     ImportedMidi, ImportedMidiTrack, MidiFileError, export_project_to_midi_bytes,
     export_project_to_midi_file, import_midi_bytes, import_midi_file,
 };
 pub use model::{
     AdsrParams, ArpMode, AudioClip, AudioTake, AutoLaneKey, AutomationLane, AutomationPoint,
-    AutomationTransfer, ClapPluginConfig, Clip, FadeCurve, FilterParams, FixedTrackModulator,
-    LfoShape, MASTER_BUS_ID, MAX_COMPILED_CONTROL_EVENTS, MAX_COMPILED_NOTE_EVENTS, MAX_GROUPS,
-    MAX_LOOP_ITERATIONS_PER_CLIP, MAX_MOD_TARGETS, MAX_MODULATORS, MAX_NOTE_FX, MAX_PARAM_LANES,
-    MAX_RETURNS, MAX_SCHEDULED_AUDIO_CLIPS, MAX_TRACK_EFFECTS, MAX_TRACKS, Marker,
-    MasterDelayParams, MasterReverbParams, MidiControlKind, MidiControlPoint, MidiNote, MidiTake,
-    ModSource, ModTarget, NoteFxConfig, ParamLane, Project, SynthPatch, TRACK_COLOR_COUNT, Track,
-    TrackKind, TrackModulator, TrackSend, TransportState, WarpMarker, Waveform, automation_curve,
-    automation_value, thin_automation_points,
+    AutomationTransfer, CURRENT_FORMAT_VERSION, ClapPluginConfig, Clip, FadeCurve, FilterParams,
+    FixedTrackModulator, LfoShape, MASTER_BUS_ID, MAX_COMPILED_CONTROL_EVENTS,
+    MAX_COMPILED_NOTE_EVENTS, MAX_GROUPS, MAX_LOOP_ITERATIONS_PER_CLIP, MAX_MOD_TARGETS,
+    MAX_MODULATORS, MAX_NOTE_FX, MAX_PARAM_LANES, MAX_RETURNS, MAX_SCHEDULED_AUDIO_CLIPS,
+    MAX_TRACK_EFFECTS, MAX_TRACKS, Marker, MasterDelayParams, MasterReverbParams, MidiControlKind,
+    MidiControlPoint, MidiNote, MidiTake, ModSource, ModTarget, NoteFxConfig, ParamLane, Project,
+    SynthPatch, TRACK_COLOR_COUNT, Track, TrackKind, TrackModulator, TrackSend, TransportState,
+    WarpMarker, Waveform, automation_curve, automation_value, thin_automation_points,
 };
 pub use shared::Shared;
 pub use tempo::{TempoMap, TempoPoint, normalize_tempo_points};

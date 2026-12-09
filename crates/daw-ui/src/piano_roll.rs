@@ -2481,14 +2481,16 @@ impl PianoRollView {
                         continue;
                     }
                     for clip in &track.clips {
-                        if track.id == track_id && clip.id == clip_id {
+                        if track.id == track_id && clip.id == clip_id || clip.muted {
                             continue;
                         }
-                        if clip.notes.iter().any(|n| {
-                            n.pitch == pitch
-                                && clip.start_tick + n.start_tick <= abs_tick
-                                && abs_tick < clip.start_tick + n.end_tick()
-                        }) {
+                        if clip.effective_note_occurrences().iter().any(
+                            |(n, occ_start, occ_end)| {
+                                n.pitch == pitch
+                                    && clip.start_tick + occ_start <= abs_tick
+                                    && abs_tick < clip.start_tick + occ_end
+                            },
+                        ) {
                             out.switch_clip = Some((track.id, clip.id));
                             // Handled: don't fall through to draw a note here.
                             return;
@@ -3801,8 +3803,14 @@ fn paint_ghost_notes(
     let window_end = clip_start_tick.saturating_add(display_ticks);
     let x_at = |tick: u64| grid_rect.left() + (tick as f32 - clip_start_tick as f32) * px_per_tick;
     for track in &project.tracks {
+        if track.is_frozen() {
+            continue;
+        }
         let color = crate::track_accent_color(track);
         for clip in &track.clips {
+            if clip.muted {
+                continue;
+            }
             let clip_end = clip.start_tick.saturating_add(clip.length_ticks);
             if (track.id == track_id && clip.id == clip_id)
                 || clip_end <= clip_start_tick
@@ -3810,13 +3818,9 @@ fn paint_ghost_notes(
             {
                 continue;
             }
-            for note in clip
-                .notes
-                .iter()
-                .filter(|n| n.start_tick < clip.length_ticks)
-            {
-                let start = clip.start_tick + note.start_tick;
-                let end = start.saturating_add(note.duration_ticks).min(clip_end);
+            for (note, occ_start, occ_end) in clip.effective_note_occurrences() {
+                let start = clip.start_tick.saturating_add(occ_start);
+                let end = clip.start_tick.saturating_add(occ_end).min(clip_end);
                 if end <= clip_start_tick || start >= window_end {
                     continue;
                 }

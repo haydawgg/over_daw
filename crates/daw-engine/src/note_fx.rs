@@ -120,12 +120,15 @@ pub struct TrackNoteFxChain {
 
 impl Default for TrackNoteFxChain {
     fn default() -> Self {
-        Self::new()
+        Self::new(48_000)
     }
 }
 
 impl TrackNoteFxChain {
-    pub fn new() -> Self {
+    /// Creates a chain whose arpeggiator clock starts at the engine's
+    /// sample rate, so a note-on before the first [`Self::tick`] sizes its
+    /// first step correctly.
+    pub fn new(sample_rate: u32) -> Self {
         Self {
             configs: [None; MAX_NOTE_FX],
             held: [None; 16],
@@ -136,7 +139,7 @@ impl TrackNoteFxChain {
             arp_phase: 0.0,
             next_step_phase: None,
             gate_off_phase: None,
-            arp_sr: 48_000,
+            arp_sr: sample_rate.max(1),
             arp_bpm: 120.0,
             last_tick: 0,
             signature: TimeSignature::FOUR_FOUR,
@@ -144,9 +147,33 @@ impl TrackNoteFxChain {
         }
     }
 
+    /// Syncs the arpeggiator clock rate/tempo without touching held notes.
+    /// Called when the engine tempo changes so the next note-on sizes its
+    /// first step at the current tempo even before the next [`Self::tick`].
+    pub fn set_tempo(&mut self, sample_rate: u32, bpm: f32) {
+        self.arp_sr = sample_rate.max(1);
+        if bpm.is_finite() && bpm > 0.0 {
+            self.arp_bpm = bpm;
+        }
+    }
+
     /// Replaces the configuration and silences any held/arpeggiated notes
-    /// (returned in `out` for the mixer to dispatch as note-offs).
+    /// (returned in `out` for the mixer to dispatch as note-offs). An
+    /// identical configuration is a no-op: unrelated engine syncs re-send
+    /// the same configs and must not kill held notes or arpeggios.
     pub fn set_configs(&mut self, configs: &[NoteFxConfig], out: &mut FxOut) {
+        let incoming = &configs[..configs.len().min(MAX_NOTE_FX)];
+        let current_count = self.configs.iter().filter(|cfg| cfg.is_some()).count();
+        if current_count == incoming.len()
+            && self
+                .configs
+                .iter()
+                .flatten()
+                .zip(incoming.iter())
+                .all(|(current, next)| current == next)
+        {
+            return;
+        }
         self.release_all(out);
         self.configs = [None; MAX_NOTE_FX];
         for (slot, cfg) in self
@@ -272,7 +299,7 @@ impl TrackNoteFxChain {
                 intervals,
             } = cfg
             {
-                chord_notes(pitch, intervals, source, note_id, out);
+                chord_notes(pitch, velocity, intervals, source, note_id, out);
             }
         }
     }
@@ -629,6 +656,7 @@ impl TrackNoteFxChain {
 
 fn chord_notes(
     pitch: u8,
+    velocity: u8,
     intervals: &[i8; 4],
     source: NoteSource,
     note_id: Option<u64>,
@@ -637,7 +665,13 @@ fn chord_notes(
     for (index, interval) in intervals.iter().enumerate().filter(|&(_, &i)| i != 0) {
         let p = i16::from(pitch) + i16::from(*interval);
         if (0..=127).contains(&p) {
-            out.push(p as u8, 100, true, source, chord_note_id(note_id, index));
+            out.push(
+                p as u8,
+                velocity,
+                true,
+                source,
+                chord_note_id(note_id, index),
+            );
         }
     }
 }
@@ -686,7 +720,7 @@ mod tests {
 
     #[test]
     fn chord_expands_and_releases() {
-        let mut chain = TrackNoteFxChain::new();
+        let mut chain = TrackNoteFxChain::new(48_000);
         let mut out = FxOut::new();
         chain.set_configs(
             &[NoteFxConfig::Chord {
@@ -713,7 +747,7 @@ mod tests {
 
     #[test]
     fn chord_tones_get_distinct_ids_and_sound_as_separate_voices() {
-        let mut chain = TrackNoteFxChain::new();
+        let mut chain = TrackNoteFxChain::new(48_000);
         let mut out = FxOut::new();
         chain.set_configs(
             &[NoteFxConfig::Chord {
@@ -749,7 +783,7 @@ mod tests {
 
     #[test]
     fn duplicate_note_on_dedupes_held_entry() {
-        let mut chain = TrackNoteFxChain::new();
+        let mut chain = TrackNoteFxChain::new(48_000);
         let mut out = FxOut::new();
         chain.note_on(60, 100, 0, NoteSource::Sequencer, Some(7), &mut out);
         chain.note_on(60, 100, 0, NoteSource::Sequencer, Some(7), &mut out);
@@ -761,7 +795,7 @@ mod tests {
 
     #[test]
     fn overlapping_same_pitch_releases_matching_id() {
-        let mut chain = TrackNoteFxChain::new();
+        let mut chain = TrackNoteFxChain::new(48_000);
         let mut out = FxOut::new();
         chain.note_on(60, 100, 0, NoteSource::Sequencer, Some(1), &mut out);
         chain.note_on(60, 100, 0, NoteSource::Sequencer, Some(2), &mut out);
@@ -779,7 +813,7 @@ mod tests {
 
     #[test]
     fn arp_catchup_releases_every_step() {
-        let mut chain = TrackNoteFxChain::new();
+        let mut chain = TrackNoteFxChain::new(48_000);
         let mut out = FxOut::new();
         chain.set_configs(
             &[NoteFxConfig::Arpeggiator {
@@ -827,7 +861,7 @@ mod tests {
 
     #[test]
     fn arpeggiator_cycles_up_and_gates_off() {
-        let mut chain = TrackNoteFxChain::new();
+        let mut chain = TrackNoteFxChain::new(48_000);
         let mut out = FxOut::new();
         chain.set_configs(
             &[NoteFxConfig::Arpeggiator {
@@ -874,7 +908,7 @@ mod tests {
         // Regression test (audit #15 / test #2): phase-driven stepping
         // continues with the transport stopped (now_tick frozen at 0)
         // and resyncs cleanly across a backward seek instead of stalling.
-        let mut chain = TrackNoteFxChain::new();
+        let mut chain = TrackNoteFxChain::new(48_000);
         let mut out = FxOut::new();
         chain.set_configs(
             &[NoteFxConfig::Arpeggiator {
@@ -926,7 +960,7 @@ mod tests {
 
     #[test]
     fn release_source_only_releases_matching_source() {
-        let mut chain = TrackNoteFxChain::new();
+        let mut chain = TrackNoteFxChain::new(48_000);
         let mut out = FxOut::new();
         chain.set_configs(
             &[NoteFxConfig::Arpeggiator {
@@ -961,7 +995,7 @@ mod tests {
 
     #[test]
     fn scale_enforcer_and_chance_gate_notes() {
-        let mut chain = TrackNoteFxChain::new();
+        let mut chain = TrackNoteFxChain::new(48_000);
         let mut out = FxOut::new();
         chain.set_configs(
             &[NoteFxConfig::ScaleEnforcer {
@@ -976,6 +1010,95 @@ mod tests {
             out_notes(&out),
             vec![(62, 100, true)],
             "C# snaps to D in C major"
+        );
+    }
+    #[test]
+    fn chord_tones_inherit_input_velocity() {
+        let mut chain = TrackNoteFxChain::new(48_000);
+        let mut out = FxOut::new();
+        chain.set_configs(
+            &[NoteFxConfig::Chord {
+                enabled: true,
+                intervals: [4, 7, 12, 0],
+            }],
+            &mut out,
+        );
+        chain.note_on(60, 42, 0, NoteSource::Sequencer, None, &mut out);
+        assert_eq!(
+            out_notes(&out),
+            vec![
+                (60, 42, true),
+                (64, 42, true),
+                (67, 42, true),
+                (72, 42, true)
+            ]
+        );
+    }
+
+    #[test]
+    fn arp_first_step_uses_cold_start_rate_and_bpm() {
+        // 44.1 kHz / 60 BPM: an eighth note is 22_050 samples. Before the
+        // first tick(), the chain must already step at that rate (not the
+        // 48 kHz / 120 BPM defaults, whose eighth is 12_000 samples).
+        let mut chain = TrackNoteFxChain::new(44_100);
+        chain.set_tempo(44_100, 60.0);
+        let mut out = FxOut::new();
+        chain.set_configs(
+            &[NoteFxConfig::Arpeggiator {
+                enabled: true,
+                rate: GridDivision::Eighth,
+                mode: ArpMode::Up,
+                octaves: 1,
+                gate: 0.9,
+            }],
+            &mut out,
+        );
+        chain.note_on(60, 100, 0, NoteSource::Sequencer, Some(1), &mut out);
+        chain.note_on(64, 100, 0, NoteSource::Sequencer, Some(2), &mut out);
+        let sig = TimeSignature::FOUR_FOUR;
+        let mut out = FxOut::new();
+        chain.tick(22_049, 44_100, 60.0, sig, 480, &mut out);
+        assert!(
+            !out.iter().any(|n| n.on && n.pitch == 64),
+            "second step must not fire before 22_050 samples: {:?}",
+            out_notes(&out)
+        );
+        let mut out = FxOut::new();
+        chain.tick(1, 44_100, 60.0, sig, 480, &mut out);
+        assert!(
+            out.iter().any(|n| n.on && n.pitch == 64),
+            "second step fires at 22_050 samples: {:?}",
+            out_notes(&out)
+        );
+    }
+
+    #[test]
+    fn identical_note_fx_config_does_not_release_held_arp() {
+        let mut chain = TrackNoteFxChain::new(48_000);
+        let cfg = NoteFxConfig::Arpeggiator {
+            enabled: true,
+            rate: GridDivision::Eighth,
+            mode: ArpMode::Up,
+            octaves: 1,
+            gate: 0.9,
+        };
+        let mut out = FxOut::new();
+        chain.set_configs(&[cfg], &mut out);
+        chain.note_on(60, 100, 0, NoteSource::Sequencer, Some(1), &mut out);
+        chain.note_on(64, 100, 0, NoteSource::Sequencer, Some(2), &mut out);
+        assert!(out.iter().any(|n| n.on));
+        // An unrelated sync re-sends the identical config mid-arp.
+        let mut out = FxOut::new();
+        chain.set_configs(&[cfg], &mut out);
+        assert_eq!(out.len, 0, "identical config must not release notes");
+        // The arp is still alive: the next step still fires.
+        let sig = TimeSignature::FOUR_FOUR;
+        let mut out = FxOut::new();
+        chain.tick(12_000, 48_000, 120.0, sig, 480, &mut out);
+        assert!(
+            out.iter().any(|n| n.on && n.pitch == 64),
+            "arp continues after identical re-sync: {:?}",
+            out_notes(&out)
         );
     }
 }
