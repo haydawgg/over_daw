@@ -482,9 +482,13 @@ impl DawApp {
                         stepped: false,
                         lane,
                     });
-                    self.timeline
-                        .automation_lanes
-                        .insert(track.id, vec![timeline::AutoParam::Plugin(0)]);
+                    self.timeline.automation_lanes.insert(
+                        track.id,
+                        vec![timeline::AutoParam::Plugin {
+                            slot: 1,
+                            param_id: 5,
+                        }],
+                    );
                 }
                 self.sync_project_to_engine(false, None);
                 if let Some(&(track, clip)) = picked.first() {
@@ -1092,6 +1096,7 @@ impl DawApp {
         self.snapshot_clap_states_into_project();
         if let Some(prev) = self.history.undo(&self.project) {
             let label = daw_core::describe_change(&prev, &self.project);
+            self.clip_process = None;
             self.gesture_in_progress = false;
             self.release_all_live_inputs();
             self.project = prev;
@@ -1110,6 +1115,7 @@ impl DawApp {
         self.auto_write_request = None;
         if let Some(next) = self.history.redo(&self.project) {
             let label = daw_core::describe_change(&self.project, &next);
+            self.clip_process = None;
             self.gesture_in_progress = false;
             self.release_all_live_inputs();
             self.project = next;
@@ -1152,6 +1158,7 @@ impl DawApp {
             moved += 1;
         }
         if moved > 0 {
+            self.clip_process = None;
             self.update_dirty_state();
             self.sync_project_to_engine(false, Some(ui_time));
             let verb = if steps < 0 { "Undid" } else { "Redid" };
@@ -1614,11 +1621,17 @@ impl eframe::App for DawApp {
         // Undo needs the pre-edit project, but cloning it every frame is costly for big
         // sessions. Edits only come from input, so skip the copy on hover-only frames
         // (idle, playback) and while an already-started drag is just moving.
-        let frame_before = (frame_may_edit(&ctx, self.gesture_in_progress)
+        let may_edit = frame_may_edit(&ctx, self.gesture_in_progress)
             || self.timeline.is_renaming()
             || self.mixer.is_renaming()
-            || self.project_title_draft.is_some())
-        .then(|| self.project.clone());
+            || self.project_title_draft.is_some();
+        if may_edit {
+            // Fold any drained plug-in parameter state into the project
+            // BEFORE capturing the pre-edit snapshot, so an unrelated
+            // edit's Undo can never revert a parameter edit (P1-9).
+            self.snapshot_clap_states_into_project();
+        }
+        let frame_before = may_edit.then(|| self.project.clone());
         let mut frame_gesture_active = false;
         let mut frame_discrete_edited = false;
         let mut skip_frame_undo = false;
@@ -2206,7 +2219,7 @@ impl eframe::App for DawApp {
             &mut frame_discrete_edited,
         );
         if let Some((tid, kind, value)) = self.auto_write_request.take() {
-            self.note_auto_write(tid, kind, value, ui_time);
+            self.note_auto_write_with_snapshot(tid, kind, value, ui_time, frame_before.clone());
         }
         self.draw_sample_browser(ui, ui_time);
 
@@ -2736,19 +2749,21 @@ impl eframe::App for DawApp {
                         if mixer_gesture {
                             match &cmd {
                                 Command::SetTrackVolume { track_id, volume } => {
-                                    self.note_auto_write(
+                                    self.note_auto_write_with_snapshot(
                                         *track_id,
                                         auto_write::AutoLaneKind::Volume,
                                         *volume,
                                         ui_time,
+                                        frame_before.clone(),
                                     );
                                 }
                                 Command::SetTrackPan { track_id, pan } => {
-                                    self.note_auto_write(
+                                    self.note_auto_write_with_snapshot(
                                         *track_id,
                                         auto_write::AutoLaneKind::Pan,
                                         *pan,
                                         ui_time,
+                                        frame_before.clone(),
                                     );
                                 }
                                 _ => {}
@@ -2771,30 +2786,66 @@ impl eframe::App for DawApp {
                         self.add_group(ui_time);
                         frame_discrete_edited = true;
                     }
-                    // Deferred mixer FX edits: snapshot live CLAP state
-                    // before mutating, so unsaved plug-in state survives
-                    // remove/move/copy (matching clap_ui.rs ordering).
+                    // Deferred mixer FX edits: snapshot live CLAP state,
+                    // capture `before`, mutate, then record exactly one
+                    // undo step ourselves (`skip_frame_undo`), so unsaved
+                    // plug-in state survives remove/move/copy and the frame
+                    // commit cannot add a second, stale step.
                     let mut fx_deferred_changed = false;
                     if let Some((track_id, fx_idx)) = m_out.fx_remove_request {
                         self.snapshot_clap_states_into_project();
-                        fx_deferred_changed |= self.apply_fx_remove(track_id, fx_idx);
+                        let before = self.project.clone();
+                        if self.apply_fx_remove(track_id, fx_idx) {
+                            self.history.record_snapshot(&before);
+                            fx_deferred_changed = true;
+                        }
                     }
                     if let Some((src_track, src_idx, dst_track, dst_idx, clone)) =
                         m_out.fx_drop_request
                     {
                         self.snapshot_clap_states_into_project();
-                        fx_deferred_changed |= self.apply_fx_drop(
-                            src_track,
-                            src_idx,
-                            dst_track,
-                            dst_idx,
-                            clone,
-                        );
+                        let before = self.project.clone();
+                        if self.apply_fx_drop(src_track, src_idx, dst_track, dst_idx, clone) {
+                            self.history.record_snapshot(&before);
+                            fx_deferred_changed = true;
+                        }
+                    }
+                    // Deferred master-bus structural edits, same ordering.
+                    if m_out.master_fx_remove_request.is_some()
+                        || m_out.master_fx_bypass_request.is_some()
+                        || m_out.master_fx_add_request.is_some()
+                    {
+                        self.snapshot_clap_states_into_project();
+                        let before = self.project.clone();
+                        let mut changed = false;
+                        if let Some(index) = m_out.master_fx_remove_request
+                            && index < self.project.master_effects.len()
+                        {
+                            self.project.master_effects.remove(index);
+                            changed = true;
+                        }
+                        if let Some(index) = m_out.master_fx_bypass_request
+                            && let Some(cfg) = self.project.master_effects.get_mut(index)
+                        {
+                            cfg.bypassed = !cfg.bypassed;
+                            changed = true;
+                        }
+                        if let Some(cfg) = m_out.master_fx_add_request
+                            && self.project.master_effects.len() < daw_core::MAX_TRACK_EFFECTS
+                        {
+                            self.project.master_effects.push(cfg);
+                            changed = true;
+                        }
+                        if changed {
+                            self.history.record_snapshot(&before);
+                            fx_deferred_changed = true;
+                        }
                     }
                     if fx_deferred_changed {
                         self.sync_clap_plugins_to_engine(Some(ui_time));
                         self.sync_sequence_to_engine();
-                        frame_discrete_edited = true;
+                        self.update_dirty_state();
+                        skip_frame_undo = true;
                     }
                     if m_out.master_effects_changed {
                         self.sync_clap_plugins_to_engine(Some(ui_time));
@@ -2853,7 +2904,7 @@ impl eframe::App for DawApp {
         // The floating plug-in window runs after the inspector drain above;
         // drain again so Touch/Latch writes from its sliders land same-frame.
         if let Some((tid, kind, value)) = self.auto_write_request.take() {
-            self.note_auto_write(tid, kind, value, ui_time);
+            self.note_auto_write_with_snapshot(tid, kind, value, ui_time, frame_before.clone());
         }
         self.draw_shortcuts_window(&ctx);
         if self

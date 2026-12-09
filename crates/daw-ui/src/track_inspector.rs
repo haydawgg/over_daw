@@ -468,10 +468,16 @@ impl DawApp {
                                 let before_id = before.as_ref().map(|cfg| cfg.plugin_id.clone());
                                 let after_id =
                                     instrument_slot.as_ref().map(|cfg| cfg.plugin_id.clone());
-                                if before_id != after_id {
+                                let before_bundle =
+                                    before.as_ref().map(|cfg| cfg.bundle_path.clone());
+                                let after_bundle =
+                                    instrument_slot.as_ref().map(|cfg| cfg.bundle_path.clone());
+                                if before_id != after_id || before_bundle != after_bundle {
                                     // A lane automates one plug-in's parameter: drop
-                                    // the instrument slot's lanes on a swap.
+                                    // the instrument slot's lanes — and its
+                                    // modulator targets — on a swap.
                                     track.param_automation.retain(|p| p.slot != 0);
+                                    track.remap_modulator_slots(|s| (s != 0).then_some(s));
                                 }
                                 track.clap_instrument = instrument_slot;
                                 clap_sync_needed = true;

@@ -81,6 +81,13 @@ pub fn preset_state(plugin_id: &str, overrides: &[(u32, f64)]) -> Option<Vec<u8>
         state.extend(spec.id.to_le_bytes());
         state.extend(value.clamp(spec.min, spec.max).to_le_bytes());
     }
+    if plugin_id == SAMPLER_ID {
+        // Explicit empty sample payload: applying a factory preset must
+        // clear any previously loaded sample (Undo back to a preset with
+        // no sample otherwise keeps the stale `extra`).
+        state.extend(b"ODX1");
+        state.extend(0_u32.to_le_bytes());
+    }
     Some(state)
 }
 
@@ -398,6 +405,15 @@ mod tests {
             "other params keep their defaults"
         );
         assert!(fully_wet_state("org.overdaw.drums").is_none());
+    }
+
+    #[test]
+    fn sampler_preset_carries_empty_sample_payload() {
+        let state = preset_state(SAMPLER_ID, &[]).unwrap();
+        assert!(
+            state.ends_with(b"ODX1\0\0\0\0"),
+            "empty ODX1 clears loaded sample"
+        );
     }
 
     #[test]
