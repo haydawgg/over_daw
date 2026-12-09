@@ -23,11 +23,13 @@ mod reverb;
 pub mod sampler;
 
 pub use chorus::Chorus;
-pub use compressor::Compressor;
+pub use compressor::{Compressor, gain_reduction};
 pub use delay::Delay;
 pub use drums::Drums;
 pub use eq::Eq;
-pub use framework::{BuiltinPlugin, Kernel, MAX_PARAMS, ParamSpec, PluginInfo, Unit};
+pub use framework::{
+    BuiltinPlugin, Kernel, MAX_PARAMS, METER_PARAM_ID, ParamSpec, PluginInfo, Unit,
+};
 pub use keys::FmKeys;
 pub use limiter::Limiter;
 pub use reverb::Reverb;
@@ -40,6 +42,16 @@ pub const URL: &str = "https://github.com/overdaw";
 pub const REVERB_ID: &str = "org.overdaw.reverb";
 /// Built-in delay's plug-in id.
 pub const DELAY_ID: &str = "org.overdaw.delay";
+/// Built-in EQ's plug-in id.
+pub const EQ_ID: &str = "org.overdaw.eq";
+/// Built-in compressor's plug-in id.
+pub const COMPRESSOR_ID: &str = "org.overdaw.compressor";
+/// Built-in limiter's plug-in id.
+pub const LIMITER_ID: &str = "org.overdaw.limiter";
+/// Built-in drums' plug-in id.
+pub const DRUMS_ID: &str = "org.overdaw.drums";
+/// Built-in sampler's plug-in id.
+pub const SAMPLER_ID: &str = "org.overdaw.sampler";
 
 /// Saved-state bytes for a built-in plug-in with some parameters changed from their
 /// defaults, e.g. a 100 %-wet reverb for a return track. `None` for unknown plug-ins.
@@ -472,6 +484,50 @@ mod tests {
                 "{freq} Hz peak: {out_db} dB (want ~{expect_db})"
             );
         }
+    }
+
+    #[test]
+    fn publish_meter_reports_gain_reduction_without_allocating() {
+        // Compressor on a loud signal reports positive reduction dB.
+        let mut params = defaults::<Compressor>();
+        params[0] = -24.0; // threshold low enough to engage
+        let mut comp = Compressor::new(SR, 512);
+        let mut left = sine_amplitude(440.0, 0.25);
+        let mut right = left.clone();
+        assert_no_alloc(|| comp.render(&params, &mut left, &mut right));
+        let meter_db = f32::from_bits(comp.publish_meter());
+        assert!(
+            meter_db > 0.0,
+            "compressor meter should report GR, got {meter_db}"
+        );
+
+        // Limiter driven into its ceiling likewise.
+        let mut params = defaults::<Limiter>();
+        params[0] = 12.0;
+        let mut limiter = Limiter::new(SR, 512);
+        let mut left = vec![0.9_f32; 4_800];
+        let mut right = left.clone();
+        assert_no_alloc(|| limiter.render(&params, &mut left, &mut right));
+        let meter_db = f32::from_bits(limiter.publish_meter());
+        assert!(
+            meter_db > 0.0,
+            "limiter meter should report GR, got {meter_db}"
+        );
+
+        // Drums publish a voice bitmask: silent = 0, a kick hit sets bit 0 (after render).
+        let mut params = defaults::<Drums>();
+        let mut drums = Drums::new(SR, 512);
+        assert_eq!(drums.publish_meter(), 0);
+        drums.note_on(36, 1.0);
+        let mut left = vec![0.0_f32; 256];
+        let mut right = vec![0.0_f32; 256];
+        assert_no_alloc(|| drums.render(&params, &mut left, &mut right));
+        assert!(
+            drums.publish_meter() & 1 != 0,
+            "kick bit should be set after trigger, got {:#x}",
+            drums.publish_meter()
+        );
+        let _ = &mut params;
     }
 
     #[test]

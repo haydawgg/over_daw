@@ -1083,6 +1083,19 @@ impl LoadedClapPlugin {
         params_ext.count(&handle)
     }
 
+    /// Reads the hidden read-only meter parameter of a built-in plug-in
+    /// (`METER_PARAM_ID`): gain-reduction dB for dynamics, voice bitmask
+    /// for drums (returned as an exact f32). `None` for plug-ins without it.
+    pub fn read_builtin_meter(&mut self) -> Option<f32> {
+        let params_ext = self
+            .instance
+            .access_shared_handler(|h| h.params.get().copied().flatten())?;
+        let handle = self.instance.plugin_handle();
+        params_ext
+            .get_value(&handle, ClapId::new(daw_plugins::METER_PARAM_ID))
+            .map(|value| value as f32)
+    }
+
     /// Lists all exposed CLAP parameters and their current values/formatted labels.
     #[must_use]
     pub fn list_params(&mut self) -> Vec<ClapParamInfo> {

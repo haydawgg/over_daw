@@ -60,6 +60,15 @@ impl DawApp {
             self.update_dirty_state();
         }
 
+        // Shift+Tab toggles the bottom pane between Clip Editor and Device Chain.
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab)) {
+            self.bottom_tab = match self.bottom_tab {
+                BottomTab::Devices => BottomTab::PianoRoll,
+                BottomTab::PianoRoll => BottomTab::Devices,
+                BottomTab::Mixer => BottomTab::Mixer,
+            };
+        }
+
         ctx.input_mut(|input| {
             // Check Ctrl/Cmd chords FIRST so Z/Y/S shortcuts never trigger QWERTY piano or octave shifts.
             if input.consume_key(

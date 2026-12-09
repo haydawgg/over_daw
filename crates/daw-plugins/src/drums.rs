@@ -337,6 +337,20 @@ impl Kernel for Drums {
         }
     }
 
+    fn publish_meter(&self) -> u32 {
+        // Bitmask of voices sounding right now (1 << piece index), for pad flashes.
+        self.voices
+            .iter()
+            .enumerate()
+            .fold(0_u32, |mask, (idx, voice)| {
+                if voice.active {
+                    mask | (1 << idx)
+                } else {
+                    mask
+                }
+            })
+    }
+
     fn render(&mut self, params: &[f32], left: &mut [f32], right: &mut [f32]) {
         self.params.copy_from_slice(&params[..PARAMS.len()]);
         let p = self.params;

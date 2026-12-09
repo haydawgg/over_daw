@@ -57,6 +57,10 @@ impl Compressor {
 }
 
 impl Kernel for Compressor {
+    fn publish_meter(&self) -> u32 {
+        self.reduction_db().to_bits()
+    }
+
     const INFO: PluginInfo = PluginInfo {
         id: "org.overdaw.compressor",
         name: "OverDAW Compressor",

@@ -1,0 +1,913 @@
+//! Bottom horizontal device chain: the selected track's signal flow as a
+//! row of cards ([Instrument] → [Track Filter] → [Insert 1] → … → [+ Add FX]),
+//! with bespoke egui faces for the built-in plug-ins and compact parameter
+//! sliders for everything else.
+
+use std::collections::HashMap;
+
+use daw_core::{ClapPluginConfig, Command, MAX_TRACK_EFFECTS};
+use daw_engine::ClapParamInfo;
+use daw_engine::clap_host::{ClapPluginRole, ClapTrackCommand};
+use eframe::egui;
+
+use crate::DawApp;
+use crate::clap_ui::plugin_label;
+use crate::theme::{self, Button, Icon, Kind, OnStyle, role};
+
+#[derive(Default)]
+pub(crate) struct DeviceChainState {
+    /// `(instance_id, fetched_at, params)` throttled parameter listings.
+    param_cache: HashMap<u64, (f64, Vec<ClapParamInfo>)>,
+    /// Latest meter reading per instance (gain-reduction dB or drum bitmask).
+    meters: HashMap<u64, f32>,
+    /// Sampler waveform peaks cache: `(instance_id, blob_len, hash) -> peaks`.
+    sampler_peaks: HashMap<u64, SamplerPeakCache>,
+}
+
+type SamplerPeakCache = (usize, u64, Vec<(f32, f32)>);
+
+enum ChainRequest {
+    RemoveEffect(usize),
+    MoveEffect(usize, i32),
+    ToggleBypass(Option<usize>),
+    AddEffect(usize),
+    OpenEditor(ClapPluginRole),
+    ToggleWindow(u64, String),
+    DrumTap(u8),
+}
+
+impl DawApp {
+    fn chain_params(&mut self, instance_id: u64, ui_time: f64) -> Vec<ClapParamInfo> {
+        let stale = self
+            .device_chain
+            .param_cache
+            .get(&instance_id)
+            .is_none_or(|(fetched, _)| ui_time - fetched >= 0.25);
+        if stale {
+            let fresh = self
+                .clap
+                .instances
+                .get_mut(&instance_id)
+                .map(|loaded| loaded.list_params())
+                .unwrap_or_default();
+            self.device_chain
+                .param_cache
+                .insert(instance_id, (ui_time, fresh));
+        }
+        self.device_chain
+            .param_cache
+            .get(&instance_id)
+            .map(|(_, params)| params.clone())
+            .unwrap_or_default()
+    }
+
+    fn chain_meter(&mut self, instance_id: u64) -> f32 {
+        if let Some(loaded) = self.clap.instances.get_mut(&instance_id)
+            && let Some(value) = loaded.read_builtin_meter()
+        {
+            self.device_chain.meters.insert(instance_id, value);
+        }
+        self.device_chain
+            .meters
+            .get(&instance_id)
+            .copied()
+            .unwrap_or(0.0)
+    }
+
+    pub(super) fn draw_device_chain(&mut self, ui: &mut egui::Ui, ui_time: f64) {
+        let Some(track_id) = self.active_track_id() else {
+            ui.label("Select a track to view its device chain.");
+            return;
+        };
+        let track_name = self
+            .project
+            .track(track_id)
+            .map(|t| t.name.clone())
+            .unwrap_or_default();
+        ui.horizontal(|ui| {
+            ui.label(theme::heading(format!("Devices — {track_name}")));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add(Button::new("Clip Editor").small().tooltip("Shift+Tab"))
+                    .clicked()
+                {
+                    self.bottom_tab = crate::BottomTab::PianoRoll;
+                }
+            });
+        });
+        ui.add_space(4.0);
+
+        let mut request: Option<ChainRequest> = None;
+        let mut edited_params: Vec<(ClapPluginRole, u32, f64)> = Vec::new();
+        let mut param_held = false;
+
+        egui::ScrollArea::horizontal()
+            .id_salt("device_chain_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.horizontal_top(|ui| {
+                    // Instrument card.
+                    let instrument = self
+                        .project
+                        .track(track_id)
+                        .and_then(|t| t.clap_instrument.clone());
+                    match &instrument {
+                        None => {
+                            theme::card(ui, |ui| {
+                                ui.set_width(190.0);
+                                ui.label(theme::micro_heading("Instrument"));
+                                ui.label("Built-in Synth");
+                                ui.weak("Oscillator patch lives in the inspector.");
+                            });
+                        }
+                        Some(cfg) => {
+                            self.device_card(
+                                ui,
+                                ui_time,
+                                track_id,
+                                ClapPluginRole::Instrument,
+                                cfg,
+                                None,
+                                &mut request,
+                                &mut edited_params,
+                                &mut param_held,
+                            );
+                        }
+                    }
+
+                    // Track filter card.
+                    {
+                        let track = self.project.track(track_id).unwrap();
+                        let mut filter = track.filter;
+                        let mut changed = false;
+                        theme::card(ui, |ui| {
+                            ui.set_width(190.0);
+                            ui.label(theme::micro_heading("Track Filter"));
+                            if ui
+                                .add(Button::new("Low-pass").small().toggled(
+                                    filter.enabled,
+                                    role::ACCENT,
+                                    OnStyle::Tint,
+                                ))
+                                .clicked()
+                            {
+                                filter.enabled = !filter.enabled;
+                                changed = true;
+                            }
+                            if filter.enabled {
+                                let resp = ui.add(
+                                    egui::Slider::new(&mut filter.cutoff_hz, 40.0..=18_000.0)
+                                        .text("Cutoff"),
+                                );
+                                changed |= resp.changed();
+                                param_held |= resp.dragged();
+                                let resp2 = ui.add(
+                                    egui::Slider::new(&mut filter.resonance, 0.5..=8.0)
+                                        .text("Resonance"),
+                                );
+                                changed |= resp2.changed();
+                                param_held |= resp2.dragged();
+                            }
+                        });
+                        if changed && let Some(track) = self.project.track_mut(track_id) {
+                            track.filter = filter;
+                            self.send_command(Command::SetTrackFilter { track_id, filter });
+                        }
+                    }
+
+                    // Insert effect cards.
+                    let effects: Vec<ClapPluginConfig> = self
+                        .project
+                        .track(track_id)
+                        .map_or_else(Vec::new, |t| t.clap_effects.clone());
+                    let effect_count = effects.len();
+                    for (index, cfg) in effects.iter().enumerate() {
+                        self.device_card(
+                            ui,
+                            ui_time,
+                            track_id,
+                            ClapPluginRole::Effect(index as u8),
+                            cfg,
+                            Some((index, effect_count)),
+                            &mut request,
+                            &mut edited_params,
+                            &mut param_held,
+                        );
+                    }
+
+                    // Add FX slot.
+                    if effect_count < MAX_TRACK_EFFECTS {
+                        theme::card(ui, |ui| {
+                            ui.set_width(150.0);
+                            ui.label(theme::micro_heading("Insert"));
+                            let mut chosen: Option<usize> = None;
+                            theme::Dropdown::new("device_chain_add_fx", "+ Add FX")
+                                .small()
+                                .width(130.0)
+                                .show(ui, |ui| {
+                                    for (idx, plugin) in self.clap.discovered.iter().enumerate() {
+                                        if plugin.is_effect
+                                            && ui
+                                                .selectable_label(
+                                                    false,
+                                                    format!("{} ({})", plugin.name, plugin.id),
+                                                )
+                                                .clicked()
+                                        {
+                                            chosen = Some(idx);
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                            if let Some(idx) = chosen {
+                                request = Some(ChainRequest::AddEffect(idx));
+                            }
+                        });
+                    } else {
+                        ui.label(format!("Max {MAX_TRACK_EFFECTS} inserts"));
+                    }
+                });
+            });
+
+        // Parameter edits: one undo step per drag gesture, like the editor window.
+        if param_held && !self.clap.param_gesture {
+            self.snapshot_clap_states_into_project();
+            self.history.record_snapshot(&self.project);
+        }
+        self.clap.param_gesture = param_held;
+        if !edited_params.is_empty() {
+            if let Some(ch) = &mut self.channels {
+                for (role_slot, param_id, value) in edited_params {
+                    ch.clap_cmd_tx.send(ClapTrackCommand::SetParam {
+                        track_id,
+                        role: role_slot,
+                        param_id,
+                        value,
+                    });
+                }
+            }
+            self.is_dirty = true;
+        }
+
+        if let Some(req) = request {
+            self.apply_chain_request(track_id, req, ui_time);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn device_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        ui_time: f64,
+        track_id: u64,
+        role_slot: ClapPluginRole,
+        cfg: &ClapPluginConfig,
+        slot: Option<(usize, usize)>,
+        request: &mut Option<ChainRequest>,
+        edited: &mut Vec<(ClapPluginRole, u32, f64)>,
+        param_held: &mut bool,
+    ) {
+        let instance_id = self
+            .clap
+            .mounted
+            .get(&(track_id, role_slot))
+            .map(|rec| rec.instance_id);
+        theme::card(ui, |ui| {
+            ui.set_width(230.0);
+            ui.horizontal(|ui| {
+                ui.label(theme::micro_heading(match role_slot {
+                    ClapPluginRole::Instrument => "Instrument",
+                    ClapPluginRole::Effect(_) => "Insert",
+                }));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if let Some((fx_idx, _)) = slot
+                        && ui
+                            .add(Button::icon(Icon::Close).small().kind(Kind::Ghost))
+                            .clicked()
+                    {
+                        *request = Some(ChainRequest::RemoveEffect(fx_idx));
+                    }
+                    if ui
+                        .add(
+                            Button::new("Bypass")
+                                .small()
+                                .toggled(cfg.bypassed, role::RECORD, OnStyle::Solid)
+                                .tooltip("Bypass this plug-in"),
+                        )
+                        .clicked()
+                    {
+                        *request = Some(ChainRequest::ToggleBypass(slot.map(|(i, _)| i)));
+                    }
+                });
+            });
+            ui.label(plugin_label(cfg).to_owned());
+            ui.horizontal(|ui| {
+                if let Some((index, count)) = slot {
+                    if ui
+                        .add_enabled(index > 0, Button::new("←").small())
+                        .clicked()
+                    {
+                        *request = Some(ChainRequest::MoveEffect(index, -1));
+                    }
+                    if ui
+                        .add_enabled(index + 1 < count, Button::new("→").small())
+                        .clicked()
+                    {
+                        *request = Some(ChainRequest::MoveEffect(index, 1));
+                    }
+                }
+                if ui.add(Button::new("Params").small()).clicked() {
+                    *request = Some(ChainRequest::OpenEditor(role_slot));
+                }
+                if let Some(instance_id) = instance_id
+                    && let Some(loaded) = self.clap.instances.get_mut(&instance_id)
+                    && loaded.has_editor()
+                {
+                    let open = loaded.editor_open();
+                    if ui
+                        .add(
+                            Button::new(if open { "Close GUI" } else { "GUI" })
+                                .small()
+                                .toggled(open, role::ACCENT, OnStyle::Tint),
+                        )
+                        .clicked()
+                    {
+                        *request = Some(ChainRequest::ToggleWindow(
+                            instance_id,
+                            plugin_label(cfg).to_owned(),
+                        ));
+                    }
+                }
+            });
+
+            let Some(instance_id) = instance_id else {
+                ui.weak("Not mounted (frozen track?)");
+                return;
+            };
+            let params = self.chain_params(instance_id, ui_time);
+            let by_id = |id: u32, fallback: f64| {
+                params
+                    .iter()
+                    .find(|p| p.id == id)
+                    .map_or(fallback, |p| p.value)
+            };
+            match crate::clap_ui::builtin_kind(&cfg.plugin_id) {
+                crate::clap_ui::BuiltinKind::Eq => {
+                    self.eq_face(ui, &params, edited, param_held, role_slot);
+                }
+                crate::clap_ui::BuiltinKind::Compressor => {
+                    self.dynamics_face(ui, &params, instance_id, false);
+                }
+                crate::clap_ui::BuiltinKind::Limiter => {
+                    self.dynamics_face(ui, &params, instance_id, true);
+                }
+                crate::clap_ui::BuiltinKind::Drums => {
+                    let meter = self.chain_meter(instance_id);
+                    self.drums_face(ui, meter, request);
+                    self.compact_sliders(ui, &params, edited, param_held, role_slot);
+                }
+                crate::clap_ui::BuiltinKind::Sampler => {
+                    self.sampler_face(ui, instance_id, cfg, &params);
+                    self.compact_sliders(ui, &params, edited, param_held, role_slot);
+                }
+                crate::clap_ui::BuiltinKind::Other => {
+                    let _ = by_id;
+                    self.compact_sliders(ui, &params, edited, param_held, role_slot);
+                }
+            }
+        });
+    }
+
+    fn compact_sliders(
+        &mut self,
+        ui: &mut egui::Ui,
+        params: &[ClapParamInfo],
+        edited: &mut Vec<(ClapPluginRole, u32, f64)>,
+        param_held: &mut bool,
+        role_slot: ClapPluginRole,
+    ) {
+        for param in params.iter().take(6) {
+            let mut value = param.value;
+            let resp = ui.add(
+                egui::Slider::new(&mut value, param.min_value..=param.max_value).text(&param.name),
+            );
+            *param_held |= resp.dragged();
+            if resp.changed() {
+                edited.push((role_slot, param.id, value));
+            }
+        }
+    }
+
+    fn eq_face(
+        &mut self,
+        ui: &mut egui::Ui,
+        params: &[ClapParamInfo],
+        edited: &mut Vec<(ClapPluginRole, u32, f64)>,
+        held: &mut bool,
+        role_slot: ClapPluginRole,
+    ) {
+        let by_id = |id: u32, fallback: f64| {
+            params
+                .iter()
+                .find(|p| p.id == id)
+                .map_or(fallback, |p| p.value)
+        };
+        let sr = 48_000.0_f32;
+        let (rect, resp) =
+            ui.allocate_exact_size(egui::vec2(210.0, 92.0), egui::Sense::click_and_drag());
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 3.0, egui::Color32::from_rgb(18, 22, 28));
+        const POINTS: usize = 64;
+        let mut points: Vec<egui::Pos2> = Vec::with_capacity(POINTS + 1);
+        for i in 0..=POINTS {
+            let frac = i as f32 / POINTS as f32;
+            let freq = 20.0 * (1000.0_f32).powf(frac);
+            let db = eq_response_db(params, freq, sr) as f32;
+            let x = rect.left() + frac * rect.width();
+            let y = rect.center().y - (db / 18.0).clamp(-1.0, 1.0) * rect.height() * 0.45;
+            points.push(egui::pos2(x, y));
+        }
+        painter.add(egui::Shape::closed_line(
+            points,
+            egui::Stroke::new(1.5, role::ACCENT),
+        ));
+        painter.hline(
+            rect.x_range(),
+            rect.center().y,
+            egui::Stroke::new(0.75, egui::Color32::from_rgb(64, 72, 86)),
+        );
+        // Draggable peaking handles (low-mid ids 4/5/6, high-mid ids 7/8/9);
+        // mouse wheel over a handle adjusts its Q.
+        let handles: [(u32, u32, u32, f64, f64); 2] =
+            [(4, 5, 6, 400.0, 1.0), (7, 8, 9, 2500.0, 1.0)];
+        let handle_pos = |freq: f32, gain: f32| {
+            let x = rect.left()
+                + ((freq.max(20.0).ln() - 20.0_f32.ln()) / (20_000.0_f32.ln() - 20.0_f32.ln()))
+                    * rect.width();
+            let y = rect.center().y - (gain / 18.0).clamp(-1.0, 1.0) * rect.height() * 0.45;
+            egui::pos2(x, y)
+        };
+        for (freq_id, gain_id, q_id, freq_fb, q_fb) in handles {
+            let center = handle_pos(by_id(freq_id, freq_fb) as f32, by_id(gain_id, 0.0) as f32);
+            painter.circle_filled(center, 4.5, role::ACCENT);
+            if resp.hovered()
+                && let Some(pos) = resp.hover_pos()
+                && pos.distance(center) < 9.0
+            {
+                let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+                if scroll != 0.0 {
+                    let q = by_id(q_id, q_fb).clamp(0.3, 8.0);
+                    edited.push((
+                        role_slot,
+                        q_id,
+                        (q * (1.0 + f64::from(scroll) * 0.02)).clamp(0.3, 8.0),
+                    ));
+                    *held = true;
+                }
+            }
+        }
+        if resp.dragged()
+            && let Some(pos) = resp.interact_pointer_pos()
+        {
+            *held = true;
+            let mut best: Option<(u32, u32, f32)> = None;
+            for (freq_id, gain_id, _, freq_fb, _) in handles {
+                let center = handle_pos(by_id(freq_id, freq_fb) as f32, by_id(gain_id, 0.0) as f32);
+                let dist = pos.distance(center);
+                if best.is_none_or(|(_, _, d)| dist < d) {
+                    best = Some((freq_id, gain_id, dist));
+                }
+            }
+            if let Some((freq_id, gain_id, dist)) = best
+                && dist < 26.0
+            {
+                let frac_x = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+                let freq = 20.0 * (1000.0_f32).powf(frac_x);
+                let gain =
+                    ((rect.center().y - pos.y) / (rect.height() * 0.45)).clamp(-1.0, 1.0) * 18.0;
+                edited.push((role_slot, freq_id, f64::from(freq)));
+                edited.push((role_slot, gain_id, f64::from(gain)));
+            }
+        }
+        ui.weak("Drag a band handle: freq/gain · wheel on a handle: Q");
+    }
+
+    fn dynamics_face(
+        &mut self,
+        ui: &mut egui::Ui,
+        params: &[ClapParamInfo],
+        instance_id: u64,
+        limiter: bool,
+    ) {
+        let by_id = |id: u32, fallback: f64| {
+            params
+                .iter()
+                .find(|p| p.id == id)
+                .map_or(fallback, |p| p.value)
+        };
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(210.0, 80.0), egui::Sense::hover());
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 3.0, egui::Color32::from_rgb(18, 22, 28));
+        let mut line_points: Vec<egui::Pos2> = Vec::with_capacity(33);
+        for i in 0..=32 {
+            let in_db = -60.0 + (i as f32) * (60.0 / 32.0);
+            let out_db = if limiter {
+                let drive = by_id(0, 0.0) as f32;
+                let ceiling = by_id(1, -0.3) as f32;
+                (in_db + drive).min(ceiling) - drive
+            } else {
+                let threshold = by_id(0, -18.0) as f32;
+                let ratio = by_id(1, 4.0) as f32;
+                let knee = by_id(4, 6.0) as f32;
+                let makeup = by_id(5, 0.0) as f32;
+                in_db - daw_plugins::gain_reduction(in_db, threshold, ratio, knee) + makeup
+            };
+            let x = rect.left() + ((in_db + 60.0) / 60.0) * rect.width();
+            let y = rect.bottom() - ((out_db + 60.0) / 60.0).clamp(0.0, 1.0) * rect.height();
+            line_points.push(egui::pos2(x, y));
+        }
+        painter.add(egui::Shape::closed_line(
+            line_points,
+            egui::Stroke::new(1.5, role::ACCENT),
+        ));
+        // Live gain-reduction bar from the meter parameter.
+        let gr = self.chain_meter(instance_id);
+        let frac = (gr / 24.0).clamp(0.0, 1.0);
+        let bar = egui::Rect::from_min_size(
+            egui::pos2(rect.left() + 4.0, rect.bottom() - 10.0),
+            egui::vec2(rect.width() - 8.0, 5.0),
+        );
+        painter.rect_filled(bar, 2.0, egui::Color32::from_rgb(42, 48, 60));
+        if frac > 0.0 {
+            painter.rect_filled(
+                egui::Rect::from_min_size(bar.min, egui::vec2(bar.width() * frac, bar.height())),
+                2.0,
+                role::RECORD,
+            );
+        }
+        ui.label(format!("GR {gr:.1} dB"));
+    }
+
+    fn drums_face(&mut self, ui: &mut egui::Ui, meter: f32, request: &mut Option<ChainRequest>) {
+        const PADS: [(u8, &str); 12] = [
+            (36, "Kick"),
+            (38, "Snare"),
+            (39, "Clap"),
+            (37, "Rim"),
+            (42, "Closed"),
+            (46, "Open"),
+            (41, "Tom Lo"),
+            (43, "Tom Mid"),
+            (45, "Tom Hi"),
+            (49, "Crash"),
+            (51, "Ride"),
+            (56, "Cowbell"),
+        ];
+        let mask = meter as u32;
+        for row in PADS.chunks(4) {
+            ui.horizontal(|ui| {
+                for &(key, name) in row {
+                    let piece_idx = drum_piece_index(key);
+                    let flashing = mask & (1 << piece_idx) != 0;
+                    if ui
+                        .add(Button::new(name).small().toggled(
+                            flashing,
+                            role::RECORD,
+                            OnStyle::Solid,
+                        ))
+                        .clicked()
+                    {
+                        *request = Some(ChainRequest::DrumTap(key));
+                    }
+                }
+            });
+        }
+    }
+
+    fn sampler_face(
+        &mut self,
+        ui: &mut egui::Ui,
+        instance_id: u64,
+        cfg: &ClapPluginConfig,
+        params: &[ClapParamInfo],
+    ) {
+        let peaks = self.sampler_peaks_for(instance_id, cfg);
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(210.0, 64.0), egui::Sense::hover());
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 3.0, egui::Color32::from_rgb(18, 22, 28));
+        if peaks.is_empty() {
+            ui.weak("No sample loaded");
+            return;
+        }
+        let start = params.iter().find(|p| p.id == 2).map_or(0.0, |p| p.value) as f32;
+        let end = params.iter().find(|p| p.id == 3).map_or(1.0, |p| p.value) as f32;
+        let mid = rect.center().y;
+        for (i, (lo, hi)) in peaks.iter().enumerate() {
+            let x = rect.left() + (i as f32 / peaks.len().max(1) as f32) * rect.width();
+            painter.vline(
+                x,
+                (mid - hi * rect.height() * 0.45)..=(mid - lo * rect.height() * 0.45),
+                egui::Stroke::new(1.0, role::ACCENT),
+            );
+        }
+        for frac in [start, end] {
+            let x = rect.left() + frac.clamp(0.0, 1.0) * rect.width();
+            painter.vline(x, rect.y_range(), egui::Stroke::new(1.5, role::RECORD));
+        }
+    }
+
+    fn sampler_peaks_for(&mut self, instance_id: u64, cfg: &ClapPluginConfig) -> Vec<(f32, f32)> {
+        let blob = &cfg.state_blob;
+        let hash = blob.iter().fold(0_u64, |acc, &b| {
+            acc.wrapping_mul(31).wrapping_add(u64::from(b))
+        });
+        if let Some((len, cached_hash, peaks)) = self.device_chain.sampler_peaks.get(&instance_id)
+            && *len == blob.len()
+            && *cached_hash == hash
+        {
+            return peaks.clone();
+        }
+        let peaks = decode_sampler_peaks(blob, 128);
+        self.device_chain
+            .sampler_peaks
+            .insert(instance_id, (blob.len(), hash, peaks.clone()));
+        peaks
+    }
+
+    fn apply_chain_request(&mut self, track_id: u64, request: ChainRequest, ui_time: f64) {
+        match request {
+            ChainRequest::ToggleBypass(slot) => {
+                let before = self.project.clone();
+                if let Some(track) = self.project.track_mut(track_id) {
+                    match slot {
+                        Some(idx) => {
+                            if let Some(cfg) = track.clap_effects.get_mut(idx) {
+                                cfg.bypassed = !cfg.bypassed;
+                            }
+                        }
+                        None => {
+                            if let Some(cfg) = track.clap_instrument.as_mut() {
+                                cfg.bypassed = !cfg.bypassed;
+                            }
+                        }
+                    }
+                }
+                self.history.record_snapshot(&before);
+                self.update_dirty_state();
+                self.sync_clap_plugins_to_engine(Some(ui_time));
+                self.sync_sequence_to_engine();
+            }
+            ChainRequest::RemoveEffect(index) => {
+                let before = self.project.clone();
+                if let Some(track) = self.project.track_mut(track_id)
+                    && index < track.clap_effects.len()
+                {
+                    track.clap_effects.remove(index);
+                    let removed = index as u8;
+                    track.remap_param_slots(|s| {
+                        if s == removed + 1 {
+                            None
+                        } else if s > removed + 1 {
+                            Some(s - 1)
+                        } else {
+                            Some(s)
+                        }
+                    });
+                }
+                self.history.record_snapshot(&before);
+                self.update_dirty_state();
+                self.sync_clap_plugins_to_engine(Some(ui_time));
+                self.sync_sequence_to_engine();
+            }
+            ChainRequest::MoveEffect(index, dir) => {
+                let before = self.project.clone();
+                if let Some(track) = self.project.track_mut(track_id) {
+                    let len = track.clap_effects.len();
+                    if dir < 0 && index > 0 {
+                        track.clap_effects.swap(index, index - 1);
+                    } else if dir > 0 && index + 1 < len {
+                        track.clap_effects.swap(index, index + 1);
+                    }
+                    if dir != 0 {
+                        // Automation slot s belongs to effect s-1 (0 = instrument).
+                        let a = index as u8 + 1;
+                        let b = (index as i32 + dir) as u8 + 1;
+                        track.remap_param_slots(|s| {
+                            Some(if s == a {
+                                b
+                            } else if s == b {
+                                a
+                            } else {
+                                s
+                            })
+                        });
+                    }
+                }
+                self.history.record_snapshot(&before);
+                self.update_dirty_state();
+                self.sync_clap_plugins_to_engine(Some(ui_time));
+                self.sync_sequence_to_engine();
+            }
+            ChainRequest::AddEffect(discovered_idx) => {
+                let Some(plugin) = self.clap.discovered.get(discovered_idx).cloned() else {
+                    return;
+                };
+                let before = self.project.clone();
+                if let Some(track) = self.project.track_mut(track_id)
+                    && track.clap_effects.len() < MAX_TRACK_EFFECTS
+                {
+                    track.clap_effects.push(ClapPluginConfig {
+                        bundle_path: plugin.path.to_string_lossy().into_owned(),
+                        plugin_id: plugin.id,
+                        plugin_name: plugin.name,
+                        ..Default::default()
+                    });
+                }
+                self.history.record_snapshot(&before);
+                self.update_dirty_state();
+                self.sync_clap_plugins_to_engine(Some(ui_time));
+                self.sync_sequence_to_engine();
+            }
+            ChainRequest::OpenEditor(role_slot) => {
+                self.clap.editor_slot = Some((track_id, role_slot));
+            }
+            ChainRequest::ToggleWindow(instance_id, title) => {
+                if let Some(loaded) = self.clap.instances.get_mut(&instance_id) {
+                    if loaded.editor_open() {
+                        loaded.close_editor();
+                    } else if let Err(err) = loaded.open_editor(&title) {
+                        self.set_status(format!("Could not open editor: {err}"), true, ui_time);
+                    }
+                }
+            }
+            ChainRequest::DrumTap(key) => {
+                self.send_command(Command::NoteOn {
+                    track_id,
+                    pitch: key,
+                    velocity: 100,
+                });
+                self.send_command(Command::NoteOff {
+                    track_id,
+                    pitch: key,
+                });
+            }
+        }
+    }
+}
+
+/// GM drum key → PIECES index (mirrors `daw_plugins::drums::Piece::index`).
+fn drum_piece_index(key: u8) -> usize {
+    match key {
+        36 => 0,      // Kick
+        38 => 1,      // Snare
+        39 => 2,      // Clap
+        37 => 3,      // Rim
+        42 => 4,      // ClosedHat
+        46 => 5,      // OpenHat
+        41 | 43 => 6, // TomLow
+        45 => 7,      // TomMid (key 45 is low-mid tom in the map; pads use sequential slots)
+        49 => 9,      // Crash
+        51 => 10,     // Ride
+        56 => 11,     // Cowbell
+        _ => 0,
+    }
+}
+
+/// Cascaded biquad magnitude response (dB) of the OverDAW EQ at `freq_hz`.
+pub(crate) fn eq_response_db(params: &[ClapParamInfo], freq_hz: f32, sample_rate: f32) -> f64 {
+    use daw_plugins::dsp;
+    let by_id = |id: u32, fallback: f64| {
+        params
+            .iter()
+            .find(|p| p.id == id)
+            .map_or(fallback, |p| p.value) as f32
+    };
+    let mut bands: Vec<(f64, f64, f64, f64, f64)> = Vec::new();
+    if by_id(0, 0.0) >= 0.5 {
+        bands.push(dsp::highpass_coeffs(
+            by_id(1, 80.0),
+            core::f32::consts::FRAC_1_SQRT_2,
+            sample_rate,
+        ));
+    }
+    bands.push(dsp::low_shelf_coeffs(
+        by_id(2, 100.0),
+        by_id(3, 0.0),
+        core::f32::consts::FRAC_1_SQRT_2,
+        sample_rate,
+    ));
+    bands.push(dsp::peaking_coeffs(
+        by_id(4, 400.0),
+        by_id(5, 0.0),
+        by_id(6, 1.0),
+        sample_rate,
+    ));
+    bands.push(dsp::peaking_coeffs(
+        by_id(7, 2500.0),
+        by_id(8, 0.0),
+        by_id(9, 1.0),
+        sample_rate,
+    ));
+    bands.push(dsp::high_shelf_coeffs(
+        by_id(10, 8000.0),
+        by_id(11, 0.0),
+        core::f32::consts::FRAC_1_SQRT_2,
+        sample_rate,
+    ));
+    if by_id(12, 0.0) >= 0.5 {
+        bands.push(dsp::lowpass_coeffs(
+            by_id(13, 16_000.0),
+            core::f32::consts::FRAC_1_SQRT_2,
+            sample_rate,
+        ));
+    }
+    let w = 2.0 * core::f64::consts::PI * f64::from(freq_hz.max(1.0)) / f64::from(sample_rate);
+    let (s1, c1) = (w.sin(), w.cos());
+    let (s2, c2) = ((2.0 * w).sin(), (2.0 * w).cos());
+    let mut total_db = f64::from(by_id(14, 0.0));
+    for (b0, b1, b2, a1, a2) in bands {
+        let num_re = b0 + b1 * c1 + b2 * c2;
+        let num_im = -(b1 * s1 + b2 * s2);
+        let den_re = 1.0 + a1 * c1 + a2 * c2;
+        let den_im = -(a1 * s1 + a2 * s2);
+        let mag = (num_re * num_re + num_im * num_im).sqrt()
+            / (den_re * den_re + den_im * den_im).sqrt().max(1e-12);
+        total_db += 20.0 * mag.log10();
+    }
+    total_db
+}
+
+/// Min/max peaks per bucket from a sampler state blob (finds the `ODS1`
+/// payload): `sr u32, frames u32, interleaved f32 (L,R)`.
+fn decode_sampler_peaks(blob: &[u8], buckets: usize) -> Vec<(f32, f32)> {
+    let Some(pos) = blob.windows(4).position(|w| w == b"ODS1") else {
+        return Vec::new();
+    };
+    let data = &blob[pos + 4..];
+    if data.len() < 8 {
+        return Vec::new();
+    }
+    let frames = u32::from_le_bytes([data[4], data[5], data[6], data[7]]) as usize;
+    let pcm = &data[8..];
+    let usable = frames.min(pcm.len() / 8);
+    if usable == 0 {
+        return Vec::new();
+    }
+    let read = |frame: usize| -> (f32, f32) {
+        let off = frame * 8;
+        (
+            f32::from_le_bytes([pcm[off], pcm[off + 1], pcm[off + 2], pcm[off + 3]]),
+            f32::from_le_bytes([pcm[off + 4], pcm[off + 5], pcm[off + 6], pcm[off + 7]]),
+        )
+    };
+    let mut out = Vec::with_capacity(buckets);
+    for i in 0..buckets {
+        let from = usable * i / buckets;
+        let to = (usable * (i + 1) / buckets).max(from + 1).min(usable);
+        let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+        for frame in from..to {
+            let (l, _) = read(frame);
+            lo = lo.min(l);
+            hi = hi.max(l);
+        }
+        out.push((lo.clamp(-1.0, 1.0), hi.clamp(-1.0, 1.0)));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eq_response_matches_gain_at_band_centers() {
+        // Flat EQ is transparent (0 dB everywhere).
+        let flat: Vec<ClapParamInfo> = Vec::new();
+        for freq in [50.0_f32, 1_000.0, 8_000.0] {
+            let db = eq_response_db(&flat, freq, 48_000.0);
+            assert!(db.abs() < 0.5, "flat EQ at {freq} Hz: {db} dB");
+        }
+        // A +6 dB low-mid peak at 400 Hz reads ~+6 dB at its center and
+        // ~0 dB far away.
+        let param = |id: u32, value: f64| ClapParamInfo {
+            id,
+            name: String::new(),
+            module: String::new(),
+            min_value: 0.0,
+            max_value: 1.0,
+            default_value: 0.0,
+            value,
+            display: String::new(),
+            is_stepped: false,
+            is_readonly: false,
+        };
+        let boosted = vec![param(5, 6.0)];
+        let at_center = eq_response_db(&boosted, 400.0, 48_000.0);
+        assert!(
+            (at_center - 6.0).abs() < 0.5,
+            "peak center reads {at_center} dB, want ~6"
+        );
+        let far = eq_response_db(&boosted, 12_000.0, 48_000.0);
+        assert!(far.abs() < 1.5, "far from band reads {far} dB, want ~0");
+    }
+}
