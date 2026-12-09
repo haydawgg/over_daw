@@ -7,7 +7,7 @@ license.workspace = true
 
 [dependencies]
 clack-plugin.workspace = true
-clack-extensions = { version = "0.2", features = ["clack-plugin", "audio-ports", "note-ports", "params", "state", "latency"] }
+clack-extensions = { workspace = true, features = ["clack-plugin"] }
 
 [dev-dependencies]
 assert_no_alloc.workspace = true

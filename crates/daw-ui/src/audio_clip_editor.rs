@@ -641,12 +641,14 @@ impl AudioClipEditor {
                 AudioEditorDrag::Warp(idx)
             } else if near_handle(origin.x, fade_in_x)
                 && origin.x >= wave_rect.left()
-                && origin.y >= wave_rect.top() + 16.0
+                && near_handle(origin.y, wave_rect.center().y)
             {
+                // Handles are painted at the vertical center; hit-test the
+                // same y so they stay grabbable on short canvases.
                 AudioEditorDrag::FadeIn
             } else if near_handle(origin.x, fade_out_x)
                 && origin.x <= wave_rect.right()
-                && origin.y >= wave_rect.top() + 16.0
+                && near_handle(origin.y, wave_rect.center().y)
             {
                 AudioEditorDrag::FadeOut
             } else if alt && origin.y >= wave_rect.top() + 16.0 {
@@ -886,6 +888,18 @@ impl crate::DawApp {
         let win_left: Vec<f32> = buf.left[window_start_frame..window_end_frame].to_vec();
         let win_right: Vec<f32> = buf.right[window_start_frame..window_end_frame].to_vec();
         let win_len = win_left.len();
+        if win_len > daw_plugins::sampler::MAX_SAMPLE_FRAMES {
+            self.set_status(
+                format!(
+                    "Clip window is too long for the sampler ({} frames, max {})",
+                    win_len,
+                    daw_plugins::sampler::MAX_SAMPLE_FRAMES
+                ),
+                true,
+                ui_time,
+            );
+            return;
+        }
         // Trigger keys run 36..=127 (92 slices); extras are dropped.
         let mut transients: Vec<usize> = transients
             .into_iter()
@@ -956,7 +970,7 @@ impl crate::DawApp {
             let id = self.project.allocate_id();
             notes.push(daw_core::MidiNote {
                 id,
-                pitch: (36 + idx.min(60)) as u8,
+                pitch: (36 + idx).min(127) as u8,
                 velocity: 110,
                 start_tick: start,
                 duration_ticks: (end - start).max(60),

@@ -225,9 +225,14 @@ impl DawApp {
                         ui_time,
                     );
                     if matches!(usage, MediaUse::Session) {
-                        self.audio_cache.record_failure(path, error);
+                        self.audio_cache.record_failure(path.clone(), error);
                     }
-                    if matches!(usage, MediaUse::Preview) {
+                    // Only clear the pending marker when the failed load is
+                    // the one still pending; a stale error must not cancel
+                    // a newer preview request.
+                    if matches!(usage, MediaUse::Preview)
+                        && self.samples.preview_pending.as_deref() == Some(path.as_path())
+                    {
                         self.samples.preview_pending = None;
                     }
                     continue;

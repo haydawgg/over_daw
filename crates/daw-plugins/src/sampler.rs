@@ -46,7 +46,9 @@ pub const SAMPLE_MAGIC: &[u8; 4] = b"ODS1";
 /// `ODSL` + base key (u8) + count (u8) + `(start_frame, end_frame)` u32 pairs.
 pub const SLICE_MAGIC: &[u8; 4] = b"ODSL";
 /// Upper bound on sample frames accepted from a state blob (~85 s at 48 kHz stereo).
-const MAX_SAMPLE_FRAMES: usize = 4_000_000;
+/// The host enforces the same cap before packing so oversized files are
+/// rejected with a clear error instead of silently falling back.
+pub const MAX_SAMPLE_FRAMES: usize = 4_000_000;
 const MAX_VOICES: usize = 12;
 
 /// Packs decoded stereo PCM into the sampler's extra-state payload format:
@@ -160,7 +162,7 @@ pub fn pack_sliced_sampler_state(
     out
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stage {
     Idle,
     Attack,
@@ -182,6 +184,9 @@ struct Voice {
     /// Slice region `(start_frame, end_frame)` when the triggering key maps
     /// into the loaded slice table; `None` = chromatic Start/End playback.
     slice: Option<(u32, u32)>,
+    /// One-Shot latched at `note_on`: toggling the global parameter
+    /// mid-note must not change this voice's release/loop behavior.
+    one_shot: bool,
 }
 
 impl Voice {
@@ -196,6 +201,7 @@ impl Voice {
             filter_l: Svf::default(),
             filter_r: Svf::default(),
             slice: None,
+            one_shot: false,
         }
     }
 }
@@ -378,6 +384,7 @@ impl Kernel for Sampler {
             voice.vel = velocity.clamp(0.0, 1.0);
             voice.env = 0.0;
             voice.stage = Stage::Attack;
+            voice.one_shot = self.one_shot;
             voice.filter_l.reset();
             voice.filter_r.reset();
         }
@@ -387,14 +394,18 @@ impl Kernel for Sampler {
         self.one_shot = params.get(ONE_SHOT).is_some_and(|value| *value >= 0.5);
     }
 
+    fn choke(&mut self) {
+        // Panic/choke always stops every voice, latched one-shot included.
+        self.reset();
+    }
+
     fn note_off(&mut self, key: u8) {
-        // One-shot voices ignore note-off entirely, so releasing a short
-        // trigger during Attack still finishes the full envelope.
-        if self.one_shot {
-            return;
-        }
+        // Voices latched one-shot at note-on ignore note-off entirely, so
+        // releasing a short trigger during Attack still finishes the full
+        // envelope. Toggling One-Shot mid-note does not affect them.
         for voice in &mut self.voices {
-            if voice.active && voice.key == key && voice.stage != Stage::Release {
+            if voice.active && !voice.one_shot && voice.key == key && voice.stage != Stage::Release
+            {
                 voice.stage = Stage::Release;
             }
         }
@@ -466,7 +477,10 @@ impl Kernel for Sampler {
                     }
                     Stage::Sustain => {}
                     Stage::Release => {
-                        if one_shot {
+                        // Per-voice latch: a voice released while one-shot
+                        // was off stays released even if the parameter was
+                        // toggled on mid-release (never revived to Sustain).
+                        if voice.one_shot {
                             voice.stage = Stage::Sustain;
                         } else {
                             voice.env -= dt / release;
@@ -504,7 +518,7 @@ impl Kernel for Sampler {
                 mix_r += voice.filter_r.process(raw_r).low * env.max(0.0);
                 voice.pos += ratio;
                 if voice.pos >= v_end as f64 {
-                    if looping && !one_shot && v_end > v_start {
+                    if looping && !voice.one_shot && v_end > v_start {
                         let span = (v_end - v_start) as f64;
                         voice.pos = v_start as f64 + (voice.pos - v_start as f64) % span;
                     } else {
@@ -702,6 +716,38 @@ mod tests {
         assert!(
             peak_env >= 0.99,
             "attack completed despite early release, env peak {peak_env}"
+        );
+    }
+
+    #[test]
+    fn toggling_one_shot_mid_note_does_not_block_release_and_choke_stops_one_shot() {
+        let mut params: Vec<f32> = PARAMS.iter().map(|spec| spec.default as f32).collect();
+        params[ONE_SHOT] = 0.0;
+        let (left_data, right_data) = sine_pcm(4_800);
+        let packed = pack_sample_state(48_000, &left_data, &right_data);
+        let mut sampler = Sampler::new(48_000.0, 512);
+        sampler.load_extra(&packed);
+        sampler.sync_params(&params);
+        sampler.note_on(60, 1.0);
+        assert!(!sampler.voices[0].one_shot, "latched off at note-on");
+
+        // Toggle One-Shot on mid-note: the latched voice still releases.
+        params[ONE_SHOT] = 1.0;
+        sampler.sync_params(&params);
+        sampler.note_off(60);
+        assert_eq!(
+            sampler.voices[0].stage,
+            Stage::Release,
+            "mid-note toggle must not trap the voice in Sustain"
+        );
+
+        // A fresh note-on latches the new setting; choke stops it anyway.
+        sampler.note_on(60, 1.0);
+        assert!(sampler.voices[0].one_shot, "latched on at the new note-on");
+        sampler.choke();
+        assert!(
+            sampler.voices.iter().all(|v| !v.active),
+            "choke silences one-shot voices"
         );
     }
 
