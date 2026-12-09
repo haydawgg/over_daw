@@ -329,7 +329,9 @@ struct TrackMixer {
     monitor_track: u64,
     /// Fixed-size pending queues filled during `advance_modulation` and
     /// replayed after channel borrows end (no RT allocation).
-    pending_fx: [(u64, FxOut); MAX_TRACKS],
+    // Heap-allocated at construction: 64 × 128-note buffers inline would
+    // overflow the stack of every `TrackMixer` temporary.
+    pending_fx: Box<[(u64, FxOut); MAX_TRACKS]>,
     pending_fx_count: usize,
     pending_mods: [(u64, f32, [ModTarget; MAX_MOD_TARGETS], usize); MAX_TRACKS * MAX_MODULATORS],
     pending_mods_count: usize,
@@ -384,7 +386,7 @@ impl TrackMixer {
             param_sent: vec![(u64::MAX, 0, 0, f64::NAN); MAX_TRACKS * daw_core::MAX_PARAM_LANES],
             monitor: None,
             monitor_track: 0,
-            pending_fx: [(0, FxOut::new()); MAX_TRACKS],
+            pending_fx: Box::new([(0, FxOut::new()); MAX_TRACKS]),
             pending_fx_count: 0,
             pending_mods: [(
                 0,
@@ -583,7 +585,7 @@ impl TrackMixer {
             flat_len += 1;
         }
         // Collect release offs first (the chain mutates under the slot borrow).
-        let (mut out, found) = {
+        let (out, found) = {
             let Some(slot) = self.find_slot_mut(track_id) else {
                 return;
             };
@@ -592,27 +594,33 @@ impl TrackMixer {
             (out, true)
         };
         if found {
-            let source = crate::synth::NoteSource::Sequencer;
-            self.dispatch_fx_out(track_id, &out, source);
-            let _ = &mut out;
+            self.dispatch_fx_out(track_id, &out);
         }
     }
 
-    /// Dispatches chain-emitted notes to the synth or CLAP instrument.
-    fn dispatch_fx_out(&mut self, track_id: u64, out: &FxOut, _source: crate::synth::NoteSource) {
+    /// Dispatches chain-emitted notes to the synth or CLAP instrument,
+    /// preserving each note's originating source and ID.
+    fn dispatch_fx_out(&mut self, track_id: u64, out: &FxOut) {
         for note in out.iter() {
             if note.on {
                 if self.clap_rack.has_active_instrument(track_id) {
-                    self.clap_rack
-                        .queue_note_on(track_id, 0, note.pitch, note.velocity, None);
+                    self.clap_rack.queue_note_on(
+                        track_id,
+                        0,
+                        note.pitch,
+                        note.velocity,
+                        note.note_id,
+                    );
                 } else if let Some(slot) = self.find_slot_mut(track_id) {
-                    slot.synth.note_on(note.pitch, note.velocity, _source, None);
+                    slot.synth
+                        .note_on(note.pitch, note.velocity, note.source, note.note_id);
                 }
             } else if let Some(slot) = self.find_slot_mut(track_id) {
-                slot.synth.note_off(note.pitch, _source, None);
+                slot.synth.note_off(note.pitch, note.source, note.note_id);
             }
             if !note.on {
-                self.clap_rack.queue_note_off(track_id, 0, note.pitch, None);
+                self.clap_rack
+                    .queue_note_off(track_id, 0, note.pitch, note.note_id);
             }
         }
     }
@@ -641,7 +649,9 @@ impl TrackMixer {
         }
         for slot in self.channels.iter_mut().filter(|s| s.in_use) {
             let track_id = slot.track_id;
-            if slot.note_fx.has_enabled() {
+            // Frozen/return/group channels never play instruments live;
+            // their note-FX clocks must not generate voices or stale events.
+            if slot.note_fx.has_enabled() && !slot.frozen && !slot.is_return && !slot.is_group {
                 let mut out = FxOut::new();
                 slot.note_fx.tick(
                     frames,
@@ -2326,6 +2336,31 @@ impl AudioEngine {
                                 );
                             }
                         }
+                    } else if cc == 64 {
+                        // Pedal down reaches the armed track AND every track
+                        // owning a held live pitch, matching the up broadcast:
+                        // a note held on A must still sustain if B is armed.
+                        let mut targets = [0_u64; 128];
+                        let mut count = 0_usize;
+                        let mut push_target = |tid: u64| {
+                            if tid != 0 && count < targets.len() && !targets[..count].contains(&tid)
+                            {
+                                targets[count] = tid;
+                                count += 1;
+                            }
+                        };
+                        push_target(armed_id);
+                        for &tid in &self.midi_held_track {
+                            push_target(tid);
+                        }
+                        for &tid in &targets[..count] {
+                            self.mixer.control_change(
+                                tid,
+                                64,
+                                value,
+                                crate::synth::NoteSource::Live,
+                            );
+                        }
                     } else if armed_id != 0 {
                         self.mixer.control_change(
                             armed_id,
@@ -2343,7 +2378,16 @@ impl AudioEngine {
                 }
                 LiveMidiEvent::AllNotesOff => {
                     // Hardware CC 123 releases only live damper/keys;
-                    // sequencer voices keep their own damper state.
+                    // sequencer voices keep their own damper state. The
+                    // built-in CLAP instruments' sustain latch must also
+                    // clear, or their latched note-offs never release.
+                    for i in 0..self.mixer.channels.len() {
+                        if self.mixer.channels[i].in_use {
+                            let tid = self.mixer.channels[i].track_id;
+                            self.mixer
+                                .control_change(tid, 64, 0, crate::synth::NoteSource::Live);
+                        }
+                    }
                     for slot in &mut self.mixer.channels {
                         if slot.in_use {
                             slot.synth.set_damper(false);

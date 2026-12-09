@@ -864,7 +864,10 @@ fn handle_event<K: Kernel>(
                     dispatch_note_off(kernel, damper, sustained, key.min(127) as u8)
                 }
                 Match::All => {
-                    (0..128).for_each(|key| dispatch_note_off(kernel, damper, sustained, key as u8))
+                    // A match-all note-off is a panic, not 128 pedal latches:
+                    // clear the pedal and release every key immediately.
+                    clear_pedal(damper, sustained);
+                    (0..128).for_each(|key| kernel.note_off(key as u8));
                 }
             },
             Some(CoreEventSpace::NoteChoke(_)) => {
@@ -880,6 +883,7 @@ fn handle_event<K: Kernel>(
                 // Non-destructive: only the offset changes; the shared
                 // (host-visible) parameter value is never touched.
                 if let Some(param_id) = ev.param_id()
+                    && ev.amount().is_finite()
                     && let Some((index, _)) = K::INFO.spec(param_id.get())
                 {
                     mod_offsets[index] = ev.amount() as f32;
@@ -907,6 +911,13 @@ fn handle_event<K: Kernel>(
                             *damper = false;
                             release_sustained(kernel, sustained);
                         }
+                    }
+                    0xB0 if data1 == 121 => {
+                        // Reset All Controllers: release latched keys, damper
+                        // off, bend centered.
+                        release_sustained(kernel, sustained);
+                        clear_pedal(damper, sustained);
+                        kernel.pitch_bend(0.0);
                     }
                     0xB0 if data1 == 120 => {
                         clear_pedal(damper, sustained);
