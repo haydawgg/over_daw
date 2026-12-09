@@ -292,6 +292,9 @@ pub struct BuiltinProcessor<'a, K> {
     kernel: K,
     shared: &'a SharedParams,
     params: [f32; MAX_PARAMS],
+    /// Non-destructive host modulation offsets (PARAM_MOD), indexed like params.
+    mod_offsets: [f32; MAX_PARAMS],
+    effective_params: [f32; MAX_PARAMS],
     scratch: Box<[f32]>,
     sidechain_l: Box<[f32]>,
     sidechain_r: Box<[f32]>,
@@ -580,6 +583,8 @@ impl<'a, K: Kernel> PluginAudioProcessor<'a, SharedParams, BuiltinMainThread<'a,
             kernel,
             shared,
             params: [0.0; MAX_PARAMS],
+            mod_offsets: [0.0; MAX_PARAMS],
+            effective_params: [0.0; MAX_PARAMS],
             scratch: vec![0.0; max_frames].into_boxed_slice(),
             sidechain_l: if K::INFO.has_sidechain {
                 vec![0.0; max_frames].into_boxed_slice()
@@ -686,14 +691,21 @@ impl<'a, K: Kernel> PluginAudioProcessor<'a, SharedParams, BuiltinMainThread<'a,
                     };
                     self.kernel.set_sidechain(sl, sr);
                 }
+                compute_effective::<K>(&self.params, &self.mod_offsets, &mut self.effective_params);
                 self.kernel.render(
-                    &self.params[..],
+                    &self.effective_params[..],
                     &mut left[cursor..at],
                     &mut right[cursor..at],
                 );
                 cursor = at;
             }
-            handle_event(&mut self.kernel, self.shared, &mut self.params, event);
+            handle_event(
+                &mut self.kernel,
+                self.shared,
+                &mut self.params,
+                &mut self.mod_offsets,
+                event,
+            );
         }
         if frames > cursor {
             if K::INFO.has_sidechain {
@@ -708,8 +720,9 @@ impl<'a, K: Kernel> PluginAudioProcessor<'a, SharedParams, BuiltinMainThread<'a,
                 };
                 self.kernel.set_sidechain(sl, sr);
             }
+            compute_effective::<K>(&self.params, &self.mod_offsets, &mut self.effective_params);
             self.kernel.render(
-                &self.params[..],
+                &self.effective_params[..],
                 &mut left[cursor..frames],
                 &mut right[cursor..frames],
             );
@@ -754,10 +767,22 @@ fn channel_output(pair: Option<ChannelPair<'_, f32>>, instrument: bool) -> Optio
     }
 }
 
+/// `effective = clamp(base + mod_offset, spec range)` per parameter.
+fn compute_effective<K: Kernel>(
+    params: &[f32; MAX_PARAMS],
+    offsets: &[f32; MAX_PARAMS],
+    out: &mut [f32; MAX_PARAMS],
+) {
+    for (index, spec) in K::INFO.params.iter().enumerate() {
+        out[index] = (params[index] + offsets[index]).clamp(spec.min as f32, spec.max as f32);
+    }
+}
+
 fn handle_event<K: Kernel>(
     kernel: &mut K,
     shared: &SharedParams,
     params: &mut [f32; MAX_PARAMS],
+    mod_offsets: &mut [f32; MAX_PARAMS],
     event: &UnknownEvent,
 ) {
     {
@@ -778,6 +803,15 @@ fn handle_event<K: Kernel>(
             Some(CoreEventSpace::NoteChoke(_)) => kernel.choke(),
             Some(CoreEventSpace::ParamValue(_)) => {
                 apply_param_events(shared, [event], &K::INFO, Some(params));
+            }
+            Some(CoreEventSpace::ParamMod(ev)) => {
+                // Non-destructive: only the offset changes; the shared
+                // (host-visible) parameter value is never touched.
+                if let Some(param_id) = ev.param_id()
+                    && let Some((index, _)) = K::INFO.spec(param_id.get())
+                {
+                    mod_offsets[index] = ev.amount() as f32;
+                }
             }
             Some(CoreEventSpace::Midi(midi)) => {
                 let [status, data1, data2] = midi.data();
@@ -807,6 +841,67 @@ impl<K: Kernel> PluginAudioProcessorParams for BuiltinProcessor<'_, K> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn param_mod_offsets_are_non_destructive_and_clamped() {
+        // A test kernel reusing the compressor's specs shape: offset shifts
+        // the effective value but the base params array is untouched.
+        struct K;
+        impl Kernel for K {
+            const INFO: PluginInfo = PluginInfo {
+                id: "org.overdaw.test.mod",
+                name: "Test Mod",
+                description: "",
+                features: &[],
+                instrument: false,
+                has_sidechain: false,
+                params: &[
+                    ParamSpec::new(0, "Cutoff", 20.0, 20_000.0, 1000.0, Unit::Hertz),
+                    ParamSpec::new(1, "Mix", 0.0, 1.0, 0.5, Unit::Percent),
+                ],
+            };
+            fn new(_sr: f32, _max: usize) -> Self {
+                Self
+            }
+            fn reset(&mut self) {}
+            fn render(&mut self, _p: &[f32], _l: &mut [f32], _r: &mut [f32]) {}
+        }
+        let mut params = [0.0_f32; MAX_PARAMS];
+        params[0] = 1000.0;
+        params[1] = 0.5;
+        let offsets = [
+            50_000.0_f32,
+            -0.25,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+        ];
+        let mut effective = [0.0_f32; MAX_PARAMS];
+        compute_effective::<K>(&params, &offsets, &mut effective);
+        assert_eq!(effective[0], 20_000.0, "clamped to spec max");
+        assert_eq!(effective[1], 0.25);
+        assert_eq!(params[0], 1000.0, "base value untouched (non-destructive)");
+        assert_eq!(params[1], 0.5);
+    }
 
     #[test]
     fn params_format_and_parse_round_trip() {

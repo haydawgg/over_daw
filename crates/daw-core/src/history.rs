@@ -252,7 +252,9 @@ fn describe_track_change(b: &Track, a: &Track) -> String {
         if old == clip {
             continue;
         }
-        return if old.name != clip.name {
+        return if old.warp_markers != clip.warp_markers {
+            "Warp Markers"
+        } else if old.name != clip.name {
             "Rename Clip"
         } else if old.start_tick != clip.start_tick {
             "Move Clip"
@@ -297,6 +299,10 @@ fn describe_track_change(b: &Track, a: &Track) -> String {
         format!("Utility: {name}")
     } else if b.clap_instrument != a.clap_instrument || b.clap_effects != a.clap_effects {
         format!("Plug-in: {name}")
+    } else if b.modulators != a.modulators {
+        format!("Modulators: {name}")
+    } else if b.note_fx != a.note_fx {
+        format!("Note FX: {name}")
     } else if b.color != a.color {
         "Track Color".to_owned()
     } else {

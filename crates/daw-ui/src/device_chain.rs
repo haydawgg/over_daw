@@ -101,11 +101,18 @@ impl DawApp {
         let mut edited_params: Vec<(ClapPluginRole, u32, f64)> = Vec::new();
         let mut param_held = false;
 
+        let chain_before = self.project.clone();
+        let mut chain_changed = false;
         egui::ScrollArea::horizontal()
             .id_salt("device_chain_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.horizontal_top(|ui| {
+                    let mods_changed = self.modulators_card(ui, track_id, ui_time);
+                    let fx_changed = self.note_fx_card(ui, track_id);
+                    if mods_changed || fx_changed {
+                        chain_changed = true;
+                    }
                     // Instrument card.
                     let instrument = self
                         .project
@@ -229,6 +236,11 @@ impl DawApp {
                 });
             });
 
+        if chain_changed {
+            self.history.record_snapshot(&chain_before);
+            self.update_dirty_state();
+        }
+
         // Parameter edits: one undo step per drag gesture, like the editor window.
         if param_held && !self.clap.param_gesture {
             self.snapshot_clap_states_into_project();
@@ -252,6 +264,287 @@ impl DawApp {
         if let Some(req) = request {
             self.apply_chain_request(track_id, req, ui_time);
         }
+    }
+
+    fn modulators_card(&mut self, ui: &mut egui::Ui, track_id: u64, ui_time: f64) -> bool {
+        let modulators = self
+            .project
+            .track(track_id)
+            .map_or_else(Vec::new, |t| t.modulators.clone());
+        // Instrument params for the target picker.
+        let inst_params = self
+            .clap
+            .mounted
+            .get(&(track_id, ClapPluginRole::Instrument))
+            .map(|rec| rec.instance_id)
+            .map(|id| self.chain_params(id, ui_time))
+            .unwrap_or_default();
+        let mut changed = false;
+        theme::card(ui, |ui| {
+            ui.set_width(220.0);
+            ui.label(theme::micro_heading("Modulators"));
+            let mut remove_idx: Option<usize> = None;
+            for (idx, modulator) in modulators.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    let label = match modulator.source {
+                        daw_core::ModSource::Lfo { rate_hz, .. } => {
+                            format!("LFO {:.2} Hz", rate_hz)
+                        }
+                        daw_core::ModSource::EnvFollower { .. } => "Env Follow".to_owned(),
+                        daw_core::ModSource::Macro { value } => format!("Macro {value:.2}"),
+                    };
+                    ui.label(label);
+                    if ui
+                        .add(Button::icon(Icon::Close).small().kind(Kind::Ghost))
+                        .clicked()
+                    {
+                        remove_idx = Some(idx);
+                    }
+                });
+                if let Some(target) = modulator.targets.first() {
+                    // Target picker over the instrument's parameters.
+                    let param_name = inst_params
+                        .iter()
+                        .find(|p| p.id == target.param_id)
+                        .map_or_else(|| format!("Param {}", target.param_id), |p| p.name.clone());
+                    let mut chosen: Option<u32> = None;
+                    theme::Dropdown::new(format!("mod_target_{idx}"), param_name)
+                        .small()
+                        .width(140.0)
+                        .show(ui, |ui| {
+                            for param in &inst_params {
+                                if ui
+                                    .selectable_label(param.id == target.param_id, &param.name)
+                                    .clicked()
+                                {
+                                    chosen = Some(param.id);
+                                    ui.close();
+                                }
+                            }
+                        });
+                    let mut depth = target.depth;
+                    let resp = ui.add(egui::Slider::new(&mut depth, -1.0..=1.0).text("Depth"));
+                    if (resp.changed() || chosen.is_some())
+                        && let Some(track) = self.project.track_mut(track_id)
+                        && let Some(m) = track.modulators.get_mut(idx)
+                        && let Some(t) = m.targets.first_mut()
+                    {
+                        t.depth = depth;
+                        if let Some(id) = chosen {
+                            t.param_id = id;
+                        }
+                        changed = true;
+                    }
+                } else {
+                    ui.weak("No targets yet");
+                }
+            }
+            if let Some(idx) = remove_idx
+                && let Some(track) = self.project.track_mut(track_id)
+                && idx < track.modulators.len()
+            {
+                track.modulators.remove(idx);
+                changed = true;
+            }
+            ui.horizontal(|ui| {
+                for (label, source) in [
+                    (
+                        "+ LFO",
+                        daw_core::ModSource::Lfo {
+                            shape: daw_core::LfoShape::Sine,
+                            rate_hz: 2.0,
+                            sync_beats: None,
+                            phase: 0.0,
+                        },
+                    ),
+                    (
+                        "+ Env",
+                        daw_core::ModSource::EnvFollower {
+                            source_track_id: None,
+                            attack_ms: 10.0,
+                            release_ms: 100.0,
+                        },
+                    ),
+                    ("+ Macro", daw_core::ModSource::Macro { value: 0.5 }),
+                ] {
+                    if ui.add(Button::new(label).small()).clicked()
+                        && let Some(track) = self.project.track_mut(track_id)
+                        && track.modulators.len() < daw_core::MAX_MODULATORS
+                    {
+                        track.modulators.push(daw_core::TrackModulator {
+                            source,
+                            targets: vec![daw_core::ModTarget {
+                                slot: 0,
+                                param_id: inst_params.first().map_or(0, |p| p.id),
+                                depth: 0.5,
+                            }],
+                        });
+                        changed = true;
+                    }
+                }
+            });
+        });
+        if changed && let Some(track) = self.project.track(track_id) {
+            let mods = track.modulators.clone();
+            self.send_command(daw_core::Command::SetTrackModulators {
+                track_id,
+                modulators: mods,
+            });
+        }
+        changed
+    }
+
+    fn note_fx_card(&mut self, ui: &mut egui::Ui, track_id: u64) -> bool {
+        let fx: Vec<daw_core::NoteFxConfig> = self
+            .project
+            .track(track_id)
+            .map_or_else(Vec::new, |t| t.note_fx.clone());
+        let find = |pred: fn(&daw_core::NoteFxConfig) -> bool| fx.iter().find(|c| pred(c));
+        let arp_on =
+            find(|c| matches!(c, daw_core::NoteFxConfig::Arpeggiator { enabled: true, .. }))
+                .is_some();
+        let chord_on =
+            find(|c| matches!(c, daw_core::NoteFxConfig::Chord { enabled: true, .. })).is_some();
+        let scale_on = find(|c| {
+            matches!(
+                c,
+                daw_core::NoteFxConfig::ScaleEnforcer { enabled: true, .. }
+            )
+        })
+        .is_some();
+        let chance_on =
+            find(|c| matches!(c, daw_core::NoteFxConfig::NoteChance { enabled: true, .. }))
+                .is_some();
+        let probability = fx
+            .iter()
+            .find_map(|c| match c {
+                daw_core::NoteFxConfig::NoteChance { probability, .. } => Some(*probability),
+                _ => None,
+            })
+            .unwrap_or(0.8);
+        let arp_mode = fx
+            .iter()
+            .find_map(|c| match c {
+                daw_core::NoteFxConfig::Arpeggiator { mode, .. } => Some(*mode),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let mut changed = false;
+        theme::card(ui, |ui| {
+            ui.set_width(190.0);
+            ui.label(theme::micro_heading("Note FX"));
+            let toggle = |selff: &mut Self,
+                          ui: &mut egui::Ui,
+                          label: &str,
+                          on: bool,
+                          make: &dyn Fn(bool) -> daw_core::NoteFxConfig|
+             -> bool {
+                if ui
+                    .add(
+                        Button::new(label)
+                            .small()
+                            .toggled(on, role::ACCENT, OnStyle::Tint),
+                    )
+                    .clicked()
+                    && let Some(track) = selff.project.track_mut(track_id)
+                {
+                    let probe = make(true);
+                    let fx_len = track.note_fx.len();
+                    match track
+                        .note_fx
+                        .iter_mut()
+                        .find(|c| std::mem::discriminant(*c) == std::mem::discriminant(&probe))
+                    {
+                        Some(existing) => *existing = make(!on),
+                        None if fx_len < daw_core::MAX_NOTE_FX => {
+                            track.note_fx.push(make(true));
+                        }
+                        None => {}
+                    }
+                    return true;
+                }
+                false
+            };
+            changed |= toggle(self, ui, "Arp", arp_on, &|enabled| {
+                daw_core::NoteFxConfig::Arpeggiator {
+                    enabled,
+                    rate: daw_core::GridDivision::Sixteenth,
+                    mode: arp_mode,
+                    octaves: 2,
+                    gate: 0.9,
+                }
+            });
+            if ui
+                .add(
+                    Button::new(format!(
+                        "Mode: {}",
+                        match arp_mode {
+                            daw_core::ArpMode::Up => "Up",
+                            daw_core::ArpMode::Down => "Down",
+                            daw_core::ArpMode::UpDown => "UpDown",
+                            daw_core::ArpMode::Random => "Random",
+                        }
+                    ))
+                    .small(),
+                )
+                .clicked()
+                && let Some(track) = self.project.track_mut(track_id)
+            {
+                let next = match arp_mode {
+                    daw_core::ArpMode::Up => daw_core::ArpMode::Down,
+                    daw_core::ArpMode::Down => daw_core::ArpMode::UpDown,
+                    daw_core::ArpMode::UpDown => daw_core::ArpMode::Random,
+                    daw_core::ArpMode::Random => daw_core::ArpMode::Up,
+                };
+                for cfg in &mut track.note_fx {
+                    if let daw_core::NoteFxConfig::Arpeggiator { mode, .. } = cfg {
+                        *mode = next;
+                    }
+                }
+                changed = true;
+            }
+            changed |= toggle(self, ui, "Chord", chord_on, &|enabled| {
+                daw_core::NoteFxConfig::Chord {
+                    enabled,
+                    intervals: [4, 7, 12, 0],
+                }
+            });
+            changed |= toggle(self, ui, "Scale", scale_on, &|enabled| {
+                daw_core::NoteFxConfig::ScaleEnforcer {
+                    enabled,
+                    root: 0,
+                    kind: 0,
+                }
+            });
+            changed |= toggle(self, ui, "Chance", chance_on, &|enabled| {
+                daw_core::NoteFxConfig::NoteChance {
+                    enabled,
+                    probability,
+                }
+            });
+            if chance_on {
+                let mut p = probability;
+                let resp = ui.add(egui::Slider::new(&mut p, 0.0..=1.0).text("Probability"));
+                if resp.changed()
+                    && let Some(track) = self.project.track_mut(track_id)
+                {
+                    for cfg in &mut track.note_fx {
+                        if let daw_core::NoteFxConfig::NoteChance { probability, .. } = cfg {
+                            *probability = p;
+                        }
+                    }
+                    changed = true;
+                }
+            }
+        });
+        if changed && let Some(track) = self.project.track(track_id) {
+            let fx = track.note_fx.clone();
+            self.send_command(daw_core::Command::SetTrackNoteFx {
+                track_id,
+                note_fx: fx,
+            });
+        }
+        changed
     }
 
     #[allow(clippy::too_many_arguments)]

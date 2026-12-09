@@ -27,6 +27,8 @@ pub struct AudioClipEditorOutput {
     pub relink_path: Option<PathBuf>,
     pub retry_path: Option<PathBuf>,
     pub clip_process: Option<ClipProcess>,
+    /// "Slice to New Sampler Track" was clicked.
+    pub slice_to_sampler: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -40,6 +42,8 @@ enum AudioEditorDrag {
         start_x: f32,
         start_offset: f64,
     },
+    /// Dragging warp marker by index into `clip.warp_markers`.
+    Warp(usize),
 }
 
 /// Interactive audio clip editor state (zoom/scroll/drag survive across frames).
@@ -152,6 +156,16 @@ impl AudioClipEditor {
             }
 
             ui.separator();
+            if ui
+                .add(
+                    Button::new("Slice to Sampler")
+                        .small()
+                        .tooltip("Detect transients and create a sampler track playing each slice"),
+                )
+                .clicked()
+            {
+                out.slice_to_sampler = true;
+            }
             if ui.add(Button::danger("Delete Clip").small()).clicked() {
                 out.delete_clip = true;
             }
@@ -524,6 +538,35 @@ impl AudioClipEditor {
             }
         }
 
+        // Warp markers: diamonds on the ruler strip + hairlines.
+        for marker in &clip.warp_markers {
+            let x = x_of_source(marker.source_secs);
+            if x < wave_rect.left() || x > wave_rect.right() {
+                continue;
+            }
+            let cy = wave_rect.top() + 7.0;
+            wp.add(egui::Shape::convex_polygon(
+                vec![
+                    egui::pos2(x, cy - 4.0),
+                    egui::pos2(x + 4.0, cy),
+                    egui::pos2(x, cy + 4.0),
+                    egui::pos2(x - 4.0, cy),
+                ],
+                egui::Color32::from_rgb(255, 196, 96),
+                egui::Stroke::NONE,
+            ));
+            wp.line_segment(
+                [
+                    egui::pos2(x, wave_rect.top() + 12.0),
+                    egui::pos2(x, wave_rect.bottom()),
+                ],
+                egui::Stroke::new(
+                    1.0,
+                    egui::Color32::from_rgba_unmultiplied(255, 196, 96, 110),
+                ),
+            );
+        }
+
         // Playhead needle.
         if playhead_tick >= clip.start_tick && playhead_tick <= clip.end_tick() {
             let frac = (playhead_tick - clip.start_tick) as f64 / length as f64;
@@ -579,7 +622,16 @@ impl AudioClipEditor {
             // `drag_started` can fire a frame after the press, so mode picks
             // and the slip anchor use the original press origin when known.
             let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(pos);
-            self.drag = if near_handle(origin.x, fade_in_x) && origin.x >= wave_rect.left() {
+            let warp_hit = if origin.y < wave_rect.top() + 16.0 {
+                clip.warp_markers
+                    .iter()
+                    .position(|m| near_handle(origin.x, x_of_source(m.source_secs)))
+            } else {
+                None
+            };
+            self.drag = if let Some(idx) = warp_hit {
+                AudioEditorDrag::Warp(idx)
+            } else if near_handle(origin.x, fade_in_x) && origin.x >= wave_rect.left() {
                 AudioEditorDrag::FadeIn
             } else if near_handle(origin.x, fade_out_x) && origin.x <= wave_rect.right() {
                 AudioEditorDrag::FadeOut
@@ -638,17 +690,171 @@ impl AudioClipEditor {
                     }
                     out.gesture_active = true;
                 }
+                AudioEditorDrag::Warp(idx) => {
+                    let alt = ui.input(|i| i.modifiers.alt);
+                    let raw = tick_at_x(pos.x);
+                    let snapped = if alt {
+                        raw
+                    } else {
+                        daw_core::snap_tick_floor(
+                            raw,
+                            project.transport.time_signature.ticks_per_beat().max(1),
+                        )
+                    };
+                    let lo_tick = clip.start_tick + 1;
+                    let hi_tick = clip.end_tick().saturating_sub(1);
+                    if let Some(ac) = project.audio_clip_mut(track_id, clip_id)
+                        && let Some(marker) = ac.warp_markers.get_mut(idx)
+                        && marker.clip_tick != snapped
+                    {
+                        marker.clip_tick = snapped.clamp(lo_tick, hi_tick);
+                        ac.warp_markers.sort_by_key(|m| m.clip_tick);
+                        out.audio_clips_dirty = true;
+                    }
+                    out.gesture_active = true;
+                }
                 AudioEditorDrag::None => {}
             }
         }
         if wave_resp.clicked()
             && matches!(
                 self.drag,
-                AudioEditorDrag::FadeIn | AudioEditorDrag::FadeOut
+                AudioEditorDrag::FadeIn | AudioEditorDrag::FadeOut | AudioEditorDrag::Warp(_)
             )
         {
             out.discrete_edited = true;
         }
+        // Double-click the ruler strip to add a warp marker; right-click a
+        // marker to remove it.
+        if wave_resp.double_clicked()
+            && let Some(pos) = wave_resp.interact_pointer_pos()
+            && pos.y < wave_rect.top() + 16.0
+        {
+            let alt = ui.input(|i| i.modifiers.alt);
+            let raw = tick_at_x(pos.x);
+            let tick = if alt {
+                raw
+            } else {
+                daw_core::snap_tick_floor(
+                    raw,
+                    project.transport.time_signature.ticks_per_beat().max(1),
+                )
+            }
+            .clamp(clip.start_tick + 1, clip.end_tick().saturating_sub(1));
+            if let Some(ac) = project.audio_clip_mut(track_id, clip_id) {
+                ac.warp_markers.push(daw_core::WarpMarker {
+                    source_secs: source_at_x(pos.x),
+                    clip_tick: tick,
+                });
+                ac.warp_markers.sort_by_key(|m| m.clip_tick);
+                out.audio_clips_dirty = true;
+                out.discrete_edited = true;
+            }
+        }
+        if wave_resp.secondary_clicked()
+            && let Some(pos) = wave_resp.interact_pointer_pos()
+            && let Some(idx) = clip
+                .warp_markers
+                .iter()
+                .position(|m| near_handle(pos.x, x_of_source(m.source_secs)))
+            && let Some(ac) = project.audio_clip_mut(track_id, clip_id)
+            && idx < ac.warp_markers.len()
+        {
+            ac.warp_markers.remove(idx);
+            out.audio_clips_dirty = true;
+            out.discrete_edited = true;
+        }
+    }
+}
+
+impl crate::DawApp {
+    /// Detects transients in the clip and creates a sampler track whose
+    /// chromatic trigger notes play each slice.
+    pub(crate) fn slice_clip_to_sampler(&mut self, track_id: u64, clip_id: u64, ui_time: f64) {
+        let Some(clip) = self.project.audio_clip(track_id, clip_id).cloned() else {
+            return;
+        };
+        let Some(buf) = self
+            .audio_cache
+            .get_cached(Path::new(&clip.file_path))
+            .cloned()
+        else {
+            self.set_status(
+                "Audio is not loaded yet — cannot slice to a sampler",
+                true,
+                ui_time,
+            );
+            return;
+        };
+        let transients = daw_engine::detect_transients(&buf, 0.5);
+        if transients.is_empty() {
+            self.set_status("No transients detected in this clip", true, ui_time);
+            return;
+        }
+        let sr = buf.sample_rate.max(1) as f64;
+        let before = self.project.clone();
+        let Some(new_track) = self.project.add_track("Sliced Sampler") else {
+            self.set_status("Maximum tracks reached", true, ui_time);
+            return;
+        };
+        let state_blob: std::sync::Arc<[u8]> =
+            daw_engine::clap_host::pack_full_state(&[], buf.sample_rate, &buf.left, &buf.right)
+                .into();
+        if let Some(track) = self.project.track_mut(new_track) {
+            track.clap_instrument = Some(daw_core::ClapPluginConfig {
+                bundle_path: daw_engine::clap_host::BUILTIN_BUNDLE_PATH.to_owned(),
+                plugin_id: daw_plugins::SAMPLER_ID.to_owned(),
+                plugin_name: "OverDAW Sampler".to_owned(),
+                state_blob,
+                ..Default::default()
+            });
+        }
+        let clip_ticks_for_frame = |frame: usize| -> u64 {
+            let src_secs = clip.offset_secs + frame as f64 / sr;
+            let frac = if clip.duration_secs.unwrap_or(0.0) > 0.0 {
+                ((src_secs - clip.offset_secs) / clip.duration_secs.unwrap_or(1.0)).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            clip.start_tick + (frac * clip.length_ticks as f64) as u64
+        };
+        let first_tick = clip_ticks_for_frame(transients[0]);
+        let last_tick = clip_ticks_for_frame(*transients.last().unwrap());
+        let length = (last_tick - first_tick).max(480) + 480;
+        let Some(new_clip) = self
+            .project
+            .add_clip(new_track, "Slices", first_tick, length)
+        else {
+            return;
+        };
+        let mut notes: Vec<daw_core::MidiNote> = Vec::new();
+        for (idx, &frame) in transients.iter().enumerate() {
+            let start = clip_ticks_for_frame(frame).saturating_sub(first_tick);
+            let end = transients.get(idx + 1).map_or(start + 480, |&f| {
+                clip_ticks_for_frame(f).saturating_sub(first_tick)
+            });
+            let id = self.project.allocate_id();
+            notes.push(daw_core::MidiNote {
+                id,
+                pitch: (36 + idx.min(60)) as u8,
+                velocity: 110,
+                start_tick: start,
+                duration_ticks: (end - start).max(60),
+            });
+        }
+        if let Some(c) = self.project.clip_mut(new_track, new_clip) {
+            c.notes = notes;
+        }
+        self.history.record_snapshot(&before);
+        self.update_dirty_state();
+        self.selected_track_id = Some(new_track);
+        self.selected_clip = Some(crate::SelectedClip::Midi(new_clip));
+        self.sync_project_to_engine(false, Some(ui_time));
+        self.set_status(
+            format!("Sliced into {} sampler triggers", transients.len()),
+            false,
+            ui_time,
+        );
     }
 }
 

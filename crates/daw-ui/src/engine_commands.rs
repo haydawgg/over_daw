@@ -62,6 +62,8 @@ fn coalesces(previous: &Command, next: &Command) -> bool {
         | (SetTrackAdsr { track_id: a, .. }, SetTrackAdsr { track_id: b, .. })
         | (SetTrackFilter { track_id: a, .. }, SetTrackFilter { track_id: b, .. })
         | (SetTrackUtility { track_id: a, .. }, SetTrackUtility { track_id: b, .. })
+        | (SetTrackModulators { track_id: a, .. }, SetTrackModulators { track_id: b, .. })
+        | (SetTrackNoteFx { track_id: a, .. }, SetTrackNoteFx { track_id: b, .. })
         | (SetTrackRouting { track_id: a, .. }, SetTrackRouting { track_id: b, .. }) => a == b,
         _ => false,
     }

@@ -29,8 +29,8 @@ use clack_extensions::params::{
 use clack_extensions::state::{HostState, HostStateImpl, PluginState};
 use clack_extensions::tail::{HostTail, HostTailImpl, PluginTail};
 use clack_host::events::event_types::{
-    MidiEvent, NoteChokeEvent, NoteOffEvent, NoteOnEvent, ParamValueEvent, TransportEvent,
-    TransportFlags,
+    MidiEvent, NoteChokeEvent, NoteOffEvent, NoteOnEvent, ParamModEvent, ParamValueEvent,
+    TransportEvent, TransportFlags,
 };
 use clack_host::events::{EventFlags, EventHeader, Match, Pckn};
 use clack_host::prelude::*;
@@ -1450,6 +1450,37 @@ impl ClapAudioNode {
         true
     }
 
+    /// Queues a non-destructive parameter modulation delta (PARAM_MOD) for
+    /// the next `process_block` call. `amount` is in parameter-value units.
+    pub fn queue_param_mod(&mut self, param_id: u32, amount: f64) -> bool {
+        if (self.input_events.len() as usize) >= CLAP_EVENT_CAPACITY || !amount.is_finite() {
+            return false;
+        }
+        // Unknown parameters are dropped (same validation as values).
+        if self
+            .param_specs
+            .binary_search_by_key(&param_id, |(id, ..)| *id)
+            .is_err()
+        {
+            return false;
+        }
+        let ev = ParamModEvent::new(0, ClapId::new(param_id), Pckn::match_all(), amount);
+        self.input_events.push(&ev);
+        true
+    }
+
+    /// `(min, max)` range of a parameter on this node, if known.
+    #[must_use]
+    pub fn param_range(&self, param_id: u32) -> Option<(f64, f64)> {
+        match self
+            .param_specs
+            .binary_search_by_key(&param_id, |(id, ..)| *id)
+        {
+            Ok(index) => Some((self.param_specs[index].1, self.param_specs[index].2)),
+            Err(_) => None,
+        }
+    }
+
     /// Queues a real-time allocation-free note-on event for the next `process_block` call.
     pub fn queue_note_on(
         &mut self,
@@ -2057,6 +2088,13 @@ pub struct ClapTrackSlot {
 }
 
 impl ClapTrackSlot {
+    fn node(&self, role: ClapPluginRole) -> Option<&Option<Box<ClapAudioNode>>> {
+        match role {
+            ClapPluginRole::Instrument => Some(&self.instrument),
+            ClapPluginRole::Effect(index) => self.effects.get(usize::from(index)),
+        }
+    }
+
     fn node_mut(&mut self, role: ClapPluginRole) -> Option<&mut Option<Box<ClapAudioNode>>> {
         match role {
             ClapPluginRole::Instrument => Some(&mut self.instrument),
@@ -2243,6 +2281,37 @@ impl ClapPluginRack {
         {
             node.queue_param_value(param_id, value);
         }
+    }
+
+    /// Queues a non-destructive PARAM_MOD delta on `(track_id, role)`.
+    pub fn queue_param_mod(
+        &mut self,
+        track_id: u64,
+        role: ClapPluginRole,
+        param_id: u32,
+        amount: f64,
+    ) -> bool {
+        if let Some(slot) = self.find_slot_mut(track_id)
+            && let Some(Some(node)) = slot.node_mut(role)
+        {
+            node.queue_param_mod(param_id, amount)
+        } else {
+            false
+        }
+    }
+
+    /// `(min, max)` range of a parameter on `(track_id, role)`, if mounted.
+    #[must_use]
+    pub fn param_range(
+        &self,
+        track_id: u64,
+        role: ClapPluginRole,
+        param_id: u32,
+    ) -> Option<(f64, f64)> {
+        self.find_slot(track_id)
+            .and_then(|slot| slot.node(role))
+            .and_then(|node| node.as_ref())
+            .and_then(|node| node.param_range(param_id))
     }
 
     /// Queues an automation value on `(track_id, role)` (zero allocation; see
