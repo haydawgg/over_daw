@@ -1,7 +1,7 @@
 # OverDAW 10-Agent Independent Audit — Agent Reports (2026-12-08)
 
 - **Tree:** `9dbdb8e59594c3325d314dfade41f69d63285ca0`, branch `polish/m3-ui-followups`.
-- **Parent synthesis:** [`DEEP_ANALYSIS-2026-12-08-10x.md`](../../DEEP_ANALYSIS-2026-12-08-10x.md)
+- **Parent synthesis:** [`DEEP_ANALYSIS-2026-12-08-10x.md`](../DEEP_ANALYSIS-2026-12-08-10x.md)
 - **Method:** ten delegates, disjoint lanes, each lane read in full; every tracked `.rs` file covered exactly once as primary scope, with cross-reads for reachability. Parent re-read every P0/P1 before it entered the synthesis.
 - **Parent gate:** `cargo fmt --all -- --check` pass; `cargo clippy --workspace --all-targets --locked -- -D warnings` pass; `cargo test --workspace --locked` **215 passed, 1 ignored**; `daw-engine --all-features` check/clippy pass on Linux.
 

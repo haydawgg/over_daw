@@ -1,8 +1,9 @@
 # Deep analysis report template
 
-Write to `DEEP_ANALYSIS.md` at the repo root by default (dated filename if one
-already exists; never overwrite `AUDIT_FINDINGS.md` unless asked). Match the
-tone of `AUDIT_FINDINGS.md`: prioritised, file-anchored, imperative, no filler.
+Write to `audit/DEEP_ANALYSIS.md` by default (dated filename if one already
+exists; never overwrite `audit/AUDIT_FINDINGS.md` unless asked). Match the
+tone of `audit/AUDIT_FINDINGS.md`: prioritised, file-anchored, imperative, no
+filler.
 Delete template guidance in brackets before saving.
 
 ---

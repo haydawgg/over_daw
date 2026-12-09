@@ -17,7 +17,7 @@ impact is a hypothesis, not a finding. Label it as such.
 2. `references/checklists.md` — the per-subsystem audit questions. Work through
    the ones relevant to the requested scope.
 3. `references/report-template.md` — required report shape. Mirror the style of
-   the repo-root `AUDIT_FINDINGS.md` (prioritised, file-anchored, imperative).
+   `audit/AUDIT_FINDINGS.md` (prioritised, file-anchored, imperative).
 
 ## Non-negotiable rules
 
@@ -35,7 +35,7 @@ impact is a hypothesis, not a finding. Label it as such.
 - **Distinguish verdicts.** Mark each item `Verified` (read the code and/or ran
   it), `Likely` (strong static evidence, not executed), or `Unknown`
   (needs a listen, a device, or a manual DAW run to confirm).
-- **Re-verify prior audits.** `AUDIT_FINDINGS.md` at the repo root is a prior
+- **Re-verify prior audits.** `audit/AUDIT_FINDINGS.md` is a prior
   audit, not ground truth, and may be uncommitted or stale. In `verify` mode,
   give every item a verdict — Done / Still open / Regressed / Obsolete — with
   current evidence. Never re-report a fixed item as new.
@@ -141,9 +141,10 @@ is not worth it.
 
 Write the report per `references/report-template.md`:
 
-- Default path: `DEEP_ANALYSIS.md` at the repo root. Never overwrite
-  `AUDIT_FINDINGS.md` unless the user explicitly asks; if `DEEP_ANALYSIS.md`
-  exists, write `DEEP_ANALYSIS-<YYYY-MM-DD>.md` instead and say so.
+- Default path: `audit/DEEP_ANALYSIS.md`. Never overwrite
+  `audit/AUDIT_FINDINGS.md` unless the user explicitly asks; if
+  `audit/DEEP_ANALYSIS.md` exists, write
+  `audit/DEEP_ANALYSIS-<YYYY-MM-DD>.md` instead and say so.
 - Lead with a ≤10-line executive summary: overall health, the top 3 risks,
   and the single most important next fix.
 - Order findings P0 → P3. Each finding: severity, confidence, `path:line`,

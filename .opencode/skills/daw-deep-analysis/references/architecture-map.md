@@ -62,7 +62,7 @@ jack`) is a finding CI cannot see.
 
 ## Prior audit
 
-`AUDIT_FINDINGS.md` (repo root) is the previous audit — prioritised,
+`audit/AUDIT_FINDINGS.md` is the previous audit — prioritised,
 file-anchored, grouped as: engine/file safety, failed takes & crash recovery,
 recording polish, MIDI editing/shortcut focus/automation, visual/high-DPI
 polish. In `verify` mode every item gets Done / Still open / Regressed /
