@@ -491,6 +491,9 @@ impl DawApp {
         }
 
         // Put the edited slots back on the track, then apply any remove / reorder.
+        // Snapshot live state first so a same-frame replacement's undo
+        // restores the replaced plug-in's settings, not stale blobs.
+        self.snapshot_clap_states_into_project();
         if let Some(track) = self.project.track_mut(track_id) {
             let before = slots_before;
             track.clap_effects = effect_slots.into_iter().flatten().collect();
@@ -499,6 +502,13 @@ impl DawApp {
             track
                 .param_automation
                 .retain(|p| before.get(usize::from(p.slot)) == after.get(usize::from(p.slot)));
+            // Modulator targets on a replaced slot die with the old plug-in.
+            let replaced: Vec<u8> = (0..after.len() as u8)
+                .filter(|slot| before.get(usize::from(*slot)) != after.get(usize::from(*slot)))
+                .collect();
+            if !replaced.is_empty() {
+                track.remap_modulator_slots(|s| (!replaced.contains(&s)).then_some(s));
+            }
         }
         if let Some((index, edit)) = chain_edit {
             self.snapshot_clap_states_into_project();
@@ -1037,6 +1047,7 @@ impl DawApp {
             self.update_dirty_state();
         }
         if let Some(new_lane) = automate {
+            let (new_slot, new_param_id) = (new_lane.slot, new_lane.param_id);
             let before = self.project.clone();
             let mut shown = None;
             let mut full = false;
@@ -1052,7 +1063,11 @@ impl DawApp {
             }
             if let Some(index) = shown {
                 let lanes = self.timeline.automation_lanes.entry(track_id).or_default();
-                let param = timeline::AutoParam::Plugin(index as u8);
+                let param = timeline::AutoParam::Plugin {
+                    slot: new_slot,
+                    param_id: new_param_id,
+                };
+                let _ = index;
                 if !lanes.contains(&param) {
                     lanes.push(param);
                 }
@@ -1087,7 +1102,7 @@ impl DawApp {
             // While Touch/Latch writing is active the lane stays enabled
             // (the write itself drives it); switching it Off mid-gesture
             // would fight the live write.
-            let writing = self.auto_session.is_some()
+            let writing = self.project.transport.playing
                 && self.timeline.auto_write_mode != crate::timeline::AutoWriteMode::Read;
             let mut switched_off = false;
             if !writing {
@@ -1128,6 +1143,12 @@ impl DawApp {
                 }
             }
             self.is_dirty = true;
+        }
+        // Gesture finished: snapshot final plug-in state into the project
+        // without recording another undo step (P1-9).
+        if self.clap.param_gesture && !param_held {
+            self.snapshot_clap_states_into_project();
+            self.update_dirty_state();
         }
         self.clap.param_gesture = param_held;
     }

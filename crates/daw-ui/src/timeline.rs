@@ -58,8 +58,13 @@ pub(crate) enum AutoWriteMode {
 pub(crate) enum AutoParam {
     Volume,
     Pan,
-    /// Index into the track's `param_automation`.
-    Plugin(u8),
+    /// Stable `(slot, param_id)` key into the track's `param_automation`
+    /// (never a vector index, so removing an earlier lane or swapping a
+    /// plug-in cannot silently retarget this open lane).
+    Plugin {
+        slot: u8,
+        param_id: u32,
+    },
 }
 
 /// Plug-in parameter lanes draw in violet.
@@ -75,20 +80,26 @@ impl AutoParam {
     fn all(track: &daw_core::Track) -> impl Iterator<Item = AutoParam> + '_ {
         [Self::Volume, Self::Pan]
             .into_iter()
-            .chain((0..track.param_automation.len()).map(|i| Self::Plugin(i as u8)))
+            .chain(track.param_automation.iter().map(|p| Self::Plugin {
+                slot: p.slot,
+                param_id: p.param_id,
+            }))
     }
 
     /// Whether this lane still exists on `track`.
     fn exists(self, track: &daw_core::Track) -> bool {
         match self {
-            Self::Plugin(i) => usize::from(i) < track.param_automation.len(),
+            Self::Plugin { .. } => self.param_lane(track).is_some(),
             _ => true,
         }
     }
 
     fn param_lane(self, track: &daw_core::Track) -> Option<&daw_core::ParamLane> {
         match self {
-            Self::Plugin(i) => track.param_automation.get(usize::from(i)),
+            Self::Plugin { slot, param_id } => track
+                .param_automation
+                .iter()
+                .find(|p| p.slot == slot && p.param_id == param_id),
             _ => None,
         }
     }
@@ -97,7 +108,7 @@ impl AutoParam {
         match self {
             Self::Volume => "Volume".to_owned(),
             Self::Pan => "Pan".to_owned(),
-            Self::Plugin(_) => self
+            Self::Plugin { .. } => self
                 .param_lane(track)
                 .map_or_else(|| "Parameter".to_owned(), |p| p.name.clone()),
         }
@@ -114,7 +125,7 @@ impl AutoParam {
         match self {
             Self::Volume => egui::Color32::from_rgb(255, 196, 96),
             Self::Pan => egui::Color32::from_rgb(120, 214, 255),
-            Self::Plugin(_) => PLUGIN_LANE_COLOR,
+            Self::Plugin { .. } => PLUGIN_LANE_COLOR,
         }
     }
 
@@ -122,7 +133,14 @@ impl AutoParam {
         match self {
             Self::Volume => &track.volume_automation,
             Self::Pan => &track.pan_automation,
-            Self::Plugin(i) => &track.param_automation[usize::from(i)].lane,
+            Self::Plugin { slot, param_id } => {
+                &track
+                    .param_automation
+                    .iter()
+                    .find(|p| p.slot == slot && p.param_id == param_id)
+                    .expect("lane checked to exist before draw")
+                    .lane
+            }
         }
     }
 
@@ -130,7 +148,14 @@ impl AutoParam {
         match self {
             Self::Volume => &mut track.volume_automation,
             Self::Pan => &mut track.pan_automation,
-            Self::Plugin(i) => &mut track.param_automation[usize::from(i)].lane,
+            Self::Plugin { slot, param_id } => {
+                &mut track
+                    .param_automation
+                    .iter_mut()
+                    .find(|p| p.slot == slot && p.param_id == param_id)
+                    .expect("lane checked to exist before draw")
+                    .lane
+            }
         }
     }
 
@@ -139,7 +164,7 @@ impl AutoParam {
         match self {
             Self::Volume => crate::mixer::gain_to_fader(value),
             Self::Pan => (value.clamp(-1.0, 1.0) + 1.0) * 0.5,
-            Self::Plugin(_) => value.clamp(0.0, 1.0),
+            Self::Plugin { .. } => value.clamp(0.0, 1.0),
         }
     }
 
@@ -152,7 +177,7 @@ impl AutoParam {
                 // Snap to center within 2 %.
                 if pan.abs() < 0.02 { 0.0 } else { pan }
             }
-            Self::Plugin(_) => norm,
+            Self::Plugin { .. } => norm,
         }
     }
 
@@ -161,7 +186,7 @@ impl AutoParam {
         match self {
             Self::Volume => crate::mixer::format_db(value),
             Self::Pan => crate::mixer::format_pan(value),
-            Self::Plugin(_) => {
+            Self::Plugin { .. } => {
                 let (min, max, stepped) = range;
                 let v = min + f64::from(value.clamp(0.0, 1.0)) * (max - min);
                 if stepped || v.abs() >= 100.0 {
@@ -185,7 +210,7 @@ impl AutoParam {
         match self {
             Self::Volume => track.volume,
             Self::Pan => track.pan,
-            Self::Plugin(_) => 0.5,
+            Self::Plugin { .. } => 0.5,
         }
     }
 }
@@ -5239,7 +5264,7 @@ impl TimelineView {
             .with(("automation_chip", track_id, format!("{param:?}")));
         let name_resp = ui
             .interact(name_rect, id.with("param"), egui::Sense::click())
-            .on_hover_text(if matches!(param, AutoParam::Plugin(_)) {
+            .on_hover_text(if matches!(param, AutoParam::Plugin { .. }) {
                 format!("{title}: click for the next automation lane")
             } else {
                 "Switch to the next automation lane (volume, pan, plug-in parameters)".to_owned()
@@ -5496,24 +5521,19 @@ impl TimelineView {
                         ui.close();
                     }
                 }
-                if let AutoParam::Plugin(index) = param
+                if let AutoParam::Plugin { slot, param_id } = param
                     && ui.button(format!("Remove {title} Lane")).clicked()
                 {
-                    project.tracks[track_idx]
+                    // Stable (slot, param_id) keys: sibling open lanes need
+                    // no index remapping after this removal.
+                    if let Some(at) = project.tracks[track_idx]
                         .param_automation
-                        .remove(usize::from(index));
-                    self.close_auto_lane(track_id, param);
-                    // Sibling plug-in lanes keep pointing at their own
-                    // parameters after the removal shift.
-                    if let Some(lanes) = self.automation_lanes.get_mut(&track_id) {
-                        for lane in lanes.iter_mut() {
-                            if let AutoParam::Plugin(i) = lane
-                                && *i > index
-                            {
-                                *i -= 1;
-                            }
-                        }
+                        .iter()
+                        .position(|p| p.slot == slot && p.param_id == param_id)
+                    {
+                        project.tracks[track_idx].param_automation.remove(at);
                     }
+                    self.close_auto_lane(track_id, param);
                     let lanes = self.automation_lanes.entry(track_id).or_default();
                     if !lanes.contains(&AutoParam::Volume) {
                         lanes.push(AutoParam::Volume);
@@ -5555,7 +5575,7 @@ impl TimelineView {
         let reference = match param {
             AutoParam::Volume => 1.0,
             AutoParam::Pan => 0.0,
-            AutoParam::Plugin(_) => 0.5,
+            AutoParam::Plugin { .. } => 0.5,
         };
         painter.hline(
             visible.x_range(),
@@ -6241,6 +6261,40 @@ mod tests {
         );
         frame.textures_delta.clear();
         (out, frame)
+    }
+
+    #[test]
+    fn plugin_lane_key_stays_stable_after_earlier_lane_removal() {
+        let mut project = crate::empty_project();
+        let track = project.tracks[0].id;
+        let t = project.track_mut(track).unwrap();
+        for (slot, param_id, name) in [(1_u8, 5_u32, "First"), (2, 9, "Second")] {
+            t.param_automation.push(daw_core::ParamLane {
+                slot,
+                param_id,
+                name: name.to_owned(),
+                min: 0.0,
+                max: 1.0,
+                stepped: false,
+                lane: daw_core::AutomationLane::default(),
+            });
+        }
+        let second = AutoParam::Plugin {
+            slot: 2,
+            param_id: 9,
+        };
+        // Removing the earlier lane shifts vector indices; the stable key
+        // must still resolve to "Second".
+        let t = project.track_mut(track).unwrap();
+        t.param_automation.remove(0);
+        assert_eq!(
+            second
+                .param_lane(project.track(track).unwrap())
+                .unwrap()
+                .name,
+            "Second"
+        );
+        assert!(second.exists(project.track(track).unwrap()));
     }
 
     #[test]

@@ -339,6 +339,7 @@ impl DawApp {
                         if track.accepts_clips() {
                             track.clap_instrument = Some(config);
                             track.param_automation.retain(|lane| lane.slot != 0);
+                            track.remap_modulator_slots(|s| (s != 0).then_some(s));
                             mounted = true;
                         }
                     } else if !track.is_frozen()

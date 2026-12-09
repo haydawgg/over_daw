@@ -29,6 +29,11 @@ pub struct MixerOutput {
     pub add_group: bool,
     /// The master-bus insert chain changed (add/remove/bypass): resync CLAP.
     pub master_effects_changed: bool,
+    /// Deferred master-bus structural edits, applied by the app shell after
+    /// snapshotting live CLAP state (same ordering as track FX).
+    pub master_fx_remove_request: Option<usize>,
+    pub master_fx_bypass_request: Option<usize>,
+    pub master_fx_add_request: Option<daw_core::ClapPluginConfig>,
     /// Open the floating editor for this master-bus effect role.
     pub open_master_editor: Option<daw_engine::clap_host::ClapPluginRole>,
     /// Toggle the native editor window of a master-bus plug-in by instance id.
@@ -475,6 +480,8 @@ impl MixerView {
 
                                                 // Insert rack: every mounted effect with bypass dot,
                                                 // click opens the Device Chain, drag reorders/copies.
+                                                // Frozen tracks render their rack read-only.
+                                                let frozen_rack = track.is_frozen();
                                                 if show_fx {
                                                     for fx_idx in 0..track.clap_effects.len() {
                                                         let (pname, bypassed) = {
@@ -488,7 +495,8 @@ impl MixerView {
                                                         };
                                                         ui.horizontal(|ui| {
                                                             if ui
-                                                                .add(
+                                                                .add_enabled(
+                                                                    !frozen_rack,
                                                                     Button::new(
                                                                         if bypassed {
                                                                             "○"
@@ -515,10 +523,14 @@ impl MixerView {
                                                                     )
                                                                     .small(),
                                                                 )
-                                                                .sense(egui::Sense::click_and_drag())
+                                                                .sense(if frozen_rack {
+                                                                    egui::Sense::hover()
+                                                                } else {
+                                                                    egui::Sense::click_and_drag()
+                                                                })
                                                                 .truncate(),
                                                             );
-                                                            if label_resp.drag_started() {
+                                                            if !frozen_rack && label_resp.drag_started() {
                                                                 label_resp.dnd_set_drag_payload((
                                                                     track.id,
                                                                     fx_idx,
@@ -531,6 +543,12 @@ impl MixerView {
                                                                     Some(track.id);
                                                             }
                                                             label_resp.context_menu(|ui| {
+                                                                if frozen_rack {
+                                                                    ui.weak(
+                                                                        "Frozen track — unfreeze to edit inserts",
+                                                                    );
+                                                                    return;
+                                                                }
                                                                 if ui
                                                                     .button("Open Device Chain")
                                                                     .clicked()
@@ -552,6 +570,9 @@ impl MixerView {
                                                                     (u64, usize),
                                                                 >()
                                                             {
+                                                                if frozen_rack {
+                                                                    return;
+                                                                }
                                                                 fx_drop_request = Some((
                                                                     payload.0,
                                                                     payload.1,
@@ -564,8 +585,9 @@ impl MixerView {
                                                             }
                                                         });
                                                     }
-                                                    if track.clap_effects.len()
-                                                        < daw_core::MAX_TRACK_EFFECTS
+                                                    if !frozen_rack
+                                                        && track.clap_effects.len()
+                                                            < daw_core::MAX_TRACK_EFFECTS
                                                         && ui
                                                             .add(
                                                                 Button::new("+ FX")
@@ -1571,7 +1593,6 @@ impl MixerView {
                                     // parameters/remove pattern as track inserts.
                                     ui.add_space(4.0);
                                     ui.label(theme::micro_heading("Master Plug-ins"));
-                                    let mut master_changed = false;
                                     let mut remove_index: Option<usize> = None;
                                     for (index, cfg) in project.master_effects.iter_mut().enumerate() {
                                         let fx_role =
@@ -1595,8 +1616,7 @@ impl MixerView {
                                                 )
                                                 .clicked()
                                             {
-                                                cfg.bypassed = !cfg.bypassed;
-                                                master_changed = true;
+                                                out.master_fx_bypass_request = Some(index);
                                             }
                                             ui.label(
                                                 egui::RichText::new(name)
@@ -1654,8 +1674,7 @@ impl MixerView {
                                         });
                                     }
                                     if let Some(index) = remove_index {
-                                        project.master_effects.remove(index);
-                                        master_changed = true;
+                                        out.master_fx_remove_request = Some(index);
                                     }
                                     if project.master_effects.len() < daw_core::MAX_TRACK_EFFECTS {
                                         let add_resp = theme::dashed_button(ui, "Add Master Effect…");
@@ -1703,13 +1722,8 @@ impl MixerView {
                                             }
                                         });
                                         if let Some(config) = picked {
-                                            project.master_effects.push(config);
-                                            master_changed = true;
+                                            out.master_fx_add_request = Some(config);
                                         }
-                                    }
-                                    if master_changed {
-                                        out.master_effects_changed = true;
-                                        out.discrete_edited = true;
                                     }
                                 }
                                 let overhead = ui.cursor().top() - content_top - master_fader_h;
@@ -2364,6 +2378,81 @@ mod tests {
         assert_eq!(
             app.project.track(dst).unwrap().clap_effects.len(),
             daw_core::MAX_TRACK_EFFECTS
+        );
+    }
+
+    #[test]
+    fn frozen_track_insert_bypass_clicks_do_nothing() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        ctx.enable_accesskit();
+        let mut project = crate::empty_project();
+        let track_id = project.tracks[0].id;
+        let clip = project
+            .add_audio_clip(track_id, "Src", "s.wav", 0, 1_920)
+            .unwrap();
+        let frozen_src = project.audio_clip(track_id, clip).unwrap().clone();
+        let track = project.track_mut(track_id).unwrap();
+        track.frozen = Some(frozen_src);
+        track.clap_effects = vec![daw_core::ClapPluginConfig {
+            plugin_id: "test.fx".to_owned(),
+            ..Default::default()
+        }];
+        let mut selected = Some(track_id);
+        let mut mixer = MixerView::default();
+        let mut frame = |events| {
+            let mut changes = MixerOutput::default();
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(960.0, 680.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    changes = mixer.ui(ui, &mut project, &mut selected, false, &[], &[], &[]);
+                },
+            );
+            output.textures_delta.clear();
+            (output, changes)
+        };
+        let nodes = frame(vec![])
+            .0
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes;
+        let buttons: Vec<egui::Pos2> = nodes
+            .iter()
+            .filter(|(_, node)| node.role() == egui::Role::Button)
+            .filter_map(|(_, node)| node.bounds())
+            .map(|r| egui::pos2(((r.x0 + r.x1) / 2.0) as f32, ((r.y0 + r.y1) / 2.0) as f32))
+            .collect();
+        assert!(!buttons.is_empty());
+        for pos in buttons {
+            frame(vec![egui::Event::PointerMoved(pos)]);
+            let click = |pressed| {
+                vec![egui::Event::PointerButton {
+                    pos,
+                    pressed,
+                    button: egui::PointerButton::Primary,
+                    modifiers: egui::Modifiers::NONE,
+                }]
+            };
+            frame(click(true));
+            let (_, out) = frame(click(false));
+            assert!(
+                !out.effects_changed
+                    && out.fx_remove_request.is_none()
+                    && out.fx_drop_request.is_none(),
+                "frozen rack must not emit insert edits"
+            );
+        }
+        assert!(
+            !project.tracks[0].clap_effects[0].bypassed,
+            "frozen insert bypass stays unchanged"
         );
     }
 }

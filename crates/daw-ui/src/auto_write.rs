@@ -46,6 +46,20 @@ impl DawApp {
         value: f32,
         ui_time: f64,
     ) {
+        self.note_auto_write_with_snapshot(track_id, kind, value, ui_time, None);
+    }
+
+    /// Like [`Self::note_auto_write`] but the session's `before` snapshot is
+    /// the caller-supplied pre-widget project (captured before the fader /
+    /// knob mutation), so Touch return ramps target the pre-drag value.
+    pub(crate) fn note_auto_write_with_snapshot(
+        &mut self,
+        track_id: u64,
+        kind: AutoLaneKind,
+        value: f32,
+        ui_time: f64,
+        before_snapshot: Option<Project>,
+    ) {
         use crate::timeline::AutoWriteMode;
 
         if self.timeline.auto_write_mode == AutoWriteMode::Read || !self.project.transport.playing {
@@ -66,7 +80,7 @@ impl DawApp {
                 last_write_tick: tick,
                 last_value: value,
                 last_call: ui_time,
-                before: self.project.clone(),
+                before: before_snapshot.unwrap_or_else(|| self.project.clone()),
             });
         }
         let (from, to) = {
@@ -208,6 +222,7 @@ impl DawApp {
             // coalesced gesture entry pending; cancel it so the frame
             // commit does not record a second, slightly different step.
             self.history.cancel_gesture();
+            self.gesture_in_progress = false;
             self.update_dirty_state();
         }
         self.sync_sequence_to_engine();
@@ -306,6 +321,26 @@ mod tests {
         assert!(ticks.contains(&480));
         assert!(ticks.contains(&961), "return ramp at 961: {ticks:?}");
         assert_eq!(lane.points[0].value, 0.5);
+    }
+
+    #[test]
+    fn touch_uses_pre_widget_snapshot_for_return_ramp() {
+        let (mut app, track) = playing_app(AutoWriteMode::Touch);
+        // Pre-widget project: fader at its original 0.9-ish value (demo
+        // default volume). The widget mutates the fader first, then the
+        // write arrives with the pre-widget snapshot.
+        let before = app.project.clone();
+        let original = before.track(track).unwrap().volume;
+        app.project.track_mut(track).unwrap().volume = 0.5;
+        app.transport.playhead_tick = 0;
+        app.note_auto_write_with_snapshot(track, AutoLaneKind::Volume, 0.5, 0.0, Some(before));
+        app.poll_auto_write(0.2);
+        let lane = &app.project.track(track).unwrap().volume_automation;
+        let ramp = lane.points.last().unwrap();
+        assert_eq!(
+            ramp.value, original,
+            "Touch ramps back to the pre-drag fader value"
+        );
     }
 
     #[test]

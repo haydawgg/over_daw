@@ -25,9 +25,15 @@ pub(crate) struct DeviceChainState {
     /// EQ handle being dragged: `(track_id, handle_index)`, locked at grab
     /// time so the band cannot switch mid-drag.
     eq_drag: Option<(u64, usize)>,
+    /// A Device Chain parameter slider is held. Separate from the floating
+    /// editor's flag so the two surfaces never clobber each other.
+    pub(crate) chain_param_gesture: bool,
 }
 
-type SamplerPeakCache = (usize, u64, Vec<(f32, f32)>);
+/// `(blob identity, blob_len, peaks)`. Identity is the `Arc` allocation
+/// itself, so a cache hit is O(1) (no byte-wise hash of multi-MB sample
+/// blobs on every repaint) and never pins an old sample buffer alive.
+type SamplerPeakCache = (std::sync::Weak<[u8]>, usize, Vec<(f32, f32)>);
 
 enum ChainRequest {
     RemoveEffect(usize),
@@ -43,7 +49,7 @@ impl DawApp {
     fn chain_params(&mut self, instance_id: u64, ui_time: f64) -> Vec<ClapParamInfo> {
         // Pause refresh mid-drag: a stale engine listing would snap the
         // dragged slider back to its pre-drag value.
-        let stale = !self.clap.param_gesture
+        let stale = !self.device_chain.chain_param_gesture
             && self
                 .device_chain
                 .param_cache
@@ -124,9 +130,11 @@ impl DawApp {
         edited_params: &[(ClapPluginRole, u32, f64)],
         param_held: bool,
     ) {
-        let writing = self.auto_session.is_some()
+        // Frame-1 Touch/Latch must count as writing before any session
+        // exists, or the lane is switched Off under the first drag.
+        let writing = self.project.transport.playing
             && self.timeline.auto_write_mode != crate::timeline::AutoWriteMode::Read;
-        if (param_held || !edited_params.is_empty()) && !self.clap.param_gesture {
+        if (param_held || !edited_params.is_empty()) && !self.device_chain.chain_param_gesture {
             self.snapshot_clap_states_into_project();
             self.history.record_snapshot(&self.project);
             let mut switched_off = false;
@@ -346,7 +354,14 @@ impl DawApp {
         // Parameter edits: one undo step per drag gesture, like the editor
         // window; keyboard (arrow-key) edits snapshot too, not just drags.
         self.apply_device_param_edits(track_id, &edited_params, param_held);
-        self.clap.param_gesture = param_held;
+        // Gesture finished: fold the final plug-in state into the project
+        // WITHOUT a second undo step, so a later unrelated Undo cannot
+        // revert this parameter edit.
+        if self.device_chain.chain_param_gesture && !param_held {
+            self.snapshot_clap_states_into_project();
+            self.update_dirty_state();
+        }
+        self.device_chain.chain_param_gesture = param_held;
         // Reflect edits in the cached listings immediately so the next
         // frame's sliders show the dragged value, not the engine's stale one.
         for (role_slot, param_id, value) in &edited_params {
@@ -1174,25 +1189,25 @@ impl DawApp {
 
     fn sampler_peaks_for(&mut self, instance_id: u64, cfg: &ClapPluginConfig) -> Vec<(f32, f32)> {
         let blob = &cfg.state_blob;
-        let hash = blob.iter().fold(0_u64, |acc, &b| {
-            acc.wrapping_mul(31).wrapping_add(u64::from(b))
-        });
-        if let Some((len, cached_hash, peaks)) = self.device_chain.sampler_peaks.get(&instance_id)
+        if let Some((weak, len, peaks)) = self.device_chain.sampler_peaks.get(&instance_id)
             && *len == blob.len()
-            && *cached_hash == hash
+            && weak.strong_count() > 0
+            && std::sync::Weak::ptr_eq(weak, &std::sync::Arc::downgrade(blob))
         {
             return peaks.clone();
         }
         let peaks = decode_sampler_peaks(blob, 128);
-        self.device_chain
-            .sampler_peaks
-            .insert(instance_id, (blob.len(), hash, peaks.clone()));
+        self.device_chain.sampler_peaks.insert(
+            instance_id,
+            (std::sync::Arc::downgrade(blob), blob.len(), peaks.clone()),
+        );
         peaks
     }
 
     fn apply_chain_request(&mut self, track_id: u64, request: ChainRequest, ui_time: f64) {
         match request {
             ChainRequest::ToggleBypass(slot) => {
+                self.snapshot_clap_states_into_project();
                 let before = self.project.clone();
                 if let Some(track) = self.project.track_mut(track_id) {
                     match slot {
@@ -1252,12 +1267,13 @@ impl DawApp {
                 let before = self.project.clone();
                 if let Some(track) = self.project.track_mut(track_id) {
                     let len = track.clap_effects.len();
+                    let can_move = (dir < 0 && index > 0) || (dir > 0 && index + 1 < len);
                     if dir < 0 && index > 0 {
                         track.clap_effects.swap(index, index - 1);
                     } else if dir > 0 && index + 1 < len {
                         track.clap_effects.swap(index, index + 1);
                     }
-                    if dir != 0 {
+                    if can_move {
                         // Automation slot s belongs to effect s-1 (0 = instrument).
                         let a = index as u8 + 1;
                         let b = (index as i32 + dir) as u8 + 1;
@@ -1290,6 +1306,7 @@ impl DawApp {
                 let Some(plugin) = self.clap.discovered.get(discovered_idx).cloned() else {
                     return;
                 };
+                self.snapshot_clap_states_into_project();
                 let before = self.project.clone();
                 if let Some(track) = self.project.track_mut(track_id)
                     && track.clap_effects.len() < MAX_TRACK_EFFECTS
@@ -1541,6 +1558,7 @@ mod tests {
     #[test]
     fn device_param_edit_keeps_lane_read_while_touch_writing() {
         let (mut app, track_id) = app_with_read_param_lane();
+        app.project.transport.playing = true;
         app.timeline.auto_write_mode = crate::timeline::AutoWriteMode::Touch;
         app.auto_session = Some(crate::auto_write::AutoWriteSession {
             track_id,
@@ -1566,6 +1584,18 @@ mod tests {
                 .lane
                 .enabled,
             "lane stays Read while Touch writes it"
+        );
+
+        // Frame-1 Touch: no session exists yet, but mode + playing must
+        // still count as writing (the lane must not switch Off under the
+        // first drag).
+        app.auto_session = None;
+        app.apply_device_param_edits(track_id, &[(ClapPluginRole::Effect(0), 5, 12.0)], true);
+        assert!(
+            app.project.track(track_id).unwrap().param_automation[0]
+                .lane
+                .enabled,
+            "frame-1 Touch keeps the lane Read before any session exists"
         );
     }
 }
