@@ -79,7 +79,9 @@ impl Svf {
     }
 
     pub fn set(&mut self, cutoff: f32, q: f32, sample_rate: f32) {
-        let cutoff = cutoff.clamp(10.0, sample_rate * 0.49);
+        let sample_rate = sample_rate.max(1.0);
+        let hi = (sample_rate * 0.49).max(1.0);
+        let cutoff = cutoff.clamp(10.0_f32.min(hi), hi);
         let g = (PI * cutoff / sample_rate).tan();
         self.k = 1.0 / q.max(0.05);
         self.a1 = 1.0 / (1.0 + g * (g + self.k));
@@ -332,5 +334,14 @@ mod tests {
         let coefficient = decay_coefficient(0.5, 1000.0);
         let level = coefficient.powi(500);
         assert!((gain_to_db(level) + 60.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn svf_set_survives_degenerate_sample_rates() {
+        let mut filter = Svf::new(1000.0, 0.707, 10.0);
+        let out = filter.process(0.5);
+        assert!(out.low.is_finite() && out.band.is_finite() && out.high.is_finite());
+        filter.set(1000.0, 0.707, 0.0);
+        assert!(filter.process(0.5).low.is_finite());
     }
 }

@@ -22,7 +22,7 @@ pub struct FxNote {
 /// Fixed-size emission buffer for one `note_on`/`note_off`/`tick` call.
 #[derive(Debug, Clone, Copy)]
 pub struct FxOut {
-    pub notes: [FxNote; 20],
+    pub notes: [FxNote; 128],
     pub len: usize,
 }
 
@@ -41,7 +41,7 @@ impl FxOut {
                 on: false,
                 source: NoteSource::Sequencer,
                 note_id: None,
-            }; 20],
+            }; 128],
             len: 0,
         }
     }
@@ -74,9 +74,17 @@ impl FxOut {
 #[derive(Clone, Copy)]
 struct HeldNote {
     pitch: u8,
+    /// Pitch before scale enforcement (what sequencer chase filters see).
+    input_pitch: u8,
     velocity: u8,
     source: NoteSource,
     note_id: Option<u64>,
+}
+
+/// Deterministic per-interval voice identity for chord tones: the root
+/// keeps the source note ID, each interval position gets its own.
+fn chord_note_id(base: Option<u64>, interval_index: usize) -> Option<u64> {
+    base.map(|id| id ^ ((interval_index as u64 + 1) << 60))
 }
 
 /// One arpeggiator pitch currently sounding, with its origin.
@@ -226,11 +234,24 @@ impl TrackNoteFxChain {
         if !self.apply_chance(pitch) {
             return;
         }
+        let input_pitch = pitch;
         let pitch = self.snap_scale(pitch);
-        // Remember the (snapped) held pitch for arpeggiation / chord cleanup.
-        if let Some(slot) = self.held.iter_mut().find(|h| h.is_none()) {
+        // Remember the (snapped) held pitch for arpeggiation / chord cleanup,
+        // deduplicated by origin so a mount/bypass re-chase never appends a
+        // second held entry for the same note.
+        if let Some(existing) = self.held.iter_mut().find(|h| {
+            h.is_some_and(|note| {
+                note.source == source && note.note_id == note_id && note.input_pitch == input_pitch
+            })
+        }) {
+            if let Some(note) = existing {
+                note.pitch = pitch;
+                note.velocity = velocity;
+            }
+        } else if let Some(slot) = self.held.iter_mut().find(|h| h.is_none()) {
             *slot = Some(HeldNote {
                 pitch,
+                input_pitch,
                 velocity,
                 source,
                 note_id,
@@ -265,12 +286,21 @@ impl TrackNoteFxChain {
         out: &mut FxOut,
     ) {
         let pitch = self.snap_scale(pitch);
-        // Prefer the held entry from this source; fall back to any held
-        // entry at the pitch (sources mix freely through the arp).
-        let held_index = self
-            .held
-            .iter()
-            .position(|h| h.is_some_and(|held| held.pitch == pitch && held.source == source))
+        // Prefer an exact (source, note_id) held entry, then source+pitch,
+        // then any pitch (sources mix freely through the arp).
+        let held_index = note_id
+            .and_then(|id| {
+                self.held.iter().position(|h| {
+                    h.is_some_and(|held| {
+                        held.source == source && held.note_id == Some(id) && held.pitch == pitch
+                    })
+                })
+            })
+            .or_else(|| {
+                self.held.iter().position(|h| {
+                    h.is_some_and(|held| held.pitch == pitch && held.source == source)
+                })
+            })
             .or_else(|| {
                 self.held
                     .iter()
@@ -296,10 +326,10 @@ impl TrackNoteFxChain {
                 intervals,
             } = cfg
             {
-                for interval in intervals.iter().filter(|&&i| i != 0) {
+                for (index, interval) in intervals.iter().enumerate().filter(|&(_, &i)| i != 0) {
                     let p = i16::from(pitch) + i16::from(*interval);
                     if (0..=127).contains(&p) {
-                        out.push(p as u8, 0, false, source, note_id);
+                        out.push(p as u8, 0, false, source, chord_note_id(note_id, index));
                     }
                 }
             }
@@ -369,6 +399,14 @@ impl TrackNoteFxChain {
         {
             self.arp_step(out);
             steps += 1;
+        }
+        // Still behind after the bounded catch-up (very large block or very
+        // short grid): resync one step ahead instead of lagging forever.
+        if self
+            .next_step_phase
+            .is_some_and(|next| self.arp_phase >= next)
+        {
+            self.next_step_phase = Some(self.arp_phase + step_samples);
         }
     }
 
@@ -440,7 +478,7 @@ impl TrackNoteFxChain {
         for held in self.held.iter_mut() {
             let rejected = held.is_some_and(|note| {
                 note.source == NoteSource::Sequencer
-                    && !keep(track_id, note.note_id.unwrap_or(0), note.pitch)
+                    && !keep(track_id, note.note_id.unwrap_or(0), note.input_pitch)
             });
             if rejected {
                 let note = held.take().expect("held entry present");
@@ -465,10 +503,16 @@ impl TrackNoteFxChain {
                 intervals,
             } = cfg
             {
-                for interval in intervals.iter().filter(|&&i| i != 0) {
+                for (index, interval) in intervals.iter().enumerate().filter(|&(_, &i)| i != 0) {
                     let p = i16::from(note.pitch) + i16::from(*interval);
                     if (0..=127).contains(&p) {
-                        out.push(p as u8, 0, false, note.source, note.note_id);
+                        out.push(
+                            p as u8,
+                            0,
+                            false,
+                            note.source,
+                            chord_note_id(note.note_id, index),
+                        );
                     }
                 }
             }
@@ -489,17 +533,16 @@ impl TrackNoteFxChain {
         let Some((rate, mode, octaves, gate)) = self.arp_config() else {
             return;
         };
-        // Gate off the previous step first (if its gate window expired, the
-        // tick() path already did; this covers back-to-back steps).
-        if self.gate_off_phase.is_some_and(|off| self.arp_phase >= off) {
-            for slot in self.arp_sounding.iter_mut().take(self.arp_sounding_count) {
-                if let Some(entry) = slot.take() {
-                    out.push(entry.pitch, 0, false, entry.source, entry.note_id);
-                }
+        // Release the previous step unconditionally: within one chunk the
+        // catch-up loop may fire several steps, and every note-on must get
+        // its matching note-off even when the gate window has not elapsed.
+        for slot in self.arp_sounding.iter_mut().take(self.arp_sounding_count) {
+            if let Some(entry) = slot.take() {
+                out.push(entry.pitch, 0, false, entry.source, entry.note_id);
             }
-            self.arp_sounding_count = 0;
-            self.gate_off_phase = None;
         }
+        self.arp_sounding_count = 0;
+        self.gate_off_phase = None;
         // Pattern pitches: held notes expanded over octaves, in mode order.
         let mut pattern: [u8; 64] = [0; 64];
         let mut count = 0_usize;
@@ -591,10 +634,10 @@ fn chord_notes(
     note_id: Option<u64>,
     out: &mut FxOut,
 ) {
-    for interval in intervals.iter().filter(|&&i| i != 0) {
+    for (index, interval) in intervals.iter().enumerate().filter(|&(_, &i)| i != 0) {
         let p = i16::from(pitch) + i16::from(*interval);
         if (0..=127).contains(&p) {
-            out.push(p as u8, 100, true, source, note_id);
+            out.push(p as u8, 100, true, source, chord_note_id(note_id, index));
         }
     }
 }
@@ -666,6 +709,120 @@ mod tests {
         chain.note_off(60, NoteSource::Sequencer, None, &mut out);
         assert_eq!(out_notes(&out).len(), 4);
         assert!(out.iter().all(|n| !n.on));
+    }
+
+    #[test]
+    fn chord_tones_get_distinct_ids_and_sound_as_separate_voices() {
+        let mut chain = TrackNoteFxChain::new();
+        let mut out = FxOut::new();
+        chain.set_configs(
+            &[NoteFxConfig::Chord {
+                enabled: true,
+                intervals: [4, 7, 12, 0],
+            }],
+            &mut out,
+        );
+        chain.note_on(60, 100, 0, NoteSource::Sequencer, Some(7), &mut out);
+        let ids: Vec<Option<u64>> = out.iter().map(|n| n.note_id).collect();
+        assert_eq!(ids.len(), 4);
+        let mut unique = ids.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), 4, "every chord tone has its own voice id");
+        // Through the synth, distinct IDs must not retrigger one voice.
+        let mut synth = crate::synth::Synth::new(48_000);
+        for note in out.iter() {
+            synth.note_on(note.pitch, note.velocity, note.source, note.note_id);
+        }
+        assert_eq!(synth.active_voice_count(), 4);
+        let mut out = FxOut::new();
+        chain.note_off(60, NoteSource::Sequencer, Some(7), &mut out);
+        for note in out.iter() {
+            synth.note_off(note.pitch, note.source, note.note_id);
+        }
+        let (mut l, mut r) = ([0.0_f32; 64], [0.0_f32; 64]);
+        synth.render_add(&mut l, &mut r, 64);
+        // Voices that never rendered sit at envelope 0, so a released voice
+        // deactivates on the first rendered sample.
+        assert_eq!(synth.active_voice_count(), 0);
+    }
+
+    #[test]
+    fn duplicate_note_on_dedupes_held_entry() {
+        let mut chain = TrackNoteFxChain::new();
+        let mut out = FxOut::new();
+        chain.note_on(60, 100, 0, NoteSource::Sequencer, Some(7), &mut out);
+        chain.note_on(60, 100, 0, NoteSource::Sequencer, Some(7), &mut out);
+        let mut out = FxOut::new();
+        chain.release_all(&mut out);
+        let offs: Vec<_> = out.iter().filter(|n| !n.on && n.pitch == 60).collect();
+        assert_eq!(offs.len(), 1, "one held entry for a re-chased note");
+    }
+
+    #[test]
+    fn overlapping_same_pitch_releases_matching_id() {
+        let mut chain = TrackNoteFxChain::new();
+        let mut out = FxOut::new();
+        chain.note_on(60, 100, 0, NoteSource::Sequencer, Some(1), &mut out);
+        chain.note_on(60, 100, 0, NoteSource::Sequencer, Some(2), &mut out);
+        let mut out = FxOut::new();
+        chain.note_off(60, NoteSource::Sequencer, Some(2), &mut out);
+        assert_eq!(out.iter().next().unwrap().note_id, Some(2));
+        let mut out = FxOut::new();
+        chain.release_all(&mut out);
+        assert_eq!(
+            out.iter().filter(|n| !n.on).last().unwrap().note_id,
+            Some(1),
+            "the other overlapping note remains held"
+        );
+    }
+
+    #[test]
+    fn arp_catchup_releases_every_step() {
+        let mut chain = TrackNoteFxChain::new();
+        let mut out = FxOut::new();
+        chain.set_configs(
+            &[NoteFxConfig::Arpeggiator {
+                enabled: true,
+                rate: GridDivision::Eighth,
+                mode: ArpMode::Up,
+                octaves: 1,
+                gate: 0.9,
+            }],
+            &mut out,
+        );
+        let sig = TimeSignature::FOUR_FOUR;
+        let mut all: Vec<(u8, bool)> = Vec::new();
+        let collect = |out: &FxOut, all: &mut Vec<(u8, bool)>| {
+            all.extend(out.iter().map(|n| (n.pitch, n.on)));
+        };
+        chain.note_on(60, 100, 0, NoteSource::Sequencer, Some(1), &mut out);
+        collect(&out, &mut all);
+        chain.note_on(64, 100, 0, NoteSource::Sequencer, Some(2), &mut out);
+        collect(&out, &mut all);
+        // 25_000 frames spans two eighth steps (12_000 samples each).
+        let mut out = FxOut::new();
+        chain.tick(25_000, 48_000, 120.0, sig, 960, &mut out);
+        collect(&out, &mut all);
+        let mut out = FxOut::new();
+        chain.release_all(&mut out);
+        collect(&out, &mut all);
+        // Every sounded pitch must be released again. (release_all also
+        // emits harmless held-root offs for pitches whose arp voice already
+        // gated off; those extra offs have no matching on and are ignored.)
+        let mut sounding: Vec<u8> = Vec::new();
+        for (pitch, on) in &all {
+            if *on {
+                sounding.push(*pitch);
+            } else if let Some(pos) = sounding.iter().position(|p| p == pitch) {
+                sounding.remove(pos);
+            }
+        }
+        assert!(sounding.is_empty(), "stuck arp pitches: {sounding:?}");
+        assert!(
+            all.iter().filter(|(_, on)| *on).count() >= 3,
+            "catch-up emitted multiple steps"
+        );
     }
 
     #[test]
