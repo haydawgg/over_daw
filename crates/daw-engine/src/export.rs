@@ -9,7 +9,8 @@ use daw_core::{Command, MAX_TRACKS, Project};
 
 use crate::audio_file::AudioBufferCache;
 use crate::clap_host::{
-    ClapHostError, ClapPluginGarbage, ClapPluginRole, ClapTrackCommand, LoadedClapPlugin,
+    CLAP_INFINITE_TAIL, ClapHostError, ClapPluginGarbage, ClapPluginRole, ClapTrackCommand,
+    LoadedClapPlugin,
 };
 use crate::graph::{AudioEngine, EngineChannels, MAX_BLOCK_FRAMES};
 
@@ -148,6 +149,33 @@ pub struct ExportConfig {
     /// Normalize peak to this dBFS ceiling, e.g. `Some(-1.0)` (`None` = off).
     #[serde(default)]
     pub normalize_peak_ceiling_db: Option<f32>,
+    /// When true, extend the export tail to at least the longest CLAP
+    /// `PluginTail` reported by active plug-ins in the rendered graph
+    /// (capped at `MAX_AUTO_TAIL_SECS`).
+    #[serde(default)]
+    pub auto_plugin_tail: bool,
+}
+
+/// Upper bound on the export tail derived from plug-in `tail` reports.
+pub const MAX_AUTO_TAIL_SECS: f64 = 30.0;
+
+/// Frames of tail a plug-in contributes to an automatic export tail: CLAP's
+/// infinite sentinel (any value `>= CLAP_INFINITE_TAIL`, including
+/// `u32::MAX`) and over-long finite tails both become `max_frames`.
+fn plugin_tail_contribution(reported: u32, max_frames: u64) -> u64 {
+    if reported >= CLAP_INFINITE_TAIL {
+        max_frames
+    } else {
+        u64::from(reported).min(max_frames)
+    }
+}
+
+/// Adds one plug-in to a serial chain's tail (each plug-in rings out on top
+/// of the previous one), saturating at `max_frames`.
+fn add_plugin_tail(chain_frames: u64, reported: u32, max_frames: u64) -> u64 {
+    chain_frames
+        .saturating_add(plugin_tail_contribution(reported, max_frames))
+        .min(max_frames)
 }
 
 impl Default for ExportConfig {
@@ -160,6 +188,7 @@ impl Default for ExportConfig {
             dither: true,
             normalize_target_lufs: None,
             normalize_peak_ceiling_db: None,
+            auto_plugin_tail: false,
         }
     }
 }
@@ -494,7 +523,8 @@ fn render_to_wav(
     } else {
         0.0
     };
-    let tail_frames = (f64::from(tail_secs) * f64::from(sample_rate)).round() as u64;
+    let configured_tail_frames = (f64::from(tail_secs) * f64::from(sample_rate)).round() as u64;
+    let max_auto_tail_frames = (MAX_AUTO_TAIL_SECS * f64::from(sample_rate)).round() as u64;
 
     let (sample_format, bits_per_sample) = match config.format {
         WavFormat::Pcm16 => (hound::SampleFormat::Int, 16),
@@ -508,7 +538,8 @@ fn render_to_wav(
         sample_format,
     };
     let bytes_per_frame = u64::from(spec.channels) * u64::from(spec.bits_per_sample / 8);
-    if song_frames.saturating_add(tail_frames) > (u64::from(u32::MAX) - 128) / bytes_per_frame {
+    let max_wav_frames = (u64::from(u32::MAX) - 128) / bytes_per_frame;
+    if song_frames.saturating_add(configured_tail_frames) > max_wav_frames {
         return Err(ExportError::RangeTooLarge);
     }
 
@@ -525,6 +556,7 @@ fn render_to_wav(
         AudioEngine::from_project_with_audio(sample_rate, render_project, audio_schedule);
     // Track/stem/freeze renders are summation ingredients: never let the
     // mix-bus soft clipper reshape them before they are summed again.
+    engine.disable_clap_swap_budget();
     if preserve_headroom || track_flags.is_track_render {
         engine.disable_output_soft_clip();
     }
@@ -532,6 +564,10 @@ fn render_to_wav(
         engine.set_track_dry_muted(*track_id, true);
     }
 
+    // Longest serial plug-in tail across the rendered tracks/buses/returns,
+    // then the master chain on top (all capped at `max_auto_tail_frames`).
+    let mut tracks_tail_frames = 0_u64;
+    let mut master_tail_frames = 0_u64;
     let any_solo = render_project
         .tracks
         .iter()
@@ -549,6 +585,7 @@ fn render_to_wav(
                     || daw_core::Track::solo_audible(track, &render_project.tracks))
         })
     {
+        let mut track_chain_tail = 0_u64;
         let effects = track
             .clap_effects
             .iter()
@@ -578,6 +615,10 @@ fn render_to_wav(
                 state_opt,
             )
             .map_err(plugin_error)?;
+            let mut loaded = loaded;
+            // The tail is queried on this export thread right after activation.
+            track_chain_tail =
+                add_plugin_tail(track_chain_tail, loaded.tail_frames(), max_auto_tail_frames);
             channels
                 .clap_cmd_tx
                 .push(ClapTrackCommand::SetNode {
@@ -597,6 +638,7 @@ fn render_to_wav(
             }
             mounted_claps.push((track.id, cfg.sidechain_track_id, loaded));
         }
+        tracks_tail_frames = tracks_tail_frames.max(track_chain_tail);
     }
 
     // Master-bus inserts ride the dedicated master slot (never a track slot).
@@ -621,6 +663,12 @@ fn render_to_wav(
             state_opt,
         )
         .map_err(plugin_error)?;
+        let mut loaded = loaded;
+        master_tail_frames = add_plugin_tail(
+            master_tail_frames,
+            loaded.tail_frames(),
+            max_auto_tail_frames,
+        );
         channels
             .clap_cmd_tx
             .push(ClapTrackCommand::SetNode {
@@ -635,6 +683,18 @@ fn render_to_wav(
             source_track_id: cfg.sidechain_track_id,
         });
         mounted_claps.push((daw_core::MASTER_BUS_ID, cfg.sidechain_track_id, loaded));
+    }
+
+    let plugin_tail_frames = tracks_tail_frames
+        .saturating_add(master_tail_frames)
+        .min(max_auto_tail_frames);
+    let tail_frames = if config.auto_plugin_tail {
+        configured_tail_frames.max(plugin_tail_frames)
+    } else {
+        configured_tail_frames
+    };
+    if song_frames.saturating_add(tail_frames) > max_wav_frames {
+        return Err(ExportError::RangeTooLarge);
     }
 
     // Normalization renders once into memory, measures loudness/peak, then
@@ -1023,6 +1083,97 @@ mod tests {
     }
 
     #[test]
+    fn auto_plugin_tail_extends_export_with_delay_echoes() {
+        const SR: u32 = 8_000;
+        let mut project = Project::demo_4bar();
+        // One beat of music, then let the delay ring out.
+        project.transport.loop_region = daw_core::LoopRegion {
+            enabled: true,
+            start_tick: 0,
+            end_tick: u64::from(daw_core::PPQ),
+        };
+        let delay = || daw_core::ClapPluginConfig {
+            bundle_path: crate::clap_host::BUILTIN_BUNDLE_PATH.to_owned(),
+            plugin_id: "org.overdaw.delay".to_owned(),
+            plugin_name: "OverDAW Delay".to_owned(),
+            ..Default::default()
+        };
+        for track in &mut project.tracks {
+            track.clap_effects = vec![delay()];
+        }
+        let (mut probe, node) = LoadedClapPlugin::load_from_path(
+            Path::new(crate::clap_host::BUILTIN_BUNDLE_PATH),
+            "org.overdaw.delay",
+            "OverDAW Delay",
+            ClapPluginRole::Effect(0),
+            SR,
+            MAX_BLOCK_FRAMES,
+            None,
+        )
+        .unwrap();
+        let expected_tail = u64::from(probe.tail_frames());
+        probe.deactivate_node(node);
+        assert!(expected_tail > 0);
+
+        let render = |auto_plugin_tail: bool| {
+            let destination = temp_wav_path(if auto_plugin_tail {
+                "auto_tail_on"
+            } else {
+                "auto_tail_off"
+            });
+            let config = ExportConfig {
+                sample_rate: SR,
+                format: WavFormat::Float32,
+                range: ExportRange::LoopRegion,
+                tail_secs: 0.0,
+                auto_plugin_tail,
+                ..Default::default()
+            };
+            let summary = export_project_to_wav(&project, &destination, config).unwrap();
+            let samples: Vec<f32> = hound::WavReader::open(&destination)
+                .unwrap()
+                .samples::<f32>()
+                .map(Result::unwrap)
+                .collect();
+            std::fs::remove_file(destination).unwrap();
+            (summary, samples)
+        };
+        let (plain, _) = render(false);
+        let (auto, samples) = render(true);
+        assert!(plain.peak_amplitude > 0.001, "the beat rendered silence");
+        assert_eq!(
+            auto.frames_written,
+            plain.frames_written + expected_tail,
+            "auto tail adds exactly the reported plug-in tail"
+        );
+        // Echoes ring past the song end (skip the first 0.3 s of the tail,
+        // where instrument releases could still sound).
+        let song_end = plain.frames_written as usize * 2;
+        let echoes = &samples[song_end + 2 * (SR as usize * 3 / 10)..];
+        let echo_peak = echoes.iter().fold(0.0_f32, |peak, s| peak.max(s.abs()));
+        assert!(
+            echo_peak > 1e-3,
+            "delay echoes past the song end ({echo_peak})"
+        );
+    }
+
+    #[test]
+    fn infinite_or_huge_plugin_tails_are_capped_at_max_auto_tail() {
+        let max_frames = (MAX_AUTO_TAIL_SECS * 48_000.0).round() as u64;
+        for reported in [u32::MAX, CLAP_INFINITE_TAIL, CLAP_INFINITE_TAIL - 1] {
+            assert_eq!(plugin_tail_contribution(reported, max_frames), max_frames);
+        }
+        assert_eq!(plugin_tail_contribution(0, max_frames), 0);
+        assert_eq!(plugin_tail_contribution(4_800, max_frames), 4_800);
+        // A serial chain saturates at the cap instead of overflowing.
+        let chain = [u32::MAX, u32::MAX, 4_800]
+            .into_iter()
+            .fold(0, |total, tail| add_plugin_tail(total, tail, max_frames));
+        assert_eq!(chain, max_frames);
+        assert_eq!(add_plugin_tail(4_800, 4_800, max_frames), 9_600);
+    }
+
+    #[test]
     fn source_media_cannot_be_replaced_even_through_a_hard_link() {
         let source = temp_wav_path("protected_media");
         let alias = temp_wav_path("protected_alias");
@@ -1131,6 +1282,7 @@ mod tests {
             dither: true,
             normalize_target_lufs: None,
             normalize_peak_ceiling_db: None,
+            auto_plugin_tail: false,
         };
         // Only the track is selected: the unselected return (whose plug-in
         // cannot load) and the other soloed track stay out of the stem.
@@ -1255,6 +1407,7 @@ mod tests {
             dither: true,
             normalize_target_lufs: None,
             normalize_peak_ceiling_db: None,
+            auto_plugin_tail: false,
             range: ExportRange::FullSong,
         };
         export_project_to_wav(&project, &full, configuration).unwrap();
@@ -1423,6 +1576,7 @@ mod tests {
             dither: true,
             normalize_target_lufs: None,
             normalize_peak_ceiling_db: None,
+            auto_plugin_tail: false,
         };
         let pcm_summary =
             export_project_to_wav(&project, &pcm_path, pcm_cfg).expect("PCM16 export failed");
@@ -1453,6 +1607,7 @@ mod tests {
             dither: true,
             normalize_target_lufs: None,
             normalize_peak_ceiling_db: None,
+            auto_plugin_tail: false,
         };
         let f32_summary =
             export_project_to_wav(&project, &f32_path, f32_cfg).expect("Float32 export failed");
@@ -1516,6 +1671,7 @@ mod tests {
             dither: true,
             normalize_target_lufs: None,
             normalize_peak_ceiling_db: None,
+            auto_plugin_tail: false,
         };
         let summary = export_project_to_wav(&project, &export_path, cfg).unwrap();
         // 1,920 ticks (2 beats @ 120 BPM) = 1.0 s (48,000) + 0.1 s tail (4,800) = 52,800 frames.

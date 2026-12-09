@@ -54,9 +54,30 @@ function Find-Asset($plugin) {
     foreach ($release in $releases) {
         if ($release.draft) { continue }
         $asset = $release.assets | Where-Object { $_.name -match $plugin.asset } | Select-Object -First 1
-        if ($asset) { return @{ Release = $release.tag_name; Name = $asset.name; Url = $asset.browser_download_url } }
+        if ($asset) {
+            return @{ Release = $release.tag_name; Name = $asset.name; Url = $asset.browser_download_url; Digest = $asset.digest }
+        }
     }
     throw "no release asset matching '$($plugin.asset)' in $($plugin.repo)"
+}
+
+# Verifies a download against the SHA-256 digest GitHub publishes for the release
+# asset. A mismatch aborts the install; assets uploaded before GitHub started
+# publishing digests have none, which is reported instead of silently trusted.
+function Assert-Digest($asset, $path) {
+    if (-not $asset.Digest) {
+        Write-Warning "  no published checksum for $($asset.Name); installed without verification"
+        return
+    }
+    if ($asset.Digest -notmatch '^sha256:([0-9a-fA-F]{64})$') {
+        throw "unsupported digest '$($asset.Digest)' for $($asset.Name)"
+    }
+    $expected = $Matches[1].ToLowerInvariant()
+    $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash.ToLowerInvariant()
+    if ($actual -ne $expected) {
+        throw "checksum mismatch for $($asset.Name): expected $expected, got $actual"
+    }
+    Write-Host "  verified SHA-256"
 }
 
 function Install-FromZip($plugin, $target) {
@@ -67,6 +88,7 @@ function Install-FromZip($plugin, $target) {
         $zip = Join-Path $work $asset.Name
         Write-Host "  downloading $($asset.Name) ($($asset.Release))"
         Invoke-WebRequest -Headers $downloadHeaders -Uri $asset.Url -OutFile $zip
+        Assert-Digest $asset $zip
         $extracted = Join-Path $work 'x'
         Expand-Archive -Path $zip -DestinationPath $extracted
         if ($plugin.folder) { $target = Join-Path $target $plugin.folder }
@@ -93,6 +115,7 @@ function Install-WithInstaller($plugin) {
         $exe = Join-Path $work $asset.Name
         Write-Host "  downloading $($asset.Name) ($($asset.Release))"
         Invoke-WebRequest -Headers $downloadHeaders -Uri $asset.Url -OutFile $exe
+        Assert-Digest $asset $exe
         Write-Host "  running the installer; follow its prompts (choose the CLAP format)" -ForegroundColor Yellow
         Start-Process -FilePath $exe -Wait
     } finally {

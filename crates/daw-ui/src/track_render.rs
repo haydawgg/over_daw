@@ -210,7 +210,11 @@ impl DawApp {
                     start_tick: 0,
                     length_ticks: length,
                     duration_secs: Some(duration),
-                    follow_tempo: false,
+                    // The render stands in for tick-based MIDI/plug-in content,
+                    // so it must stay on the grid when the tempo changes later
+                    // (stretched like any tempo-following clip) instead of
+                    // keeping its seconds and drifting against the other tracks.
+                    follow_tempo: true,
                     offset_secs: 0.0,
                     gain: 1.0,
                     fade_in_ticks: 0,
@@ -339,6 +343,7 @@ mod tests {
             match mode {
                 TrackRenderMode::Freeze => {
                     let frozen = track.frozen.as_ref().unwrap();
+                    let (frozen_follows, frozen_ticks) = (frozen.follow_tempo, frozen.length_ticks);
                     assert!(
                         app.audio_cache
                             .get_cached(frozen.file_path.as_ref())
@@ -363,6 +368,27 @@ mod tests {
                             .clip_mut(source.id, source.clips[0].id)
                             .is_none()
                     );
+                    // A later tempo change keeps the frozen render on the grid.
+                    assert!(frozen_follows);
+                    let frozen_clip = app
+                        .project
+                        .track(source.id)
+                        .unwrap()
+                        .frozen
+                        .clone()
+                        .unwrap();
+                    // At its own tempo the render plays as-is (no stretch job).
+                    assert!(
+                        app.audio_cache
+                            .pending_tempo_renders(&frozen_clip, &app.project.tempo_map())
+                            .is_empty()
+                    );
+                    let before = app.project.tempo_map();
+                    let mut retimed = app.project.clone();
+                    retimed.transport.bpm /= 2.0;
+                    retimed.retime_audio_for_tempo(&before);
+                    let frozen_after = retimed.track(source.id).unwrap().frozen.as_ref().unwrap();
+                    assert_eq!(frozen_after.length_ticks, frozen_ticks);
                 }
                 TrackRenderMode::Bounce => {
                     assert!(track.muted);

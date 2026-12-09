@@ -1517,6 +1517,21 @@ impl DawApp {
                                 );
                                 settings_changed |= slider_resp.changed() || field_resp.changed();
                             });
+                            ui.horizontal(|ui| {
+                                crate::theme::caption_fixed(ui, "Plugin tail");
+                                settings_changed |= ui
+                                    .add(
+                                        crate::theme::Switch::new(
+                                            &mut export.config.auto_plugin_tail,
+                                        )
+                                        .text("Extend for CLAP tails"),
+                                    )
+                                    .on_hover_text(
+                                        "Extend the export to at least the longest tail reported \
+                                         by active CLAP plug-ins (capped at 30 s)",
+                                    )
+                                    .changed();
+                            });
                             let (start_tick, end_tick) = export.config.range.bounds(&self.project);
                             let transport = &self.project.transport;
                             let rate = export.config.sample_rate;
