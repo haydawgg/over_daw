@@ -716,7 +716,12 @@ impl AudioClipEditor {
                         )
                     };
                     let lo_tick = clip.start_tick.saturating_add(1);
-                    let hi_tick = clip.end_tick().saturating_sub(1);
+                    let window_end_tick = if clip.looped {
+                        clip.start_tick.saturating_add(clip.loop_cycle_ticks())
+                    } else {
+                        clip.end_tick()
+                    };
+                    let hi_tick = window_end_tick.saturating_sub(1);
                     if hi_tick >= lo_tick
                         && let Some(ac) = project.audio_clip_mut(track_id, clip_id)
                     {
@@ -768,7 +773,12 @@ impl AudioClipEditor {
                 )
             };
             let lo_tick = clip.start_tick.saturating_add(1);
-            let hi_tick = clip.end_tick().saturating_sub(1);
+            let window_end_tick = if clip.looped {
+                clip.start_tick.saturating_add(clip.loop_cycle_ticks())
+            } else {
+                clip.end_tick()
+            };
+            let hi_tick = window_end_tick.saturating_sub(1);
             let clip_end_secs = clip.offset_secs + clip.source_duration_secs(&project.tempo_map());
             if hi_tick >= lo_tick
                 && let Some(ac) = project.audio_clip_mut(track_id, clip_id)
@@ -792,7 +802,7 @@ impl AudioClipEditor {
                         .iter()
                         .filter(|m| m.clip_tick > tick)
                         .min_by_key(|m| m.clip_tick)
-                        .map_or((clip.end_tick(), clip_end_secs), |m| {
+                        .map_or((window_end_tick, clip_end_secs), |m| {
                             (m.clip_tick, m.source_secs)
                         });
                     let source_secs = if next_tick > prev_tick {
