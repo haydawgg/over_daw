@@ -146,10 +146,19 @@ struct TrackChannel {
     current_gain_r: f32,
     block_peak_l: f32,
     block_peak_r: f32,
+    /// This chunk's peak, reset at the start of every `render_chunk` and
+    /// latched into `last_chunk_peak` at its end. Kept separate from the
+    /// per-callback block peaks so a callback spanning several sub-chunks
+    /// still reports per-chunk envelope peaks correctly.
+    chunk_peak_l: f32,
+    chunk_peak_r: f32,
     /// Previous chunk's peak, read by modulation at chunk start (block
     /// peaks are reset before rendering, so they always read 0 there).
     /// Deliberately NOT cleared by `reset_block_peaks`.
     last_chunk_peak: f32,
+    /// Offline stem renders only: render normally (sends, groups, meter)
+    /// but never sum the dry output into the master bus.
+    dry_muted: bool,
     /// Return buses take their input from sends instead of the synth, clips and instrument.
     is_return: bool,
     /// Group buses sum member tracks' outputs instead of the synth/clips.
@@ -192,7 +201,9 @@ impl TrackChannel {
             filter: StereoSvfFilter::new(sample_rate),
             dry_compensation: CompensationDelay::new(MAX_PLUGIN_LATENCY),
             track_compensation: CompensationDelay::new(MAX_CHAIN_LATENCY),
-            return_alignment: CompensationDelay::new(MAX_CHAIN_LATENCY),
+            // Group + return alignment can each approach MAX_CHAIN_LATENCY,
+            // so the buffer must hold their sum.
+            return_alignment: CompensationDelay::new(2 * MAX_CHAIN_LATENCY),
             send_pre_delay: CompensationDelay::new(MAX_CHAIN_LATENCY),
             send_post_delay: CompensationDelay::new(MAX_CHAIN_LATENCY),
             send_post_l: vec![0.0; MAX_BLOCK_FRAMES],
@@ -217,7 +228,10 @@ impl TrackChannel {
             current_gain_r: 0.0,
             block_peak_l: 0.0,
             block_peak_r: 0.0,
+            chunk_peak_l: 0.0,
+            chunk_peak_r: 0.0,
             last_chunk_peak: 0.0,
+            dry_muted: false,
             is_return: false,
             is_group: false,
             output_bus: 0,
@@ -257,7 +271,10 @@ impl TrackChannel {
         self.current_gain_r = gr;
         self.block_peak_l = 0.0;
         self.block_peak_r = 0.0;
+        self.chunk_peak_l = 0.0;
+        self.chunk_peak_r = 0.0;
         self.last_chunk_peak = 0.0;
+        self.dry_muted = false;
         // A reused slot must not inherit the previous track's modulators,
         // note-FX holds, or utility state.
         self.modulators = [None; MAX_MODULATORS];
@@ -418,7 +435,10 @@ impl TrackMixer {
     /// Whether some plug-in chain is longer than the mixer can compensate for.
     fn latency_capped(&self) -> bool {
         let (tracks, groups, returns) = self.uncapped_latencies();
-        tracks > MAX_CHAIN_LATENCY || groups > MAX_CHAIN_LATENCY || returns > MAX_CHAIN_LATENCY
+        tracks > MAX_CHAIN_LATENCY
+            || groups > MAX_CHAIN_LATENCY
+            || returns > MAX_CHAIN_LATENCY
+            || groups + returns > 2 * MAX_CHAIN_LATENCY
     }
 
     fn uncapped_latencies(&self) -> (usize, usize, usize) {
@@ -1285,6 +1305,10 @@ impl NoteSink for TrackMixer {
             return;
         }
         self.metronome.render(frames, audio_ctx, self.signature);
+        for slot in &mut self.channels {
+            slot.chunk_peak_l = 0.0;
+            slot.chunk_peak_r = 0.0;
+        }
         self.advance_modulation(frames, audio_ctx);
 
         let any_solo = self.any_solo();
@@ -1763,6 +1787,8 @@ impl NoteSink for TrackMixer {
                     for i in 0..frames {
                         slot.block_peak_l = slot.block_peak_l.max(self.scratch_l[i].abs());
                         slot.block_peak_r = slot.block_peak_r.max(self.scratch_r[i].abs());
+                        slot.chunk_peak_l = slot.chunk_peak_l.max(self.scratch_l[i].abs());
+                        slot.chunk_peak_r = slot.chunk_peak_r.max(self.scratch_r[i].abs());
                     }
                     slot.return_alignment.reset();
                     continue;
@@ -1785,12 +1811,17 @@ impl NoteSink for TrackMixer {
                 }
                 {
                     let slot = &mut self.channels[slot_index];
+                    let dry_muted = slot.dry_muted;
                     for i in 0..frames {
                         let (l, r) = (self.scratch_l[i], self.scratch_r[i]);
                         slot.block_peak_l = slot.block_peak_l.max(l.abs());
                         slot.block_peak_r = slot.block_peak_r.max(r.abs());
-                        left[i] += l;
-                        right[i] += r;
+                        slot.chunk_peak_l = slot.chunk_peak_l.max(l.abs());
+                        slot.chunk_peak_r = slot.chunk_peak_r.max(r.abs());
+                        if !dry_muted {
+                            left[i] += l;
+                            right[i] += r;
+                        }
                     }
                 }
             }
@@ -1798,7 +1829,7 @@ impl NoteSink for TrackMixer {
         // Latch this chunk's peaks for next chunk's modulation (env
         // followers read them at chunk start, after the block reset).
         for slot in &mut self.channels {
-            slot.last_chunk_peak = slot.block_peak_l.max(slot.block_peak_r);
+            slot.last_chunk_peak = slot.chunk_peak_l.max(slot.chunk_peak_r);
         }
         if !monitored && let Some(feed) = &mut self.monitor {
             feed.discard();
@@ -2049,6 +2080,17 @@ impl AudioEngine {
     /// Preserve pre-master headroom for floating-point track renders.
     pub(crate) fn disable_output_soft_clip(&mut self) {
         self.output_soft_clip = false;
+    }
+
+    /// Offline stem renders only: the track still renders normally (fader,
+    /// pan, automation, sends, group routing) but its dry output is not
+    /// summed into the master bus.
+    pub(crate) fn set_track_dry_muted(&mut self, track_id: u64, dry_muted: bool) {
+        for slot in &mut self.mixer.channels {
+            if slot.in_use && slot.track_id == track_id {
+                slot.dry_muted = dry_muted;
+            }
+        }
     }
 
     /// Renders interleaved audio into an arbitrary sample type `T` using `convert`.
@@ -4046,6 +4088,46 @@ mod tests {
             slot.mod_runtime[0].env
         );
         assert!(slot.last_chunk_peak > 0.0);
+    }
+
+    #[test]
+    fn env_follower_with_deleted_source_rests_at_silence() {
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        project.tracks[0].clips[0].notes.clear();
+        project
+            .add_note(track, project.tracks[0].clips[0].id, 60, 127, 0, 7_680)
+            .unwrap();
+        // Source id that no longer exists (its track was deleted): the
+        // follower must read silence, not switch to self-following.
+        project.track_mut(track).unwrap().modulators = vec![daw_core::TrackModulator {
+            source: daw_core::ModSource::EnvFollower {
+                source_track_id: Some(999_999),
+                attack_ms: 1.0,
+                release_ms: 10.0,
+            },
+            targets: vec![daw_core::ModTarget {
+                slot: 0,
+                param_id: 0,
+                depth: 1.0,
+            }],
+        }];
+        let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+        channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+        let mut buf = [0.0_f32; 512 * 2];
+        for _ in 0..12 {
+            engine.render_interleaved_f32(&mut buf, 2);
+        }
+        let slot = engine
+            .mixer
+            .channels
+            .iter()
+            .find(|slot| slot.in_use && slot.track_id == track)
+            .unwrap();
+        assert_eq!(
+            slot.mod_runtime[0].env, 0.0,
+            "deleted-source follower stays silent despite the track sounding"
+        );
     }
 
     #[test]

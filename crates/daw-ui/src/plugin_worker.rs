@@ -275,7 +275,54 @@ pub fn run_requested() -> Option<io::Result<()>> {
                         .iter()
                         .any(|(_, path)| path.try_exists().unwrap_or(false)))
                 .then_some(ExportError::DestinationExists);
-                for (track_id, stem_path) in &stems {
+                // Preflight EVERY destination (protected media/project/
+                // bundles) before rendering stem 1, so a late protected
+                // destination cannot leave earlier stems committed.
+                if failure.is_none() {
+                    for (_, path) in &stems {
+                        if let Err(err) = daw_engine::export::validate_export_destination(
+                            &job.project,
+                            path,
+                            job.origin.as_deref(),
+                        ) {
+                            failure = Some(err);
+                            break;
+                        }
+                    }
+                }
+                // Staged renders: stems land in temp files beside their
+                // destinations and are committed together only after every
+                // stem succeeds. A failure/cancel leaves zero destinations.
+                let staged_paths: Vec<PathBuf> = stems
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (_, path))| {
+                        let mut staged = path.clone();
+                        let file_name = path
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "stem".to_owned());
+                        staged.set_file_name(format!(
+                            ".{file_name}.stemstage-{}-{index}.tmp.wav",
+                            std::process::id()
+                        ));
+                        staged
+                    })
+                    .collect();
+                let cleanup_staged = |paths: &[PathBuf]| {
+                    for staged in paths {
+                        let _ = fs::remove_file(staged);
+                    }
+                };
+                // Per-stem normalization would destroy stem-sum balance, so
+                // stems render unnormalized (the dialog says so).
+                let stem_config = ExportConfig {
+                    normalize_target_lufs: None,
+                    normalize_peak_ceiling_db: None,
+                    ..job.config
+                };
+                for ((track_id, stem_path), staged_path) in stems.iter().zip(&staged_paths) {
+                    let _ = stem_path;
                     if failure.is_some() {
                         break;
                     }
@@ -306,7 +353,9 @@ pub fn run_requested() -> Option<io::Result<()>> {
                         })
                     };
                     let stem_options = ExportOptions {
-                        overwrite: job.overwrite,
+                        // Staged temp file: always writable; the real
+                        // destination's overwrite consent was preflighted.
+                        overwrite: true,
                         allow_missing_media: job.allow_missing_media,
                         project_path: job.origin.as_deref(),
                         progress_done: Some(&stem_done),
@@ -315,8 +364,8 @@ pub fn run_requested() -> Option<io::Result<()>> {
                     };
                     let result = daw_engine::export_tracks_to_wav(
                         &job.project,
-                        stem_path,
-                        job.config,
+                        staged_path,
+                        stem_config,
                         stem_options,
                         &[*track_id],
                     );
@@ -339,6 +388,27 @@ pub fn run_requested() -> Option<io::Result<()>> {
                             break;
                         }
                     }
+                }
+                // Commit staged stems together, or clean them all up.
+                if failure.is_none() {
+                    for (staged, (_, destination)) in staged_paths.iter().zip(&stems) {
+                        if destination.try_exists().unwrap_or(false)
+                            && fs::remove_file(destination).is_err()
+                        {
+                            failure = Some(ExportError::Io(std::io::Error::new(
+                                std::io::ErrorKind::PermissionDenied,
+                                format!("could not replace {}", destination.display()),
+                            )));
+                            break;
+                        }
+                        if let Err(err) = fs::rename(staged, destination) {
+                            failure = Some(ExportError::Io(err));
+                            break;
+                        }
+                    }
+                }
+                if failure.is_some() {
+                    cleanup_staged(&staged_paths);
                 }
                 match failure {
                     Some(err) => Err(err),

@@ -1432,6 +1432,11 @@ impl DawApp {
                                 }
                                 changed
                             });
+                            if export.mode == ExportMode::Stems {
+                                ui.weak(
+                                    "Stem exports are not normalized per stem, so the stem sum keeps the mix balance",
+                                );
+                            }
                             row(ui, "Range", &mut |ui| {
                                 crate::theme::segmented(
                                     ui,

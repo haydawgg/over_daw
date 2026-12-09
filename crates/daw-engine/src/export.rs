@@ -281,7 +281,18 @@ pub fn export_project_to_wav_with_options(
     config: ExportConfig,
     options: ExportOptions<'_>,
 ) -> Result<ExportSummary, ExportError> {
-    render_to_wav(project, project, path, config, options, false)
+    render_to_wav(
+        project,
+        project,
+        path,
+        config,
+        options,
+        false,
+        TrackRenderFlags {
+            dry_muted_ids: &[],
+            is_track_render: false,
+        },
+    )
 }
 
 /// Renders selected instrument and audio tracks together to a stereo WAV.
@@ -303,53 +314,67 @@ pub fn export_tracks_to_wav(
     track_ids: &[u64],
 ) -> Result<ExportSummary, ExportError> {
     let mut render_project = project.clone();
-    // Selecting a group bus stems the whole submix: retain its member
-    // tracks (output bus intact) alongside the group itself.
-    let mut selected: Vec<u64> = track_ids.to_vec();
-    for group in project
-        .tracks
-        .iter()
-        .filter(|track| track.is_group() && track_ids.contains(&track.id))
-    {
-        for member in project
-            .tracks
-            .iter()
-            .filter(|track| track.output_bus == Some(group.id))
-        {
-            if !member.is_return() && !selected.contains(&member.id) {
-                selected.push(member.id);
-            }
-        }
-    }
-    // Selecting a return track stems its wet signal: retain the return
-    // plus every non-return track feeding it, keep their sends to the
-    // selected returns, and mute their dry output to Master.
+    // Selecting a return track stems its wet signal. Retention is a
+    // fixpoint: the selected tracks and returns, every track sending to a
+    // retained return, every member of a retained group, and the group of
+    // every retained member — so group feeders keep their members (and
+    // their wet audio) instead of rendering silence.
     let selected_returns: Vec<u64> = project
         .tracks
         .iter()
         .filter(|track| track.is_return() && track_ids.contains(&track.id))
         .map(|track| track.id)
         .collect();
-    let feeder_ids: Vec<u64> = if selected_returns.is_empty() {
-        Vec::new()
-    } else {
-        project
-            .tracks
-            .iter()
-            .filter(|track| {
-                !track.is_return()
-                    && track
-                        .sends
-                        .iter()
-                        .any(|send| selected_returns.contains(&send.return_id) && send.level > 0.0)
-            })
-            .map(|track| track.id)
-            .collect()
-    };
+    let mut retained: Vec<u64> = track_ids.to_vec();
+    loop {
+        let mut grew = false;
+        for track in &project.tracks {
+            if retained.contains(&track.id) {
+                continue;
+            }
+            let sends_to_retained_return = !selected_returns.is_empty()
+                && track
+                    .sends
+                    .iter()
+                    .any(|send| selected_returns.contains(&send.return_id) && send.level > 0.0);
+            let member_of_retained_group =
+                track.output_bus.is_some_and(|bus| retained.contains(&bus));
+            let group_of_retained_member = track.is_group()
+                && project
+                    .tracks
+                    .iter()
+                    .any(|m| m.output_bus == Some(track.id) && retained.contains(&m.id));
+            if sends_to_retained_return || member_of_retained_group || group_of_retained_member {
+                retained.push(track.id);
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    // Feeders (tracks sending to a selected return) keep their real fader,
+    // pan, automation, pre/post-fader sends and group routing; only their
+    // dry master sum is suppressed, via `dry_muted` on the offline engine.
+    let feeder_ids: Vec<u64> = project
+        .tracks
+        .iter()
+        .filter(|track| {
+            !track.is_return()
+                && track
+                    .sends
+                    .iter()
+                    .any(|send| selected_returns.contains(&send.return_id) && send.level > 0.0)
+        })
+        .map(|track| track.id)
+        .collect();
+    let dry_muted_ids: Vec<u64> = feeder_ids
+        .iter()
+        .filter(|id| !track_ids.contains(id))
+        .copied()
+        .collect();
     render_project.tracks.retain(|track| {
-        (selected.contains(&track.id)
-            && (!track.is_return() || selected_returns.contains(&track.id)))
-            || feeder_ids.contains(&track.id)
+        retained.contains(&track.id) && (!track.is_return() || selected_returns.contains(&track.id))
     });
     if render_project.tracks.is_empty() {
         return Err(ExportError::EmptyRange);
@@ -359,27 +384,12 @@ pub fn export_tracks_to_wav(
     for track in &mut render_project.tracks {
         track.solo = false;
         if !track.is_return() && feeder_ids.contains(&track.id) {
-            // Feeder: dry muted, sends retargeted pre-fader with the fader
-            // baked into the send level so the stem is wet-only. (Frozen
-            // feeders ignore the fader, so they are muted instead; their
-            // pre-fader tap still feeds the return.)
-            let baked_volume = if track.volume.is_finite() {
-                track.volume.max(0.0)
-            } else {
-                0.0
-            };
+            // Feeder: keep only sends to the selected returns, untouched
+            // (level, pre/post-fader). Dry output is suppressed by the
+            // engine's `dry_muted`, not by rewriting the track.
             track
                 .sends
                 .retain(|send| selected_returns.contains(&send.return_id));
-            for send in &mut track.sends {
-                send.level *= baked_volume;
-                send.pre_fader = true;
-            }
-            track.volume = 0.0;
-            track.volume_automation.enabled = false;
-            track.volume_automation.points.clear();
-            track.muted = track.is_frozen();
-            track.output_bus = None;
             continue;
         }
         track.muted = false;
@@ -397,6 +407,9 @@ pub fn export_tracks_to_wav(
     render_project.master_delay.enabled = false;
     render_project.master_reverb.enabled = false;
     render_project.master_effects.clear();
+    // A stem is the track as mixed, never folded to mono by a mix-only
+    // compatibility check.
+    render_project.master_mono = false;
 
     render_to_wav(
         &render_project,
@@ -405,7 +418,17 @@ pub fn export_tracks_to_wav(
         config,
         options,
         config.format == WavFormat::Float32,
+        TrackRenderFlags {
+            dry_muted_ids: &dry_muted_ids,
+            is_track_render: true,
+        },
     )
+}
+
+/// Per-render flags for [`render_to_wav`] track/stem renders.
+struct TrackRenderFlags<'a> {
+    dry_muted_ids: &'a [u64],
+    is_track_render: bool,
 }
 
 fn render_to_wav(
@@ -415,6 +438,7 @@ fn render_to_wav(
     config: ExportConfig,
     options: ExportOptions<'_>,
     preserve_headroom: bool,
+    track_flags: TrackRenderFlags<'_>,
 ) -> Result<ExportSummary, ExportError> {
     validate_destination(source_project, path, options.project_path)?;
     if path.try_exists()? && !options.overwrite {
@@ -469,8 +493,13 @@ fn render_to_wav(
     let mut mounted_claps = Vec::new();
     let (mut engine, mut channels) =
         AudioEngine::from_project_with_audio(sample_rate, render_project, audio_schedule);
-    if preserve_headroom {
+    // Track/stem/freeze renders are summation ingredients: never let the
+    // mix-bus soft clipper reshape them before they are summed again.
+    if preserve_headroom || track_flags.is_track_render {
         engine.disable_output_soft_clip();
+    }
+    for track_id in track_flags.dry_muted_ids {
+        engine.set_track_dry_muted(*track_id, true);
     }
 
     let any_solo = render_project
@@ -536,7 +565,7 @@ fn render_to_wav(
                     source_track_id: cfg.sidechain_track_id,
                 });
             }
-            mounted_claps.push((track.id, loaded));
+            mounted_claps.push((track.id, cfg.sidechain_track_id, loaded));
         }
     }
 
@@ -570,7 +599,12 @@ fn render_to_wav(
                 node: Some(node),
             })
             .map_err(|_| plugin_error(ClapHostError::TrackCapacityReached))?;
-        mounted_claps.push((daw_core::MASTER_BUS_ID, loaded));
+        let _ = channels.clap_cmd_tx.push(ClapTrackCommand::SetSidechain {
+            track_id: daw_core::MASTER_BUS_ID,
+            role,
+            source_track_id: cfg.sidechain_track_id,
+        });
+        mounted_claps.push((daw_core::MASTER_BUS_ID, cfg.sidechain_track_id, loaded));
     }
 
     // Normalization renders once into memory, measures loudness/peak, then
@@ -706,17 +740,19 @@ fn render_to_wav(
 fn poll_offline_plugins(
     engine: &mut AudioEngine,
     channels: &mut EngineChannels,
-    plugins: &mut [(u64, LoadedClapPlugin)],
+    plugins: &mut [(u64, Option<u64>, LoadedClapPlugin)],
     sample_rate: u32,
 ) -> Result<(), ExportError> {
-    for (track_id, plugin) in plugins {
+    for (track_id, sidechain_track_id, plugin) in plugins {
         plugin.poll_main_thread();
         if !plugin.take_restart_requested() {
             continue;
         }
+        let error_plugin_id = plugin.plugin_id.clone();
+        let error_track_id = *track_id;
         let error = |source| ExportError::Clap {
-            track_id: *track_id,
-            plugin_id: plugin.plugin_id.clone(),
+            track_id: error_track_id,
+            plugin_id: error_plugin_id.clone(),
             source,
         };
         let role = plugin.role;
@@ -760,9 +796,32 @@ fn poll_offline_plugins(
                 plugin_id,
                 source: ClapHostError::TrackCapacityReached,
             })?;
+        // A reactivated node forgets its sidechain route: re-send it now
+        // or ducking silently vanishes for the rest of the render.
+        if role.is_effect() {
+            channels
+                .clap_cmd_tx
+                .push(ClapTrackCommand::SetSidechain {
+                    track_id: *track_id,
+                    role,
+                    source_track_id: *sidechain_track_id,
+                })
+                .map_err(|_| error(ClapHostError::TrackCapacityReached))?;
+        }
         engine.render_interleaved_f32(&mut [], 2);
     }
     Ok(())
+}
+
+/// Rejects a destination that would overwrite the project file, referenced
+/// media, or a plug-in bundle. Stem exports preflight every destination
+/// with this before rendering any stem.
+pub fn validate_export_destination(
+    project: &Project,
+    path: &Path,
+    project_path: Option<&Path>,
+) -> Result<(), ExportError> {
+    validate_destination(project, path, project_path)
 }
 
 fn validate_destination(
@@ -1752,6 +1811,114 @@ mod tests {
         for path in [source_path, wet_path, dry_path] {
             let _ = std::fs::remove_file(&path);
         }
+    }
+
+    #[test]
+    fn return_stem_covers_zero_fader_pre_fader_and_group_feeders() {
+        let source_path = temp_wav_path("return_feed_media2");
+        crate::audio_input::write_recording_wav(&source_path, 8_000, &[0.2; 8_000]).unwrap();
+        let config = ExportConfig {
+            sample_rate: 8_000,
+            format: WavFormat::Float32,
+            range: ExportRange::FullSong,
+            tail_secs: 0.0,
+            ..ExportConfig::default()
+        };
+        let options = || ExportOptions {
+            project_path: None,
+            overwrite: true,
+            allow_missing_media: true,
+            progress_done: None,
+            progress_total: None,
+            progress_rendered: None,
+        };
+        let base_project = |configure: &dyn Fn(&mut Project, u64, u64)| {
+            let mut project = Project::demo_4bar();
+            let track = project.tracks[0].id;
+            project.tracks[0].clips.clear();
+            project.tracks[0].volume = 1.0;
+            project
+                .add_audio_clip(track, "Take", source_path.to_string_lossy(), 0, 960)
+                .unwrap();
+            let ret = project.add_return_track("Return").unwrap();
+            configure(&mut project, track, ret);
+            (project, ret)
+        };
+
+        // (a) Zero-fader track with a pre-fader send: still audible wet.
+        let (project, ret) = base_project(&|project, track, ret| {
+            project.track_mut(track).unwrap().volume = 0.0;
+            assert!(project.set_send_level(track, ret, 1.0));
+            assert!(project.set_send_pre_fader(track, ret, true));
+        });
+        let wet_path = temp_wav_path("return_stem_prefader");
+        let wet = export_tracks_to_wav(&project, &wet_path, config, options(), &[ret]).unwrap();
+        assert!(
+            wet.peak_amplitude > 0.005,
+            "zero-fader pre-fader feeder must be audible, peak {}",
+            wet.peak_amplitude
+        );
+        let _ = std::fs::remove_file(&wet_path);
+
+        // (d)+(e) Frozen-group-style feeder: the return is fed by a group
+        // bus whose member carries the audio. The member must be retained
+        // with the group so the wet stem renders its audio.
+        let (project, ret) = base_project(&|project, track, ret| {
+            let group = project.add_group_track("Bus").unwrap();
+            assert!(project.set_output_bus(track, Some(group)));
+            assert!(project.set_send_level(group, ret, 0.8));
+        });
+        let wet_path = temp_wav_path("return_stem_group");
+        let wet = export_tracks_to_wav(&project, &wet_path, config, options(), &[ret]).unwrap();
+        assert!(
+            wet.peak_amplitude > 0.005,
+            "group-feeder return stem must retain members and render wet, peak {}",
+            wet.peak_amplitude
+        );
+        let _ = std::fs::remove_file(&wet_path);
+        let _ = std::fs::remove_file(&source_path);
+    }
+
+    #[test]
+    fn master_mono_does_not_fold_track_stems() {
+        let source_path = temp_wav_path("mono_stem_media");
+        crate::audio_input::write_recording_wav(&source_path, 8_000, &[0.2; 8_000]).unwrap();
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        project.tracks[0].clips.clear();
+        project.master_mono = true;
+        project
+            .add_audio_clip(track, "Take", source_path.to_string_lossy(), 0, 960)
+            .unwrap();
+        let out_path = temp_wav_path("mono_stem");
+        let config = ExportConfig {
+            sample_rate: 8_000,
+            format: WavFormat::Float32,
+            range: ExportRange::FullSong,
+            tail_secs: 0.0,
+            ..ExportConfig::default()
+        };
+        let options = ExportOptions {
+            project_path: None,
+            overwrite: true,
+            allow_missing_media: true,
+            progress_done: None,
+            progress_total: None,
+            progress_rendered: None,
+        };
+        export_tracks_to_wav(&project, &out_path, config, options, &[track]).unwrap();
+        let audio = crate::decode_audio_file(&out_path).unwrap();
+        let (mut l_peak, mut r_peak) = (0.0_f32, 0.0_f32);
+        for (l, r) in audio.left.iter().zip(&audio.right) {
+            l_peak = l_peak.max(l.abs());
+            r_peak = r_peak.max(r.abs());
+        }
+        assert!(
+            l_peak > 0.005 && r_peak > 0.005,
+            "stem stays stereo under master mono (L {l_peak} R {r_peak})"
+        );
+        let _ = std::fs::remove_file(&out_path);
+        let _ = std::fs::remove_file(&source_path);
     }
 
     #[test]

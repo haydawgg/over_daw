@@ -2375,7 +2375,14 @@ impl eframe::App for DawApp {
                     );
                     timeline_dirty = t_out.sequence_dirty;
                     audio_clips_dirty = t_out.audio_clips_dirty || t_out.tempo_changed;
-                    if t_out.tempo_changed {
+                    if t_out.full_engine_sync {
+                        // Section edit: tempo points, frozen clips, routing
+                        // and CLAP mounts all shifted — resync everything
+                        // together instead of sequence/audio alone.
+                        self.sync_project_to_engine(false, Some(ui_time));
+                        timeline_dirty = false;
+                        audio_clips_dirty = false;
+                    } else if t_out.tempo_changed {
                         self.sync_tempo_to_engine();
                     }
                     open_audio_modal = t_out.open_audio_import_modal;
