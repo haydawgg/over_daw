@@ -1237,6 +1237,28 @@ fn slot_plugin_ids(track: &daw_core::Track) -> Vec<Option<String>> {
         .collect()
 }
 
+/// Which built-in face (if any) a plug-in id gets in the device chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BuiltinKind {
+    Eq,
+    Compressor,
+    Limiter,
+    Drums,
+    Sampler,
+    Other,
+}
+
+pub(crate) fn builtin_kind(plugin_id: &str) -> BuiltinKind {
+    match plugin_id {
+        daw_plugins::EQ_ID => BuiltinKind::Eq,
+        daw_plugins::COMPRESSOR_ID => BuiltinKind::Compressor,
+        daw_plugins::LIMITER_ID => BuiltinKind::Limiter,
+        daw_plugins::DRUMS_ID => BuiltinKind::Drums,
+        daw_plugins::SAMPLER_ID => BuiltinKind::Sampler,
+        _ => BuiltinKind::Other,
+    }
+}
+
 /// Display name of a CLAP plug-in (its name, else its id).
 pub(crate) fn plugin_label(cfg: &daw_core::ClapPluginConfig) -> &str {
     if cfg.plugin_name.is_empty() {

@@ -17,6 +17,7 @@ mod clip_edit;
 mod clip_process;
 mod clipboard;
 mod command_palette;
+mod device_chain;
 mod engine_commands;
 mod keyboard_input;
 mod media;
@@ -88,6 +89,7 @@ enum RecentChoice {
 enum BottomTab {
     #[default]
     PianoRoll,
+    Devices,
     Mixer,
 }
 
@@ -256,6 +258,7 @@ struct DawApp {
     /// Rolling buffer of recently played (but not recorded) MIDI for
     /// retrospective capture.
     retro: recording::RetrospectiveMidiBuffer,
+    device_chain: device_chain::DeviceChainState,
     metronome_enabled: bool,
     metronome_gain: f32,
     /// `ui_time` of the latest frame, for status messages raised outside `ui`.
@@ -375,6 +378,7 @@ impl DawApp {
             clap: clap_ui::ClapHosting::default(),
             recording: recording::RecordingState::new(&settings),
             retro: recording::RetrospectiveMidiBuffer::default(),
+            device_chain: device_chain::DeviceChainState::default(),
             metronome_enabled: settings.metronome_enabled,
             metronome_gain: settings.metronome_gain,
             last_ui_time: 0.0,
@@ -2005,7 +2009,8 @@ impl eframe::App for DawApp {
                         theme::divider_v(ui, 16.0);
                         ui.add_space(2.0);
                         let options = [
-                            (BottomTab::PianoRoll, "Arrange"),
+                            (BottomTab::PianoRoll, "Clip"),
+                            (BottomTab::Devices, "Devices"),
                             (BottomTab::Mixer, "Mixer"),
                         ];
                         let mut tab = self.bottom_tab;
@@ -2014,7 +2019,11 @@ impl eframe::App for DawApp {
                             "workspace_view",
                             &mut tab,
                             &options,
-                            &["Arrangement and editors", "Mixing console"],
+                            &[
+                                "Arrangement and clip editors",
+                                "Device chain (Shift+Tab)",
+                                "Mixing console",
+                            ],
                             theme::Size::Medium,
                         ) {
                             self.bottom_tab = tab;
@@ -2585,6 +2594,15 @@ impl eframe::App for DawApp {
                         }
                     }
                 }
+                BottomTab::Devices => {
+                    self.draw_device_chain(ui, ui_time);
+                    if timeline_dirty {
+                        self.sync_sequence_to_engine();
+                    }
+                    if audio_clips_dirty {
+                        self.sync_audio_clips_to_engine();
+                    }
+                }
                 BottomTab::Mixer => {
                     if timeline_dirty {
                         self.sync_sequence_to_engine();
@@ -2592,12 +2610,30 @@ impl eframe::App for DawApp {
                     if audio_clips_dirty {
                         self.sync_audio_clips_to_engine();
                     }
+                    // Built-in dynamics meters for the strips' GR bars.
+                    let mut gr_levels: Vec<(u64, f32)> = Vec::new();
+                    for ((tid, slot), rec) in &self.clap.mounted {
+                        if slot.is_effect()
+                            && matches!(
+                                rec.config.plugin_id.as_str(),
+                                daw_plugins::COMPRESSOR_ID | daw_plugins::LIMITER_ID
+                            )
+                            && let Some(value) = self
+                                .clap
+                                .instances
+                                .get_mut(&rec.instance_id)
+                                .and_then(|loaded| loaded.read_builtin_meter())
+                        {
+                            gr_levels.push((*tid, value));
+                        }
+                    }
                     let m_out = self.mixer.ui(
                         ui,
                         &mut self.project,
                         &mut self.selected_track_id,
                         compact,
                         &self.clap.discovered,
+                        &gr_levels,
                     );
                     let mixer_gesture = m_out.gesture_active;
                     for cmd in m_out.commands {
@@ -2642,6 +2678,14 @@ impl eframe::App for DawApp {
                     if m_out.master_effects_changed {
                         self.sync_clap_plugins_to_engine(Some(ui_time));
                         self.sync_sequence_to_engine();
+                    }
+                    if m_out.effects_changed {
+                        self.sync_clap_plugins_to_engine(Some(ui_time));
+                        self.sync_sequence_to_engine();
+                    }
+                    if let Some(track_id) = m_out.open_device_chain {
+                        self.selected_track_id = Some(track_id);
+                        self.bottom_tab = BottomTab::Devices;
                     }
                     if let Some(role) = m_out.open_master_editor {
                         self.clap.editor_slot = Some((daw_core::MASTER_BUS_ID, role));

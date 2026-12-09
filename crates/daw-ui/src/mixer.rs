@@ -31,6 +31,10 @@ pub struct MixerOutput {
     pub master_effects_changed: bool,
     /// Open the floating editor for this master-bus effect role.
     pub open_master_editor: Option<daw_engine::clap_host::ClapPluginRole>,
+    /// A track insert changed (bypass/remove/move/copy): resync CLAP.
+    pub effects_changed: bool,
+    /// Open the Device Chain for this track.
+    pub open_device_chain: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -162,6 +166,7 @@ impl MixerView {
         selected_track_id: &mut Option<u64>,
         compact: bool,
         discovered: &[daw_engine::DiscoveredClapPlugin],
+        gr_levels: &[(u64, f32)],
     ) -> MixerOutput {
         let mut out = MixerOutput::default();
         self.track_meters
@@ -248,6 +253,8 @@ impl MixerView {
             returns.len() < daw_core::MAX_RETURNS && project.tracks.len() < MAX_TRACKS;
         let track_count = project.tracks.len();
         // Like arming, these touch other tracks and run after the strip loop.
+        let mut fx_remove_request: Option<(u64, usize)> = None;
+        let mut fx_drop_request: Option<(u64, usize, u64, usize, bool)> = None;
         let mut mute_request: Option<(u64, bool)> = None;
         let mut solo_request: Option<(u64, bool)> = None;
         let mut move_request: Option<(u64, usize)> = None;
@@ -457,6 +464,114 @@ impl MixerView {
                                                     }
                                                 }
 
+                                                // Insert rack: every mounted effect with bypass dot,
+                                                // click opens the Device Chain, drag reorders/copies.
+                                                if show_fx {
+                                                    for fx_idx in 0..track.clap_effects.len() {
+                                                        let (pname, bypassed) = {
+                                                            let cfg =
+                                                                &track.clap_effects[fx_idx];
+                                                            (
+                                                                crate::clap_ui::plugin_label(cfg)
+                                                                    .to_owned(),
+                                                                cfg.bypassed,
+                                                            )
+                                                        };
+                                                        ui.horizontal(|ui| {
+                                                            if ui
+                                                                .add(
+                                                                    Button::new(
+                                                                        if bypassed {
+                                                                            "○"
+                                                                        } else {
+                                                                            "●"
+                                                                        },
+                                                                    )
+                                                                    .small()
+                                                                    .tooltip("Bypass this insert"),
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                track.clap_effects[fx_idx]
+                                                                    .bypassed = !bypassed;
+                                                                out.effects_changed = true;
+                                                                out.discrete_edited = true;
+                                                            }
+                                                            let label_resp = ui.add(
+                                                                egui::Label::new(
+                                                                    egui::RichText::new(
+                                                                        pname.chars()
+                                                                            .take(14)
+                                                                            .collect::<String>(),
+                                                                    )
+                                                                    .small(),
+                                                                )
+                                                                .sense(egui::Sense::click_and_drag())
+                                                                .truncate(),
+                                                            );
+                                                            if label_resp.drag_started() {
+                                                                label_resp.dnd_set_drag_payload((
+                                                                    track.id,
+                                                                    fx_idx,
+                                                                ));
+                                                            }
+                                                            if label_resp.clicked() {
+                                                                *selected_track_id =
+                                                                    Some(track.id);
+                                                                out.open_device_chain =
+                                                                    Some(track.id);
+                                                            }
+                                                            label_resp.context_menu(|ui| {
+                                                                if ui
+                                                                    .button("Open Device Chain")
+                                                                    .clicked()
+                                                                {
+                                                                    out.open_device_chain =
+                                                                        Some(track.id);
+                                                                    ui.close();
+                                                                }
+                                                                if ui
+                                                                    .button("Remove Insert")
+                                                                    .clicked()
+                                                                {
+                                                                    fx_remove_request = Some((track.id, fx_idx));
+                                                                    ui.close();
+                                                                }
+                                                            });
+                                                            if let Some(payload) =
+                                                                label_resp.dnd_release_payload::<
+                                                                    (u64, usize),
+                                                                >()
+                                                            {
+                                                                fx_drop_request = Some((
+                                                                    payload.0,
+                                                                    payload.1,
+                                                                    track.id,
+                                                                    fx_idx,
+                                                                    ui.input(|i| {
+                                                                        i.modifiers.alt
+                                                                    }),
+                                                                ));
+                                                            }
+                                                        });
+                                                    }
+                                                    if track.clap_effects.len()
+                                                        < daw_core::MAX_TRACK_EFFECTS
+                                                        && ui
+                                                            .add(
+                                                                Button::new("+ FX")
+                                                                    .small()
+                                                                    .tooltip(
+                                                                        "Add an insert in the inspector",
+                                                                    ),
+                                                            )
+                                                            .clicked()
+                                                    {
+                                                        *selected_track_id = Some(track.id);
+                                                        out.show_inspector = true;
+                                                    }
+                                                }
+
                                                 ui.add_space(3.0);
 
                                                 // Pan slider (double-click resets to Center).
@@ -647,6 +762,39 @@ impl MixerView {
                                                         meter,
                                                         egui::vec2(26.0, fader_h),
                                                     );
+                                                    // Gain-reduction bar for built-in dynamics.
+                                                    if let Some(&(_, gr_db)) = gr_levels
+                                                        .iter()
+                                                        .find(|(id, _)| *id == track.id)
+                                                    {
+                                                        let (bar_rect, _) =
+                                                            ui.allocate_exact_size(
+                                                                egui::vec2(5.0, fader_h),
+                                                                egui::Sense::hover(),
+                                                            );
+                                                        let painter = ui.painter_at(bar_rect);
+                                                        painter.rect_filled(
+                                                            bar_rect,
+                                                            1.0,
+                                                            palette::BG0,
+                                                        );
+                                                        let frac =
+                                                            (gr_db / 24.0).clamp(0.0, 1.0);
+                                                        if frac > 0.0 {
+                                                            let h = bar_rect.height() * frac;
+                                                            painter.rect_filled(
+                                                                egui::Rect::from_min_max(
+                                                                    egui::pos2(
+                                                                        bar_rect.left(),
+                                                                        bar_rect.bottom() - h,
+                                                                    ),
+                                                                    bar_rect.max,
+                                                                ),
+                                                                1.0,
+                                                                role::RECORD,
+                                                            );
+                                                        }
+                                                    }
                                                 });
 
                                                 let mut db = gain_to_db(track.volume);
@@ -1130,6 +1278,106 @@ impl MixerView {
                 && project.move_track(track_id, to)
             {
                 out.discrete_edited = true;
+            }
+            if let Some((track_id, fx_idx)) = fx_remove_request
+                && let Some(track) = project.track_mut(track_id)
+                && fx_idx < track.clap_effects.len()
+            {
+                track.clap_effects.remove(fx_idx);
+                let removed = fx_idx as u8;
+                track.remap_param_slots(|s| {
+                    if s == removed + 1 {
+                        None
+                    } else if s > removed + 1 {
+                        Some(s - 1)
+                    } else {
+                        Some(s)
+                    }
+                });
+                out.effects_changed = true;
+                out.discrete_edited = true;
+            }
+            if let Some((src_track, src_idx, dst_track, dst_idx, clone)) = fx_drop_request {
+                let grabbed = project
+                    .track(src_track)
+                    .and_then(|t| t.clap_effects.get(src_idx).cloned());
+                if let Some(cfg) = grabbed {
+                    let mut changed = false;
+                    if clone {
+                        if let Some(track) = project.track_mut(dst_track)
+                            && track.clap_effects.len() < daw_core::MAX_TRACK_EFFECTS
+                        {
+                            let at = dst_idx.min(track.clap_effects.len());
+                            track.clap_effects.insert(at, cfg);
+                            let inserted = at as u8;
+                            track.remap_param_slots(|s| {
+                                Some(if s > inserted { s + 1 } else { s })
+                            });
+                            changed = true;
+                        }
+                    } else if src_track == dst_track {
+                        if let Some(track) = project.track_mut(dst_track) {
+                            let len = track.clap_effects.len();
+                            let to = dst_idx.min(len.saturating_sub(1));
+                            if to != src_idx {
+                                let item = track.clap_effects.remove(src_idx);
+                                track.clap_effects.insert(to, item);
+                                let (a, b) = (src_idx as u8 + 1, to as u8 + 1);
+                                track.remap_param_slots(|s| {
+                                    Some(if s == a {
+                                        b
+                                    } else if a < b && s > a && s <= b {
+                                        s - 1
+                                    } else if b < a && s >= b && s < a {
+                                        s + 1
+                                    } else {
+                                        s
+                                    })
+                                });
+                                changed = true;
+                            }
+                        }
+                    } else {
+                        // Move across tracks: remove from source, insert (cloned
+                        // config travels; source automation lanes stay behind).
+                        let src_ok = project
+                            .track_mut(src_track)
+                            .is_some_and(|t| {
+                                if src_idx < t.clap_effects.len() {
+                                    t.clap_effects.remove(src_idx);
+                                    let removed = src_idx as u8;
+                                    t.remap_param_slots(|s| {
+                                        if s == removed + 1 {
+                                            None
+                                        } else if s > removed + 1 {
+                                            Some(s - 1)
+                                        } else {
+                                            Some(s)
+                                        }
+                                    });
+                                    true
+                                } else {
+                                    false
+                                }
+                            });
+                        if src_ok
+                            && let Some(track) = project.track_mut(dst_track)
+                            && track.clap_effects.len() < daw_core::MAX_TRACK_EFFECTS
+                        {
+                            let at = dst_idx.min(track.clap_effects.len());
+                            track.clap_effects.insert(at, cfg);
+                            let inserted = at as u8;
+                            track.remap_param_slots(|s| {
+                                Some(if s > inserted { s + 1 } else { s })
+                            });
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        out.effects_changed = true;
+                        out.discrete_edited = true;
+                    }
+                }
             }
             if let Some(overhead) = measured_overhead {
                 let slot = &mut self.strip_overhead[usize::from(show_fx)];
@@ -2082,7 +2330,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    changes = mixer.ui(ui, &mut project, &mut selected, false, &[]);
+                    changes = mixer.ui(ui, &mut project, &mut selected, false, &[], &[]);
                 },
             );
             output.textures_delta.clear();

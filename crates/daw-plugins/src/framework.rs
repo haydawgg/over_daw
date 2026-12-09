@@ -32,6 +32,10 @@ use clack_plugin::utils::Cookie;
 
 /// Upper bound on parameters per plugin, so the audio thread can keep a fixed-size copy.
 pub const MAX_PARAMS: usize = 24;
+/// Reserved read-only meter parameter id (standard CLAP param, hidden):
+/// carries the kernel's published meter value (gain reduction dB as f32 for
+/// dynamics plug-ins, active-voice bitmask for drums).
+pub const METER_PARAM_ID: u32 = 0xFFFF_0001;
 /// Pitch-bend range applied to MIDI pitch-wheel messages, in semitones.
 pub const PITCH_BEND_RANGE: f32 = 2.0;
 
@@ -203,12 +207,19 @@ pub trait Kernel: Send + Sized + 'static {
     /// Renders one span of audio. Effects receive their input already in `left`/`right`;
     /// instruments receive silence. `params` is indexed like [`PluginInfo::params`].
     fn render(&mut self, params: &[f32], left: &mut [f32], right: &mut [f32]);
+    /// Live meter value published after each process block (one relaxed
+    /// atomic store, zero allocation). Default: no meter.
+    fn publish_meter(&self) -> u32 {
+        0
+    }
 }
 
 /// Parameter values shared between the main and audio threads (f64 bits per slot).
 pub struct SharedParams {
     values: [AtomicU64; MAX_PARAMS],
     latency: AtomicU32,
+    /// Latest published meter bits (see [`METER_PARAM_ID`]).
+    meter: AtomicU32,
     /// Extra non-parameter state bytes (e.g. sampler PCM) ferried from
     /// main-thread state loads to the next activation. Locked only on the
     /// main thread and during activation, never in `process`.
@@ -223,6 +234,7 @@ impl SharedParams {
         Self {
             values,
             latency: AtomicU32::new(0),
+            meter: AtomicU32::new(0),
             extra: std::sync::Mutex::new(Vec::new()),
         }
     }
@@ -241,6 +253,14 @@ impl SharedParams {
 
     fn latency(&self) -> u32 {
         self.latency.load(Ordering::Relaxed)
+    }
+
+    fn set_meter(&self, value: u32) {
+        self.meter.store(value, Ordering::Relaxed);
+    }
+
+    fn meter(&self) -> u32 {
+        self.meter.load(Ordering::Relaxed)
     }
 
     fn set_extra(&self, bytes: Vec<u8>) {
@@ -403,10 +423,24 @@ impl<K: Kernel> PluginNotePortsImpl for BuiltinMainThread<'_, K> {
 
 impl<K: Kernel> PluginMainThreadParams for BuiltinMainThread<'_, K> {
     fn count(&self) -> u32 {
-        K::INFO.params.len() as u32
+        // Real params plus the hidden read-only meter parameter.
+        K::INFO.params.len() as u32 + 1
     }
 
     fn get_info(&self, param_index: u32, info: &mut ParamInfoWriter) {
+        if param_index as usize == K::INFO.params.len() {
+            info.set(&ParamInfo {
+                id: ClapId::new(METER_PARAM_ID),
+                flags: ParamInfoFlags::IS_READONLY | ParamInfoFlags::IS_HIDDEN,
+                cookie: Cookie::empty(),
+                name: b"Meter",
+                module: b"",
+                min_value: 0.0,
+                max_value: 1.0,
+                default_value: 0.0,
+            });
+            return;
+        }
         let Some(spec) = K::INFO.params.get(param_index as usize) else {
             return;
         };
@@ -427,6 +461,9 @@ impl<K: Kernel> PluginMainThreadParams for BuiltinMainThread<'_, K> {
     }
 
     fn get_value(&self, param_id: ClapId) -> Option<f64> {
+        if param_id.get() == METER_PARAM_ID {
+            return Some(f64::from(f32::from_bits(self.shared.meter())));
+        }
         K::INFO
             .spec(param_id.get())
             .map(|(index, _)| self.shared.get(index))
@@ -683,6 +720,8 @@ impl<'a, K: Kernel> PluginAudioProcessor<'a, SharedParams, BuiltinMainThread<'a,
                 *l = 0.5 * (*l + *r);
             }
         }
+        // Publish the live meter for host UIs (one relaxed atomic store).
+        self.shared.set_meter(self.kernel.publish_meter());
         Ok(ProcessStatus::Continue)
     }
 

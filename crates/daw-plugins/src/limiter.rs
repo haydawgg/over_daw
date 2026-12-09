@@ -86,6 +86,10 @@ impl Limiter {
 }
 
 impl Kernel for Limiter {
+    fn publish_meter(&self) -> u32 {
+        self.reduction_db().to_bits()
+    }
+
     const INFO: PluginInfo = PluginInfo {
         id: "org.overdaw.limiter",
         name: "OverDAW Limiter",
