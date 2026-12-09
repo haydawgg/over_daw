@@ -1091,7 +1091,14 @@ impl DawApp {
                 self.files.export.state = ExportState::Idle;
             }
             SaveTakeAs => {
-                self.commit_unsaved_take_to(&path, ui_time);
+                match check_destination(&self.project, &path, self.current_project_path.as_deref())
+                {
+                    Ok(()) => self.commit_unsaved_take_to(&path, overwrite, ui_time),
+                    Err(err) => {
+                        self.set_status(format!("Can't save the take there: {err}"), true, ui_time);
+                        false
+                    }
+                };
             }
             LoadSampleAudio(track_id, role) => match daw_engine::decode_audio_file(&path) {
                 Ok(decoded) => {
@@ -1875,7 +1882,7 @@ fn resolve_project_paths(project: &mut Project, path: &Path) {
     }
 }
 
-fn check_destination(
+pub(crate) fn check_destination(
     project: &Project,
     destination: &Path,
     project_path: Option<&Path>,

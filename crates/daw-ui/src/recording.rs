@@ -1129,6 +1129,7 @@ impl DawApp {
                 sample_rate,
                 dropped,
                 None,
+                false,
                 &take_offsets,
                 loop_span,
                 ui_time,
@@ -1169,8 +1170,10 @@ impl DawApp {
 
     /// Writes `samples` to a WAV file and places them as an audio clip at
     /// `start_tick`. With `forced_path` the picker already confirmed the
-    /// destination, so it is overwritten; otherwise a fresh take filename is
-    /// picked and existing takes are never clobbered.
+    /// destination; `forced_overwrite` carries that consent into the atomic
+    /// write (project-media destinations are refused by the caller).
+    /// Otherwise a fresh take filename is picked and existing takes are
+    /// never clobbered.
     #[allow(clippy::too_many_arguments)]
     fn commit_audio_take(
         &mut self,
@@ -1180,6 +1183,7 @@ impl DawApp {
         sample_rate: u32,
         dropped: u64,
         forced_path: Option<&std::path::Path>,
+        forced_overwrite: bool,
         take_offsets: &[f64],
         loop_span: Option<(u64, u64)>,
         ui_time: f64,
@@ -1206,7 +1210,7 @@ impl DawApp {
         // The path is only a unique-name guess; the atomic write enforces
         // no-clobber at commit time, so an earlier take can never be lost.
         let (path, overwrite) = match forced_path {
-            Some(path) => (path.to_path_buf(), true),
+            Some(path) => (path.to_path_buf(), forced_overwrite),
             None => {
                 let path = (0..)
                     .map(|n| {
@@ -1303,15 +1307,40 @@ impl DawApp {
 
     /// Retries committing the parked failed take to a fresh take filename.
     pub(super) fn retry_unsaved_take(&mut self, ui_time: f64) -> bool {
-        self.commit_unsaved_take(None, ui_time)
+        self.commit_unsaved_take(None, false, ui_time)
     }
 
-    /// Commits the parked failed take to a picker-chosen path.
-    pub(super) fn commit_unsaved_take_to(&mut self, path: &std::path::Path, ui_time: f64) -> bool {
-        self.commit_unsaved_take(Some(path), ui_time)
+    /// Commits the parked failed take to a picker-chosen path. The
+    /// destination is refused when it is project media (active or inactive
+    /// takes, the project file, or a mounted plug-in bundle); the take
+    /// stays parked so it can be retried elsewhere.
+    pub(super) fn commit_unsaved_take_to(
+        &mut self,
+        path: &std::path::Path,
+        overwrite: bool,
+        ui_time: f64,
+    ) -> bool {
+        if let Err(err) = crate::project_files::check_destination(
+            &self.project,
+            path,
+            self.current_project_path.as_deref(),
+        ) {
+            self.set_status(
+                format!("Can't save the recording there: {err}"),
+                true,
+                ui_time,
+            );
+            return false;
+        }
+        self.commit_unsaved_take(Some(path), overwrite, ui_time)
     }
 
-    fn commit_unsaved_take(&mut self, forced_path: Option<&std::path::Path>, ui_time: f64) -> bool {
+    fn commit_unsaved_take(
+        &mut self,
+        forced_path: Option<&std::path::Path>,
+        forced_overwrite: bool,
+        ui_time: f64,
+    ) -> bool {
         let Some(take) = self.recording.unsaved_take.take() else {
             return false;
         };
@@ -1323,6 +1352,7 @@ impl DawApp {
             take.sample_rate,
             take.dropped,
             forced_path,
+            forced_overwrite,
             &take.take_offsets.clone(),
             take.loop_span,
             ui_time,
@@ -2379,5 +2409,70 @@ mod tests {
             app.files.pending_action,
             Some(crate::project_files::ProjectAction::New)
         ));
+    }
+
+    #[test]
+    fn save_take_as_refuses_project_media_and_keeps_take_parked() {
+        let dir = std::env::temp_dir().join(format!(
+            "overdaw-save-take-as-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sentinel = dir.join("referenced.wav");
+        let other = dir.join("other.wav");
+        std::fs::write(&sentinel, b"keep me").unwrap();
+        std::fs::write(&other, b"other").unwrap();
+
+        let mut app = DawApp::new();
+        let track_id = app.project.tracks[0].id;
+        let clip_id = app
+            .project
+            .add_audio_clip(track_id, "Take", other.to_string_lossy(), 0, 960)
+            .unwrap();
+        {
+            let clip = app.project.audio_clip_mut(track_id, clip_id).unwrap();
+            clip.takes = vec![
+                daw_core::AudioTake {
+                    name: "Take 1".to_owned(),
+                    file_path: other.to_string_lossy().into_owned(),
+                    offset_secs: 0.0,
+                },
+                daw_core::AudioTake {
+                    name: "Take 2".to_owned(),
+                    file_path: sentinel.to_string_lossy().into_owned(),
+                    offset_secs: 0.0,
+                },
+            ];
+            clip.active_take = 0;
+        }
+        app.recording.unsaved_take = Some(UnsavedTake {
+            track_id,
+            start_tick: 0,
+            samples: vec![0.25; 4_800 * 2],
+            sample_rate: 48_000,
+            dropped: 0,
+            take_offsets: Vec::new(),
+            loop_span: None,
+        });
+
+        assert!(!app.commit_unsaved_take_to(&sentinel, true, 0.0));
+        assert_eq!(
+            std::fs::read(&sentinel).unwrap(),
+            b"keep me",
+            "referenced media must survive"
+        );
+        assert!(
+            app.recording.unsaved_take.is_some(),
+            "take stays parked and retryable"
+        );
+
+        let safe = dir.join("parked.wav");
+        assert!(app.commit_unsaved_take_to(&safe, false, 0.0));
+        assert!(app.recording.unsaved_take.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
