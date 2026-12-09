@@ -1110,6 +1110,18 @@ impl DawApp {
                 };
             }
             LoadSampleAudio(track_id, role) => match daw_engine::decode_audio_file(&path) {
+                Ok(decoded) if decoded.left.len() > daw_plugins::sampler::MAX_SAMPLE_FRAMES => {
+                    self.set_status(
+                        format!(
+                            "Sample {} is too long for the sampler ({} frames, max {})",
+                            crate::project_files::media_name(&path),
+                            decoded.left.len(),
+                            daw_plugins::sampler::MAX_SAMPLE_FRAMES
+                        ),
+                        true,
+                        ui_time,
+                    );
+                }
                 Ok(decoded) => {
                     let before = self.project.clone();
                     let mut applied = false;

@@ -3362,6 +3362,9 @@ impl Project {
                 || !t.audio_clips.is_empty()
                 || t.clips.iter().any(|c| !c.notes.is_empty())
         });
+        if !has_musical_content && let Some(signature) = imported.time_signature {
+            self.transport.time_signature = signature;
+        }
         if !has_musical_content
             && self.tempo_points.is_empty()
             && let Some(bpm) = imported.bpm
@@ -7369,6 +7372,7 @@ mod tests {
         let imported = || ImportedMidi {
             bpm: Some(90.0),
             tempo_points: Vec::new(),
+            time_signature: None,
             tracks: vec![ImportedMidiTrack {
                 name: "Imported".to_owned(),
                 notes: Vec::new(),

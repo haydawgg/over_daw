@@ -322,6 +322,18 @@ fn scale_degree(pitch: u8, root: u8, kind: ScaleKind) -> Option<bool> {
 }
 
 /// Nearest pitch to `pitch` that lies in the scale (ties resolve upward).
+/// Nearest pitch in `visible` (semitone distance, ties to the lower pitch).
+fn constrain_to_visible(pitch: u8, visible: &[u8]) -> u8 {
+    if visible.contains(&pitch) {
+        return pitch;
+    }
+    visible
+        .iter()
+        .min_by_key(|&&p| ((i16::from(pitch) - i16::from(p)).abs(), i16::from(p)))
+        .copied()
+        .unwrap_or(pitch)
+}
+
 fn nearest_scale_pitch(pitch: u8, root: u8, kind: ScaleKind) -> u8 {
     if scale_degree(pitch, root, kind).is_some() {
         return pitch;
@@ -448,10 +460,25 @@ impl PianoRollView {
         if self.scale_lock
             && let Some((root, kind)) = self.scale
         {
-            nearest_scale_pitch(pitch, root, kind)
+            self.constrain_visible_pitch(nearest_scale_pitch(pitch, root, kind))
         } else {
             pitch
         }
+    }
+
+    /// In FoldUsed/DrumKit with Scale Lock on, a snapped pitch must stay on
+    /// a visible row — never jump to a hidden pitch the user cannot see.
+    fn constrain_visible_pitch(&self, pitch: u8) -> u8 {
+        if !self.scale_lock
+            || !matches!(
+                self.pitch_view_mode,
+                PitchViewMode::FoldUsed | PitchViewMode::DrumKit
+            )
+            || self.visible_pitches.contains(&pitch)
+        {
+            return pitch;
+        }
+        constrain_to_visible(pitch, &self.visible_pitches)
     }
 
     /// Status-bar summary of the selected notes, e.g. "3 notes · C3–G4".
@@ -1226,6 +1253,11 @@ impl PianoRollView {
                                 .saturating_add(snap_step.max(1))
                                 .min(limit.max(before));
                         }
+                    }
+                    if old.pitch != note.pitch {
+                        // Arrow-stepped pitches under Scale Lock stay on
+                        // visible rows in folded/drum views.
+                        note.pitch = self.constrain_visible_pitch(note.pitch);
                     }
                     if old.pitch != note.pitch {
                         preview = Some((note.pitch, note.velocity));
@@ -2691,7 +2723,17 @@ impl PianoRollView {
                             // the pointer's row (identity when unlocked).
                             let raw_pitch = self.visible_pitches[target_row];
                             let new_pitch = match scale_lock {
-                                Some((root, kind)) => nearest_scale_pitch(raw_pitch, root, kind),
+                                Some((root, kind)) => {
+                                    let snapped = nearest_scale_pitch(raw_pitch, root, kind);
+                                    if matches!(
+                                        self.pitch_view_mode,
+                                        PitchViewMode::FoldUsed | PitchViewMode::DrumKit
+                                    ) {
+                                        constrain_to_visible(snapped, &self.visible_pitches)
+                                    } else {
+                                        snapped
+                                    }
+                                }
                                 None => raw_pitch,
                             };
                             if project.move_note(track_id, clip_id, nid, new_start, new_pitch) {

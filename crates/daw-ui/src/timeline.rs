@@ -2878,8 +2878,9 @@ Double-click or press F2 to rename · right-click for track options"
                                                             out.sequence_dirty = true;
                                                         }
                                                     }
-                                                    if !comped {
-                                                        for &(cid, _, tc) in &audio_takes {
+                                                    // Mixed swipes comp both: audio takes
+                                                    // comp even when MIDI already comped.
+                                                    for &(cid, _, tc) in &audio_takes {
                                                             if take_idx < tc
                                                                 && project.comp_audio_take_range(
                                                                     track_id,
@@ -2893,7 +2894,6 @@ Double-click or press F2 to rename · right-click for track options"
                                                                 out.audio_clips_dirty =
                                                                     true;
                                                             }
-                                                        }
                                                     }
                                                     if comped {
                                                         out.discrete_edited = true;
