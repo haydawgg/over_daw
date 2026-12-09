@@ -17,7 +17,7 @@ use crate::theme::{self, Button, Icon, Kind, OnStyle, role};
 #[derive(Default)]
 pub(crate) struct DeviceChainState {
     /// `(instance_id, fetched_at, params)` throttled parameter listings.
-    param_cache: HashMap<u64, (f64, Vec<ClapParamInfo>)>,
+    pub(crate) param_cache: HashMap<u64, (f64, Vec<ClapParamInfo>)>,
     /// Latest meter reading per instance (gain-reduction dB or drum bitmask).
     meters: HashMap<u64, f32>,
     /// Sampler waveform peaks cache: `(instance_id, blob_len, hash) -> peaks`.
@@ -74,10 +74,13 @@ impl DawApp {
             .unwrap_or(0.0)
     }
 
-    pub(super) fn draw_device_chain(&mut self, ui: &mut egui::Ui, ui_time: f64) {
+    /// Returns `(gesture_active, discrete_edited)` for the frame undo
+    /// framework, like the other editors: slider drags report gesture
+    /// (one undo step on release), clicks/toggles report discrete.
+    pub(super) fn draw_device_chain(&mut self, ui: &mut egui::Ui, ui_time: f64) -> (bool, bool) {
         let Some(track_id) = self.active_track_id() else {
             ui.label("Select a track to view its device chain.");
-            return;
+            return (false, false);
         };
         let track_name = self
             .project
@@ -101,44 +104,58 @@ impl DawApp {
         let mut edited_params: Vec<(ClapPluginRole, u32, f64)> = Vec::new();
         let mut param_held = false;
 
-        let chain_before = self.project.clone();
-        let mut chain_changed = false;
+        let mut gesture_active = false;
+        let mut discrete_edited = false;
         egui::ScrollArea::horizontal()
             .id_salt("device_chain_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.horizontal_top(|ui| {
-                    let mods_changed = self.modulators_card(ui, track_id, ui_time);
-                    let fx_changed = self.note_fx_card(ui, track_id);
-                    if mods_changed || fx_changed {
-                        chain_changed = true;
+                    // Return/Group tracks have no instrument, modulators, or
+                    // note FX; frozen tracks are read-only renders.
+                    let (hide_creative, frozen) =
+                        self.project.track(track_id).map_or((true, false), |t| {
+                            (t.is_return() || t.is_group(), t.is_frozen())
+                        });
+                    if frozen {
+                        ui.weak("Frozen track — unfreeze to edit its devices.");
+                    }
+                    if !hide_creative && !frozen {
+                        let (mg, md) = self.modulators_card(ui, track_id, ui_time);
+                        gesture_active |= mg;
+                        discrete_edited |= md;
+                        let (fg, fd) = self.note_fx_card(ui, track_id);
+                        gesture_active |= fg;
+                        discrete_edited |= fd;
                     }
                     // Instrument card.
                     let instrument = self
                         .project
                         .track(track_id)
                         .and_then(|t| t.clap_instrument.clone());
-                    match &instrument {
-                        None => {
-                            theme::card(ui, |ui| {
-                                ui.set_width(190.0);
-                                ui.label(theme::micro_heading("Instrument"));
-                                ui.label("Built-in Synth");
-                                ui.weak("Oscillator patch lives in the inspector.");
-                            });
-                        }
-                        Some(cfg) => {
-                            self.device_card(
-                                ui,
-                                ui_time,
-                                track_id,
-                                ClapPluginRole::Instrument,
-                                cfg,
-                                None,
-                                &mut request,
-                                &mut edited_params,
-                                &mut param_held,
-                            );
+                    if !hide_creative && !frozen {
+                        match &instrument {
+                            None => {
+                                theme::card(ui, |ui| {
+                                    ui.set_width(190.0);
+                                    ui.label(theme::micro_heading("Instrument"));
+                                    ui.label("Built-in Synth");
+                                    ui.weak("Oscillator patch lives in the inspector.");
+                                });
+                            }
+                            Some(cfg) => {
+                                self.device_card(
+                                    ui,
+                                    ui_time,
+                                    track_id,
+                                    ClapPluginRole::Instrument,
+                                    cfg,
+                                    None,
+                                    &mut request,
+                                    &mut edited_params,
+                                    &mut param_held,
+                                );
+                            }
                         }
                     }
 
@@ -160,6 +177,7 @@ impl DawApp {
                             {
                                 filter.enabled = !filter.enabled;
                                 changed = true;
+                                discrete_edited = true;
                             }
                             if filter.enabled {
                                 let resp = ui.add(
@@ -167,13 +185,15 @@ impl DawApp {
                                         .text("Cutoff"),
                                 );
                                 changed |= resp.changed();
-                                param_held |= resp.dragged();
+                                gesture_active |= resp.dragged();
+                                discrete_edited |= resp.changed() && !resp.dragged();
                                 let resp2 = ui.add(
-                                    egui::Slider::new(&mut filter.resonance, 0.5..=8.0)
-                                        .text("Resonance"),
+                                    theme::Slider::new(&mut filter.resonance, 0.0..=0.9)
+                                        .label("Resonance"),
                                 );
                                 changed |= resp2.changed();
-                                param_held |= resp2.dragged();
+                                gesture_active |= resp2.dragged();
+                                discrete_edited |= resp2.changed() && !resp2.dragged();
                             }
                         });
                         if changed && let Some(track) = self.project.track_mut(track_id) {
@@ -236,10 +256,8 @@ impl DawApp {
                 });
             });
 
-        if chain_changed {
-            self.history.record_snapshot(&chain_before);
-            self.update_dirty_state();
-        }
+        // Depth/Probability/Filter drags report gesture/discrete to the
+        // frame undo framework instead of snapshotting per frame here.
 
         // Parameter edits: one undo step per drag gesture, like the editor window.
         if param_held && !self.clap.param_gesture {
@@ -264,9 +282,10 @@ impl DawApp {
         if let Some(req) = request {
             self.apply_chain_request(track_id, req, ui_time);
         }
+        (gesture_active, discrete_edited)
     }
 
-    fn modulators_card(&mut self, ui: &mut egui::Ui, track_id: u64, ui_time: f64) -> bool {
+    fn modulators_card(&mut self, ui: &mut egui::Ui, track_id: u64, ui_time: f64) -> (bool, bool) {
         let modulators = self
             .project
             .track(track_id)
@@ -280,6 +299,8 @@ impl DawApp {
             .map(|id| self.chain_params(id, ui_time))
             .unwrap_or_default();
         let mut changed = false;
+        let mut gesture = false;
+        let mut discrete = false;
         theme::card(ui, |ui| {
             ui.set_width(220.0);
             ui.label(theme::micro_heading("Modulators"));
@@ -299,8 +320,121 @@ impl DawApp {
                         .clicked()
                     {
                         remove_idx = Some(idx);
+                        discrete = true;
                     }
                 });
+                match modulator.source {
+                    daw_core::ModSource::Lfo {
+                        shape,
+                        rate_hz,
+                        sync_beats,
+                        phase,
+                    } => {
+                        let mut chosen_shape: Option<daw_core::LfoShape> = None;
+                        let mut synced = sync_beats.is_some();
+                        let mut beats = sync_beats.unwrap_or(1.0);
+                        let mut rate = rate_hz;
+                        ui.horizontal(|ui| {
+                            let shape_label = match shape {
+                                daw_core::LfoShape::Sine => "Sine",
+                                daw_core::LfoShape::Triangle => "Triangle",
+                                daw_core::LfoShape::Square => "Square",
+                                daw_core::LfoShape::Saw => "Saw",
+                            };
+                            theme::Dropdown::new(format!("lfo_shape_{idx}"), shape_label)
+                                .small()
+                                .width(90.0)
+                                .show(ui, |ui| {
+                                    for (candidate, label) in [
+                                        (daw_core::LfoShape::Sine, "Sine"),
+                                        (daw_core::LfoShape::Triangle, "Triangle"),
+                                        (daw_core::LfoShape::Square, "Square"),
+                                        (daw_core::LfoShape::Saw, "Saw"),
+                                    ] {
+                                        if ui.selectable_label(candidate == shape, label).clicked()
+                                        {
+                                            chosen_shape = Some(candidate);
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                            if ui.checkbox(&mut synced, "Sync").changed() {
+                                discrete = true;
+                            }
+                        });
+                        let slider_resp = if synced {
+                            ui.add(theme::Slider::new(&mut beats, 0.25..=8.0).label("Beats"))
+                        } else {
+                            ui.add(theme::Slider::new(&mut rate, 0.05..=20.0).label("Rate Hz"))
+                        };
+                        gesture |= slider_resp.dragged();
+                        let slider_changed = slider_resp.changed();
+                        if slider_changed && !slider_resp.dragged() {
+                            discrete = true;
+                        }
+                        if (slider_changed
+                            || chosen_shape.is_some()
+                            || synced != sync_beats.is_some())
+                            && let Some(track) = self.project.track_mut(track_id)
+                            && let Some(m) = track.modulators.get_mut(idx)
+                        {
+                            m.source = daw_core::ModSource::Lfo {
+                                shape: chosen_shape.unwrap_or(shape),
+                                rate_hz: rate,
+                                sync_beats: synced.then_some(beats),
+                                phase,
+                            };
+                            changed = true;
+                        }
+                    }
+                    daw_core::ModSource::EnvFollower {
+                        attack_ms,
+                        release_ms,
+                        ..
+                    } => {
+                        let mut attack = attack_ms;
+                        let mut release = release_ms;
+                        let ra =
+                            ui.add(theme::Slider::new(&mut attack, 0.1..=200.0).label("Attack ms"));
+                        gesture |= ra.dragged();
+                        discrete |= ra.changed() && !ra.dragged();
+                        let rr = ui.add(
+                            theme::Slider::new(&mut release, 1.0..=2000.0).label("Release ms"),
+                        );
+                        gesture |= rr.dragged();
+                        discrete |= rr.changed() && !rr.dragged();
+                        if (ra.changed() || rr.changed())
+                            && let Some(track) = self.project.track_mut(track_id)
+                            && let Some(m) = track.modulators.get_mut(idx)
+                        {
+                            let source_track_id = match &m.source {
+                                daw_core::ModSource::EnvFollower {
+                                    source_track_id, ..
+                                } => *source_track_id,
+                                _ => None,
+                            };
+                            m.source = daw_core::ModSource::EnvFollower {
+                                source_track_id,
+                                attack_ms: attack,
+                                release_ms: release,
+                            };
+                            changed = true;
+                        }
+                    }
+                    daw_core::ModSource::Macro { value } => {
+                        let mut v = value;
+                        let resp = ui.add(theme::Slider::new(&mut v, 0.0..=1.0).label("Value"));
+                        gesture |= resp.dragged();
+                        discrete |= resp.changed() && !resp.dragged();
+                        if resp.changed()
+                            && let Some(track) = self.project.track_mut(track_id)
+                            && let Some(m) = track.modulators.get_mut(idx)
+                        {
+                            m.source = daw_core::ModSource::Macro { value: v };
+                            changed = true;
+                        }
+                    }
+                }
                 if let Some(target) = modulator.targets.first() {
                     // Target picker over the instrument's parameters.
                     let param_name = inst_params
@@ -324,6 +458,7 @@ impl DawApp {
                         });
                     let mut depth = target.depth;
                     let resp = ui.add(egui::Slider::new(&mut depth, -1.0..=1.0).text("Depth"));
+                    gesture |= resp.dragged();
                     if (resp.changed() || chosen.is_some())
                         && let Some(track) = self.project.track_mut(track_id)
                         && let Some(m) = track.modulators.get_mut(idx)
@@ -334,6 +469,7 @@ impl DawApp {
                             t.param_id = id;
                         }
                         changed = true;
+                        discrete |= chosen.is_some() || !resp.dragged();
                     }
                 } else {
                     ui.weak("No targets yet");
@@ -380,21 +516,22 @@ impl DawApp {
                             }],
                         });
                         changed = true;
+                        discrete = true;
                     }
                 }
             });
         });
         if changed && let Some(track) = self.project.track(track_id) {
-            let mods = track.modulators.clone();
+            let mods = track.fixed_modulators();
             self.send_command(daw_core::Command::SetTrackModulators {
                 track_id,
                 modulators: mods,
             });
         }
-        changed
+        (gesture, discrete)
     }
 
-    fn note_fx_card(&mut self, ui: &mut egui::Ui, track_id: u64) -> bool {
+    fn note_fx_card(&mut self, ui: &mut egui::Ui, track_id: u64) -> (bool, bool) {
         let fx: Vec<daw_core::NoteFxConfig> = self
             .project
             .track(track_id)
@@ -430,6 +567,8 @@ impl DawApp {
             })
             .unwrap_or_default();
         let mut changed = false;
+        let mut gesture = false;
+        let mut discrete = false;
         theme::card(ui, |ui| {
             ui.set_width(190.0);
             ui.label(theme::micro_heading("Note FX"));
@@ -502,6 +641,7 @@ impl DawApp {
                     }
                 }
                 changed = true;
+                discrete = true;
             }
             changed |= toggle(self, ui, "Chord", chord_on, &|enabled| {
                 daw_core::NoteFxConfig::Chord {
@@ -522,9 +662,14 @@ impl DawApp {
                     probability,
                 }
             });
+            // Toggles/mode above are discrete edits; the probability slider
+            // below tracks gesture vs discrete separately.
+            discrete |= changed;
             if chance_on {
                 let mut p = probability;
                 let resp = ui.add(egui::Slider::new(&mut p, 0.0..=1.0).text("Probability"));
+                gesture |= resp.dragged();
+                discrete |= resp.changed() && !resp.dragged();
                 if resp.changed()
                     && let Some(track) = self.project.track_mut(track_id)
                 {
@@ -538,13 +683,13 @@ impl DawApp {
             }
         });
         if changed && let Some(track) = self.project.track(track_id) {
-            let fx = track.note_fx.clone();
+            let fx = track.fixed_note_fx();
             self.send_command(daw_core::Command::SetTrackNoteFx {
                 track_id,
                 note_fx: fx,
             });
         }
-        changed
+        (gesture, discrete)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -720,7 +865,7 @@ impl DawApp {
             let y = rect.center().y - (db / 18.0).clamp(-1.0, 1.0) * rect.height() * 0.45;
             points.push(egui::pos2(x, y));
         }
-        painter.add(egui::Shape::closed_line(
+        painter.add(egui::Shape::line(
             points,
             egui::Stroke::new(1.5, role::ACCENT),
         ));
@@ -819,7 +964,7 @@ impl DawApp {
             let y = rect.bottom() - ((out_db + 60.0) / 60.0).clamp(0.0, 1.0) * rect.height();
             line_points.push(egui::pos2(x, y));
         }
-        painter.add(egui::Shape::closed_line(
+        painter.add(egui::Shape::line(
             line_points,
             egui::Stroke::new(1.5, role::ACCENT),
         ));
@@ -850,8 +995,8 @@ impl DawApp {
             (42, "Closed"),
             (46, "Open"),
             (41, "Tom Lo"),
-            (43, "Tom Mid"),
-            (45, "Tom Hi"),
+            (45, "Tom Mid"),
+            (48, "Tom Hi"),
             (49, "Crash"),
             (51, "Ride"),
             (56, "Cowbell"),
@@ -1059,6 +1204,7 @@ fn drum_piece_index(key: u8) -> usize {
         46 => 5,      // OpenHat
         41 | 43 => 6, // TomLow
         45 => 7,      // TomMid (key 45 is low-mid tom in the map; pads use sequential slots)
+        48 | 50 => 8, // TomHigh
         49 => 9,      // Crash
         51 => 10,     // Ride
         56 => 11,     // Cowbell

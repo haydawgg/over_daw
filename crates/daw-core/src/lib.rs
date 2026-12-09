@@ -28,10 +28,10 @@ pub use midi::{
 };
 pub use model::{
     AdsrParams, ArpMode, AudioClip, AudioTake, AutomationLane, AutomationPoint, ClapPluginConfig,
-    Clip, FadeCurve, FilterParams, LfoShape, MASTER_BUS_ID, MAX_GROUPS, MAX_MOD_TARGETS,
-    MAX_MODULATORS, MAX_NOTE_FX, MAX_PARAM_LANES, MAX_RETURNS, MAX_TRACK_EFFECTS, MAX_TRACKS,
-    Marker, MasterDelayParams, MasterReverbParams, MidiControlKind, MidiControlPoint, MidiNote,
-    MidiTake, ModSource, ModTarget, NoteFxConfig, ParamLane, Project, SynthPatch,
+    Clip, FadeCurve, FilterParams, FixedTrackModulator, LfoShape, MASTER_BUS_ID, MAX_GROUPS,
+    MAX_MOD_TARGETS, MAX_MODULATORS, MAX_NOTE_FX, MAX_PARAM_LANES, MAX_RETURNS, MAX_TRACK_EFFECTS,
+    MAX_TRACKS, Marker, MasterDelayParams, MasterReverbParams, MidiControlKind, MidiControlPoint,
+    MidiNote, MidiTake, ModSource, ModTarget, NoteFxConfig, ParamLane, Project, SynthPatch,
     TRACK_COLOR_COUNT, Track, TrackKind, TrackModulator, TrackSend, TransportState, WarpMarker,
     Waveform, automation_curve, automation_value, thin_automation_points,
 };

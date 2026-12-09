@@ -271,6 +271,11 @@ impl DawApp {
                 "Export MIDI" => self.files.picker = Some(FilePicker::ExportMidi),
                 "Export WAV" => self.files.export.open = true,
                 "Export stems" => {
+                    if self.files.export.mode != crate::project_files::ExportMode::Stems {
+                        // Switching modes invalidates the old destination/state.
+                        self.files.export.destination = None;
+                        self.files.export.state = crate::project_files::ExportState::Idle;
+                    }
                     self.files.export.mode = crate::project_files::ExportMode::Stems;
                     self.files.export.open = true;
                 }
@@ -336,6 +341,7 @@ impl DawApp {
                         .map_or_else(String::new, |track| track.name.clone());
                     self.history.record_snapshot(&before);
                     self.sync_clap_plugins_to_engine(Some(time));
+                    self.sync_sequence_to_engine();
                     self.update_dirty_state();
                     self.set_status(
                         format!("Added {} to {track_label}", plugin.name),

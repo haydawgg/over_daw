@@ -758,6 +758,36 @@ pub struct TrackModulator {
     pub targets: Vec<ModTarget>,
 }
 
+impl TrackModulator {
+    /// Compiles to the fixed-size RT representation carried by
+    /// `Command::SetTrackModulators` (dropping a `Vec` payload on the
+    /// audio thread would deallocate there).
+    #[must_use]
+    pub fn to_fixed(&self) -> FixedTrackModulator {
+        let mut targets = [ModTarget {
+            slot: 0,
+            param_id: 0,
+            depth: 0.0,
+        }; MAX_MOD_TARGETS];
+        let count = self.targets.len().min(MAX_MOD_TARGETS);
+        targets[..count].copy_from_slice(&self.targets[..count]);
+        FixedTrackModulator {
+            source: self.source,
+            targets,
+            target_count: count as u8,
+        }
+    }
+}
+
+/// Fixed-size `Copy` form of [`TrackModulator`] for RT-safe commands:
+/// at most [`MAX_MOD_TARGETS`] targets, `target_count` of them valid.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FixedTrackModulator {
+    pub source: ModSource,
+    pub targets: [ModTarget; MAX_MOD_TARGETS],
+    pub target_count: u8,
+}
+
 /// Arpeggiator direction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ArpMode {
@@ -976,6 +1006,26 @@ impl Track {
             std::iter::once(clip.file_path.as_str())
                 .chain(clip.takes.iter().map(|take| take.file_path.as_str()))
         })
+    }
+
+    /// Fixed-size modulator list for RT-safe engine commands.
+    #[must_use]
+    pub fn fixed_modulators(&self) -> [Option<FixedTrackModulator>; MAX_MODULATORS] {
+        let mut out = [None; MAX_MODULATORS];
+        for (index, modulator) in self.modulators.iter().take(MAX_MODULATORS).enumerate() {
+            out[index] = Some(modulator.to_fixed());
+        }
+        out
+    }
+
+    /// Fixed-size note-FX list for RT-safe engine commands.
+    #[must_use]
+    pub fn fixed_note_fx(&self) -> [Option<NoteFxConfig>; MAX_NOTE_FX] {
+        let mut out = [None; MAX_NOTE_FX];
+        for (index, config) in self.note_fx.iter().take(MAX_NOTE_FX).enumerate() {
+            out[index] = Some(*config);
+        }
+        out
     }
 
     /// Audio the engine plays in the current state.

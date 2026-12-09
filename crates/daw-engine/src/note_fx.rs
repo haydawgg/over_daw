@@ -4,7 +4,7 @@
 //! mixer dispatches to the synth / CLAP instrument.
 
 use daw_core::ArpMode;
-use daw_core::{GridDivision, MAX_NOTE_FX, NoteFxConfig, TimeSignature};
+use daw_core::{GridDivision, MAX_NOTE_FX, NoteFxConfig, PPQ, TimeSignature};
 
 /// One note produced by the chain: `(pitch, velocity, is_on)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,8 +70,15 @@ pub struct TrackNoteFxChain {
     arp_sounding_count: usize,
     arp_index: usize,
     arp_up: bool,
-    next_step_tick: Option<u64>,
-    gate_off_tick: Option<u64>,
+    /// Continuous sample-phase accumulator for the arpeggiator clock:
+    /// stepping is driven by rendered frames (not song-tick comparisons),
+    /// so it keeps stepping while stopped and resyncs cleanly on seeks.
+    arp_phase: f64,
+    next_step_phase: Option<f64>,
+    gate_off_phase: Option<f64>,
+    /// Last tick() call's sample rate / bpm, for step sizing in note_on.
+    arp_sr: u32,
+    arp_bpm: f32,
     last_tick: u64,
     signature: TimeSignature,
     rng: u32,
@@ -92,8 +99,11 @@ impl TrackNoteFxChain {
             arp_sounding_count: 0,
             arp_index: 0,
             arp_up: true,
-            next_step_tick: None,
-            gate_off_tick: None,
+            arp_phase: 0.0,
+            next_step_phase: None,
+            gate_off_phase: None,
+            arp_sr: 48_000,
+            arp_bpm: 120.0,
             last_tick: 0,
             signature: TimeSignature::FOUR_FOUR,
             rng: 0x9E37_79B9,
@@ -190,9 +200,8 @@ impl TrackNoteFxChain {
         if self.arp_config().is_some() {
             // The arpeggiator owns output while notes are held; start the
             // pattern immediately on the first held note.
-            if self.next_step_tick.is_none() {
-                let now = self.last_tick;
-                self.arp_step(now, out);
+            if self.next_step_phase.is_none() {
+                self.arp_step(out);
             }
             return;
         }
@@ -241,18 +250,51 @@ impl TrackNoteFxChain {
         }
     }
 
-    /// Advances the arpeggiator clock to song tick `now`.
-    pub fn tick(&mut self, now: u64, signature: TimeSignature, out: &mut FxOut) {
+    fn step_samples(&self, rate: GridDivision) -> f64 {
+        let bpm = if self.arp_bpm.is_finite() && self.arp_bpm > 0.0 {
+            self.arp_bpm as f64
+        } else {
+            120.0
+        };
+        (rate.ticks(self.signature).max(1) as f64 / PPQ as f64)
+            * (60.0 * f64::from(self.arp_sr.max(1)) / bpm)
+    }
+
+    /// Advances the arpeggiator clock by `frames` rendered samples.
+    /// Phase-based (not song-tick comparison), so the pattern keeps
+    /// stepping while stopped; a backward tick jump (loop wrap / seek)
+    /// resyncs the next boundary one step ahead instead of stalling.
+    pub fn tick(
+        &mut self,
+        frames: usize,
+        sample_rate: u32,
+        bpm: f32,
+        signature: TimeSignature,
+        now_tick: u64,
+        out: &mut FxOut,
+    ) {
         self.signature = signature;
-        self.last_tick = now;
-        let Some((_, _, _, gate)) = self.arp_config() else {
+        self.arp_sr = sample_rate.max(1);
+        if bpm.is_finite() && bpm > 0.0 {
+            self.arp_bpm = bpm;
+        }
+        let backward = now_tick < self.last_tick;
+        self.last_tick = now_tick;
+        self.arp_phase += frames as f64;
+        let Some((rate, _, _, _gate)) = self.arp_config() else {
             return;
         };
-        let _ = gate;
-        if let Some(off_tick) = self.gate_off_tick
-            && now >= off_tick
+        let step_samples = self.step_samples(rate);
+        if backward {
+            if self.next_step_phase.is_some() {
+                self.next_step_phase = Some(self.arp_phase + step_samples);
+            }
+            return;
+        }
+        if let Some(off) = self.gate_off_phase
+            && self.arp_phase >= off
         {
-            self.gate_off_tick = None;
+            self.gate_off_phase = None;
             for slot in self.arp_sounding.iter_mut().take(self.arp_sounding_count) {
                 if let Some(pitch) = slot.take() {
                     out.push(pitch, 0, false);
@@ -260,11 +302,11 @@ impl TrackNoteFxChain {
             }
             self.arp_sounding_count = 0;
         }
-        if let Some(next) = self.next_step_tick
-            && now >= next
+        if let Some(next) = self.next_step_phase
+            && self.arp_phase >= next
             && self.held.iter().any(Option::is_some)
         {
-            self.arp_step(now, out);
+            self.arp_step(out);
         }
     }
 
@@ -275,8 +317,8 @@ impl TrackNoteFxChain {
             }
         }
         self.arp_sounding_count = 0;
-        self.next_step_tick = None;
-        self.gate_off_tick = None;
+        self.next_step_phase = None;
+        self.gate_off_phase = None;
         self.arp_index = 0;
     }
 
@@ -304,20 +346,20 @@ impl TrackNoteFxChain {
         }
     }
 
-    fn arp_step(&mut self, now: u64, out: &mut FxOut) {
+    fn arp_step(&mut self, out: &mut FxOut) {
         let Some((rate, mode, octaves, gate)) = self.arp_config() else {
             return;
         };
         // Gate off the previous step first (if its gate window expired, the
         // tick() path already did; this covers back-to-back steps).
-        if self.gate_off_tick.is_some_and(|off| now >= off) {
+        if self.gate_off_phase.is_some_and(|off| self.arp_phase >= off) {
             for slot in self.arp_sounding.iter_mut().take(self.arp_sounding_count) {
                 if let Some(pitch) = slot.take() {
                     out.push(pitch, 0, false);
                 }
             }
             self.arp_sounding_count = 0;
-            self.gate_off_tick = None;
+            self.gate_off_phase = None;
         }
         // Pattern pitches: held notes expanded over octaves, in mode order.
         let mut pattern: [u8; 64] = [0; 64];
@@ -339,7 +381,7 @@ impl TrackNoteFxChain {
             }
         }
         if count == 0 {
-            self.next_step_tick = None;
+            self.next_step_phase = None;
             return;
         }
         let idx = match mode {
@@ -388,12 +430,9 @@ impl TrackNoteFxChain {
             self.arp_sounding[self.arp_sounding_count] = Some(pitch);
             self.arp_sounding_count += 1;
         }
-        let step_est = rate.ticks(self.signature).max(1);
-        self.next_step_tick = Some(now.saturating_add(step_est));
-        self.gate_off_tick = Some(
-            now.saturating_add((step_est as f32 * gate) as u64)
-                .max(now + 1),
-        );
+        let step_samples = self.step_samples(rate);
+        self.next_step_phase = Some(self.arp_phase + step_samples);
+        self.gate_off_phase = Some(self.arp_phase + (step_samples * f64::from(gate)).max(1.0));
     }
 }
 
@@ -500,15 +539,16 @@ mod tests {
             out_notes(&out)
         );
         let step = GridDivision::Eighth.ticks(sig);
+        // One eighth at 120 BPM / 48 kHz = 12000 samples.
         let mut out = FxOut::new();
-        chain.tick(step, sig, &mut out);
+        chain.tick(12_000, 48_000, 120.0, sig, step, &mut out);
         assert!(
             out.iter().any(|n| n.on && n.pitch == 64),
             "second step should play 64: {:?}",
             out_notes(&out)
         );
         let mut out = FxOut::new();
-        chain.tick(2 * step, sig, &mut out);
+        chain.tick(12_000, 48_000, 120.0, sig, 2 * step, &mut out);
         assert!(out.iter().any(|n| n.on && n.pitch == 67));
         // Releasing all held notes silences the pattern.
         let mut out = FxOut::new();
@@ -516,6 +556,61 @@ mod tests {
         chain.note_off(64, &mut out);
         chain.note_off(67, &mut out);
         assert!(out.iter().all(|n| !n.on));
+    }
+
+    #[test]
+    fn arpeggiator_steps_while_stopped_and_resyncs_on_backward_jump() {
+        // Regression test (audit #15 / test #2): phase-driven stepping
+        // continues with the transport stopped (now_tick frozen at 0)
+        // and resyncs cleanly across a backward seek instead of stalling.
+        let mut chain = TrackNoteFxChain::new();
+        let mut out = FxOut::new();
+        chain.set_configs(
+            &[NoteFxConfig::Arpeggiator {
+                enabled: true,
+                rate: GridDivision::Eighth,
+                mode: ArpMode::Up,
+                octaves: 1,
+                gate: 0.9,
+            }],
+            &mut out,
+        );
+        let sig = TimeSignature::FOUR_FOUR;
+        chain.note_on(60, 100, 10_000, &mut out);
+        chain.note_on(64, 100, 10_000, &mut out);
+        assert!(out.iter().any(|n| n.on && n.pitch == 60));
+        // Stopped transport (now_tick pinned at 0): the first call resyncs
+        // the boundary (backward from the note_on tick) without stepping…
+        let mut out = FxOut::new();
+        chain.tick(12_000, 48_000, 120.0, sig, 0, &mut out);
+        assert!(
+            !out.iter().any(|n| n.on),
+            "resync call must not burst: {:?}",
+            out_notes(&out)
+        );
+        // …and the next step interval fires normally while still stopped.
+        let mut out = FxOut::new();
+        chain.tick(12_000, 48_000, 120.0, sig, 0, &mut out);
+        assert!(
+            out.iter().any(|n| n.on && n.pitch == 64),
+            "stopped stepping should play 64: {:?}",
+            out_notes(&out)
+        );
+        // Forward jump, then a backward seek (loop wrap): resync, then
+        // stepping continues from the resynced boundary.
+        let mut out = FxOut::new();
+        chain.tick(12_000, 48_000, 120.0, sig, 480, &mut out);
+        assert!(out.iter().any(|n| n.on && n.pitch == 60));
+        let mut out = FxOut::new();
+        chain.tick(100, 48_000, 120.0, sig, 0, &mut out);
+        assert!(!out.iter().any(|n| n.on), "backward resync must not burst");
+        let mut out = FxOut::new();
+        chain.tick(12_000, 48_000, 120.0, sig, 0, &mut out);
+        assert!(
+            out.iter().any(|n| n.on && n.pitch == 64),
+            "stepping continues after backward jump: {:?}",
+            out_notes(&out)
+        );
     }
 
     #[test]

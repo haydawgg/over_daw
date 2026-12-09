@@ -52,6 +52,7 @@ impl DawApp {
             loaded.poll_editor();
             if loaded.take_params_rescan() {
                 self.clap.param_cache = None;
+                self.device_chain.param_cache.clear();
             }
             state_dirty |= loaded.take_state_dirty();
         }
@@ -117,6 +118,107 @@ impl DawApp {
             self.snapshot_clap_states_into_project();
             self.update_dirty_state();
         }
+    }
+
+    /// Removes one insert effect, remapping parameter-automation slots.
+    /// Callers snapshot live CLAP state first (see `main.rs` handling).
+    pub(crate) fn apply_fx_remove(&mut self, track_id: u64, fx_idx: usize) -> bool {
+        let Some(track) = self.project.track_mut(track_id) else {
+            return false;
+        };
+        if fx_idx >= track.clap_effects.len() {
+            return false;
+        }
+        track.clap_effects.remove(fx_idx);
+        let removed = fx_idx as u8;
+        track.remap_param_slots(|s| {
+            if s == removed + 1 {
+                None
+            } else if s > removed + 1 {
+                Some(s - 1)
+            } else {
+                Some(s)
+            }
+        });
+        true
+    }
+
+    /// Moves or copies an insert between slots/tracks. Cross-track moves
+    /// verify destination capacity BEFORE removing from the source, so a
+    /// full destination can never swallow the insert.
+    pub(crate) fn apply_fx_drop(
+        &mut self,
+        src_track: u64,
+        src_idx: usize,
+        dst_track: u64,
+        dst_idx: usize,
+        clone: bool,
+    ) -> bool {
+        let Some(cfg) = self
+            .project
+            .track(src_track)
+            .and_then(|t| t.clap_effects.get(src_idx).cloned())
+        else {
+            return false;
+        };
+        if clone {
+            let Some(track) = self.project.track_mut(dst_track) else {
+                return false;
+            };
+            if track.clap_effects.len() >= daw_core::MAX_TRACK_EFFECTS {
+                return false;
+            }
+            let at = dst_idx.min(track.clap_effects.len());
+            track.clap_effects.insert(at, cfg);
+            let inserted = at as u8;
+            track.remap_param_slots(|s| Some(if s > inserted { s + 1 } else { s }));
+            return true;
+        }
+        if src_track == dst_track {
+            let Some(track) = self.project.track_mut(dst_track) else {
+                return false;
+            };
+            let len = track.clap_effects.len();
+            let to = dst_idx.min(len.saturating_sub(1));
+            if to == src_idx {
+                return false;
+            }
+            let item = track.clap_effects.remove(src_idx);
+            track.clap_effects.insert(to, item);
+            let (a, b) = (src_idx as u8 + 1, to as u8 + 1);
+            track.remap_param_slots(|s| {
+                Some(if s == a {
+                    b
+                } else if a < b && s > a && s <= b {
+                    s - 1
+                } else if b < a && s >= b && s < a {
+                    s + 1
+                } else {
+                    s
+                })
+            });
+            return true;
+        }
+        // Cross-track move: capacity first, then source removal.
+        let dst_ok = self
+            .project
+            .track(dst_track)
+            .is_some_and(|t| t.clap_effects.len() < daw_core::MAX_TRACK_EFFECTS);
+        if !dst_ok {
+            return false;
+        }
+        let src_removed = self.apply_fx_remove(src_track, src_idx);
+        if !src_removed {
+            return false;
+        }
+        let Some(track) = self.project.track_mut(dst_track) else {
+            return false;
+        };
+        let at = dst_idx.min(track.clap_effects.len());
+        track.clap_effects.insert(at, cfg);
+        let inserted = at as u8;
+        track.remap_param_slots(|s| Some(if s > inserted { s + 1 } else { s }));
+        true
     }
 
     pub(crate) fn snapshot_clap_states_into_project(&mut self) {
@@ -345,6 +447,7 @@ impl DawApp {
 
         if state_loaded {
             self.clap.param_cache = None;
+            self.device_chain.param_cache.clear();
         }
         if let Some(err) = first_err {
             self.clap.error = Some(err.clone());

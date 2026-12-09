@@ -263,7 +263,10 @@ pub enum LiveMidiEvent {
 }
 
 /// Commands sent from the UI thread to the real-time audio engine via `rtrb`.
+// Fixed-size `Copy` payloads (modulators/note-FX) are deliberate: boxing
+// them would allocate on send and deallocate on the audio thread.
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum Command {
     /// Trigger a live note on `track_id` (on-screen keyboard / QWERTY / piano roll audition).
     NoteOn {
@@ -396,15 +399,17 @@ pub enum Command {
     },
     /// Enable or disable the master mono compatibility check.
     SetMasterMono(bool),
-    /// Replace a track's host modulators (compiled to fixed-size RT state by the engine).
+    /// Replace a track's host modulators. Fixed-size `Copy` payload so the
+    /// audio thread never allocates or deallocates handling it.
     SetTrackModulators {
         track_id: u64,
-        modulators: Vec<crate::model::TrackModulator>,
+        modulators: [Option<crate::model::FixedTrackModulator>; crate::model::MAX_MODULATORS],
     },
     /// Replace a track's pre-instrument note-FX chain configuration.
+    /// Fixed-size `Copy` payload, same RT guarantee as above.
     SetTrackNoteFx {
         track_id: u64,
-        note_fx: Vec<crate::model::NoteFxConfig>,
+        note_fx: [Option<crate::model::NoteFxConfig>; crate::model::MAX_NOTE_FX],
     },
     /// Swap a newly compiled sequence into the engine; the old one is returned via [`Garbage`].
     SwapSequence(Box<SequenceData>),

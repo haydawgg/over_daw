@@ -35,6 +35,11 @@ pub(crate) struct SampleBrowser {
     /// A file row is being dragged right now (drives the timeline's
     /// drop-target highlight while the drag is in flight).
     pub(crate) dragging: bool,
+    /// The browser panel last received a pointer press (scoped arrow-key
+    /// audition; cleared on outside press or when closed).
+    pub(crate) has_focus: bool,
+    /// Last frame's panel rect, for next frame's press hit-test.
+    pub(crate) panel_rect: egui::Rect,
     /// A background folder scan is in flight.
     pub(crate) is_scanning: bool,
     scan_session: Arc<AtomicU64>,
@@ -55,6 +60,8 @@ impl Default for SampleBrowser {
             favorites: Vec::new(),
             show_favorites_only: false,
             dragging: false,
+            has_focus: false,
+            panel_rect: egui::Rect::NOTHING,
             is_scanning: false,
             scan_session: Arc::new(AtomicU64::new(0)),
             scan_rx: None,
@@ -222,15 +229,20 @@ impl DawApp {
 
     pub(super) fn draw_sample_browser(&mut self, ui: &mut egui::Ui, ui_time: f64) {
         if !self.samples.open {
+            self.samples.has_focus = false;
             self.timeline.browser_file_dragging = false;
             return;
+        }
+        // Focus follows pointer presses against last frame's panel rect.
+        if let Some(origin) = ui.input(|i| i.pointer.press_origin()) {
+            self.samples.has_focus = self.samples.panel_rect.contains(origin);
         }
         self.samples.poll_scans();
         if self.samples.is_scanning {
             ui.ctx().request_repaint();
         }
         let mut open = true;
-        egui::Panel::right("sample_browser_panel")
+        let panel_resp = egui::Panel::right("sample_browser_panel")
             .resizable(true)
             .default_size(260.0)
             .min_size(180.0)
@@ -291,12 +303,11 @@ impl DawApp {
                 });
 
                 ui.add_space(4.0);
-                let filter_resp = ui.add(
+                let _filter_resp = ui.add(
                     egui::TextEdit::singleline(&mut self.samples.filter)
                         .hint_text("Filter files")
                         .desired_width(f32::INFINITY),
                 );
-                let filter_focused = filter_resp.has_focus();
                 ui.horizontal(|ui| {
                     if ui
                         .add(
@@ -326,12 +337,17 @@ impl DawApp {
                 let files = self.samples.filtered();
                 self.samples.dragging = false;
                 // Up/Down steps the selection and auditions immediately,
-                // unless the user is typing in the filter box.
-                if !filter_focused && !files.is_empty() {
-                    let (down, up) = ui.input(|input| {
+                // scoped to when this browser actually owns focus (a press
+                // inside the panel) so arrows elsewhere keep their meaning.
+                if self.samples.has_focus
+                    && crate::editor_shortcuts_allowed(ui.ctx())
+                    && !ui.ctx().text_edit_focused()
+                    && !files.is_empty()
+                {
+                    let (down, up) = ui.input_mut(|input| {
                         (
-                            input.key_pressed(egui::Key::ArrowDown),
-                            input.key_pressed(egui::Key::ArrowUp),
+                            input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
+                            input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
                         )
                     });
                     if down || up {
@@ -418,6 +434,9 @@ impl DawApp {
                         }
                     });
             });
+        if let Some(resp) = panel_resp {
+            self.samples.panel_rect = resp.response.rect;
+        }
         if !open {
             self.set_sample_browser_open(false);
         }
@@ -476,6 +495,61 @@ mod tests {
         browser.toggle_favorite(&kick);
         assert!(browser.filtered().is_empty());
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn arrow_down_without_browser_focus_does_not_audition() {
+        // Regression test (audit #12 / test #4): with the browser open
+        // but unfocused, ArrowDown must not change selection or preview.
+        let root = std::env::temp_dir().join(format!(
+            "overdaw-browser-arrows-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.wav"), b"x").unwrap();
+        std::fs::write(root.join("b.wav"), b"x").unwrap();
+
+        let mut app = DawApp::new();
+        app.samples.open = true;
+        app.samples.folders = vec![root.clone()];
+        app.samples.refresh();
+        // Folder scans are async now; seed the file list directly.
+        app.samples.files = vec![root.join("a.wav"), root.join("b.wav")];
+        let first = app.samples.files[0].clone();
+        app.samples.selected = Some(first.clone());
+        assert!(!app.samples.has_focus);
+
+        let ctx = egui::Context::default();
+        let mut frame = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 500.0),
+                )),
+                focused: true,
+                events: vec![egui::Event::Key {
+                    key: egui::Key::ArrowDown,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    app.draw_sample_browser(ui, 0.0);
+                });
+            },
+        );
+        frame.textures_delta.clear();
+        assert_eq!(app.samples.selected.as_deref(), Some(first.as_path()));
+        assert!(app.samples.previewing.is_none());
+        assert!(app.samples.preview_pending.is_none());
         let _ = std::fs::remove_dir_all(&root);
     }
 }
