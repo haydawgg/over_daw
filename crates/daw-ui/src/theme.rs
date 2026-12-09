@@ -2156,7 +2156,7 @@ impl Widget for Slider<'_> {
                         response.id.value(),
                     );
                 });
-                let steps = ui.input_mut(|i| {
+                let steps: f32 = ui.input_mut(|i| {
                     let modifiers = i.modifiers;
                     if modifiers.command || modifiers.ctrl || modifiers.alt {
                         return 0.0;
@@ -2176,7 +2176,13 @@ impl Widget for Slider<'_> {
                     steps
                 });
                 if steps != 0.0 {
-                    *self.value = self.denormalize(self.to_norm(*self.value) + steps * 0.01);
+                    if let Some(step) = self.step.filter(|s| *s > 0.0) {
+                        // Stepped sliders move in whole steps: the 1%-of-range
+                        // nudge below would round straight back off.
+                        *self.value += steps.signum() * step;
+                    } else {
+                        *self.value = self.denormalize(self.to_norm(*self.value) + steps * 0.01);
+                    }
                 }
             }
             let (lo, hi) = (*self.range.start(), *self.range.end());

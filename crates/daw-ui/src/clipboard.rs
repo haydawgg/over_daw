@@ -351,15 +351,22 @@ pub(crate) fn move_clips(
         clip.move_to(project, track, target, start);
     }
     if follow_automation {
-        for &(track, _, target, start, old_start, len) in &plan {
-            project.carry_automation_on_move(
-                track,
-                target,
-                old_start,
-                old_start + len,
-                start as i64 - old_start as i64,
-            );
-        }
+        // Batch extraction: every source span is taken before any point is
+        // inserted, so one clip's moved points cannot be shifted again by
+        // a later clip's span.
+        let moves: Vec<(u64, u64, u64, u64, i64)> = plan
+            .iter()
+            .map(|&(track, _, target, start, old_start, len)| {
+                (
+                    track,
+                    target,
+                    old_start,
+                    old_start + len,
+                    start as i64 - old_start as i64,
+                )
+            })
+            .collect();
+        project.carry_automation_batch(&moves);
     }
     Some(
         plan.into_iter()

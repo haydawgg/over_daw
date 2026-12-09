@@ -264,12 +264,23 @@ pub fn detect_transients(audio: &DecodedAudio, sensitivity: f32) -> Vec<usize> {
     if frames == 0 || sr == 0 {
         return Vec::new();
     }
+    // Silence (or DC at/below the noise floor) has no transients; without
+    // this guard the flux threshold collapses to 0 and every block matches.
+    let peak_sample = audio.left[..frames]
+        .iter()
+        .chain(audio.right[..frames].iter())
+        .fold(0.0_f32, |acc, &s| acc.max(s.abs()));
+    if peak_sample <= 1e-6 {
+        return Vec::new();
+    }
     let hop = 128_usize.min(frames.max(1));
     let n_blocks = frames.div_ceil(hop);
     // Energy flux per block (mono mix, plus a simple first-difference HF emphasis).
     let mut flux: Vec<f32> = Vec::with_capacity(n_blocks);
     let mut prev_energy = 0.0_f32;
-    let mut prev_sample = 0.0_f32;
+    // Seed with the first sample so constant DC reads as zero flux rather
+    // than an onset edge at frame 0.
+    let mut prev_sample = 0.5 * (audio.left[0] + audio.right[0]);
     for block in 0..n_blocks {
         let start = block * hop;
         let end = ((block + 1) * hop).min(frames);
@@ -300,7 +311,7 @@ pub fn detect_transients(audio: &DecodedAudio, sensitivity: f32) -> Vec<usize> {
     let mut out: Vec<usize> = Vec::new();
     let mut last_block: Option<usize> = None;
     for (i, &f) in flux.iter().enumerate() {
-        if f < threshold {
+        if f <= threshold {
             continue;
         }
         let is_local_max =
@@ -316,6 +327,27 @@ pub fn detect_transients(audio: &DecodedAudio, sensitivity: f32) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use std::f32::consts::TAU;
+
+    #[test]
+    fn detect_transients_returns_empty_on_silence_and_dc() {
+        let silent = DecodedAudio {
+            sample_rate: 48_000,
+            left: vec![0.0; 48_000],
+            right: vec![0.0; 48_000],
+            peaks: Vec::new(),
+        };
+        assert!(detect_transients(&silent, 1.0).is_empty());
+        let dc = DecodedAudio {
+            sample_rate: 48_000,
+            left: vec![0.5; 48_000],
+            right: vec![0.5; 48_000],
+            peaks: Vec::new(),
+        };
+        assert!(
+            detect_transients(&dc, 1.0).is_empty(),
+            "constant DC has no transients"
+        );
+    }
 
     #[test]
     fn detect_transients_finds_spaced_impulses() {

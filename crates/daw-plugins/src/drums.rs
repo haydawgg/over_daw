@@ -337,9 +337,19 @@ impl Kernel for Drums {
         }
     }
 
+    fn sync_params(&mut self, params: &[f32]) {
+        // Triggers read the cached copy, so keep it current before events
+        // (e.g. a tick-0 hit right after a preset load).
+        let count = params.len().min(PARAMS.len());
+        self.params[..count].copy_from_slice(&params[..count]);
+    }
+
     fn publish_meter(&self) -> u32 {
-        // Bitmask of voices sounding right now (1 << piece index), for pad flashes.
-        self.voices
+        // Bitmask of voices sounding right now (1 << piece index), for pad
+        // flashes. Encoded as f32 bits like every other meter: the host
+        // decodes with `f32::from_bits`, so a raw mask would read as ~0.
+        let mask = self
+            .voices
             .iter()
             .enumerate()
             .fold(0_u32, |mask, (idx, voice)| {
@@ -348,7 +358,8 @@ impl Kernel for Drums {
                 } else {
                     mask
                 }
-            })
+            });
+        (mask as f32).to_bits()
     }
 
     fn render(&mut self, params: &[f32], left: &mut [f32], right: &mut [f32]) {
@@ -368,5 +379,27 @@ impl Kernel for Drums {
             *l = (sum_l * drive).tanh() / drive.sqrt() * level;
             *r = (sum_r * drive).tanh() / drive.sqrt() * level;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tick_zero_hit_uses_synced_preset_params() {
+        // A preset load followed by a hit at sample 0 (no preceding render)
+        // must trigger with the preset's Kick Tune/Decay, not defaults.
+        // `sync_params` is what the processor calls before the event loop.
+        let mut drums = Drums::new(48_000.0, 512);
+        let mut params: Vec<f32> = PARAMS.iter().map(|spec| spec.default as f32).collect();
+        params[KICK_TUNE] = 42.0; // "Punchy 808"
+        params[KICK_DECAY] = 0.9;
+        drums.sync_params(&params);
+        drums.note_on(36, 1.0);
+        let kick = &drums.voices[0];
+        assert!(kick.piece == Piece::Kick);
+        assert_eq!(kick.freq, 42.0);
+        assert_eq!(kick.amp_coef, decay_coefficient(0.9, 48_000.0));
     }
 }

@@ -272,7 +272,7 @@ pub fn export_project_to_midi_bytes(project: &Project) -> Result<Vec<u8>, MidiFi
         let mut events: Vec<(u64, u8, ExportEvent)> = Vec::new();
 
         for clip in &track.clips {
-            if clip.length_ticks == 0 {
+            if clip.length_ticks == 0 || clip.muted {
                 continue;
             }
             let clip_end = clip.start_tick.saturating_add(clip.length_ticks);
@@ -420,6 +420,20 @@ mod tests {
         assert_eq!(imported.tracks[1].notes[0].velocity, 112);
         assert_eq!(imported.tracks[1].notes[0].start_tick, 960);
         assert_eq!(imported.tracks[1].notes[0].duration_ticks, 480);
+    }
+
+    #[test]
+    fn midi_export_skips_muted_clips() {
+        let mut project = Project::demo_4bar();
+        for track in &mut project.tracks {
+            for clip in &mut track.clips {
+                clip.muted = true;
+            }
+        }
+        let bytes = export_project_to_midi_bytes(&project).expect("export MIDI");
+        let imported = import_midi_bytes(&bytes).expect("import MIDI");
+        let total_notes: usize = imported.tracks.iter().map(|t| t.notes.len()).sum();
+        assert_eq!(total_notes, 0, "muted clips export no note events");
     }
 
     #[test]

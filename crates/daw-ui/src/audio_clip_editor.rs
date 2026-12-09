@@ -639,9 +639,15 @@ impl AudioClipEditor {
             };
             self.drag = if let Some(idx) = warp_hit {
                 AudioEditorDrag::Warp(idx)
-            } else if near_handle(origin.x, fade_in_x) && origin.x >= wave_rect.left() {
+            } else if near_handle(origin.x, fade_in_x)
+                && origin.x >= wave_rect.left()
+                && origin.y >= wave_rect.top() + 16.0
+            {
                 AudioEditorDrag::FadeIn
-            } else if near_handle(origin.x, fade_out_x) && origin.x <= wave_rect.right() {
+            } else if near_handle(origin.x, fade_out_x)
+                && origin.x <= wave_rect.right()
+                && origin.y >= wave_rect.top() + 16.0
+            {
                 AudioEditorDrag::FadeOut
             } else if alt && origin.y >= wave_rect.top() + 16.0 {
                 AudioEditorDrag::Slip {
@@ -763,16 +769,49 @@ impl AudioClipEditor {
             };
             let lo_tick = clip.start_tick.saturating_add(1);
             let hi_tick = clip.end_tick().saturating_sub(1);
+            let clip_end_secs = clip.offset_secs + clip.source_duration_secs(&project.tempo_map());
             if hi_tick >= lo_tick
                 && let Some(ac) = project.audio_clip_mut(track_id, clip_id)
             {
-                ac.warp_markers.push(daw_core::WarpMarker {
-                    source_secs: source_at_x(pos.x),
-                    clip_tick: snapped.clamp(lo_tick, hi_tick),
-                });
-                ac.warp_markers.sort_by_key(|m| m.clip_tick);
-                out.audio_clips_dirty = true;
-                out.discrete_edited = true;
+                let tick = snapped.clamp(lo_tick, hi_tick);
+                // Duplicate ticks are rejected; the source position comes
+                // from piecewise-linear interpolation between the
+                // neighbouring markers (or clip bounds) so the marker
+                // sequence stays strictly monotonic in both axes.
+                if !ac.warp_markers.iter().any(|m| m.clip_tick == tick) {
+                    let (prev_tick, prev_secs) = ac
+                        .warp_markers
+                        .iter()
+                        .filter(|m| m.clip_tick < tick)
+                        .max_by_key(|m| m.clip_tick)
+                        .map_or((clip.start_tick, clip.offset_secs), |m| {
+                            (m.clip_tick, m.source_secs)
+                        });
+                    let (next_tick, next_secs) = ac
+                        .warp_markers
+                        .iter()
+                        .filter(|m| m.clip_tick > tick)
+                        .min_by_key(|m| m.clip_tick)
+                        .map_or((clip.end_tick(), clip_end_secs), |m| {
+                            (m.clip_tick, m.source_secs)
+                        });
+                    let source_secs = if next_tick > prev_tick {
+                        prev_secs
+                            + (next_secs - prev_secs)
+                                * ((tick - prev_tick) as f64 / (next_tick - prev_tick) as f64)
+                    } else {
+                        prev_secs
+                    };
+                    if source_secs > prev_secs && source_secs < next_secs {
+                        ac.warp_markers.push(daw_core::WarpMarker {
+                            source_secs,
+                            clip_tick: tick,
+                        });
+                        ac.warp_markers.sort_by_key(|m| m.clip_tick);
+                        out.audio_clips_dirty = true;
+                        out.discrete_edited = true;
+                    }
+                }
             }
         }
         if wave_resp.secondary_clicked()
@@ -827,6 +866,27 @@ impl crate::DawApp {
             self.set_status("No transients detected in this clip", true, ui_time);
             return;
         }
+        // Slice the buffer to the clip window first: packed audio and
+        // slice frames are rebased to the window (last slice capped at
+        // the window length instead of running to the file end).
+        let window_start_frame = ((window_start * sr).round() as usize).min(buf.left.len());
+        let window_end_frame = ((window_end * sr).round() as usize)
+            .min(buf.left.len())
+            .max(window_start_frame);
+        let win_left: Vec<f32> = buf.left[window_start_frame..window_end_frame].to_vec();
+        let win_right: Vec<f32> = buf.right[window_start_frame..window_end_frame].to_vec();
+        let win_len = win_left.len();
+        // Trigger keys run 36..=127 (92 slices); extras are dropped.
+        let mut transients: Vec<usize> = transients
+            .into_iter()
+            .map(|frame| frame.saturating_sub(window_start_frame))
+            .filter(|&frame| frame < win_len)
+            .collect();
+        transients.truncate(92);
+        if transients.is_empty() {
+            self.set_status("No transients detected in this clip", true, ui_time);
+            return;
+        }
         let before = self.project.clone();
         let Some(new_track) = self.project.add_track("Sliced Sampler") else {
             self.set_status("Maximum tracks reached", true, ui_time);
@@ -836,15 +896,15 @@ impl crate::DawApp {
             .iter()
             .enumerate()
             .map(|(index, &frame)| {
-                let end = transients.get(index + 1).copied().unwrap_or(buf.left.len());
+                let end = transients.get(index + 1).copied().unwrap_or(win_len);
                 (frame as u32, end as u32)
             })
             .collect();
         let state_blob: std::sync::Arc<[u8]> = daw_engine::clap_host::pack_sliced_sampler_state(
             &[],
             buf.sample_rate,
-            &buf.left,
-            &buf.right,
+            &win_left,
+            &win_right,
             36,
             &slices,
         )
@@ -859,8 +919,10 @@ impl crate::DawApp {
             });
         }
         let clip_ticks_for_frame = |frame: usize| -> u64 {
+            // `frame` is rebased to the clip window; restore the file frame.
+            let abs_frame = window_start_frame + frame;
             let frac = if window_secs > 0.0 {
-                ((frame as f64 / sr - clip.offset_secs) / window_secs).clamp(0.0, 1.0)
+                ((abs_frame as f64 / sr - clip.offset_secs) / window_secs).clamp(0.0, 1.0)
             } else {
                 0.0
             };

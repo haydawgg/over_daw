@@ -862,7 +862,7 @@ impl TransportBar {
         let sig = transport.time_signature;
         let ticks_per_bar = sig.ticks_per_bar().max(1);
         let total_ticks = u64::from(total_display_bars.max(4)) * ticks_per_bar;
-        let desired_size = egui::vec2(ui.available_width().max(120.0), 20.0);
+        let desired_size = egui::vec2(ui.available_width().max(120.0), 28.0);
         let (rect, resp) = ui.allocate_exact_size(desired_size, egui::Sense::click_and_drag());
         let resp = resp
             .on_hover_text("Click to seek · drag the highlighted window to scroll the arrangement");
@@ -970,9 +970,9 @@ impl TransportBar {
             }
         }
 
-        let lane_height = (rect.height() - 17.0) / tracks.len().max(1) as f32;
+        let lane_height = (rect.height() - 15.0) / tracks.len().max(1) as f32;
         for (index, track) in tracks.iter().enumerate() {
-            let y = rect.top() + 16.0 + index as f32 * lane_height;
+            let y = rect.top() + 13.0 + index as f32 * lane_height;
             let color = crate::track_accent_color(track);
             let intervals = track
                 .clips

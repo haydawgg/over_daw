@@ -183,6 +183,12 @@ pub trait Kernel: Send + Sized + 'static {
     fn reset(&mut self);
     fn note_on(&mut self, _key: u8, _velocity: f32) {}
     fn note_off(&mut self, _key: u8) {}
+    /// Copies the current effective parameter values into kernel-local
+    /// state. Called before the event loop and after every parameter
+    /// event, so events handled at sample 0 (and freshly loaded presets)
+    /// already see current values instead of activation defaults. Kernels
+    /// that cache parameters for `note_on`-time use override this.
+    fn sync_params(&mut self, _params: &[f32]) {}
     /// Silences every voice immediately.
     fn choke(&mut self) {
         self.reset();
@@ -291,6 +297,10 @@ pub struct BuiltinMainThread<'a, K> {
 pub struct BuiltinProcessor<'a, K> {
     kernel: K,
     shared: &'a SharedParams,
+    /// Sustain pedal (CC 64) state: while `damper` is down, note-offs are
+    /// latched into `sustained` instead of reaching the kernel.
+    damper: bool,
+    sustained: [bool; 128],
     params: [f32; MAX_PARAMS],
     /// Non-destructive host modulation offsets (PARAM_MOD), indexed like params.
     mod_offsets: [f32; MAX_PARAMS],
@@ -506,12 +516,15 @@ impl<K: Kernel> PluginStateImpl for BuiltinMainThread<'_, K> {
             output.write_all(&spec.id.to_le_bytes())?;
             output.write_all(&self.shared.get(index).to_le_bytes())?;
         }
+        // Always emit the extra section, even when empty: an explicit
+        // empty `ODX1` clears a previously loaded extra on load (e.g. Undo
+        // restoring a sampler with no sample), while blobs written by
+        // param-only presets carry no marker at all and stay
+        // non-destructive.
         let extra = self.shared.extra_bytes();
-        if !extra.is_empty() {
-            output.write_all(EXTRA_MAGIC)?;
-            output.write_all(&(extra.len() as u32).to_le_bytes())?;
-            output.write_all(&extra)?;
-        }
+        output.write_all(EXTRA_MAGIC)?;
+        output.write_all(&(extra.len() as u32).to_le_bytes())?;
+        output.write_all(&extra)?;
         Ok(())
     }
 
@@ -582,6 +595,8 @@ impl<'a, K: Kernel> PluginAudioProcessor<'a, SharedParams, BuiltinMainThread<'a,
         Ok(Self {
             kernel,
             shared,
+            damper: false,
+            sustained: [false; 128],
             params: [0.0; MAX_PARAMS],
             mod_offsets: [0.0; MAX_PARAMS],
             effective_params: [0.0; MAX_PARAMS],
@@ -608,6 +623,10 @@ impl<'a, K: Kernel> PluginAudioProcessor<'a, SharedParams, BuiltinMainThread<'a,
         for index in 0..K::INFO.params.len() {
             self.params[index] = self.shared.get(index) as f32;
         }
+        // Publish current values into the kernel before any event runs, so
+        // a note at sample 0 uses freshly loaded/edited parameters.
+        compute_effective::<K>(&self.params, &self.mod_offsets, &mut self.effective_params);
+        self.kernel.sync_params(&self.effective_params[..]);
         // Hosts may call process with no buffers just to deliver parameter changes, so the
         // event loop below always runs, rendering into empty slices when there is no audio.
         // Copy the sidechain port (if declared and connected) into scratch
@@ -704,6 +723,9 @@ impl<'a, K: Kernel> PluginAudioProcessor<'a, SharedParams, BuiltinMainThread<'a,
                 self.shared,
                 &mut self.params,
                 &mut self.mod_offsets,
+                &mut self.effective_params,
+                &mut self.damper,
+                &mut self.sustained,
                 event,
             );
         }
@@ -740,6 +762,8 @@ impl<'a, K: Kernel> PluginAudioProcessor<'a, SharedParams, BuiltinMainThread<'a,
 
     fn reset(&mut self) {
         self.mod_offsets.fill(0.0);
+        self.damper = false;
+        self.sustained.fill(false);
         self.kernel.reset();
     }
 }
@@ -779,31 +803,78 @@ fn compute_effective<K: Kernel>(
     }
 }
 
+/// Note-off through the sustain pedal: while the damper is down the key
+/// is latched in `sustained` and released when the pedal comes up.
+fn dispatch_note_off<K: Kernel>(
+    kernel: &mut K,
+    damper: &mut bool,
+    sustained: &mut [bool; 128],
+    key: u8,
+) {
+    let key = key.min(127);
+    if *damper {
+        sustained[usize::from(key)] = true;
+    } else {
+        kernel.note_off(key);
+    }
+}
+
+/// Releases every pedal-latched key (pedal up transition).
+fn release_sustained<K: Kernel>(kernel: &mut K, sustained: &mut [bool; 128]) {
+    for (key, latched) in sustained.iter_mut().enumerate() {
+        if *latched {
+            *latched = false;
+            kernel.note_off(key as u8);
+        }
+    }
+}
+
+fn clear_pedal(damper: &mut bool, sustained: &mut [bool; 128]) {
+    *damper = false;
+    sustained.fill(false);
+}
+
+#[allow(clippy::too_many_arguments)]
 fn handle_event<K: Kernel>(
     kernel: &mut K,
     shared: &SharedParams,
     params: &mut [f32; MAX_PARAMS],
     mod_offsets: &mut [f32; MAX_PARAMS],
+    effective_params: &mut [f32; MAX_PARAMS],
+    damper: &mut bool,
+    sustained: &mut [bool; 128],
     event: &UnknownEvent,
 ) {
     {
         match event.as_core_event() {
             Some(CoreEventSpace::NoteOn(note)) => {
                 if let Match::Specific(key) = note.key() {
+                    let key = key.min(127) as u8;
                     if note.velocity() > 0.0 {
-                        kernel.note_on(key.min(127) as u8, note.velocity() as f32);
+                        // A re-struck key is no longer pedal-latched.
+                        sustained[usize::from(key)] = false;
+                        kernel.note_on(key, note.velocity() as f32);
                     } else {
-                        kernel.note_off(key.min(127) as u8);
+                        dispatch_note_off(kernel, damper, sustained, key);
                     }
                 }
             }
             Some(CoreEventSpace::NoteOff(note)) => match note.key() {
-                Match::Specific(key) => kernel.note_off(key.min(127) as u8),
-                Match::All => (0..128).for_each(|key| kernel.note_off(key)),
+                Match::Specific(key) => {
+                    dispatch_note_off(kernel, damper, sustained, key.min(127) as u8)
+                }
+                Match::All => {
+                    (0..128).for_each(|key| dispatch_note_off(kernel, damper, sustained, key as u8))
+                }
             },
-            Some(CoreEventSpace::NoteChoke(_)) => kernel.choke(),
+            Some(CoreEventSpace::NoteChoke(_)) => {
+                clear_pedal(damper, sustained);
+                kernel.choke();
+            }
             Some(CoreEventSpace::ParamValue(_)) => {
                 apply_param_events(shared, [event], &K::INFO, Some(params));
+                compute_effective::<K>(params, mod_offsets, effective_params);
+                kernel.sync_params(&effective_params[..]);
             }
             Some(CoreEventSpace::ParamMod(ev)) => {
                 // Non-destructive: only the offset changes; the shared
@@ -812,19 +883,39 @@ fn handle_event<K: Kernel>(
                     && let Some((index, _)) = K::INFO.spec(param_id.get())
                 {
                     mod_offsets[index] = ev.amount() as f32;
+                    compute_effective::<K>(params, mod_offsets, effective_params);
+                    kernel.sync_params(&effective_params[..]);
                 }
             }
             Some(CoreEventSpace::Midi(midi)) => {
                 let [status, data1, data2] = midi.data();
                 match status & 0xF0 {
-                    0x90 if data2 > 0 => kernel.note_on(data1 & 0x7F, f32::from(data2) / 127.0),
-                    0x80 | 0x90 => kernel.note_off(data1 & 0x7F),
+                    0x90 if data2 > 0 => {
+                        let key = data1 & 0x7F;
+                        sustained[usize::from(key)] = false;
+                        kernel.note_on(key, f32::from(data2) / 127.0);
+                    }
+                    0x80 | 0x90 => dispatch_note_off(kernel, damper, sustained, data1 & 0x7F),
                     0xE0 => {
                         let bend = (i32::from(data2 & 0x7F) << 7 | i32::from(data1 & 0x7F)) - 8192;
                         kernel.pitch_bend(bend as f32 / 8192.0 * PITCH_BEND_RANGE);
                     }
-                    0xB0 if data1 == 120 => kernel.choke(),
-                    0xB0 if data1 == 123 => (0..128).for_each(|key| kernel.note_off(key)),
+                    0xB0 if data1 == 64 => {
+                        if data2 >= 64 {
+                            *damper = true;
+                        } else {
+                            *damper = false;
+                            release_sustained(kernel, sustained);
+                        }
+                    }
+                    0xB0 if data1 == 120 => {
+                        clear_pedal(damper, sustained);
+                        kernel.choke();
+                    }
+                    0xB0 if data1 == 123 => {
+                        clear_pedal(damper, sustained);
+                        (0..128).for_each(|key| kernel.note_off(key));
+                    }
                     _ => {}
                 }
             }
@@ -836,6 +927,8 @@ fn handle_event<K: Kernel>(
 impl<K: Kernel> PluginAudioProcessorParams for BuiltinProcessor<'_, K> {
     fn flush(&mut self, input: &InputEvents, _output: &mut OutputEvents) {
         apply_param_events(self.shared, input, &K::INFO, Some(&mut self.params));
+        compute_effective::<K>(&self.params, &self.mod_offsets, &mut self.effective_params);
+        self.kernel.sync_params(&self.effective_params[..]);
     }
 }
 
@@ -921,5 +1014,55 @@ mod tests {
         let stepped = ParamSpec::new(4, "Ratio", 1.0, 8.0, 2.0, Unit::Multiplier).stepped();
         assert_eq!(stepped.clamp(2.6), 3.0);
         assert_eq!(stepped.clamp(f64::NAN), 2.0);
+    }
+
+    #[test]
+    fn sustain_pedal_holds_fm_keys_until_pedal_up() {
+        use crate::keys::FmKeys;
+
+        let params: Vec<f32> = FmKeys::INFO
+            .params
+            .iter()
+            .map(|spec| spec.default as f32)
+            .collect();
+        let mut keys = FmKeys::new(48_000.0, 512);
+        let mut damper = false;
+        let mut sustained = [false; 128];
+        let mut left = vec![0.0_f32; 512];
+        let mut right = vec![0.0_f32; 512];
+        let render_peak = |keys: &mut FmKeys, left: &mut [f32], right: &mut [f32]| {
+            left.fill(0.0);
+            right.fill(0.0);
+            keys.render(&params, left, right);
+            left.iter()
+                .chain(right.iter())
+                .fold(0.0_f32, |peak, s| peak.max(s.abs()))
+        };
+
+        assert!(!damper);
+        keys.note_on(60, 1.0);
+        assert!(render_peak(&mut keys, &mut left, &mut right) > 0.01);
+
+        // CC 64 down (127): the note-off latches instead of releasing.
+        damper = true;
+        dispatch_note_off(&mut keys, &mut damper, &mut sustained, 60);
+        assert!(sustained[60]);
+        assert!(
+            render_peak(&mut keys, &mut left, &mut right) > 0.01,
+            "held by the pedal"
+        );
+
+        // CC 64 up (0): sustained keys finally release and decay away.
+        damper = false;
+        assert!(!damper);
+        release_sustained(&mut keys, &mut sustained);
+        assert!(!sustained[60]);
+        for _ in 0..200 {
+            render_peak(&mut keys, &mut left, &mut right);
+        }
+        assert!(
+            render_peak(&mut keys, &mut left, &mut right) < 0.01,
+            "released on pedal up"
+        );
     }
 }

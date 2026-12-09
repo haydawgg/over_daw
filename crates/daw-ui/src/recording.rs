@@ -475,6 +475,16 @@ impl DawApp {
     }
 
     pub(super) fn start_recording(&mut self, ui_time: f64) {
+        // A parked take must be retried/saved/discarded first: recording over
+        // it would silently overwrite it when the new take fails to land.
+        if self.recording.unsaved_take.is_some() {
+            self.set_status("Save or discard the unsaved take first", true, ui_time);
+            return;
+        }
+        if self.recording.session.is_some() {
+            self.set_status("Finish the current recording first", true, ui_time);
+            return;
+        }
         if self.channels.is_none() {
             return;
         }
@@ -1129,7 +1139,17 @@ impl DawApp {
         }
         // The take failed to land: park it instead of dropping it on the
         // floor. The session is already gone, so transport is unlocked; the
-        // banner offers Retry / Save Take As… / Discard.
+        // banner offers Retry / Save Take As… / Discard. Never overwrite a
+        // previously parked take — it is the only copy of that performance.
+        if self.recording.unsaved_take.is_some() {
+            self.set_status(
+                "Recording couldn't be saved and the earlier unsaved take was kept — \
+                 the new recording was not saved",
+                true,
+                ui_time,
+            );
+            return false;
+        }
         self.recording.unsaved_take = Some(UnsavedTake {
             track_id,
             start_tick,
@@ -2169,6 +2189,195 @@ mod tests {
         assert!(matches!(
             app.files.pending_action,
             Some(crate::project_files::ProjectAction::Close)
+        ));
+    }
+
+    fn midi_recording_session(track_id: u64) -> RecordSession {
+        RecordSession {
+            track_id,
+            phase: RecordPhase::Recording {
+                start_tick: 0,
+                active_notes: HashMap::new(),
+                notes: vec![MidiNote {
+                    id: 0,
+                    pitch: 60,
+                    velocity: 100,
+                    start_tick: 0,
+                    duration_ticks: 480,
+                }],
+                control_events: Vec::new(),
+                loop_len_ticks: 0,
+                wrap_count: 0,
+                last_raw_tick: 0,
+                prev_playhead_tick: 0,
+                audio_pass_frames: Vec::new(),
+            },
+            audio: None,
+        }
+    }
+
+    #[test]
+    fn guard_save_commits_the_active_take_before_replacing_the_project() {
+        let path = std::env::temp_dir().join(format!(
+            "overdaw-guard-save-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut app = DawApp::new();
+        app.current_project_path = Some(path.clone());
+        let track_id = app.project.tracks[0].id;
+        app.recording.session = Some(midi_recording_session(track_id));
+        app.files.pending_action = Some(crate::project_files::ProjectAction::New);
+
+        app.apply_project_guard_choice("Save", 0.0);
+
+        assert!(app.recording.session.is_none(), "session resolved");
+        let saved = daw_core::Project::load_from_file(&path).unwrap();
+        let track = saved
+            .tracks
+            .iter()
+            .find(|t| t.id == track_id)
+            .expect("recorded track in saved project");
+        assert!(
+            track
+                .clips
+                .iter()
+                .any(|c| c.notes.iter().any(|n| n.pitch == 60)),
+            "saved project contains the committed take"
+        );
+        assert_eq!(app.project.name, "Untitled", "New applied after the save");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn guard_discard_changes_ends_the_active_recording_without_a_clip() {
+        let mut app = DawApp::new();
+        let track_id = app.project.tracks[0].id;
+        app.recording.session = Some(midi_recording_session(track_id));
+        app.files.pending_action = Some(crate::project_files::ProjectAction::New);
+
+        app.apply_project_guard_choice("Discard Changes", 0.0);
+
+        assert!(app.recording.session.is_none(), "session ended cleanly");
+        assert_eq!(app.project.name, "Untitled", "New applied");
+        assert!(
+            app.project.tracks.iter().all(|t| t.clips.is_empty()),
+            "discarded take left no clip behind"
+        );
+    }
+
+    #[test]
+    fn guard_discard_take_only_does_not_apply_the_action_during_recording() {
+        let mut app = DawApp::new();
+        app.project.name = "Keep Me".to_owned();
+        let track_id = app.project.tracks[0].id;
+        app.recording.unsaved_take = Some(UnsavedTake {
+            track_id,
+            start_tick: 0,
+            samples: vec![0.0, 0.0],
+            sample_rate: 48_000,
+            dropped: 0,
+            take_offsets: Vec::new(),
+            loop_span: None,
+        });
+        app.recording.session = Some(midi_recording_session(track_id));
+        app.files.pending_action = Some(crate::project_files::ProjectAction::New);
+
+        app.apply_project_guard_choice("Discard Take Only", 0.0);
+
+        assert!(
+            app.recording.unsaved_take.is_none(),
+            "parked take discarded"
+        );
+        assert!(
+            app.recording.session.is_some(),
+            "active recording untouched"
+        );
+        assert_eq!(app.project.name, "Keep Me", "action must not apply yet");
+        assert!(matches!(
+            app.files.pending_action,
+            Some(crate::project_files::ProjectAction::New)
+        ));
+    }
+
+    #[test]
+    fn start_recording_refuses_while_a_take_is_parked() {
+        let mut app = DawApp::new();
+        let track_id = app.project.tracks[0].id;
+        app.recording.unsaved_take = Some(UnsavedTake {
+            track_id,
+            start_tick: 0,
+            samples: vec![0.0, 0.0],
+            sample_rate: 48_000,
+            dropped: 0,
+            take_offsets: Vec::new(),
+            loop_span: None,
+        });
+
+        app.start_recording(0.0);
+
+        assert!(app.recording.session.is_none(), "recording must not start");
+        assert!(
+            app.recording.unsaved_take.is_some(),
+            "parked take survives the refused start"
+        );
+    }
+
+    #[test]
+    fn undo_redo_and_history_jump_are_guarded_during_recording() {
+        let mut app = DawApp::new();
+        let before = app.project.clone();
+        app.project.name = "Edited".to_owned();
+        app.history.record_snapshot(&before);
+        let track_id = app.project.tracks[0].id;
+        app.recording.session = Some(midi_recording_session(track_id));
+
+        app.perform_undo(0.0);
+        assert_eq!(app.project.name, "Edited", "undo must not fire mid-take");
+        app.jump_history(-1, 0.0);
+        assert_eq!(app.project.name, "Edited", "history jump must not fire");
+        app.perform_redo(0.0);
+        assert_eq!(app.project.name, "Edited", "redo must not fire mid-take");
+        assert!(
+            app.recording.session.is_some(),
+            "session survives the refused history operations"
+        );
+    }
+
+    #[test]
+    fn guard_save_with_parked_take_routes_to_save_take_as() {
+        let mut app = DawApp::new();
+        app.project.name = "Keep Me".to_owned();
+        app.current_project_path = Some(std::path::PathBuf::from("song.json"));
+        let track_id = app.project.tracks[0].id;
+        app.recording.unsaved_take = Some(UnsavedTake {
+            track_id,
+            start_tick: 0,
+            samples: vec![0.0, 0.0],
+            sample_rate: 48_000,
+            dropped: 0,
+            take_offsets: Vec::new(),
+            loop_span: None,
+        });
+        app.files.pending_action = Some(crate::project_files::ProjectAction::New);
+
+        app.apply_project_guard_choice("Save", 0.0);
+
+        assert!(
+            matches!(
+                app.files.picker,
+                Some(crate::project_files::FilePicker::SaveTakeAs)
+            ),
+            "parked take must be saved explicitly before replacing"
+        );
+        assert_eq!(app.project.name, "Keep Me", "project not replaced yet");
+        assert!(app.recording.unsaved_take.is_some(), "take not dropped");
+        assert!(matches!(
+            app.files.pending_action,
+            Some(crate::project_files::ProjectAction::New)
         ));
     }
 }

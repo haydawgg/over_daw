@@ -182,6 +182,7 @@ impl TempoLane {
         });
         if let Some(mut edit) = self.editor {
             let mut open = true;
+            let mut applied = false;
             egui::Window::new("Tempo Change")
                 .id(egui::Id::unique("arrangement_tempo_change"))
                 .open(&mut open)
@@ -207,11 +208,14 @@ impl TempoLane {
                         .add(crate::theme::Button::primary("Apply").small())
                         .clicked()
                     {
+                        // Apply closes the modal even when the value was
+                        // already correct (apply_edit reports no change).
+                        applied = true;
                         changed |= apply_edit(project, edit, false);
                         ui.close();
                     }
                 });
-            self.editor = (open && !changed).then_some(edit);
+            self.editor = (open && !changed && !applied).then_some(edit);
         }
         changed
     }

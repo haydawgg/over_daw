@@ -514,6 +514,11 @@ impl DawApp {
                             std::cmp::Ordering::Equal => None,
                             std::cmp::Ordering::Greater => Some(s - 1),
                         });
+                        track.remap_modulator_slots(|s| match s.cmp(&slot) {
+                            std::cmp::Ordering::Less => Some(s),
+                            std::cmp::Ordering::Equal => None,
+                            std::cmp::Ordering::Greater => Some(s - 1),
+                        });
                     }
                     ChainEdit::MoveUp if index > 0 && index < len => {
                         track.clap_effects.swap(index - 1, index);
@@ -526,10 +531,28 @@ impl DawApp {
                                 s
                             })
                         });
+                        track.remap_modulator_slots(|s| {
+                            Some(if s == slot {
+                                s - 1
+                            } else if s == slot - 1 {
+                                slot
+                            } else {
+                                s
+                            })
+                        });
                     }
                     ChainEdit::MoveDown if index + 1 < len => {
                         track.clap_effects.swap(index, index + 1);
                         track.remap_param_slots(|s| {
+                            Some(if s == slot {
+                                s + 1
+                            } else if s == slot + 1 {
+                                slot
+                            } else {
+                                s
+                            })
+                        });
+                        track.remap_modulator_slots(|s| {
                             Some(if s == slot {
                                 s + 1
                             } else if s == slot + 1 {
@@ -856,7 +879,11 @@ impl DawApp {
                                             if active { theme::OnStyle::Solid } else { theme::OnStyle::Tint },
                                         );
                                     }
-                                    if ui.add_enabled(!p.is_readonly, auto_btn).clicked() {
+                                    // The master bus has no parameter lanes
+                                    // in the model: never offer automation.
+                                    let auto_enabled = track_id != daw_core::MASTER_BUS_ID
+                                        && !p.is_readonly;
+                                    if ui.add_enabled(auto_enabled, auto_btn).clicked() {
                                         let mut lane = daw_core::ParamLane {
                                             slot: automation_slot,
                                             param_id: p.id,
@@ -903,7 +930,8 @@ impl DawApp {
                                             resp.is_pointer_button_down_on() || resp.dragged();
                                         if resp.changed() {
                                             val = f64::from(val_f);
-                                            if resp.dragged() || resp.is_pointer_button_down_on()
+                                            if (resp.dragged() || resp.is_pointer_button_down_on())
+                                                && track_id != daw_core::MASTER_BUS_ID
                                             {
                                                 let norm = if p.max_value > p.min_value {
                                                     ((val - p.min_value)
@@ -1073,6 +1101,13 @@ impl DawApp {
                 }
             }
             if switched_off {
+                // The engine still compiles the lane as Read until the next
+                // sequence sync, and would override this hand edit within a
+                // chunk. Push the recompiled sequence now (the SetParam
+                // sends below then land on a lane the engine no longer
+                // drives). This window draws after the frame's sync points,
+                // so relying on the next frame's `timeline_dirty` is too late.
+                self.sync_sequence_to_engine();
                 self.set_status(
                     "Parameter edited by hand; its automation lane is Off (Read) — \
                      re-enable Read in the lane to let automation drive it again",
@@ -1210,7 +1245,7 @@ fn load_user_presets(plugin_id: &str) -> Vec<(String, Vec<u8>)> {
 /// (points are kept) so the ear wins over Read. Returns whether a lane was
 /// switched. Callers must snapshot the pre-edit project *before* calling
 /// this, so one Undo restores both the value and Read.
-fn switch_param_lane_off(
+pub(crate) fn switch_param_lane_off(
     project: &mut daw_core::Project,
     track_id: u64,
     slot: u8,

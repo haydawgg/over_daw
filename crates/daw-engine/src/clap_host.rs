@@ -2245,6 +2245,15 @@ impl ClapPluginRack {
                 return Ok(None);
             };
             let prev = slot.node_mut(role).and_then(Option::take);
+            // A detached effect must not keep its sidechain routing.
+            if let ClapPluginRole::Effect(index) = role
+                && let Some(source) = slot.sidechain_sources.get_mut(usize::from(index))
+            {
+                *source = 0;
+            }
+            if slot.is_empty() {
+                slot.sidechain_sources = [0; MAX_TRACK_EFFECTS];
+            }
             if slot.is_empty() && track_id != daw_core::MASTER_BUS_ID {
                 slot.track_id = 0;
             }
@@ -2254,6 +2263,13 @@ impl ClapPluginRack {
         let Some(slot) = self.ensure_slot_mut(track_id) else {
             return Err(new_node.expect("checked Some above"));
         };
+        // A newly mounted effect starts with no sidechain source; the host
+        // re-sends routing explicitly after mount.
+        if let ClapPluginRole::Effect(index) = role
+            && let Some(source) = slot.sidechain_sources.get_mut(usize::from(index))
+        {
+            *source = 0;
+        }
         let Some(target) = slot.node_mut(role) else {
             return Err(new_node.expect("checked Some above"));
         };
@@ -2273,6 +2289,7 @@ impl ClapPluginRack {
         };
         let inst = slot.instrument.take();
         let fx = std::mem::take(&mut slot.effects);
+        slot.sidechain_sources = [0; MAX_TRACK_EFFECTS];
         slot.track_id = 0;
         (inst, fx)
     }

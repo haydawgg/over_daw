@@ -287,9 +287,11 @@ pub fn export_project_to_wav_with_options(
 /// Renders selected instrument and audio tracks together to a stereo WAV.
 ///
 /// Selection overrides mute and solo. The render includes the track inserts,
-/// faders, pan, automation, and configured tail. Sends and returns are excluded,
-/// and the master effects are bypassed at unity master gain. Float32 track
-/// renders preserve headroom so they can be mixed again.
+/// faders, pan, automation, and configured tail. Sends and returns are excluded
+/// — except that selecting a return track stems its wet signal: feeder
+/// tracks are retained with their sends to the return (fader baked in,
+/// dry muted). The master effects are bypassed at unity master gain.
+/// Float32 track renders preserve headroom so they can be mixed again.
 ///
 /// [`ExportRange::FullSong`] uses the selected tracks' clips. If no source tracks
 /// match `track_ids`, this returns [`ExportError::EmptyRange`].
@@ -319,17 +321,68 @@ pub fn export_tracks_to_wav(
             }
         }
     }
-    render_project
+    // Selecting a return track stems its wet signal: retain the return
+    // plus every non-return track feeding it, keep their sends to the
+    // selected returns, and mute their dry output to Master.
+    let selected_returns: Vec<u64> = project
         .tracks
-        .retain(|track| !track.is_return() && selected.contains(&track.id));
+        .iter()
+        .filter(|track| track.is_return() && track_ids.contains(&track.id))
+        .map(|track| track.id)
+        .collect();
+    let feeder_ids: Vec<u64> = if selected_returns.is_empty() {
+        Vec::new()
+    } else {
+        project
+            .tracks
+            .iter()
+            .filter(|track| {
+                !track.is_return()
+                    && track
+                        .sends
+                        .iter()
+                        .any(|send| selected_returns.contains(&send.return_id) && send.level > 0.0)
+            })
+            .map(|track| track.id)
+            .collect()
+    };
+    render_project.tracks.retain(|track| {
+        (selected.contains(&track.id)
+            && (!track.is_return() || selected_returns.contains(&track.id)))
+            || feeder_ids.contains(&track.id)
+    });
     if render_project.tracks.is_empty() {
         return Err(ExportError::EmptyRange);
     }
     let retained_ids: Vec<u64> = render_project.tracks.iter().map(|track| track.id).collect();
 
     for track in &mut render_project.tracks {
-        track.muted = false;
         track.solo = false;
+        if !track.is_return() && feeder_ids.contains(&track.id) {
+            // Feeder: dry muted, sends retargeted pre-fader with the fader
+            // baked into the send level so the stem is wet-only. (Frozen
+            // feeders ignore the fader, so they are muted instead; their
+            // pre-fader tap still feeds the return.)
+            let baked_volume = if track.volume.is_finite() {
+                track.volume.max(0.0)
+            } else {
+                0.0
+            };
+            track
+                .sends
+                .retain(|send| selected_returns.contains(&send.return_id));
+            for send in &mut track.sends {
+                send.level *= baked_volume;
+                send.pre_fader = true;
+            }
+            track.volume = 0.0;
+            track.volume_automation.enabled = false;
+            track.volume_automation.points.clear();
+            track.muted = track.is_frozen();
+            track.output_bus = None;
+            continue;
+        }
+        track.muted = false;
         track.sends.clear();
         // Members whose group is not part of this render fall back to
         // Master instead of summing into a bus that does not exist.
@@ -430,7 +483,11 @@ fn render_to_wav(
         .iter()
         .take(MAX_TRACKS)
         .filter(|track| {
-            !track.is_frozen() && !track.muted && (track.is_return() || !any_solo || track.solo)
+            !track.is_frozen()
+                && !track.muted
+                && (!any_solo
+                    || track.is_return()
+                    || daw_core::Track::solo_audible(track, &render_project.tracks))
         })
     {
         let effects = track
@@ -766,10 +823,15 @@ fn normalization_gain(collected: &[f32], sample_rate: u32, config: ExportConfig)
     if let Some(ceiling_db) = config.normalize_peak_ceiling_db
         && peak > 0.0
     {
-        // Cap the LUFS gain at the peak ceiling instead of replacing it:
-        // overwriting boosted quiet signals all the way to the ceiling.
+        // With an LUFS target the ceiling only caps the LUFS gain; on its
+        // own it sets the gain outright, boosting quiet renders up to the
+        // ceiling (and pulling hot ones down to it).
         let ceiling_gain = 10f32.powf(ceiling_db / 20.0) / peak;
-        gain = gain.min(ceiling_gain);
+        gain = if config.normalize_target_lufs.is_some() {
+            gain.min(ceiling_gain)
+        } else {
+            ceiling_gain
+        };
     }
     if gain.is_finite() && gain > 0.0 {
         gain
@@ -978,12 +1040,14 @@ mod tests {
             normalize_target_lufs: None,
             normalize_peak_ceiling_db: None,
         };
+        // Only the track is selected: the unselected return (whose plug-in
+        // cannot load) and the other soloed track stay out of the stem.
         let selected = export_tracks_to_wav(
             &project,
             &selected_path,
             config,
             ExportOptions::default(),
-            &[selected_id, return_id],
+            &[selected_id],
         )
         .unwrap();
 
@@ -1581,6 +1645,113 @@ mod tests {
             gain < ceiling_only * 0.9,
             "gain must not be overwritten to the ceiling: {gain} vs ceiling-only {ceiling_only}"
         );
+    }
+
+    #[test]
+    fn normalization_peak_ceiling_only_boosts_quiet_render_to_ceiling() {
+        // Peak-ceiling-only mode sets the gain outright: a 0.1-peak render
+        // with a -1 dB ceiling boosts to exactly -1 dBFS.
+        let samples = vec![0.1_f32; 960];
+        let config = ExportConfig {
+            normalize_target_lufs: None,
+            normalize_peak_ceiling_db: Some(-1.0),
+            ..ExportConfig::default()
+        };
+        let gain = normalization_gain(&samples, 48_000, config);
+        let expected_peak = 10f32.powf(-1.0 / 20.0);
+        assert!(
+            (0.1 * gain - expected_peak).abs() < 1e-4,
+            "peak-normalized to {expected_peak}, got gain {gain}"
+        );
+    }
+
+    #[test]
+    fn soloed_group_export_includes_member_audio_and_clap() {
+        let source_path = temp_wav_path("group_member_media");
+        let out_path = temp_wav_path("group_solo_export");
+        crate::audio_input::write_recording_wav(&source_path, 8_000, &[0.2; 8_000]).unwrap();
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        project.tracks[0].clips.clear();
+        project
+            .add_audio_clip(track, "Take", source_path.to_string_lossy(), 0, 960)
+            .unwrap();
+        project.tracks[0]
+            .clap_effects
+            .push(daw_core::ClapPluginConfig {
+                bundle_path: crate::clap_host::BUILTIN_BUNDLE_PATH.to_owned(),
+                plugin_id: "org.overdaw.compressor".to_owned(),
+                ..Default::default()
+            });
+        let group = project.add_group_track("Bus").unwrap();
+        assert!(project.set_output_bus(track, Some(group)));
+        project.track_mut(group).unwrap().solo = true;
+        project.transport.loop_region =
+            daw_core::LoopRegion::bars(0, 1, TimeSignature::FOUR_FOUR, true);
+        let config = ExportConfig {
+            sample_rate: 8_000,
+            format: WavFormat::Float32,
+            range: ExportRange::LoopRegion,
+            tail_secs: 0.0,
+            ..ExportConfig::default()
+        };
+        let summary = export_project_to_wav(&project, &out_path, config).unwrap();
+        assert!(
+            summary.peak_amplitude > 0.01,
+            "soloed group member (audio + CLAP) must render, peak {}",
+            summary.peak_amplitude
+        );
+        let _ = std::fs::remove_file(&source_path);
+        let _ = std::fs::remove_file(&out_path);
+    }
+
+    #[test]
+    fn return_stem_export_is_wet_only_and_audible() {
+        let source_path = temp_wav_path("return_feed_media");
+        let wet_path = temp_wav_path("return_stem");
+        let dry_path = temp_wav_path("feeder_stem");
+        crate::audio_input::write_recording_wav(&source_path, 8_000, &[0.2; 8_000]).unwrap();
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        project.tracks[0].clips.clear();
+        project.tracks[0].volume = 1.0;
+        project
+            .add_audio_clip(track, "Take", source_path.to_string_lossy(), 0, 960)
+            .unwrap();
+        let ret = project.add_return_track("Return").unwrap();
+        assert!(project.set_send_level(track, ret, 0.5));
+        let config = ExportConfig {
+            sample_rate: 8_000,
+            format: WavFormat::Float32,
+            range: ExportRange::FullSong,
+            tail_secs: 0.0,
+            ..ExportConfig::default()
+        };
+        let options = ExportOptions {
+            project_path: None,
+            overwrite: true,
+            allow_missing_media: true,
+            progress_done: None,
+            progress_total: None,
+            progress_rendered: None,
+        };
+        let wet = export_tracks_to_wav(&project, &wet_path, config, options, &[ret]).unwrap();
+        let dry = export_tracks_to_wav(&project, &dry_path, config, options, &[track]).unwrap();
+        assert!(wet.frames_written > 0);
+        assert!(
+            wet.peak_amplitude > 0.005,
+            "return stem must be audible, peak {}",
+            wet.peak_amplitude
+        );
+        assert!(
+            wet.peak_amplitude < dry.peak_amplitude * 0.9,
+            "return stem is wet-only (dry muted): wet {} dry {}",
+            wet.peak_amplitude,
+            dry.peak_amplitude
+        );
+        for path in [source_path, wet_path, dry_path] {
+            let _ = std::fs::remove_file(&path);
+        }
     }
 
     #[test]

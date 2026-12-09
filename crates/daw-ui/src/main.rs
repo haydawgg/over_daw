@@ -1073,6 +1073,16 @@ impl DawApp {
     }
 
     fn perform_undo(&mut self, ui_time: f64) {
+        // Replacing the project under a live recording session would lose
+        // the take (its clip insert targets the pre-undo tracks).
+        if self.recording.session.is_some() {
+            self.set_status("Finish the current recording before undoing", true, ui_time);
+            return;
+        }
+        // A live-write session's `before` snapshot belongs to the pre-undo
+        // project; abandon it instead of finishing against the undone one.
+        self.auto_session = None;
+        self.auto_write_request = None;
         // Capture plugin state changed since the last snapshot, so redo can restore it.
         self.snapshot_clap_states_into_project();
         if let Some(prev) = self.history.undo(&self.project) {
@@ -1087,6 +1097,12 @@ impl DawApp {
     }
 
     fn perform_redo(&mut self, ui_time: f64) {
+        if self.recording.session.is_some() {
+            self.set_status("Finish the current recording before redoing", true, ui_time);
+            return;
+        }
+        self.auto_session = None;
+        self.auto_write_request = None;
         if let Some(next) = self.history.redo(&self.project) {
             let label = daw_core::describe_change(&self.project, &next);
             self.gesture_in_progress = false;
@@ -1100,6 +1116,16 @@ impl DawApp {
 
     /// Undoes (`steps < 0`) or redoes (`steps > 0`) several edits at once (Edit > History).
     fn jump_history(&mut self, steps: isize, ui_time: f64) {
+        if self.recording.session.is_some() {
+            self.set_status(
+                "Finish the current recording before jumping through history",
+                true,
+                ui_time,
+            );
+            return;
+        }
+        self.auto_session = None;
+        self.auto_write_request = None;
         if steps < 0 {
             self.snapshot_clap_states_into_project();
         }
@@ -2372,6 +2398,7 @@ impl eframe::App for DawApp {
             }
             else {
                 self.timeline.file_drop_target = None;
+                self.timeline.file_drop_new_track_tick = None;
             }
 
             // A sample-browser drag released this frame lands on the target
@@ -2382,15 +2409,11 @@ impl eframe::App for DawApp {
                 if let Some((track_id, tick)) = self.timeline.file_drop_target {
                     self.stop_sample_preview();
                     self.import_audio_at(path, track_id, tick);
-                } else if let Some(tick) = self.timeline.file_drop_new_track_tick
-                    && self.project.tracks.len() < daw_core::MAX_TRACKS
-                {
-                    let (track_id, cmd) = append_track(&mut self.project);
-                    self.send_command(cmd);
-                    self.selected_track_id = Some(track_id);
-                    frame_discrete_edited = true;
+                } else if let Some(tick) = self.timeline.file_drop_new_track_tick {
+                    // Track creation waits for a successful decode (one
+                    // atomic undo step via MediaUse::ImportNewTrack).
                     self.stop_sample_preview();
-                    self.import_audio_at(path, track_id, tick);
+                    self.import_audio_new_track(path, tick);
                 }
             }
 
