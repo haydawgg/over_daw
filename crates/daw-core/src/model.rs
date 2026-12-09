@@ -2396,16 +2396,10 @@ impl Project {
             for cfg in &mut track.clap_effects {
                 clear_invalid(cfg);
             }
-            // Env followers must point at a surviving track.
-            for modulator in &mut track.modulators {
-                if let ModSource::EnvFollower {
-                    source_track_id, ..
-                } = &mut modulator.source
-                    && source_track_id.is_some_and(|id| !all_ids.contains(&id))
-                {
-                    *source_track_id = None;
-                }
-            }
+            // Env followers of a deleted track keep their (now dangling)
+            // source id: the engine reads a missing source as silence.
+            // Clearing to `None` would silently switch the follower to
+            // self-following.
         }
         for cfg in &mut self.master_effects {
             cfg.sidechain_track_id = None;
@@ -3350,16 +3344,9 @@ impl Project {
             for cfg in &mut track.clap_effects {
                 clear_ref(cfg);
             }
-            // Env followers of the deleted track fall back to no source.
-            for modulator in &mut track.modulators {
-                if let ModSource::EnvFollower {
-                    source_track_id, ..
-                } = &mut modulator.source
-                    && *source_track_id == Some(track_id)
-                {
-                    *source_track_id = None;
-                }
-            }
+            // Env followers of the deleted track keep the dangling id:
+            // the engine reads a missing source as silence (0.0), never
+            // as self-follow (which is reserved for an explicit `None`).
         }
         true
     }
@@ -7334,6 +7321,32 @@ mod tests {
         assert_eq!(project.tracks.len(), 1);
         assert_eq!(project.tracks[0].id, t2);
         assert!(!project.delete_track(t2));
+    }
+
+    #[test]
+    fn deleting_env_follower_source_keeps_dangling_id_for_silence() {
+        let mut project = Project::demo_4bar();
+        let follower_track = project.tracks[0].id;
+        let source = project.add_track("Source").unwrap();
+        project.track_mut(follower_track).unwrap().modulators = vec![TrackModulator {
+            source: ModSource::EnvFollower {
+                source_track_id: Some(source),
+                attack_ms: 1.0,
+                release_ms: 10.0,
+            },
+            targets: vec![],
+        }];
+        assert!(project.delete_track(source));
+        // The id is kept (dangling): the engine reads a missing source as
+        // silence. Clearing to `None` would mean self-following instead.
+        let source = project.track(follower_track).unwrap().modulators[0].source;
+        assert!(matches!(
+            source,
+            ModSource::EnvFollower {
+                source_track_id: Some(_),
+                ..
+            }
+        ));
     }
 
     #[test]

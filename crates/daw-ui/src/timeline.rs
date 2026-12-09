@@ -40,6 +40,10 @@ pub struct TimelineOutput {
     pub clip_process: Option<(crate::clip_process::ClipProcess, Vec<(u64, u64)>)>,
     pub loop_changed: bool,
     pub tempo_changed: bool,
+    /// Section edits (insert silence / delete / duplicate time) shifted
+    /// tempo points, frozen clips and every track: the host must resync
+    /// tempo map, tracks, CLAP mounts, sequence and audio schedule together.
+    pub full_engine_sync: bool,
     /// Short confirmation for the status bar (e.g. "Copied clip “Verse”").
     pub status: Option<String>,
 }
@@ -4794,6 +4798,7 @@ Double-click or press F2 to rename · right-click for track options"
                     }
                     out.sequence_dirty = true;
                     out.audio_clips_dirty = true;
+                    out.full_engine_sync = true;
                     out.discrete_edited = true;
                     out.status = Some(match action {
                         ClipAction::InsertSilence => "Inserted loop length of silence".to_owned(),
