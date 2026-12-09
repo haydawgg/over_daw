@@ -237,6 +237,9 @@ fn describe_track_change(b: &Track, a: &Track) -> String {
         if old == clip {
             continue;
         }
+        if old.takes != clip.takes || old.active_take != clip.active_take {
+            return "Comp Take".to_owned();
+        }
         if let Some(label) = count_change(old.notes.len(), clip.notes.len(), "Notes") {
             return label;
         }
@@ -244,8 +247,6 @@ fn describe_track_change(b: &Track, a: &Track) -> String {
             "Edit Notes"
         } else if old.control_events != clip.control_events {
             "Edit Controllers"
-        } else if old.takes != clip.takes || old.active_take != clip.active_take {
-            "Comp Take"
         } else if old.muted != clip.muted {
             if clip.muted {
                 "Mute Clip"
@@ -272,6 +273,9 @@ fn describe_track_change(b: &Track, a: &Track) -> String {
         if old == clip {
             continue;
         }
+        if old.takes != clip.takes || old.active_take != clip.active_take {
+            return "Comp Take".to_owned();
+        }
         return if old.warp_markers != clip.warp_markers {
             "Warp Markers"
         } else if old.follow_tempo != clip.follow_tempo {
@@ -286,8 +290,6 @@ fn describe_track_change(b: &Track, a: &Track) -> String {
             "Loop Clip"
         } else if old.color != clip.color {
             "Clip Color"
-        } else if old.takes != clip.takes || old.active_take != clip.active_take {
-            "Comp Take"
         } else if (old.offset_secs - clip.offset_secs).abs() > f64::EPSILON
             && old.length_ticks == clip.length_ticks
         {
@@ -502,6 +504,17 @@ mod tests {
             value: 127,
         }];
         assert_eq!(describe_change(&project, &controlled), "Edit Controllers");
+
+        // A real comp changes notes AND takes: the take change wins.
+        let mut comped = project.clone();
+        comped.tracks[0].clips[0].takes = vec![crate::model::MidiTake {
+            name: "Take 2".to_owned(),
+            notes: Vec::new(),
+            control_events: Vec::new(),
+        }];
+        comped.tracks[0].clips[0].active_take = 0;
+        comped.tracks[0].clips[0].notes.clear();
+        assert_eq!(describe_change(&project, &comped), "Comp Take");
     }
 
     #[test]

@@ -275,11 +275,10 @@ pub fn export_project_to_midi_bytes(project: &Project) -> Result<Vec<u8>, MidiFi
             if clip.length_ticks == 0 || clip.muted {
                 continue;
             }
-            let clip_end = clip.start_tick.saturating_add(clip.length_ticks);
-            for point in &clip.control_events {
-                if point.tick < clip.length_ticks && point.kind.is_persistable() {
+            for (point, local) in clip.effective_control_occurrences() {
+                if point.kind.is_persistable() {
                     events.push((
-                        clip.start_tick.saturating_add(point.tick),
+                        clip.start_tick.saturating_add(local),
                         0,
                         ExportEvent::Control {
                             kind: point.kind,
@@ -288,14 +287,9 @@ pub fn export_project_to_midi_bytes(project: &Project) -> Result<Vec<u8>, MidiFi
                     ));
                 }
             }
-            for note in &clip.notes {
-                if note.start_tick >= clip.length_ticks {
-                    continue;
-                }
-                let start = clip.start_tick.saturating_add(note.start_tick);
-                let end = start
-                    .saturating_add(note.duration_ticks.max(1))
-                    .min(clip_end);
+            for (note, occ_start, occ_end) in clip.effective_note_occurrences() {
+                let start = clip.start_tick.saturating_add(occ_start);
+                let end = clip.start_tick.saturating_add(occ_end);
                 if end <= start {
                     continue;
                 }
@@ -434,6 +428,36 @@ mod tests {
         let imported = import_midi_bytes(&bytes).expect("import MIDI");
         let total_notes: usize = imported.tracks.iter().map(|t| t.notes.len()).sum();
         assert_eq!(total_notes, 0, "muted clips export no note events");
+    }
+
+    #[test]
+    fn midi_export_tiles_looped_clips() {
+        let mut project = Project::demo_4bar();
+        for track in &mut project.tracks {
+            track.clips.clear();
+        }
+        let track_id = project.tracks[0].id;
+        let clip_id = project.add_clip(track_id, "Loop", 0, 3_840).unwrap();
+        project
+            .add_note(track_id, clip_id, 60, 100, 0, 480)
+            .unwrap();
+        {
+            let clip = project.clip_mut(track_id, clip_id).unwrap();
+            clip.looped = true;
+            clip.loop_length_ticks = Some(960);
+        }
+        let bytes = export_project_to_midi_bytes(&project).expect("export MIDI");
+        let imported = import_midi_bytes(&bytes).expect("import MIDI");
+        let starts: Vec<u64> = imported.tracks[0]
+            .notes
+            .iter()
+            .map(|note| note.start_tick)
+            .collect();
+        assert_eq!(
+            starts,
+            vec![0, 960, 1920, 2880],
+            "four repetitions exported"
+        );
     }
 
     #[test]
