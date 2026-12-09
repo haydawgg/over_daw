@@ -1,4 +1,5 @@
-//! Offline audio clip processing: reverse, normalize, and pitch shift.
+//! Offline audio clip processing: reverse, normalize, pitch shift, and
+//! pitch-preserving time-stretch.
 //!
 //! Each edit renders the clip's source window to a new WAV beside the project's
 //! recordings and points the clip at it, so undo simply restores the old file.
@@ -6,7 +7,7 @@
 use std::sync::{Arc, mpsc};
 
 use daw_core::{AudioClip, DecodedAudio};
-use daw_engine::{AudioEdit, process_audio_window, write_recording_wav};
+use daw_engine::{AudioEdit, MAX_CLIP_FRAMES, process_audio_window, write_recording_wav};
 use tempfile::TempPath;
 
 use crate::{DawApp, recording::reserve_render_path};
@@ -17,6 +18,9 @@ pub(crate) enum ClipProcess {
     Reverse,
     Normalize,
     Pitch(i8),
+    /// Pitch-preserving time-stretch to this percentage of the original
+    /// length (e.g. `150` renders 50% longer audio at the same pitch).
+    Stretch(u16),
 }
 
 impl ClipProcess {
@@ -34,6 +38,9 @@ impl ClipProcess {
                 pitch_semitones: f32::from(semitones),
                 ..AudioEdit::default()
             },
+            // Zero pitch shift: `process_clip` asks the engine for a
+            // different frame count, which time-stretches pitch-preservingly.
+            Self::Stretch(_) => AudioEdit::default(),
         }
     }
 
@@ -42,6 +49,7 @@ impl ClipProcess {
             Self::Reverse => "Reverse".to_owned(),
             Self::Normalize => "Normalize".to_owned(),
             Self::Pitch(semitones) => format!("Pitch {semitones:+}"),
+            Self::Stretch(percent) => format!("Stretch {percent}%"),
         }
     }
 
@@ -50,6 +58,7 @@ impl ClipProcess {
             Self::Reverse => "Reversed".to_owned(),
             Self::Normalize => "Normalized".to_owned(),
             Self::Pitch(semitones) => format!("Pitch shifted ({semitones:+} st)"),
+            Self::Stretch(percent) => format!("Time-stretched ({percent}%)"),
         }
     }
 }
@@ -86,16 +95,35 @@ fn source_window(clip: &AudioClip, tempo: &daw_core::TempoMap, rate: u32) -> (us
     (start, frames)
 }
 
+/// Frames after scaling `frames` by `percent` (rounded, min 1, clamped to
+/// the engine's [`MAX_CLIP_FRAMES`] so the stretch request stays in range).
+fn scaled_frames(frames: usize, percent: u16) -> usize {
+    let scaled = (frames as u128 * u128::from(percent) + 50) / 100;
+    usize::try_from(scaled)
+        .unwrap_or(usize::MAX)
+        .clamp(1, MAX_CLIP_FRAMES)
+}
+
+/// Ticks after scaling `ticks` by `percent` (rounded, min 1, saturating).
+fn scaled_ticks(ticks: u64, percent: u16) -> u64 {
+    let scaled = (u128::from(ticks) * u128::from(percent) + 50) / 100;
+    u64::try_from(scaled).unwrap_or(u64::MAX).max(1)
+}
+
 fn process_clip(
     input: ClipInput,
     process: ClipProcess,
     origin: Option<&std::path::Path>,
 ) -> Result<ClipOutput, String> {
+    let target_frames = match process {
+        ClipProcess::Stretch(percent) => scaled_frames(input.frames, percent),
+        _ => input.frames,
+    };
     let audio = process_audio_window(
         &input.source,
         input.start_frame,
         input.frames,
-        input.frames,
+        target_frames,
         process.edit(),
     )
     .map_err(|error| error.to_string())?;
@@ -234,10 +262,28 @@ impl DawApp {
             clip.file_path = path.to_string_lossy().into_owned();
             clip.offset_secs = 0.0;
             clip.duration_secs = Some(duration);
-            if matches!(process, ClipProcess::Reverse | ClipProcess::Pitch(_)) {
+            if matches!(
+                process,
+                ClipProcess::Reverse | ClipProcess::Pitch(_) | ClipProcess::Stretch(_)
+            ) {
                 // Warp pins describe the previous file's timing; never
-                // apply them to the reversed/pitch-shifted audio.
+                // apply them to the reversed/pitch-shifted/stretched audio.
                 clip.warp_markers.clear();
+            }
+            if let ClipProcess::Stretch(percent) = process {
+                // The baked audio is already the stretched length, so the
+                // clip occupies proportionally more/less timeline. Assign
+                // `follow_tempo` directly instead of `set_follow_tempo`:
+                // that helper recomputes `duration_secs` from the old
+                // window and retimes the clip, which would clobber the
+                // stretched duration/length set here. A baked stretch must
+                // not follow tempo again (its timing is already baked in).
+                clip.length_ticks = scaled_ticks(clip.length_ticks, percent);
+                if let Some(cycle) = clip.loop_length_ticks {
+                    clip.loop_length_ticks = Some(scaled_ticks(cycle, percent));
+                }
+                clip.clamp_fades();
+                clip.follow_tempo = false;
             }
             self.audio_cache.insert(path, output.audio);
             applied += 1;
@@ -324,6 +370,100 @@ mod tests {
             .fold(0.0_f32, |peak, s| peak.max(s.abs()));
         assert!((peak - 1.0).abs() < 1e-6, "peak {peak}");
     }
+    #[test]
+    fn stretch_scaling_rounds_clamps_and_keeps_minimum() {
+        assert_eq!(scaled_frames(1_000, 150), 1_500);
+        assert_eq!(scaled_frames(1_000, 50), 500);
+        assert_eq!(scaled_frames(3, 50), 2, "1.5 rounds up");
+        assert_eq!(scaled_frames(2, 75), 2, "1.5 rounds up");
+        assert_eq!(scaled_frames(1, 50), 1, "1-frame clip stays >= 1");
+        assert_eq!(scaled_frames(1, 200), 2);
+        assert_eq!(scaled_frames(0, 150), 1);
+        assert_eq!(
+            scaled_frames(MAX_CLIP_FRAMES, 200),
+            MAX_CLIP_FRAMES,
+            "clamped to the engine limit"
+        );
+        assert_eq!(scaled_frames(usize::MAX, 200), MAX_CLIP_FRAMES);
+
+        assert_eq!(scaled_ticks(960, 150), 1_440);
+        assert_eq!(scaled_ticks(960, 50), 480);
+        assert_eq!(scaled_ticks(960, 75), 720);
+        assert_eq!(scaled_ticks(3, 50), 2, "1.5 rounds up");
+        assert_eq!(scaled_ticks(1, 50), 1, "0.5 rounds up to the minimum");
+        assert_eq!(scaled_ticks(0, 200), 1);
+        assert_eq!(scaled_ticks(u64::MAX, 200), u64::MAX, "saturates");
+    }
+
+    #[test]
+    fn stretch_renders_scaled_frame_count_to_a_wav() {
+        let dir = tempfile::tempdir().unwrap();
+        let project_path = dir.path().join("Song.json");
+        let source = source(2_000);
+        let clip = clip(0.5, 1.0);
+        let (start_frame, frames) =
+            source_window(&clip, &daw_core::TempoMap::constant(120.0), 1_000);
+        assert_eq!((start_frame, frames), (500, 1_000));
+        let input = || ClipInput {
+            track_id: 1,
+            clip: clip.clone(),
+            source: Arc::clone(&source),
+            start_frame,
+            frames,
+        };
+
+        let stretched =
+            process_clip(input(), ClipProcess::Stretch(150), Some(&project_path)).unwrap();
+        assert_eq!(stretched.audio.left.len(), 1_500);
+        assert_eq!(stretched.audio.sample_rate, 1_000);
+        assert_eq!(stretched.audio.duration_secs(), 1.5);
+        let decoded = daw_engine::decode_audio_file(&stretched.file).unwrap();
+        assert_eq!(decoded.left.len(), 1_500, "WAV holds the stretched length");
+
+        let shrunk = process_clip(input(), ClipProcess::Stretch(50), Some(&project_path)).unwrap();
+        assert_eq!(shrunk.audio.left.len(), 500);
+        assert_eq!(shrunk.audio.duration_secs(), 0.5);
+        let decoded = daw_engine::decode_audio_file(&shrunk.file).unwrap();
+        assert_eq!(decoded.left.len(), 500);
+    }
+
+    #[test]
+    fn poll_stretch_scales_clip_length_and_clears_tempo_state() {
+        let mut app = crate::DawApp::new();
+        let track = app.project.tracks[0].id;
+        let id = app
+            .project
+            .add_audio_clip(track, "Take", "take.wav", 0, 960)
+            .unwrap();
+        app.audio_cache.insert("take.wav", source(2_000));
+        {
+            let clip = app.project.audio_clip_mut(track, id).unwrap();
+            clip.duration_secs = Some(1.0);
+            clip.follow_tempo = true;
+            clip.warp_markers = vec![daw_core::WarpMarker {
+                source_secs: 0.5,
+                clip_tick: 480,
+            }];
+        }
+        app.request_clip_process(ClipProcess::Stretch(150), &[(track, id)], 0.0);
+        assert!(app.clip_process.is_some(), "job queued");
+        for _ in 0..300 {
+            app.poll_clip_process(0.1);
+            if app.clip_process.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.clip_process.is_none(), "job completed");
+        let clip = app.project.audio_clip(track, id).unwrap();
+        assert_ne!(clip.file_path, "take.wav", "points at the rendered file");
+        assert_eq!(clip.offset_secs, 0.0);
+        assert_eq!(clip.duration_secs, Some(1.5), "stretched duration");
+        assert_eq!(clip.length_ticks, 1_440, "960 ticks at 150%");
+        assert!(!clip.follow_tempo, "baked stretch no longer follows tempo");
+        assert!(clip.warp_markers.is_empty(), "warp pins cleared");
+    }
+
     #[test]
     fn poll_clip_process_after_freeze_does_not_panic() {
         let mut app = crate::DawApp::new();

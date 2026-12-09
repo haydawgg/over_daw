@@ -6203,6 +6203,20 @@ fn clip_menu(
                     ClipProcess::Pitch(semitones),
                 );
             }
+            ui.separator();
+            for (text, percent) in [
+                ("Time-Stretch 50%", 50_u16),
+                ("Time-Stretch 75%", 75),
+                ("Time-Stretch 150%", 150),
+                ("Time-Stretch 200%", 200),
+            ] {
+                pick(
+                    ui,
+                    text,
+                    "Keep the pitch, change the length",
+                    ClipProcess::Stretch(percent),
+                );
+            }
         });
     }
     if let SelectedClip::Audio(id) = clip

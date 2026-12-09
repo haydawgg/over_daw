@@ -18,7 +18,9 @@ pub mod sequencer;
 pub mod synth;
 mod tempo_clip;
 
-pub use audio_edit::{AudioEdit, AudioEditError, detect_transients, process_audio_window};
+pub use audio_edit::{
+    AudioEdit, AudioEditError, MAX_CLIP_FRAMES, detect_transients, process_audio_window,
+};
 pub use audio_file::{
     AudioBufferCache, AudioDecodeError, MissingMedia, decode_audio_bytes, decode_audio_file,
 };
