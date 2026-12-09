@@ -36,6 +36,8 @@ pub struct PianoRollOutput {
     pub loop_changed: bool,
     /// The Help button was clicked: open the Keyboard Shortcuts window.
     pub open_shortcuts: bool,
+    /// A ghost note was double-clicked: switch editing to `(track, clip)`.
+    pub switch_clip: Option<(u64, u64)>,
 }
 
 #[derive(Debug, Clone)]
@@ -88,6 +90,17 @@ enum PianoDrag {
     VelocityLine {
         from: egui::Pos2,
         to: egui::Pos2,
+    },
+    /// Shift+drag in a smooth controller lane: draw a linear ramp of points.
+    ControllerRamp {
+        from: egui::Pos2,
+        to: egui::Pos2,
+    },
+    /// DrumKit step mode: vertical drag adjusts a hit's velocity.
+    StepVelocity {
+        note_id: u64,
+        origin_y: f32,
+        start_vel: u8,
     },
 }
 
@@ -305,6 +318,38 @@ fn scale_degree(pitch: u8, root: u8, kind: ScaleKind) -> Option<bool> {
     kind.degrees().contains(&degree).then_some(degree == 0)
 }
 
+/// Nearest pitch to `pitch` that lies in the scale (ties resolve upward).
+fn nearest_scale_pitch(pitch: u8, root: u8, kind: ScaleKind) -> u8 {
+    if scale_degree(pitch, root, kind).is_some() {
+        return pitch;
+    }
+    for distance in 1..=12_i16 {
+        let up = i16::from(pitch) + distance;
+        if up <= 127 && scale_degree(up as u8, root, kind).is_some() {
+            return up as u8;
+        }
+        let down = i16::from(pitch) - distance;
+        if down >= 0 && scale_degree(down as u8, root, kind).is_some() {
+            return down as u8;
+        }
+    }
+    pitch
+}
+
+/// Next in-scale pitch strictly above (`up`) or below `pitch`.
+fn next_scale_pitch(pitch: u8, root: u8, kind: ScaleKind, up: bool) -> u8 {
+    if up {
+        ((i16::from(pitch) + 1)..=127)
+            .find(|&p| scale_degree(p as u8, root, kind).is_some())
+            .unwrap_or(127) as u8
+    } else {
+        (0..i16::from(pitch))
+            .rev()
+            .find(|&p| scale_degree(p as u8, root, kind).is_some())
+            .unwrap_or(0) as u8
+    }
+}
+
 /// Interactive Piano Roll editor state.
 pub struct PianoRollView {
     pub snap: GridDivision,
@@ -336,6 +381,10 @@ pub struct PianoRollView {
     pub tool: NoteTool,
     /// Highlighted scale as `(root pitch class, kind)`; `None` shows plain keys.
     pub scale: Option<(u8, ScaleKind)>,
+    /// Snap created/moved/nudged pitches into the highlighted scale.
+    pub scale_lock: bool,
+    /// DrumKit step mode: single-click toggles hits, vertical drag sets velocity.
+    pub drum_step_mode: bool,
     /// Draw notes from other clips that play at the same time as faint outlines.
     pub show_ghosts: bool,
     /// Bottom lane content (velocity stems or a controller lane).
@@ -372,6 +421,8 @@ impl Default for PianoRollView {
             last_viewport: None,
             tool: NoteTool::Edit,
             scale: None,
+            scale_lock: false,
+            drum_step_mode: false,
             show_ghosts: false,
             controller_lane: ControllerLane::Velocity,
             pitch_view_mode: PitchViewMode::Piano,
@@ -387,6 +438,17 @@ impl PianoRollView {
         self.active_clip_key = None;
         self.selected_notes.clear();
         self.cancel_active_drag()
+    }
+
+    /// Pitch snapped into the scale when Scale Lock is on (identity otherwise).
+    fn locked_pitch(&self, pitch: u8) -> u8 {
+        if self.scale_lock
+            && let Some((root, kind)) = self.scale
+        {
+            nearest_scale_pitch(pitch, root, kind)
+        } else {
+            pitch
+        }
     }
 
     /// Status-bar summary of the selected notes, e.g. "3 notes · C3–G4".
@@ -475,7 +537,9 @@ impl PianoRollView {
             | PianoDrag::EditingController { .. }
             | PianoDrag::Marquee { .. }
             | PianoDrag::Erasing { .. }
-            | PianoDrag::VelocityLine { .. } => None,
+            | PianoDrag::VelocityLine { .. }
+            | PianoDrag::ControllerRamp { .. }
+            | PianoDrag::StepVelocity { .. } => None,
         };
         let click_audition = self
             .pending_click_audition
@@ -529,12 +593,14 @@ impl PianoRollView {
                     out.audition_events.push((track_id, false, pitch, 0));
                 }
                 PianoDrag::Erasing { erased } => out.discrete_edited |= erased,
-                // The velocity lane applies the ramp when it sees the release.
+                // The velocity/controller lanes apply their ramps on release.
                 line @ PianoDrag::VelocityLine { .. } => self.drag = line,
+                ramp @ PianoDrag::ControllerRamp { .. } => self.drag = ramp,
                 PianoDrag::None
                 | PianoDrag::Resizing { .. }
                 | PianoDrag::EditingVelocity
                 | PianoDrag::EditingController { .. }
+                | PianoDrag::StepVelocity { .. }
                 | PianoDrag::Marquee { .. } => {}
             }
         }
@@ -728,6 +794,29 @@ impl PianoRollView {
                         }
                     }
                 });
+            if ui
+                .add(
+                    Button::new("Lock")
+                        .small()
+                        .toggled(self.scale_lock && self.scale.is_some(), role::ACCENT, OnStyle::Tint)
+                        .tooltip("Scale Lock: snap new, moved, and nudged notes into the highlighted scale"),
+                )
+                .clicked()
+            {
+                self.scale_lock = !self.scale_lock;
+            }
+            if self.pitch_view_mode == PitchViewMode::DrumKit
+                && ui
+                    .add(
+                        Button::new("Steps")
+                            .small()
+                            .toggled(self.drum_step_mode, role::ACCENT, OnStyle::Tint)
+                            .tooltip("Drum step mode: click toggles a hit, drag vertically for velocity"),
+                    )
+                    .clicked()
+            {
+                self.drum_step_mode = !self.drum_step_mode;
+            }
             if ui
                 .add(
                     Button::new("Ghosts")
@@ -1084,8 +1173,30 @@ impl PianoRollView {
                     let old = *note;
                     let step = if modifiers.shift { 12 } else { 1 };
                     match key {
-                        egui::Key::ArrowUp => note.pitch = note.pitch.saturating_add(step).min(127),
-                        egui::Key::ArrowDown => note.pitch = note.pitch.saturating_sub(step),
+                        egui::Key::ArrowUp => {
+                            note.pitch = if self.scale_lock && step == 1 {
+                                match self.scale {
+                                    Some((root, kind)) => {
+                                        next_scale_pitch(note.pitch, root, kind, true)
+                                    }
+                                    None => note.pitch.saturating_add(step).min(127),
+                                }
+                            } else {
+                                self.locked_pitch(note.pitch.saturating_add(step).min(127))
+                            };
+                        }
+                        egui::Key::ArrowDown => {
+                            note.pitch = if self.scale_lock && step == 1 {
+                                match self.scale {
+                                    Some((root, kind)) => {
+                                        next_scale_pitch(note.pitch, root, kind, false)
+                                    }
+                                    None => note.pitch.saturating_sub(step),
+                                }
+                            } else {
+                                self.locked_pitch(note.pitch.saturating_sub(step))
+                            };
+                        }
                         egui::Key::ArrowLeft => {
                             note.start_tick = note.start_tick.saturating_sub(snap_step.max(1))
                         }
@@ -1125,6 +1236,8 @@ impl PianoRollView {
                 && ui.input(|i| i.modifiers.is_none())
             {
                 Some(NoteAction::Quantize)
+            } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::U)) {
+                Some(NoteAction::Chop)
             } else {
                 edit.paste.map(NoteAction::Paste)
             };
@@ -1576,6 +1689,42 @@ impl PianoRollView {
             ),
             ("Delete Selected", "Del".to_owned(), has_selection),
         ];
+        for (label, keys, enabled) in [
+            ("Chop Notes (Ctrl+U)", "Ctrl+U", has_notes),
+            ("Strum Down", "", has_notes),
+            ("Strum Up", "", has_notes),
+            ("Double Speed", "", has_notes),
+            ("Half Speed", "", has_notes),
+            ("Reverse Notes", "", has_notes),
+            ("Invert Pitches", "", has_notes),
+        ] {
+            if ui
+                .add_enabled(enabled, egui::Button::new(label).shortcut_text(keys))
+                .clicked()
+            {
+                *editor_focus = EditorFocus::PianoRoll;
+                let action = match label {
+                    "Chop Notes (Ctrl+U)" => NoteAction::Chop,
+                    "Strum Down" => NoteAction::StrumDown,
+                    "Strum Up" => NoteAction::StrumUp,
+                    "Double Speed" => NoteAction::DoubleSpeed,
+                    "Half Speed" => NoteAction::HalfSpeed,
+                    "Reverse Notes" => NoteAction::Reverse,
+                    _ => NoteAction::Invert,
+                };
+                self.apply_note_action(
+                    &ctx,
+                    project,
+                    track_id,
+                    clip_id,
+                    action,
+                    playhead_tick,
+                    snap_step,
+                    out,
+                );
+                ui.close();
+            }
+        }
         for (label, keys, enabled) in entries {
             if ui
                 .add_enabled(enabled, egui::Button::new(label).shortcut_text(keys))
@@ -1736,6 +1885,69 @@ impl PianoRollView {
                         "{verb}: {} in the {scope}",
                         clipboard::count_label(changed, "note")
                     )
+                });
+                if changed > 0 {
+                    out.sequence_dirty = true;
+                    out.discrete_edited = true;
+                }
+            }
+            NoteAction::Chop
+            | NoteAction::StrumDown
+            | NoteAction::StrumUp
+            | NoteAction::DoubleSpeed
+            | NoteAction::HalfSpeed
+            | NoteAction::Reverse
+            | NoteAction::Invert => {
+                let chop_step = if snap_step > 1 {
+                    snap_step
+                } else {
+                    GridDivision::Eighth.ticks(project.transport.time_signature)
+                };
+                let (changed, verb) = match action {
+                    NoteAction::Chop => (
+                        project.chop_notes(track_id, clip_id, &self.selected_notes, chop_step),
+                        "Chopped",
+                    ),
+                    NoteAction::StrumDown => (
+                        project.strum_notes(
+                            track_id,
+                            clip_id,
+                            &self.selected_notes,
+                            GridDivision::Sixteenth.ticks(project.transport.time_signature) as i64,
+                        ),
+                        "Strummed down",
+                    ),
+                    NoteAction::StrumUp => (
+                        project.strum_notes(
+                            track_id,
+                            clip_id,
+                            &self.selected_notes,
+                            -(GridDivision::Sixteenth.ticks(project.transport.time_signature)
+                                as i64),
+                        ),
+                        "Strummed up",
+                    ),
+                    NoteAction::DoubleSpeed => (
+                        project.scale_notes_time(track_id, clip_id, &self.selected_notes, 2, 1),
+                        "Doubled speed of",
+                    ),
+                    NoteAction::HalfSpeed => (
+                        project.scale_notes_time(track_id, clip_id, &self.selected_notes, 1, 2),
+                        "Halved speed of",
+                    ),
+                    NoteAction::Reverse => (
+                        project.reverse_notes(track_id, clip_id, &self.selected_notes),
+                        "Reversed",
+                    ),
+                    _ => (
+                        project.invert_notes(track_id, clip_id, &self.selected_notes),
+                        "Inverted",
+                    ),
+                };
+                out.status = Some(if changed == 0 {
+                    "Nothing to transform".to_owned()
+                } else {
+                    format!("{verb} {}", clipboard::count_label(changed, "note"))
                 });
                 if changed > 0 {
                     out.sequence_dirty = true;
@@ -1998,7 +2210,17 @@ impl PianoRollView {
             });
 
             if let Some((note, is_resize)) = hit {
-                if shift {
+                if self.drum_step_mode
+                    && self.pitch_view_mode == PitchViewMode::DrumKit
+                    && !is_resize
+                {
+                    self.selected_notes = vec![note.id];
+                    self.drag = PianoDrag::StepVelocity {
+                        note_id: note.id,
+                        origin_y: pos.y,
+                        start_vel: note.velocity,
+                    };
+                } else if shift {
                     if let Some(idx) = self.selected_notes.iter().position(|&id| id == note.id) {
                         self.selected_notes.remove(idx);
                     } else {
@@ -2072,6 +2294,37 @@ impl PianoRollView {
                         };
                     }
                 }
+            } else if self.drum_step_mode && self.pitch_view_mode == PitchViewMode::DrumKit {
+                // Step mode: a press on an empty cell inserts a hit at once;
+                // dragging vertically then adjusts its velocity.
+                self.selected_notes.clear();
+                let raw_tick = x_to_tick(grid_rect.left(), pos.x, px_per_tick);
+                if raw_tick < clip_len {
+                    let start_tick = snap_tick_floor(raw_tick, snap_step);
+                    let pitch = y_to_pitch(
+                        grid_rect.top(),
+                        pos.y,
+                        self.row_height,
+                        &self.visible_pitches,
+                    );
+                    let dur = self
+                        .last_duration_ticks
+                        .max(min_note_len)
+                        .min(clip_len - start_tick);
+                    if let Some(new_id) =
+                        project.add_note(track_id, clip_id, pitch, 100, start_tick, dur)
+                    {
+                        self.selected_notes.push(new_id);
+                        out.sequence_dirty = true;
+                        out.discrete_edited = true;
+                        out.audition_events.push((track_id, true, pitch, 100));
+                        self.drag = PianoDrag::StepVelocity {
+                            note_id: new_id,
+                            origin_y: pos.y,
+                            start_vel: 100,
+                        };
+                    }
+                }
             } else if !ui.input(|i| i.modifiers.alt) && self.tool != NoteTool::Draw {
                 // Drag on empty space draws a selection box (Shift adds to the selection).
                 let base = if shift {
@@ -2094,12 +2347,12 @@ impl PianoRollView {
                     return;
                 }
                 let start_tick = snap_tick_floor(raw_tick, snap_step);
-                let pitch = y_to_pitch(
+                let pitch = self.locked_pitch(y_to_pitch(
                     grid_rect.top(),
                     pos.y,
                     self.row_height,
                     &self.visible_pitches,
-                );
+                ));
                 let default_dur = self
                     .last_duration_ticks
                     .max(min_note_len)
@@ -2141,8 +2394,44 @@ impl PianoRollView {
                 .map(|(n, _)| *n)
             });
 
+            if hit.is_none()
+                && self.show_ghosts
+                && grid_resp.double_clicked()
+                && let Some(active) = project.clip(track_id, clip_id)
+            {
+                // No active-clip note hit: a double-click on a ghost note
+                // switches editing to that clip.
+                let abs_tick = active.start_tick + x_to_tick(grid_rect.left(), pos.x, px_per_tick);
+                let pitch = y_to_pitch(
+                    grid_rect.top(),
+                    pos.y,
+                    self.row_height,
+                    &self.visible_pitches,
+                );
+                for track in &project.tracks {
+                    for clip in &track.clips {
+                        if track.id == track_id && clip.id == clip_id {
+                            continue;
+                        }
+                        if clip.notes.iter().any(|n| {
+                            n.pitch == pitch
+                                && clip.start_tick + n.start_tick <= abs_tick
+                                && abs_tick < clip.start_tick + n.end_tick()
+                        }) {
+                            out.switch_clip = Some((track.id, clip.id));
+                        }
+                    }
+                }
+            }
             if let Some(note) = hit {
-                if shift {
+                if self.drum_step_mode && self.pitch_view_mode == PitchViewMode::DrumKit {
+                    // Step mode: a plain click on a hit removes it.
+                    if project.delete_notes(track_id, clip_id, &[note.id]) > 0 {
+                        out.sequence_dirty = true;
+                        out.discrete_edited = true;
+                        self.selected_notes.retain(|&id| id != note.id);
+                    }
+                } else if shift {
                     if let Some(idx) = self.selected_notes.iter().position(|&id| id == note.id) {
                         self.selected_notes.remove(idx);
                     } else {
@@ -2165,12 +2454,12 @@ impl PianoRollView {
                     return;
                 }
                 let start_tick = snap_tick_floor(raw_tick, snap_step);
-                let pitch = y_to_pitch(
+                let pitch = self.locked_pitch(y_to_pitch(
                     grid_rect.top(),
                     pos.y,
                     self.row_height,
                     &self.visible_pitches,
-                );
+                ));
                 let default_dur = self
                     .last_duration_ticks
                     .max(min_note_len)
@@ -2198,12 +2487,12 @@ impl PianoRollView {
             && let Some(pos) = grid_resp.interact_pointer_pos()
         {
             let pointer_tick = x_to_tick(grid_rect.left(), pos.x, px_per_tick);
-            let pointer_pitch = y_to_pitch(
+            let pointer_pitch = self.locked_pitch(y_to_pitch(
                 grid_rect.top(),
                 pos.y,
                 self.row_height,
                 &self.visible_pitches,
-            );
+            ));
 
             match &mut self.drag {
                 PianoDrag::Creating {
@@ -2223,6 +2512,19 @@ impl PianoRollView {
                     if project.resize_note(track_id, clip_id, *note_id, new_dur) {
                         self.last_duration_ticks = new_dur;
                         out.sequence_dirty = true;
+                    }
+                }
+                PianoDrag::StepVelocity {
+                    note_id,
+                    origin_y,
+                    start_vel,
+                } => {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+                    let vel = (*start_vel as i32 + ((*origin_y - pos.y) * 0.5) as i32).clamp(1, 127)
+                        as u8;
+                    if project.set_note_velocity(track_id, clip_id, *note_id, vel) {
+                        out.sequence_dirty = true;
+                        out.gesture_active = true;
                     }
                 }
                 PianoDrag::Resizing { note_id, initial } => {
@@ -2305,6 +2607,9 @@ impl PianoRollView {
                             }
                         }
                     }
+                }
+                PianoDrag::ControllerRamp { .. } => {
+                    // Handled by the controller lane, not the grid.
                 }
                 PianoDrag::Marquee {
                     origin,
@@ -3115,7 +3420,13 @@ impl PianoRollView {
         };
         if let Some(pos) = press_pos {
             focus_piano_roll(ui, editor_focus);
-            if let Some(point_id) = nearest_point(project, pos) {
+            let smooth_lane = matches!(
+                lane,
+                ControllerLane::ModWheel | ControllerLane::PitchBend | ControllerLane::Expression
+            );
+            if smooth_lane && ui.input(|i| i.modifiers.shift) {
+                self.drag = PianoDrag::ControllerRamp { from: pos, to: pos };
+            } else if let Some(point_id) = nearest_point(project, pos) {
                 self.drag = PianoDrag::EditingController { point_id };
             } else if let Some(point_id) =
                 project.add_control_point(track_id, clip_id, kind, tick_at(pos), value_at(pos))
@@ -3123,6 +3434,60 @@ impl PianoRollView {
                 self.drag = PianoDrag::EditingController { point_id };
                 out.sequence_dirty = true;
                 out.discrete_edited = true;
+            }
+        }
+        if let PianoDrag::ControllerRamp { from, to } = &mut self.drag {
+            if let Some(pos) = lane_resp.interact_pointer_pos() {
+                *to = pos;
+            }
+            if !ui.input(|i| i.pointer.primary_down()) {
+                let (from, to) = (*from, *to);
+                self.drag = PianoDrag::None;
+                let (t0, t1) = (tick_at(from), tick_at(to));
+                let (v0, v1) = (value_at(from), value_at(to));
+                let (lo, hi) = (t0.min(t1), t0.max(t1));
+                let step = snap_step.max(1);
+                let doomed: Vec<u64> = project
+                    .clip(track_id, clip_id)
+                    .map(|clip| {
+                        clip.control_events
+                            .iter()
+                            .filter(|p| p.kind == kind && p.tick >= lo && p.tick <= hi)
+                            .map(|p| p.id)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !doomed.is_empty() {
+                    project.delete_control_points(track_id, clip_id, &doomed);
+                }
+                let mut inserted = 0_usize;
+                let mut tick = lo;
+                loop {
+                    let frac = if hi > lo {
+                        (tick - lo) as f32 / (hi - lo) as f32
+                    } else {
+                        0.0
+                    };
+                    let value = if t0 <= t1 {
+                        v0 + ((v1 - v0) as f32 * frac) as i16
+                    } else {
+                        v1 + ((v0 - v1) as f32 * (1.0 - frac)) as i16
+                    };
+                    if project
+                        .add_control_point(track_id, clip_id, kind, tick, kind.clamp_value(value))
+                        .is_some()
+                    {
+                        inserted += 1;
+                    }
+                    if tick >= hi {
+                        break;
+                    }
+                    tick = (tick + step).min(hi);
+                }
+                if inserted > 0 || !doomed.is_empty() {
+                    out.sequence_dirty = true;
+                    out.discrete_edited = true;
+                }
             }
         }
         if lane_resp.secondary_clicked()
@@ -3163,17 +3528,30 @@ impl PianoRollView {
                 .iter()
                 .filter(|p| p.kind == kind)
                 .collect();
-            // Step segments between consecutive points (sustain reads as blocks).
+            // Sustain draws step blocks; smooth lanes (mod wheel, pitch bend,
+            // expression) draw diagonal linear ramps between points.
+            let smooth_lane = matches!(
+                lane,
+                ControllerLane::ModWheel | ControllerLane::PitchBend | ControllerLane::Expression
+            );
             for pair in points.windows(2) {
                 let (a, b) = (pair[0], pair[1]);
                 let (ax, bx, ay) = (x_of(a.tick), x_of(b.tick), y_of(a.value));
                 if bx < lane_rect.left() - 8.0 || ax > lane_rect.right() + 8.0 {
                     continue;
                 }
-                vp.line_segment(
-                    [egui::pos2(ax, ay), egui::pos2(bx.max(ax), ay)],
-                    egui::Stroke::new(1.5, accent.gamma_multiply(0.55)),
-                );
+                if smooth_lane {
+                    let by = y_of(b.value);
+                    vp.line_segment(
+                        [egui::pos2(ax, ay), egui::pos2(bx.max(ax), by)],
+                        egui::Stroke::new(1.5, accent.gamma_multiply(0.55)),
+                    );
+                } else {
+                    vp.line_segment(
+                        [egui::pos2(ax, ay), egui::pos2(bx.max(ax), ay)],
+                        egui::Stroke::new(1.5, accent.gamma_multiply(0.55)),
+                    );
+                }
             }
             let baseline = if lane == ControllerLane::PitchBend {
                 y_of(0)
@@ -3332,6 +3710,18 @@ enum NoteAction {
     Legato,
     /// Nudge timing and velocity slightly so the part sounds less mechanical.
     Humanize,
+    /// Split long notes into grid-step slices (Ctrl+U).
+    Chop,
+    /// Strum chords down / up.
+    StrumDown,
+    StrumUp,
+    /// Double / half speed about the earliest targeted note.
+    DoubleSpeed,
+    HalfSpeed,
+    /// Mirror positions within their span.
+    Reverse,
+    /// Mirror pitches about the selection midpoint.
+    Invert,
     Paste(ClipboardItem),
 }
 
@@ -3687,6 +4077,17 @@ mod tests {
         assert_eq!(scale_degree(0, 0, ScaleKind::Major), Some(true));
         assert_eq!(scale_degree(127, 0, ScaleKind::Major), Some(false)); // G9
         assert_eq!(scale_degree(61, 9, ScaleKind::MinorPentatonic), None); // C# in A minor pent.
+    }
+
+    #[test]
+    fn scale_lock_snaps_and_steps_within_the_scale() {
+        // C major: nearest snaps C#->D (tie up), next above C is D, below D is C.
+        assert_eq!(nearest_scale_pitch(61, 0, ScaleKind::Major), 62);
+        assert_eq!(nearest_scale_pitch(60, 0, ScaleKind::Major), 60);
+        assert_eq!(next_scale_pitch(60, 0, ScaleKind::Major, true), 62);
+        assert_eq!(next_scale_pitch(62, 0, ScaleKind::Major, false), 60);
+        assert_eq!(next_scale_pitch(61, 0, ScaleKind::Major, true), 62);
+        assert_eq!(next_scale_pitch(61, 0, ScaleKind::Major, false), 60);
     }
 
     #[test]

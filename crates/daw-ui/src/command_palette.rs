@@ -17,6 +17,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("Play / Pause", "Space"),
     ("Stop and rewind", ""),
     ("Record MIDI", ""),
+    ("Capture Recent MIDI", ""),
     ("Toggle metronome", ""),
     ("Toggle master reverb", ""),
     ("Toggle master delay", ""),
@@ -154,6 +155,7 @@ impl DawApp {
                         self.start_recording(time);
                     }
                 }
+                "Capture Recent MIDI" => self.capture_retrospective_midi(time),
                 "Release all notes" => self.panic_all_notes(),
                 "Scan CLAP Plug-ins" => {
                     if self.clap.scan_rx.is_none() {

@@ -1,6 +1,6 @@
 //! Recording, count-in, and live input for the desktop app.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -12,6 +12,83 @@ use daw_engine::{TimedMidiEvent, clap_host::ClapTrackCommand};
 use eframe::egui;
 
 use crate::{DawApp, SelectedClip, app_settings};
+
+/// One recently played MIDI event kept for retrospective capture.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RetroEvent {
+    pub(crate) event: LiveMidiEvent,
+    pub(crate) at_ns: u64,
+    /// Song tick when played during playback (`None` when stopped).
+    pub(crate) song_tick: Option<u64>,
+}
+
+/// Rolling 60-second buffer of live MIDI played while not recording, so the
+/// last phrase can be captured into a clip after the fact.
+#[derive(Debug, Default)]
+pub(crate) struct RetrospectiveMidiBuffer {
+    events: VecDeque<RetroEvent>,
+}
+
+const RETRO_MAX_EVENTS: usize = 4_096;
+const RETRO_MAX_AGE_NS: u64 = 60_000_000_000;
+const RETRO_PHRASE_GAP_NS: u64 = 4_000_000_000;
+
+impl RetrospectiveMidiBuffer {
+    pub(crate) fn push(&mut self, event: LiveMidiEvent, at_ns: u64, song_tick: Option<u64>) {
+        while self
+            .events
+            .front()
+            .is_some_and(|front| at_ns.saturating_sub(front.at_ns) > RETRO_MAX_AGE_NS)
+        {
+            self.events.pop_front();
+        }
+        self.events.push_back(RetroEvent {
+            event,
+            at_ns,
+            song_tick,
+        });
+        while self.events.len() > RETRO_MAX_EVENTS {
+            self.events.pop_front();
+        }
+    }
+
+    pub(crate) fn has_notes(&self) -> bool {
+        self.events
+            .iter()
+            .any(|e| matches!(e.event, LiveMidiEvent::NoteOn { .. }))
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.events.clear();
+    }
+
+    /// The most recent continuous phrase: walk back from the newest event
+    /// until a gap over 4 s; while playing, keep only the last 8 bars.
+    pub(crate) fn phrase(&self, ticks_per_bar: u64) -> Vec<RetroEvent> {
+        let Some(last) = self.events.back() else {
+            return Vec::new();
+        };
+        let playing_floor = last
+            .song_tick
+            .map(|tick| tick.saturating_sub(8 * ticks_per_bar.max(1)));
+        let mut phrase: Vec<RetroEvent> = Vec::new();
+        let mut prev_ns = last.at_ns;
+        for event in self.events.iter().rev() {
+            if prev_ns.saturating_sub(event.at_ns) > RETRO_PHRASE_GAP_NS && !phrase.is_empty() {
+                break;
+            }
+            if let (Some(floor), Some(tick)) = (playing_floor, event.song_tick)
+                && tick < floor
+            {
+                break;
+            }
+            prev_ns = event.at_ns;
+            phrase.push(*event);
+        }
+        phrase.reverse();
+        phrase
+    }
+}
 
 enum RecordPhase {
     /// The engine plays the count-in clicks and starts playback on the exact frame it ends.
@@ -306,7 +383,22 @@ impl DawApp {
         (raw + *wrap_count * *loop_len_ticks).saturating_sub(*start_tick)
     }
 
+    /// Song tick for retrospective events played right now (playing only).
+    fn retro_song_tick(&self) -> Option<u64> {
+        self.project
+            .transport
+            .playing
+            .then_some(self.transport.playhead_tick)
+    }
+
     pub(super) fn record_note_on(&mut self, pitch: u8, velocity: u8, at_ns: u64) {
+        if self.recording.session.is_none() {
+            self.retro.push(
+                LiveMidiEvent::NoteOn { pitch, velocity },
+                at_ns,
+                self.retro_song_tick(),
+            );
+        }
         let rel = self.record_rel_tick(at_ns);
         if let Some(session) = &mut self.recording.session
             && let RecordPhase::Recording {
@@ -327,6 +419,13 @@ impl DawApp {
     }
 
     pub(super) fn record_note_off(&mut self, pitch: u8, at_ns: u64) {
+        if self.recording.session.is_none() {
+            self.retro.push(
+                LiveMidiEvent::NoteOff { pitch },
+                at_ns,
+                self.retro_song_tick(),
+            );
+        }
         let rel = self.record_rel_tick(at_ns);
         if let Some(session) = &mut self.recording.session
             && let RecordPhase::Recording {
@@ -351,6 +450,16 @@ impl DawApp {
     pub(super) fn record_control(&mut self, kind: MidiControlKind, value: i16, at_ns: u64) {
         if !kind.is_persistable() {
             return;
+        }
+        if self.recording.session.is_none() {
+            let event = match kind {
+                MidiControlKind::PitchBend => LiveMidiEvent::PitchBend(value),
+                MidiControlKind::ControlChange(cc) => LiveMidiEvent::ControlChange {
+                    cc,
+                    value: value.clamp(0, 127) as u8,
+                },
+            };
+            self.retro.push(event, at_ns, self.retro_song_tick());
         }
         let rel = self.record_rel_tick(at_ns);
         if let Some(session) = &mut self.recording.session
@@ -1372,7 +1481,189 @@ impl DawApp {
                     }
                 }
             }
+        } else {
+            // Not recording: keep the phrase for retrospective capture.
+            for (ev, at_ns) in hw_events {
+                let song_tick = self.retro_song_tick();
+                self.retro.push(ev, at_ns, song_tick);
+            }
         }
+    }
+
+    /// Turns the most recent played-but-not-recorded phrase into a MIDI clip
+    /// on the armed (or selected) track.
+    pub(crate) fn capture_retrospective_midi(&mut self, ui_time: f64) {
+        let sig = self.project.transport.time_signature;
+        let ticks_per_bar = sig.ticks_per_bar();
+        let phrase = self.retro.phrase(ticks_per_bar);
+        if !phrase
+            .iter()
+            .any(|e| matches!(e.event, LiveMidiEvent::NoteOn { .. }))
+        {
+            self.set_status("Play a phrase first, then Capture it", true, ui_time);
+            return;
+        }
+        let Some(track_id) = self
+            .project
+            .tracks
+            .iter()
+            .find(|t| t.armed && t.accepts_clips())
+            .map(|t| t.id)
+            .or_else(|| {
+                self.active_track_id().filter(|id| {
+                    self.project
+                        .track(*id)
+                        .is_some_and(daw_core::Track::accepts_clips)
+                })
+            })
+            .or_else(|| {
+                self.project
+                    .tracks
+                    .iter()
+                    .find(|t| t.accepts_clips())
+                    .map(|t| t.id)
+            })
+        else {
+            self.set_status("No track available for the captured phrase", true, ui_time);
+            return;
+        };
+
+        let tempo = self.project.tempo_map();
+        let playhead = self.transport.playhead_tick;
+        let anchor_tick = daw_core::snap_tick_floor(playhead, self.timeline.snap.ticks(sig));
+        let first_ns = phrase.first().map_or(0, |e| e.at_ns);
+        let tick_of = |event: &RetroEvent| -> u64 {
+            if let Some(tick) = event.song_tick {
+                tick
+            } else {
+                let delta_secs = event.at_ns.saturating_sub(first_ns) as f64 / 1e9;
+                tempo.seconds_to_tick(tempo.tick_to_seconds(anchor_tick) + delta_secs)
+            }
+        };
+
+        // Pair note on/off per pitch (FIFO), collecting controls along the way.
+        let mut open: HashMap<u8, Vec<(u64, u8)>> = HashMap::new();
+        let mut notes: Vec<MidiNote> = Vec::new();
+        let mut controls: Vec<MidiControlPoint> = Vec::new();
+        let mut last_tick = anchor_tick;
+        for event in &phrase {
+            let tick = tick_of(event);
+            last_tick = last_tick.max(tick);
+            match event.event {
+                LiveMidiEvent::NoteOn { pitch, velocity } => {
+                    open.entry(pitch).or_default().push((tick, velocity));
+                }
+                LiveMidiEvent::NoteOff { pitch } => {
+                    if let Some(stack) = open.get_mut(&pitch)
+                        && let Some((start, velocity)) = stack.first().copied()
+                    {
+                        stack.remove(0);
+                        notes.push(MidiNote {
+                            id: 0,
+                            pitch,
+                            velocity: velocity.clamp(1, 127),
+                            start_tick: start,
+                            duration_ticks: tick.saturating_sub(start).max(60),
+                        });
+                    }
+                }
+                LiveMidiEvent::ControlChange { cc, value } => {
+                    let kind = MidiControlKind::ControlChange(cc);
+                    if kind.is_persistable() {
+                        controls.push(MidiControlPoint {
+                            id: 0,
+                            tick,
+                            kind,
+                            value: kind.clamp_value(i16::from(value)),
+                        });
+                    }
+                }
+                LiveMidiEvent::PitchBend(bend) => {
+                    controls.push(MidiControlPoint {
+                        id: 0,
+                        tick,
+                        kind: MidiControlKind::PitchBend,
+                        value: MidiControlKind::PitchBend.clamp_value(bend),
+                    });
+                }
+                LiveMidiEvent::AllNotesOff => {
+                    for (pitch, stack) in open.iter_mut() {
+                        for (start, velocity) in stack.drain(..) {
+                            notes.push(MidiNote {
+                                id: 0,
+                                pitch: *pitch,
+                                velocity: velocity.clamp(1, 127),
+                                start_tick: start,
+                                duration_ticks: tick.saturating_sub(start).max(60),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        // Close still-open notes at the phrase end.
+        for (pitch, stack) in open {
+            for (start, velocity) in stack {
+                notes.push(MidiNote {
+                    id: 0,
+                    pitch,
+                    velocity: velocity.clamp(1, 127),
+                    start_tick: start,
+                    duration_ticks: last_tick.saturating_sub(start).max(60),
+                });
+            }
+        }
+        if notes.is_empty() {
+            self.set_status("No complete notes in the captured phrase", true, ui_time);
+            return;
+        }
+        let first_tick = notes
+            .iter()
+            .map(|n| n.start_tick)
+            .min()
+            .unwrap_or(anchor_tick);
+        let end_tick = notes
+            .iter()
+            .map(|n| n.start_tick.saturating_add(n.duration_ticks))
+            .max()
+            .unwrap_or(first_tick + 1)
+            .max(last_tick + 1);
+
+        let before = self.project.clone();
+        let Some(clip_id) = self.project.add_clip(
+            track_id,
+            "Captured Phrase",
+            first_tick,
+            (end_tick - first_tick).max(1),
+        ) else {
+            self.set_status(
+                "Could not create a clip for the captured phrase",
+                true,
+                ui_time,
+            );
+            return;
+        };
+        for note in &mut notes {
+            note.id = self.project.allocate_id();
+            note.start_tick -= first_tick;
+        }
+        for point in &mut controls {
+            point.id = self.project.allocate_id();
+            point.tick = point.tick.saturating_sub(first_tick);
+        }
+        if let Some(clip) = self.project.clip_mut(track_id, clip_id) {
+            clip.notes = notes;
+            clip.control_events = controls;
+            clip.control_events
+                .sort_by_key(|p| (p.tick, p.kind.order_key()));
+        }
+        self.history.record_snapshot(&before);
+        self.update_dirty_state();
+        self.selected_track_id = Some(track_id);
+        self.selected_clip = Some(SelectedClip::Midi(clip_id));
+        self.sync_sequence_to_engine();
+        self.retro.clear();
+        self.set_status("Captured the played phrase as a MIDI clip", false, ui_time);
     }
 
     pub(super) fn release_all_live_inputs(&mut self) {
@@ -1508,6 +1799,63 @@ fn heard_tick(t: &TelemetrySnapshot, at_ns: u64, tempo: &TempoMap) -> Option<u64
 mod tests {
     use super::*;
     use daw_core::SharedTelemetry;
+
+    #[test]
+    fn retro_phrase_extracts_latest_continuous_phrase() {
+        use daw_core::LiveMidiEvent;
+        let mut retro = RetrospectiveMidiBuffer::default();
+        // An old phrase, a >4 s gap, then the recent phrase (stopped clock).
+        retro.push(
+            LiveMidiEvent::NoteOn {
+                pitch: 50,
+                velocity: 90,
+            },
+            0,
+            None,
+        );
+        retro.push(LiveMidiEvent::NoteOff { pitch: 50 }, 200_000_000, None);
+        retro.push(
+            LiveMidiEvent::NoteOn {
+                pitch: 60,
+                velocity: 100,
+            },
+            10_000_000_000,
+            None,
+        );
+        retro.push(LiveMidiEvent::NoteOff { pitch: 60 }, 10_300_000_000, None);
+        assert!(retro.has_notes());
+        let phrase = retro.phrase(1_920);
+        assert_eq!(phrase.len(), 2, "only the latest phrase survives the gap");
+        assert!(matches!(
+            phrase[0].event,
+            LiveMidiEvent::NoteOn { pitch: 60, .. }
+        ));
+
+        // While playing, only the last 8 bars are kept.
+        let mut playing = RetrospectiveMidiBuffer::default();
+        playing.push(
+            LiveMidiEvent::NoteOn {
+                pitch: 60,
+                velocity: 100,
+            },
+            0,
+            Some(0),
+        );
+        playing.push(
+            LiveMidiEvent::NoteOn {
+                pitch: 62,
+                velocity: 100,
+            },
+            500_000_000,
+            Some(20_000),
+        );
+        let phrase = playing.phrase(1_920);
+        assert_eq!(phrase.len(), 1, "events older than 8 bars are dropped");
+        assert!(matches!(
+            phrase[0].event,
+            LiveMidiEvent::NoteOn { pitch: 62, .. }
+        ));
+    }
 
     #[test]
     fn record_offset_trims_or_pads_whole_stereo_frames() {

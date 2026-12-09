@@ -253,6 +253,9 @@ struct DawApp {
     clap: clap_ui::ClapHosting,
 
     recording: recording::RecordingState,
+    /// Rolling buffer of recently played (but not recorded) MIDI for
+    /// retrospective capture.
+    retro: recording::RetrospectiveMidiBuffer,
     metronome_enabled: bool,
     metronome_gain: f32,
     /// `ui_time` of the latest frame, for status messages raised outside `ui`.
@@ -371,6 +374,7 @@ impl DawApp {
             retired_garbage_count: 0,
             clap: clap_ui::ClapHosting::default(),
             recording: recording::RecordingState::new(&settings),
+            retro: recording::RetrospectiveMidiBuffer::default(),
             metronome_enabled: settings.metronome_enabled,
             metronome_gain: settings.metronome_gain,
             last_ui_time: 0.0,
@@ -2063,6 +2067,7 @@ impl eframe::App for DawApp {
                                 .unwrap_or_else(|| "System default".to_owned()),
                         ),
                         audio_channel_label: Some(self.recording.input_channel_map.label()),
+                        capture_ready: self.retro.has_notes(),
                     },
                     transport::TransportMasterUi {
                         volume: &mut self.project.master_volume,
@@ -2091,6 +2096,9 @@ impl eframe::App for DawApp {
                     || count_in_before != self.recording.count_in_bars
                 {
                     self.save_settings();
+                }
+                if transport_out.capture_clicked {
+                    self.capture_retrospective_midi(ui_time);
                 }
                 if transport_out.record_toggled {
                     if self.recording.session.is_some() {
@@ -2528,6 +2536,11 @@ impl eframe::App for DawApp {
 
                         if let Some(hint) = self.piano_roll.hover_hint {
                             self.status_bar.hover_hint = Some(hint);
+                        }
+                        if let Some((track_id, clip_id)) = p_out.switch_clip {
+                            self.selected_track_id = Some(track_id);
+                            self.selected_clip = Some(SelectedClip::Midi(clip_id));
+                            self.bottom_tab = BottomTab::PianoRoll;
                         }
                         for (track_id, is_on, pitch, vel) in p_out.audition_events {
                             if is_on {
