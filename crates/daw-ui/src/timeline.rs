@@ -307,6 +307,9 @@ pub struct TimelineView {
     /// Ruler right-click target: `(marker under the pointer, snapped tick)`.
     ruler_menu: (Option<u64>, u64),
     pub(crate) file_drop_target: Option<(u64, u64)>,
+    /// A sample-browser file drag is in flight (set by the app shell before
+    /// the timeline draws, so drop lanes highlight during the drag).
+    pub(crate) browser_file_dragging: bool,
     /// Pointer is below the last track lane: dropping imports onto a new
     /// track created at this snapped tick.
     pub(crate) file_drop_new_track_tick: Option<u64>,
@@ -362,6 +365,7 @@ impl Default for TimelineView {
             marker_renaming: None,
             ruler_menu: (None, 0),
             file_drop_target: None,
+            browser_file_dragging: false,
             file_drop_new_track_tick: None,
             viewport_ticks: None,
             follow_playhead: false,
@@ -2925,7 +2929,9 @@ Double-click or press F2 to rename · right-click for track options"
                                     snap_step,
                                 );
                                 self.file_drop_target = Some((track, tick));
-                                if ui.input(|input| !input.raw.hovered_files.is_empty()) {
+                                if self.browser_file_dragging
+                                    || ui.input(|input| !input.raw.hovered_files.is_empty())
+                                {
                                     ui.painter().rect_filled(rect, 2.0, theme::role::ACCENT.gamma_multiply(0.18));
                                     let x = rect.left() + tick as f32 * px_per_tick;
                                     ui.painter().vline(
@@ -2958,7 +2964,9 @@ Double-click or press F2 to rename · right-click for track options"
                                     snap_step,
                                 );
                                 self.file_drop_new_track_tick = Some(tick);
-                                if ui.input(|input| !input.raw.hovered_files.is_empty()) {
+                                if self.browser_file_dragging
+                                    || ui.input(|input| !input.raw.hovered_files.is_empty())
+                                {
                                     let zone = egui::Rect::from_min_max(
                                         egui::pos2(last_rect.left(), last_rect.bottom()),
                                         egui::pos2(last_rect.right(), last_rect.bottom() + 28.0),

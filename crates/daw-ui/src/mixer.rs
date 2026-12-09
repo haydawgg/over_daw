@@ -31,6 +31,8 @@ pub struct MixerOutput {
     pub master_effects_changed: bool,
     /// Open the floating editor for this master-bus effect role.
     pub open_master_editor: Option<daw_engine::clap_host::ClapPluginRole>,
+    /// Toggle the native editor window of a master-bus plug-in by instance id.
+    pub toggle_master_window: Option<(u64, String)>,
     /// A track insert changed (bypass/remove/move/copy): resync CLAP.
     pub effects_changed: bool,
     /// Open the Device Chain for this track.
@@ -167,6 +169,7 @@ impl MixerView {
         compact: bool,
         discovered: &[daw_engine::DiscoveredClapPlugin],
         gr_levels: &[(u64, f32)],
+        master_windows: &[(u64, bool, bool)],
     ) -> MixerOutput {
         let mut out = MixerOutput::default();
         self.track_meters
@@ -1692,6 +1695,34 @@ impl MixerView {
                                             );
                                         });
                                         ui.horizontal(|ui| {
+                                            let (win_instance, has_window, window_open) =
+                                                master_windows.get(index).copied().unwrap_or((0, false, false));
+                                            if ui
+                                                .add_enabled(
+                                                    has_window,
+                                                    Button::new("Window")
+                                                        .with_icon(Icon::Window)
+                                                        .small()
+                                                        .toggled(window_open, role::ACCENT, OnStyle::Tint),
+                                                )
+                                                .on_hover_text("Show or hide the plug-in's own editor window")
+                                                .on_disabled_hover_text("This plug-in has no editor window; use Parameters… instead")
+                                                .clicked()
+                                                && win_instance != 0
+                                            {
+                                                out.toggle_master_window = Some((
+                                                    win_instance,
+                                                    format!(
+                                                        "{} — Master (Insert {})",
+                                                        if cfg.plugin_name.is_empty() {
+                                                            &cfg.plugin_id
+                                                        } else {
+                                                            &cfg.plugin_name
+                                                        },
+                                                        index + 1
+                                                    ),
+                                                ));
+                                            }
                                             if ui
                                                 .add(Button::new("Parameters…").small())
                                                 .on_hover_text("Edit this plug-in's parameters as sliders")
@@ -2330,7 +2361,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    changes = mixer.ui(ui, &mut project, &mut selected, false, &[], &[]);
+                    changes = mixer.ui(ui, &mut project, &mut selected, false, &[], &[], &[]);
                 },
             );
             output.textures_delta.clear();

@@ -920,7 +920,13 @@ impl PianoRollView {
             let (low, high) = pitches.fold((first, first), |(lo, hi), p| (lo.min(p), hi.max(p)));
             let padded_rows = f32::from(high - low) + 3.0;
             self.row_height = 15.0_f32.min(grid_viewport_h / padded_rows);
-            let mid_row = f32::from(MAX_PITCH) - (f32::from(low) + f32::from(high)) * 0.5 + 0.5;
+            // Centre in *visible row* space: fold/drum views have far fewer
+            // rows than the full piano range, so MAX_PITCH-based math
+            // scrolled drum clips far past their canvas.
+            let mid_row = (pitch_row(low, &self.visible_pitches)
+                + pitch_row(high, &self.visible_pitches)
+                + 1) as f32
+                * 0.5;
             self.pending_center_scroll = Some(mid_row * self.row_height);
         }
         let canvas_height = (self.visible_pitches.len().max(1) as f32) * self.row_height;
@@ -2577,18 +2583,26 @@ impl PianoRollView {
                     let delta_ticks =
                         (target_min_start as i64 - *min_start as i64).max(-(*min_start as i64));
 
-                    let raw_delta_pitch = i16::from(pointer_pitch) - i16::from(*anchor_pitch);
-                    let min_dp = (i16::from(MIN_PITCH) - i16::from(*min_pitch)).min(0);
-                    let max_dp = (i16::from(MAX_PITCH) - i16::from(*max_pitch)).max(0);
-                    let delta_pitch = raw_delta_pitch.clamp(min_dp, max_dp);
+                    // Vertical movement is in visible-row space: in Fold /
+                    // DrumKit views a semitone delta could land a note on an
+                    // invisible pitch (it would vanish mid-drag). Row deltas
+                    // step through `visible_pitches` and clamp to its range;
+                    // in the full piano view this is identical to pitch deltas.
+                    let _ = (*min_pitch, *max_pitch);
+                    let anchor_row = pitch_row(*anchor_pitch, &self.visible_pitches) as i32;
+                    let pointer_row = pitch_row(pointer_pitch, &self.visible_pitches) as i32;
+                    let delta_rows = anchor_row - pointer_row;
+                    let delta_pitch =
+                        delta_rows.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+                    let row_count = self.visible_pitches.len().max(1);
 
                     if delta_ticks != *last_delta_ticks || delta_pitch != *last_delta_pitch {
                         *last_delta_ticks = delta_ticks;
                         *last_delta_pitch = delta_pitch;
 
-                        let next_audition_pitch = (i16::from(*anchor_pitch) + delta_pitch)
-                            .clamp(i16::from(MIN_PITCH), i16::from(MAX_PITCH))
-                            as u8;
+                        let audition_row =
+                            (anchor_row - delta_rows).clamp(0, row_count as i32 - 1) as usize;
+                        let next_audition_pitch = self.visible_pitches[audition_row];
                         if next_audition_pitch != *auditioned_pitch {
                             out.audition_events
                                 .push((*drag_tid, false, *auditioned_pitch, 0));
@@ -2599,9 +2613,10 @@ impl PianoRollView {
 
                         for &(nid, orig_start, orig_pitch) in initial_positions.iter() {
                             let new_start = (orig_start as i64 + delta_ticks).max(0) as u64;
-                            let new_pitch = (i16::from(orig_pitch) + delta_pitch)
-                                .clamp(i16::from(MIN_PITCH), i16::from(MAX_PITCH))
-                                as u8;
+                            let orig_row = pitch_row(orig_pitch, &self.visible_pitches) as i32;
+                            let target_row =
+                                (orig_row - delta_rows).clamp(0, row_count as i32 - 1) as usize;
+                            let new_pitch = self.visible_pitches[target_row];
                             if project.move_note(track_id, clip_id, nid, new_start, new_pitch) {
                                 out.sequence_dirty = true;
                             }
@@ -3900,12 +3915,23 @@ fn find_note_hit<'a>(
     visible: &[u8],
     pos: egui::Pos2,
 ) -> Option<(&'a MidiNote, bool)> {
+    // Drum-kit rows are short-stroked: widen the hitbox on the left in
+    // DrumKit mode so notes are grabbable at their head.
+    let drum_kit = visible == GM_DRUM_PITCHES.as_slice();
     for note in notes.iter().rev() {
         if note.pitch > MAX_PITCH || !visible.contains(&note.pitch) {
             continue;
         }
         let nr = note_rect(note, grid_rect, px_per_tick, row_height, visible);
-        if nr.contains(pos) {
+        let hit_rect = if drum_kit {
+            egui::Rect::from_min_max(
+                egui::pos2((nr.left() - 6.0).max(grid_rect.left()), nr.top()),
+                nr.max,
+            )
+        } else {
+            nr
+        };
+        if hit_rect.contains(pos) {
             let handle_w = (nr.width() * 0.35).clamp(3.0, 8.0);
             let is_resize = pos.x >= nr.right() - handle_w;
             return Some((note, is_resize));

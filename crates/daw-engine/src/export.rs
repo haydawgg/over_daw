@@ -1574,4 +1574,187 @@ mod tests {
         );
         let _ = std::fs::remove_file(&path);
     }
+
+    #[test]
+    fn stem_export_without_consent_never_overwrites_sentinel() {
+        // Regression test (audit test #6): stems commit noclobber unless
+        // overwrite was confirmed; a sentinel file must survive untouched.
+        let project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let path = temp_wav_path("stem_sentinel");
+        std::fs::write(&path, b"keep me").unwrap();
+        let err = export_tracks_to_wav(
+            &project,
+            &path,
+            ExportConfig::default(),
+            ExportOptions {
+                overwrite: false,
+                ..ExportOptions::default()
+            },
+            &[track],
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ExportError::DestinationExists),
+            "expected DestinationExists, got {err:?}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"keep me");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn export_refuses_inactive_take_as_destination() {
+        // Regression test (audit test #6): alternate take files are
+        // protected destinations just like the active clip file.
+        let a = temp_wav_path("take_a");
+        let b = temp_wav_path("take_b");
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let clip = project
+            .add_audio_clip(track, "T", a.to_string_lossy(), 0, 960)
+            .unwrap();
+        let ac = project.audio_clip_mut(track, clip).unwrap();
+        ac.takes = vec![
+            daw_core::AudioTake {
+                name: "Take 1".to_owned(),
+                file_path: a.to_string_lossy().into_owned(),
+                offset_secs: 0.0,
+            },
+            daw_core::AudioTake {
+                name: "Take 2".to_owned(),
+                file_path: b.to_string_lossy().into_owned(),
+                offset_secs: 0.0,
+            },
+        ];
+        let err = export_project_to_wav_with_options(
+            &project,
+            &b,
+            ExportConfig::default(),
+            ExportOptions {
+                overwrite: true,
+                ..ExportOptions::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ExportError::ProtectedDestination),
+            "expected ProtectedDestination, got {err:?}"
+        );
+        let _ = std::fs::remove_file(&a);
+        let _ = std::fs::remove_file(&b);
+    }
+
+    #[test]
+    fn group_member_and_group_stems_are_audible() {
+        // Regression test (audit P0-7 / test #4): a member stem renders
+        // (group absent -> falls back to master) and a group stem renders
+        // the member submix.
+        let mut project = Project::demo_4bar();
+        let member = project.tracks[0].id;
+        let group = project.add_group_track("Bus").unwrap();
+        assert!(project.set_output_bus(member, Some(group)));
+        let options = ExportOptions {
+            overwrite: true,
+            ..ExportOptions::default()
+        };
+
+        let member_path = temp_wav_path("stem_member");
+        let summary = export_tracks_to_wav(
+            &project,
+            &member_path,
+            ExportConfig::default(),
+            options,
+            &[member],
+        )
+        .unwrap();
+        assert!(
+            summary.peak_amplitude > 0.01,
+            "member stem silent: peak {}",
+            summary.peak_amplitude
+        );
+
+        let group_path = temp_wav_path("stem_group");
+        let summary = export_tracks_to_wav(
+            &project,
+            &group_path,
+            ExportConfig::default(),
+            options,
+            &[group],
+        )
+        .unwrap();
+        assert!(
+            summary.peak_amplitude > 0.01,
+            "group stem must be the member submix, peak {}",
+            summary.peak_amplitude
+        );
+        let _ = std::fs::remove_file(&member_path);
+        let _ = std::fs::remove_file(&group_path);
+    }
+
+    #[test]
+    fn offline_export_applies_sidechain_ducking() {
+        // Regression test (audit P0-6.2 / test #4): export pushes
+        // SetSidechain, so ducking survives offline rendering.
+        let build = |with_sidechain: bool| {
+            let mut project = Project::demo_4bar();
+            let pad = project.tracks[0].id;
+            project.tracks[0].clips[0].notes.clear();
+            project
+                .add_note(pad, project.tracks[0].clips[0].id, 60, 127, 0, 15_360)
+                .unwrap();
+            project.track_mut(pad).unwrap().volume = 0.25;
+            let kick = project.add_track("Kick").unwrap();
+            let kclip = project.add_clip(kick, "K", 0, 15_360).unwrap();
+            for tick in (0..15_360).step_by(960) {
+                project.add_note(kick, kclip, 36, 127, tick, 480).unwrap();
+            }
+            project.track_mut(kick).unwrap().volume = 1.5;
+            project.track_mut(kick).unwrap().patch.gain = 1.0;
+            let group = project.add_group_track("Muted Bus").unwrap();
+            assert!(project.set_output_bus(kick, Some(group)));
+            project.track_mut(group).unwrap().volume = 0.0;
+            project
+                .track_mut(pad)
+                .unwrap()
+                .clap_effects
+                .push(daw_core::ClapPluginConfig {
+                    bundle_path: crate::clap_host::BUILTIN_BUNDLE_PATH.to_owned(),
+                    plugin_id: "org.overdaw.compressor".to_owned(),
+                    plugin_name: "OverDAW Compressor".to_owned(),
+                    sidechain_track_id: with_sidechain.then_some(kick),
+                    ..daw_core::ClapPluginConfig::default()
+                });
+            project
+        };
+        let render = |project: &Project, tag: &str| {
+            let path = temp_wav_path(tag);
+            export_project_to_wav_with_options(
+                project,
+                &path,
+                ExportConfig::default(),
+                ExportOptions {
+                    overwrite: true,
+                    ..ExportOptions::default()
+                },
+            )
+            .unwrap();
+            let audio = crate::decode_audio_file(&path).unwrap();
+            let _ = std::fs::remove_file(&path);
+            audio
+        };
+        let ducked = render(&build(true), "duck_sc");
+        let plain = render(&build(false), "plain_sc");
+        let rms = |audio: &daw_core::DecodedAudio| {
+            let region = &audio.left[6_000..18_000];
+            (region.iter().map(|s| f64::from(*s * *s)).sum::<f64>() / region.len() as f64).sqrt()
+        };
+        assert!(
+            rms(&ducked) < rms(&plain) * 0.8,
+            "exported sidechain ducking missing: {} vs {}",
+            rms(&ducked),
+            rms(&plain)
+        );
+    }
 }

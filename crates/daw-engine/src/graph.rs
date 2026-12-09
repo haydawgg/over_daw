@@ -4855,4 +4855,97 @@ mod tests {
         drop(engine);
         drop(loaded);
     }
+
+    #[test]
+    fn instrument_send_stays_aligned_with_dry_when_group_is_latent() {
+        // Regression test (audit P1-2 / test #4): with a latent (37-sample)
+        // group insert, an instrument's send to a return must be delayed by
+        // the group latency so wet and dry impulses land on the same frame.
+        use crate::clap_host::LoadedClapPlugin;
+        use daw_core::{DecodedAudio, ScheduledAudioClip};
+
+        let mut project = Project::demo_4bar();
+        project.transport.loop_region.enabled = false;
+        project.master_volume = 1.0;
+        project.tracks[0].clips.clear();
+        project.tracks[0].volume = 1.0;
+        let dry = project.tracks[0].id;
+        let wet = project.add_return_track("Return").unwrap();
+        assert!(project.set_send_level(dry, wet, 1.0));
+        let group = project.add_group_track("Bus").unwrap();
+        assert!(project.set_output_bus(dry, Some(group)));
+
+        let mut samples = vec![0.0; 512];
+        samples[256] = 0.5;
+        let buffer = Arc::new(DecodedAudio {
+            sample_rate: 48_000,
+            left: samples.clone(),
+            right: samples,
+            peaks: Vec::new(),
+        });
+        let schedule = AudioClipSchedule {
+            clips: vec![ScheduledAudioClip {
+                track_id: dry,
+                clip_id: 1,
+                start_tick: 0,
+                end_tick: 960,
+                offset_secs: 0.0,
+                gain: 1.0,
+                fade_in_ticks: 0,
+                fade_out_ticks: 0,
+                fade_in_curve: daw_core::FadeCurve::EqualPower,
+                fade_out_curve: daw_core::FadeCurve::EqualPower,
+                buffer,
+            }],
+        };
+        let entry = crate::clap_host::tests::load_latency_entry();
+        let (loaded, node) = LoadedClapPlugin::load_from_entry(
+            &entry,
+            "/virtual/latency.clap",
+            "org.overdaw.test.latency",
+            "Test Delay",
+            ClapPluginRole::Effect(0),
+            48_000,
+            MAX_BLOCK_FRAMES,
+            None,
+        )
+        .unwrap();
+        let (mut engine, mut channels) =
+            AudioEngine::from_project_with_audio(48_000, &project, schedule);
+        channels
+            .clap_cmd_tx
+            .push(ClapTrackCommand::SetNode {
+                track_id: group,
+                role: ClapPluginRole::Effect(0),
+                node: Some(node),
+            })
+            .unwrap();
+        channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+        let mut output = vec![0.0; 1024];
+        assert_no_alloc(|| {
+            for block in output.chunks_mut(194) {
+                engine.render_interleaved_f32(block, 2);
+            }
+        });
+        assert_eq!(engine.output_latency_frames(), 37);
+        let nonzero: Vec<_> = output
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(_, frame)| frame.iter().any(|&sample| sample.abs() > 0.001))
+            .collect();
+        assert_eq!(
+            nonzero.len(),
+            1,
+            "dry and wet must share one frame: {nonzero:?}"
+        );
+        assert_eq!(
+            nonzero[0].0,
+            256 + 37,
+            "send/dry alignment off by group latency"
+        );
+        drop(engine);
+        drop(loaded);
+    }
 }

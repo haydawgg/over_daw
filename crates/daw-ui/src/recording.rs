@@ -2135,4 +2135,40 @@ mod tests {
         t.playing = false;
         assert_eq!(heard_tick(&t, 1_250_000_000, &tempo), None);
     }
+
+    #[test]
+    fn clean_project_action_is_guarded_by_a_parked_take() {
+        // Regression test (audit test #7 / still-open #1): even on a clean
+        // (non-dirty) project, a parked take must route New/Close through
+        // the pending-action guard instead of being silently discarded.
+        let mut app = DawApp::new();
+        assert!(!app.is_dirty);
+        app.project.name = "Keep Me".to_owned();
+        let track_id = app.project.tracks[0].id;
+        app.recording.unsaved_take = Some(UnsavedTake {
+            track_id,
+            start_tick: 0,
+            samples: vec![0.0, 0.0],
+            sample_rate: 48_000,
+            dropped: 0,
+            take_offsets: Vec::new(),
+            loop_span: None,
+        });
+
+        app.request_project_action(crate::project_files::ProjectAction::New, 0.0);
+        assert_eq!(app.project.name, "Keep Me", "project must not be replaced");
+        assert!(matches!(
+            app.files.pending_action,
+            Some(crate::project_files::ProjectAction::New)
+        ));
+        assert!(app.recording.unsaved_take.is_some(), "take must survive");
+
+        app.files.pending_action = None;
+        app.request_project_action(crate::project_files::ProjectAction::Close, 0.1);
+        assert!(!app.files.closing, "close must wait for the guard");
+        assert!(matches!(
+            app.files.pending_action,
+            Some(crate::project_files::ProjectAction::Close)
+        ));
+    }
 }

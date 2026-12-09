@@ -32,6 +32,9 @@ pub(crate) struct SampleBrowser {
     /// Starred files (persisted in `AppSettings::favorite_samples`).
     pub(crate) favorites: Vec<PathBuf>,
     pub(crate) show_favorites_only: bool,
+    /// A file row is being dragged right now (drives the timeline's
+    /// drop-target highlight while the drag is in flight).
+    pub(crate) dragging: bool,
     /// A background folder scan is in flight.
     pub(crate) is_scanning: bool,
     scan_session: Arc<AtomicU64>,
@@ -51,6 +54,7 @@ impl Default for SampleBrowser {
             drop_candidate: None,
             favorites: Vec::new(),
             show_favorites_only: false,
+            dragging: false,
             is_scanning: false,
             scan_session: Arc::new(AtomicU64::new(0)),
             scan_rx: None,
@@ -218,6 +222,7 @@ impl DawApp {
 
     pub(super) fn draw_sample_browser(&mut self, ui: &mut egui::Ui, ui_time: f64) {
         if !self.samples.open {
+            self.timeline.browser_file_dragging = false;
             return;
         }
         self.samples.poll_scans();
@@ -225,7 +230,7 @@ impl DawApp {
             ui.ctx().request_repaint();
         }
         let mut open = true;
-        egui::Panel::left("sample_browser")
+        egui::Panel::right("sample_browser_panel")
             .resizable(true)
             .default_size(260.0)
             .min_size(180.0)
@@ -319,6 +324,7 @@ impl DawApp {
                 });
 
                 let files = self.samples.filtered();
+                self.samples.dragging = false;
                 // Up/Down steps the selection and auditions immediately,
                 // unless the user is typing in the filter box.
                 if !filter_focused && !files.is_empty() {
@@ -397,6 +403,7 @@ impl DawApp {
                             }).inner;
                             if resp.drag_started() || resp.dragged() {
                                 self.samples.selected = Some(path.clone());
+                                self.samples.dragging = true;
                             }
                             if resp.drag_stopped() {
                                 self.samples.drop_candidate = Some(path.clone());
@@ -414,6 +421,9 @@ impl DawApp {
         if !open {
             self.set_sample_browser_open(false);
         }
+        // The timeline (drawn later this frame) highlights its drop lane
+        // while a browser drag is in flight.
+        self.timeline.browser_file_dragging = self.samples.dragging;
     }
 }
 

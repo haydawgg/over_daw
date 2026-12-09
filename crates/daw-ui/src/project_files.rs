@@ -104,7 +104,7 @@ pub(crate) struct ExportDialog {
     /// Render progress counters published by the worker while an export runs.
     pub(crate) progress_done: std::sync::Arc<std::sync::atomic::AtomicU64>,
     pub(crate) progress_total: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    mode: ExportMode,
+    pub(crate) mode: ExportMode,
     /// Project generation the running/last export started under.
     bound_generation: u64,
     /// Track ids included in a stem export (seeded with all non-returns).
