@@ -153,6 +153,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn connected_silent_sidechain_releases_instead_of_self_compressing() {
+        let params: Vec<f32> = PARAMS.iter().map(|s| s.default as f32).collect();
+        let run = |connected: bool| {
+            let mut comp = Compressor::new(48_000.0, 512);
+            comp.set_sidechain_connected(connected);
+            comp.set_sidechain(&[0.0; 512], &[0.0; 512]);
+            let mut l = vec![0.5_f32; 48_000];
+            let mut r = vec![0.5_f32; 48_000];
+            comp.render(&params, &mut l, &mut r);
+            l[24_000..].iter().map(|s| s * s).sum::<f32>() / 24_000.0
+        };
+        let released = run(true);
+        let self_compressed = run(false);
+        assert!(
+            released > self_compressed * 1.2,
+            "connected silent sidechain should release: {released} vs {self_compressed}"
+        );
+    }
+
+    #[test]
     fn gain_curve_matches_ratio_above_the_knee() {
         assert_eq!(gain_reduction(-30.0, -18.0, 4.0, 6.0), 0.0);
         assert!((gain_reduction(-6.0, -18.0, 4.0, 6.0) - 9.0).abs() < 1e-4);

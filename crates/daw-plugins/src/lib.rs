@@ -555,15 +555,29 @@ mod tests {
             "limiter overshot: {peak_out} > {ceiling}"
         );
         assert!(limiter.reduction_db() > 0.0);
-        // No click: the lookahead-averaged gain ramp bounds the
-        // sample-to-sample output derivative across the step (audit P1-1).
-        let max_delta = left
+
+        // No click (audit P1-1): with a continuous signal underneath, the
+        // lookahead-averaged gain ramp bounds the sample-to-sample output
+        // derivative while the reduction lands on the *pre-transient*
+        // audio exiting the delay line. (The delayed step's own edge at
+        // exit is the input discontinuity itself and is excluded.)
+        let mut clicky = Limiter::new(SR, 512);
+        let mut click_l: Vec<f32> = (0..48_000)
+            .map(|i| 0.25 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / SR).sin())
+            .collect();
+        for sample in &mut click_l[1000..] {
+            *sample += 0.75;
+        }
+        let mut click_r = click_l.clone();
+        assert_no_alloc(|| clicky.render(&params, &mut click_l, &mut click_r));
+        let max_delta = click_l[1000..1240]
             .windows(2)
             .map(|w| (w[1] - w[0]).abs())
             .fold(0.0_f32, f32::max);
+        // (An instant gain step would delta by ~0.78 × the exiting signal.)
         assert!(
-            max_delta < 0.02,
-            "limiter output steps too abruptly (click): max delta {max_delta}"
+            max_delta < 0.08,
+            "gain reduction clicks on pre-transient audio: max delta {max_delta}"
         );
 
         // Below the ceiling the signal passes at unity, delayed exactly by

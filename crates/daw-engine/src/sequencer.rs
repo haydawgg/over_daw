@@ -1556,4 +1556,53 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn chase_at_scale_is_linear_and_fires_only_the_latest() {
+        // Regression test (audit test #6): 20k prior control events must
+        // not turn a seek-chase quadratic on the audio thread.
+        let control_events: Vec<ControlEvent> = (0..20_000)
+            .map(|i| ControlEvent {
+                tick: i * 10,
+                track_id: 1,
+                kind: MidiControlKind::ControlChange(1),
+                value: (i % 128) as i16,
+            })
+            .collect();
+        let sequence = SequenceData {
+            events: Vec::new(),
+            control_events,
+            ..Default::default()
+        };
+        let loop_region = LoopRegion {
+            enabled: false,
+            start_tick: 0,
+            end_tick: 200_000,
+        };
+        let mut sequencer = Sequencer::new(48_000, sequence, loop_region);
+        let mut sink = RecordingSink::default();
+        sequencer.set_playing(true, &mut sink);
+        sink.controls.clear();
+        sequencer.seek_tick(199_990, 1, &mut sink);
+        sink.controls.clear();
+        let mut left = vec![0.0_f32; 512];
+        let mut right = vec![0.0_f32; 512];
+        let start = std::time::Instant::now();
+        sequencer.process_block(&mut sink, &mut left, &mut right, 512);
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "20k-event chase took {elapsed:?} (quadratic?)"
+        );
+        // Chase fires only the latest CC1 strictly before the target
+        // (i=19998, value 30); the event AT the target (i=19999, value 31)
+        // then fires as a normal scheduled event at offset 0.
+        assert_eq!(
+            sink.controls,
+            vec![
+                (0, MidiControlKind::ControlChange(1), 30),
+                (0, MidiControlKind::ControlChange(1), 31),
+            ]
+        );
+    }
 }

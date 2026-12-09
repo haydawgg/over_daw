@@ -26,6 +26,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("Duplicate track", "Ctrl+Shift+D"),
     ("Add reverb return", ""),
     ("Add delay return", ""),
+    ("Add group bus", ""),
     ("Create MIDI clip", ""),
     ("Add marker", "M"),
     ("Toggle volume automation", ""),
@@ -39,6 +40,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("Import audio", ""),
     ("Import MIDI", ""),
     ("Export WAV", ""),
+    ("Export stems", ""),
     ("Export MIDI", ""),
     ("Undo", "Ctrl+Z"),
     ("Redo", "Ctrl+Shift+Z"),
@@ -196,6 +198,7 @@ impl DawApp {
                 "Add track"
                 | "Duplicate track"
                 | "Add marker"
+                | "Add group bus"
                 | "Create MIDI clip"
                 | "Toggle volume automation" => {
                     let before = self.project.clone();
@@ -222,6 +225,9 @@ impl DawApp {
                         }
                         "Add marker" => {
                             self.project.add_marker(self.transport.playhead_tick);
+                        }
+                        "Add group bus" => {
+                            self.add_group(time);
                         }
                         "Toggle volume automation" => {
                             let toggled = self.active_track_mut().map(|track| {
@@ -264,6 +270,10 @@ impl DawApp {
                 "Import MIDI" => self.files.picker = Some(FilePicker::ImportMidi),
                 "Export MIDI" => self.files.picker = Some(FilePicker::ExportMidi),
                 "Export WAV" => self.files.export.open = true,
+                "Export stems" => {
+                    self.files.export.mode = crate::project_files::ExportMode::Stems;
+                    self.files.export.open = true;
+                }
                 "Undo" => self.perform_undo(time),
                 "Redo" => self.perform_redo(time),
                 "Show mixer" => self.bottom_tab = BottomTab::Mixer,
@@ -306,8 +316,12 @@ impl DawApp {
                 let mut mounted = false;
                 if let Some(track) = self.project.track_mut(track_id) {
                     if instrument {
-                        if track.clap_instrument.is_none() {
+                        // Instruments mount only on clip-accepting tracks;
+                        // mounting over an existing instrument replaces it
+                        // cleanly (its slot-0 automation lanes go with it).
+                        if track.accepts_clips() {
                             track.clap_instrument = Some(config);
+                            track.param_automation.retain(|lane| lane.slot != 0);
                             mounted = true;
                         }
                     } else if track.clap_effects.len() < daw_core::MAX_TRACK_EFFECTS {

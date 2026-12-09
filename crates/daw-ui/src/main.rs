@@ -1439,6 +1439,14 @@ impl DawApp {
 
             let mut retired = 0_u64;
             while let Ok(garbage) = ch.garbage_rx.pop() {
+                // A retired preview buffer means that audition ended on the
+                // engine side; clear the browser marker unless a newer
+                // preview is already pending.
+                if matches!(garbage, daw_core::Garbage::PreviewAudio(_))
+                    && self.samples.preview_pending.is_none()
+                {
+                    self.samples.previewing = None;
+                }
                 drop(garbage);
                 retired += 1;
             }
@@ -2654,6 +2662,31 @@ impl eframe::App for DawApp {
                             gr_levels.push((*tid, value));
                         }
                     }
+                    // Native-editor window state per master insert, for the
+                    // mixer strip's Window toggles.
+                    let master_windows: Vec<(u64, bool, bool)> = self
+                        .project
+                        .master_effects
+                        .iter()
+                        .enumerate()
+                        .map(|(index, _)| {
+                            let role =
+                                daw_engine::clap_host::ClapPluginRole::Effect(index as u8);
+                            self.clap
+                                .mounted
+                                .get(&(daw_core::MASTER_BUS_ID, role))
+                                .and_then(|record| {
+                                    self.clap.instances.get_mut(&record.instance_id).map(|loaded| {
+                                        (
+                                            record.instance_id,
+                                            loaded.has_editor(),
+                                            loaded.editor_open(),
+                                        )
+                                    })
+                                })
+                                .unwrap_or((0, false, false))
+                        })
+                        .collect();
                     let m_out = self.mixer.ui(
                         ui,
                         &mut self.project,
@@ -2661,6 +2694,7 @@ impl eframe::App for DawApp {
                         compact,
                         &self.clap.discovered,
                         &gr_levels,
+                        &master_windows,
                     );
                     let mixer_gesture = m_out.gesture_active;
                     for cmd in m_out.commands {
@@ -2716,6 +2750,9 @@ impl eframe::App for DawApp {
                     }
                     if let Some(role) = m_out.open_master_editor {
                         self.clap.editor_slot = Some((daw_core::MASTER_BUS_ID, role));
+                    }
+                    if let Some((id, title)) = m_out.toggle_master_window {
+                        self.toggle_clap_window(id, &title, ui_time);
                     }
                     if m_out.show_inspector {
                         if compact {

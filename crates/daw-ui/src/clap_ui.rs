@@ -547,16 +547,8 @@ impl DawApp {
         if let Some(slot) = open_editor {
             self.clap.editor_slot = Some(slot);
         }
-        if let Some((id, title)) = toggle_window
-            && let Some(loaded) = self.clap.instances.get_mut(&id)
-        {
-            if loaded.editor_open() {
-                loaded.close_editor();
-            } else if let Err(err) = loaded.open_editor(&title) {
-                let message = format!("{}: {err}", loaded.plugin_name);
-                self.clap.error = Some(message.clone());
-                self.set_status(message, true, ui_time);
-            }
+        if let Some((id, title)) = toggle_window {
+            self.toggle_clap_window(id, &title, ui_time);
         }
         if changed || retry {
             self.sync_clap_plugins_to_engine(Some(ui_time));
@@ -569,6 +561,19 @@ impl DawApp {
             ui.colored_label(ui.visuals().error_fg_color, err);
         }
         changed
+    }
+
+    /// Shows or hides a mounted plug-in's native editor window by instance id.
+    pub(super) fn toggle_clap_window(&mut self, id: u64, title: &str, ui_time: f64) {
+        if let Some(loaded) = self.clap.instances.get_mut(&id) {
+            if loaded.editor_open() {
+                loaded.close_editor();
+            } else if let Err(err) = loaded.open_editor(title) {
+                let message = format!("{}: {err}", loaded.plugin_name);
+                self.clap.error = Some(message.clone());
+                self.set_status(message, true, ui_time);
+            }
+        }
     }
 
     pub(super) fn draw_clap_editor_window(&mut self, ctx: &egui::Context, ui_time: f64) {
