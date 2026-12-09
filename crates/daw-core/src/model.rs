@@ -2869,6 +2869,206 @@ impl Project {
         true
     }
 
+    /// Indices of notes targeted by a transform (`note_ids` empty = all).
+    fn targeted_indices(clip: &Clip, note_ids: &[u64]) -> Vec<usize> {
+        if note_ids.is_empty() {
+            (0..clip.notes.len()).collect()
+        } else {
+            let wanted: HashSet<u64> = note_ids.iter().copied().collect();
+            clip.notes
+                .iter()
+                .enumerate()
+                .filter(|(_, note)| wanted.contains(&note.id))
+                .map(|(idx, _)| idx)
+                .collect()
+        }
+    }
+
+    /// Chop: split targeted notes longer than `step_ticks` into sequential
+    /// step-sized slices. Returns the number of notes chopped.
+    pub fn chop_notes(
+        &mut self,
+        track_id: u64,
+        clip_id: u64,
+        note_ids: &[u64],
+        step_ticks: u64,
+    ) -> usize {
+        let step = step_ticks.max(1);
+        // Pre-count + pre-allocate fresh slice IDs before borrowing the clip.
+        let fresh_needed = {
+            let Some(clip) = self.clip(track_id, clip_id) else {
+                return 0;
+            };
+            let targeted: HashSet<usize> =
+                Self::targeted_indices(clip, note_ids).into_iter().collect();
+            clip.notes
+                .iter()
+                .enumerate()
+                .filter(|(idx, note)| targeted.contains(idx) && note.duration_ticks > step)
+                .map(|(_, note)| (note.duration_ticks.div_ceil(step) as usize).saturating_sub(1))
+                .sum::<usize>()
+        };
+        let mut fresh: Vec<u64> = (0..fresh_needed).map(|_| self.allocate_id()).collect();
+        let Some(clip) = self.clip_mut(track_id, clip_id) else {
+            return 0;
+        };
+        let targeted: HashSet<usize> = Self::targeted_indices(clip, note_ids).into_iter().collect();
+        let mut chopped = 0_usize;
+        let mut out: Vec<MidiNote> = Vec::with_capacity(clip.notes.len() + fresh_needed);
+        for (idx, note) in std::mem::take(&mut clip.notes).into_iter().enumerate() {
+            if targeted.contains(&idx) && note.duration_ticks > step {
+                chopped += 1;
+                let mut remaining = note.duration_ticks;
+                let mut start = note.start_tick;
+                let mut first = true;
+                while remaining > 0 {
+                    let dur = remaining.min(step);
+                    out.push(MidiNote {
+                        id: if first {
+                            note.id
+                        } else {
+                            fresh.pop().unwrap_or(0)
+                        },
+                        start_tick: start,
+                        duration_ticks: dur,
+                        ..note
+                    });
+                    first = false;
+                    start = start.saturating_add(dur);
+                    remaining -= dur;
+                }
+            } else {
+                out.push(note);
+            }
+        }
+        clip.notes = out;
+        chopped
+    }
+
+    /// Strum: offset chord voices (same start) by `idx * |spread_ticks|`
+    /// (pitch-ascending for positive spread, descending for negative),
+    /// keeping end ticks aligned. Returns notes moved.
+    pub fn strum_notes(
+        &mut self,
+        track_id: u64,
+        clip_id: u64,
+        note_ids: &[u64],
+        spread_ticks: i64,
+    ) -> usize {
+        if spread_ticks == 0 {
+            return 0;
+        }
+        let Some(clip) = self.clip_mut(track_id, clip_id) else {
+            return 0;
+        };
+        let targeted: HashSet<usize> = Self::targeted_indices(clip, note_ids).into_iter().collect();
+        // Group targeted indices by start tick.
+        let mut groups: Vec<(u64, Vec<usize>)> = Vec::new();
+        for &idx in &targeted {
+            let start = clip.notes[idx].start_tick;
+            match groups.iter_mut().find(|(s, _)| *s == start) {
+                Some((_, members)) => members.push(idx),
+                None => groups.push((start, vec![idx])),
+            }
+        }
+        let mut moved = 0_usize;
+        for (_, mut members) in groups {
+            if members.len() < 2 {
+                continue;
+            }
+            members.sort_by_key(|&idx| clip.notes[idx].pitch);
+            if spread_ticks < 0 {
+                members.reverse();
+            }
+            let spread = spread_ticks.unsigned_abs();
+            for (voice, &idx) in members.iter().enumerate() {
+                if voice == 0 {
+                    continue;
+                }
+                let note = &mut clip.notes[idx];
+                let end = note.end_tick();
+                let shifted = note.start_tick.saturating_add((voice as u64) * spread);
+                if shifted < end {
+                    note.start_tick = shifted;
+                    note.duration_ticks = end - shifted;
+                    moved += 1;
+                }
+            }
+        }
+        moved
+    }
+
+    /// Time-scale targeted notes by `num/den` about the earliest targeted
+    /// start (Double = 2/1, Half = 1/2). Returns notes scaled.
+    pub fn scale_notes_time(
+        &mut self,
+        track_id: u64,
+        clip_id: u64,
+        note_ids: &[u64],
+        num: u64,
+        den: u64,
+    ) -> usize {
+        if den == 0 || num == 0 {
+            return 0;
+        }
+        let Some(clip) = self.clip_mut(track_id, clip_id) else {
+            return 0;
+        };
+        let targeted = Self::targeted_indices(clip, note_ids);
+        let Some(anchor) = targeted.iter().map(|&idx| clip.notes[idx].start_tick).min() else {
+            return 0;
+        };
+        let scale = |value: u64| -> u64 {
+            ((u128::from(value) * u128::from(num)) / u128::from(den)) as u64
+        };
+        for &idx in &targeted {
+            let note = &mut clip.notes[idx];
+            note.start_tick = anchor.saturating_add(scale(note.start_tick - anchor));
+            note.duration_ticks = scale(note.duration_ticks).max(1);
+        }
+        targeted.len()
+    }
+
+    /// Mirror targeted notes' positions within their span. Returns notes moved.
+    pub fn reverse_notes(&mut self, track_id: u64, clip_id: u64, note_ids: &[u64]) -> usize {
+        let Some(clip) = self.clip_mut(track_id, clip_id) else {
+            return 0;
+        };
+        let targeted = Self::targeted_indices(clip, note_ids);
+        let (Some(span_start), Some(span_end)) = (
+            targeted.iter().map(|&i| clip.notes[i].start_tick).min(),
+            targeted.iter().map(|&i| clip.notes[i].end_tick()).max(),
+        ) else {
+            return 0;
+        };
+        for &idx in &targeted {
+            let note = &mut clip.notes[idx];
+            note.start_tick = span_start + (span_end - note.end_tick());
+        }
+        targeted.len()
+    }
+
+    /// Mirror targeted pitches about the selection's midpoint pitch.
+    /// Returns notes inverted.
+    pub fn invert_notes(&mut self, track_id: u64, clip_id: u64, note_ids: &[u64]) -> usize {
+        let Some(clip) = self.clip_mut(track_id, clip_id) else {
+            return 0;
+        };
+        let targeted = Self::targeted_indices(clip, note_ids);
+        let (Some(lo), Some(hi)) = (
+            targeted.iter().map(|&i| clip.notes[i].pitch).min(),
+            targeted.iter().map(|&i| clip.notes[i].pitch).max(),
+        ) else {
+            return 0;
+        };
+        for &idx in &targeted {
+            let note = &mut clip.notes[idx];
+            note.pitch =
+                (i16::from(lo) + i16::from(hi) - i16::from(note.pitch)).clamp(0, 127) as u8;
+        }
+        targeted.len()
+    }
+
     /// Deletes an audio clip by ID from `track_id`. Returns `true` if removed.
     pub fn delete_audio_clip(&mut self, track_id: u64, clip_id: u64) -> bool {
         let Some(track) = self.track_mut(track_id).filter(|t| !t.is_frozen()) else {
@@ -5357,6 +5557,108 @@ mod tests {
         assert_eq!(clips[1].notes[0].start_tick, 960);
         // Out-of-range comp is a no-op.
         assert!(!project.comp_midi_take_range(track, clips[0].id, 5, clip_start, clip_start + 10));
+    }
+
+    #[test]
+    fn transforms_chop_strum_scale_reverse_invert() {
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let clip_id = project.add_clip(track, "Transforms", 0, 7_680).unwrap();
+        let note = |project: &mut Project, pitch: u8, start: u64, dur: u64| {
+            project
+                .add_note(track, clip_id, pitch, 100, start, dur)
+                .unwrap()
+        };
+        let long = note(&mut project, 60, 0, 960);
+        let c1 = note(&mut project, 64, 1_920, 480);
+        let c2 = note(&mut project, 67, 1_920, 480);
+        let c3 = note(&mut project, 72, 1_920, 480);
+
+        // Chop the long note into 240-tick slices.
+        assert_eq!(project.chop_notes(track, clip_id, &[long], 240), 1);
+        {
+            let clip = project.clip(track, clip_id).unwrap();
+            let slices: Vec<_> = clip
+                .notes
+                .iter()
+                .filter(|n| n.pitch == 60)
+                .map(|n| (n.start_tick, n.duration_ticks))
+                .collect();
+            assert_eq!(slices, vec![(0, 240), (240, 240), (480, 240), (720, 240)]);
+        }
+        // Strum the chord upward: voices offset, ends stay at 2400.
+        assert_eq!(
+            project.strum_notes(track, clip_id, &[c1, c2, c3], 120),
+            3 - 1
+        );
+        {
+            let clip = project.clip(track, clip_id).unwrap();
+            let by_pitch = |p: u8| {
+                clip.notes
+                    .iter()
+                    .find(|n| n.pitch == p && n.start_tick >= 1_920)
+                    .unwrap()
+            };
+            assert_eq!(by_pitch(64).start_tick, 1_920);
+            assert_eq!(by_pitch(67).start_tick, 2_040);
+            assert_eq!(by_pitch(72).start_tick, 2_160);
+            assert_eq!(by_pitch(72).end_tick(), 2_400, "ends stay aligned");
+        }
+        // Invert the chord about its midpoint pitch (68): 64<->72, 67->69.
+        assert_eq!(project.invert_notes(track, clip_id, &[c1, c2, c3],), 3);
+        {
+            let clip = project.clip(track, clip_id).unwrap();
+            let pitches: Vec<u8> = clip
+                .notes
+                .iter()
+                .filter(|n| n.start_tick >= 1_920)
+                .map(|n| n.pitch)
+                .collect();
+            assert!(pitches.contains(&72) && pitches.contains(&69) && pitches.contains(&64));
+        }
+        // Half-speed the long-note slices about tick 0.
+        let slice_ids: Vec<u64> = project
+            .clip(track, clip_id)
+            .unwrap()
+            .notes
+            .iter()
+            .filter(|n| n.start_tick >= 480)
+            .map(|n| n.id)
+            .collect();
+        let before: Vec<u64> = slice_ids.clone();
+        assert_eq!(
+            project.scale_notes_time(track, clip_id, &before, 1, 2),
+            before.len()
+        );
+        // Reverse the whole clip: span mirrors about [0, max_end].
+        let all: Vec<u64> = project
+            .clip(track, clip_id)
+            .unwrap()
+            .notes
+            .iter()
+            .map(|n| n.id)
+            .collect();
+        let span_end = project
+            .clip(track, clip_id)
+            .unwrap()
+            .notes
+            .iter()
+            .map(|n| n.end_tick())
+            .max()
+            .unwrap();
+        let first_start = project.clip(track, clip_id).unwrap().notes[0].start_tick;
+        assert!(project.reverse_notes(track, clip_id, &all) > 0);
+        let _ = first_start;
+        let ends: Vec<u64> = project
+            .clip(track, clip_id)
+            .unwrap()
+            .notes
+            .iter()
+            .map(|n| n.end_tick())
+            .collect();
+        assert!(ends.contains(&span_end), "span end preserved");
+        // Double speed about the earliest note.
+        assert!(project.scale_notes_time(track, clip_id, &[], 2, 1) > 0);
     }
 
     #[test]

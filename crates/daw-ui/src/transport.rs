@@ -30,6 +30,8 @@ pub struct TransportRecordUi<'a> {
     pub audio_input_name: Option<String>,
     /// Active input channel label, e.g. `Input 2 (Mono)`.
     pub audio_channel_label: Option<String>,
+    /// Retrospective buffer holds played notes waiting to be captured.
+    pub capture_ready: bool,
 }
 
 /// Master output shown at the right end of the transport row, visible in every view.
@@ -49,6 +51,8 @@ pub struct TransportOutput {
     pub overview_tick: Option<u64>,
     pub stopped: bool,
     pub record_toggled: bool,
+    /// Retrospective MIDI capture requested.
+    pub capture_clicked: bool,
     pub open_audio_settings: bool,
     pub metronome_changed: bool,
     pub monitor_toggled: bool,
@@ -355,6 +359,20 @@ impl TransportBar {
                     },
                 )
                 .inner;
+            if ui
+                .add_enabled(
+                    record.capture_ready && !recording,
+                    Button::new("Capture")
+                        .small()
+                        .tooltip(
+                            "Capture the phrase you just played (without recording) as a MIDI clip",
+                        ),
+                )
+                .on_disabled_hover_text("Play some notes first, then capture them")
+                .clicked()
+            {
+                out.capture_clicked = true;
+            }
             egui::Popup::menu(&options)
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                 .show(|ui| {
@@ -1187,6 +1205,7 @@ mod tests {
                             armed_track_name: None,
                             audio_input_name: None,
                             audio_channel_label: None,
+                            capture_ready: false,
                         },
                         TransportMasterUi {
                             volume: &mut master_volume,
