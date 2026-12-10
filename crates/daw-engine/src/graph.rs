@@ -485,6 +485,9 @@ struct TrackMixer {
     control_frames_left: usize,
     telemetry: Arc<SharedTelemetry>,
     scope_scratch: [f32; SCOPE_SAMPLES],
+    /// Samples accumulated into `scope_scratch` for the current outer chunk
+    /// (sequencer sub-slices append at this offset; see `publish_scope_chunk`).
+    scope_offset: usize,
 }
 
 enum AudioClips {
@@ -567,7 +570,21 @@ impl TrackMixer {
             control_frames_left: 0,
             telemetry,
             scope_scratch: [0.0; SCOPE_SAMPLES],
+            scope_offset: 0,
         }
+    }
+
+    /// Starts a new outer chunk's scope accumulation (zeroes the buffer).
+    fn begin_scope_chunk(&mut self) {
+        self.scope_scratch.fill(0.0);
+        self.scope_offset = 0;
+    }
+
+    /// Publishes the accumulated scope once per outer chunk (silence when
+    /// no selected track rendered during the chunk).
+    fn publish_scope_chunk(&mut self) {
+        self.telemetry.publish_scope(&self.scope_scratch[..]);
+        self.scope_offset = 0;
     }
 
     /// Records a triggered pitch for the UI's selected-track flash (lock-free).
@@ -1483,11 +1500,6 @@ impl NoteSink for TrackMixer {
         else {
             return;
         };
-        // Inline field access (not the helper): `slot` holds the mutable
-        // channel borrow, and `telemetry` is a disjoint field.
-        if track_id != 0 && track_id == self.telemetry.get_selected_track_id() {
-            self.telemetry.record_triggered_pitch(pitch);
-        }
         if slot.note_fx.has_enabled() {
             let mut out = FxOut::new();
             let tick = slot.note_fx.last_tick();
@@ -1496,6 +1508,13 @@ impl NoteSink for TrackMixer {
             let has_inst = self.clap_rack.has_active_instrument(track_id);
             for note in out.iter() {
                 if note.on {
+                    // Record the *transformed* pitch actually dispatched
+                    // (raw pitch is replaced, not double-recorded; Chance-
+                    // dropped notes emit no `on` and never flash). Inline
+                    // field access: `slot` holds the channel borrow.
+                    if track_id != 0 && track_id == self.telemetry.get_selected_track_id() {
+                        self.telemetry.record_triggered_pitch(note.pitch);
+                    }
                     if has_inst {
                         self.clap_rack.queue_note_on(
                             track_id,
@@ -1523,6 +1542,10 @@ impl NoteSink for TrackMixer {
                 self.queue_fx_note_midi_out(track_id, &note);
             }
             return;
+        }
+        // No Note FX: the raw pitch is the sounded pitch.
+        if track_id != 0 && track_id == self.telemetry.get_selected_track_id() {
+            self.telemetry.record_triggered_pitch(pitch);
         }
         if self.clap_rack.has_active_instrument(track_id) {
             self.clap_rack
@@ -2353,24 +2376,29 @@ impl NoteSink for TrackMixer {
             }
             self.master_sc_frames = offset + copy_frames;
         }
-        // Selected-track oscilloscope: mono post-fader signal (out_* holds the
-        // rendered post-fader output) into the preallocated scratch; muted or
-        // absent tracks publish silence rather than a stale waveform.
+        // Selected-track oscilloscope: append this sub-slice's mono
+        // post-fader signal (out_* holds the rendered post-fader output) at
+        // the running offset. The sequencer splits outer chunks at every
+        // note/control/loop event, so publishing here would show only the
+        // last fragment rescaled (zero tail); `publish_scope_chunk` emits
+        // the accumulated chunk once, from `render_interleaved_with`.
         {
             let selected = self.telemetry.get_selected_track_id();
-            let copy = frames.min(SCOPE_SAMPLES);
-            self.scope_scratch.fill(0.0);
+            let offset = self.scope_offset;
+            let copy = frames.min(SCOPE_SAMPLES.saturating_sub(offset));
             if selected != 0
+                && copy > 0
                 && let Some(slot) = self
                     .channels
                     .iter()
                     .find(|slot| slot.in_use && slot.track_id == selected)
             {
                 for index in 0..copy {
-                    self.scope_scratch[index] = (slot.out_l[index] + slot.out_r[index]) * 0.5;
+                    self.scope_scratch[offset + index] =
+                        (slot.out_l[index] + slot.out_r[index]) * 0.5;
                 }
+                self.scope_offset = offset + copy;
             }
-            self.telemetry.publish_scope(&self.scope_scratch[..]);
         }
         // Latch this chunk's peaks for next chunk's modulation (env
         // followers read them at chunk start, after the block reset).
@@ -2828,6 +2856,7 @@ impl AudioEngine {
             // Master sidechain taps accumulate across this chunk's
             // sub-slices (note/control/loop splits and count-in splits).
             self.mixer.begin_master_sidechain_chunk(chunk_frames);
+            self.mixer.begin_scope_chunk();
             // A count-in ends on an exact frame: split the chunk there and start playback.
             let mut rendered = 0_usize;
             while rendered < chunk_frames {
@@ -2848,6 +2877,9 @@ impl AudioEngine {
                     self.sequencer.set_playing(true, &mut self.mixer);
                 }
             }
+            // One scope publish per outer chunk (accumulated across the
+            // sub-slices above; silence when muted/absent/unselected).
+            self.mixer.publish_scope_chunk();
 
             if !self.mixer.stem_taps_active() {
                 self.master_delay.process_block(
@@ -7317,6 +7349,110 @@ mod tests {
         assert!(
             scope.iter().all(|v| *v == 0.0),
             "unselected scope stays silent"
+        );
+    }
+
+    #[test]
+    fn fx_transformed_pitches_flash_not_raw_and_chance_drops_stay_dark() {
+        // Regression: NoteSink::note_on used to record the raw input pitch
+        // before Note FX transformed it, so Scale/Chord results never lit
+        // and Chance-dropped notes flashed anyway.
+        let render_with_fx = |fx: Vec<daw_core::NoteFxConfig>, pitch: u8| {
+            let mut project = Project::demo_4bar();
+            let track = project.tracks[0].id;
+            project.tracks[0].clips[0].notes.clear();
+            project
+                .add_note(track, project.tracks[0].clips[0].id, pitch, 127, 0, 7_680)
+                .unwrap();
+            project.track_mut(track).unwrap().note_fx = fx;
+            let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+            channels.telemetry.set_selected_track_id(track);
+            channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+            let mut output = vec![0.0_f32; 4_800 * 2];
+            assert_no_alloc(|| {
+                for block in output.chunks_mut(512) {
+                    engine.render_interleaved_f32(block, 2);
+                }
+            });
+            drop(engine);
+            channels.telemetry.read_and_reset_peaks().triggered_pitches
+        };
+        let has_bit =
+            |bits: [u64; 2], pitch: u8| bits[usize::from(pitch) / 64] >> (pitch % 64) & 1 == 1;
+
+        // ScaleEnforcer (C major): input C#4 (61) sounds as D4 (62) only.
+        let bits = render_with_fx(
+            vec![daw_core::NoteFxConfig::ScaleEnforcer {
+                enabled: true,
+                root: 0,
+                kind: 0,
+            }],
+            61,
+        );
+        assert!(has_bit(bits, 62), "sounded pitch 62 must flash: {bits:?}");
+        assert!(!has_bit(bits, 61), "raw input 61 must not flash: {bits:?}");
+
+        // Chord [4,7,12]: input 60 sounds 60/64/67/72 — all must flash.
+        let bits = render_with_fx(
+            vec![daw_core::NoteFxConfig::Chord {
+                enabled: true,
+                intervals: [4, 7, 12, 0],
+            }],
+            60,
+        );
+        for pitch in [60_u8, 64, 67, 72] {
+            assert!(
+                has_bit(bits, pitch),
+                "chord tone {pitch} must flash: {bits:?}"
+            );
+        }
+
+        // NoteChance probability 0: dropped — nothing flashes.
+        let bits = render_with_fx(
+            vec![daw_core::NoteFxConfig::NoteChance {
+                enabled: true,
+                probability: 0.0,
+            }],
+            60,
+        );
+        assert_eq!(bits, [0, 0], "chance-dropped note must not flash");
+    }
+
+    #[test]
+    fn selected_track_scope_accumulates_across_mid_chunk_split() {
+        // Regression: the scope used to publish only the last sequencer
+        // sub-slice fragment (zero-filled tail). A note event at sample 350
+        // (tick 14 at 120 BPM/48 kHz) splits the 256..384 chunk at rel. 94;
+        // the published scope must contain audio from BOTH sub-slices at
+        // their true offsets (indices 50 and 120), not fragment + zeros.
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        project.tracks[0].clips[0].notes.clear();
+        project
+            .add_note(track, project.tracks[0].clips[0].id, 60, 127, 0, 7_680)
+            .unwrap();
+        project
+            .add_note(track, project.tracks[0].clips[0].id, 67, 127, 14, 7_680)
+            .unwrap();
+        let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+        channels.telemetry.set_selected_track_id(track);
+        channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+        let mut output = vec![0.0_f32; 384 * 2];
+        assert_no_alloc(|| {
+            engine.render_interleaved_f32(&mut output, 2);
+        });
+        drop(engine);
+        let mut scope = [0.0_f32; daw_core::SCOPE_SAMPLES];
+        assert!(channels.telemetry.read_scope(&mut scope));
+        assert!(
+            scope[50].abs() > 0.001,
+            "first sub-slice (rel. 50) missing from scope: {}",
+            scope[50]
+        );
+        assert!(
+            scope[120].abs() > 0.001,
+            "second sub-slice (rel. 120, after the rel.-94 split) missing: {}",
+            scope[120]
         );
     }
 
