@@ -1005,6 +1005,60 @@ impl DawApp {
                         });
                         ui.add_space(2.0);
                     }
+                    if track.is_return() && !inspector_outputs.is_empty() {
+                        theme::card(ui, |ui| {
+                            ui.label(theme::micro_heading("Output"));
+                            let current = track
+                                .output_bus
+                                .and_then(|gid| {
+                                    inspector_outputs
+                                        .iter()
+                                        .find(|(id, _)| *id == gid)
+                                        .map(|(_, name)| name.clone())
+                                })
+                                .unwrap_or_else(|| "Master".to_owned());
+                            let mut chosen: Option<Option<u64>> = None;
+                            theme::Dropdown::new(
+                                format!("inspector_output_{tid}"),
+                                format!("Output: {current}"),
+                            )
+                            .small()
+                            .width(160.0)
+                            .tooltip("Send this return's output to Master or another bus")
+                            .show(ui, |ui| {
+                                if ui
+                                    .selectable_label(track.output_bus.is_none(), "Master")
+                                    .clicked()
+                                {
+                                    chosen = Some(None);
+                                    ui.close();
+                                }
+                                for (gid, gname) in &inspector_outputs {
+                                    if ui
+                                        .selectable_label(track.output_bus == Some(*gid), gname)
+                                        .clicked()
+                                    {
+                                        chosen = Some(Some(*gid));
+                                        ui.close();
+                                    }
+                                }
+                            });
+                            if let Some(new_bus) = chosen
+                                && track.output_bus != new_bus
+                            {
+                                track.output_bus = new_bus;
+                                let (kind, output_bus, sends) = track.routing();
+                                pending_cmds.push(Command::SetTrackRouting {
+                                    track_id: tid,
+                                    kind,
+                                    output_bus,
+                                    sends: Box::new(sends),
+                                });
+                                synth_discrete = true;
+                            }
+                        });
+                        ui.add_space(2.0);
+                    }
 
                 } else {
                     ui.label("No tracks available.");
