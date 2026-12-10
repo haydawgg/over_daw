@@ -543,8 +543,7 @@ impl DawApp {
                                             stored.min = min.min(max);
                                             stored.max = max.max(min);
                                         }
-                                        self.history.record_snapshot(&before);
-                                        self.update_dirty_state();
+                                        self.commit_edit(&before, crate::edit::Sync::NONE);
                                     }
                                     let mut invert = mapping.invert;
                                     if ui.checkbox(&mut invert, "Invert").changed() {
@@ -554,8 +553,7 @@ impl DawApp {
                                         {
                                             stored.invert = invert;
                                         }
-                                        self.history.record_snapshot(&before);
-                                        self.update_dirty_state();
+                                        self.commit_edit(&before, crate::edit::Sync::NONE);
                                     }
                                     if ui
                                         .add(crate::theme::Button::new("Delete").small())
@@ -569,8 +567,7 @@ impl DawApp {
                                 let before = self.project.clone();
                                 if index < self.project.midi_mappings.len() {
                                     self.project.midi_mappings.remove(index);
-                                    self.history.record_snapshot(&before);
-                                    self.update_dirty_state();
+                                    self.commit_edit(&before, crate::edit::Sync::NONE);
                                     self.sync_consumed_midi_ccs();
                                 }
                             }

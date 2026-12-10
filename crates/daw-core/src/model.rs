@@ -684,6 +684,19 @@ pub enum FadeCurve {
 impl FadeCurve {
     pub const ALL: [Self; 3] = [Self::EqualPower, Self::Linear, Self::SmoothS];
 
+    /// Fade-in gain at normalized position `x` (`0` = silent, `1` = full),
+    /// clamped to `0..=1`. Fade-outs evaluate `1 - x`. The engine renders
+    /// with this and every editor draws with it, so what is seen is heard.
+    #[must_use]
+    pub fn eval(self, x: f32) -> f32 {
+        let x = x.clamp(0.0, 1.0);
+        match self {
+            Self::EqualPower => (x * std::f32::consts::FRAC_PI_2).sin(),
+            Self::Linear => x,
+            Self::SmoothS => x * x * (3.0 - 2.0 * x),
+        }
+    }
+
     /// Dropdown label.
     #[must_use]
     pub const fn label(self) -> &'static str {
@@ -5700,6 +5713,32 @@ impl Project {
             }
         }
         pieces
+    }
+
+    /// Splits the MIDI clip at absolute `cut_tick`, returning the right
+    /// half's ID (the left half keeps `clip_id`). Looped clips are
+    /// materialised so both halves keep exactly what was audible, and takes
+    /// are sliced with their halves so each can comp independently.
+    pub fn split_midi_clip(&mut self, track_id: u64, clip_id: u64, cut_tick: u64) -> Option<u64> {
+        let clip = self.clip(track_id, clip_id)?.clone();
+        let cut = cut_tick.checked_sub(clip.start_tick)?;
+        if cut == 0 || cut >= clip.length_ticks {
+            return None;
+        }
+        let mut next_id = self.next_id.max(1);
+        let mut allocate = || {
+            let id = next_id;
+            next_id = next_id.saturating_add(1);
+            id
+        };
+        let (left, right) = Self::split_midi_at(&mut allocate, &clip, cut);
+        let right_id = right.id;
+        let track = self.track_mut(track_id).filter(|t| !t.is_frozen())?;
+        let pos = track.clips.iter().position(|c| c.id == clip_id)?;
+        track.clips[pos] = left;
+        track.clips.push(right);
+        self.next_id = next_id;
+        Some(right_id)
     }
 
     /// Splits the audio clip at absolute `cut_tick`, returning the piece IDs

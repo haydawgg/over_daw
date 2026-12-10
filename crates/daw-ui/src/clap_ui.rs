@@ -27,8 +27,6 @@ pub(crate) struct ClapHosting {
     pub(crate) scan_rx: Option<mpsc::Receiver<Vec<DiscoveredClapPlugin>>>,
     pub(crate) editor_slot: Option<(u64, ClapPluginRole)>,
     pub(crate) param_filter: String,
-    /// A CLAP editor parameter slider is held; one drag is one undo step.
-    pub(crate) param_gesture: bool,
     /// `(instance_id, fetched_at, params)` for the open CLAP editor. Listing parameters
     /// crosses the plugin ABI and allocates per parameter, so it is refreshed a few times
     /// a second instead of every frame.
@@ -59,7 +57,6 @@ impl Default for ClapHosting {
             scan_rx: None,
             editor_slot: None,
             param_filter: String::new(),
-            param_gesture: false,
             param_cache: None,
             instances: HashMap::new(),
             mounted: HashMap::new(),
@@ -776,7 +773,8 @@ impl DawApp {
                 // Mid-drag, a fresh read could return the value before the audio thread
                 // applied the edit and make the slider jump back.
                 *id != instance_id
-                    || (!self.clap.param_gesture && ui_time - fetched >= PARAM_REFRESH_SECS)
+                    || (!self.param_gesture_active(crate::edit::ParamGestureKey::ClapWindow)
+                        && ui_time - fetched >= PARAM_REFRESH_SECS)
             });
         if stale {
             let fresh = self
@@ -1120,9 +1118,7 @@ impl DawApp {
                 if let Some(cfg) = project_plugin_slot_mut(&mut self.project, track_id, role) {
                     cfg.state_blob = blob.into();
                 }
-                self.history.record_snapshot(&before);
-                self.sync_clap_plugins_to_engine(Some(ui_time));
-                self.update_dirty_state();
+                self.commit_edit(&before, crate::edit::Sync::CLAP);
             }
         }
         if save_preset_requested {
@@ -1161,9 +1157,7 @@ impl DawApp {
             if let Some(cfg) = project_plugin_slot_mut(&mut before, track_id, role) {
                 cfg.bypassed = !cfg.bypassed;
             }
-            self.history.record_snapshot(&before);
-            self.sync_clap_plugins_to_engine(Some(ui_time));
-            self.update_dirty_state();
+            self.commit_edit(&before, crate::edit::Sync::CLAP);
         }
         if let Some(new_lane) = automate {
             let (new_slot, new_param_id) = (new_lane.slot, new_lane.param_id);
@@ -1214,9 +1208,7 @@ impl DawApp {
                     }
                 }
                 if self.project != before {
-                    self.history.record_snapshot(&before);
-                    self.sync_sequence_to_engine();
-                    self.update_dirty_state();
+                    self.commit_edit(&before, crate::edit::Sync::SEQUENCE);
                     self.set_status(
                         "Automation lane added: click in the lane to add points",
                         false,
@@ -1234,11 +1226,9 @@ impl DawApp {
                 );
             }
         }
-        if (param_held || !edited_params.is_empty()) && !self.clap.param_gesture {
-            // The project still holds the pre-edit state; refresh it from the plugin
-            // first so undo returns to exactly what was heard.
-            self.snapshot_clap_states_into_project();
-            self.history.record_snapshot(&self.project);
+        if (param_held || !edited_params.is_empty())
+            && self.begin_param_gesture(crate::edit::ParamGestureKey::ClapWindow)
+        {
             // The snapshot holds the pre-edit state (lane still Read); switching
             // the lane Off now folds into the same single undo step.
             // While Touch/Latch writing is active the lane stays enabled
@@ -1288,11 +1278,9 @@ impl DawApp {
         }
         // Gesture finished: snapshot final plug-in state into the project
         // without recording another undo step (P1-9).
-        if self.clap.param_gesture && !param_held {
-            self.snapshot_clap_states_into_project();
-            self.update_dirty_state();
+        if !param_held {
+            self.end_param_gesture(crate::edit::ParamGestureKey::ClapWindow);
         }
-        self.clap.param_gesture = param_held;
     }
 }
 

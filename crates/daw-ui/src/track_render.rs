@@ -270,9 +270,7 @@ impl DawApp {
             }
         }
         self.audio_cache.insert(path, render.audio);
-        self.history.record_snapshot(&before);
-        self.sync_project_to_engine(false, Some(ui_time));
-        self.update_dirty_state();
+        self.commit_edit(&before, crate::edit::Sync::TRACKS);
     }
 }
 

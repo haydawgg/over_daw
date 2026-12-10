@@ -136,11 +136,7 @@ impl DawApp {
             PaletteAction::Command(action) => match action {
                 "Play / Pause" => self.toggle_play_or_finish_recording(time),
                 "Stop and rewind" => {
-                    let before = self.project.clone();
-                    if self.finish_recording(time, true) {
-                        self.history.record_snapshot(&before);
-                        self.update_dirty_state();
-                    }
+                    self.finish_recording_as_edit(time);
                     self.transport.stop_and_rewind(
                         &mut self.project.transport,
                         self.channels.as_mut().map(|ch| &mut ch.cmd_tx),
@@ -148,11 +144,7 @@ impl DawApp {
                 }
                 "Record MIDI" => {
                     if self.recording.session.is_some() {
-                        let before = self.project.clone();
-                        if self.finish_recording(time, true) {
-                            self.history.record_snapshot(&before);
-                            self.update_dirty_state();
-                        }
+                        self.finish_recording_as_edit(time);
                     } else {
                         self.start_recording(time);
                     }
@@ -184,16 +176,12 @@ impl DawApp {
                         delay.enabled = !delay.enabled;
                         self.send_command(Command::SetMasterDelay(self.project.master_delay));
                     }
-                    self.history.record_snapshot(&before);
-                    self.update_dirty_state();
+                    self.commit_edit(&before, crate::edit::Sync::NONE);
                 }
                 "Add reverb return" | "Add delay return" => {
                     let before = self.project.clone();
                     self.add_return(action == "Add delay return", time);
-                    if self.project != before {
-                        self.history.record_snapshot(&before);
-                        self.update_dirty_state();
-                    }
+                    self.commit_edit(&before, crate::edit::Sync::NONE);
                 }
                 "Add track"
                 | "Duplicate track"
@@ -244,11 +232,7 @@ impl DawApp {
                         }
                         _ => {}
                     }
-                    if self.project != before {
-                        self.history.record_snapshot(&before);
-                        self.sync_project_to_engine(false, None);
-                        self.update_dirty_state();
-                    }
+                    self.commit_edit(&before, crate::edit::Sync::TRACKS);
                 }
                 "Open instrument parameters" | "Open effect parameters" => {
                     if let Some(id) = track {
@@ -359,10 +343,10 @@ impl DawApp {
                         .project
                         .track(track_id)
                         .map_or_else(String::new, |track| track.name.clone());
-                    self.history.record_snapshot(&before);
-                    self.sync_clap_plugins_to_engine(Some(time));
-                    self.sync_sequence_to_engine();
-                    self.update_dirty_state();
+                    self.commit_edit(
+                        &before,
+                        crate::edit::Sync::CLAP | crate::edit::Sync::SEQUENCE,
+                    );
                     self.set_status(
                         format!("Added {} to {track_label}", plugin.name),
                         false,

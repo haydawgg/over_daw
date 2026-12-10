@@ -243,9 +243,7 @@ impl DawApp {
             applied += 1;
         }
         if applied > 0 {
-            self.history.record_snapshot(&before);
-            self.sync_audio_clips_to_engine();
-            self.update_dirty_state();
+            self.commit_edit(&before, crate::edit::Sync::AUDIO);
         }
         let message = if let Some(error) = errors.first() {
             format!("Audio edit failed: {error}")

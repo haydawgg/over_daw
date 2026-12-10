@@ -507,10 +507,7 @@ impl DawApp {
                 }
             }
         }
-        if self.project != before {
-            self.history.record_snapshot(&before);
-            self.update_dirty_state();
-        }
+        self.commit_edit(&before, crate::edit::Sync::NONE);
         self.sync_audio_clips_to_engine();
         self.finish_save(project_path, true, false, ui_time);
         if !self.is_dirty {
@@ -821,8 +818,7 @@ impl DawApp {
                         // The committed take is a project edit like any
                         // other: one undo step + dirty tracking, so a
                         // cancelled/failed save cannot lose it silently.
-                        self.history.record_snapshot(&before);
-                        self.update_dirty_state();
+                        self.commit_edit(&before, crate::edit::Sync::NONE);
                     }
                     if self.recording.unsaved_take.is_some() {
                         // The take could not land and is parked in the
@@ -1249,9 +1245,7 @@ impl DawApp {
                         applied = true;
                     }
                     if applied {
-                        self.history.record_snapshot(&before);
-                        self.sync_clap_plugins_to_engine(Some(ui_time));
-                        self.update_dirty_state();
+                        self.commit_edit(&before, crate::edit::Sync::CLAP);
                         self.set_status(
                             format!(
                                 "Loaded sample {} ({:.1} s)",
@@ -1298,8 +1292,7 @@ impl DawApp {
                 let before = self.project.clone();
                 let tracks = self.project.import_midi(imported);
                 if let Some(&first) = tracks.first() {
-                    self.history.record_snapshot(&before);
-                    self.update_dirty_state();
+                    self.commit_edit(&before, crate::edit::Sync::NONE);
                     self.selected_track_id = Some(first);
                     self.selected_clip = first_selected_clip(&self.project, Some(first));
                     self.sync_project_to_engine(false, Some(ui_time));

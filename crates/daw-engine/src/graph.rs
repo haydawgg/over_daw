@@ -3393,12 +3393,7 @@ fn compute_gain_smooth_coeff(sample_rate: u32) -> f32 {
 
 /// Fade gain for position `x` in `0..=1` under `curve` (all curves pass through (0,0) and (1,1)).
 fn eval_fade_curve(x: f32, curve: daw_core::FadeCurve) -> f32 {
-    let x = x.clamp(0.0, 1.0);
-    match curve {
-        daw_core::FadeCurve::EqualPower => (x * std::f32::consts::FRAC_PI_2).sin(),
-        daw_core::FadeCurve::Linear => x,
-        daw_core::FadeCurve::SmoothS => x * x * (3.0 - 2.0 * x),
-    }
+    curve.eval(x)
 }
 
 fn render_track_audio_clips(

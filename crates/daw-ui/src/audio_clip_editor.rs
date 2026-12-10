@@ -1064,8 +1064,7 @@ impl crate::DawApp {
         if let Some(c) = self.project.clip_mut(new_track, new_clip) {
             c.notes = notes;
         }
-        self.history.record_snapshot(&before);
-        self.update_dirty_state();
+        self.commit_edit(&before, crate::edit::Sync::NONE);
         self.selected_track_id = Some(new_track);
         self.selected_clip = Some(crate::SelectedClip::Midi(new_clip));
         self.sync_project_to_engine(false, Some(ui_time));
@@ -1079,12 +1078,7 @@ impl crate::DawApp {
 
 /// Fade gain used for the canvas shading (mirrors the engine curves).
 fn eval_fade_gain(x: f32, curve: FadeCurve) -> f32 {
-    let x = x.clamp(0.0, 1.0);
-    match curve {
-        FadeCurve::EqualPower => (x * std::f32::consts::FRAC_PI_2).sin(),
-        FadeCurve::Linear => x,
-        FadeCurve::SmoothS => x * x * (3.0 - 2.0 * x),
-    }
+    curve.eval(x)
 }
 
 #[cfg(test)]

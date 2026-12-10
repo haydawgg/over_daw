@@ -36,12 +36,12 @@ impl DawApp {
             && self.project.tracks.len() < daw_core::MAX_TRACKS
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::T))
         {
-            self.history.record_snapshot(&self.project);
-            let (id, cmd) = append_track(&mut self.project);
-            self.send_command(cmd);
-            self.selected_track_id = Some(id);
-            self.selected_clip = None;
-            self.update_dirty_state();
+            self.edit(crate::edit::Sync::NONE, |app| {
+                let (id, cmd) = append_track(&mut app.project);
+                app.send_command(cmd);
+                app.selected_track_id = Some(id);
+                app.selected_clip = None;
+            });
         }
         // Ctrl+Shift+D duplicates in the Mixer too (its context menu advertises
         // the shortcut; the timeline only handles it when it owns focus).
@@ -55,9 +55,9 @@ impl DawApp {
             })
             && let Some(id) = self.active_track_id()
         {
-            self.history.record_snapshot(&self.project);
-            self.duplicate_track(id, ui_time);
-            self.update_dirty_state();
+            self.edit(crate::edit::Sync::NONE, |app| {
+                app.duplicate_track(id, ui_time)
+            });
         }
 
         // Shift+Tab toggles the bottom pane between Clip Editor and Device Chain.
