@@ -271,6 +271,9 @@ struct DawApp {
     /// Master output went over 0 dBFS; shown on the transport meter until clicked.
     master_clipped: bool,
     meter_peak_right: f32,
+    /// Decaying peak-hold ticks for the transport master meter.
+    meter_hold_left: f32,
+    meter_hold_right: f32,
     retired_garbage_count: u64,
 
     clap: clap_ui::ClapHosting,
@@ -409,6 +412,8 @@ impl DawApp {
             meter_peak_left: 0.0,
             master_clipped: false,
             meter_peak_right: 0.0,
+            meter_hold_left: 0.0,
+            meter_hold_right: 0.0,
             retired_garbage_count: 0,
             clap: clap_ui::ClapHosting::default(),
             recording: recording::RecordingState::new(&settings),
@@ -1613,6 +1618,10 @@ impl DawApp {
         let decay = (-dt_secs / 0.12).exp();
         self.meter_peak_left = (self.meter_peak_left * decay).max(snap.peak_left);
         self.meter_peak_right = (self.meter_peak_right * decay).max(snap.peak_right);
+        self.meter_hold_left =
+            transport::peak_hold_decay(self.meter_hold_left, snap.peak_left, dt_secs);
+        self.meter_hold_right =
+            transport::peak_hold_decay(self.meter_hold_right, snap.peak_right, dt_secs);
         self.master_clipped |= snap.peak_left.max(snap.peak_right) >= 1.0;
 
         for pitch in 0..128 {
@@ -2254,6 +2263,19 @@ impl eframe::App for DawApp {
                 let count_in_beats_left = self.count_in_beats_left(ui_time);
                 let count_in_before = self.recording.count_in_bars;
                 let count_in_flash = self.count_in_flash(ui_time);
+                let (toast_message, toast_allow_undo) = self.toast_state();
+                let toast_idle_context = {
+                    let selected_name = self
+                        .selected_track_id
+                        .and_then(|tid| self.project.track(tid))
+                        .map(|track| track.name.clone());
+                    match selected_name {
+                        Some(name) => {
+                            format!("{name} · {} tracks", self.project.tracks.len())
+                        }
+                        None => format!("{} tracks", self.project.tracks.len()),
+                    }
+                };
                 let cmd_tx = self.channels.as_mut().map(|c| &mut c.cmd_tx);
                 // The song overview never renders in the Mixer view.
                 self.transport.suppress_overview = self.bottom_tab == BottomTab::Mixer;
@@ -2306,10 +2328,22 @@ impl eframe::App for DawApp {
                         volume: &mut self.project.master_volume,
                         peak_left: self.meter_peak_left,
                         peak_right: self.meter_peak_right,
+                        hold_left: self.meter_hold_left,
+                        hold_right: self.meter_hold_right,
                         clipped: &mut self.master_clipped,
+                    },
+                    transport::TransportToastUi {
+                        message: toast_message,
+                        idle_context: toast_idle_context,
+                        allow_undo: toast_allow_undo,
+                        can_undo: self.history.can_undo(),
                     },
                     cmd_tx,
                 );
+                if transport_out.undo_clicked {
+                    self.clear_toast();
+                    self.perform_undo(ui_time);
+                }
                 if punch_region != self.project.transport.punch_region {
                     self.project.transport.punch_region = punch_region;
                     frame_discrete_edited = true;
@@ -2634,7 +2668,11 @@ impl eframe::App for DawApp {
                 self.files.picker = Some(FilePicker::ImportAudio);
             }
             if let Some(message) = timeline_status {
-                self.set_status(message, false, ui_time);
+                if message.starts_with("Deleted ") {
+                    self.set_undoable_status(message, ui_time);
+                } else {
+                    self.set_status(message, false, ui_time);
+                }
             }
 
             for cmd in timeline_cmds {
@@ -2689,6 +2727,7 @@ impl eframe::App for DawApp {
                 timeline_dirty = true;
                 audio_clips_dirty = true;
                 frame_discrete_edited = true;
+                self.set_undoable_status("Deleted track", ui_time);
             }
 
             // Seeking mid-take would misplace the recording against the timeline.
@@ -2842,7 +2881,11 @@ impl eframe::App for DawApp {
                         frame_gesture_active |= p_out.gesture_active;
                         frame_discrete_edited |= p_out.discrete_edited;
                         if let Some(message) = p_out.status {
-                            self.set_status(message, false, ui_time);
+                            if message.starts_with("Cleared ") || message.starts_with("Deleted ") {
+                                self.set_undoable_status(message, ui_time);
+                            } else {
+                                self.set_status(message, false, ui_time);
+                            }
                         }
                         if p_out.open_shortcuts {
                             self.show_shortcuts = true;

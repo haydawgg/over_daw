@@ -9,6 +9,8 @@ use crate::{DawApp, EditorFocus, clipboard, theme};
 pub(super) struct StatusBar {
     /// Latest info message and when it was set.
     info: Option<(String, f64)>,
+    /// The info message was an undoable edit (transport toast shows Undo).
+    info_undoable: bool,
     /// Unread errors, newest last. They stay until dismissed.
     errors: Vec<String>,
     /// Contextual hover hint for this frame (cleared at frame start, set by
@@ -32,6 +34,7 @@ impl StatusBar {
             .is_some_and(|(_, set_time)| ui_time - set_time > 5.0)
         {
             self.info = None;
+            self.info_undoable = false;
         }
     }
 
@@ -73,7 +76,33 @@ impl DawApp {
             self.status_bar.errors.drain(..overflow);
         } else {
             self.status_bar.info = Some((msg, ui_time));
+            self.status_bar.info_undoable = false;
         }
+    }
+
+    /// Like [`Self::set_status`] for info messages, but the transport toast
+    /// may offer an inline Undo pill for this message.
+    pub(super) fn set_undoable_status(&mut self, msg: impl Into<String>, ui_time: f64) {
+        self.status_bar.info = Some((msg.into(), ui_time));
+        self.status_bar.info_undoable = true;
+    }
+
+    /// Transport-toast state: `(message, allow_undo)`. Errors win over info
+    /// and never offer Undo.
+    pub(super) fn toast_state(&self) -> (Option<String>, bool) {
+        if let Some(error) = self.status_bar.errors.last() {
+            return (Some(error.clone()), false);
+        }
+        match &self.status_bar.info {
+            Some((msg, _)) => (Some(msg.clone()), self.status_bar.info_undoable),
+            None => (None, false),
+        }
+    }
+
+    /// Clears the current info toast (used after its Undo pill fires).
+    pub(super) fn clear_toast(&mut self) {
+        self.status_bar.info = None;
+        self.status_bar.info_undoable = false;
     }
 
     pub(super) fn draw_status_bar(&mut self, ui: &mut egui::Ui, ui_time: f64) {
@@ -143,12 +172,8 @@ impl DawApp {
                                 {
                                     self.show_export_folder(ui_time);
                                 }
-                                if message.starts_with("Deleted ")
-                                    && self.history.can_undo()
-                                    && ui.add(theme::Button::new("Undo").small()).clicked()
-                                {
-                                    self.perform_undo(ui_time);
-                                }
+                                // Undo for undoable messages lives on the
+                                // transport toast pill (one Undo affordance).
                                 if message.contains("missing")
                                     && ui.add(theme::Button::new("Locate…").small()).clicked()
                                 {
@@ -412,4 +437,41 @@ fn dsp_meter(ui: &mut egui::Ui, load: f32, overloads: u64, flash: bool) -> egui:
          Overloads since cleared: {overloads}. Click to clear.",
         load * 100.0
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn undoable_toast_offers_undo_and_perform_undo_restores() {
+        let mut app = DawApp::new();
+        let before = app.project.clone();
+        let original_name = app.project.tracks[0].name.clone();
+        app.project.tracks[0].name = "Changed".to_owned();
+        assert!(app.commit_edit(&before, crate::edit::Sync::NONE));
+        app.set_undoable_status("Deleted clip", 1.0);
+        let (message, allow_undo) = app.toast_state();
+        assert_eq!(message.as_deref(), Some("Deleted clip"));
+        assert!(allow_undo, "toast must allow Undo for an undoable edit");
+        assert!(app.history.can_undo());
+
+        // The transport pill's click path: clear_toast + perform_undo.
+        app.clear_toast();
+        app.perform_undo(2.0);
+        assert_eq!(app.project.tracks[0].name, original_name);
+        let (_, allow_undo_after) = app.toast_state();
+        assert!(
+            !allow_undo_after,
+            "undo replaces the toast with a plain status"
+        );
+    }
+
+    #[test]
+    fn plain_status_never_allows_toast_undo() {
+        let mut app = DawApp::new();
+        app.set_status("Just so you know", false, 1.0);
+        let (_, allow_undo) = app.toast_state();
+        assert!(!allow_undo);
+    }
 }

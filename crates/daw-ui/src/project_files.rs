@@ -300,7 +300,9 @@ impl DawApp {
         match action {
             ProjectAction::New => {
                 self.replace_project(empty_project(), None, false, ui_time);
-                self.set_status("Created new project", false, ui_time);
+                // History was cleared by replace_project, so the toast's
+                // can_undo gate keeps the Undo pill hidden for this one.
+                self.set_undoable_status("Created new project", ui_time);
             }
             ProjectAction::Demo => {
                 self.replace_project(Project::demo_4bar(), None, false, ui_time);

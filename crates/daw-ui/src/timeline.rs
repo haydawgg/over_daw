@@ -2479,6 +2479,9 @@ Double-click or press F2 to rename · right-click for track options"
                                 // Lanes sit below the panel surface so clips, not chrome, stand out.
                                 let lane_bg = if is_track_selected {
                                     egui::Color32::from_rgb(24, 29, 38)
+                                } else if track_idx % 2 == 1 {
+                                    // Subtle zebra striping on odd lanes.
+                                    egui::Color32::from_rgb(19, 22, 30)
                                 } else {
                                     LANE_BG
                                 };
@@ -3726,7 +3729,11 @@ Double-click or press F2 to rename · right-click for track options"
                                         paint_placement(
                                             ui,
                                             clip_rect(*rect, next_start, next_length, px_per_tick),
-                                            &format!("{} ticks", next_length),
+                                            &format_clip_length(
+                                                next_length,
+                                                ticks_per_bar,
+                                                ticks_per_beat,
+                                            ),
                                         );
                                         ui.ctx()
                                             .set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
@@ -3927,6 +3934,42 @@ Double-click or press F2 to rename · right-click for track options"
                                     }
                                 }
                                 _ => {}
+                            }
+
+                            // Full-height loop-region wash across all lanes
+                            // (translucent amber, dashed boundaries), under
+                            // the playhead line but over the clips.
+                            if let Some(top_y) = lanes_top {
+                                let loop_region = project.transport.loop_region;
+                                if loop_region.enabled && loop_region.is_valid() {
+                                    let lx0 = lanes_left
+                                        + (loop_region.start_tick as f32) * px_per_tick;
+                                    let lx1 = lanes_left
+                                        + (loop_region.end_tick as f32) * px_per_tick;
+                                    let wash_rect = egui::Rect::from_min_max(
+                                        egui::pos2(lx0.max(lanes_left), top_y),
+                                        egui::pos2(lx1.min(lanes_right), lanes_bottom),
+                                    );
+                                    if wash_rect.is_positive() {
+                                        let overlay = ui.painter_at(wash_rect);
+                                        overlay.rect_filled(
+                                            wash_rect,
+                                            0.0,
+                                            egui::Color32::from_rgba_unmultiplied(
+                                                250, 194, 72, 34,
+                                            ),
+                                        );
+                                        for x in [lx0, lx1] {
+                                            paint_dashed_vline(
+                                                &overlay,
+                                                x,
+                                                top_y,
+                                                lanes_bottom,
+                                                egui::Color32::from_rgb(250, 194, 72),
+                                            );
+                                        }
+                                    }
+                                }
                             }
 
                             // Vertical playhead line across all track lanes.
@@ -6476,6 +6519,53 @@ fn pointer_tick(pos: egui::Pos2, lane: egui::Rect, pixels_per_tick: f32) -> u64 
     ((pos.x - lane.left()).max(0.0) / pixels_per_tick).round() as u64
 }
 
+/// Dashed vertical boundary (6 px on, 4 px off) spanning `top..=bottom`.
+fn paint_dashed_vline(
+    painter: &egui::Painter,
+    x: f32,
+    top: f32,
+    bottom: f32,
+    color: egui::Color32,
+) {
+    let mut y = top;
+    while y < bottom {
+        let end = (y + 6.0).min(bottom);
+        painter.line_segment(
+            [egui::pos2(x, y), egui::pos2(x, end)],
+            egui::Stroke::new(1.5, color),
+        );
+        y += 10.0;
+    }
+}
+
+/// Clip length for drag badges: whole bars as "2 Bars", otherwise beats.
+pub(crate) fn format_clip_length(
+    length_ticks: u64,
+    ticks_per_bar: u64,
+    ticks_per_beat: u64,
+) -> String {
+    let tpb = ticks_per_bar.max(1);
+    if length_ticks.is_multiple_of(tpb) {
+        let bars = length_ticks / tpb;
+        return if bars == 1 {
+            "1 Bar".to_owned()
+        } else {
+            format!("{bars} Bars")
+        };
+    }
+    let beats = length_ticks as f64 / ticks_per_beat.max(1) as f64;
+    if (beats - beats.round()).abs() < 0.01 {
+        let whole = beats.round() as u64;
+        if whole == 1 {
+            "1 Beat".to_owned()
+        } else {
+            format!("{whole} Beats")
+        }
+    } else {
+        format!("{beats:.1} Beats")
+    }
+}
+
 fn paint_placement(ui: &egui::Ui, rect: egui::Rect, label: &str) {
     ui.painter().vline(
         rect.left(),
@@ -6501,6 +6591,42 @@ fn paint_placement(ui: &egui::Ui, rect: egui::Rect, label: &str) {
         egui::FontId::proportional(11.0),
         egui::Color32::WHITE,
     );
+    // Floating drag badge pill, bottom-right of the placement rect.
+    if !label.is_empty() && rect.is_positive() {
+        let painter = ui.painter_at(rect.intersect(ui.clip_rect()));
+        let galley = painter.layout_no_wrap(
+            label.to_owned(),
+            egui::FontId::proportional(11.0),
+            egui::Color32::WHITE,
+        );
+        let badge_size = egui::vec2(galley.size().x + 16.0, 18.0);
+        let badge = egui::Rect::from_min_size(
+            egui::pos2(
+                (rect.right() - badge_size.x - 4.0).max(rect.left() + 2.0),
+                (rect.bottom() - badge_size.y - 4.0).max(rect.top() + 2.0),
+            ),
+            badge_size,
+        )
+        .intersect(rect);
+        if badge.is_positive() {
+            painter.rect_filled(
+                badge,
+                9.0,
+                egui::Color32::from_rgba_unmultiplied(10, 14, 20, 200),
+            );
+            painter.rect_stroke(
+                badge,
+                9.0,
+                egui::Stroke::new(1.0, theme::role::ACCENT_HOVER.gamma_multiply(0.7)),
+                egui::StrokeKind::Inside,
+            );
+            painter.galley(
+                badge.center() - galley.size() * 0.5,
+                galley,
+                egui::Color32::WHITE,
+            );
+        }
+    }
 }
 
 fn mark_clip_edit(out: &mut TimelineOutput, clip: SelectedClip) {
@@ -7191,6 +7317,16 @@ mod tests {
             key(egui::Key::ArrowRight, egui::Modifiers::COMMAND),
         );
         assert_eq!(out.seek_tick, Some(3_840));
+    }
+
+    #[test]
+    fn drag_badge_length_formatting() {
+        // 4/4 at 960 PPQ: bar = 3840 ticks, beat = 960.
+        assert_eq!(format_clip_length(7_680, 3_840, 960), "2 Bars");
+        assert_eq!(format_clip_length(3_840, 3_840, 960), "1 Bar");
+        assert_eq!(format_clip_length(1_920, 3_840, 960), "2 Beats");
+        assert_eq!(format_clip_length(960, 3_840, 960), "1 Beat");
+        assert_eq!(format_clip_length(1_440, 3_840, 960), "1.5 Beats");
     }
 
     #[test]
