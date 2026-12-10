@@ -144,9 +144,155 @@ pub mod sampler {
     }
 }
 
+/// Track-filter response helper (the audible filter is the engine's SVF
+/// low-pass; `resonance` `0..=0.95` maps to Q exactly as the engine does).
+pub mod filter {
+    /// Filter mode for [`response_db`].
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum FilterMode {
+        LowPass,
+        HighPass,
+        BandPass,
+    }
+
+    /// Magnitude response (dB) of a one-pole-pair filter at `freq_hz`,
+    /// computed from RBJ biquad coefficients like [`super::eq::response_db`].
+    #[must_use]
+    pub fn response_db(
+        mode: FilterMode,
+        cutoff_hz: f32,
+        resonance: f32,
+        freq_hz: f32,
+        sample_rate: f32,
+    ) -> f64 {
+        use crate::dsp;
+        let q = 0.707 + f64::from(resonance.clamp(0.0, 0.95)) * 9.3;
+        let (b0, b1, b2, a1, a2) = match mode {
+            FilterMode::LowPass => dsp::lowpass_coeffs(cutoff_hz, q as f32, sample_rate),
+            FilterMode::HighPass => dsp::highpass_coeffs(cutoff_hz, q as f32, sample_rate),
+            FilterMode::BandPass => {
+                // RBJ constant-skirt-gain bandpass, a0-normalized.
+                let w0 = 2.0 * core::f64::consts::PI * f64::from(cutoff_hz.max(1.0))
+                    / f64::from(sample_rate.max(1.0));
+                let alpha = w0.sin() / (2.0 * q);
+                let a0 = 1.0 + alpha;
+                (
+                    alpha / a0,
+                    0.0,
+                    -alpha / a0,
+                    -2.0 * w0.cos() / a0,
+                    (1.0 - alpha) / a0,
+                )
+            }
+        };
+        let w = 2.0 * core::f64::consts::PI * f64::from(freq_hz.max(1.0))
+            / f64::from(sample_rate.max(1.0));
+        let (s1, c1) = (w.sin(), w.cos());
+        let (s2, c2) = ((2.0 * w).sin(), (2.0 * w).cos());
+        let num_re = b0 + b1 * c1 + b2 * c2;
+        let num_im = -(b1 * s1 + b2 * s2);
+        let den_re = 1.0 + a1 * c1 + a2 * c2;
+        let den_im = -(a1 * s1 + a2 * s2);
+        let mag = (num_re * num_re + num_im * num_im).sqrt()
+            / (den_re * den_re + den_im * den_im).sqrt().max(1e-12);
+        20.0 * mag.max(1e-12).log10()
+    }
+}
+
+/// Envelope curve helper for device-card graphs.
+pub mod envelope {
+    /// Normalized ADSR points `(x, y)` in `[0, 1]²`: attack→peak, decay→
+    /// sustain, a sustain plateau holding 25% of the visual width, then
+    /// release→0. Attack/decay/release share the remaining width in
+    /// proportion to their seconds.
+    #[must_use]
+    pub fn adsr_curve_points(
+        attack_secs: f32,
+        decay_secs: f32,
+        sustain_level: f32,
+        release_secs: f32,
+    ) -> [(f32, f32); 5] {
+        let clamp_time = |v: f32| if v.is_finite() && v > 0.0 { v } else { 0.0 };
+        let attack = clamp_time(attack_secs);
+        let decay = clamp_time(decay_secs);
+        let release = clamp_time(release_secs);
+        let sustain = if sustain_level.is_finite() {
+            sustain_level.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let total = attack + decay + release;
+        let (xa, xd) = if total > 0.0 {
+            let scale = 0.75 / total;
+            (attack * scale, (attack + decay) * scale)
+        } else {
+            (0.25, 0.5)
+        };
+        [
+            (0.0, 0.0),
+            (xa, 1.0),
+            (xd, sustain),
+            (xd + 0.25, sustain),
+            (1.0, 0.0),
+        ]
+    }
+}
+
 /// Drum-rack state codec, re-exported under the curated name.
 pub mod drum_rack {
     pub use crate::drum_rack::{
         DrumPadMeta, clear_pad_in_state, decode_pad_peaks, parse_pad_metas, update_pad_in_state,
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{envelope, filter::FilterMode};
+
+    #[test]
+    fn filter_response_passband_flat_stopband_rolloff_and_peak() {
+        let sr = 48_000.0;
+        // Low-pass: flat in the passband, rolled off well above cutoff.
+        let pass = super::filter::response_db(FilterMode::LowPass, 1_000.0, 0.0, 100.0, sr);
+        assert!(pass.abs() < 0.5, "passband {pass} dB");
+        let stop = super::filter::response_db(FilterMode::LowPass, 1_000.0, 0.0, 16_000.0, sr);
+        assert!(stop < -24.0, "stopband {stop} dB");
+        // High-pass mirrors it.
+        let hp_pass = super::filter::response_db(FilterMode::HighPass, 1_000.0, 0.0, 16_000.0, sr);
+        assert!(hp_pass.abs() < 0.5, "hp passband {hp_pass} dB");
+        let hp_stop = super::filter::response_db(FilterMode::HighPass, 1_000.0, 0.0, 60.0, sr);
+        assert!(hp_stop < -24.0, "hp stopband {hp_stop} dB");
+        // Higher resonance raises the peak near cutoff.
+        let calm = super::filter::response_db(FilterMode::LowPass, 1_000.0, 0.0, 1_000.0, sr);
+        let hot = super::filter::response_db(FilterMode::LowPass, 1_000.0, 0.9, 1_000.0, sr);
+        assert!(hot > calm + 6.0, "resonant peak {hot} vs {calm} dB");
+        // Bandpass peaks at the center frequency.
+        let center = super::filter::response_db(FilterMode::BandPass, 1_000.0, 0.2, 1_000.0, sr);
+        let off = super::filter::response_db(FilterMode::BandPass, 1_000.0, 0.2, 100.0, sr);
+        assert!(center > off + 10.0, "bandpass center {center} vs {off} dB");
+    }
+
+    #[test]
+    fn adsr_curve_points_are_normalized_and_end_at_zero() {
+        let points = envelope::adsr_curve_points(0.01, 0.2, 0.6, 0.3);
+        assert_eq!(points[0], (0.0, 0.0));
+        assert_eq!(points[4].1, 0.0, "release ends at silence");
+        assert_eq!(points[1].1, 1.0);
+        assert_eq!(points[2].1, 0.6);
+        assert_eq!(points[3].1, 0.6);
+        for window in points.windows(2) {
+            assert!(window[1].0 >= window[0].0, "x monotonic: {points:?}");
+        }
+        for (x, y) in points {
+            assert!(
+                (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y),
+                "{x},{y}"
+            );
+            assert!(x.is_finite() && y.is_finite());
+        }
+        // Degenerate times still produce a valid curve.
+        let flat = envelope::adsr_curve_points(0.0, 0.0, 2.0, 0.0);
+        assert_eq!(flat[4], (1.0, 0.0));
+        assert!(flat.iter().all(|(x, y)| x.is_finite() && y.is_finite()));
+    }
 }

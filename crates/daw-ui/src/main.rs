@@ -2849,6 +2849,7 @@ impl eframe::App for DawApp {
                             self.queue_sync(edit::Sync::AUDIO);
                         }
                     } else {
+                        self.piano_roll.pitch_flash = self.pitch_flash;
                         let p_out = self.piano_roll.ui(
                             ui,
                             &mut self.project,

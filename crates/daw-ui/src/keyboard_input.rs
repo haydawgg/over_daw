@@ -275,13 +275,25 @@ impl DawApp {
             self.mouse_held_note.is_some_and(|(_, p)| p == midi)
                 || self.qwerty_held.values().any(|&(_, p)| p == midi)
         };
+        // Sequenced selected-track notes light keys via pitch_flash too.
+        let flash_of = |midi: u8| {
+            self.pitch_flash
+                .get(usize::from(midi))
+                .copied()
+                .unwrap_or(0.0)
+                .clamp(0.0, 1.0)
+        };
 
         for &(midi, key_rect) in &white_rects {
             let active = is_pitch_active(midi);
             let fill = if active {
                 egui::Color32::from_rgb(104, 212, 255)
             } else {
-                egui::Color32::from_rgb(238, 241, 246)
+                crate::theme::mix(
+                    egui::Color32::from_rgb(238, 241, 246),
+                    egui::Color32::from_rgb(104, 212, 255),
+                    flash_of(midi) * 0.8,
+                )
             };
             painter.rect_filled(key_rect, 3.0, fill);
             painter.rect_stroke(
@@ -317,7 +329,11 @@ impl DawApp {
             let fill = if active {
                 egui::Color32::from_rgb(66, 178, 238)
             } else {
-                egui::Color32::from_rgb(28, 32, 40)
+                crate::theme::mix(
+                    egui::Color32::from_rgb(28, 32, 40),
+                    egui::Color32::from_rgb(66, 178, 238),
+                    flash_of(midi) * 0.8,
+                )
             };
             painter.rect_filled(key_rect, 3.0, fill);
             painter.rect_stroke(

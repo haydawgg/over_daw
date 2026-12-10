@@ -50,7 +50,108 @@ type DrumRackMetaCache = (
     Box<[daw_engine::clap_host::DrumPadMeta; daw_plugins::PAD_COUNT]>,
 );
 
+/// One-click built-in synth patch preset (waveform + ADSR + gain + filter).
+struct SynthCardPreset {
+    name: &'static str,
+    waveform: daw_core::Waveform,
+    attack_secs: f32,
+    decay_secs: f32,
+    sustain_level: f32,
+    release_secs: f32,
+    gain: f32,
+    filter: daw_core::FilterParams,
+}
+
+const SYNTH_CARD_PRESETS: [SynthCardPreset; 6] = [
+    SynthCardPreset {
+        name: "Lead Saw",
+        waveform: daw_core::Waveform::Saw,
+        attack_secs: 0.002,
+        decay_secs: 0.08,
+        sustain_level: 0.8,
+        release_secs: 0.12,
+        gain: 0.3,
+        filter: daw_core::FilterParams {
+            enabled: true,
+            cutoff_hz: 9_000.0,
+            resonance: 0.2,
+        },
+    },
+    SynthCardPreset {
+        name: "Funk Bass",
+        waveform: daw_core::Waveform::Square,
+        attack_secs: 0.002,
+        decay_secs: 0.12,
+        sustain_level: 0.35,
+        release_secs: 0.08,
+        gain: 0.35,
+        filter: daw_core::FilterParams {
+            enabled: true,
+            cutoff_hz: 900.0,
+            resonance: 0.45,
+        },
+    },
+    SynthCardPreset {
+        name: "Warm Sub",
+        waveform: daw_core::Waveform::Sine,
+        attack_secs: 0.005,
+        decay_secs: 0.2,
+        sustain_level: 0.9,
+        release_secs: 0.25,
+        gain: 0.4,
+        filter: daw_core::FilterParams {
+            enabled: true,
+            cutoff_hz: 400.0,
+            resonance: 0.1,
+        },
+    },
+    SynthCardPreset {
+        name: "Soft Keys",
+        waveform: daw_core::Waveform::Sine,
+        attack_secs: 0.01,
+        decay_secs: 0.3,
+        sustain_level: 0.5,
+        release_secs: 0.4,
+        gain: 0.3,
+        filter: daw_core::FilterParams {
+            enabled: true,
+            cutoff_hz: 3_000.0,
+            resonance: 0.15,
+        },
+    },
+    SynthCardPreset {
+        name: "Pluck",
+        waveform: daw_core::Waveform::Saw,
+        attack_secs: 0.002,
+        decay_secs: 0.18,
+        sustain_level: 0.05,
+        release_secs: 0.09,
+        gain: 0.32,
+        filter: daw_core::FilterParams {
+            enabled: true,
+            cutoff_hz: 2_500.0,
+            resonance: 0.3,
+        },
+    },
+    SynthCardPreset {
+        name: "Warm Pad",
+        waveform: daw_core::Waveform::Saw,
+        attack_secs: 0.25,
+        decay_secs: 0.5,
+        sustain_level: 0.75,
+        release_secs: 1.2,
+        gain: 0.22,
+        filter: daw_core::FilterParams {
+            enabled: true,
+            cutoff_hz: 1_800.0,
+            resonance: 0.1,
+        },
+    },
+];
+
 enum ChainRequest {
+    /// Built-in synth card preset pill (index into `SYNTH_CARD_PRESETS`).
+    SynthPreset(usize),
     RemoveEffect(usize),
     MoveEffect(usize, i32),
     ToggleBypass(Option<usize>),
@@ -245,12 +346,13 @@ impl DawApp {
                     if !hide_creative && !frozen {
                         match &instrument {
                             None => {
-                                theme::card(ui, |ui| {
-                                    ui.set_width(190.0);
-                                    ui.label(theme::micro_heading("Instrument"));
-                                    ui.label("Built-in Synth");
-                                    ui.weak("Oscillator patch lives in the inspector.");
-                                });
+                                self.builtin_synth_card(
+                                    ui,
+                                    track_id,
+                                    &mut request,
+                                    &mut gesture_active,
+                                    &mut discrete_edited,
+                                );
                             }
                             Some(cfg) => {
                                 self.device_card(
@@ -885,6 +987,212 @@ impl DawApp {
         (gesture, discrete)
     }
 
+    /// Mini live oscilloscope from selected-track telemetry (flat when the
+    /// engine is absent or the last publish was torn).
+    fn paint_telemetry_scope(&self, ui: &mut egui::Ui) {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(190.0, 36.0), egui::Sense::hover());
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 3.0, egui::Color32::from_rgb(18, 22, 28));
+        painter.rect_stroke(
+            rect,
+            3.0,
+            egui::Stroke::new(1.0, egui::Color32::from_rgb(42, 48, 60)),
+            egui::StrokeKind::Inside,
+        );
+        painter.hline(
+            rect.x_range(),
+            rect.center().y,
+            egui::Stroke::new(0.75, egui::Color32::from_rgb(64, 72, 86)),
+        );
+        let mut samples = [0.0_f32; daw_core::SCOPE_SAMPLES];
+        let read = self
+            .channels
+            .as_ref()
+            .is_some_and(|ch| ch.telemetry.read_scope(&mut samples));
+        if !read {
+            return;
+        }
+        let mut points: Vec<egui::Pos2> = Vec::with_capacity(samples.len());
+        for (index, value) in samples.iter().enumerate() {
+            let x = rect.left() + rect.width() * (index as f32 / (samples.len() - 1) as f32);
+            let y = rect.center().y - value.clamp(-1.0, 1.0) * rect.height() * 0.45;
+            points.push(egui::pos2(x, y));
+        }
+        painter.add(egui::Shape::line(
+            points,
+            egui::Stroke::new(1.5, role::ACCENT),
+        ));
+    }
+
+    /// Built-in synth (track patch) device card: waveform + ADSR mirrored
+    /// through the frame undo funnel, live ADSR/filter graphs, mini scope,
+    /// and one-click presets (one undo step each via `ChainRequest`).
+    fn builtin_synth_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        track_id: u64,
+        request: &mut Option<ChainRequest>,
+        gesture: &mut bool,
+        discrete: &mut bool,
+    ) {
+        let Some(track) = self.project.track(track_id) else {
+            return;
+        };
+        let mut patch = track.patch;
+        let adsr = patch.adsr;
+        let filter = track.filter;
+        let mut changed = false;
+        theme::card(ui, |ui| {
+            ui.set_width(214.0);
+            ui.label(theme::micro_heading("Built-in Synth"));
+            ui.horizontal(|ui| {
+                theme::caption(ui, "Wave");
+                let mut wave = patch.waveform;
+                if theme::segmented(
+                    ui,
+                    "device_waveform",
+                    &mut wave,
+                    &[
+                        (daw_core::Waveform::Sine, daw_core::Waveform::Sine.label()),
+                        (daw_core::Waveform::Saw, daw_core::Waveform::Saw.label()),
+                        (
+                            daw_core::Waveform::Square,
+                            daw_core::Waveform::Square.label(),
+                        ),
+                    ],
+                    theme::Size::Small,
+                ) {
+                    patch.waveform = wave;
+                    changed = true;
+                    *discrete = true;
+                }
+            });
+            // Live ADSR graph.
+            {
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(190.0, 52.0), egui::Sense::hover());
+                let painter = ui.painter_at(rect);
+                painter.rect_filled(rect, 3.0, egui::Color32::from_rgb(18, 22, 28));
+                let points = daw_plugins::host_api::envelope::adsr_curve_points(
+                    adsr.attack_secs,
+                    adsr.decay_secs,
+                    adsr.sustain_level,
+                    adsr.release_secs,
+                );
+                let line: Vec<egui::Pos2> = points
+                    .iter()
+                    .map(|&(x, y)| {
+                        egui::pos2(
+                            rect.left() + x * rect.width(),
+                            rect.bottom() - y * rect.height(),
+                        )
+                    })
+                    .collect();
+                painter.add(egui::Shape::line(
+                    line,
+                    egui::Stroke::new(1.5, role::ACCENT),
+                ));
+                for &(x, y) in &points {
+                    painter.circle_filled(
+                        egui::pos2(
+                            rect.left() + x * rect.width(),
+                            rect.bottom() - y * rect.height(),
+                        ),
+                        2.0,
+                        role::ACCENT,
+                    );
+                }
+            }
+            let mut adsr = patch.adsr;
+            for (label, value, range) in [
+                ("Attack", &mut adsr.attack_secs, 0.002..=1.0_f32),
+                ("Decay", &mut adsr.decay_secs, 0.005..=2.0_f32),
+                ("Sustain", &mut adsr.sustain_level, 0.0..=1.0_f32),
+                ("Release", &mut adsr.release_secs, 0.005..=2.5_f32),
+            ] {
+                let resp = ui.add(egui::Slider::new(value, range).text(label));
+                changed |= resp.changed();
+                crate::track_slider_undo(&resp, &mut *gesture, &mut *discrete);
+            }
+            patch.adsr = adsr;
+            let mut gain = patch.gain;
+            let resp = ui.add(egui::Slider::new(&mut gain, 0.0..=1.0).text("Level"));
+            changed |= resp.changed();
+            crate::track_slider_undo(&resp, &mut *gesture, &mut *discrete);
+            patch.gain = gain;
+            // Live track-filter response (flat when bypassed).
+            {
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(190.0, 40.0), egui::Sense::hover());
+                let painter = ui.painter_at(rect);
+                painter.rect_filled(rect, 3.0, egui::Color32::from_rgb(18, 22, 28));
+                painter.hline(
+                    rect.x_range(),
+                    rect.center().y,
+                    egui::Stroke::new(0.75, egui::Color32::from_rgb(64, 72, 86)),
+                );
+                let mut line: Vec<egui::Pos2> = Vec::with_capacity(49);
+                for i in 0..=48 {
+                    let frac = i as f32 / 48.0;
+                    let freq = 20.0_f32 * 1000.0_f32.powf(frac);
+                    let db = if filter.enabled {
+                        daw_plugins::host_api::filter::response_db(
+                            daw_plugins::host_api::filter::FilterMode::LowPass,
+                            filter.cutoff_hz,
+                            filter.resonance,
+                            freq,
+                            48_000.0,
+                        ) as f32
+                    } else {
+                        0.0
+                    };
+                    line.push(egui::pos2(
+                        rect.left() + frac * rect.width(),
+                        rect.center().y - (db / 24.0).clamp(-1.0, 1.0) * rect.height() * 0.45,
+                    ));
+                }
+                painter.add(egui::Shape::line(
+                    line,
+                    egui::Stroke::new(
+                        1.5,
+                        if filter.enabled {
+                            role::ACCENT
+                        } else {
+                            theme::palette::TEXT_FAINT
+                        },
+                    ),
+                ));
+            }
+            self.paint_telemetry_scope(ui);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for (index, preset) in SYNTH_CARD_PRESETS.iter().enumerate() {
+                    if ui.add(Button::new(preset.name).small()).clicked() {
+                        *request = Some(ChainRequest::SynthPreset(index));
+                    }
+                }
+            });
+        });
+        if changed && let Some(track) = self.project.track_mut(track_id) {
+            let waveform_changed = track.patch.waveform != patch.waveform;
+            track.patch = patch;
+            if waveform_changed {
+                self.send_command(Command::SetTrackWaveform {
+                    track_id,
+                    waveform: patch.waveform,
+                });
+            }
+            self.send_command(Command::SetTrackAdsr {
+                track_id,
+                adsr: patch.adsr,
+            });
+            self.send_command(Command::SetTrackGain {
+                track_id,
+                gain: patch.gain,
+            });
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn device_card(
         &mut self,
@@ -1018,6 +1326,7 @@ impl DawApp {
                 }
                 crate::clap_ui::BuiltinKind::Sampler => {
                     self.sampler_face(ui, instance_id, cfg, &params);
+                    self.paint_telemetry_scope(ui);
                     self.compact_sliders(ui, track_id, &params, edited, param_held, role_slot);
                 }
                 crate::clap_ui::BuiltinKind::Other => {
@@ -1450,12 +1759,24 @@ impl DawApp {
                             let (rect, resp) = ui
                                 .allocate_exact_size(egui::vec2(58.0, 44.0), egui::Sense::click());
                             let active = mask & (1 << pad) != 0;
+                            let pad_flash = self
+                                .pitch_flash
+                                .get(usize::from(daw_plugins::RACK_BASE_KEY) + pad)
+                                .copied()
+                                .unwrap_or(0.0)
+                                .clamp(0.0, 1.0);
                             let painter = ui.painter_at(rect);
                             painter.rect_filled(
                                 rect,
                                 3.0,
                                 if active {
                                     theme::role::RECORD.gamma_multiply(0.55)
+                                } else if pad_flash > 0.0 {
+                                    theme::mix(
+                                        egui::Color32::from_rgb(30, 35, 44),
+                                        theme::role::ACCENT,
+                                        pad_flash * 0.8,
+                                    )
                                 } else if pad == selected {
                                     theme::role::ACCENT.gamma_multiply(0.28)
                                 } else {
@@ -1840,6 +2161,37 @@ impl DawApp {
 
     fn apply_chain_request(&mut self, track_id: u64, request: ChainRequest, ui_time: f64) {
         match request {
+            ChainRequest::SynthPreset(index) => {
+                // One preset pill = exactly one undo step (single commit).
+                let Some(preset) = SYNTH_CARD_PRESETS.get(index) else {
+                    return;
+                };
+                let before = self.project.clone();
+                let Some(track) = self.project.track_mut(track_id) else {
+                    return;
+                };
+                track.patch.waveform = preset.waveform;
+                track.patch.adsr = daw_core::AdsrParams {
+                    attack_secs: preset.attack_secs,
+                    decay_secs: preset.decay_secs,
+                    sustain_level: preset.sustain_level,
+                    release_secs: preset.release_secs,
+                }
+                .sanitized();
+                track.patch.gain = preset.gain.clamp(0.0, 1.0);
+                track.filter = preset.filter.sanitized();
+                let (waveform, adsr, gain, filter) = (
+                    track.patch.waveform,
+                    track.patch.adsr,
+                    track.patch.gain,
+                    track.filter,
+                );
+                self.send_command(Command::SetTrackWaveform { track_id, waveform });
+                self.send_command(Command::SetTrackAdsr { track_id, adsr });
+                self.send_command(Command::SetTrackGain { track_id, gain });
+                self.send_command(Command::SetTrackFilter { track_id, filter });
+                self.commit_edit(&before, crate::edit::Sync::TRACKS);
+            }
             ChainRequest::ToggleBypass(slot) => {
                 self.snapshot_clap_states_into_project();
                 let before = self.project.clone();
@@ -2045,6 +2397,34 @@ fn decode_sampler_peaks(blob: &[u8], buckets: usize) -> Vec<(f32, f32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn synth_preset_applies_in_exactly_one_undo_step() {
+        let mut app = DawApp::new();
+        app.project = daw_core::Project::demo_4bar();
+        let track_id = app.project.tracks[0].id;
+        let before_wave = app.project.track(track_id).unwrap().patch.waveform;
+        let before_len = app.history.undo_len();
+
+        app.apply_chain_request(track_id, ChainRequest::SynthPreset(1), 0.0);
+
+        assert_eq!(
+            app.history.undo_len(),
+            before_len + 1,
+            "one preset pill is exactly one undo step"
+        );
+        let track = app.project.track(track_id).unwrap();
+        assert_eq!(track.patch.waveform, daw_core::Waveform::Square);
+        assert_eq!(track.patch.adsr.sustain_level, 0.35);
+        assert!(track.filter.enabled);
+        assert_eq!(track.filter.cutoff_hz, 900.0);
+        let restored = app.history.undo(&app.project).unwrap();
+        assert_eq!(
+            restored.track(track_id).unwrap().patch.waveform,
+            before_wave,
+            "one Undo restores the pre-preset patch"
+        );
+    }
 
     #[test]
     fn eq_response_matches_gain_at_band_centers() {
