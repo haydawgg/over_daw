@@ -31,7 +31,7 @@ otherwise.
 | 5.1 Routing plan | **not done** | Per-block routing order is in place, but it is not compiled off-RT and latency compensation is still per-stage, not per-node. |
 | 5.2 Allocate on need | `ecb1eb1` | Live engines start with empty compensation lines; UI grows them. Offline stays preallocated. |
 | 5.3 Same-block sidechain / one pass | `7365709`, `3a4807c` | Sources ordered before consumers; sidechain tap copies post-fader once. |
-| 5.4 Nested routing | `30722f4` | Group/return → group/return in model, engine and mixer/inspector pickers. Return-source picker still missing (returns do not show the output card). |
+| 5.4 Nested routing | `30722f4`, `532f00c` | Group/return → group/return in model, engine and mixer/inspector pickers, including return-source output. |
 | 5.5 Stem export via taps | `6b96a78` | Engine taps replace the clone-and-rewrite stem path; audible closure only. |
 | 6.1 Curated host API | `0f6948a` | `daw_plugins::host_api`: named ids, EQ response, sampler peaks, drum codec. |
 
