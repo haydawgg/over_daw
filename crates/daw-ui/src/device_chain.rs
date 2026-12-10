@@ -24,6 +24,8 @@ pub(crate) struct DeviceChainState {
     sampler_peaks: HashMap<u64, SamplerPeakCache>,
     /// Drum-rack pad headers cache, keyed by the state blob allocation.
     drum_rack_metas: HashMap<u64, DrumRackMetaCache>,
+    /// Drum-rack pad waveform peaks cache: `(instance_id) -> (weak, blob_len, pad, peaks)`.
+    drum_pad_peaks: HashMap<u64, DrumPadPeakCache>,
     /// Currently inspected drum-rack pad (0..16).
     pub(crate) selected_drum_pad: usize,
     /// Pad under a sample-browser drag: `(track_id, pad_index)`.
@@ -43,6 +45,8 @@ pub(crate) struct DeviceChainState {
 /// itself, so a cache hit is O(1) (no byte-wise hash of multi-MB sample
 /// blobs on every repaint) and never pins an old sample buffer alive.
 type SamplerPeakCache = (std::sync::Weak<[u8]>, usize, Vec<(f32, f32)>);
+/// `(blob identity, blob_len, pad_index, peaks)`.
+type DrumPadPeakCache = (std::sync::Weak<[u8]>, usize, usize, Vec<(f32, f32)>);
 type DrumRackMetaCache = (
     std::sync::Weak<[u8]>,
     usize,
@@ -893,7 +897,11 @@ impl DawApp {
             .get(&(track_id, role_slot))
             .map(|rec| rec.instance_id);
         theme::card(ui, |ui| {
-            ui.set_width(230.0);
+            // The drum rack needs the pad grid plus the pad inspector.
+            ui.set_width(match crate::clap_ui::builtin_kind(&cfg.plugin_id) {
+                crate::clap_ui::BuiltinKind::DrumRack => 520.0,
+                _ => 230.0,
+            });
             ui.horizontal(|ui| {
                 ui.label(theme::micro_heading(match role_slot {
                     ClapPluginRole::Instrument => "Instrument",
@@ -1331,6 +1339,35 @@ impl DawApp {
         metas
     }
 
+    fn drum_pad_peaks_for(
+        &mut self,
+        instance_id: u64,
+        cfg: &ClapPluginConfig,
+        pad: usize,
+    ) -> Vec<(f32, f32)> {
+        let blob = &cfg.state_blob;
+        if let Some((weak, len, cached_pad, peaks)) =
+            self.device_chain.drum_pad_peaks.get(&instance_id)
+            && *len == blob.len()
+            && *cached_pad == pad
+            && weak.strong_count() > 0
+            && std::sync::Weak::ptr_eq(weak, &std::sync::Arc::downgrade(blob))
+        {
+            return peaks.clone();
+        }
+        let peaks = daw_engine::clap_host::decode_pad_peaks(blob.as_ref(), pad, 96);
+        self.device_chain.drum_pad_peaks.insert(
+            instance_id,
+            (
+                std::sync::Arc::downgrade(blob),
+                blob.len(),
+                pad,
+                peaks.clone(),
+            ),
+        );
+        peaks
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn drum_rack_face(
         &mut self,
@@ -1468,6 +1505,19 @@ impl DawApp {
             ui.separator();
             ui.vertical(|ui| {
                 ui.set_width(230.0);
+                // Flush an uncommitted draft when switching pads or when
+                // the pointer is released with no text field focused, so
+                // edits are never stranded or silently orphaned.
+                if let Some((draft_instance, draft_pad, draft_meta)) =
+                    self.device_chain.drum_pad_draft.clone()
+                    && draft_instance == instance_id
+                    && (selected_now != draft_pad
+                        || (!ui.input(|i| i.pointer.primary_down())
+                            && !ui.ctx().text_edit_focused()))
+                {
+                    commit = Some((draft_pad, draft_meta));
+                    self.device_chain.drum_pad_draft = None;
+                }
                 let mut meta = match &self.device_chain.drum_pad_draft {
                     Some((draft_instance, draft_pad, meta))
                         if *draft_instance == instance_id && *draft_pad == selected =>
@@ -1481,8 +1531,7 @@ impl DawApp {
                     selected + 1,
                     drum_pad_key_label(selected)
                 ));
-                let peaks =
-                    daw_engine::clap_host::decode_pad_peaks(cfg.state_blob.as_ref(), selected, 96);
+                let peaks = self.drum_pad_peaks_for(instance_id, cfg, selected);
                 let (rect, _) =
                     ui.allocate_exact_size(egui::vec2(220.0, 48.0), egui::Sense::hover());
                 let painter = ui.painter_at(rect);
@@ -1536,14 +1585,13 @@ impl DawApp {
                 discrete |= ui.checkbox(&mut meta.one_shot, "One-Shot").changed();
                 discrete |= ui.checkbox(&mut meta.reverse, "Reverse").changed();
                 let mut choke = i32::from(meta.choke_group);
-                if ui
-                    .add(
-                        egui::DragValue::new(&mut choke)
-                            .range(0..=4)
-                            .prefix("Choke "),
-                    )
-                    .changed()
-                {
+                let choke_resp = ui.add(
+                    egui::DragValue::new(&mut choke)
+                        .range(0..=4)
+                        .prefix("Choke "),
+                );
+                discrete |= choke_resp.drag_stopped();
+                if choke_resp.changed() {
                     meta.choke_group = u8::try_from(choke).unwrap_or(0);
                     changed = true;
                 }
@@ -1647,6 +1695,33 @@ impl DawApp {
                             frames,
                             daw_plugins::MAX_PAD_FRAMES
                         ),
+                        true,
+                        ui_time,
+                    );
+                    return;
+                }
+                // Reject up front (instead of a silent no-op in replace_pad
+                // plus a false "Loaded" status) when the rack would exceed
+                // its total-frame memory cap.
+                let other_frames = {
+                    let Some(cfg) = self
+                        .project
+                        .track_mut(track_id)
+                        .and_then(|track| track.clap_instrument.as_mut())
+                    else {
+                        return;
+                    };
+                    let metas = daw_engine::clap_host::parse_pad_metas(&cfg.state_blob);
+                    metas
+                        .iter()
+                        .enumerate()
+                        .filter(|(index, _)| *index != pad)
+                        .map(|(_, meta)| meta.frame_count as usize)
+                        .sum::<usize>()
+                };
+                if other_frames.saturating_add(frames) > daw_plugins::MAX_RACK_TOTAL_FRAMES {
+                    self.set_status(
+                        "Drum rack sample memory limit reached; clear another pad first",
                         true,
                         ui_time,
                     );
