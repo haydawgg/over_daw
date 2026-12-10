@@ -160,7 +160,11 @@ impl TempoClipRender {
             source_frames - source_offset,
             end.saturating_sub(output_offset).max(1) as usize,
         ));
-        if spans.iter().all(|&(input, output)| input == output) && !clip.has_pitch_shift() {
+        if spans
+            .iter()
+            .all(|&(input, output)| plays_at_natural_rate(input, output))
+            && !clip.has_pitch_shift()
+        {
             return None;
         }
         Some(Self {
@@ -319,6 +323,16 @@ impl TempoClipRender {
     }
 }
 
+/// Whether a `(source, target)` span is close enough to 1:1 to play the
+/// source unstretched: rounding a clip to whole ticks (e.g. a freeze render's
+/// length) leaves a few samples of mismatch that must not trigger a ~1.0005
+/// time-stretch, which would only add artifacts. The bound (0.2 %, at most
+/// 256 frames ≈ 5 ms) keeps any accepted drift inaudible.
+fn plays_at_natural_rate(input: usize, output: usize) -> bool {
+    let diff = input.abs_diff(output);
+    diff <= 256 && diff.saturating_mul(500) <= output
+}
+
 #[cfg(test)]
 mod tests {
     use daw_core::{PPQ, Project, TempoPoint};
@@ -462,5 +476,22 @@ mod tests {
         assert_eq!(schedule.clips[0].buffer.left.len(), 2_000);
         assert_eq!(schedule.clips[1].buffer.left.len(), 4_000);
         assert_eq!(schedule.clips[1].end_tick, 2 * cycle);
+    }
+
+    #[test]
+    fn tick_rounding_mismatch_plays_unstretched_but_real_tempo_changes_stretch() {
+        let tempo = TempoMap::constant(120.0);
+        let mut clip = following_clip(&tempo);
+        // A source a few milliseconds shorter than the clip's tick span
+        // (whole-tick rounding) plays as-is.
+        clip.source_window_secs = Some(2.0 - 0.003);
+        let src = source(2);
+        assert!(TempoClipRender::for_cycle(&clip, &tempo, &src, 0, clip.end_tick()).is_none());
+        // A genuine 1 % tempo difference still renders a stretch.
+        clip.source_window_secs = Some(2.0 * 1.01);
+        assert!(TempoClipRender::for_cycle(&clip, &tempo, &src, 0, clip.end_tick()).is_some());
+        assert!(plays_at_natural_rate(48_000, 48_025));
+        assert!(!plays_at_natural_rate(48_000, 48_400), "beyond 256 frames");
+        assert!(!plays_at_natural_rate(100, 101), "beyond 0.2 %");
     }
 }

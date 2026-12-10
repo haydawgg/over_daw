@@ -221,6 +221,7 @@ pub fn render(project: &Project, out: &Path) -> Vec<f32> {
         normalize_target_lufs: None,
         normalize_peak_ceiling_db: None,
         container: None,
+        auto_plugin_tail: false,
     };
     export_project_to_wav_with_options(project, out, config, ExportOptions::default())
         .unwrap_or_else(|e| panic!("render {}: {e}", out.display()));

@@ -2,10 +2,11 @@
 //! and project-level [`AudioBufferCache`] management.
 
 use core::fmt;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use daw_core::{AudioClipSchedule, DecodedAudio, MAX_TRACKS, Project, ScheduledAudioClip};
 use symphonia::core::audio::{Channels, SampleBuffer};
@@ -317,6 +318,33 @@ pub(crate) fn compute_waveform_peaks(left: &[f32], right: &[f32]) -> Vec<(f32, f
 struct CachedTempoAudio {
     request: crate::TempoClipRender,
     result: Result<Arc<DecodedAudio>, String>,
+    /// LRU stamp from [`AudioBufferCache::clock`].
+    last_used: AtomicU64,
+}
+
+/// A decoded source file plus its LRU stamp.
+#[derive(Debug)]
+struct CachedAudio {
+    buffer: Arc<DecodedAudio>,
+    /// LRU stamp from [`AudioBufferCache::clock`].
+    last_used: AtomicU64,
+}
+
+/// Default global byte budget for [`AudioBufferCache`] (512 MiB).
+pub const DEFAULT_CACHE_MAX_BYTES: usize = 512 * 1024 * 1024;
+
+/// One eviction candidate: a decoded source or a tempo render.
+#[derive(Clone, Copy)]
+enum CacheSlot<'a> {
+    Entry(&'a Path),
+    Tempo((u64, u64)),
+}
+
+fn tempo_bytes(entry: &CachedTempoAudio) -> usize {
+    entry
+        .result
+        .as_ref()
+        .map_or(0, |buffer| buffer.approx_bytes())
 }
 
 /// Canonical cache iteration for each cycle's stretch: cycles whose
@@ -363,14 +391,164 @@ impl std::fmt::Display for MissingMedia {
 
 /// UI/export cache mapping file paths on disk to shared immutable [`DecodedAudio`] buffers,
 /// and caching failed paths so `build_schedule` never probes missing files repeatedly at 60 fps.
-#[derive(Debug, Default)]
+///
+/// Resident PCM (decoded sources plus tempo renders) is kept under a global
+/// byte budget by least-recently-used eviction. Eviction never drops a
+/// buffer someone else still holds (`Arc::strong_count > 1`, e.g. an active
+/// schedule), nor media/tempo renders of the project last passed to
+/// [`Self::retain_project_media`]: evicting those would only make the UI
+/// decode them again in a loop.
+#[derive(Debug)]
 pub struct AudioBufferCache {
-    entries: HashMap<PathBuf, Arc<DecodedAudio>>,
+    entries: HashMap<PathBuf, CachedAudio>,
     failed: HashMap<PathBuf, String>,
     tempo_audio: HashMap<(u64, u64), CachedTempoAudio>,
+    max_bytes: usize,
+    clock: AtomicU64,
+    /// Media paths of the project last passed to `retain_project_media`.
+    project_paths: HashSet<PathBuf>,
+    /// Tempo-following clip ids of that project.
+    project_tempo_clips: HashSet<u64>,
+}
+
+impl Default for AudioBufferCache {
+    fn default() -> Self {
+        Self::with_max_bytes(DEFAULT_CACHE_MAX_BYTES)
+    }
 }
 
 impl AudioBufferCache {
+    /// An empty cache with a resident-byte budget of `max_bytes`.
+    #[must_use]
+    pub fn with_max_bytes(max_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            failed: HashMap::new(),
+            tempo_audio: HashMap::new(),
+            max_bytes,
+            clock: AtomicU64::new(0),
+            project_paths: HashSet::new(),
+            project_tempo_clips: HashSet::new(),
+        }
+    }
+
+    /// The resident-byte budget.
+    #[must_use]
+    pub fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
+    /// Changes the budget and immediately evicts down to it.
+    pub fn set_max_bytes(&mut self, max_bytes: usize) {
+        self.max_bytes = max_bytes;
+        self.evict_to_budget();
+    }
+
+    /// Bytes held by decoded sources plus successful tempo renders.
+    #[must_use]
+    pub fn resident_bytes(&self) -> usize {
+        let entries: usize = self
+            .entries
+            .values()
+            .map(|entry| entry.buffer.approx_bytes())
+            .sum();
+        let tempo: usize = self.tempo_audio.values().map(tempo_bytes).sum();
+        entries + tempo
+    }
+
+    /// Marks an item as just used (relaxed atomics keep `&self` readers cheap).
+    fn touch(&self, stamp: &AtomicU64) {
+        stamp.store(
+            self.clock.fetch_add(1, Ordering::Relaxed) + 1,
+            Ordering::Relaxed,
+        );
+    }
+
+    fn stamp(&self) -> AtomicU64 {
+        let stamp = AtomicU64::new(0);
+        self.touch(&stamp);
+        stamp
+    }
+
+    /// Evicts least-recently-used, unreferenced buffers until the cache fits
+    /// its budget (or nothing evictable remains).
+    pub fn evict_to_budget(&mut self) {
+        self.evict_inner(None, None);
+    }
+
+    /// Like [`Self::evict_to_budget`], but never evicts a path in `keep_paths`.
+    pub fn evict_to_budget_preserving(&mut self, keep_paths: &HashSet<PathBuf>) {
+        self.evict_inner(Some(keep_paths), None);
+    }
+
+    /// LRU eviction loop. `just_added` is the slot whose insertion triggered
+    /// it: never evicted here, so a single item larger than the budget stays
+    /// usable instead of being dropped (and re-decoded) straight away.
+    fn evict_inner(
+        &mut self,
+        keep_paths: Option<&HashSet<PathBuf>>,
+        just_added: Option<CacheSlot<'_>>,
+    ) {
+        let mut resident = self.resident_bytes();
+        while resident > self.max_bytes {
+            let entry_candidates = self
+                .entries
+                .iter()
+                .filter(|(path, entry)| {
+                    Arc::strong_count(&entry.buffer) == 1
+                        && !self.project_paths.contains(*path)
+                        && keep_paths.is_none_or(|keep| !keep.contains(*path))
+                        && !matches!(just_added, Some(CacheSlot::Entry(added)) if added == path.as_path())
+                })
+                .map(|(path, entry)| {
+                    (
+                        entry.last_used.load(Ordering::Relaxed),
+                        CacheSlot::Entry(path.as_path()),
+                    )
+                });
+            // Dropping a tempo render also drops its `request.source` clone,
+            // which can make that source evictable on the next pass.
+            let tempo_candidates = self
+                .tempo_audio
+                .iter()
+                .filter(|(key, entry)| {
+                    let unreferenced = match &entry.result {
+                        Ok(buffer) => Arc::strong_count(buffer) == 1,
+                        Err(_) => true,
+                    };
+                    unreferenced
+                        && !self.project_tempo_clips.contains(&key.0)
+                        && !matches!(just_added, Some(CacheSlot::Tempo(added)) if added == **key)
+                })
+                .map(|(key, entry)| {
+                    (
+                        entry.last_used.load(Ordering::Relaxed),
+                        CacheSlot::Tempo(*key),
+                    )
+                });
+            let Some((_, victim)) = entry_candidates
+                .chain(tempo_candidates)
+                .min_by_key(|(stamp, _)| *stamp)
+            else {
+                // Everything left is pinned or protected.
+                break;
+            };
+            let freed = match victim {
+                CacheSlot::Entry(path) => {
+                    let path = path.to_path_buf();
+                    self.entries
+                        .remove(&path)
+                        .map_or(0, |entry| entry.buffer.approx_bytes())
+                }
+                CacheSlot::Tempo(key) => self
+                    .tempo_audio
+                    .remove(&key)
+                    .map_or(0, |entry| tempo_bytes(&entry)),
+            };
+            resident = resident.saturating_sub(freed);
+        }
+    }
+
     /// Returns the current render job if the cache has no matching result.
     pub fn pending_tempo_render(
         &self,
@@ -391,6 +569,8 @@ impl AudioBufferCache {
         let Some(source) = self.entries.get(Path::new(&clip.file_path)) else {
             return Vec::new();
         };
+        self.touch(&source.last_used);
+        let source = &source.buffer;
         let cycle = clip.loop_cycle_ticks().max(1);
         let iterations = if clip.looped {
             clip.length_ticks
@@ -430,10 +610,12 @@ impl AudioBufferCache {
         &self,
         request: &crate::TempoClipRender,
     ) -> Option<&Result<Arc<DecodedAudio>, String>> {
-        self.tempo_audio
+        let entry = self
+            .tempo_audio
             .get(&(request.clip_id, request.iter_index))
-            .filter(|entry| entry.request.matches(request))
-            .map(|entry| &entry.result)
+            .filter(|entry| entry.request.matches(request))?;
+        self.touch(&entry.last_used);
+        Some(&entry.result)
     }
 
     /// Any cached result for a clip (the stale-stretch fallback while a
@@ -443,9 +625,9 @@ impl AudioBufferCache {
         request: &crate::TempoClipRender,
     ) -> Option<&Result<Arc<DecodedAudio>, String>> {
         self.cached_tempo_audio(request).or_else(|| {
-            self.tempo_audio
-                .get(&(request.clip_id, 0))
-                .map(|entry| &entry.result)
+            let entry = self.tempo_audio.get(&(request.clip_id, 0))?;
+            self.touch(&entry.last_used);
+            Some(&entry.result)
         })
     }
 
@@ -454,16 +636,25 @@ impl AudioBufferCache {
         request: crate::TempoClipRender,
         result: Result<Arc<DecodedAudio>, String>,
     ) {
+        let key = (request.clip_id, request.iter_index);
+        let last_used = self.stamp();
         self.tempo_audio.insert(
-            (request.clip_id, request.iter_index),
-            CachedTempoAudio { request, result },
+            key,
+            CachedTempoAudio {
+                request,
+                result,
+                last_used,
+            },
         );
+        self.evict_inner(None, Some(CacheSlot::Tempo(key)));
     }
 
     /// Returns a cached buffer if already loaded (never performs disk I/O).
     #[must_use]
     pub fn get_cached(&self, path: &Path) -> Option<&Arc<DecodedAudio>> {
-        self.entries.get(path)
+        let entry = self.entries.get(path)?;
+        self.touch(&entry.last_used);
+        Some(&entry.buffer)
     }
 
     /// Returns the cached failure reason for `path` if a prior load failed.
@@ -476,7 +667,10 @@ impl AudioBufferCache {
     pub fn insert(&mut self, path: impl Into<PathBuf>, buffer: Arc<DecodedAudio>) {
         let path = path.into();
         self.failed.remove(&path);
-        self.entries.insert(path, buffer);
+        let last_used = self.stamp();
+        self.entries
+            .insert(path.clone(), CachedAudio { buffer, last_used });
+        self.evict_inner(None, Some(CacheSlot::Entry(&path)));
     }
 
     pub fn record_failure(&mut self, path: PathBuf, error: String) {
@@ -488,13 +682,21 @@ impl AudioBufferCache {
     /// Records decode/I/O errors in `failed` and clears `failed` on success.
     pub fn load_or_get(&mut self, path: &Path) -> Result<Arc<DecodedAudio>, AudioDecodeError> {
         if let Some(existing) = self.entries.get(path) {
-            return Ok(Arc::clone(existing));
+            self.touch(&existing.last_used);
+            return Ok(Arc::clone(&existing.buffer));
         }
         match decode_audio_file(path) {
             Ok(decoded) => {
                 self.failed.remove(path);
-                self.entries
-                    .insert(path.to_path_buf(), Arc::clone(&decoded));
+                let last_used = self.stamp();
+                self.entries.insert(
+                    path.to_path_buf(),
+                    CachedAudio {
+                        buffer: Arc::clone(&decoded),
+                        last_used,
+                    },
+                );
+                self.evict_inner(None, Some(CacheSlot::Entry(path)));
                 Ok(decoded)
             }
             Err(err) => {
@@ -538,6 +740,10 @@ impl AudioBufferCache {
             .map(|clip| clip.id)
             .collect::<std::collections::HashSet<_>>();
         self.tempo_audio.retain(|(id, _), _| follows.contains(id));
+        // Everything this project references is protected from budget
+        // eviction: the UI would immediately re-decode/re-render it.
+        self.project_paths = paths.into_iter().map(Path::to_path_buf).collect();
+        self.project_tempo_clips = follows;
     }
 
     /// Clears all cached missing/failed path entries (e.g., when opening a project).
@@ -625,7 +831,8 @@ impl AudioBufferCache {
                 }
                 let path = Path::new(&clip.file_path);
                 let source = if let Some(source) = self.entries.get(path) {
-                    Ok(Arc::clone(source))
+                    self.touch(&source.last_used);
+                    Ok(Arc::clone(&source.buffer))
                 } else if let Some(error) = self.failed.get(path) {
                     Err(error.clone())
                 } else if decode {
@@ -1231,5 +1438,133 @@ mod tests {
         assert!(!stream_spec_changed(Some((48_000, 2)), 48_000, 2));
         assert!(stream_spec_changed(Some((48_000, 2)), 44_100, 2));
         assert!(stream_spec_changed(Some((48_000, 2)), 48_000, 1));
+    }
+
+    fn stereo_buffer(frames: usize) -> Arc<DecodedAudio> {
+        Arc::new(DecodedAudio {
+            sample_rate: 1_000,
+            left: vec![0.25; frames],
+            right: vec![-0.25; frames],
+            peaks: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn lru_budget_evicts_the_least_recently_used_buffer() {
+        let unit = stereo_buffer(1_000).approx_bytes();
+        let mut cache = AudioBufferCache::with_max_bytes(2 * unit);
+        cache.insert("A", stereo_buffer(1_000));
+        cache.insert("B", stereo_buffer(1_000));
+        assert!(cache.get_cached(Path::new("A")).is_some());
+        cache.insert("C", stereo_buffer(1_000));
+        assert!(cache.resident_bytes() <= cache.max_bytes());
+        assert!(cache.get_cached(Path::new("B")).is_none(), "B was LRU");
+        assert!(cache.get_cached(Path::new("A")).is_some());
+        assert!(cache.get_cached(Path::new("C")).is_some());
+    }
+
+    #[test]
+    fn lru_budget_never_evicts_pinned_buffers() {
+        let unit = stereo_buffer(1_000).approx_bytes();
+        let mut cache = AudioBufferCache::with_max_bytes(unit);
+        let pinned = stereo_buffer(1_000);
+        cache.insert("A", Arc::clone(&pinned));
+        cache.insert("B", stereo_buffer(1_000));
+        cache.insert("C", stereo_buffer(1_000));
+        assert!(
+            cache.get_cached(Path::new("B")).is_none(),
+            "B evicted first"
+        );
+        assert!(cache.get_cached(Path::new("A")).is_some(), "A is pinned");
+        assert!(cache.get_cached(Path::new("C")).is_some());
+        assert!(
+            cache.resident_bytes() > cache.max_bytes(),
+            "pinned overshoot"
+        );
+
+        drop(pinned);
+        // Make C the most recently used so A is the LRU candidate.
+        assert!(cache.get_cached(Path::new("C")).is_some());
+        cache.evict_to_budget();
+        assert!(cache.get_cached(Path::new("A")).is_none(), "A unpinned");
+        assert!(cache.get_cached(Path::new("C")).is_some());
+        assert!(cache.resident_bytes() <= cache.max_bytes());
+    }
+
+    #[test]
+    fn evicting_a_tempo_render_releases_its_source() {
+        let mut project = Project::demo_4bar();
+        project.transport.bpm = 120.0;
+        let track = project.tracks[0].id;
+        let clip_id = project
+            .add_audio_clip(track, "S", "s.wav", 0, 1_920)
+            .unwrap();
+        project
+            .audio_clip_mut(track, clip_id)
+            .unwrap()
+            .set_follow_tempo(true, &daw_core::TempoMap::constant(120.0));
+        project.transport.bpm = 60.0;
+        let clip = project.audio_clip(track, clip_id).unwrap().clone();
+
+        let mut cache = AudioBufferCache::default();
+        let source_bytes = stereo_buffer(1_000).approx_bytes();
+        cache.insert("s.wav", stereo_buffer(1_000));
+        let mut pending = cache.pending_tempo_renders(&clip, &project.tempo_map());
+        assert_eq!(pending.len(), 1, "a stretch is needed at 60 BPM");
+        let job = pending.remove(0);
+        let rendered = job.render().unwrap();
+        let render_bytes = rendered.approx_bytes();
+        cache.cache_tempo_audio(job, Ok(rendered));
+        assert_eq!(cache.resident_bytes(), source_bytes + render_bytes);
+        // The source is newer than the render, yet pinned by the render's request.
+        assert!(cache.get_cached(Path::new("s.wav")).is_some());
+
+        cache.set_max_bytes(source_bytes + render_bytes - 1);
+        assert!(cache.tempo_audio.is_empty(), "the render goes first");
+        assert!(cache.get_cached(Path::new("s.wav")).is_some());
+
+        cache.set_max_bytes(source_bytes - 1);
+        assert!(
+            cache.get_cached(Path::new("s.wav")).is_none(),
+            "source freed"
+        );
+        assert_eq!(cache.resident_bytes(), 0);
+
+        // Both in one pass: the render is evicted, then its released source.
+        let mut cache = AudioBufferCache::default();
+        cache.insert("s.wav", stereo_buffer(1_000));
+        let job = cache
+            .pending_tempo_renders(&clip, &project.tempo_map())
+            .remove(0);
+        let rendered = job.render().unwrap();
+        cache.cache_tempo_audio(job, Ok(rendered));
+        cache.set_max_bytes(source_bytes - 1);
+        assert_eq!(cache.resident_bytes(), 0);
+    }
+
+    #[test]
+    fn over_budget_pinned_cache_stops_evicting() {
+        let mut cache = AudioBufferCache::with_max_bytes(1);
+        let pinned = stereo_buffer(1_000);
+        cache.insert("A", Arc::clone(&pinned));
+        cache.evict_to_budget();
+        assert!(cache.get_cached(Path::new("A")).is_some());
+        assert!(cache.resident_bytes() > cache.max_bytes());
+    }
+
+    #[test]
+    fn project_media_is_never_budget_evicted() {
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        project
+            .add_audio_clip(track, "P", "project.wav", 0, 960)
+            .unwrap();
+        let mut cache = AudioBufferCache::with_max_bytes(1);
+        cache.retain_project_media(&project);
+        cache.insert("project.wav", stereo_buffer(1_000));
+        cache.insert("other.wav", stereo_buffer(1_000));
+        cache.insert("third.wav", stereo_buffer(1_000));
+        assert!(cache.get_cached(Path::new("project.wav")).is_some());
+        assert!(cache.get_cached(Path::new("other.wav")).is_none());
     }
 }

@@ -22,6 +22,31 @@ const PARAMS: &[ParamSpec] = &[
 ];
 
 const MAX_SECONDS: f32 = 2.05;
+/// Longest tail any built-in reports, in seconds.
+pub(crate) const MAX_TAIL_SECONDS: f64 = 30.0;
+
+/// Frames until an echo loop of `loop_frames` with gain `feedback` per pass
+/// decays to -60 dB (amplitude 0.001), capped at [`MAX_TAIL_SECONDS`].
+pub(crate) fn tail_from_feedback(
+    loop_frames: f64,
+    feedback: f64,
+    mix: f64,
+    sample_rate: f64,
+) -> u32 {
+    let cap = (MAX_TAIL_SECONDS * sample_rate.max(0.0)).min(f64::from(u32::MAX));
+    if mix.is_nan() || mix <= 0.0 || loop_frames.is_nan() || loop_frames <= 0.0 {
+        return 0;
+    }
+    let frames = if feedback.is_nan() || feedback <= 0.0 {
+        loop_frames
+    } else if feedback < 0.999 {
+        let repeats = (-3.0_f64 / feedback.log10()).ceil().max(1.0);
+        loop_frames * repeats
+    } else {
+        cap
+    };
+    frames.ceil().clamp(0.0, cap) as u32
+}
 
 pub struct Delay {
     sample_rate: f32,
@@ -70,6 +95,16 @@ impl Kernel for Delay {
             tone_r: Svf::new(6000.0, 0.707, sample_rate),
             tone_hz: 6000.0,
         }
+    }
+
+    fn tail_frames(&self, params: &[f32]) -> u32 {
+        let delay_frames = f64::from(params[TIME]) * 0.001 * f64::from(self.sample_rate);
+        tail_from_feedback(
+            delay_frames,
+            f64::from(params[FEEDBACK]),
+            f64::from(params[MIX]),
+            f64::from(self.sample_rate),
+        )
     }
 
     fn reset(&mut self) {

@@ -23,6 +23,8 @@ pub(crate) enum FilePicker {
     ImportMidi,
     ExportMidi,
     ImportAudio,
+    /// Choose an audio file for the Audio-to-MIDI import panel.
+    AudioToMidiAudio,
     ImportMedia,
     RelinkAudio(PathBuf),
     ExportWav(ExportFormat),
@@ -376,6 +378,9 @@ impl DawApp {
         self.auto_session = None;
         self.auto_write_request = None;
         self.clip_process = None;
+        // The old import belongs to the replaced project: cancel it and clear
+        // its panel so it cannot block or attach to the new project.
+        self.audio_to_midi.abandon();
         self.selected_track_id = self.project.tracks.first().map(|track| track.id);
         self.selected_clip = first_selected_clip(&self.project, self.selected_track_id);
         self.bottom_tab = crate::BottomTab::PianoRoll;
@@ -642,6 +647,7 @@ impl DawApp {
             && (self.is_dirty
                 || self.gesture_in_progress
                 || self.files.export.is_running()
+                || self.audio_to_midi.is_running()
                 || self.files.pending_action.is_some()
                 || self.auto_session.is_some()
                 || self.recording.session.is_some()
@@ -651,6 +657,12 @@ impl DawApp {
             if self.files.export.is_running() {
                 self.set_status(
                     "Wait for the export to finish before closing",
+                    true,
+                    ui_time,
+                );
+            } else if self.audio_to_midi.is_running() {
+                self.set_status(
+                    "Cancel the audio-to-MIDI import (or wait for it) before closing",
                     true,
                     ui_time,
                 );
@@ -1163,6 +1175,12 @@ impl DawApp {
                     AUDIO_EXTENSIONS,
                     None,
                 ),
+                AudioToMidiAudio => (
+                    "Import Audio for MIDI".to_owned(),
+                    "Audio files",
+                    AUDIO_EXTENSIONS,
+                    None,
+                ),
                 RelinkAudio(_) => (
                     "Locate Source Audio".to_owned(),
                     "Audio files",
@@ -1310,6 +1328,9 @@ impl DawApp {
                 self.import_midi(&path, ui_time)
             }
             ImportAudio | ImportMedia => self.import_audio(path, ui_time),
+            AudioToMidiAudio => {
+                self.audio_to_midi.set_file_path(path);
+            }
             RelinkAudio(previous) => self.relink_audio(previous, path),
             ExportWav(_) => {
                 self.files.export.destination = Some(path);
@@ -1816,6 +1837,21 @@ impl DawApp {
                                         .fixed_decimals(1),
                                 );
                                 settings_changed |= slider_resp.changed() || field_resp.changed();
+                            });
+                            ui.horizontal(|ui| {
+                                crate::theme::caption_fixed(ui, "Plugin tail");
+                                settings_changed |= ui
+                                    .add(
+                                        crate::theme::Switch::new(
+                                            &mut export.config.auto_plugin_tail,
+                                        )
+                                        .text("Extend for CLAP tails"),
+                                    )
+                                    .on_hover_text(
+                                        "Extend the export to at least the longest tail reported \
+                                         by active CLAP plug-ins (capped at 30 s)",
+                                    )
+                                    .changed();
                             });
                             let (start_tick, end_tick) = export.config.range.bounds(&self.project);
                             let transport = &self.project.transport;

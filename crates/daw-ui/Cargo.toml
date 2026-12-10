@@ -19,6 +19,10 @@ serde_json.workspace = true
 # Audio backends, forwarded to daw-engine (e.g. `cargo run -p daw-ui --features jack`).
 [features]
 default = []
+# Audio-to-MIDI ML backends: ONNX Runtime inference (HTDemucs + Basic Pitch)
+# instead of the built-in DSP fallbacks. `cuda` adds the CUDA EP first.
+onnx = ["daw-engine/onnx"]
+cuda = ["daw-engine/cuda"]
 asio = ["daw-engine/asio"]
 jack = ["daw-engine/jack"]
 pipewire = ["daw-engine/pipewire"]
