@@ -876,11 +876,11 @@ mod tests {
         ac.warp_markers = vec![
             daw_core::WarpMarker {
                 source_secs: 0.0,
-                clip_tick: 0,
+                offset_ticks: 0,
             },
             daw_core::WarpMarker {
                 source_secs: 0.5,
-                clip_tick: 960,
+                offset_ticks: 960,
             },
         ];
         let mut cache = AudioBufferCache::default();

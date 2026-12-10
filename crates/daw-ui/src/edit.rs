@@ -302,8 +302,10 @@ mod tests {
             if name == "edit.rs" || path.extension().is_none_or(|e| e != "rs") {
                 continue;
             }
-            let text = std::fs::read_to_string(&path).unwrap();
-            let production = text.split("#[cfg(test)]").next().unwrap_or("");
+            let text = std::fs::read_to_string(&path)
+                .unwrap()
+                .replace("\r\n", "\n");
+            let production = text.split("#[cfg(test)]\nmod tests").next().unwrap_or("");
             for (line_no, line) in production.lines().enumerate() {
                 if line.contains("self.history.record_snapshot(")
                     || line.contains("self.history.begin_gesture(")
@@ -314,12 +316,8 @@ mod tests {
         }
         assert!(
             offenders.is_empty(),
-            "record undo through DawApp::edit/commit_edit instead:
-{}",
-            offenders.join(
-                "
-"
-            )
+            "record undo through DawApp::edit/commit_edit instead:\n{}",
+            offenders.join("\n")
         );
     }
 
