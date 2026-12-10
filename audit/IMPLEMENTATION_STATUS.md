@@ -30,11 +30,12 @@ otherwise.
 | Phase 4 | `a716d87` | Sample refs instead of PCM; background decode; Collect All includes samples. 4.5 skipped (project media retention already bounds the cache). |
 | 5.1 Routing plan | **not done** | Per-block routing order is in place, but it is not compiled off-RT and latency compensation is still per-stage, not per-node. |
 | 5.2 Allocate on need | `ecb1eb1` | Live engines start with empty compensation lines; UI grows them. Offline stays preallocated. |
-| 5.3 Same-block sidechain / one pass | `7365709`, `3a4807c` | Sources ordered before consumers; sidechain tap copies post-fader once. |
+| 5.3 Same-block sidechain / one pass | `7365709`, `3a4807c`, `fd56617` | Sources ordered before consumers; utility/fader run once and the post-fader tap is captured before stage compensation. |
 | 5.4 Nested routing | `30722f4`, `532f00c` | Group/return → group/return in model, engine and mixer/inspector pickers, including return-source output. |
-| 5.5 Stem export via taps | `6b96a78` | Engine taps replace the clone-and-rewrite stem path; audible closure only. |
+| 5.5 Stem export via taps | `6b96a78`, `fd56617` | Engine taps replace the clone-and-rewrite stem path; audible closure covers nested returns/groups, muted feeders stay muted, and bus-bound taps are master-aligned. |
 | 6.1 Curated host API | `0f6948a` | `daw_plugins::host_api`: named ids, EQ response, sampler peaks, drum codec. |
 | Review pass 1 fixes | `31f5bdb` | Loop-copy window, pad frame bounds, control-grid reset, MIDI-channel release, same-frame undo, take-switch hidden head, insert-ref resync, stale MIDI-out drain, marker bounds, dirty-on-error. |
+| Review pass 2 fixes | `fd56617` | Pre-compensation sidechain taps, diamond-safe cycle checks, send-cycle rejection, nested stem audible closure and bus-tap alignment, muted feeders, master-mono stem snap, relative `SampleRef` save/load/relink/export, safe `ODPR` parsing, lenient pad expansion, stale-decode guards, take offset reset. |
 
 ## Remaining
 
