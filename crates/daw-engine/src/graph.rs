@@ -95,6 +95,7 @@ impl Default for CompiledModulator {
         Self {
             source: ModSource::Macro { value: 0.0 },
             targets: [ModTarget {
+                plugin_uid: 0,
                 slot: 0,
                 param_id: 0,
                 depth: 0.0,
@@ -459,6 +460,7 @@ impl TrackMixer {
                 0,
                 0.0,
                 [ModTarget {
+                    plugin_uid: 0,
                     slot: 0,
                     param_id: 0,
                     depth: 0.0,
@@ -4877,6 +4879,7 @@ mod tests {
             }],
         };
         with_param.master_param_automation = vec![ParamLane {
+            plugin_uid: 0,
             slot: 1,
             param_id: 1,
             name: "Mix".to_owned(),
@@ -5294,6 +5297,7 @@ mod tests {
             track.modulators = vec![daw_core::TrackModulator {
                 source: daw_core::ModSource::Macro { value: 0.75 },
                 targets: vec![daw_core::ModTarget {
+                    plugin_uid: 0,
                     slot: 0,
                     param_id: 0,
                     depth: 1.0,
@@ -5369,6 +5373,7 @@ mod tests {
                 release_ms: 10.0,
             },
             targets: vec![daw_core::ModTarget {
+                plugin_uid: 0,
                 slot: 0,
                 param_id: 0,
                 depth: 1.0,
@@ -5411,6 +5416,7 @@ mod tests {
                 release_ms: 10.0,
             },
             targets: vec![daw_core::ModTarget {
+                plugin_uid: 0,
                 slot: 0,
                 param_id: 0,
                 depth: 1.0,
@@ -6442,6 +6448,7 @@ mod tests {
                 phase: 0.0,
             },
             targets: vec![daw_core::ModTarget {
+                plugin_uid: 0,
                 slot: 0,
                 param_id: 0,
                 depth: 0.5,
@@ -6871,6 +6878,7 @@ mod tests {
                 [Some(daw_core::FixedTrackModulator {
                     source: daw_core::ModSource::Macro { value: 0.75 },
                     targets: [daw_core::ModTarget {
+                        plugin_uid: 0,
                         slot: 0,
                         param_id: 9,
                         depth: 0.5,
@@ -6940,6 +6948,7 @@ mod tests {
             mods[0] = Some(daw_core::FixedTrackModulator {
                 source: daw_core::ModSource::Macro { value: 1.0 },
                 targets: [daw_core::ModTarget {
+                    plugin_uid: 0,
                     slot: 0,
                     param_id: 9,
                     depth,

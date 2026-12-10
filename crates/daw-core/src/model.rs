@@ -1125,6 +1125,13 @@ pub struct ClapPluginConfig {
     /// detector (overrides the effect's own input when set).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sidechain_track_id: Option<u64>,
+    /// Stable identity of this mounted instance within its chain. Automation
+    /// lanes, modulator targets and MIDI mappings reference plug-ins by this
+    /// ID, so inserting, removing or reordering a chain cannot re-point
+    /// them; positional `slot` fields are derived from it
+    /// ([`Project::normalize_plugin_refs`]). `0` = not yet assigned.
+    #[serde(default)]
+    pub uid: u64,
 }
 
 /// Serde shim for `state_blob`: base64 string on write; base64 string,
@@ -1291,8 +1298,12 @@ pub enum MidiLearnTarget {
     },
     ClapParam {
         track_id: u64,
+        /// Derived from `plugin_uid` (see [`Project::normalize_plugin_refs`]).
         slot: u8,
         param_id: u32,
+        /// Stable [`ClapPluginConfig::uid`] of the plug-in (`0` = unbound).
+        #[serde(default)]
+        plugin_uid: u64,
     },
 }
 
@@ -1347,9 +1358,13 @@ pub enum ModSource {
 /// parameter id, and bipolar depth (`-1..=1` of the parameter range).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ModTarget {
+    /// Derived from `plugin_uid` (see [`Project::normalize_plugin_refs`]).
     pub slot: u8,
     pub param_id: u32,
     pub depth: f32,
+    /// Stable [`ClapPluginConfig::uid`] of the target plug-in (`0` = unbound).
+    #[serde(default)]
+    pub plugin_uid: u64,
 }
 
 /// A host modulator and its targets.
@@ -1370,6 +1385,7 @@ impl TrackModulator {
             slot: 0,
             param_id: 0,
             depth: 0.0,
+            plugin_uid: 0,
         }; MAX_MOD_TARGETS];
         let count = self.targets.len().min(MAX_MOD_TARGETS);
         targets[..count].copy_from_slice(&self.targets[..count]);
@@ -1722,18 +1738,6 @@ impl Track {
             .position(|p| p.slot == slot && p.param_id == param_id)
     }
 
-    /// Keeps parameter lanes attached to their plug-ins when the insert chain changes:
-    /// `map(old_slot)` gives the new slot, or `None` when that plug-in was removed.
-    pub fn remap_param_slots(&mut self, map: impl Fn(u8) -> Option<u8>) {
-        self.param_automation.retain_mut(|p| match map(p.slot) {
-            Some(slot) => {
-                p.slot = slot;
-                true
-            }
-            None => false,
-        });
-    }
-
     /// Plug-in id hosted at `slot` (0 = instrument, n+1 = effect n), if any.
     #[must_use]
     pub fn plugin_id_at_slot(&self, slot: u8) -> Option<&str> {
@@ -1746,21 +1750,6 @@ impl Track {
                 .clap_effects
                 .get(usize::from(n - 1))
                 .map(|cfg| cfg.plugin_id.as_str()),
-        }
-    }
-
-    /// Keeps modulator targets attached to their plug-ins when the insert
-    /// chain changes: `map(old_slot)` gives the new slot, or `None` when
-    /// that plug-in was removed (its targets are dropped).
-    pub fn remap_modulator_slots(&mut self, map: impl Fn(u8) -> Option<u8>) {
-        for modulator in &mut self.modulators {
-            modulator.targets.retain_mut(|t| match map(t.slot) {
-                Some(slot) => {
-                    t.slot = slot;
-                    true
-                }
-                None => false,
-            });
         }
     }
 
@@ -1940,7 +1929,11 @@ pub struct AutomationTransfer {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ParamLane {
     /// `0` = the track's CLAP instrument, `n` = insert effect `n - 1`.
+    /// Derived from `plugin_uid` (see [`Project::normalize_plugin_refs`]).
     pub slot: u8,
+    /// Stable [`ClapPluginConfig::uid`] of the automated plug-in (`0` = unbound).
+    #[serde(default)]
+    pub plugin_uid: u64,
     pub param_id: u32,
     /// Parameter name as the plug-in reported it (shown on the lane).
     pub name: String,
@@ -2952,6 +2945,9 @@ impl Project {
             ));
         }
         self.ensure_valid_next_id();
+        // Older files have no plug-in uids: assign them and bind every lane,
+        // modulator target and MIDI mapping to the plug-in at its slot.
+        self.normalize_plugin_refs();
         (self, notes)
     }
 
@@ -4076,29 +4072,6 @@ impl Project {
         Some(id)
     }
 
-    /// Deletes `track_id`, refusing to delete the last non-return track (a
-    /// project must keep at least one instrument track). Returns `true` if removed.
-    /// Remaps learned CLAP-param targets on `track_id` when insert slots
-    /// change: `map(old_slot)` gives the new slot, or `None` when that
-    /// plug-in was removed (the mapping is dropped).
-    pub fn remap_midi_param_slots(&mut self, track_id: u64, map: impl Fn(u8) -> Option<u8>) {
-        self.midi_mappings
-            .retain_mut(|mapping| match &mut mapping.target {
-                MidiLearnTarget::ClapParam {
-                    track_id: owner,
-                    slot,
-                    ..
-                } if *owner == track_id => match map(*slot) {
-                    Some(new_slot) => {
-                        *slot = new_slot;
-                        true
-                    }
-                    None => false,
-                },
-                _ => true,
-            });
-    }
-
     /// Remaps learned macro targets on `track_id` when modulator order
     /// changes: `map(old_index)` gives the new index, or `None` when that
     /// modulator was removed (the mapping is dropped).
@@ -4119,6 +4092,8 @@ impl Project {
             });
     }
 
+    /// Deletes `track_id`, refusing to delete the last non-return track (a
+    /// project must keep at least one instrument track). Returns `true` if removed.
     pub fn delete_track(&mut self, track_id: u64) -> bool {
         let Some(pos) = self.tracks.iter().position(|t| t.id == track_id) else {
             return false;
@@ -8738,6 +8713,7 @@ mod tests {
     fn clap_plugin_config_round_trip_and_sanitization() {
         let mut project = Project::demo_4bar();
         project.tracks[0].clap_instrument = Some(ClapPluginConfig {
+            uid: 0,
             bundle_path: "plugins/synth.clap".to_owned(),
             plugin_id: "org.example.synth".to_owned(),
             plugin_name: "Example Synth".to_owned(),
@@ -8746,6 +8722,7 @@ mod tests {
             sidechain_track_id: None,
         });
         project.tracks[0].clap_effects = vec![ClapPluginConfig {
+            uid: 0,
             bundle_path: "   ".to_owned(),
             plugin_id: "invalid".to_owned(),
             plugin_name: "Invalid".to_owned(),
@@ -8778,6 +8755,7 @@ mod tests {
             ..Default::default()
         };
         let lane = |slot: u8, param_id: u32| ParamLane {
+            plugin_uid: 0,
             slot,
             param_id,
             name: format!("P{param_id}"),
@@ -8814,10 +8792,9 @@ mod tests {
         assert!((track.param_automation[0].denormalize(0.5) - 12.0).abs() < 1e-9);
 
         // Removing effect 1 (slot 1) drops its lane and shifts slot 2 down.
-        track.remap_param_slots(|s| match s {
-            1 => None,
-            s => Some(s - 1),
-        });
+        track.clap_effects.remove(0);
+        project.normalize_plugin_refs();
+        let track = &mut project.tracks[0];
         assert_eq!(
             track
                 .param_automation
@@ -9370,6 +9347,7 @@ mod tests {
         project.track_mut(same).unwrap().clap_effects = vec![cfg_with_plugin("com.example.a")];
         project.track_mut(other).unwrap().clap_effects = vec![cfg_with_plugin("com.example.b")];
         let mut lane = ParamLane {
+            plugin_uid: 0,
             slot: 1,
             param_id: 5,
             name: "Makeup".to_owned(),
@@ -9395,6 +9373,7 @@ mod tests {
 
         // Re-seed the source and try the differently-hosted track: blocked.
         let mut lane = ParamLane {
+            plugin_uid: 0,
             slot: 1,
             param_id: 5,
             name: "Makeup".to_owned(),
@@ -9425,6 +9404,7 @@ mod tests {
         }
         fn param_lane() -> ParamLane {
             let mut lane = ParamLane {
+                plugin_uid: 0,
                 slot: 1,
                 param_id: 5,
                 name: "Makeup".to_owned(),
@@ -9490,6 +9470,7 @@ mod tests {
                 .unwrap()
                 .param_automation
                 .push(ParamLane {
+                    plugin_uid: 0,
                     slot: 1,
                     param_id: 100 + i as u32,
                     name: format!("P{i}"),
@@ -9500,6 +9481,7 @@ mod tests {
                 });
         }
         let mut lane = ParamLane {
+            plugin_uid: 0,
             slot: 1,
             param_id: 5,
             name: "Makeup".to_owned(),
@@ -9769,6 +9751,7 @@ mod tests {
         let track = project.tracks[0].id;
         project.track_mut(track).unwrap().volume = f32::NAN;
         project.tracks[0].param_automation.push(ParamLane {
+            plugin_uid: 0,
             slot: 1,
             param_id: 7,
             name: "Gain".to_owned(),
@@ -9976,6 +9959,7 @@ mod tests {
         project.master_volume_automation = active_lane(vec![point(0, 1.0), point(1_920, 0.0)]);
         project.master_effects.push(valid_master_effect());
         project.master_param_automation.push(ParamLane {
+            plugin_uid: 0,
             slot: 1,
             param_id: 7,
             name: "Mix".to_owned(),
@@ -10041,6 +10025,7 @@ mod tests {
         let mut project = Project::demo_4bar();
         project.master_effects.push(valid_master_effect());
         project.master_param_automation.push(ParamLane {
+            plugin_uid: 0,
             slot: 1,
             param_id: 1,
             name: "A".to_owned(),
@@ -10050,6 +10035,7 @@ mod tests {
             lane: active_lane(vec![point(0, 0.5)]),
         });
         project.master_param_automation.push(ParamLane {
+            plugin_uid: 0,
             slot: 2,
             param_id: 1,
             name: "B".to_owned(),
@@ -10217,6 +10203,7 @@ mod tests {
                     kind: MidiLearnSourceKind::Cc(10),
                 },
                 target: MidiLearnTarget::ClapParam {
+                    plugin_uid: 0,
                     track_id,
                     slot,
                     param_id: 3,
@@ -10244,6 +10231,12 @@ mod tests {
         let mut project = Project::demo_4bar();
         let track = project.tracks[0].id;
         let other = project.add_track("Other").unwrap();
+        let fx = |id: &str| ClapPluginConfig {
+            plugin_id: id.to_owned(),
+            ..Default::default()
+        };
+        project.track_mut(track).unwrap().clap_effects = vec![fx("a"), fx("b")];
+        project.track_mut(other).unwrap().clap_effects = vec![fx("c")];
         let push = |channel: u8, target: MidiLearnTarget| MidiMapping {
             source: MidiControlSource {
                 channel,
@@ -10258,6 +10251,7 @@ mod tests {
             push(
                 0,
                 MidiLearnTarget::ClapParam {
+                    plugin_uid: 0,
                     track_id: track,
                     slot: 1,
                     param_id: 9,
@@ -10266,6 +10260,7 @@ mod tests {
             push(
                 1,
                 MidiLearnTarget::ClapParam {
+                    plugin_uid: 0,
                     track_id: track,
                     slot: 2,
                     param_id: 9,
@@ -10281,18 +10276,18 @@ mod tests {
             push(
                 3,
                 MidiLearnTarget::ClapParam {
+                    plugin_uid: 0,
                     track_id: other,
                     slot: 1,
                     param_id: 9,
                 },
             ),
         ];
-        // Slot 1 removed: its mapping dies; slot 2 shifts down to 1.
-        project.remap_midi_param_slots(track, |slot| match slot.cmp(&1) {
-            std::cmp::Ordering::Less => Some(slot),
-            std::cmp::Ordering::Equal => None,
-            std::cmp::Ordering::Greater => Some(slot - 1),
-        });
+        // Bind the mappings to the plug-ins at their slots, then remove
+        // slot 1's plug-in: its mapping dies; slot 2 shifts down to 1.
+        project.normalize_plugin_refs();
+        project.track_mut(track).unwrap().clap_effects.remove(0);
+        project.normalize_plugin_refs();
         let slots: Vec<(u64, u8)> = project
             .midi_mappings
             .iter()
@@ -10370,6 +10365,7 @@ mod tests {
             });
         project.master_volume_automation = active_lane(vec![point(0, 1.0), point(960, 0.5)]);
         project.master_param_automation.push(ParamLane {
+            plugin_uid: 0,
             slot: 1,
             param_id: 1,
             name: "Mix".to_owned(),

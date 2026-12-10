@@ -79,6 +79,9 @@ impl DawApp {
     /// whether the project changed. Callers capture `before` after
     /// `snapshot_clap_states_into_project`, as [`Self::edit`] does.
     pub(crate) fn commit_edit(&mut self, before: &Project, sync: Sync) -> bool {
+        // Chain edits only mutate chains: references re-derive their slots
+        // from stable plug-in uids here (and drop when their plug-in left).
+        self.project.normalize_plugin_refs();
         if !crate::projects_differ_ignoring_runtime(before, &self.project) {
             // Engine-only changes (e.g. a send already pushed) still resync.
             self.apply_sync(sync);

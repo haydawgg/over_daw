@@ -164,6 +164,7 @@ fn fixture(name: &str, dir: &Path) -> Project {
                     phase: 0.0,
                 },
                 targets: vec![ModTarget {
+                    plugin_uid: 0,
                     slot: 1,
                     param_id: 0,
                     depth: 0.5,

@@ -321,6 +321,7 @@ impl DawApp {
                         return None;
                     }
                     project.master_param_automation.push(ParamLane {
+                        plugin_uid: 0,
                         slot: *slot,
                         param_id: *param_id,
                         name: name.clone(),
@@ -374,6 +375,7 @@ impl DawApp {
                     return None;
                 }
                 track.param_automation.push(ParamLane {
+                    plugin_uid: 0,
                     slot: *slot,
                     param_id: *param_id,
                     name: name.clone(),
