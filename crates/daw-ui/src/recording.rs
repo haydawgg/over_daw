@@ -1514,7 +1514,7 @@ impl DawApp {
             return Err(());
         };
         if let Some(clip) = self.project.audio_clip_mut(track_id, clip_id) {
-            clip.duration_secs = Some(window_secs);
+            clip.source_window_secs = Some(window_secs);
             if !take_offsets.is_empty() {
                 clip.takes = take_offsets
                     .iter()

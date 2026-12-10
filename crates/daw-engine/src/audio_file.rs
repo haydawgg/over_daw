@@ -1131,7 +1131,10 @@ mod tests {
             clip.set_follow_tempo(true, &daw_core::TempoMap::constant(120.0));
         }
         assert_eq!(
-            project.audio_clip(track, clip_id).unwrap().duration_secs,
+            project
+                .audio_clip(track, clip_id)
+                .unwrap()
+                .source_window_secs,
             Some(1.0)
         );
         let left: Vec<f32> = (0..1_000).map(|i| (i as f32 * 0.01).sin() * 0.5).collect();

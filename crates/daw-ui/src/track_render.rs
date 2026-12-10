@@ -209,7 +209,7 @@ impl DawApp {
                     file_path: reference,
                     start_tick: 0,
                     length_ticks: length,
-                    duration_secs: Some(duration),
+                    source_window_secs: Some(duration),
                     follow_tempo: false,
                     offset_secs: 0.0,
                     gain: 1.0,
@@ -257,7 +257,7 @@ impl DawApp {
                     .add_audio_clip(id, new_name, reference, 0, length)
                     .expect("new track accepts audio");
                 if let Some(clip) = self.project.audio_clip_mut(id, clip) {
-                    clip.duration_secs = Some(duration);
+                    clip.source_window_secs = Some(duration);
                 }
                 self.project.move_track(id, index + 1);
                 let source = self.project.track_mut(track_id).expect("checked track");

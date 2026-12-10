@@ -1254,7 +1254,7 @@ mod tests {
             .audio_clip_mut(harness.track, harness.clip)
             .unwrap();
         ac.offset_secs = 1.0;
-        ac.duration_secs = Some(2.0);
+        ac.source_window_secs = Some(2.0);
 
         // Simulate the slip update the canvas applies for a +dx drag of one
         // full span (span = window = 2 s): offset 1.0 - 2.0 clamps to 0.
@@ -1342,7 +1342,7 @@ mod tests {
             .audio_clip_mut(harness.track, harness.clip)
             .unwrap();
         ac.offset_secs = 1.0;
-        ac.duration_secs = Some(2.0); // window 2 s of a 3 s source: max slip = 1 s
+        ac.source_window_secs = Some(2.0); // window 2 s of a 3 s source: max slip = 1 s
         harness.frame(vec![]);
         let rect = harness.editor.canvas_rect.expect("canvas drawn");
         let center = rect.center();

@@ -769,9 +769,16 @@ pub struct AudioClip {
     pub file_path: String,
     pub start_tick: u64,
     pub length_ticks: u64,
-    /// Exact duration of the source window before timeline rounding or stretching.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub duration_secs: Option<f64>,
+    /// Source seconds covered by one window of the clip: the whole clip
+    /// when unlooped, ONE loop cycle when looped (never the arranged span
+    /// of a looped clip). `None` = derive from the tick span at the
+    /// current tempo. Serialized as `duration_secs` for compatibility.
+    #[serde(
+        rename = "duration_secs",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub source_window_secs: Option<f64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub follow_tempo: bool,
     #[serde(default)]
@@ -851,7 +858,7 @@ impl AudioClip {
         // `duration_secs` is canonical: for a looped clip it is the source
         // window of ONE loop cycle; otherwise the arranged source window.
         // The fallback therefore spans one cycle when looped.
-        self.duration_secs.unwrap_or_else(|| {
+        self.source_window_secs.unwrap_or_else(|| {
             let end = if self.looped {
                 self.start_tick.saturating_add(self.loop_cycle_ticks())
             } else {
@@ -948,7 +955,7 @@ impl AudioClip {
         if enabled == self.follow_tempo {
             return;
         }
-        self.duration_secs = Some(self.source_duration_secs(tempo));
+        self.source_window_secs = Some(self.source_duration_secs(tempo));
         self.follow_tempo = enabled;
         if !enabled {
             self.retime(tempo, tempo, self.start_tick);
@@ -962,10 +969,10 @@ impl AudioClip {
         // is unchanged. (Callers that materialize a looped clip into an
         // unlooped slice clear `looped` first, so their duration still
         // scales to the sliced window.)
-        self.duration_secs = if self.looped {
-            self.duration_secs
+        self.source_window_secs = if self.looped {
+            self.source_window_secs
         } else if self.follow_tempo {
-            self.duration_secs
+            self.source_window_secs
                 .map(|secs| secs * length.max(1) as f64 / self.length_ticks.max(1) as f64)
         } else {
             None
@@ -1036,7 +1043,7 @@ impl AudioClip {
             self.start_tick = start_tick;
             self.loop_length_ticks = Some(new_cycle);
             self.length_ticks = new_length;
-            self.duration_secs = Some(cycle_secs);
+            self.source_window_secs = Some(cycle_secs);
             self.fade_in_ticks = u64::try_from(fade_in).unwrap_or(u64::MAX);
             self.fade_out_ticks = u64::try_from(fade_out).unwrap_or(u64::MAX);
             self.clamp_fades();
@@ -1049,7 +1056,7 @@ impl AudioClip {
             before.tick_to_seconds(self.start_tick.saturating_add(self.fade_in_ticks)) - start;
         let fade_out =
             end - before.tick_to_seconds(self.end_tick().saturating_sub(self.fade_out_ticks));
-        let duration = self.duration_secs.unwrap_or(end - start);
+        let duration = self.source_window_secs.unwrap_or(end - start);
         let new_start = after.tick_to_seconds(start_tick);
         let new_end = after.seconds_to_tick(new_start + duration);
         self.start_tick = start_tick;
@@ -1071,7 +1078,7 @@ impl AudioClip {
             }
             self.dedup_warp_markers();
         }
-        self.duration_secs = Some(duration);
+        self.source_window_secs = Some(duration);
         self.fade_in_ticks = after
             .seconds_to_tick(new_start + fade_in)
             .saturating_sub(start_tick);
@@ -2215,6 +2222,7 @@ impl Project {
     /// output buses, stripped orphan lanes/targets, missing send targets).
     /// A legacy `format_version` of 0 upgrades silently with no note.
     pub fn sanitized_with_report(mut self) -> (Self, Vec<String>) {
+        let loaded_format = self.format_version;
         let mut notes: Vec<String> = Vec::new();
         let mut id_repairs = 0usize;
         let mut orphan_param_lanes = 0usize;
@@ -2646,15 +2654,18 @@ impl Project {
                 });
                 audio_clip.loop_length_ticks =
                     audio_clip.loop_length_ticks.filter(|&cycle| cycle > 0);
-                audio_clip.duration_secs = audio_clip
-                    .duration_secs
+                audio_clip.source_window_secs = audio_clip
+                    .source_window_secs
                     .filter(|s| s.is_finite() && *s > 0.0);
-                // Canonical loop duration is one cycle. Legacy projects
-                // written before that invariant stored the whole arranged
-                // span for looped clips; detect that shape (duration matches
-                // the full span, not one cycle) and divide by repetitions.
-                if audio_clip.looped
-                    && let Some(duration) = audio_clip.duration_secs
+                // Canonical loop window is one cycle. Projects written
+                // before that invariant (format < 2) could store the whole
+                // arranged span for looped clips; detect that shape (window
+                // matches the full span, not one cycle) and divide by
+                // repetitions. A one-time migration: never second-guess
+                // files written under the invariant.
+                if loaded_format < 2
+                    && audio_clip.looped
+                    && let Some(duration) = audio_clip.source_window_secs
                 {
                     let cycle = audio_clip.loop_cycle_ticks();
                     if cycle > 0 && audio_clip.length_ticks > cycle {
@@ -2668,12 +2679,12 @@ impl Project {
                             && (duration - cycle_secs).abs() >= 1e-6
                             && reps > 1.0
                         {
-                            audio_clip.duration_secs = Some(duration / reps);
+                            audio_clip.source_window_secs = Some(duration / reps);
                         }
                     }
                 }
-                if audio_clip.follow_tempo && audio_clip.duration_secs.is_none() {
-                    audio_clip.duration_secs = Some(audio_clip.source_duration_secs(&tempo));
+                if audio_clip.follow_tempo && audio_clip.source_window_secs.is_none() {
+                    audio_clip.source_window_secs = Some(audio_clip.source_duration_secs(&tempo));
                 }
                 audio_clip.offset_secs = sanitize_offset_secs(audio_clip.offset_secs);
                 audio_clip.gain = sanitize_audio_clip_gain(audio_clip.gain);
@@ -2997,8 +3008,11 @@ impl Project {
             repaired += usize::from(finite32(&mut clip.detune_cents, 0.0));
             clip.pitch_semitones = clip.pitch_semitones.clamp(-24, 24);
             clip.detune_cents = clip.detune_cents.clamp(-100.0, 100.0);
-            if clip.duration_secs.is_some_and(|secs| !secs.is_finite()) {
-                clip.duration_secs = None;
+            if clip
+                .source_window_secs
+                .is_some_and(|secs| !secs.is_finite())
+            {
+                clip.source_window_secs = None;
                 repaired += 1;
             }
             for marker in &mut clip.warp_markers {
@@ -4357,7 +4371,7 @@ impl Project {
             file_path: file_path.into(),
             start_tick,
             length_ticks: length_ticks.max(1),
-            duration_secs: None,
+            source_window_secs: None,
             follow_tempo: false,
             offset_secs: 0.0,
             gain: default_audio_clip_gain(),
@@ -4447,10 +4461,10 @@ impl Project {
         if looped && clip.loop_length_ticks.is_none() {
             clip.loop_length_ticks = Some(clip.length_ticks.max(1));
         }
-        if looped && clip.duration_secs.is_none() {
+        if looped && clip.source_window_secs.is_none() {
             // Canonical invariant: a looped clip's `duration_secs` is the
             // source window of one cycle (now the full length).
-            clip.duration_secs = Some(clip.source_duration_secs(&tempo));
+            clip.source_window_secs = Some(clip.source_duration_secs(&tempo));
         }
         true
     }
@@ -5527,7 +5541,7 @@ impl Project {
         piece.offset_secs = clip.source_secs_at_tick(from, tempo);
         let delta = piece.offset_secs - clip.offset_secs;
         if clip.follow_tempo || !clip.warp_markers.is_empty() {
-            piece.duration_secs = Some(
+            piece.source_window_secs = Some(
                 (Self::source_secs_at_interval_end(clip, tempo, from, to) - piece.offset_secs)
                     .max(0.0),
             );
@@ -5866,7 +5880,7 @@ impl Project {
             prepend.set_length_ticks(back);
             prepend.offset_secs = candidate;
             if clip.follow_tempo || !clip.warp_markers.is_empty() {
-                prepend.duration_secs = Some(back_secs);
+                prepend.source_window_secs = Some(back_secs);
             }
             let delta = candidate - clip.offset_secs;
             for take in &mut prepend.takes {
@@ -5905,7 +5919,7 @@ impl Project {
         }
         target.warp_markers = retained;
         if let Some(duration) = warp_duration {
-            target.duration_secs = Some(duration);
+            target.source_window_secs = Some(duration);
         }
         Some(clip_id)
     }
@@ -6792,7 +6806,7 @@ mod tests {
         project.retime_audio_for_tempo(&old);
         let clip = project.audio_clip(track, id).unwrap();
         assert_eq!(clip.end_tick(), beat + beat * 3 / 4);
-        assert_eq!(clip.duration_secs, Some(1.0));
+        assert_eq!(clip.source_window_secs, Some(1.0));
 
         assert!(project.move_audio_clip(track, id, 2 * beat));
         let moved = project.audio_clip(track, id).unwrap();
@@ -7610,7 +7624,7 @@ mod tests {
         {
             let clip = project.audio_clip_mut(track, audio).unwrap();
             clip.follow_tempo = true;
-            clip.duration_secs = Some(2.0);
+            clip.source_window_secs = Some(2.0);
             clip.fade_in_ticks = 3_000;
             clip.fade_out_ticks = 3_000;
         }
@@ -7622,7 +7636,7 @@ mod tests {
         assert_eq!(right.length_ticks, 2_880);
         assert!(left.fade_in_ticks <= left.length_ticks);
         assert!(right.fade_out_ticks <= right.length_ticks);
-        let halves: f64 = [left.duration_secs, right.duration_secs]
+        let halves: f64 = [left.source_window_secs, right.source_window_secs]
             .iter()
             .filter_map(|d| *d)
             .sum();
@@ -8926,7 +8940,7 @@ mod tests {
             let clip = project.audio_clip_mut(track, id).unwrap();
             clip.looped = true;
             clip.loop_length_ticks = Some(960);
-            clip.duration_secs = Some(2.0);
+            clip.source_window_secs = Some(2.0);
             clip.follow_tempo = true;
         }
         // Extending a looped clip adds repetitions; the window is unchanged.
@@ -8935,7 +8949,7 @@ mod tests {
             .unwrap()
             .set_length_ticks(5_760);
         let clip = project.audio_clip(track, id).unwrap();
-        assert_eq!(clip.duration_secs, Some(2.0));
+        assert_eq!(clip.source_window_secs, Some(2.0));
         assert_eq!(clip.length_ticks, 5_760);
         assert_eq!(clip.loop_length_ticks, Some(960));
 
@@ -8944,13 +8958,13 @@ mod tests {
         // the same repetition count), preserving the loop count.
         let clip = project.audio_clip_mut(track, id).unwrap();
         clip.follow_tempo = false;
-        clip.duration_secs = Some(0.5);
+        clip.source_window_secs = Some(0.5);
         clip.length_ticks = 1_920;
         clip.loop_length_ticks = Some(960);
         clip.retime(&TempoMap::constant(120.0), &TempoMap::constant(60.0), 0);
         assert_eq!(clip.length_ticks, 960);
         assert_eq!(clip.loop_length_ticks, Some(480));
-        assert_eq!(clip.duration_secs, Some(0.5));
+        assert_eq!(clip.source_window_secs, Some(0.5));
     }
 
     #[test]
@@ -8964,7 +8978,7 @@ mod tests {
             let clip = project.audio_clip_mut(track, id).unwrap();
             clip.looped = true;
             clip.loop_length_ticks = Some(3_840);
-            clip.duration_secs = Some(2.0);
+            clip.source_window_secs = Some(2.0);
             clip.follow_tempo = false;
         }
         assert!(project.move_audio_clip(track, id, 240));
@@ -8972,7 +8986,7 @@ mod tests {
         assert_eq!(clip.start_tick, 240);
         assert_eq!(clip.length_ticks, 15_360);
         assert_eq!(clip.loop_length_ticks, Some(3_840));
-        assert_eq!(clip.duration_secs, Some(2.0));
+        assert_eq!(clip.source_window_secs, Some(2.0));
 
         // Tempo change 120 -> 60 halves cycle and total length (4 reps kept).
         let clip = project.audio_clip_mut(track, id).unwrap();
@@ -8983,7 +8997,7 @@ mod tests {
         );
         assert_eq!(clip.loop_length_ticks, Some(1_920));
         assert_eq!(clip.length_ticks, 7_680);
-        assert_eq!(clip.duration_secs, Some(2.0));
+        assert_eq!(clip.source_window_secs, Some(2.0));
     }
 
     #[test]
@@ -8995,7 +9009,7 @@ mod tests {
             .unwrap();
         {
             let clip = project.audio_clip_mut(track, id).unwrap();
-            clip.duration_secs = Some(1.0);
+            clip.source_window_secs = Some(1.0);
             clip.warp_markers = vec![WarpMarker {
                 source_secs: 0.75,
                 offset_ticks: 960,
@@ -9091,7 +9105,7 @@ mod tests {
             .unwrap();
         {
             let clip = project.audio_clip_mut(track, id).unwrap();
-            clip.duration_secs = Some(1.0);
+            clip.source_window_secs = Some(1.0);
             clip.warp_markers = vec![WarpMarker {
                 source_secs: 0.5,
                 offset_ticks: 960,
@@ -9648,7 +9662,7 @@ mod tests {
         let clip = project.audio_clip_mut(track, id).unwrap();
         clip.looped = true;
         clip.loop_length_ticks = Some(1_920);
-        clip.duration_secs = Some(1.0);
+        clip.source_window_secs = Some(1.0);
         clip.set_follow_tempo(false, &tempo);
         clip.follow_tempo = true;
         (project, track, id)
@@ -9663,7 +9677,7 @@ mod tests {
         let lead = &clips[0];
         assert!(lead.looped);
         assert!((lead.offset_secs - 0.0).abs() < 1e-9);
-        assert_eq!(lead.duration_secs, Some(1.0));
+        assert_eq!(lead.source_window_secs, Some(1.0));
         let tail = &clips[1];
         assert!(!tail.looped);
         assert_eq!(tail.start_tick, 960);
@@ -9672,12 +9686,12 @@ mod tests {
             "got {}",
             tail.offset_secs
         );
-        assert_eq!(tail.duration_secs, Some(0.5));
+        assert_eq!(tail.source_window_secs, Some(0.5));
         let rest = &clips[2];
         assert!(rest.looped);
         assert_eq!(rest.start_tick, 1_920);
         assert!((rest.offset_secs - 0.0).abs() < 1e-9);
-        assert_eq!(rest.duration_secs, Some(1.0));
+        assert_eq!(rest.source_window_secs, Some(1.0));
     }
 
     #[test]
@@ -9696,7 +9710,7 @@ mod tests {
             "got {}",
             tail.offset_secs
         );
-        assert_eq!(tail.duration_secs, Some(0.25));
+        assert_eq!(tail.source_window_secs, Some(0.25));
     }
 
     #[test]
@@ -9710,7 +9724,7 @@ mod tests {
             let clip = project.audio_clip_mut(track, id).unwrap();
             clip.looped = true;
             clip.loop_length_ticks = Some(1_920);
-            clip.duration_secs = Some(1.0);
+            clip.source_window_secs = Some(1.0);
             clip.follow_tempo = true;
         }
         assert_eq!(project.trim_audio_clip_start(track, id, 960), Some(id));
@@ -9719,11 +9733,11 @@ mod tests {
         assert!(!clips[0].looped);
         assert_eq!(clips[0].start_tick, 960);
         assert!((clips[0].offset_secs - 0.5).abs() < 1e-9);
-        assert_eq!(clips[0].duration_secs, Some(0.5));
+        assert_eq!(clips[0].source_window_secs, Some(0.5));
         assert!(clips[1].looped);
         assert_eq!(clips[1].start_tick, 1_920);
         assert!((clips[1].offset_secs - 0.0).abs() < 1e-9);
-        assert_eq!(clips[1].duration_secs, Some(1.0));
+        assert_eq!(clips[1].source_window_secs, Some(1.0));
         assert_eq!(clips[1].length_ticks, 7_680 - 1_920);
     }
 
@@ -9736,7 +9750,7 @@ mod tests {
             .unwrap();
         {
             let clip = project.audio_clip_mut(track, id).unwrap();
-            clip.duration_secs = Some(2.0);
+            clip.source_window_secs = Some(2.0);
             clip.follow_tempo = false;
             clip.warp_markers = vec![
                 WarpMarker {
@@ -9761,7 +9775,7 @@ mod tests {
             clip.warp_markers[0].offset_ticks, 960,
             "song tick 2880 relative to the new start 1920"
         );
-        assert_eq!(clip.duration_secs, Some(0.75));
+        assert_eq!(clip.source_window_secs, Some(0.75));
     }
     #[test]
     fn non_finite_floats_never_serialize_as_null() {
@@ -9784,7 +9798,7 @@ mod tests {
         let clip = project.audio_clip_mut(track, clip_id).unwrap();
         clip.gain = f32::NAN;
         clip.offset_secs = f64::INFINITY;
-        clip.duration_secs = Some(f64::NAN);
+        clip.source_window_secs = Some(f64::NAN);
 
         let json = project.to_json_pretty().unwrap();
         let reloaded = Project::from_json(&json).unwrap();
@@ -9811,7 +9825,7 @@ mod tests {
         {
             let clip = project.audio_clip_mut(track, id).unwrap();
             clip.follow_tempo = true;
-            clip.duration_secs = Some(2.0);
+            clip.source_window_secs = Some(2.0);
         }
         assert_eq!(project.trim_audio_clip_start(track, id, 1_920), Some(id));
         let clip = project.audio_clip(track, id).unwrap();
@@ -9820,7 +9834,7 @@ mod tests {
             "got {}",
             clip.offset_secs
         );
-        assert_eq!(clip.duration_secs, Some(1.0));
+        assert_eq!(clip.source_window_secs, Some(1.0));
     }
     #[test]
     fn legacy_project_without_format_version_upgrades_silently() {
@@ -9837,6 +9851,36 @@ mod tests {
         assert_eq!(loaded.format_version, CURRENT_FORMAT_VERSION);
         let resaved = loaded.to_json_pretty().unwrap();
         assert!(resaved.contains(&stamp));
+    }
+
+    #[test]
+    fn whole_span_loop_window_migrates_only_from_old_formats() {
+        // 120 BPM: 960 ticks = 0.5 s. A looped clip of 4 cycles.
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let id = project
+            .add_audio_clip(track, "Loop", "l.wav", 0, 3_840)
+            .unwrap();
+        let clip = project.audio_clip_mut(track, id).unwrap();
+        clip.looped = true;
+        clip.loop_length_ticks = Some(960);
+        // Pre-invariant shape: the window holds the whole arranged span.
+        clip.source_window_secs = Some(2.0);
+        let json = project.to_json_pretty().unwrap();
+        let stamp = format!("\"format_version\": {CURRENT_FORMAT_VERSION}");
+        let old = json.replace(&stamp, "\"format_version\": 1");
+        let migrated = Project::from_json(&old).unwrap();
+        assert_eq!(
+            migrated.audio_clip(track, id).unwrap().source_window_secs,
+            Some(0.5),
+            "format 1: divided by repetitions"
+        );
+        // Under format 2 the window is canonical: never second-guessed.
+        let kept = Project::from_json(&json).unwrap();
+        assert_eq!(
+            kept.audio_clip(track, id).unwrap().source_window_secs,
+            Some(2.0)
+        );
     }
 
     #[test]

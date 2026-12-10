@@ -384,7 +384,7 @@ mod tests {
     fn following_clips_play_unstretched_at_their_own_tempo() {
         let tempo = TempoMap::constant(120.0);
         let clip = following_clip(&tempo);
-        assert_eq!(clip.duration_secs, Some(2.0));
+        assert_eq!(clip.source_window_secs, Some(2.0));
         assert!(TempoClipRender::new(&clip, &tempo, &source(2)).is_none());
     }
 
@@ -416,7 +416,7 @@ mod tests {
         let clip = looped_following_clip(&TempoMap::constant(120.0));
         let cycle = clip.loop_cycle_ticks();
         assert_eq!(clip.length_ticks, 2 * cycle);
-        assert_eq!(clip.duration_secs, Some(2.0));
+        assert_eq!(clip.source_window_secs, Some(2.0));
         let tempo = TempoMap::new(
             120.0,
             &[TempoPoint {
