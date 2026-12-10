@@ -35,7 +35,7 @@ otherwise.
 | 5.5 Stem export via taps | `6b96a78`, `fd56617` | Engine taps replace the clone-and-rewrite stem path; audible closure covers nested returns/groups, muted feeders stay muted, and bus-bound taps are master-aligned. |
 | 6.1 Curated host API | `0f6948a` | `daw_plugins::host_api`: named ids, EQ response, sampler peaks, drum codec. |
 | Review pass 1 fixes | `31f5bdb` | Loop-copy window, pad frame bounds, control-grid reset, MIDI-channel release, same-frame undo, take-switch hidden head, insert-ref resync, stale MIDI-out drain, marker bounds, dirty-on-error. |
-| Review pass 2 fixes | `fd56617` | Pre-compensation sidechain taps, diamond-safe cycle checks, send-cycle rejection, nested stem audible closure and bus-tap alignment, muted feeders (nested returns and automated sends), master-mono stem snap, relative `SampleRef` save/load/relink/export with a CLAP resync on relink, safe `ODPR` parsing, lenient pad expansion, stale-decode guards, take offset reset. |
+| Review pass 2 fixes | `fd56617`, `0550a62` | Pre-compensation sidechain taps, diamond-safe cycle checks, send-cycle rejection, nested stem audible closure and bus-tap alignment, muted feeders (nested returns and automated sends), master-mono stem snap, relative `SampleRef` save/load/relink/export with a CLAP resync on relink, safe `ODPR` parsing, lenient pad expansion, stale-decode guards, take offset reset. |
 
 ## Remaining
 
