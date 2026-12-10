@@ -17,6 +17,7 @@ mod drums;
 pub mod dsp;
 mod eq;
 mod framework;
+pub mod host_api;
 mod keys;
 mod limiter;
 pub mod presets;

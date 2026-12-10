@@ -1190,14 +1190,15 @@ impl DawApp {
         for i in 0..=32 {
             let in_db = -60.0 + (i as f32) * (60.0 / 32.0);
             let out_db = if limiter {
-                let drive = by_id(0, 0.0) as f32;
-                let ceiling = by_id(1, -0.3) as f32;
+                let drive = by_id(daw_plugins::host_api::dynamics::LIMITER_DRIVE, 0.0) as f32;
+                let ceiling = by_id(daw_plugins::host_api::dynamics::LIMITER_CEILING, -0.3) as f32;
                 (in_db + drive).min(ceiling) - drive
             } else {
-                let threshold = by_id(0, -18.0) as f32;
-                let ratio = by_id(1, 4.0) as f32;
-                let knee = by_id(4, 6.0) as f32;
-                let makeup = by_id(5, 0.0) as f32;
+                let threshold =
+                    by_id(daw_plugins::host_api::dynamics::COMPRESSOR_THRESHOLD, -18.0) as f32;
+                let ratio = by_id(daw_plugins::host_api::dynamics::COMPRESSOR_RATIO, 4.0) as f32;
+                let knee = by_id(daw_plugins::host_api::dynamics::COMPRESSOR_KNEE, 6.0) as f32;
+                let makeup = by_id(daw_plugins::host_api::dynamics::COMPRESSOR_MAKEUP, 0.0) as f32;
                 in_db - daw_plugins::gain_reduction(in_db, threshold, ratio, knee) + makeup
             };
             let x = rect.left() + ((in_db + 60.0) / 60.0) * rect.width();
@@ -1990,104 +1991,13 @@ pub(crate) fn eq_drag_active_handle(
 }
 
 pub(crate) fn eq_response_db(params: &[ClapParamInfo], freq_hz: f32, sample_rate: f32) -> f64 {
-    use daw_plugins::dsp;
-    let by_id = |id: u32, fallback: f64| {
-        params
-            .iter()
-            .find(|p| p.id == id)
-            .map_or(fallback, |p| p.value) as f32
-    };
-    let mut bands: Vec<(f64, f64, f64, f64, f64)> = Vec::new();
-    if by_id(0, 0.0) >= 0.5 {
-        bands.push(dsp::highpass_coeffs(
-            by_id(1, 80.0),
-            core::f32::consts::FRAC_1_SQRT_2,
-            sample_rate,
-        ));
-    }
-    bands.push(dsp::low_shelf_coeffs(
-        by_id(2, 100.0),
-        by_id(3, 0.0),
-        core::f32::consts::FRAC_1_SQRT_2,
-        sample_rate,
-    ));
-    bands.push(dsp::peaking_coeffs(
-        by_id(4, 400.0),
-        by_id(5, 0.0),
-        by_id(6, 1.0),
-        sample_rate,
-    ));
-    bands.push(dsp::peaking_coeffs(
-        by_id(7, 2500.0),
-        by_id(8, 0.0),
-        by_id(9, 1.0),
-        sample_rate,
-    ));
-    bands.push(dsp::high_shelf_coeffs(
-        by_id(10, 8000.0),
-        by_id(11, 0.0),
-        core::f32::consts::FRAC_1_SQRT_2,
-        sample_rate,
-    ));
-    if by_id(12, 0.0) >= 0.5 {
-        bands.push(dsp::lowpass_coeffs(
-            by_id(13, 16_000.0),
-            core::f32::consts::FRAC_1_SQRT_2,
-            sample_rate,
-        ));
-    }
-    let w = 2.0 * core::f64::consts::PI * f64::from(freq_hz.max(1.0)) / f64::from(sample_rate);
-    let (s1, c1) = (w.sin(), w.cos());
-    let (s2, c2) = ((2.0 * w).sin(), (2.0 * w).cos());
-    let mut total_db = f64::from(by_id(14, 0.0));
-    for (b0, b1, b2, a1, a2) in bands {
-        let num_re = b0 + b1 * c1 + b2 * c2;
-        let num_im = -(b1 * s1 + b2 * s2);
-        let den_re = 1.0 + a1 * c1 + a2 * c2;
-        let den_im = -(a1 * s1 + a2 * s2);
-        let mag = (num_re * num_re + num_im * num_im).sqrt()
-            / (den_re * den_re + den_im * den_im).sqrt().max(1e-12);
-        total_db += 20.0 * mag.log10();
-    }
-    total_db
+    let values: Vec<(u32, f64)> = params.iter().map(|param| (param.id, param.value)).collect();
+    daw_plugins::host_api::eq::response_db(&values, freq_hz, sample_rate)
 }
 
-/// Min/max peaks per bucket from a sampler state blob (finds the `ODS1`
-/// payload): `sr u32, frames u32, interleaved f32 (L,R)`.
+/// Min/max peaks per bucket from a sampler state blob.
 fn decode_sampler_peaks(blob: &[u8], buckets: usize) -> Vec<(f32, f32)> {
-    let Some(pos) = blob.windows(4).position(|w| w == b"ODS1") else {
-        return Vec::new();
-    };
-    let data = &blob[pos + 4..];
-    if data.len() < 8 {
-        return Vec::new();
-    }
-    let frames = u32::from_le_bytes([data[4], data[5], data[6], data[7]]) as usize;
-    let pcm = &data[8..];
-    let usable = frames.min(pcm.len() / 8);
-    if usable == 0 {
-        return Vec::new();
-    }
-    let read = |frame: usize| -> (f32, f32) {
-        let off = frame * 8;
-        (
-            f32::from_le_bytes([pcm[off], pcm[off + 1], pcm[off + 2], pcm[off + 3]]),
-            f32::from_le_bytes([pcm[off + 4], pcm[off + 5], pcm[off + 6], pcm[off + 7]]),
-        )
-    };
-    let mut out = Vec::with_capacity(buckets);
-    for i in 0..buckets {
-        let from = usable * i / buckets;
-        let to = (usable * (i + 1) / buckets).max(from + 1).min(usable);
-        let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
-        for frame in from..to {
-            let (l, _) = read(frame);
-            lo = lo.min(l);
-            hi = hi.max(l);
-        }
-        out.push((lo.clamp(-1.0, 1.0), hi.clamp(-1.0, 1.0)));
-    }
-    out
+    daw_plugins::host_api::sampler::peaks(blob, buckets)
 }
 
 #[cfg(test)]
