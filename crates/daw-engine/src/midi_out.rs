@@ -104,39 +104,64 @@ fn connect_on_worker(
     Ok(u8::try_from(slot).unwrap_or(0))
 }
 
+/// Applies one worker command; returns `false` on shutdown.
+fn handle_cmd(
+    cmd: MidiOutCmd,
+    consumer: &mut Consumer<MidiOutPacket>,
+    connections: &mut [Option<MidiOutputConnection>; MAX_MIDI_OUT_PORTS],
+    names: &mut [Option<String>; MAX_MIDI_OUT_PORTS],
+) -> bool {
+    match cmd {
+        MidiOutCmd::Connect { name, reply } => {
+            let _ = reply.send(connect_on_worker(connections, names, &name));
+        }
+        MidiOutCmd::Disconnect(name) => {
+            if let Some(index) = names
+                .iter()
+                .position(|n| n.as_deref() == Some(name.as_str()))
+            {
+                connections[index] = None;
+                names[index] = None;
+            }
+        }
+        MidiOutCmd::ReplaceConsumer(new_consumer) => {
+            *consumer = new_consumer;
+        }
+        MidiOutCmd::Shutdown => return false,
+    }
+    true
+}
+
 /// Worker loop: owns the consumer and connections, drains packets at a
-/// sub-millisecond cadence independent of UI frame rate.
+/// sub-millisecond cadence independent of UI frame rate while any port is
+/// open, and blocks (no wakeups) while none is.
 fn run_worker(mut consumer: Consumer<MidiOutPacket>, cmd_rx: Receiver<MidiOutCmd>) {
     let mut connections: [Option<MidiOutputConnection>; MAX_MIDI_OUT_PORTS] =
         std::array::from_fn(|_| None);
     let mut names: [Option<String>; MAX_MIDI_OUT_PORTS] = std::array::from_fn(|_| None);
     loop {
+        if connections.iter().all(Option::is_none) {
+            // Nothing to send to: discard queued packets (so a later
+            // connection never receives stale notes) and sleep until a
+            // command arrives instead of polling 2000 times a second.
+            while consumer.pop().is_ok() {}
+            let Ok(cmd) = cmd_rx.recv() else {
+                break;
+            };
+            if !handle_cmd(cmd, &mut consumer, &mut connections, &mut names) {
+                break;
+            }
+            continue;
+        }
         // Handle every pending command before draining packets.
-        let mut shutdown = false;
+        let mut running = true;
         while let Ok(cmd) = cmd_rx.try_recv() {
-            match cmd {
-                MidiOutCmd::Connect { name, reply } => {
-                    let _ = reply.send(connect_on_worker(&mut connections, &mut names, &name));
-                }
-                MidiOutCmd::Disconnect(name) => {
-                    if let Some(index) = names
-                        .iter()
-                        .position(|n| n.as_deref() == Some(name.as_str()))
-                    {
-                        connections[index] = None;
-                        names[index] = None;
-                    }
-                }
-                MidiOutCmd::ReplaceConsumer(new_consumer) => {
-                    consumer = new_consumer;
-                }
-                MidiOutCmd::Shutdown => {
-                    shutdown = true;
-                    break;
-                }
+            if !handle_cmd(cmd, &mut consumer, &mut connections, &mut names) {
+                running = false;
+                break;
             }
         }
-        if shutdown {
+        if !running {
             break;
         }
         let mut drained = false;

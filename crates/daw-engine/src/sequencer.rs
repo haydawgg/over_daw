@@ -307,11 +307,13 @@ impl Sequencer {
     }
 
     /// Swaps a sequence whose active notes can be looked up at seek points and during edits.
+    /// Exchanges contents with `new_sequence` in place, which then holds the
+    /// previous sequence (no allocation or deallocation here).
     pub fn swap_prepared_sequence(
         &mut self,
-        new_sequence: PreparedSequence,
+        new_sequence: &mut PreparedSequence,
         sink: &mut impl NoteSink,
-    ) -> PreparedSequence {
+    ) {
         let playhead_sample = self.playhead_sample;
         let position = |tick| self.tick_to_sample(tick);
         let next_idx = new_sequence
@@ -336,11 +338,9 @@ impl Sequencer {
         self.next_event_idx = next_idx;
         self.next_control_idx = next_control_idx;
         self.notes_indexed = true;
-        PreparedSequence {
-            sequence: std::mem::replace(&mut self.sequence, new_sequence.sequence),
-            notes: std::mem::replace(&mut self.notes, new_sequence.notes),
-            controls: std::mem::replace(&mut self.controls, new_sequence.controls),
-        }
+        std::mem::swap(&mut self.sequence, &mut new_sequence.sequence);
+        std::mem::swap(&mut self.notes, &mut new_sequence.notes);
+        std::mem::swap(&mut self.controls, &mut new_sequence.controls);
     }
 
     /// Returns whether transport playback is active.
@@ -1010,8 +1010,10 @@ mod tests {
         let _ = sequencer.swap_tempo_map(map);
         assert_eq!(sequencer.playhead_sample(), 16_801);
         assert_eq!(sequencer.playhead_tick(), 960);
-        let _ = sequencer
-            .swap_prepared_sequence(PreparedSequence::new(single_note(960, 1_200)), &mut sink);
+        sequencer.swap_prepared_sequence(
+            &mut PreparedSequence::new(single_note(960, 1_200)),
+            &mut sink,
+        );
         sequencer.process_block(&mut sink, &mut left, &mut right, 2_401);
         assert_eq!(
             sink.notes,

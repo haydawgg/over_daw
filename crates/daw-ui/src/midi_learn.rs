@@ -48,7 +48,9 @@ impl DawApp {
                 mask_by_channel[channel][usize::from(cc) / 64] |= 1_u64 << (cc % 64);
             }
         }
-        self.send_command(daw_core::Command::SetConsumedMidiCcs { mask_by_channel });
+        self.send_command(daw_core::Command::SetConsumedMidiCcs {
+            mask_by_channel: Box::new(mask_by_channel),
+        });
     }
 
     /// Arms `target`; the next incoming CC or note creates a mapping.
@@ -282,7 +284,7 @@ impl DawApp {
                         track_id: *track_id,
                         kind,
                         output_bus,
-                        sends,
+                        sends: Box::new(sends),
                     });
                 }
                 self.note_auto_write(
@@ -310,7 +312,7 @@ impl DawApp {
                     let modulators = track.fixed_modulators();
                     self.send_command(daw_core::Command::SetTrackModulators {
                         track_id: *track_id,
-                        modulators,
+                        modulators: Box::new(modulators),
                     });
                     return true;
                 }

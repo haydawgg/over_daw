@@ -744,7 +744,6 @@ impl DawApp {
         };
         let EngineChannels {
             cmd_tx,
-            midi_tx,
             midi_in_txs,
             midi_out_rx,
             armed_track_id,
@@ -822,7 +821,6 @@ impl DawApp {
                 );
             }
         }
-        let _ = midi_tx;
         self.audio_host = Some(host);
         self.channels = Some(ActiveEngine {
             cmd_tx: EngineCommands::new(cmd_tx),
@@ -868,8 +866,17 @@ impl DawApp {
             Command::RemoveTrack { track_id } => self.engine_track_ids.retain(|&id| id != track_id),
             _ => {}
         }
+        let mut overflowed = false;
         if let Some(ch) = &mut self.channels {
             ch.cmd_tx.send(cmd);
+            overflowed = ch.cmd_tx.take_overflowed();
+        }
+        if overflowed {
+            self.set_status(
+                "The audio engine stopped responding; pending changes were dropped.                  Restart the audio device to resync.",
+                true,
+                self.last_ui_time,
+            );
         }
     }
 
@@ -879,7 +886,7 @@ impl DawApp {
 
     fn sync_sequence_to_engine(&mut self) {
         let seq = daw_core::PreparedSequence::new(self.project.compile_sequence());
-        self.send_command(Command::SwapPreparedSequence(seq));
+        self.send_command(Command::SwapPreparedSequence(Box::new(seq)));
     }
 
     /// Copies a track (clips, notes, plug-ins) below itself and selects the copy.
@@ -1032,7 +1039,7 @@ impl DawApp {
                     track_id: t.id,
                     kind,
                     output_bus,
-                    sends,
+                    sends: Box::new(sends),
                 }
             })
             .collect();
@@ -1059,7 +1066,7 @@ impl DawApp {
             .iter()
             .map(|t| Command::SetTrackModulators {
                 track_id: t.id,
-                modulators: t.fixed_modulators(),
+                modulators: Box::new(t.fixed_modulators()),
             })
             .collect();
         for cmd in mod_cmds {
@@ -1633,8 +1640,13 @@ impl eframe::App for DawApp {
             || midi_recent
         {
             ctx.request_repaint_after(Duration::from_millis(16));
-        } else {
+        } else if self.clap.instances.values().any(|p| p.editor_open()) {
+            // Floating plug-in editors may request main-thread callbacks.
             ctx.request_repaint_after(Duration::from_millis(100));
+        } else {
+            // Truly idle: input events wake egui immediately anyway; this
+            // only bounds how stale polled state (jobs, devices) can get.
+            ctx.request_repaint_after(Duration::from_millis(250));
         }
     }
 
@@ -3320,7 +3332,7 @@ fn commit_frame_undo(
     dirty_changed
 }
 
-fn projects_differ_ignoring_runtime(a: &Project, b: &Project) -> bool {
+pub(crate) fn projects_differ_ignoring_runtime(a: &Project, b: &Project) -> bool {
     // Destructured so a new persistent field fails to compile until it is listed here.
     let Project {
         name,

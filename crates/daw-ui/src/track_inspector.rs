@@ -986,7 +986,7 @@ impl DawApp {
                                 track_id: tid,
                                 kind,
                                 output_bus,
-                                sends,
+                                sends: Box::new(sends),
                             });
                         }
                         });

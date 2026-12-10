@@ -20,8 +20,8 @@ pub use command::{
     AudioClipSchedule, CHASE_CHECKPOINT_EVENTS, Command, ControlChaseIndex, ControlEvent,
     DecodedAudio, Garbage, LiveMidiEvent, MidiOutPacket, NoteEvent, NoteEventKind, ParamAutomation,
     PreparedAudioClips, PreparedSequence, ScheduledAudioClip, SendAutomation, SequenceData,
-    SequenceNoteIndex, SharedTelemetry, TaggedMidiEvent, TelemetrySnapshot, TrackAutomation,
-    TrackPeakSnapshot, monotonic_ns,
+    SequenceNoteIndex, SharedTelemetry, TaggedMidiEvent, TelemetryBlockExtras, TelemetrySnapshot,
+    TrackAutomation, TrackModulatorSet, TrackPeakSnapshot, TrackSendTable, monotonic_ns,
 };
 pub use history::{UndoHistory, describe_change};
 pub(crate) mod base64;

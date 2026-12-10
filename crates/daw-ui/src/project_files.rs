@@ -155,6 +155,10 @@ pub(crate) struct Recovery {
     /// Background serialize-and-write of the latest snapshot, so a large project never
     /// stalls the UI thread. At most one runs at a time.
     writer: Option<std::thread::JoinHandle<std::io::Result<()>>>,
+    /// The project as last written, so an unchanged (but still dirty)
+    /// project is not re-serialized every 10 seconds. Cheap: tracks are
+    /// shared copy-on-write with the live project.
+    last_written: Option<Project>,
 }
 
 /// Deletes lock files left by sessions whose snapshot is gone (clean exits, discarded or
@@ -261,6 +265,7 @@ impl Recovery {
             previous_saved_at,
             next_save: 0.0,
             writer: None,
+            last_written: None,
         })
     }
 }
@@ -632,6 +637,17 @@ impl DawApp {
         recovery.next_save = ui_time + 10.0;
         let path = recovery.path.clone();
         self.snapshot_clap_states_into_project();
+        let Some(recovery) = self.files.recovery.as_mut() else {
+            return;
+        };
+        if recovery
+            .last_written
+            .as_ref()
+            .is_some_and(|last| !crate::projects_differ_ignoring_runtime(last, &self.project))
+        {
+            return;
+        }
+        recovery.last_written = Some(self.project.clone());
         let mut backup_project = self.project.clone();
         backup_project.sanitize_floats_for_save();
         let backup = RecoverySnapshot {
@@ -675,6 +691,10 @@ impl DawApp {
             .join()
             .unwrap_or_else(|_| Err(std::io::Error::other("recovery writer panicked")));
         if let Err(err) = result {
+            // Retry this state on the next tick instead of assuming it landed.
+            if let Some(recovery) = self.files.recovery.as_mut() {
+                recovery.last_written = None;
+            }
             self.set_status(format!("Recovery snapshot failed: {err}"), true, ui_time);
         }
     }
@@ -686,6 +706,7 @@ impl DawApp {
                 let _ = handle.join();
             }
             let _ = std::fs::remove_file(&recovery.path);
+            recovery.last_written = None;
         }
     }
 

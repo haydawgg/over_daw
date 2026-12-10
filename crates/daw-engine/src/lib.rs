@@ -47,8 +47,8 @@ pub use host::{
     list_input_devices, list_output_devices, query_output_capabilities,
 };
 pub use midi_in::{
-    MidiInputError, MidiInputHost, MultiMidiInputHost, TimedMidiEvent, list_midi_input_ports,
-    parse_midi_bytes, parse_midi_bytes_with_channel,
+    MidiInputError, MultiMidiInputHost, TimedMidiEvent, list_midi_input_ports, parse_midi_bytes,
+    parse_midi_bytes_with_channel,
 };
 pub use midi_out::{MidiOutputError, MidiOutputHost, list_midi_output_ports};
 pub use sequencer::{AudioRenderContext, NoteSink, Sequencer};

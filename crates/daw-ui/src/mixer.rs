@@ -1170,7 +1170,7 @@ impl MixerView {
                                                             track_id: track.id,
                                                             kind,
                                                             output_bus,
-                                                            sends,
+                                                            sends: Box::new(sends),
                                                         });
                                                     }
                                                 }
