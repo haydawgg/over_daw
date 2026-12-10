@@ -3,9 +3,13 @@
 Branch: `arch-remediation`. Baseline: `main` @ `e1d3a36`.
 Full gate after every batch: `cargo fmt --all -- --check`,
 `cargo clippy --workspace --all-targets -- -D warnings`,
-`cargo test --workspace` (566 tests: 145 core, 209 engine + 2 golden,
-37 plugins, 173 UI). Goldens are unchanged except where a commit says
-otherwise.
+`cargo test --workspace` (586 passed + 2 ignored: 146 core,
+213 engine + 2 golden, 41 plugins, 184 UI). Goldens are unchanged except
+where a commit says otherwise; the Batch 0–4 series below changed no
+golden file and needed no re-bless
+(`git diff 949a5f0..HEAD -- crates/daw-engine/tests/golden/` is empty).
+Review diff for the whole series:
+`git diff -U5 949a5f0..HEAD -- ':!audit/*'`.
 
 ## Landed
 
@@ -37,6 +41,11 @@ otherwise.
 | Review pass 1 fixes | `31f5bdb` | Loop-copy window, pad frame bounds, control-grid reset, MIDI-channel release, same-frame undo, take-switch hidden head, insert-ref resync, stale MIDI-out drain, marker bounds, dirty-on-error. |
 | Review pass 2 fixes | `fd56617`, `0550a62` | Pre-compensation sidechain taps, diamond-safe cycle checks, send-cycle rejection, nested stem audible closure and bus-tap alignment, muted feeders (nested returns and automated sends), master-mono stem snap, relative `SampleRef` save/load/relink/export with a CLAP resync on relink, safe `ODPR` parsing, lenient pad expansion, stale-decode guards, take offset reset. |
 | Review pass 3 fixes | `c32fad6` | Multi-frame automation undo sessions, master-insert sidechain taps and routing, muted-stem dependency/mount pruning, capped per-frame delay-line growth, 128-note CLAP held table, GUI-close dirty snapshot, Drum Rack relink frame refresh, `Sync::PLUGINS` on both chain-edit surfaces, Device Chain frame rebase, send-automation cycle filtering, bounded stem tap dedupe, clone-safe chase scratch, shared export decode cache, release-room for sustain/all-notes-off, stereo sampler peaks, incremental sanitize edges. |
+| Batch 0 (pass-3 audit fixes) | `6303a22` | Master sidechain taps accumulate per channel across chunk sub-slices (`master_sc_*`, guarded offset, `is_master_sidechain_source`); drum relink caches before CLAP resync and clamps pads to `MAX_PAD_FRAMES`; refused (>128) notes emit no MIDI-dialect note-off; lone Return strip draws no orphan separator; Note FX chips wrap; Shortcuts window fixed-width with capped/wrapping grid columns and split zoom rows. |
+| Batch 1 (visual telemetry) | `c4beec9` | `SharedTelemetry`: `selected_track_id`, triggered-pitch bitmask (read-and-clear in snapshots), 128-sample seqlock scope. Engine records pitches (sequenced/live/FX) and publishes the selected track's post-fader mono scope; UI syncs selection and decays `pitch_flash` (0.14 s). |
+| Batch 2 (tactile polish) | `135756a` | Transport beat-pulse dot (first 22% of a beat, green/red/gray), decaying master + per-track peak-hold ticks, actionable Undo toast in the transport status well (delete track/clip, clear clip, new project), bipolar center-out Trim (pans were already bipolar), live-value highlight on mixer 2-row controls, full-height loop wash with dashed boundaries, odd-lane zebra, drag/resize badge pill with bar/beat length. Header level bars already existed and were kept. |
+| Batch 3 (live feedback + synth card) | `b236e1d` | `pitch_flash` lights the piano-roll keys, bottom keyboard, and drum pads; auto-center on mean pitch; glissando already existed in the gutter and was kept; scale dots on the existing scale bars; flat spellings for minor scales in the note editor; DrumKit Draw horizontal paint/erase as one gesture plus Shift+click velocity cycle 61→104→125 with preview; `host_api::filter::response_db` / `envelope::adsr_curve_points`; Built-in Synth device card (waveform/ADSR, live ADSR + filter graphs, telemetry scope, 6 preset pills = 1 undo step) and a scope on the Sampler card. |
+| Batch 4 (CLAP presets + choke) | `b1b7a8d` | `host_api::BuiltinPreset` + `builtin_presets_for` over the factory presets (new "Studio Kit" drums preset; existing 808/Crisp/Lo-Fi and compressor/EQ presets reused, no duplicated data); device-card preset pills apply via `preset_state` + `commit_edit(Sync::CLAP)` = 1 undo step and refresh the param cache. Closed hat now chokes a ringing open hat with an ~8 ms exponential fade instead of a hard cut (allocation-free); golden corpus stayed green with no re-bless and no golden file changed. |
 
 ## Remaining
 
