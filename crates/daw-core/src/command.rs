@@ -131,14 +131,125 @@ impl ParamAutomation {
 pub struct PreparedSequence {
     pub sequence: Box<SequenceData>,
     pub notes: SequenceNoteIndex,
+    pub controls: ControlChaseIndex,
 }
 
 impl PreparedSequence {
     pub fn new(sequence: SequenceData) -> Self {
         let notes = SequenceNoteIndex::new(&sequence);
+        let controls = ControlChaseIndex::new(&sequence.control_events);
         Self {
             sequence: Box::new(sequence),
             notes,
+            controls,
+        }
+    }
+}
+
+/// Control events between chase checkpoints.
+pub const CHASE_CHECKPOINT_EVENTS: usize = 4_096;
+
+/// Checkpointed "latest controller value per (track, controller)" index,
+/// built off the audio thread, so chasing controllers at a seek, play start
+/// or loop wrap costs at most [`CHASE_CHECKPOINT_EVENTS`] steps instead of
+/// a scan back through every earlier control event in the song.
+#[derive(Debug, Clone, Default)]
+pub struct ControlChaseIndex {
+    /// Dense key (distinct `(track, controller)`) of each control event.
+    event_keys: Vec<u32>,
+    key_count: usize,
+    /// `checkpoints[c * key_count + k]` = 1 + index of the latest event with
+    /// key `k` among `events[..c * CHASE_CHECKPOINT_EVENTS]` (0 = none).
+    checkpoints: Vec<u32>,
+    /// Audio-thread scratch, preallocated to `key_count` (never grows).
+    latest: Vec<u32>,
+    fired: Vec<u32>,
+}
+
+impl ControlChaseIndex {
+    /// Builds the index for tick-sorted `events` (allocates; UI thread).
+    #[must_use]
+    pub fn new(events: &[ControlEvent]) -> Self {
+        let key_of = |ev: &ControlEvent| {
+            let kind = match ev.kind {
+                MidiControlKind::ControlChange(cc) => u16::from(cc),
+                MidiControlKind::PitchBend => 128,
+            };
+            (ev.track_id, kind)
+        };
+        let mut keys: HashMap<(u64, u16), u32> = HashMap::new();
+        let event_keys: Vec<u32> = events
+            .iter()
+            .map(|ev| {
+                let next = keys.len() as u32;
+                *keys.entry(key_of(ev)).or_insert(next)
+            })
+            .collect();
+        let key_count = keys.len();
+        let checkpoint_count = events.len() / CHASE_CHECKPOINT_EVENTS + 1;
+        let mut checkpoints = vec![0_u32; checkpoint_count * key_count];
+        let mut running = vec![0_u32; key_count];
+        for c in 1..checkpoint_count {
+            let from = (c - 1) * CHASE_CHECKPOINT_EVENTS;
+            for (i, &key) in event_keys
+                .iter()
+                .enumerate()
+                .skip(from)
+                .take(CHASE_CHECKPOINT_EVENTS)
+            {
+                running[key as usize] = i as u32 + 1;
+            }
+            checkpoints[c * key_count..(c + 1) * key_count].copy_from_slice(&running);
+        }
+        Self {
+            event_keys,
+            key_count,
+            checkpoints,
+            latest: vec![0; key_count],
+            fired: Vec::with_capacity(key_count),
+        }
+    }
+
+    /// Whether the index was built for `events` (same length).
+    #[must_use]
+    pub fn covers(&self, events: &[ControlEvent]) -> bool {
+        self.event_keys.len() == events.len()
+    }
+
+    /// Visits, in event order, the latest event per `(track, controller)`
+    /// strictly before `events[before]`, optionally only for `track`.
+    /// Real-time safe: no allocation, at most one checkpoint span scanned.
+    pub fn visit_latest_before(
+        &mut self,
+        events: &[ControlEvent],
+        before: usize,
+        track: Option<u64>,
+        mut visit: impl FnMut(ControlEvent),
+    ) {
+        let before = before.min(self.event_keys.len()).min(events.len());
+        if self.key_count == 0 {
+            return;
+        }
+        let checkpoint = before / CHASE_CHECKPOINT_EVENTS;
+        let base = checkpoint * self.key_count;
+        self.latest
+            .copy_from_slice(&self.checkpoints[base..base + self.key_count]);
+        let from = checkpoint * CHASE_CHECKPOINT_EVENTS;
+        for i in from..before {
+            self.latest[self.event_keys[i] as usize] = i as u32 + 1;
+        }
+        self.fired.clear();
+        for &slot in &self.latest {
+            if slot != 0 {
+                let index = slot - 1;
+                if track.is_none_or(|t| events[index as usize].track_id == t) {
+                    self.fired.push(index);
+                }
+            }
+        }
+        self.fired.sort_unstable();
+        for &index in &self.fired {
+            visit(events[index as usize]);
         }
     }
 }
@@ -857,6 +968,78 @@ pub enum Garbage {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn chase_index_matches_a_brute_force_scan() {
+        let mut state = 12_345_u32;
+        let mut rand = move || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state
+        };
+        let mut events: Vec<ControlEvent> = (0..20_000_u64)
+            .map(|i| {
+                let r = rand();
+                ControlEvent {
+                    tick: i * 3,
+                    track_id: u64::from(r % 5) + 1,
+                    kind: if r % 7 == 0 {
+                        MidiControlKind::PitchBend
+                    } else {
+                        MidiControlKind::ControlChange((r % 4) as u8 + 1)
+                    },
+                    value: (r % 128) as i16,
+                }
+            })
+            .collect();
+        events.sort_by_key(|e| e.tick);
+        let mut index = ControlChaseIndex::new(&events);
+        for before in [0, 1, 4_095, 4_096, 4_097, 8_192, 12_345, 19_999, 20_000] {
+            for track in [None, Some(3)] {
+                let mut expected: Vec<usize> = Vec::new();
+                let mut seen = std::collections::HashSet::new();
+                for (i, ev) in events[..before].iter().enumerate().rev() {
+                    if track.is_some_and(|t| ev.track_id != t) {
+                        continue;
+                    }
+                    if seen.insert((ev.track_id, format!("{:?}", ev.kind))) {
+                        expected.push(i);
+                    }
+                }
+                expected.reverse();
+                let mut got = Vec::new();
+                index.visit_latest_before(&events, before, track, |ev| got.push(ev));
+                let want: Vec<ControlEvent> = expected.iter().map(|&i| events[i]).collect();
+                assert_eq!(got, want, "before={before} track={track:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn chase_index_cost_is_bounded_by_one_checkpoint_span() {
+        let events: Vec<ControlEvent> = (0..250_000_u64)
+            .map(|i| ControlEvent {
+                tick: i,
+                track_id: i % 8 + 1,
+                kind: MidiControlKind::ControlChange((i % 16) as u8),
+                value: (i % 128) as i16,
+            })
+            .collect();
+        let mut index = ControlChaseIndex::new(&events);
+        let start = std::time::Instant::now();
+        let mut fired = 0;
+        for _ in 0..100 {
+            index.visit_latest_before(&events, 249_999, None, |_| fired += 1);
+        }
+        let per_chase = start.elapsed() / 100;
+        assert_eq!(fired, 100 * 8 * 2, "8 tracks x 2 controllers each");
+        // Debug build budget; release is far below the 50 µs target.
+        assert!(
+            per_chase < std::time::Duration::from_millis(2),
+            "{per_chase:?}"
+        );
+    }
+
     use super::*;
 
     #[test]

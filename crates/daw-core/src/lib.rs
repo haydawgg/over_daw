@@ -17,10 +17,11 @@ pub mod time;
 pub mod voice;
 
 pub use command::{
-    AudioClipSchedule, Command, ControlEvent, DecodedAudio, Garbage, LiveMidiEvent, MidiOutPacket,
-    NoteEvent, NoteEventKind, ParamAutomation, PreparedAudioClips, PreparedSequence,
-    ScheduledAudioClip, SendAutomation, SequenceData, SequenceNoteIndex, SharedTelemetry,
-    TaggedMidiEvent, TelemetrySnapshot, TrackAutomation, TrackPeakSnapshot, monotonic_ns,
+    AudioClipSchedule, CHASE_CHECKPOINT_EVENTS, Command, ControlChaseIndex, ControlEvent,
+    DecodedAudio, Garbage, LiveMidiEvent, MidiOutPacket, NoteEvent, NoteEventKind, ParamAutomation,
+    PreparedAudioClips, PreparedSequence, ScheduledAudioClip, SendAutomation, SequenceData,
+    SequenceNoteIndex, SharedTelemetry, TaggedMidiEvent, TelemetrySnapshot, TrackAutomation,
+    TrackPeakSnapshot, monotonic_ns,
 };
 pub use history::{UndoHistory, describe_change};
 pub(crate) mod base64;
