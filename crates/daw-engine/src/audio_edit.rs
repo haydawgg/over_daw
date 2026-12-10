@@ -7,7 +7,7 @@ use audio_stretch::{AudioInput, AudioOutput, AudioStretch};
 use daw_core::DecodedAudio;
 
 use crate::audio_file::compute_waveform_peaks;
-use crate::graph::{hermite_at, sinc_at};
+use crate::graph::{hermite_at, sinc_at_stereo};
 
 // Match the decoder's 512 MiB stereo PCM limit.
 pub(crate) const MAX_CLIP_FRAMES: usize = 64 * 1024 * 1024;
@@ -162,10 +162,7 @@ pub fn process_audio_window_repitch(
         let index = position.floor() as usize;
         let frac = (position - index as f64) as f32;
         let (left, right) = if step > 1.0 {
-            (
-                sinc_at(&source.left, position, step),
-                sinc_at(&source.right, position, step),
-            )
+            sinc_at_stereo(&source.left, &source.right, position, step)
         } else {
             (
                 hermite_at(&source.left, index, frac),
