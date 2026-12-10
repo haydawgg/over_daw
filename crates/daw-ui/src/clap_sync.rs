@@ -54,7 +54,7 @@ impl DawApp {
                 self.clap.param_cache = None;
                 self.device_chain.param_cache.clear();
             }
-            state_dirty |= loaded.take_state_dirty();
+            state_dirty |= loaded.poll_dirty();
         }
         for (&(track_id, role), rec) in &self.clap.mounted {
             if ch.clap_cmd_tx.slots() == 0 {
@@ -270,7 +270,21 @@ impl DawApp {
         true
     }
 
+    /// Folds the live state of every plug-in whose state may have changed
+    /// (see `LoadedClapPlugin::save_state_if_dirty`) into the project. Cheap
+    /// when nothing changed: no `save_state` call, no blob copy.
     pub(crate) fn snapshot_clap_states_into_project(&mut self) {
+        self.snapshot_clap_states(false);
+    }
+
+    /// Like [`Self::snapshot_clap_states_into_project`] but saves every
+    /// mounted plug-in, for durable writes (save, recovery, export, render)
+    /// that must not trust plug-ins to report `mark_dirty`.
+    pub(crate) fn snapshot_all_clap_states_into_project(&mut self) {
+        self.snapshot_clap_states(true);
+    }
+
+    fn snapshot_clap_states(&mut self, force: bool) {
         // Read every slot first and write back only the blobs that changed, so tracks
         // still shared with undo snapshots are not copied for nothing.
         let mut changes = Vec::new();
@@ -295,7 +309,7 @@ impl DawApp {
                     && rec.config.plugin_id == cfg.plugin_id
                     && rec.config.state_blob == cfg.state_blob
                     && let Some(loaded) = self.clap.instances.get_mut(&rec.instance_id)
-                    && let Ok(blob) = loaded.save_state()
+                    && let Some(Ok(blob)) = save_if_needed(loaded, force)
                     && cfg.state_blob.as_ref() != blob.as_slice()
                 {
                     rec.config.state_blob = blob.into();
@@ -322,7 +336,7 @@ impl DawApp {
                 && rec.config.plugin_id == cfg.plugin_id
                 && rec.config.state_blob == cfg.state_blob
                 && let Some(loaded) = self.clap.instances.get_mut(&rec.instance_id)
-                && let Ok(blob) = loaded.save_state()
+                && let Some(Ok(blob)) = save_if_needed(loaded, force)
                 && cfg.state_blob.as_ref() != blob.as_slice()
             {
                 rec.config.state_blob = blob.into();
@@ -513,5 +527,17 @@ impl DawApp {
         } else {
             self.clap.error = None;
         }
+    }
+}
+
+/// Saves a plug-in's state when forced or when it may have changed.
+fn save_if_needed(
+    loaded: &mut daw_engine::clap_host::LoadedClapPlugin,
+    force: bool,
+) -> Option<Result<Vec<u8>, daw_engine::clap_host::ClapHostError>> {
+    if force {
+        Some(loaded.save_state_clearing_dirty())
+    } else {
+        loaded.save_state_if_dirty()
     }
 }
