@@ -389,41 +389,40 @@ impl DawApp {
                 if self.audio_host.is_none() {
                     ui.weak("MIDI input needs an active audio output — choose one under Audio output above.");
                 }
-                let mut picked_midi = self.midi.selected_port.clone();
-                ui.horizontal(|ui| {
-                    crate::theme::caption_fixed(ui, "Port");
-                    crate::theme::Dropdown::new(
-                        "Input port",
-                        picked_midi.as_deref().unwrap_or("None"),
-                    )
-                    .width(260.0)
-                    .show(ui, |ui| {
-                        if ui.selectable_value(&mut picked_midi, None, "None").clicked() {
-                            ui.close();
-                        }
-                        for port in &self.midi.available_ports {
-                            if ui
-                                .selectable_value(&mut picked_midi, Some(port.clone()), port)
-                                .clicked()
+                crate::theme::caption_fixed(ui, "MIDI inputs");
+                let input_ports = self.midi.available_ports.clone();
+                if input_ports.is_empty() {
+                    ui.weak("No MIDI input ports found.");
+                }
+                for port in input_ports {
+                    let mut enabled = self.midi.enabled_ports.iter().any(|name| name == &port);
+                    if ui.checkbox(&mut enabled, &port).changed() {
+                        self.panic_all_notes();
+                        self.midi.set_port_enabled(&port, enabled);
+                    }
+                }
+                crate::theme::caption_fixed(ui, "MIDI outputs");
+                let output_ports = self.available_midi_output_ports.clone();
+                if output_ports.is_empty() {
+                    ui.weak("No MIDI output ports found.");
+                }
+                for port in output_ports {
+                    let mut enabled = self.enabled_midi_output_ports.iter().any(|name| name == &port);
+                    if ui.checkbox(&mut enabled, &port).changed() {
+                        if enabled {
+                            self.enabled_midi_output_ports.push(port.clone());
+                            if let Some(output) = &mut self.midi_output
+                                && let Err(err) = output.connect_port(&port)
                             {
-                                ui.close();
-                            }
-                        }
-                    });
-                });
-                if picked_midi != self.midi.selected_port {
-                    self.panic_all_notes();
-                    self.midi.selected_port = picked_midi;
-                    self.midi.error = None;
-                    if let Some(host) = &mut self.midi.host {
-                        if let Some(port) = &self.midi.selected_port {
-                            if let Err(err) = host.connect(port) {
-                                self.midi.error = Some(err.to_string());
-                                self.midi.selected_port = None;
+                                self.set_status(err.to_string(), true, ui_time);
                             }
                         } else {
-                            host.disconnect();
+                            self.enabled_midi_output_ports.retain(|name| name != &port);
+                            if let Some(output) = &mut self.midi_output {
+                                output.disconnect_port(&port);
+                            }
                         }
+                        self.save_settings();
                     }
                 }
                 if let Some(err) = &self.midi.error {
@@ -431,6 +430,115 @@ impl DawApp {
                 }
                 if self.midi.last_activity_time.is_some_and(|t| ui_time - t < 0.5) {
                     ui.label("MIDI activity");
+                }
+                if self.midi_learn_mode {
+                    ui.separator();
+                    crate::theme::caption_fixed(ui, "MIDI Learn");
+                    match &self.midi_learn_target {
+                        Some(target) => {
+                            ui.label(format!(
+                                "Waiting for hardware input → {}",
+                                crate::midi_learn::midi_target_label(target)
+                            ));
+                        }
+                        None => {
+                            ui.weak("Pick a target below, then move a hardware knob or play a note.");
+                        }
+                    }
+                    let mut targets = vec![daw_core::MidiLearnTarget::MasterVolume];
+                    if let Some(track_id) = self.selected_track_id {
+                        targets.extend([
+                            daw_core::MidiLearnTarget::TrackVolume { track_id },
+                            daw_core::MidiLearnTarget::TrackPan { track_id },
+                            daw_core::MidiLearnTarget::TrackMute { track_id },
+                            daw_core::MidiLearnTarget::TrackSolo { track_id },
+                        ]);
+                        if let Some(track) = self.project.track(track_id) {
+                            for send in &track.sends {
+                                targets.push(daw_core::MidiLearnTarget::TrackSend {
+                                    track_id,
+                                    return_id: send.return_id,
+                                });
+                            }
+                            for (index, modulator) in track.modulators.iter().enumerate() {
+                                if matches!(
+                                    modulator.source,
+                                    daw_core::ModSource::Macro { .. }
+                                ) {
+                                    targets.push(daw_core::MidiLearnTarget::TrackMacro {
+                                        track_id,
+                                        mod_index: u8::try_from(index).unwrap_or(0),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        for target in targets {
+                            if ui
+                                .add(crate::theme::Button::new(format!(
+                                    "Learn {}",
+                                    crate::midi_learn::midi_target_label(&target)
+                                ))
+                                .small())
+                                .clicked()
+                            {
+                                self.arm_midi_learn(target, ui_time);
+                            }
+                        }
+                    });
+                }
+                let mappings = self.project.midi_mappings.clone();
+                if !mappings.is_empty() {
+                    ui.collapsing(
+                        format!("MIDI Mappings ({})", mappings.len()),
+                        |ui| {
+                            let mut delete: Option<usize> = None;
+                            for (index, mapping) in mappings.iter().enumerate() {
+                                ui.horizontal_wrapped(|ui| {
+                                    let source = match mapping.source.kind {
+                                        daw_core::MidiLearnSourceKind::Cc(cc) => {
+                                            format!("Ch {} CC {cc}", mapping.source.channel + 1)
+                                        }
+                                        daw_core::MidiLearnSourceKind::Note(note) => {
+                                            format!("Ch {} Note {note}", mapping.source.channel + 1)
+                                        }
+                                    };
+                                    ui.monospace(source);
+                                    ui.label("→");
+                                    ui.label(crate::midi_learn::midi_target_label(
+                                        &mapping.target,
+                                    ));
+                                    let mut invert = mapping.invert;
+                                    if ui.checkbox(&mut invert, "Invert").changed() {
+                                        let before = self.project.clone();
+                                        if let Some(stored) =
+                                            self.project.midi_mappings.get_mut(index)
+                                        {
+                                            stored.invert = invert;
+                                        }
+                                        self.history.record_snapshot(&before);
+                                        self.update_dirty_state();
+                                    }
+                                    if ui
+                                        .add(crate::theme::Button::new("Delete").small())
+                                        .clicked()
+                                    {
+                                        delete = Some(index);
+                                    }
+                                });
+                            }
+                            if let Some(index) = delete {
+                                let before = self.project.clone();
+                                if index < self.project.midi_mappings.len() {
+                                    self.project.midi_mappings.remove(index);
+                                    self.history.record_snapshot(&before);
+                                    self.update_dirty_state();
+                                    self.sync_consumed_midi_ccs();
+                                }
+                            }
+                        },
+                    );
                 }
 
                 ui.separator();

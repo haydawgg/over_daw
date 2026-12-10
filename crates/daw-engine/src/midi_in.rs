@@ -7,7 +7,7 @@ use core::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use daw_core::{LiveMidiEvent, monotonic_ns};
+use daw_core::{LiveMidiEvent, MAX_MIDI_IN_PORTS, TaggedMidiEvent, monotonic_ns};
 use midir::{ConnectErrorKind, Ignore, InitError, MidiInput, MidiInputConnection};
 use rtrb::{Consumer, Producer, RingBuffer};
 
@@ -48,6 +48,12 @@ impl From<InitError> for MidiInputError {
 /// maps Note On with velocity 0 to [`LiveMidiEvent::NoteOff`].
 #[must_use]
 pub fn parse_midi_bytes(data: &[u8]) -> Option<LiveMidiEvent> {
+    parse_midi_bytes_with_channel(data).map(|(_, event)| event)
+}
+
+/// Like [`parse_midi_bytes`], also returning the channel (`0..=15`).
+#[must_use]
+pub fn parse_midi_bytes_with_channel(data: &[u8]) -> Option<(u8, LiveMidiEvent)> {
     if data.is_empty() {
         return None;
     }
@@ -55,37 +61,37 @@ pub fn parse_midi_bytes(data: &[u8]) -> Option<LiveMidiEvent> {
     let status = data[0];
     // System Reset (0xFF)
     if status == 0xFF {
-        return Some(LiveMidiEvent::AllNotesOff);
+        return Some((0, LiveMidiEvent::AllNotesOff));
     }
     // System Common / Real-Time messages (< 0x80 or >= 0xF0) carry no note events.
     if !(0x80..0xF0).contains(&status) || data.len() < 3 {
         return None;
     }
 
+    let channel = status & 0x0F;
     let kind = status & 0xF0;
     let d1 = data[1] & 0x7F;
     let d2 = data[2] & 0x7F;
 
-    match kind {
+    let event = match kind {
         0x90 => {
             if d2 == 0 {
-                Some(LiveMidiEvent::NoteOff { pitch: d1 })
+                LiveMidiEvent::NoteOff { pitch: d1 }
             } else {
-                Some(LiveMidiEvent::NoteOn {
+                LiveMidiEvent::NoteOn {
                     pitch: d1,
                     velocity: d2,
-                })
+                }
             }
         }
-        0x80 => Some(LiveMidiEvent::NoteOff { pitch: d1 }),
+        0x80 => LiveMidiEvent::NoteOff { pitch: d1 },
         // CC 120 (All Sound Off) and CC 123 (All Notes Off)
-        0xB0 if d1 == 120 || d1 == 123 => Some(LiveMidiEvent::AllNotesOff),
-        0xB0 => Some(LiveMidiEvent::ControlChange { cc: d1, value: d2 }),
-        0xE0 => Some(LiveMidiEvent::PitchBend(
-            (i16::from(d2) << 7 | i16::from(d1)) - 8192,
-        )),
-        _ => None,
-    }
+        0xB0 if d1 == 120 || d1 == 123 => LiveMidiEvent::AllNotesOff,
+        0xB0 => LiveMidiEvent::ControlChange { cc: d1, value: d2 },
+        0xE0 => LiveMidiEvent::PitchBend((i16::from(d2) << 7 | i16::from(d1)) - 8192),
+        _ => return None,
+    };
+    Some((channel, event))
 }
 
 /// Lists all currently available OS MIDI input port names.
@@ -312,9 +318,292 @@ impl Drop for MidiInputHost {
     }
 }
 
+type RecordProducer = Producer<(TaggedMidiEvent, u64)>;
+type RecordHandoff = Arc<Mutex<Option<RecordProducer>>>;
+
+struct PortCallbackState {
+    port_index: u8,
+    tx: Option<Producer<TaggedMidiEvent>>,
+    handoff: Arc<Mutex<Option<Producer<TaggedMidiEvent>>>>,
+    record_tx: Option<RecordProducer>,
+    record_handoff: RecordHandoff,
+    activity_count: Arc<AtomicU64>,
+    dropped_count: Arc<AtomicU64>,
+}
+
+/// Multi-port MIDI input host: up to [`MAX_MIDI_IN_PORTS`] simultaneous
+/// connections, each with its own SPSC ring buffer and recording tap.
+pub struct MultiMidiInputHost {
+    connections: [Option<MidiInputConnection<PortCallbackState>>; MAX_MIDI_IN_PORTS],
+    producers: [Option<Producer<TaggedMidiEvent>>; MAX_MIDI_IN_PORTS],
+    record_producers: [Option<Producer<(TaggedMidiEvent, u64)>>; MAX_MIDI_IN_PORTS],
+    record_consumers: Vec<Consumer<(TaggedMidiEvent, u64)>>,
+    names: [Option<String>; MAX_MIDI_IN_PORTS],
+    activity_count: Arc<AtomicU64>,
+    dropped_count: Arc<AtomicU64>,
+}
+
+impl MultiMidiInputHost {
+    #[must_use]
+    pub fn new(txs: [Producer<TaggedMidiEvent>; MAX_MIDI_IN_PORTS]) -> Self {
+        let producers = txs.map(Some);
+        let mut record_producers = Vec::with_capacity(MAX_MIDI_IN_PORTS);
+        let mut record_consumers = Vec::with_capacity(MAX_MIDI_IN_PORTS);
+        for _ in 0..MAX_MIDI_IN_PORTS {
+            let (producer, consumer) = RingBuffer::new(1024);
+            record_producers.push(Some(producer));
+            record_consumers.push(consumer);
+        }
+        Self {
+            connections: std::array::from_fn(|_| None),
+            producers,
+            record_producers: record_producers
+                .try_into()
+                .unwrap_or_else(|_| std::array::from_fn(|_| None)),
+            record_consumers,
+            names: std::array::from_fn(|_| None),
+            activity_count: Arc::new(AtomicU64::new(0)),
+            dropped_count: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Replaces every engine producer (after an audio-device restart) and
+    /// reopens the ports that were connected before.
+    pub fn replace_producers(
+        &mut self,
+        txs: [Producer<TaggedMidiEvent>; MAX_MIDI_IN_PORTS],
+    ) -> Result<(), MidiInputError> {
+        let names: Vec<String> = self
+            .connected_ports()
+            .into_iter()
+            .map(|(_, name)| name)
+            .collect();
+        for index in 0..MAX_MIDI_IN_PORTS {
+            self.disconnect_slot(index);
+        }
+        self.producers = txs.map(Some);
+        for name in names {
+            self.connect_port(&name)?;
+        }
+        Ok(())
+    }
+
+    /// Drains recorded (event, arrival timestamp) pairs from all ports.
+    pub fn drain_recorded_events(&mut self, out: &mut Vec<(TaggedMidiEvent, u64)>) {
+        for consumer in &mut self.record_consumers {
+            while let Ok(event) = consumer.pop() {
+                out.push(event);
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn activity_count(&self) -> u64 {
+        self.activity_count.load(Ordering::Relaxed)
+    }
+
+    #[must_use]
+    pub fn dropped_count(&self) -> u64 {
+        self.dropped_count.load(Ordering::Relaxed)
+    }
+
+    #[must_use]
+    pub fn connected_ports(&self) -> Vec<(u8, String)> {
+        self.names
+            .iter()
+            .enumerate()
+            .filter_map(|(index, name)| {
+                name.as_ref()
+                    .map(|name| (u8::try_from(index).unwrap_or(0), name.clone()))
+            })
+            .collect()
+    }
+
+    #[must_use]
+    pub fn connected_port_name(&self) -> Option<&str> {
+        self.names.iter().flatten().next().map(String::as_str)
+    }
+
+    /// Connects one more port to the first free slot.
+    pub fn connect_port(&mut self, port_name: &str) -> Result<u8, MidiInputError> {
+        if let Some((index, _)) = self
+            .connected_ports()
+            .into_iter()
+            .find(|(_, name)| name == port_name)
+        {
+            return Ok(index);
+        }
+        let slot = self
+            .producers
+            .iter()
+            .position(Option::is_some)
+            .ok_or(MidiInputError::MissingProducer)?;
+        let producer = self.producers[slot]
+            .take()
+            .ok_or(MidiInputError::MissingProducer)?;
+        let mut midi_in = match MidiInput::new(CLIENT_NAME) {
+            Ok(midi_in) => midi_in,
+            Err(err) => {
+                self.producers[slot] = Some(producer);
+                return Err(MidiInputError::from(err));
+            }
+        };
+        midi_in.ignore(Ignore::All);
+        let target_port = midi_in
+            .ports()
+            .into_iter()
+            .find(|port| midi_in.port_name(port).ok().as_deref() == Some(port_name));
+        let Some(port) = target_port else {
+            self.producers[slot] = Some(producer);
+            return Err(MidiInputError::PortNotFound(port_name.to_owned()));
+        };
+        let handoff = Arc::new(Mutex::new(Some(producer)));
+        let record_slot = self.record_producers[slot].take();
+        let record_handoff = Arc::new(Mutex::new(record_slot));
+        let port_index = u8::try_from(slot).unwrap_or(0);
+        let state = PortCallbackState {
+            port_index,
+            tx: None,
+            handoff: Arc::clone(&handoff),
+            record_tx: None,
+            record_handoff: Arc::clone(&record_handoff),
+            activity_count: Arc::clone(&self.activity_count),
+            dropped_count: Arc::clone(&self.dropped_count),
+        };
+        match midi_in.connect(
+            &port,
+            PORT_CONN_NAME,
+            |_timestamp_us, bytes, state: &mut PortCallbackState| {
+                if state.tx.is_none()
+                    && let Ok(mut guard) = state.handoff.try_lock()
+                {
+                    state.tx = guard.take();
+                }
+                if state.record_tx.is_none()
+                    && let Ok(mut guard) = state.record_handoff.try_lock()
+                {
+                    state.record_tx = guard.take();
+                }
+                let Some((channel, event)) = parse_midi_bytes_with_channel(bytes) else {
+                    return;
+                };
+                let tagged = TaggedMidiEvent {
+                    port_index: state.port_index,
+                    channel,
+                    event,
+                };
+                let mut dropped = false;
+                if let Some(record) = state.record_tx.as_mut() {
+                    dropped |= record.push((tagged, monotonic_ns())).is_err();
+                }
+                if let Some(tx) = state.tx.as_mut() {
+                    if tx.push(tagged).is_ok() {
+                        state.activity_count.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        dropped = true;
+                    }
+                }
+                if dropped {
+                    state.dropped_count.fetch_add(1, Ordering::Relaxed);
+                }
+            },
+            state,
+        ) {
+            Ok(connection) => {
+                self.connections[slot] = Some(connection);
+                self.names[slot] = Some(port_name.to_owned());
+                Ok(port_index)
+            }
+            Err(err) => {
+                self.producers[slot] = handoff.lock().ok().and_then(|mut guard| guard.take());
+                self.record_producers[slot] = record_handoff
+                    .lock()
+                    .ok()
+                    .and_then(|mut guard| guard.take());
+                let message = match err.kind() {
+                    ConnectErrorKind::InvalidPort => "invalid or disconnected port".to_owned(),
+                    ConnectErrorKind::Other(reason) => reason.to_owned(),
+                };
+                Err(MidiInputError::Connect(message))
+            }
+        }
+    }
+
+    /// Legacy single-port API: disconnects every port, then opens `port_name`.
+    pub fn connect(&mut self, port_name: &str) -> Result<(), MidiInputError> {
+        for index in 0..MAX_MIDI_IN_PORTS {
+            self.disconnect_slot(index);
+        }
+        self.connect_port(port_name).map(|_| ())
+    }
+
+    pub fn disconnect_port(&mut self, port_name: &str) {
+        if let Some(index) = self
+            .names
+            .iter()
+            .position(|name| name.as_deref() == Some(port_name))
+        {
+            self.disconnect_slot(index);
+        }
+    }
+
+    fn disconnect_slot(&mut self, slot: usize) {
+        if let Some(connection) = self.connections.get_mut(slot).and_then(Option::take) {
+            let (_midi_in, state) = connection.close();
+            self.producers[slot] = state
+                .tx
+                .or_else(|| state.handoff.lock().ok().and_then(|mut guard| guard.take()));
+            self.record_producers[slot] = state.record_tx.or_else(|| {
+                state
+                    .record_handoff
+                    .lock()
+                    .ok()
+                    .and_then(|mut guard| guard.take())
+            });
+            self.names[slot] = None;
+        }
+    }
+}
+
+impl Drop for MultiMidiInputHost {
+    fn drop(&mut self) {
+        for index in 0..MAX_MIDI_IN_PORTS {
+            self.disconnect_slot(index);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_midi_bytes_preserves_every_channel() {
+        for channel in 0..16_u8 {
+            assert_eq!(
+                parse_midi_bytes_with_channel(&[0x90 | channel, 60, 100]),
+                Some((
+                    channel,
+                    LiveMidiEvent::NoteOn {
+                        pitch: 60,
+                        velocity: 100
+                    }
+                ))
+            );
+            assert_eq!(
+                parse_midi_bytes_with_channel(&[0x80 | channel, 64, 0]),
+                Some((channel, LiveMidiEvent::NoteOff { pitch: 64 }))
+            );
+            assert_eq!(
+                parse_midi_bytes_with_channel(&[0xB0 | channel, 74, 42]),
+                Some((channel, LiveMidiEvent::ControlChange { cc: 74, value: 42 }))
+            );
+            assert_eq!(
+                parse_midi_bytes_with_channel(&[0xE0 | channel, 0, 64]),
+                Some((channel, LiveMidiEvent::PitchBend(0)))
+            );
+        }
+    }
 
     #[test]
     fn parse_midi_bytes_decodes_notes_cc_and_ignores_unsupported_messages() {

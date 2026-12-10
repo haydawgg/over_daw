@@ -1,14 +1,18 @@
-//! The MIDI keyboard input: the open port and its activity counters.
+//! Live MIDI input ports: every enabled hardware port feeds its own
+//! lock-free queue into the audio engine.
 
-use daw_core::LiveMidiEvent;
-use daw_engine::MidiInputHost;
+use daw_core::{MAX_MIDI_IN_PORTS, TaggedMidiEvent};
+use daw_engine::MultiMidiInputHost;
 use rtrb::Producer;
 
 #[derive(Default)]
 pub(crate) struct MidiInput {
-    pub(crate) host: Option<MidiInputHost>,
+    pub(crate) host: Option<MultiMidiInputHost>,
     pub(crate) available_ports: Vec<String>,
+    /// First connected port (kept for the compact status display).
     pub(crate) selected_port: Option<String>,
+    /// Ports the user enabled; reconnected after every engine restart.
+    pub(crate) enabled_ports: Vec<String>,
     pub(crate) error: Option<String>,
     last_activity_count: u64,
     last_dropped_count: u64,
@@ -24,25 +28,51 @@ impl MidiInput {
         }
     }
 
-    /// Points MIDI input at a newly started engine's queue, opening the chosen port the
-    /// first time.
-    pub(crate) fn attach(&mut self, midi_tx: Producer<LiveMidiEvent>) {
+    /// Points MIDI input at a newly started engine's queues, opening every
+    /// enabled port the first time.
+    pub(crate) fn attach(&mut self, midi_in_txs: [Producer<TaggedMidiEvent>; MAX_MIDI_IN_PORTS]) {
         if let Some(host) = &mut self.host {
             self.error = host
-                .replace_producer(midi_tx)
+                .replace_producers(midi_in_txs)
                 .err()
                 .map(|err| err.to_string());
         } else {
-            let mut host = MidiInputHost::new(midi_tx);
-            if let Some(port_name) = &self.selected_port {
-                self.error = host.connect(port_name).err().map(|err| err.to_string());
+            let mut host = MultiMidiInputHost::new(midi_in_txs);
+            for port in &self.enabled_ports {
+                if let Err(err) = host.connect_port(port) {
+                    self.error = Some(err.to_string());
+                }
             }
             self.host = Some(host);
         }
         self.selected_port = self
             .host
             .as_ref()
-            .and_then(MidiInputHost::connected_port_name)
+            .and_then(MultiMidiInputHost::connected_port_name)
+            .map(str::to_owned);
+    }
+
+    /// Opens or closes one input port.
+    pub(crate) fn set_port_enabled(&mut self, port: &str, enabled: bool) {
+        if enabled {
+            if !self.enabled_ports.iter().any(|name| name == port) {
+                self.enabled_ports.push(port.to_owned());
+            }
+            if let Some(host) = &mut self.host
+                && let Err(err) = host.connect_port(port)
+            {
+                self.error = Some(err.to_string());
+            }
+        } else {
+            self.enabled_ports.retain(|name| name != port);
+            if let Some(host) = &mut self.host {
+                host.disconnect_port(port);
+            }
+        }
+        self.selected_port = self
+            .host
+            .as_ref()
+            .and_then(MultiMidiInputHost::connected_port_name)
             .map(str::to_owned);
     }
 

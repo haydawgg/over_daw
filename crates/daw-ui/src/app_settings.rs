@@ -44,6 +44,12 @@ pub(crate) struct AppSettings {
     /// MIDI recording merges into an existing overlapping clip instead of replacing it.
     #[serde(default)]
     pub midi_overdub: bool,
+    /// Enabled live MIDI input ports (reopened at launch).
+    #[serde(default)]
+    pub midi_input_ports: Vec<String>,
+    /// Enabled hardware MIDI output ports.
+    #[serde(default)]
+    pub midi_output_ports: Vec<String>,
     /// Audio input device for recording (`None` = system default).
     pub input_device: Option<String>,
     /// Which of the input device's channels feed the stereo take.
@@ -81,6 +87,8 @@ impl Default for AppSettings {
             mixer_tab: false,
             record_audio: false,
             midi_overdub: false,
+            midi_input_ports: Vec::new(),
+            midi_output_ports: Vec::new(),
             input_device: None,
             input_channels: daw_engine::InputChannelMap::default(),
             output_sample_rate: None,
@@ -188,6 +196,8 @@ mod tests {
             keyboard_open: true,
             record_audio: true,
             midi_overdub: true,
+            midi_input_ports: vec!["Keys".to_owned()],
+            midi_output_ports: vec!["Synth".to_owned()],
             input_device: Some("Mic".to_owned()),
             input_channels: daw_engine::InputChannelMap::Mono(2),
             output_sample_rate: Some(48_000),
