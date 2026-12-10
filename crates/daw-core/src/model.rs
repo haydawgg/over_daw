@@ -6600,7 +6600,10 @@ impl Project {
                     let note_id = if iter == 0 {
                         note.id
                     } else {
-                        ((iter) << 44) ^ (note.id & 0x0FFF_FFFF_FFFF) | (1_u64 << 63)
+                        crate::voice::derive_note_id(
+                            note.id,
+                            crate::voice::NoteSalt::LoopIteration(iter),
+                        )
                     };
                     events.push(NoteEvent {
                         tick: start,
@@ -7296,7 +7299,7 @@ mod tests {
                 .map(|e| (e.tick, e.note_id))
                 .collect()
         };
-        let iter1 = ((1_u64) << 44) ^ (n1 & 0x0FFF_FFFF_FFFF) | (1_u64 << 63);
+        let iter1 = crate::derive_note_id(n1, crate::NoteSalt::LoopIteration(1));
         assert_eq!(ons(90), vec![(0, n1), (960, iter1)]);
         assert_eq!(
             ons(91).iter().map(|(tick, _)| *tick).collect::<Vec<_>>(),

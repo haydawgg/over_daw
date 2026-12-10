@@ -1360,8 +1360,25 @@ pub struct ClapAudioNode {
     out_bufs: Vec<Vec<Vec<f32>>>,
     input_events: EventBuffer,
     steady_time: u64,
-    held_seq_notes: [Option<(u64, u8)>; 64],
+    /// Sequenced notes currently sounding, with the CLAP note ID allocated
+    /// for each. Sequencer/Note-FX note IDs are 64-bit; CLAP note IDs are
+    /// 31-bit, so the node allocates its own per-voice IDs instead of
+    /// truncating (which made loop repeats and chord voices collide).
+    held_seq_notes: [Option<HeldNote>; 64],
+    next_clap_note_id: u32,
 }
+
+/// One sequenced voice held by a [`ClapAudioNode`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HeldNote {
+    note_id: u64,
+    pitch: u8,
+    clap_id: u32,
+}
+
+/// Highest CLAP note ID the node allocates; `0x4000_0000 + pitch` is
+/// reserved for ID-less (live keyboard) notes.
+const CLAP_NOTE_ID_MASK: u32 = 0x3FFF_FFFF;
 
 impl fmt::Debug for ClapAudioNode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1454,6 +1471,7 @@ impl ClapAudioNode {
             input_events: EventBuffer::with_capacity(CLAP_EVENT_CAPACITY),
             steady_time: 0,
             held_seq_notes: [None; 64],
+            next_clap_note_id: 0,
         })
     }
 
@@ -1588,25 +1606,31 @@ impl ClapAudioNode {
         }
         let pitch = pitch.min(127);
         let vel_byte = velocity.min(127);
+        let clap_id = match note_id {
+            Some(nid) => {
+                let clap_id = self.next_clap_note_id;
+                self.next_clap_note_id = (clap_id + 1) & CLAP_NOTE_ID_MASK;
+                if let Some(slot) = self.held_seq_notes.iter_mut().find(|s| s.is_none()) {
+                    *slot = Some(HeldNote {
+                        note_id: nid,
+                        pitch,
+                        clap_id,
+                    });
+                }
+                clap_id
+            }
+            None => 0x4000_0000 + u32::from(pitch),
+        };
         if self.supports_clap_notes {
-            let note_match = match note_id {
-                Some(id) => Match::Specific((id & 0x3FFF_FFFF) as u32),
-                None => Match::Specific(0x4000_0000 + u32::from(pitch)),
-            };
             let ev = NoteOnEvent::new(
                 sample_offset,
-                Pckn::new(0_u16, 0_u16, u16::from(pitch), note_match),
+                Pckn::new(0_u16, 0_u16, u16::from(pitch), Match::Specific(clap_id)),
                 f64::from(vel_byte) / 127.0,
             );
             self.input_events.push(&ev);
         } else if self.supports_midi_notes {
             let ev = MidiEvent::new(sample_offset, 0, [0x90, pitch, vel_byte]);
             self.input_events.push(&ev);
-        }
-        if let Some(nid) = note_id
-            && let Some(slot) = self.held_seq_notes.iter_mut().find(|s| s.is_none())
-        {
-            *slot = Some((nid, pitch));
         }
     }
 
@@ -1619,29 +1643,38 @@ impl ClapAudioNode {
             self.queue_all_notes_off();
             return;
         }
-        if let Some(nid) = note_id {
-            for slot in &mut self.held_seq_notes {
-                if *slot == Some((nid, pitch.min(127))) {
-                    *slot = None;
-                    break;
-                }
+        let pitch = pitch.min(127);
+        let clap_match = match note_id {
+            Some(nid) => {
+                let held = self
+                    .held_seq_notes
+                    .iter_mut()
+                    .find(|slot| slot.is_some_and(|h| h.note_id == nid && h.pitch == pitch));
+                // A note that never started (dropped at note-on) yields
+                // `None`: nothing to stop on a CLAP-dialect plug-in, and
+                // stopping the whole key would cut other same-pitch voices.
+                held.and_then(Option::take).map(|h| h.clap_id)
             }
-        }
+            None => Some(0x4000_0000 + u32::from(pitch)),
+        };
+        self.push_note_off(sample_offset, pitch, clap_match);
+    }
+
+    /// Pushes a note-off in the plug-in's dialect. `clap_id` is the CLAP
+    /// note ID to stop (`None` skips the CLAP-dialect event).
+    fn push_note_off(&mut self, sample_offset: u32, pitch: u8, clap_id: Option<u32>) {
         if (self.input_events.len() as usize) >= CLAP_EVENT_CAPACITY {
             return;
         }
-        let pitch = pitch.min(127);
         if self.supports_clap_notes {
-            let note_match = match note_id {
-                Some(id) => Match::Specific((id & 0x3FFF_FFFF) as u32),
-                None => Match::Specific(0x4000_0000 + u32::from(pitch)),
-            };
-            let ev = NoteOffEvent::new(
-                sample_offset,
-                Pckn::new(0_u16, 0_u16, u16::from(pitch), note_match),
-                0.0,
-            );
-            self.input_events.push(&ev);
+            if let Some(id) = clap_id {
+                let ev = NoteOffEvent::new(
+                    sample_offset,
+                    Pckn::new(0_u16, 0_u16, u16::from(pitch), Match::Specific(id)),
+                    0.0,
+                );
+                self.input_events.push(&ev);
+            }
         } else if self.supports_midi_notes {
             let ev = MidiEvent::new(sample_offset, 0, [0x80, pitch, 0]);
             self.input_events.push(&ev);
@@ -1680,8 +1713,8 @@ impl ClapAudioNode {
     /// Releases all currently held sequencer notes without disturbing live keyboard notes.
     pub fn release_sequencer_notes(&mut self) {
         for i in 0..self.held_seq_notes.len() {
-            if let Some((nid, pitch)) = self.held_seq_notes[i].take() {
-                self.queue_note_off(0, pitch, Some(nid));
+            if let Some(held) = self.held_seq_notes[i].take() {
+                self.push_note_off(0, held.pitch, Some(held.clap_id));
             }
         }
         // Never leave a sequencer pedal or bend latched across a stop/wrap.
@@ -1696,11 +1729,11 @@ impl ClapAudioNode {
         keep: &mut impl FnMut(u64, u64, u8) -> bool,
     ) {
         for i in 0..self.held_seq_notes.len() {
-            if let Some((nid, pitch)) = self.held_seq_notes[i]
-                && !keep(track_id, nid, pitch)
+            if let Some(held) = self.held_seq_notes[i]
+                && !keep(track_id, held.note_id, held.pitch)
             {
                 self.held_seq_notes[i] = None;
-                self.queue_note_off(0, pitch, Some(nid));
+                self.push_note_off(0, held.pitch, Some(held.clap_id));
             }
         }
     }
@@ -3735,5 +3768,67 @@ pub(crate) mod tests {
 
         let (inst, _) = rack.take_track(1);
         rack_plugin.deactivate_node(inst.unwrap());
+    }
+
+    #[test]
+    fn loop_repeats_and_chord_voices_get_distinct_clap_note_ids() {
+        let (mut drums, mut node) = LoadedClapPlugin::load_from_path(
+            Path::new(BUILTIN_BUNDLE_PATH),
+            "org.overdaw.drums",
+            "",
+            ClapPluginRole::Instrument,
+            48_000,
+            256,
+            None,
+        )
+        .unwrap();
+        assert!(node.supports_clap_notes);
+        let base = 7_u64;
+        // IDs that the old `id & 0x3FFF_FFFF` truncation collapsed onto `base`.
+        let ids = [
+            base,
+            base | (1 << 44) | (1 << 63),
+            base ^ (1 << 60),
+            daw_core::derive_note_id(base, daw_core::NoteSalt::LoopIteration(1)),
+            daw_core::derive_note_id(base, daw_core::NoteSalt::ChordInterval(1)),
+        ];
+        for id in ids {
+            node.queue_note_on(0, 36, 100, Some(id));
+        }
+        let clap_ids = |node: &ClapAudioNode, want_on: bool| -> Vec<i32> {
+            node.input_events
+                .iter()
+                .filter_map(|e| {
+                    if want_on {
+                        e.as_event::<NoteOnEvent>().map(|n| n.as_raw().note_id)
+                    } else {
+                        e.as_event::<NoteOffEvent>().map(|n| n.as_raw().note_id)
+                    }
+                })
+                .collect()
+        };
+        let on = clap_ids(&node, true);
+        assert_eq!(on.len(), ids.len());
+        let unique: HashSet<i32> = on.iter().copied().collect();
+        assert_eq!(
+            unique.len(),
+            ids.len(),
+            "every voice has its own CLAP ID: {on:?}"
+        );
+        assert!(on.iter().all(|&id| id >= 0));
+
+        node.input_events.clear();
+        // Release in reverse: each off targets exactly its own on.
+        for id in ids.iter().rev() {
+            node.queue_note_off(0, 36, Some(*id));
+        }
+        let mut off = clap_ids(&node, false);
+        off.reverse();
+        assert_eq!(off, on);
+        // An off for a note that never started sends nothing.
+        node.input_events.clear();
+        node.queue_note_off(0, 36, Some(999));
+        assert!(clap_ids(&node, false).is_empty());
+        drums.deactivate_node(node);
     }
 }

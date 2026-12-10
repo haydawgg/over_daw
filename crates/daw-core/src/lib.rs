@@ -14,6 +14,7 @@ pub mod model;
 mod shared;
 pub mod tempo;
 pub mod time;
+pub mod voice;
 
 pub use command::{
     AudioClipSchedule, Command, ControlEvent, DecodedAudio, Garbage, LiveMidiEvent, MidiOutPacket,
@@ -50,3 +51,4 @@ pub use time::{
     samples_per_tick, snap_tick, snap_tick_floor, snap_tick_with_swing, tick_to_musical_position,
     tick_to_sample, wrap_sample_in_loop, wrap_tick_in_loop,
 };
+pub use voice::{NoteSalt, derive_note_id};
