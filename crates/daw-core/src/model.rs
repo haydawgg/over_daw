@@ -2850,29 +2850,53 @@ impl Project {
             .filter(|t| t.is_group() || t.is_return())
             .map(|t| t.id)
             .collect();
+        let group_ids: Vec<u64> = self
+            .tracks
+            .iter()
+            .filter(|t| t.is_group())
+            .map(|t| t.id)
+            .collect();
         let all_ids: Vec<u64> = self.tracks.iter().map(|t| t.id).collect();
         let edges: Vec<(u64, Option<u64>, Vec<u64>)> = self
             .tracks
             .iter()
             .map(|t| {
-                (
-                    t.id,
-                    t.output_bus,
-                    t.sends.iter().map(|send| send.return_id).collect(),
-                )
+                let lane_enabled = |return_id: u64| {
+                    t.send_automation
+                        .iter()
+                        .any(|lane| lane.return_id == return_id && lane.lane.enabled)
+                };
+                let mut sends: Vec<u64> = t
+                    .sends
+                    .iter()
+                    .filter(|send| send.level > 0.0 || lane_enabled(send.return_id))
+                    .map(|send| send.return_id)
+                    .collect();
+                sends.extend(
+                    t.send_automation
+                        .iter()
+                        .filter(|lane| {
+                            lane.lane.enabled
+                                && !t.sends.iter().any(|send| send.return_id == lane.return_id)
+                        })
+                        .map(|lane| lane.return_id),
+                );
+                (t.id, t.output_bus, sends)
             })
             .collect();
         let reaches = |from: u64, target: u64| {
             let mut stack = vec![from];
-            let mut visited = 0_usize;
+            let mut seen: Vec<u64> = Vec::new();
             while let Some(id) = stack.pop() {
                 if id == target {
                     return true;
                 }
-                visited += 1;
-                if visited > edges.len() * 2 {
-                    return true;
+                // Shared downstream nodes must not be re-explored: a valid
+                // diamond graph would otherwise be mistaken for a cycle.
+                if seen.contains(&id) {
+                    continue;
                 }
+                seen.push(id);
                 if let Some((_, bus, sends)) = edges.iter().find(|(edge, _, _)| *edge == id) {
                     if let Some(bus) = bus {
                         stack.push(*bus);
@@ -2884,8 +2908,13 @@ impl Project {
         };
         for track in &mut self.tracks {
             let track = &mut **track;
+            let instrument = !track.is_group() && !track.is_return();
             let invalid = track.output_bus.is_some_and(|id| {
-                id == track.id || !bus_ids.contains(&id) || reaches(id, track.id)
+                id == track.id
+                    || !bus_ids.contains(&id)
+                    || reaches(id, track.id)
+                    // Instruments feed groups; returns are fed by sends.
+                    || (instrument && !group_ids.contains(&id))
             });
             if invalid {
                 invalid_output_buses += 1;
@@ -3742,26 +3771,62 @@ impl Project {
     /// Whether `from` reaches `target` through output-bus or send edges.
     fn routing_reaches(&self, from: u64, target: u64) -> bool {
         let mut stack = vec![from];
-        let mut visited = 0_usize;
+        let mut seen: Vec<u64> = Vec::new();
         while let Some(id) = stack.pop() {
             if id == target {
                 return true;
             }
-            visited += 1;
-            if visited > self.tracks.len() * 2 {
-                // Defensive: a pre-existing cycle must not hang the UI.
-                return true;
+            // Shared downstream nodes are only walked once: fan-out is not a
+            // cycle, and re-exploring it grows exponentially.
+            if seen.contains(&id) {
+                continue;
             }
+            seen.push(id);
             if let Some(track) = self.track(id) {
                 if let Some(bus) = track.output_bus {
                     stack.push(bus);
                 }
                 for send in &track.sends {
-                    stack.push(send.return_id);
+                    if Self::send_carries_audio(track, send) {
+                        stack.push(send.return_id);
+                    }
+                }
+                // Automated sends may have no static entry (the fader sits
+                // at zero, which removes `TrackSend`).
+                for lane in &track.send_automation {
+                    if lane.lane.enabled
+                        && !track
+                            .sends
+                            .iter()
+                            .any(|send| send.return_id == lane.return_id)
+                    {
+                        stack.push(lane.return_id);
+                    }
                 }
             }
         }
         false
+    }
+
+    /// Whether a send can contribute signal, either through its static level
+    /// or through an enabled automation lane.
+    fn send_carries_audio(track: &Track, send: &TrackSend) -> bool {
+        send.level > 0.0
+            || track
+                .send_automation
+                .iter()
+                .any(|lane| lane.return_id == send.return_id && lane.lane.enabled)
+    }
+
+    /// Return ids `track_id` may send to without closing a routing cycle.
+    #[must_use]
+    pub fn send_targets(&self, track_id: u64) -> Vec<u64> {
+        self.tracks
+            .iter()
+            .filter(|target| target.is_return() && target.id != track_id)
+            .filter(|target| !self.routing_reaches(target.id, track_id))
+            .map(|target| target.id)
+            .collect()
     }
 
     /// Automation lanes of a track: volume, pan, sends, then every parameter lane.
@@ -4189,9 +4254,20 @@ impl Project {
     }
 
     /// Sets `track_id`'s send to `return_id` (removing it at 0). `false` if either id is
-    /// invalid or the target is not a return track.
+    /// invalid, the target is not a return track, or the send would close a
+    /// routing cycle (`Return -> Group -> Return`).
     pub fn set_send_level(&mut self, track_id: u64, return_id: u64, level: f32) -> bool {
         if track_id == return_id || !self.track(return_id).is_some_and(Track::is_return) {
+            return false;
+        }
+        let level = if level.is_finite() {
+            level.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        // A zero level removes the send and carries no signal, so it may
+        // always be applied (even while unwinding an existing cycle).
+        if level > 0.0 && self.routing_reaches(return_id, track_id) {
             return false;
         }
         let Some(track) = self.track_mut(track_id).filter(|t| !t.is_return()) else {
@@ -4638,8 +4714,10 @@ impl Project {
         clip.active_take = index;
         // The hidden head belongs to the outgoing take's content. Carrying it
         // across would inject the old take's notes into the new one when the
-        // left edge is extended again.
+        // left edge is extended again. The source offset goes with it: take
+        // notes are clip-local, so a stale offset would slide them earlier.
         clip.trimmed_notes.clear();
+        clip.offset_ticks = 0;
         let take = clip.takes[index].clone();
         clip.notes = take.notes;
         clip.control_events = take.control_events;
@@ -7484,6 +7562,19 @@ mod tests {
         wild.track_mut(m).unwrap().output_bus = Some(4242);
         let clean = wild.sanitized();
         assert_eq!(clean.track(m).unwrap().output_bus, None);
+
+        // Instruments may only feed groups; a hand-edited return target is
+        // cleared like the setter would reject it.
+        let mut wild = Project::demo_4bar();
+        let m = wild.tracks[0].id;
+        let ret = wild.add_return_track("Return").unwrap();
+        wild.track_mut(m).unwrap().output_bus = Some(ret);
+        let clean = wild.sanitized();
+        assert_eq!(
+            clean.track(m).unwrap().output_bus,
+            None,
+            "instrument -> return output bus is invalid"
+        );
     }
 
     #[test]
@@ -8034,13 +8125,28 @@ mod tests {
             project.tracks[0].clips[0].trimmed_notes.is_empty(),
             "B must not inherit A's hidden notes"
         );
+        assert_eq!(
+            project.tracks[0].clips[0].offset_ticks, 0,
+            "B must not inherit A's source offset"
+        );
 
-        // Extending the left edge again must not inject A's note into B.
-        project.tracks[0].clips[0].trim_left(1_920);
+        // Extending the left edge again must not inject A's note into B, nor
+        // turn B's leading edge into a phantom hidden head.
+        project.tracks[0].clips[0].trim_left(2_400);
         let clip = &project.tracks[0].clips[0];
+        assert!(
+            clip.trimmed_notes.is_empty(),
+            "B must not gain a phantom hidden head"
+        );
         assert!(
             clip.notes.iter().all(|note| note.pitch != 60),
             "old take's hidden head came back"
+        );
+        let b_note = clip.notes.iter().find(|note| note.pitch == 67).unwrap();
+        assert_eq!(
+            clip.start_tick + b_note.start_tick,
+            2_880,
+            "take B's note must stay on its timeline position"
         );
     }
 
@@ -9073,6 +9179,57 @@ mod tests {
             !saved.contains("\"clap_effect\""),
             "the legacy field is not written back"
         );
+    }
+
+    #[test]
+    fn diamond_routing_is_not_mistaken_for_a_cycle() {
+        let mut project = Project::demo_4bar();
+        let g1 = project.add_group_track("G1").unwrap();
+        let g2 = project.add_group_track("G2").unwrap();
+        let r1 = project.add_return_track("R1").unwrap();
+        let r2 = project.add_return_track("R2").unwrap();
+        let r3 = project.add_return_track("R3").unwrap();
+        let track = project.tracks[0].id;
+        assert!(project.set_output_bus(g1, Some(g2)));
+        assert!(project.set_output_bus(r1, Some(r2)));
+        assert!(project.set_output_bus(r2, Some(r3)));
+        for bus in [g1, g2] {
+            for ret in [r1, r2, r3] {
+                assert!(project.set_send_level(bus, ret, 0.5));
+            }
+        }
+        // Both groups fan out to the same return chain: acyclic, but a
+        // DFS without a visited set exhausts its pop budget and reports a
+        // false cycle.
+        assert!(
+            project.set_output_bus(track, Some(g1)),
+            "valid diamond graph must not be rejected"
+        );
+        assert!(project.set_send_level(track, r1, 0.5));
+        let clean = project.sanitized();
+        assert_eq!(clean.track(track).unwrap().output_bus, Some(g1));
+        assert_eq!(clean.track(g1).unwrap().output_bus, Some(g2));
+        assert_eq!(clean.track(r1).unwrap().output_bus, Some(r2));
+        assert_eq!(clean.track(r2).unwrap().output_bus, Some(r3));
+    }
+
+    #[test]
+    fn send_that_closes_a_return_group_loop_is_rejected() {
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let group = project.add_group_track("Bus").unwrap();
+        let ret = project.add_return_track("Return").unwrap();
+        assert!(project.set_send_level(track, ret, 0.5));
+        assert!(project.set_output_bus(ret, Some(group)));
+        assert!(
+            !project.set_send_level(group, ret, 0.5),
+            "group -> return would close return -> group"
+        );
+        assert_eq!(project.track(group).unwrap().send_level(ret), 0.0);
+        assert!(!project.send_targets(group).contains(&ret));
+        assert!(project.send_targets(track).contains(&ret));
+        // Zero always removes/allows: it carries no signal.
+        assert!(project.set_send_level(group, ret, 0.0));
     }
 
     #[test]

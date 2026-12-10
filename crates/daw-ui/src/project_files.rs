@@ -466,6 +466,7 @@ impl DawApp {
         let mut applied = false;
         if let Some(cfg) =
             crate::clap_ui::project_plugin_slot_mut(&mut self.project, track_id, role)
+            && cfg.plugin_id == daw_plugins::SAMPLER_ID
         {
             // Full ODP1 blob (params preserved) referencing the sample file:
             // the project stores the path, the host expands it to PCM when
@@ -1962,6 +1963,14 @@ impl DawApp {
             .map(|clip| PathBuf::from(&clip.file_path))
             .filter(|path| self.audio_cache.cached_failure(path).is_some())
             .collect::<Vec<_>>();
+        // Sampler / drum rack references are project media too; a failed
+        // expansion records the same decode error.
+        for sample in daw_engine::sample_refs::project_sample_paths(&self.project) {
+            let path = PathBuf::from(sample);
+            if self.audio_cache.cached_failure(&path).is_some() {
+                paths.push(path);
+            }
+        }
         paths.sort_unstable();
         paths.dedup();
         egui::Window::new("Missing Media")
@@ -2272,22 +2281,35 @@ fn relativize_saved_project_paths(saved: &mut Project, folder: &Path) {
             relativize_track_paths(track, folder);
         }
     }
+    // Sampler / drum rack sample references live inside plug-in state blobs.
+    daw_engine::sample_refs::remap_project_sample_paths(saved, |reference| {
+        Path::new(reference)
+            .strip_prefix(folder)
+            .ok()
+            .map(|relative| relative.to_string_lossy().into_owned())
+    });
 }
 
 fn resolve_project_paths(project: &mut Project, path: &Path) {
     let folder = path.parent().unwrap_or_else(|| Path::new("."));
+    let resolved = |reference: &str| -> Option<String> {
+        let relative = Path::new(reference);
+        if !relative.is_relative() || daw_engine::clap_host::is_builtin_bundle(relative) {
+            return None;
+        }
+        let from_project = folder.join(relative);
+        let source = if from_project.exists() || !relative.exists() {
+            from_project.as_path()
+        } else {
+            relative
+        };
+        std::path::absolute(source)
+            .ok()
+            .map(|absolute| absolute.to_string_lossy().into_owned())
+    };
     let resolve = |reference: &mut String| {
-        let relative = Path::new(reference.as_str());
-        if relative.is_relative() && !daw_engine::clap_host::is_builtin_bundle(relative) {
-            let from_project = folder.join(relative);
-            let source = if from_project.exists() || !relative.exists() {
-                from_project.as_path()
-            } else {
-                relative
-            };
-            if let Ok(absolute) = std::path::absolute(source) {
-                *reference = absolute.to_string_lossy().into_owned();
-            }
+        if let Some(absolute) = resolved(reference) {
+            *reference = absolute;
         }
     };
     for track in &mut project.tracks {
@@ -2309,6 +2331,9 @@ fn resolve_project_paths(project: &mut Project, path: &Path) {
     for plugin in &mut project.master_effects {
         resolve(&mut plugin.bundle_path);
     }
+    // Sampler / drum rack sample references are saved relative to the
+    // project folder; resolve them just like audio clips.
+    daw_engine::sample_refs::remap_project_sample_paths(project, resolved);
 }
 
 pub(crate) fn check_destination(
@@ -2670,6 +2695,122 @@ mod tests {
                 .file_path,
             absolute_path.to_string_lossy(),
             "live project untouched by save relativization"
+        );
+    }
+
+    #[test]
+    fn save_relativizes_and_open_resolves_sampler_references() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().to_path_buf();
+        let media = folder.join("Media");
+        std::fs::create_dir_all(&media).unwrap();
+        let kick = media.join("kick.wav");
+        std::fs::write(&kick, b"placeholder").unwrap();
+        let mut project = daw_core::Project::demo_4bar();
+        let track = project.tracks[0].id;
+        project.track_mut(track).unwrap().clap_instrument = Some(daw_core::ClapPluginConfig {
+            bundle_path: daw_engine::clap_host::BUILTIN_BUNDLE_PATH.to_owned(),
+            plugin_id: daw_plugins::SAMPLER_ID.to_owned(),
+            state_blob: daw_engine::sample_refs::pack_sampler_ref_state(
+                &[],
+                &daw_engine::sample_refs::SampleRef::whole(kick.to_string_lossy()),
+                None,
+            )
+            .into(),
+            ..Default::default()
+        });
+        let sampler_ref = |project: &daw_core::Project| {
+            daw_engine::sample_refs::sampler_sample_ref(
+                &project
+                    .track(track)
+                    .unwrap()
+                    .clap_instrument
+                    .as_ref()
+                    .unwrap()
+                    .state_blob,
+            )
+            .unwrap()
+            .path
+        };
+
+        let mut saved = project.clone();
+        relativize_saved_project_paths(&mut saved, &folder);
+        assert_eq!(
+            Path::new(&sampler_ref(&saved)),
+            Path::new("Media/kick.wav"),
+            "absolute sampler path relativized in the saved copy"
+        );
+        assert_eq!(
+            sampler_ref(&project),
+            kick.to_string_lossy(),
+            "live project untouched by save relativization"
+        );
+
+        resolve_project_paths(&mut saved, &folder.join("song.overdaw.json"));
+        assert_eq!(
+            Path::new(&sampler_ref(&saved)),
+            kick.as_path(),
+            "relative sampler path resolves against the project folder"
+        );
+    }
+
+    #[test]
+    fn sample_drop_does_not_overwrite_a_replaced_plug_in_slot() {
+        let mut app = DawApp::new();
+        let track = app.project.tracks[0].id;
+        let decoder = daw_core::DecodedAudio {
+            sample_rate: 8_000,
+            left: vec![0.1; 16],
+            right: vec![0.1; 16],
+            peaks: Vec::new(),
+        };
+
+        // The user swapped the Sampler for a Drum Rack while the decode ran.
+        app.project.track_mut(track).unwrap().clap_instrument = Some(daw_core::ClapPluginConfig {
+            plugin_id: daw_plugins::DRUM_RACK_ID.to_owned(),
+            state_blob: vec![1, 2, 3].into(),
+            ..Default::default()
+        });
+        app.apply_sampler_sample(
+            track,
+            daw_engine::clap_host::ClapPluginRole::Instrument,
+            std::path::Path::new("kick.wav"),
+            &decoder,
+            0.0,
+        );
+        let blob = &app
+            .project
+            .track(track)
+            .unwrap()
+            .clap_instrument
+            .as_ref()
+            .unwrap()
+            .state_blob;
+        assert_eq!(
+            blob.as_ref(),
+            &[1, 2, 3],
+            "sampler decode must not overwrite a replaced slot"
+        );
+
+        // The reverse: a drum-pad decode lands after the slot became a Sampler.
+        app.project.track_mut(track).unwrap().clap_instrument = Some(daw_core::ClapPluginConfig {
+            plugin_id: daw_plugins::SAMPLER_ID.to_owned(),
+            state_blob: vec![4, 5, 6].into(),
+            ..Default::default()
+        });
+        app.apply_drum_pad_sample(track, 0, std::path::Path::new("snare.wav"), &decoder, 0.0);
+        let blob = &app
+            .project
+            .track(track)
+            .unwrap()
+            .clap_instrument
+            .as_ref()
+            .unwrap()
+            .state_blob;
+        assert_eq!(
+            blob.as_ref(),
+            &[4, 5, 6],
+            "drum-pad decode must not overwrite a replaced slot"
         );
     }
 }

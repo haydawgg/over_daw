@@ -1306,11 +1306,22 @@ impl DawApp {
         }
         let peaks = match daw_engine::sample_refs::sampler_sample_ref(blob) {
             // Reference form: draw from the decoded file (cached at load).
-            Some(sample) => self
-                .audio_cache
-                .get_cached(std::path::Path::new(&sample.path))
-                .map(|audio| daw_engine::sample_refs::window_peaks(audio, &sample, 128))
-                .unwrap_or_default(),
+            Some(sample) => {
+                // Not decoded yet (e.g. a bypassed mount): do not cache an
+                // empty waveform under this blob, or unbypassing would show
+                // a blank peak display forever.
+                let Some(audio) = self
+                    .audio_cache
+                    .get_cached(std::path::Path::new(&sample.path))
+                else {
+                    return Vec::new();
+                };
+                let peaks = daw_engine::sample_refs::window_peaks(audio, &sample, 128);
+                if peaks.is_empty() {
+                    return peaks;
+                }
+                peaks
+            }
             None => decode_sampler_peaks(blob, 128),
         };
         self.device_chain.sampler_peaks.insert(
@@ -1362,11 +1373,19 @@ impl DawApp {
             return peaks.clone();
         }
         let peaks = match daw_engine::sample_refs::pad_sample_ref(blob, pad) {
-            Some(sample) => self
-                .audio_cache
-                .get_cached(std::path::Path::new(&sample.path))
-                .map(|audio| daw_engine::sample_refs::window_peaks(audio, &sample, 96))
-                .unwrap_or_default(),
+            Some(sample) => {
+                let Some(audio) = self
+                    .audio_cache
+                    .get_cached(std::path::Path::new(&sample.path))
+                else {
+                    return Vec::new();
+                };
+                let peaks = daw_engine::sample_refs::window_peaks(audio, &sample, 96);
+                if peaks.is_empty() {
+                    return peaks;
+                }
+                peaks
+            }
             None => daw_engine::clap_host::decode_pad_peaks(blob.as_ref(), pad, 96),
         };
         self.device_chain.drum_pad_peaks.insert(
@@ -1724,6 +1743,15 @@ impl DawApp {
         decoded: &daw_core::DecodedAudio,
         ui_time: f64,
     ) {
+        let is_drum_rack = self
+            .project
+            .track(track_id)
+            .and_then(|track| track.clap_instrument.as_ref())
+            .is_some_and(|cfg| cfg.plugin_id == daw_plugins::DRUM_RACK_ID);
+        if !is_drum_rack {
+            self.set_status("Drum Rack slot no longer exists", true, ui_time);
+            return;
+        }
         let frames = decoded.left.len().min(decoded.right.len());
         if frames > daw_plugins::MAX_PAD_FRAMES {
             self.set_status(

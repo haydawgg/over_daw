@@ -186,9 +186,22 @@ type PadRefs = Vec<(usize, SampleRef)>;
 /// Splits a drum rack reference extra into `(rack without referenced PCM,
 /// pad references)`.
 fn parse_pad_refs(extra: &[u8]) -> Option<(&[u8], PadRefs)> {
-    let at = extra
+    // A sample path may itself contain `ODPR`; the real table header is the
+    // last occurrence that parses exactly to the end of the extra.
+    let mut search_end = extra.len();
+    while let Some(at) = extra[..search_end]
         .windows(4)
-        .rposition(|window| window == PAD_REF_MAGIC)?;
+        .rposition(|window| window == PAD_REF_MAGIC)
+    {
+        if let Some(parsed) = parse_pad_refs_at(extra, at) {
+            return Some(parsed);
+        }
+        search_end = at;
+    }
+    None
+}
+
+fn parse_pad_refs_at(extra: &[u8], at: usize) -> Option<(&[u8], PadRefs)> {
     let table = &extra[at + 4..];
     let (&count, mut rest) = table.split_first()?;
     let mut refs = Vec::with_capacity(usize::from(count));
@@ -351,20 +364,35 @@ impl std::fmt::Display for SampleRefError {
 
 impl std::error::Error for SampleRefError {}
 
-/// Expands sample references into inline PCM for the plug-in. Returns
-/// `Ok(None)` when `blob` holds no references (load it as-is). `load`
-/// decodes (or fetches from a cache) one audio file.
-pub fn expand_sample_refs(
+/// Result of [`expand_sample_refs_reporting`]: the expanded state (if the
+/// blob held references) plus any pad that had to be skipped because its
+/// file could not be loaded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpandedSampleRefs {
+    pub state: Option<Vec<u8>>,
+    pub warnings: Vec<String>,
+}
+
+/// Expands sample references into inline PCM for the plug-in, skipping (and
+/// reporting) drum pads whose files cannot be loaded instead of failing the
+/// whole rack. Returns `state: None` when `blob` holds no references.
+pub fn expand_sample_refs_reporting(
     plugin_id: &str,
     blob: &[u8],
     mut load: impl FnMut(&str) -> Result<Arc<DecodedAudio>, String>,
-) -> Result<Option<Vec<u8>>, SampleRefError> {
+) -> Result<ExpandedSampleRefs, SampleRefError> {
     let Some((params, Some(extra))) = split_state(blob) else {
-        return Ok(None);
+        return Ok(ExpandedSampleRefs {
+            state: None,
+            warnings: Vec::new(),
+        });
     };
     if is_sampler(plugin_id) {
         let Some((sample, slice_table)) = parse_sampler_ref(extra) else {
-            return Ok(None);
+            return Ok(ExpandedSampleRefs {
+                state: None,
+                warnings: Vec::new(),
+            });
         };
         let audio = load(&sample.path)
             .map_err(|err| SampleRefError(format!("sample {}: {err}", sample.path)))?;
@@ -378,18 +406,29 @@ pub fn expand_sample_refs(
         }
         let mut pcm = daw_plugins::sampler::pack_sample_state(rate, left, right);
         pcm.extend_from_slice(slice_table);
-        return Ok(Some(join_state(params, &pcm)));
+        return Ok(ExpandedSampleRefs {
+            state: Some(join_state(params, &pcm)),
+            warnings: Vec::new(),
+        });
     }
     if is_drum_rack(plugin_id) {
         let Some((rack, refs)) = parse_pad_refs(extra) else {
-            return Ok(None);
+            return Ok(ExpandedSampleRefs {
+                state: None,
+                warnings: Vec::new(),
+            });
         };
         let mut state = join_state(params, rack);
         let metas = daw_plugins::parse_pad_metas(&state);
+        let mut warnings = Vec::new();
         for (pad, sample) in refs {
-            let audio = load(&sample.path).map_err(|err| {
-                SampleRefError(format!("pad {}: {}: {err}", pad + 1, sample.path))
-            })?;
+            let audio = match load(&sample.path) {
+                Ok(audio) => audio,
+                Err(err) => {
+                    warnings.push(format!("pad {}: {}: {err}", pad + 1, sample.path));
+                    continue;
+                }
+            };
             let (rate, left, right) = sample.window(&audio);
             let left = &left[..left.len().min(daw_plugins::MAX_PAD_FRAMES)];
             let right = &right[..right.len().min(daw_plugins::MAX_PAD_FRAMES)];
@@ -400,9 +439,32 @@ pub fn expand_sample_refs(
                 Some((rate, left, right)),
             );
         }
-        return Ok(Some(state));
+        return Ok(ExpandedSampleRefs {
+            state: Some(state),
+            warnings,
+        });
     }
-    Ok(None)
+    Ok(ExpandedSampleRefs {
+        state: None,
+        warnings: Vec::new(),
+    })
+}
+
+/// Expands sample references into inline PCM for the plug-in. Returns
+/// `Ok(None)` when `blob` holds no references (load it as-is). `load`
+/// decodes (or fetches from a cache) one audio file.
+pub fn expand_sample_refs(
+    plugin_id: &str,
+    blob: &[u8],
+    load: impl FnMut(&str) -> Result<Arc<DecodedAudio>, String>,
+) -> Result<Option<Vec<u8>>, SampleRefError> {
+    let expanded = expand_sample_refs_reporting(plugin_id, blob, load)?;
+    if let Some(warning) = expanded.warnings.into_iter().next() {
+        // Strict callers (offline export) must not silently render a rack
+        // with a missing pad sample.
+        return Err(SampleRefError(warning));
+    }
+    Ok(expanded.state)
 }
 
 /// Re-attaches the reference extra of `reference_blob` (the reference-form
@@ -433,16 +495,61 @@ pub fn expand_for_plugin<'a>(
     blob: &'a [u8],
     cache: &mut crate::AudioBufferCache,
 ) -> Result<std::borrow::Cow<'a, [u8]>, SampleRefError> {
-    Ok(
-        match expand_sample_refs(plugin_id, blob, |path| {
-            cache
-                .load_or_get(std::path::Path::new(path))
-                .map_err(|err| err.to_string())
-        })? {
-            Some(expanded) => std::borrow::Cow::Owned(expanded),
-            None => std::borrow::Cow::Borrowed(blob),
-        },
-    )
+    let (expanded, warnings) = expand_for_plugin_in_reporting(plugin_id, blob, cache, None)?;
+    if let Some(warning) = warnings.into_iter().next() {
+        return Err(SampleRefError(warning));
+    }
+    Ok(expanded)
+}
+
+/// Like [`expand_for_plugin`], but a drum pad whose file is missing is
+/// skipped and reported instead of making the whole rack load silently.
+pub fn expand_for_plugin_reporting<'a>(
+    plugin_id: &str,
+    blob: &'a [u8],
+    cache: &mut crate::AudioBufferCache,
+) -> Result<(std::borrow::Cow<'a, [u8]>, Vec<String>), SampleRefError> {
+    expand_for_plugin_in_reporting(plugin_id, blob, cache, None)
+}
+
+/// [`expand_for_plugin`] with relative sample paths resolved against
+/// `base` (the project folder).
+pub fn expand_for_plugin_in<'a>(
+    plugin_id: &str,
+    blob: &'a [u8],
+    cache: &mut crate::AudioBufferCache,
+    base: Option<&std::path::Path>,
+) -> Result<std::borrow::Cow<'a, [u8]>, SampleRefError> {
+    let (expanded, warnings) = expand_for_plugin_in_reporting(plugin_id, blob, cache, base)?;
+    if let Some(warning) = warnings.into_iter().next() {
+        return Err(SampleRefError(warning));
+    }
+    Ok(expanded)
+}
+
+/// Reporting form of [`expand_for_plugin_in`].
+pub fn expand_for_plugin_in_reporting<'a>(
+    plugin_id: &str,
+    blob: &'a [u8],
+    cache: &mut crate::AudioBufferCache,
+    base: Option<&std::path::Path>,
+) -> Result<(std::borrow::Cow<'a, [u8]>, Vec<String>), SampleRefError> {
+    let expanded = expand_sample_refs_reporting(plugin_id, blob, |path| {
+        let relative = std::path::Path::new(path);
+        let joined;
+        let resolved = match base.filter(|_| relative.is_relative()) {
+            Some(base) => {
+                joined = base.join(relative);
+                joined.as_path()
+            }
+            None => relative,
+        };
+        cache.load_or_get(resolved).map_err(|err| err.to_string())
+    })?;
+    Ok(match expanded.state {
+        Some(state) => (std::borrow::Cow::Owned(state), expanded.warnings),
+        None => (std::borrow::Cow::Borrowed(blob), expanded.warnings),
+    })
 }
 
 /// Every sample file referenced by any built-in sampler/drum rack in the
@@ -582,6 +689,38 @@ mod tests {
             left,
             peaks: Vec::new(),
         })
+    }
+
+    #[test]
+    fn drum_rack_path_containing_the_pad_magic_still_parses() {
+        let meta = daw_plugins::DrumPadMeta::default();
+        let mut state = set_pad_sample_ref(&[], 0, &meta, SampleRef::whole("Media/ODPR/kick.wav"));
+        state = set_pad_sample_ref(&state, 2, &meta, SampleRef::whole("snare.wav"));
+        let mut paths = sample_ref_paths(daw_plugins::DRUM_RACK_ID, &state);
+        paths.sort();
+        assert_eq!(paths, ["Media/ODPR/kick.wav", "snare.wav"]);
+        let kick = pad_sample_ref(&state, 0).unwrap();
+        assert_eq!(kick.path, "Media/ODPR/kick.wav");
+    }
+
+    #[test]
+    fn drum_rack_expansion_skips_missing_pads_but_keeps_the_rest() {
+        let meta = daw_plugins::DrumPadMeta::default();
+        let mut state = set_pad_sample_ref(&[], 0, &meta, SampleRef::whole("kick.wav"));
+        state = set_pad_sample_ref(&state, 1, &meta, SampleRef::whole("missing.wav"));
+        let expanded = expand_sample_refs_reporting(daw_plugins::DRUM_RACK_ID, &state, |path| {
+            if path == "kick.wav" {
+                Ok(audio(1_000))
+            } else {
+                Err("file not found".to_owned())
+            }
+        })
+        .unwrap();
+        assert_eq!(expanded.warnings.len(), 1);
+        assert!(expanded.warnings[0].contains("missing.wav"));
+        let frames = pad_sample_frames(&expanded.state.unwrap());
+        assert_eq!(frames[0], 1_000, "valid pad kept its PCM");
+        assert_eq!(frames[1], 0, "missing pad stays silent");
     }
 
     #[test]

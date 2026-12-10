@@ -397,6 +397,14 @@ impl DawApp {
                                 }
                             }
                         }
+                        // Sampler / drum rack references point at the same
+                        // missing file: relink them too.
+                        daw_engine::sample_refs::remap_project_sample_paths(
+                            &mut self.project,
+                            |reference| {
+                                (Path::new(reference) == previous).then(|| new_path.clone())
+                            },
+                        );
                         self.commit_edit(&before, crate::edit::Sync::NONE);
                     }
                     self.clear_missing_export_error();

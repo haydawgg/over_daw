@@ -1968,8 +1968,17 @@ impl NoteSink for TrackMixer {
                     }
                 }
                 // Only tracks some effect actually sidechains from pay for
-                // the tap copy below.
+                // the tap copies below.
                 let sidechain_tapped = self.clap_rack.is_sidechain_source(track_id);
+                // Snapshot the pre-compensation signal for sidechain taps:
+                // stage compensation must not shift a sidechain trigger. The
+                // utility/fader gains are applied to this copy by the single
+                // gain pass below, so no smoothing loop runs twice.
+                if sidechain_tapped {
+                    let slot = &mut self.channels[slot_index];
+                    slot.sc_tap_l[..frames].copy_from_slice(&self.scratch_l[..frames]);
+                    slot.sc_tap_r[..frames].copy_from_slice(&self.scratch_r[..frames]);
+                }
                 // Align to this stage's compensation point (sends tap here).
                 let compensation = if is_return {
                     return_latency.saturating_sub(effect_latency)
@@ -2061,6 +2070,18 @@ impl NoteSink for TrackMixer {
                             let side = 0.5 * (l - r) * slot.util_width_current;
                             self.scratch_l[i] = mid + side;
                             self.scratch_r[i] = mid - side;
+                            if sidechain_tapped {
+                                let l = slot.sc_tap_l[i]
+                                    * slot.util_trim_current
+                                    * slot.util_phase_current;
+                                let r = slot.sc_tap_r[i]
+                                    * slot.util_trim_current
+                                    * slot.util_phase_current;
+                                let mid = 0.5 * (l + r);
+                                let side = 0.5 * (l - r) * slot.util_width_current;
+                                slot.sc_tap_l[i] = mid + side;
+                                slot.sc_tap_r[i] = mid - side;
+                            }
                         }
                     }
                 }
@@ -2080,6 +2101,12 @@ impl NoteSink for TrackMixer {
                         // Post-fader signal; the dry output is delayed below, after the sends.
                         self.scratch_l[i] = l;
                         self.scratch_r[i] = r;
+                        // The sidechain tap is the same post-fader signal
+                        // before compensation (snapshotted above).
+                        if sidechain_tapped {
+                            slot.sc_tap_l[i] *= slot.current_gain_l;
+                            slot.sc_tap_r[i] *= slot.current_gain_r;
+                        }
 
                         if has_sends && !align_sends {
                             for (send, &(index, level, pre_fader)) in
@@ -2136,25 +2163,47 @@ impl NoteSink for TrackMixer {
                     slot.out_l[..frames].copy_from_slice(&self.scratch_l[..frames]);
                     slot.out_r[..frames].copy_from_slice(&self.scratch_r[..frames]);
                 }
-                // Post-fader, pre-compensation copy for sidechain taps. The
-                // copy happens after the one utility/fader pass instead of
-                // replaying those smoothing loops a second time.
-                if sidechain_tapped {
-                    let slot = &mut self.channels[slot_index];
-                    slot.sc_tap_l[..frames].copy_from_slice(&self.scratch_l[..frames]);
-                    slot.sc_tap_r[..frames].copy_from_slice(&self.scratch_r[..frames]);
-                }
+                // Master-path alignment for this stage (see the master-bound
+                // branch below; bus-bound nodes use the same value for taps).
+                let align_delay = if is_return {
+                    0
+                } else if is_group {
+                    return_latency
+                } else {
+                    group_latency + return_latency
+                };
 
                 if output_bus != 0 && (group_target.is_some() || return_target.is_some()) {
                     // Bus-bound stems tap here: the signal is aligned by the
-                    // target bus's stage, not by the master's.
+                    // target bus's stage, not by the master's. An exported
+                    // node must still land on the master timeline, so delay
+                    // the tapped copy by the same master alignment the bus
+                    // path adds later, leaving the summed copy unaligned.
                     if self.stem_tap_count > 0
                         && self.stem_taps[..self.stem_tap_count].contains(&track_id)
                     {
-                        for i in 0..frames {
-                            self.tap_l[i] += self.scratch_l[i];
-                            self.tap_r[i] += self.scratch_r[i];
+                        let slot = &mut self.channels[slot_index];
+                        if align_delay > 0 {
+                            slot.out_l[..frames].copy_from_slice(&self.scratch_l[..frames]);
+                            slot.out_r[..frames].copy_from_slice(&self.scratch_r[..frames]);
+                            slot.return_alignment.process(
+                                align_delay,
+                                &mut slot.out_l[..frames],
+                                &mut slot.out_r[..frames],
+                            );
+                            for i in 0..frames {
+                                self.tap_l[i] += slot.out_l[i];
+                                self.tap_r[i] += slot.out_r[i];
+                            }
+                        } else {
+                            slot.return_alignment.reset();
+                            for i in 0..frames {
+                                self.tap_l[i] += self.scratch_l[i];
+                                self.tap_r[i] += self.scratch_r[i];
+                            }
                         }
+                    } else {
+                        self.channels[slot_index].return_alignment.reset();
                     }
                     // Sum into the target bus (no master alignment yet); the
                     // source still meters its own post-fader level. When the
@@ -2179,16 +2228,8 @@ impl NoteSink for TrackMixer {
                         slot.chunk_peak_l = slot.chunk_peak_l.max(self.scratch_l[i].abs());
                         slot.chunk_peak_r = slot.chunk_peak_r.max(self.scratch_r[i].abs());
                     }
-                    slot.return_alignment.reset();
                     continue;
                 }
-                let align_delay = if is_return {
-                    0
-                } else if is_group {
-                    return_latency
-                } else {
-                    group_latency + return_latency
-                };
                 if align_delay > 0 {
                     self.channels[slot_index].return_alignment.process(
                         align_delay,
@@ -2565,6 +2606,10 @@ impl AudioEngine {
             self.target_master_gain = 1.0;
             self.current_master_gain = 1.0;
             self.auto_master_volume = None;
+            // Stems are never folded by the mix-only compatibility check.
+            // Snap the smoother so the first block does not ramp down from
+            // the full mix's mono state.
+            self.master_mono_current = 0.0;
         }
     }
 
@@ -2578,13 +2623,24 @@ impl AudioEngine {
                 continue;
             }
             slot.solo = false;
-            if audible.contains(&slot.track_id) {
-                slot.muted = false;
-            } else {
+            if !audible.contains(&slot.track_id) {
                 // Not part of the tapped closure: keep it out of the render
                 // entirely, matching the old filtered-project stem path.
                 slot.muted = true;
                 slot.sends = [(0, 0.0, false); MAX_RETURNS];
+                continue;
+            }
+            // Feeders keep their own mute state so a muted track stays
+            // silent in a Return stem, exactly as it is in the full mix.
+            // Any send slot to a tapped return counts: a zero static level
+            // may still be driven by an enabled automation lane.
+            let feeds_tapped_return = !slot.is_return
+                && slot
+                    .sends
+                    .iter()
+                    .any(|&(id, _, _)| id != 0 && taps.contains(&id));
+            if taps.contains(&slot.track_id) || !feeds_tapped_return {
+                slot.muted = false;
             }
         }
         // Unmuting must not fade in from the build-time gate: snap the
@@ -7186,6 +7242,100 @@ mod tests {
         assert_eq!(nonzero[0].0, 256 + 37);
         assert!((nonzero[0].1[0] - 0.5).abs() < 0.001);
         assert!((nonzero[0].1[1] - 0.25).abs() < 0.001);
+        drop(engine);
+        drop(loaded);
+    }
+
+    #[test]
+    fn sidechain_tap_is_not_shifted_by_stage_compensation() {
+        // Regression test: a sidechain trigger must not be delayed by the
+        // source track's compensation line. A latent consumer in the same
+        // stage sets that compensation; the tap has to stay at the source's
+        // own output position.
+        use daw_core::{DecodedAudio, ScheduledAudioClip};
+
+        let mut project = Project::demo_4bar();
+        project.transport.loop_region.enabled = false;
+        project.master_volume = 1.0;
+        project.tracks[0].clips.clear();
+        project.tracks[0].volume = 1.0;
+        let source = project.tracks[0].id;
+        let latent = project.add_track("Latent").unwrap();
+
+        let mut samples = vec![0.0; 512];
+        samples[256] = 0.5;
+        let buffer = Arc::new(DecodedAudio {
+            sample_rate: 48_000,
+            left: samples.clone(),
+            right: samples,
+            peaks: Vec::new(),
+        });
+        let schedule = AudioClipSchedule {
+            clips: vec![ScheduledAudioClip {
+                track_id: source,
+                clip_id: 1,
+                start_tick: 0,
+                end_tick: 960,
+                offset_secs: 0.0,
+                gain: 1.0,
+                fade_in_ticks: 0,
+                fade_out_ticks: 0,
+                fade_in_curve: daw_core::FadeCurve::EqualPower,
+                fade_out_curve: daw_core::FadeCurve::EqualPower,
+                playback_rate: 1.0,
+                buffer,
+            }],
+        };
+        let (loaded, node) = crate::clap_host::LoadedClapPlugin::load_from_path(
+            std::path::Path::new(crate::clap_host::BUILTIN_BUNDLE_PATH),
+            "org.overdaw.limiter",
+            "",
+            ClapPluginRole::Effect(0),
+            48_000,
+            MAX_BLOCK_FRAMES,
+            None,
+        )
+        .unwrap();
+        let (mut engine, mut channels) =
+            AudioEngine::from_project_with_audio(48_000, &project, schedule);
+        channels
+            .clap_cmd_tx
+            .push(ClapTrackCommand::SetNode {
+                track_id: latent,
+                role: ClapPluginRole::Effect(0),
+                node: Some(node),
+            })
+            .unwrap();
+        channels
+            .clap_cmd_tx
+            .push(ClapTrackCommand::SetSidechain {
+                track_id: latent,
+                role: ClapPluginRole::Effect(0),
+                source_track_id: Some(source),
+            })
+            .unwrap();
+        channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+        // Render exactly up to the impulse: chunks are 128 frames, and the
+        // third chunk starts at frame 256, so its relative frame 0 carries
+        // the impulse.
+        let mut output = vec![0.0_f32; 257 * 2];
+        engine.render_interleaved_f32(&mut output, 2);
+        assert!(engine.output_latency_frames() > 0);
+        assert!(
+            engine.mixer.clap_rack.is_sidechain_source(source),
+            "sidechain source routing missing"
+        );
+        let slot = engine
+            .mixer
+            .channels
+            .iter()
+            .find(|channel| channel.in_use && channel.track_id == source)
+            .unwrap();
+        assert!(
+            slot.sc_tap_l[0].abs() > 0.3,
+            "sidechain tap was shifted by stage compensation: tap {}",
+            slot.sc_tap_l[0]
+        );
         drop(engine);
         drop(loaded);
     }

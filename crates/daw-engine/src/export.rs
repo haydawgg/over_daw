@@ -460,14 +460,10 @@ pub fn export_tracks_to_wav(
     }
 
     // Audible closure: selected nodes, members of selected groups, senders
-    // into selected returns, and sidechain sources of audible inserts all
-    // have to stay unmuted for the tapped node to render exactly as in the
-    // full mix. Their dry master sum is irrelevant — the tap replaces it.
-    let selected_returns: Vec<u64> = taps
-        .iter()
-        .copied()
-        .filter(|id| project.track(*id).is_some_and(daw_core::Track::is_return))
-        .collect();
+    // into any audible return (including nested returns), and sidechain
+    // sources of audible inserts all have to stay unmuted for the tapped
+    // node to render exactly as in the full mix. Their dry master sum is
+    // irrelevant — the tap replaces it.
     let mut audible = taps.clone();
     loop {
         let mut grew = false;
@@ -476,11 +472,13 @@ pub fn export_tracks_to_wav(
                 continue;
             }
             let member_of_audible_bus = track.output_bus.is_some_and(|bus| audible.contains(&bus));
-            let sends_to_selected_return = !selected_returns.is_empty()
-                && track
-                    .sends
-                    .iter()
-                    .any(|send| selected_returns.contains(&send.return_id) && send.level > 0.0);
+            let sends_to_audible_return = track.sends.iter().any(|send| {
+                audible.contains(&send.return_id)
+                    && (send.level > 0.0 || enabled_send_automation(track, send.return_id))
+            }) || track
+                .send_automation
+                .iter()
+                .any(|lane| lane.lane.enabled && audible.contains(&lane.return_id));
             let sidechain_source_of_audible = project.tracks.iter().any(|consumer| {
                 audible.contains(&consumer.id)
                     && !consumer.is_frozen()
@@ -489,7 +487,7 @@ pub fn export_tracks_to_wav(
                         .iter()
                         .any(|cfg| !cfg.bypassed && cfg.sidechain_track_id == Some(track.id))
             });
-            if member_of_audible_bus || sends_to_selected_return || sidechain_source_of_audible {
+            if member_of_audible_bus || sends_to_audible_return || sidechain_source_of_audible {
                 audible.push(track.id);
                 grew = true;
             }
@@ -514,6 +512,14 @@ pub fn export_tracks_to_wav(
             is_track_render: true,
         },
     )
+}
+
+/// Whether `track` has an enabled send-automation lane for `return_id`.
+fn enabled_send_automation(track: &daw_core::Track, return_id: u64) -> bool {
+    track
+        .send_automation
+        .iter()
+        .any(|lane| lane.return_id == return_id && lane.lane.enabled)
 }
 
 /// Per-render flags for [`render_to_wav`] track/stem renders.
@@ -626,7 +632,7 @@ fn render_encoded(
     let temp_options = ExportOptions {
         overwrite: true,
         allow_missing_media: options.allow_missing_media,
-        project_path: None,
+        project_path: options.project_path,
         progress_done: options.progress_done,
         progress_total: options.progress_total,
         progress_rendered: options.progress_rendered,
@@ -958,6 +964,8 @@ fn render_to_wav_inner(
     let mut mounted_claps = Vec::new();
     // Decoded sample-reference files, shared across plug-ins.
     let mut sample_cache = crate::AudioBufferCache::default();
+    // Relative sample-reference paths resolve against the project folder.
+    let project_dir = options.project_path.and_then(Path::parent);
     let (mut engine, mut channels) =
         AudioEngine::from_project_with_audio(sample_rate, render_project, audio_schedule);
     // Track/stem/freeze renders are summation ingredients: never let the
@@ -1009,13 +1017,26 @@ fn render_to_wav_inner(
                 plugin_id: cfg.plugin_id.clone(),
                 source,
             };
-            // Sample references expand to inline PCM, exactly as live mounts do.
-            let expanded = crate::sample_refs::expand_for_plugin(
+            // Sample references expand to inline PCM, exactly as live mounts
+            // do. Relative paths resolve against the project folder.
+            let (expanded, warnings) = match crate::sample_refs::expand_for_plugin_in_reporting(
                 &cfg.plugin_id,
                 &cfg.state_blob,
                 &mut sample_cache,
-            )
-            .map_err(|err| plugin_error(ClapHostError::State(err.to_string())))?;
+                project_dir,
+            ) {
+                Ok(result) => result,
+                // Missing media is expected to be tolerated when requested:
+                // mount the plug-in without its sample, like timeline clips.
+                Err(_) if options.allow_missing_media => (
+                    std::borrow::Cow::Borrowed(cfg.state_blob.as_ref()),
+                    Vec::new(),
+                ),
+                Err(err) => return Err(plugin_error(ClapHostError::State(err.to_string()))),
+            };
+            if !warnings.is_empty() && !options.allow_missing_media {
+                return Err(plugin_error(ClapHostError::State(warnings.join("; "))));
+            }
             let state_opt = (!expanded.is_empty()).then_some(expanded.as_ref());
             let (loaded, mut node) = LoadedClapPlugin::load_from_path(
                 Path::new(&cfg.bundle_path),
@@ -1064,12 +1085,22 @@ fn render_to_wav_inner(
                 plugin_id: cfg.plugin_id.clone(),
                 source,
             };
-            let expanded = crate::sample_refs::expand_for_plugin(
+            let (expanded, warnings) = match crate::sample_refs::expand_for_plugin_in_reporting(
                 &cfg.plugin_id,
                 &cfg.state_blob,
                 &mut sample_cache,
-            )
-            .map_err(|err| plugin_error(ClapHostError::State(err.to_string())))?;
+                project_dir,
+            ) {
+                Ok(result) => result,
+                Err(_) if options.allow_missing_media => (
+                    std::borrow::Cow::Borrowed(cfg.state_blob.as_ref()),
+                    Vec::new(),
+                ),
+                Err(err) => return Err(plugin_error(ClapHostError::State(err.to_string()))),
+            };
+            if !warnings.is_empty() && !options.allow_missing_media {
+                return Err(plugin_error(ClapHostError::State(warnings.join("; "))));
+            }
             let state_opt = (!expanded.is_empty()).then_some(expanded.as_ref());
             let (loaded, node) = LoadedClapPlugin::load_from_path(
                 Path::new(&cfg.bundle_path),
@@ -2389,6 +2420,216 @@ mod tests {
             wet.peak_amplitude
         );
         let _ = std::fs::remove_file(&wet_path);
+        let _ = std::fs::remove_file(&source_path);
+    }
+
+    #[test]
+    fn return_stem_pulls_feeders_of_nested_returns_and_groups() {
+        let source_path = temp_wav_path("nested_return_feed");
+        crate::audio_input::write_recording_wav(&source_path, 8_000, &[0.2; 8_000]).unwrap();
+        let config = ExportConfig {
+            sample_rate: 8_000,
+            format: WavFormat::Float32,
+            range: ExportRange::FullSong,
+            tail_secs: 0.0,
+            ..ExportConfig::default()
+        };
+        let options = ExportOptions {
+            overwrite: true,
+            allow_missing_media: true,
+            ..ExportOptions::default()
+        };
+        let base_project = || {
+            let mut project = Project::demo_4bar();
+            let track = project.tracks[0].id;
+            project.tracks[0].clips.clear();
+            project.tracks[0].volume = 1.0;
+            project
+                .add_audio_clip(track, "Take", source_path.to_string_lossy(), 0, 960)
+                .unwrap();
+            (project, track)
+        };
+
+        // Track -> Return -> Return: the outer return stem must include the
+        // feeder even though it sends to the inner return, not the tapped one.
+        let (mut project, track) = base_project();
+        let inner = project.add_return_track("Inner").unwrap();
+        let outer = project.add_return_track("Outer").unwrap();
+        assert!(project.set_send_level(track, inner, 1.0));
+        assert!(project.set_output_bus(inner, Some(outer)));
+        let path = temp_wav_path("nested_return_stem");
+        let summary = export_tracks_to_wav(&project, &path, config, options, &[outer]).unwrap();
+        assert!(
+            summary.peak_amplitude > 0.005,
+            "nested return stem is silent: {}",
+            summary.peak_amplitude
+        );
+        let _ = std::fs::remove_file(&path);
+
+        // Track -> Return -> Group: a group stem includes the return and its
+        // feeder, so the return's audio reaches the group.
+        let (mut project, track) = base_project();
+        let group = project.add_group_track("Bus").unwrap();
+        let ret = project.add_return_track("Return").unwrap();
+        assert!(project.set_send_level(track, ret, 1.0));
+        assert!(project.set_output_bus(ret, Some(group)));
+        let path = temp_wav_path("return_into_group_stem");
+        let summary = export_tracks_to_wav(&project, &path, config, options, &[group]).unwrap();
+        assert!(
+            summary.peak_amplitude > 0.005,
+            "return-fed group stem is silent: {}",
+            summary.peak_amplitude
+        );
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&source_path);
+    }
+
+    #[test]
+    fn return_stem_keeps_muted_feeders_silent() {
+        let source_path = temp_wav_path("muted_feeder_media");
+        crate::audio_input::write_recording_wav(&source_path, 8_000, &[0.2; 8_000]).unwrap();
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        project.tracks[0].clips.clear();
+        project.tracks[0].volume = 1.0;
+        project.tracks[0].muted = true;
+        project
+            .add_audio_clip(track, "Take", source_path.to_string_lossy(), 0, 960)
+            .unwrap();
+        let ret = project.add_return_track("Return").unwrap();
+        assert!(project.set_send_level(track, ret, 1.0));
+        let path = temp_wav_path("muted_feeder_return_stem");
+        let config = ExportConfig {
+            sample_rate: 8_000,
+            format: WavFormat::Float32,
+            range: ExportRange::FullSong,
+            tail_secs: 0.0,
+            ..ExportConfig::default()
+        };
+        let summary = export_tracks_to_wav(
+            &project,
+            &path,
+            config,
+            ExportOptions {
+                overwrite: true,
+                allow_missing_media: true,
+                ..ExportOptions::default()
+            },
+            &[ret],
+        )
+        .unwrap();
+        assert!(
+            summary.peak_amplitude < 1e-5,
+            "a muted feeder must stay silent in a return stem: {}",
+            summary.peak_amplitude
+        );
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&source_path);
+    }
+
+    #[test]
+    fn bus_bound_stem_tap_is_aligned_with_latent_return() {
+        let source_path = temp_wav_path("bus_tap_alignment_media");
+        let mut interleaved = vec![0.0_f32; 16_000];
+        interleaved[512] = 0.5;
+        interleaved[513] = 0.5;
+        crate::audio_input::write_recording_wav(&source_path, 8_000, &interleaved).unwrap();
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        project.tracks[0].clips.clear();
+        project.tracks[0].volume = 1.0;
+        project
+            .add_audio_clip(track, "Take", source_path.to_string_lossy(), 0, 960)
+            .unwrap();
+        let group = project.add_group_track("Bus").unwrap();
+        assert!(project.set_output_bus(track, Some(group)));
+        let ret = project.add_return_track("Latent return").unwrap();
+        project.track_mut(ret).unwrap().clap_effects = vec![daw_core::ClapPluginConfig {
+            bundle_path: crate::clap_host::BUILTIN_BUNDLE_PATH.to_owned(),
+            plugin_id: "org.overdaw.limiter".to_owned(),
+            ..Default::default()
+        }];
+        let path = temp_wav_path("bus_tap_alignment_stem");
+        let config = ExportConfig {
+            sample_rate: 8_000,
+            format: WavFormat::Float32,
+            range: ExportRange::FullSong,
+            tail_secs: 0.0,
+            ..ExportConfig::default()
+        };
+        let summary = export_tracks_to_wav(
+            &project,
+            &path,
+            config,
+            ExportOptions {
+                overwrite: true,
+                allow_missing_media: true,
+                ..ExportOptions::default()
+            },
+            &[track, ret],
+        )
+        .unwrap();
+        assert!(summary.peak_amplitude > 0.05);
+        let audio = crate::decode_audio_file(&path).unwrap();
+        let first = audio
+            .left
+            .iter()
+            .position(|sample| sample.abs() > 0.05)
+            .expect("impulse missing from stem");
+        assert_eq!(
+            first, 256,
+            "bus-bound stem tap was not aligned to the return stage"
+        );
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&source_path);
+    }
+
+    #[test]
+    fn master_mono_stem_does_not_fold_the_first_block() {
+        let source_path = temp_wav_path("mono_first_block_media");
+        let interleaved: Vec<f32> = (0..8_000).flat_map(|_| [0.5_f32, 0.0]).collect();
+        crate::audio_input::write_recording_wav(&source_path, 8_000, &interleaved).unwrap();
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        project.tracks[0].clips.clear();
+        project.tracks[0].volume = 1.0;
+        project.master_mono = true;
+        project
+            .add_audio_clip(track, "Take", source_path.to_string_lossy(), 0, 960)
+            .unwrap();
+        let path = temp_wav_path("mono_first_block_stem");
+        let config = ExportConfig {
+            sample_rate: 8_000,
+            format: WavFormat::Float32,
+            range: ExportRange::FullSong,
+            tail_secs: 0.0,
+            ..ExportConfig::default()
+        };
+        export_tracks_to_wav(
+            &project,
+            &path,
+            config,
+            ExportOptions {
+                overwrite: true,
+                allow_missing_media: true,
+                ..ExportOptions::default()
+            },
+            &[track],
+        )
+        .unwrap();
+        let audio = crate::decode_audio_file(&path).unwrap();
+        assert!(
+            audio.left[80].abs() > 0.05,
+            "left channel is missing: {}",
+            audio.left[80]
+        );
+        assert!(
+            audio.right[80].abs() < 0.01,
+            "master mono folded the first stem block: L {} R {}",
+            audio.left[80],
+            audio.right[80]
+        );
+        let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&source_path);
     }
 
