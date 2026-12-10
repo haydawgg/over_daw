@@ -288,6 +288,75 @@ fn builtin_entry() -> Result<PluginEntry, ClapHostError> {
         .map_err(|err| ClapHostError::EntryLoad(err.to_string()))
 }
 
+/// Whether a saved `bundle_path` can load on this machine as-is: an
+/// existing `.clap` inside a configured CLAP directory (or a built-in).
+#[must_use]
+pub fn bundle_path_loads_here(bundle_path: &str) -> bool {
+    let path = Path::new(bundle_path);
+    if is_builtin_bundle(path) {
+        return true;
+    }
+    lexically_normalized(path).is_some_and(|path| {
+        path.exists()
+            && path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("clap"))
+            && is_inside_search_paths(&path, &default_clap_search_paths())
+    })
+}
+
+/// Re-points third-party plug-ins whose saved `bundle_path` cannot load on
+/// this machine (a project from another OS, user account or install
+/// location) at a locally scanned bundle exposing the same CLAP
+/// `plugin_id`. State, parameters and automation are untouched. Plug-ins
+/// with no local match keep their saved path (and state) so saving never
+/// destroys them. Returns how many plug-ins were relinked.
+pub fn relink_missing_plugins(
+    project: &mut daw_core::Project,
+    discovered: &[DiscoveredClapPlugin],
+) -> usize {
+    let local = |cfg: &daw_core::ClapPluginConfig| -> Option<String> {
+        if bundle_path_loads_here(&cfg.bundle_path) {
+            return None;
+        }
+        discovered
+            .iter()
+            .find(|plugin| plugin.id == cfg.plugin_id)
+            .map(|plugin| plugin.path.display().to_string())
+    };
+    let mut relinked = 0;
+    for shared in &mut project.tracks {
+        let needs = shared
+            .clap_instrument
+            .iter()
+            .chain(&shared.clap_effects)
+            .chain(&shared.legacy_clap_effect)
+            .any(|cfg| local(cfg).is_some());
+        if !needs {
+            continue;
+        }
+        let track = &mut **shared;
+        for cfg in track
+            .clap_instrument
+            .iter_mut()
+            .chain(track.clap_effects.iter_mut())
+            .chain(track.legacy_clap_effect.iter_mut())
+        {
+            if let Some(path) = local(cfg) {
+                cfg.bundle_path = path;
+                relinked += 1;
+            }
+        }
+    }
+    for cfg in &mut project.master_effects {
+        if let Some(path) = local(cfg) {
+            cfg.bundle_path = path;
+            relinked += 1;
+        }
+    }
+    relinked
+}
+
 /// A 100 %-wet built-in reverb (or delay) for a new return track.
 #[must_use]
 pub fn builtin_return_effect(delay: bool) -> daw_core::ClapPluginConfig {
@@ -3915,5 +3984,59 @@ pub(crate) mod tests {
         assert_eq!(count(&node, false), 4);
         assert!(node.input_events.len() as usize > queued, "params kept");
         drums.deactivate_node(node);
+    }
+
+    #[test]
+    fn plugins_saved_on_another_machine_relink_by_plugin_id() {
+        let dir = std::env::temp_dir().join(format!("overdaw_relink_{}", std::process::id()));
+        let local_bundle = dir.join("Fancy.clap");
+        let mut project = daw_core::Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let foreign = daw_core::ClapPluginConfig {
+            bundle_path: "/Library/Audio/Plug-Ins/CLAP/Fancy.clap".to_owned(),
+            plugin_id: "com.example.fancy".to_owned(),
+            state_blob: vec![1, 2, 3].into(),
+            ..Default::default()
+        };
+        let unknown = daw_core::ClapPluginConfig {
+            bundle_path: "C:/Elsewhere/Gone.clap".to_owned(),
+            plugin_id: "com.example.gone".to_owned(),
+            ..Default::default()
+        };
+        let builtin = daw_core::ClapPluginConfig {
+            bundle_path: BUILTIN_BUNDLE_PATH.to_owned(),
+            plugin_id: "org.overdaw.eq".to_owned(),
+            ..Default::default()
+        };
+        project.track_mut(track).unwrap().clap_effects =
+            vec![foreign, unknown.clone(), builtin.clone()];
+        project.master_effects = vec![daw_core::ClapPluginConfig {
+            bundle_path: "/usr/lib/clap/Fancy.clap".to_owned(),
+            plugin_id: "com.example.fancy".to_owned(),
+            ..Default::default()
+        }];
+        let discovered = vec![DiscoveredClapPlugin {
+            path: local_bundle.clone(),
+            id: "com.example.fancy".to_owned(),
+            name: "Fancy".to_owned(),
+            vendor: None,
+            version: None,
+            description: None,
+            features: Vec::new(),
+            is_instrument: false,
+            is_effect: true,
+            has_sidechain: false,
+        }];
+        assert_eq!(relink_missing_plugins(&mut project, &discovered), 2);
+        let effects = &project.track(track).unwrap().clap_effects;
+        assert_eq!(effects[0].bundle_path, local_bundle.display().to_string());
+        assert_eq!(&*effects[0].state_blob, &[1, 2, 3], "state untouched");
+        assert_eq!(effects[1], unknown, "no local match keeps the saved path");
+        assert_eq!(effects[2], builtin);
+        assert_eq!(
+            project.master_effects[0].bundle_path,
+            local_bundle.display().to_string()
+        );
+        assert_eq!(relink_missing_plugins(&mut project, &[]), 0);
     }
 }

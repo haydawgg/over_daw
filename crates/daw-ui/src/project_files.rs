@@ -387,10 +387,31 @@ impl DawApp {
         } else {
             crate::EditorFocus::Timeline
         };
+        self.relink_plugins_to_local_installs(ui_time);
         self.sync_project_to_engine(true, Some(ui_time));
         // The new project's master params were just synced; clear any
         // delay/reverb tail ringing from the previous project.
         self.send_command(daw_core::Command::ResetMasterEffects);
+    }
+
+    /// Re-points plug-ins saved on another machine at locally scanned
+    /// bundles with the same CLAP id (see `relink_missing_plugins`). Not an
+    /// undo step: it repairs paths, and marks the project dirty so the fix
+    /// can be saved.
+    pub(crate) fn relink_plugins_to_local_installs(&mut self, ui_time: f64) -> usize {
+        let relinked =
+            daw_engine::clap_host::relink_missing_plugins(&mut self.project, &self.clap.discovered);
+        if relinked > 0 {
+            self.update_dirty_state();
+            self.set_status(
+                format!(
+                    "Relinked {relinked} plug-in(s) to this computer's installed copies                      (matched by plug-in ID)"
+                ),
+                false,
+                ui_time,
+            );
+        }
+        relinked
     }
 
     pub(crate) fn save_project_or_pick(&mut self, before_action: bool, ui_time: f64) {

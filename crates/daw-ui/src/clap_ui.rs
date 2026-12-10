@@ -25,6 +25,8 @@ enum ChainEdit {
 pub(crate) struct ClapHosting {
     pub(crate) discovered: Vec<DiscoveredClapPlugin>,
     pub(crate) scan_rx: Option<mpsc::Receiver<Vec<DiscoveredClapPlugin>>>,
+    /// A background scan already ran to relink foreign plug-in paths.
+    pub(crate) auto_scanned: bool,
     pub(crate) editor_slot: Option<(u64, ClapPluginRole)>,
     pub(crate) param_filter: String,
     /// `(instance_id, fetched_at, params)` for the open CLAP editor. Listing parameters
@@ -55,6 +57,7 @@ impl Default for ClapHosting {
         Self {
             discovered: daw_engine::clap_host::builtin_clap_plugins(),
             scan_rx: None,
+            auto_scanned: false,
             editor_slot: None,
             param_filter: String::new(),
             param_cache: None,
@@ -89,6 +92,11 @@ impl DawApp {
                     false,
                     ui_time,
                 );
+                // Plug-ins that failed to load from a foreign path may now
+                // resolve by ID; remount them.
+                if self.relink_plugins_to_local_installs(ui_time) > 0 {
+                    self.sync_clap_plugins_to_engine(Some(ui_time));
+                }
             }
             Err(mpsc::TryRecvError::Empty) => {
                 ctx.request_repaint_after(Duration::from_millis(50));
