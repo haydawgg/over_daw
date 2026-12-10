@@ -1,0 +1,406 @@
+//! MIDI Learn: bind hardware CCs/notes to mixer, transport, macro and CLAP
+//! parameters, then apply incoming values to the project and engine.
+
+use daw_core::{
+    MAX_MIDI_MAPPINGS, MidiControlSource, MidiLearnSourceKind, MidiLearnTarget, MidiMapping,
+    TaggedMidiEvent,
+};
+use daw_engine::clap_host::ClapTrackCommand;
+
+use crate::DawApp;
+
+pub(crate) fn midi_target_label(target: &MidiLearnTarget) -> String {
+    match target {
+        MidiLearnTarget::TransportPlay => "Transport Play".to_owned(),
+        MidiLearnTarget::TransportStop => "Transport Stop".to_owned(),
+        MidiLearnTarget::TransportRecord => "Transport Record".to_owned(),
+        MidiLearnTarget::MasterVolume => "Master Volume".to_owned(),
+        MidiLearnTarget::TrackVolume { track_id } => format!("Track {track_id} Volume"),
+        MidiLearnTarget::TrackPan { track_id } => format!("Track {track_id} Pan"),
+        MidiLearnTarget::TrackMute { track_id } => format!("Track {track_id} Mute"),
+        MidiLearnTarget::TrackSolo { track_id } => format!("Track {track_id} Solo"),
+        MidiLearnTarget::TrackSend {
+            track_id,
+            return_id,
+        } => format!("Track {track_id} Send {return_id}"),
+        MidiLearnTarget::TrackMacro {
+            track_id,
+            mod_index,
+        } => {
+            format!("Track {track_id} Macro {}", mod_index + 1)
+        }
+        MidiLearnTarget::ClapParam {
+            track_id,
+            slot,
+            param_id,
+        } => format!("Track {track_id} Plug-in Slot {slot} Param {param_id}"),
+    }
+}
+
+impl DawApp {
+    /// Sends the current learned-CC bitmap so instruments do not also react
+    /// to knobs that MIDI Learn owns.
+    pub(crate) fn sync_consumed_midi_ccs(&mut self) {
+        let mut mask_by_channel = [[0_u64; 2]; 16];
+        for mapping in &self.project.midi_mappings {
+            if let MidiLearnSourceKind::Cc(cc) = mapping.source.kind {
+                let channel = usize::from(mapping.source.channel.min(15));
+                mask_by_channel[channel][usize::from(cc) / 64] |= 1_u64 << (cc % 64);
+            }
+        }
+        self.send_command(daw_core::Command::SetConsumedMidiCcs { mask_by_channel });
+    }
+
+    /// Arms `target`; the next incoming CC or note creates a mapping.
+    pub(crate) fn arm_midi_learn(&mut self, target: MidiLearnTarget, ui_time: f64) {
+        self.midi_learn_target = Some(target);
+        self.set_status(
+            "MIDI Learn: move a hardware knob or play a note",
+            false,
+            ui_time,
+        );
+    }
+
+    /// Handles one incoming event while learning. Returns true when the
+    /// event created a mapping (and should not also drive a mapping).
+    pub(crate) fn handle_midi_learn(&mut self, event: &TaggedMidiEvent, ui_time: f64) -> bool {
+        if !self.midi_learn_mode {
+            return false;
+        }
+        let Some(target) = self.midi_learn_target.clone() else {
+            return false;
+        };
+        let kind = match event.event {
+            daw_core::LiveMidiEvent::ControlChange { cc, .. } => MidiLearnSourceKind::Cc(cc),
+            daw_core::LiveMidiEvent::NoteOn { pitch, velocity } if velocity > 0 => {
+                MidiLearnSourceKind::Note(pitch)
+            }
+            _ => return false,
+        };
+        let source = MidiControlSource {
+            channel: event.channel.min(15),
+            kind,
+        };
+        let before = self.project.clone();
+        self.project
+            .midi_mappings
+            .retain(|mapping| mapping.source != source);
+        self.project.midi_mappings.push(MidiMapping {
+            source,
+            target,
+            min: 0.0,
+            max: 1.0,
+            invert: false,
+        });
+        self.project.midi_mappings.truncate(MAX_MIDI_MAPPINGS);
+        self.history.record_snapshot(&before);
+        self.update_dirty_state();
+        self.sync_consumed_midi_ccs();
+        self.midi_learn_target = None;
+        self.set_status("MIDI mapping learned", false, ui_time);
+        true
+    }
+
+    /// Applies every matching mapping for one hardware event.
+    pub(crate) fn apply_midi_mappings(&mut self, event: &TaggedMidiEvent, ui_time: f64) {
+        if self.project.midi_mappings.is_empty() {
+            return;
+        }
+        let (value, rising) = match event.event {
+            daw_core::LiveMidiEvent::ControlChange { value, .. } => {
+                (f32::from(value) / 127.0, value >= 64)
+            }
+            daw_core::LiveMidiEvent::NoteOn { velocity, .. } => {
+                (f32::from(velocity) / 127.0, velocity > 0)
+            }
+            _ => return,
+        };
+        let sources: Vec<MidiLearnSourceKind> = self
+            .project
+            .midi_mappings
+            .iter()
+            .map(|m| m.source.kind)
+            .collect();
+        let _ = sources;
+        let mappings: Vec<MidiMapping> = self
+            .project
+            .midi_mappings
+            .iter()
+            .filter(|mapping| {
+                mapping.source.channel == event.channel.min(15)
+                    && match (mapping.source.kind, event.event) {
+                        (
+                            MidiLearnSourceKind::Cc(cc),
+                            daw_core::LiveMidiEvent::ControlChange { cc: event_cc, .. },
+                        ) => cc == event_cc,
+                        (
+                            MidiLearnSourceKind::Note(note),
+                            daw_core::LiveMidiEvent::NoteOn { pitch, .. },
+                        ) => note == pitch,
+                        _ => false,
+                    }
+            })
+            .cloned()
+            .collect();
+        if mappings.is_empty() {
+            return;
+        }
+        let before = self.project.clone();
+        let mut changed = false;
+        for mapping in mappings {
+            let mut norm = mapping.min + (mapping.max - mapping.min) * value;
+            if mapping.invert {
+                norm = mapping.min + mapping.max - norm;
+            }
+            changed |= self.apply_midi_target(&mapping.target, norm, rising, ui_time);
+        }
+        if changed {
+            self.history.record_snapshot(&before);
+            self.update_dirty_state();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_midi_target(
+        &mut self,
+        target: &MidiLearnTarget,
+        value: f32,
+        rising: bool,
+        ui_time: f64,
+    ) -> bool {
+        let value = value.clamp(0.0, 1.0);
+        match target {
+            MidiLearnTarget::TransportPlay => {
+                if rising {
+                    self.project.transport.playing = true;
+                    self.send_command(daw_core::Command::SetPlaying(true));
+                    return true;
+                }
+                false
+            }
+            MidiLearnTarget::TransportStop => {
+                if rising {
+                    self.project.transport.playing = false;
+                    self.send_command(daw_core::Command::SetPlaying(false));
+                    return true;
+                }
+                false
+            }
+            MidiLearnTarget::TransportRecord => {
+                if rising {
+                    if self.recording.session.is_some() {
+                        self.finish_recording(ui_time, true);
+                    } else {
+                        self.start_recording(ui_time);
+                    }
+                    return true;
+                }
+                false
+            }
+            MidiLearnTarget::MasterVolume => {
+                self.project.master_volume = value * 1.5;
+                self.send_command(daw_core::Command::SetMasterVolume(
+                    self.project.master_volume,
+                ));
+                self.note_auto_write(
+                    daw_core::MASTER_BUS_ID,
+                    crate::auto_write::AutoLaneKind::Volume,
+                    self.project.master_volume,
+                    ui_time,
+                );
+                true
+            }
+            MidiLearnTarget::TrackVolume { track_id } => {
+                let Some(track) = self.project.track_mut(*track_id) else {
+                    return false;
+                };
+                track.volume = value * 1.5;
+                let volume = track.volume;
+                self.send_command(daw_core::Command::SetTrackVolume {
+                    track_id: *track_id,
+                    volume,
+                });
+                self.note_auto_write(
+                    *track_id,
+                    crate::auto_write::AutoLaneKind::Volume,
+                    volume,
+                    ui_time,
+                );
+                true
+            }
+            MidiLearnTarget::TrackPan { track_id } => {
+                let Some(track) = self.project.track_mut(*track_id) else {
+                    return false;
+                };
+                let pan = value * 2.0 - 1.0;
+                track.pan = pan;
+                self.send_command(daw_core::Command::SetTrackPan {
+                    track_id: *track_id,
+                    pan,
+                });
+                self.note_auto_write(
+                    *track_id,
+                    crate::auto_write::AutoLaneKind::Pan,
+                    pan,
+                    ui_time,
+                );
+                true
+            }
+            MidiLearnTarget::TrackMute { track_id } => {
+                if !rising {
+                    return false;
+                }
+                let Some(track) = self.project.track_mut(*track_id) else {
+                    return false;
+                };
+                track.muted = !track.muted;
+                let muted = track.muted;
+                self.send_command(daw_core::Command::SetTrackMute {
+                    track_id: *track_id,
+                    muted,
+                });
+                true
+            }
+            MidiLearnTarget::TrackSolo { track_id } => {
+                if !rising {
+                    return false;
+                }
+                let Some(track) = self.project.track_mut(*track_id) else {
+                    return false;
+                };
+                track.solo = !track.solo;
+                let solo = track.solo;
+                self.send_command(daw_core::Command::SetTrackSolo {
+                    track_id: *track_id,
+                    solo,
+                });
+                true
+            }
+            MidiLearnTarget::TrackSend {
+                track_id,
+                return_id,
+            } => {
+                if !self.project.set_send_level(*track_id, *return_id, value) {
+                    return false;
+                }
+                if let Some(track) = self.project.track(*track_id) {
+                    let (kind, output_bus, sends) = track.routing();
+                    self.send_command(daw_core::Command::SetTrackRouting {
+                        track_id: *track_id,
+                        kind,
+                        output_bus,
+                        sends,
+                    });
+                }
+                self.note_auto_write(
+                    *track_id,
+                    crate::auto_write::AutoLaneKind::Send {
+                        return_id: *return_id,
+                    },
+                    value,
+                    ui_time,
+                );
+                true
+            }
+            MidiLearnTarget::TrackMacro {
+                track_id,
+                mod_index,
+            } => {
+                let Some(track) = self.project.track_mut(*track_id) else {
+                    return false;
+                };
+                let Some(modulator) = track.modulators.get_mut(usize::from(*mod_index)) else {
+                    return false;
+                };
+                if let daw_core::ModSource::Macro { value: macro_value } = &mut modulator.source {
+                    *macro_value = value;
+                    let modulators = track.fixed_modulators();
+                    self.send_command(daw_core::Command::SetTrackModulators {
+                        track_id: *track_id,
+                        modulators,
+                    });
+                    return true;
+                }
+                false
+            }
+            MidiLearnTarget::ClapParam {
+                track_id,
+                slot,
+                param_id,
+            } => {
+                let info = self
+                    .project
+                    .track(*track_id)
+                    .and_then(|track| {
+                        track
+                            .param_automation
+                            .iter()
+                            .find(|lane| lane.slot == *slot && lane.param_id == *param_id)
+                    })
+                    .map(|lane| (lane.min, lane.max, lane.stepped));
+                let Some((min, max, stepped)) = info else {
+                    return false;
+                };
+                let mut param_value = min + f64::from(value) * (max - min);
+                if stepped {
+                    param_value = param_value.round();
+                }
+                let role = if *slot == 0 {
+                    daw_engine::clap_host::ClapPluginRole::Instrument
+                } else {
+                    daw_engine::clap_host::ClapPluginRole::Effect(slot - 1)
+                };
+                if let Some(channels) = &mut self.channels {
+                    channels.clap_cmd_tx.send(ClapTrackCommand::SetParam {
+                        track_id: *track_id,
+                        role,
+                        param_id: *param_id,
+                        value: param_value,
+                    });
+                }
+                self.note_auto_write(
+                    *track_id,
+                    crate::auto_write::AutoLaneKind::Param {
+                        slot: *slot,
+                        param_id: *param_id,
+                        min,
+                        max,
+                        stepped,
+                        name: String::new(),
+                    },
+                    value,
+                    ui_time,
+                );
+                true
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn learned_cc_drives_track_volume_and_undo_removes_the_mapping() {
+        let mut app = DawApp::new();
+        app.midi_learn_mode = true;
+        let track = app.project.tracks[0].id;
+        app.arm_midi_learn(MidiLearnTarget::TrackVolume { track_id: track }, 0.0);
+        let event = TaggedMidiEvent {
+            port_index: 0,
+            channel: 0,
+            event: daw_core::LiveMidiEvent::ControlChange { cc: 7, value: 127 },
+        };
+        assert!(app.handle_midi_learn(&event, 0.0));
+        assert_eq!(app.project.midi_mappings.len(), 1);
+        app.apply_midi_mappings(&event, 0.1);
+        assert!((app.project.track(track).unwrap().volume - 1.5).abs() < 1e-4);
+
+        let undone = app.history.undo(&app.project).unwrap();
+        assert_eq!(undone.midi_mappings.len(), 1, "volume edit undone first");
+        assert!((undone.track(track).unwrap().volume - 0.8).abs() < 1e-4);
+        let undone = app.history.undo(&undone).unwrap();
+        assert!(undone.midi_mappings.is_empty(), "mapping removed too");
+    }
+}

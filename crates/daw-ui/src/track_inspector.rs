@@ -87,7 +87,10 @@ impl DawApp {
                 let mut synth_gesture = false;
                 let mut synth_discrete = false;
                 let mut arm_request: Option<(u64, bool)> = None;
+                let mut midi_routing_changed = false;
 
+                let midi_input_ports = self.midi.available_ports.clone();
+                let midi_output_ports = self.enabled_midi_output_ports.clone();
                 let inspector_returns: Vec<(u64, String)> =
                     self.project.tracks.iter().filter(|t| t.is_return()).map(|t| (t.id, t.name.clone())).collect();
                 let inspector_groups: Vec<(u64, String)> =
@@ -207,6 +210,114 @@ impl DawApp {
                             .clicked()
                         {
                             track.monitor_input = !track.monitor_input;
+                            synth_discrete = true;
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        theme::caption_fixed(ui, "MIDI In");
+                        let port = track
+                            .midi_input_port
+                            .clone()
+                            .unwrap_or_else(|| "All ports".to_owned());
+                        let mut chosen_port: Option<Option<String>> = None;
+                        theme::Dropdown::new(format!("midi_in_port_{tid}"), &port)
+                            .small()
+                            .width(150.0)
+                            .tooltip("Hardware MIDI input port this track listens to")
+                            .show(ui, |ui| {
+                                if ui
+                                    .selectable_label(port == "All ports", "All ports")
+                                    .clicked()
+                                {
+                                    chosen_port = Some(None);
+                                    ui.close();
+                                }
+                                for name in &midi_input_ports {
+                                    if ui.selectable_label(&port == name, name).clicked() {
+                                        chosen_port = Some(Some(name.clone()));
+                                        ui.close();
+                                    }
+                                }
+                            });
+                        if let Some(choice) = chosen_port {
+                            track.midi_input_port = choice;
+                            midi_routing_changed = true;
+                            synth_discrete = true;
+                        }
+                        let channel = track
+                            .midi_input_channel
+                            .map_or_else(|| "Omni".to_owned(), |c| format!("Ch {}", c + 1));
+                        let mut chosen_channel: Option<Option<u8>> = None;
+                        theme::Dropdown::new(format!("midi_in_ch_{tid}"), channel)
+                            .small()
+                            .width(70.0)
+                            .tooltip("MIDI channel filter (Omni receives every channel)")
+                            .show(ui, |ui| {
+                                if ui
+                                    .selectable_label(track.midi_input_channel.is_none(), "Omni")
+                                    .clicked()
+                                {
+                                    chosen_channel = Some(None);
+                                    ui.close();
+                                }
+                                for ch in 0..16_u8 {
+                                    if ui
+                                        .selectable_label(
+                                            track.midi_input_channel == Some(ch),
+                                            format!("Ch {}", ch + 1),
+                                        )
+                                        .clicked()
+                                    {
+                                        chosen_channel = Some(Some(ch));
+                                        ui.close();
+                                    }
+                                }
+                            });
+                        if let Some(choice) = chosen_channel {
+                            track.midi_input_channel = choice;
+                            midi_routing_changed = true;
+                            synth_discrete = true;
+                        }
+                        ui.add_space(6.0);
+                        theme::caption_fixed(ui, "Out");
+                        let port = track
+                            .midi_output_port
+                            .clone()
+                            .unwrap_or_else(|| "Off".to_owned());
+                        let mut chosen_output: Option<Option<String>> = None;
+                        theme::Dropdown::new(format!("midi_out_port_{tid}"), &port)
+                            .small()
+                            .width(130.0)
+                            .tooltip("Send this track's notes and CCs to hardware MIDI")
+                            .show(ui, |ui| {
+                                if ui.selectable_label(port == "Off", "Off").clicked() {
+                                    chosen_output = Some(None);
+                                    ui.close();
+                                }
+                                for name in &midi_output_ports {
+                                    if ui.selectable_label(&port == name, name).clicked() {
+                                        chosen_output = Some(Some(name.clone()));
+                                        ui.close();
+                                    }
+                                }
+                            });
+                        if let Some(choice) = chosen_output {
+                            track.midi_output_port = choice;
+                            midi_routing_changed = true;
+                            synth_discrete = true;
+                        }
+                        let mut out_channel = i32::from(track.midi_output_channel) + 1;
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut out_channel)
+                                    .range(1..=16)
+                                    .prefix("Ch "),
+                            )
+                            .changed()
+                        {
+                            track.midi_output_channel =
+                                u8::try_from(out_channel - 1).unwrap_or(0).min(15);
+                            midi_routing_changed = true;
                             synth_discrete = true;
                         }
                     });
@@ -815,6 +926,10 @@ impl DawApp {
                 }
                 if let Some((track_id, armed)) = arm_request {
                     set_track_armed(&mut self.project, track_id, armed);
+                    midi_routing_changed = true;
+                }
+                if midi_routing_changed {
+                    self.sync_armed_track();
                 }
 
                 // Master volume and output live in the transport bar (every view) and

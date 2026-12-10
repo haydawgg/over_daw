@@ -190,6 +190,8 @@ pub fn describe_change(before: &Project, after: &Project) -> String {
         Some("Master Reverb")
     } else if before.master_effects != after.master_effects {
         Some("Master Plug-in")
+    } else if before.midi_mappings != after.midi_mappings {
+        Some("MIDI Mapping")
     } else if before.master_mono != after.master_mono {
         Some("Master Mono")
     } else if before.master_volume_automation != after.master_volume_automation {

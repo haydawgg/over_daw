@@ -14,6 +14,7 @@ pub mod host;
 pub mod loudness;
 pub mod metronome;
 pub mod midi_in;
+pub mod midi_out;
 pub mod note_fx;
 pub mod sequencer;
 pub mod synth;
@@ -45,8 +46,10 @@ pub use host::{
     list_input_devices, list_output_devices, query_output_capabilities,
 };
 pub use midi_in::{
-    MidiInputError, MidiInputHost, TimedMidiEvent, list_midi_input_ports, parse_midi_bytes,
+    MidiInputError, MidiInputHost, MultiMidiInputHost, TimedMidiEvent, list_midi_input_ports,
+    parse_midi_bytes, parse_midi_bytes_with_channel,
 };
+pub use midi_out::{MidiOutputError, MidiOutputHost, list_midi_output_ports};
 pub use sequencer::{AudioRenderContext, NoteSink, Sequencer};
 pub use synth::{MAX_VOICES, NoteSource, Synth};
 pub use tempo_clip::TempoClipRender;

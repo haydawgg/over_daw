@@ -7,9 +7,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use daw_core::{
     AudioClipSchedule, Command, DecodedAudio, FilterParams, FixedTrackModulator, Garbage,
-    LiveMidiEvent, LoopRegion, MAX_MOD_TARGETS, MAX_MODULATORS, MAX_RETURNS, MAX_TRACKS, ModSource,
-    ModTarget, NoteFxConfig, PreparedAudioClips, Project, SequenceData, SharedTelemetry,
-    SynthPatch, TimeSignature, TrackPeakSnapshot, monotonic_ns,
+    LiveMidiEvent, LoopRegion, MAX_MIDI_IN_PORTS, MAX_MOD_TARGETS, MAX_MODULATORS, MAX_RETURNS,
+    MAX_TRACKS, MidiOutPacket, ModSource, ModTarget, NoteFxConfig, PreparedAudioClips, Project,
+    SequenceData, SharedTelemetry, SynthPatch, TaggedMidiEvent, TimeSignature, TrackPeakSnapshot,
+    monotonic_ns,
 };
 use rtrb::{Consumer, Producer, RingBuffer};
 
@@ -53,7 +54,12 @@ const GARBAGE_OVERFLOW_SLOTS: usize = 16;
 /// UI-side endpoints returned when constructing [`AudioEngine`].
 pub struct EngineChannels {
     pub cmd_tx: Producer<Command>,
+    /// Legacy single-port input (kept for tests and simple hosts).
     pub midi_tx: Producer<LiveMidiEvent>,
+    /// Per-port tagged MIDI input for up to [`MAX_MIDI_IN_PORTS`] devices.
+    pub midi_in_txs: [Producer<TaggedMidiEvent>; MAX_MIDI_IN_PORTS],
+    /// Outgoing hardware MIDI messages for the UI's output host.
+    pub midi_out_rx: Consumer<MidiOutPacket>,
     pub armed_track_id: Arc<AtomicU64>,
     pub telemetry: Arc<SharedTelemetry>,
     pub garbage_rx: Consumer<Garbage>,
@@ -168,6 +174,14 @@ struct TrackChannel {
     is_group: bool,
     /// Group bus this track sums into (0 = Master).
     output_bus: u64,
+    /// Live MIDI routing: enabled port mask, optional channel filter, and
+    /// whether this track receives live input.
+    midi_in_port_mask: u8,
+    midi_in_channel: Option<u8>,
+    midi_armed: bool,
+    /// Hardware MIDI output port and channel (`None` = no output).
+    midi_out_port: Option<u8>,
+    midi_out_channel: u8,
     /// Post-fader (or pre-fader) sends `(return_id, target level, pre_fader)`; id 0 is unused.
     sends: [(u64, f32, bool); MAX_RETURNS],
     send_current: [f32; MAX_RETURNS],
@@ -246,6 +260,11 @@ impl TrackChannel {
             is_return: false,
             is_group: false,
             output_bus: 0,
+            midi_in_port_mask: 0xFF,
+            midi_in_channel: None,
+            midi_armed: false,
+            midi_out_port: None,
+            midi_out_channel: 0,
             sends: [(0, 0.0, false); MAX_RETURNS],
             send_current: [0.0; MAX_RETURNS],
             out_l: vec![0.0; MAX_BLOCK_FRAMES],
@@ -303,6 +322,11 @@ impl TrackChannel {
         self.is_return = false;
         self.is_group = false;
         self.output_bus = 0;
+        self.midi_in_port_mask = 0xFF;
+        self.midi_in_channel = None;
+        self.midi_armed = false;
+        self.midi_out_port = None;
+        self.midi_out_channel = 0;
         self.sends = [(0, 0.0, false); MAX_RETURNS];
         self.send_current = [0.0; MAX_RETURNS];
         self.out_l.fill(0.0);
@@ -368,6 +392,8 @@ struct TrackMixer {
     pending_fx_count: usize,
     pending_mods: [(u64, f32, [ModTarget; MAX_MOD_TARGETS], usize); MAX_TRACKS * MAX_MODULATORS],
     pending_mods_count: usize,
+    /// Hardware MIDI output queue (UI-owned consumer).
+    midi_out_tx: Producer<MidiOutPacket>,
 }
 
 enum AudioClips {
@@ -385,7 +411,7 @@ impl AudioClips {
 }
 
 impl TrackMixer {
-    fn new(sample_rate: u32) -> Self {
+    fn new(sample_rate: u32, midi_out_tx: Producer<MidiOutPacket>) -> Self {
         let channels = (0..MAX_TRACKS)
             .map(|_| TrackChannel::new(sample_rate))
             .collect();
@@ -435,6 +461,7 @@ impl TrackMixer {
                 0,
             ); MAX_TRACKS * MAX_MODULATORS],
             pending_mods_count: 0,
+            midi_out_tx,
         }
     }
 
@@ -918,6 +945,26 @@ impl TrackMixer {
         self.metronome.clear_delay();
     }
 
+    /// Queues one hardware MIDI message for a track's configured output.
+    fn queue_midi_out(&mut self, track_id: u64, kind: u8, data1: u8, data2: u8) {
+        let Some(slot) = self
+            .channels
+            .iter()
+            .find(|slot| slot.in_use && slot.track_id == track_id)
+        else {
+            return;
+        };
+        let Some(port_index) = slot.midi_out_port else {
+            return;
+        };
+        let channel = slot.midi_out_channel.min(15);
+        let _ = self.midi_out_tx.push(MidiOutPacket {
+            port_index,
+            bytes: [kind | channel, data1 & 0x7F, data2 & 0x7F],
+            len: 3,
+        });
+    }
+
     fn find_slot_mut(&mut self, track_id: u64) -> Option<&mut TrackChannel> {
         self.channels
             .iter_mut()
@@ -1177,6 +1224,12 @@ impl TrackMixer {
 
     fn all_notes_off(&mut self) {
         for index in 0..self.channels.len() {
+            if self.channels[index].in_use && self.channels[index].midi_out_port.is_some() {
+                let track_id = self.channels[index].track_id;
+                self.queue_midi_out(track_id, 0xB0, 123, 0);
+            }
+        }
+        for index in 0..self.channels.len() {
             if !self.channels[index].in_use {
                 continue;
             }
@@ -1241,6 +1294,7 @@ impl NoteSink for TrackMixer {
         source: NoteSource,
         note_id: Option<u64>,
     ) {
+        self.queue_midi_out(track_id, 0x90, pitch, velocity.max(1));
         let Some(slot) = self
             .channels
             .iter_mut()
@@ -1289,6 +1343,7 @@ impl NoteSink for TrackMixer {
     }
 
     fn note_off(&mut self, track_id: u64, pitch: u8, source: NoteSource, note_id: Option<u64>) {
+        self.queue_midi_out(track_id, 0x80, pitch, 0);
         let fx_active = self
             .find_slot_mut(track_id)
             .is_some_and(|slot| slot.note_fx.has_enabled());
@@ -1319,6 +1374,7 @@ impl NoteSink for TrackMixer {
     }
 
     fn control_change(&mut self, track_id: u64, cc: u8, value: u8, source: NoteSource) {
+        self.queue_midi_out(track_id, 0xB0, cc, value);
         if let Some(slot) = self.find_slot_mut(track_id) {
             slot.synth.control_change(cc, value, source);
         }
@@ -1326,6 +1382,13 @@ impl NoteSink for TrackMixer {
     }
 
     fn pitch_bend(&mut self, track_id: u64, bend: i16, source: NoteSource) {
+        let value = u16::try_from(i32::from(bend.clamp(-8192, 8191)) + 8192).unwrap_or(8192);
+        self.queue_midi_out(
+            track_id,
+            0xE0,
+            (value & 0x7F) as u8,
+            ((value >> 7) & 0x7F) as u8,
+        );
         if let Some(slot) = self.find_slot_mut(track_id) {
             slot.synth.pitch_bend(bend, source);
         }
@@ -2049,6 +2112,8 @@ pub struct AudioEngine {
     scratch_right: Vec<f32>,
     cmd_rx: Consumer<Command>,
     midi_rx: Consumer<LiveMidiEvent>,
+    midi_in_rxs: [Consumer<TaggedMidiEvent>; MAX_MIDI_IN_PORTS],
+    consumed_midi_ccs: [[u64; 2]; 16],
     armed_track_id: Arc<AtomicU64>,
     midi_held_track: [u64; 128],
     telemetry: Arc<SharedTelemetry>,
@@ -2193,6 +2258,18 @@ impl AudioEngine {
         let sample_rate = sample_rate.max(1);
         let (cmd_tx, cmd_rx) = RingBuffer::new(RING_CAPACITY);
         let (midi_tx, midi_rx) = RingBuffer::new(RING_CAPACITY);
+        let mut midi_in_pairs = Vec::with_capacity(MAX_MIDI_IN_PORTS);
+        for _ in 0..MAX_MIDI_IN_PORTS {
+            midi_in_pairs.push(RingBuffer::<TaggedMidiEvent>::new(RING_CAPACITY));
+        }
+        let (midi_in_tx_vec, midi_in_rx_vec): (Vec<_>, Vec<_>) = midi_in_pairs.into_iter().unzip();
+        let midi_in_txs: [Producer<TaggedMidiEvent>; MAX_MIDI_IN_PORTS] = midi_in_tx_vec
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("one producer per MIDI input port"));
+        let midi_in_rxs: [Consumer<TaggedMidiEvent>; MAX_MIDI_IN_PORTS] = midi_in_rx_vec
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("one consumer per MIDI input port"));
+        let (midi_out_tx, midi_out_rx) = RingBuffer::new(RING_CAPACITY);
         let (garbage_tx, garbage_rx) = RingBuffer::new(RING_CAPACITY);
         let (clap_cmd_tx, clap_cmd_rx) = RingBuffer::new(RING_CAPACITY);
         let (clap_garbage_tx, clap_garbage_rx) = RingBuffer::new(RING_CAPACITY);
@@ -2207,7 +2284,7 @@ impl AudioEngine {
 
         let engine = Self {
             sequencer,
-            mixer: TrackMixer::new(sample_rate),
+            mixer: TrackMixer::new(sample_rate, midi_out_tx),
             master_delay: StereoDelay::new(sample_rate),
             master_reverb: StereoReverb::new(sample_rate),
             sample_rate,
@@ -2223,6 +2300,8 @@ impl AudioEngine {
             scratch_right: vec![0.0; MAX_BLOCK_FRAMES],
             cmd_rx,
             midi_rx,
+            midi_in_rxs,
+            consumed_midi_ccs: [[0; 2]; 16],
             armed_track_id: Arc::clone(&armed_track_id),
             midi_held_track: [0; 128],
             telemetry: Arc::clone(&telemetry),
@@ -2243,6 +2322,8 @@ impl AudioEngine {
         let channels = EngineChannels {
             cmd_tx,
             midi_tx,
+            midi_in_txs,
+            midi_out_rx,
             armed_track_id,
             telemetry,
             garbage_rx,
@@ -2555,115 +2636,153 @@ impl AudioEngine {
     }
 
     fn drain_midi_events(&mut self) {
-        let armed_id = self.armed_track_id.load(Ordering::Relaxed);
-        while let Ok(ev) = self.midi_rx.pop() {
-            match ev {
-                LiveMidiEvent::NoteOn { pitch, velocity } => {
-                    let pitch = pitch.min(127);
-                    let idx = pitch as usize;
-                    let prev_track = self.midi_held_track[idx];
-                    if prev_track != 0 && prev_track != armed_id {
+        for port in 0..MAX_MIDI_IN_PORTS {
+            while let Ok(tagged) = self.midi_in_rxs[port].pop() {
+                self.handle_live_midi(tagged.port_index, tagged.channel, tagged.event);
+            }
+        }
+        // Legacy single-port producer (tests and simple hosts).
+        while let Ok(event) = self.midi_rx.pop() {
+            self.handle_live_midi(0, 0, event);
+        }
+    }
+
+    /// Tracks that should receive a live event from `port` on `channel`.
+    fn midi_targets(&self, port: u8, channel: u8, out: &mut [u64; MAX_TRACKS]) -> usize {
+        let bit = 1_u8.checked_shl(u32::from(port)).unwrap_or(0);
+        let mut count = 0_usize;
+        for slot in &self.mixer.channels {
+            if slot.in_use
+                && slot.midi_armed
+                && slot.midi_in_port_mask & bit != 0
+                && slot.midi_in_channel.is_none_or(|filter| filter == channel)
+                && slot.track_id != 0
+                && count < out.len()
+                && !out[..count].contains(&slot.track_id)
+            {
+                out[count] = slot.track_id;
+                count += 1;
+            }
+        }
+        if count == 0 {
+            let armed = self.armed_track_id.load(Ordering::Relaxed);
+            if armed != 0 {
+                let allowed = self
+                    .mixer
+                    .channels
+                    .iter()
+                    .find(|slot| slot.in_use && slot.track_id == armed)
+                    .is_none_or(|slot| {
+                        slot.midi_in_port_mask & bit != 0
+                            && slot.midi_in_channel.is_none_or(|filter| filter == channel)
+                    });
+                if allowed && count < out.len() {
+                    out[count] = armed;
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    fn handle_live_midi(&mut self, port: u8, channel: u8, event: LiveMidiEvent) {
+        let mut targets = [0_u64; MAX_TRACKS];
+        let count = self.midi_targets(port, channel, &mut targets);
+        match event {
+            LiveMidiEvent::NoteOn { pitch, velocity } => {
+                let pitch = pitch.min(127);
+                let index = pitch as usize;
+                let previous = self.midi_held_track[index];
+                if previous != 0 && !targets[..count].contains(&previous) {
+                    self.mixer.note_off(previous, pitch, NoteSource::Live, None);
+                }
+                if count > 0 {
+                    self.midi_held_track[index] = targets[0];
+                    for &track_id in &targets[..count] {
                         self.mixer
-                            .note_off(prev_track, pitch, NoteSource::Live, None);
+                            .note_on(track_id, pitch, velocity, NoteSource::Live, None);
                     }
-                    if armed_id != 0 {
-                        self.midi_held_track[idx] = armed_id;
-                        self.mixer
-                            .note_on(armed_id, pitch, velocity, NoteSource::Live, None);
-                    } else {
-                        self.midi_held_track[idx] = 0;
+                } else {
+                    self.midi_held_track[index] = 0;
+                }
+            }
+            LiveMidiEvent::NoteOff { pitch } => {
+                let pitch = pitch.min(127);
+                let index = pitch as usize;
+                let held = std::mem::take(&mut self.midi_held_track[index]);
+                let mut released = [0_u64; MAX_TRACKS + 1];
+                let mut released_count = 0_usize;
+                for &track_id in &targets[..count] {
+                    if released_count < released.len() {
+                        released[released_count] = track_id;
+                        released_count += 1;
                     }
                 }
-                LiveMidiEvent::NoteOff { pitch } => {
-                    let pitch = pitch.min(127);
-                    let idx = pitch as usize;
-                    let target = if self.midi_held_track[idx] != 0 {
-                        self.midi_held_track[idx]
-                    } else {
-                        armed_id
+                if held != 0 && !released[..released_count].contains(&held) {
+                    released[released_count] = held;
+                    released_count += 1;
+                }
+                for &track_id in &released[..released_count] {
+                    self.mixer.note_off(track_id, pitch, NoteSource::Live, None);
+                }
+            }
+            LiveMidiEvent::ControlChange { cc, value } => {
+                let consumed = (self.consumed_midi_ccs[usize::from(channel.min(15))]
+                    [usize::from(cc) / 64]
+                    >> (cc % 64))
+                    & 1
+                    != 0;
+                if consumed {
+                    return;
+                }
+                if cc == 64 {
+                    let mut broadcast = targets;
+                    let mut broadcast_count = count;
+                    let mut push = |track_id: u64| {
+                        if track_id != 0
+                            && broadcast_count < broadcast.len()
+                            && !broadcast[..broadcast_count].contains(&track_id)
+                        {
+                            broadcast[broadcast_count] = track_id;
+                            broadcast_count += 1;
+                        }
                     };
-                    self.midi_held_track[idx] = 0;
-                    self.mixer.note_off(target, pitch, NoteSource::Live, None);
-                }
-                LiveMidiEvent::ControlChange { cc, value } => {
-                    if cc == 64 && value < 64 {
-                        // Pedal up clears every track's live damper (a held
-                        // pedal may have been heard on the armed track only,
-                        // but sustained live voices elsewhere must release).
-                        for i in 0..self.mixer.channels.len() {
-                            if self.mixer.channels[i].in_use {
-                                let tid = self.mixer.channels[i].track_id;
-                                self.mixer.control_change(
-                                    tid,
-                                    64,
-                                    0,
-                                    crate::synth::NoteSource::Live,
-                                );
-                            }
-                        }
-                    } else if cc == 64 {
-                        // Pedal down reaches the armed track AND every track
-                        // owning a held live pitch, matching the up broadcast:
-                        // a note held on A must still sustain if B is armed.
-                        let mut targets = [0_u64; 128];
-                        let mut count = 0_usize;
-                        let mut push_target = |tid: u64| {
-                            if tid != 0 && count < targets.len() && !targets[..count].contains(&tid)
-                            {
-                                targets[count] = tid;
-                                count += 1;
-                            }
-                        };
-                        push_target(armed_id);
-                        for &tid in &self.midi_held_track {
-                            push_target(tid);
-                        }
-                        for &tid in &targets[..count] {
-                            self.mixer.control_change(
-                                tid,
-                                64,
-                                value,
-                                crate::synth::NoteSource::Live,
-                            );
-                        }
-                    } else if armed_id != 0 {
-                        self.mixer.control_change(
-                            armed_id,
-                            cc,
-                            value,
-                            crate::synth::NoteSource::Live,
-                        );
+                    for &track_id in &self.midi_held_track {
+                        push(track_id);
                     }
-                }
-                LiveMidiEvent::PitchBend(bend) => {
-                    if armed_id != 0 {
+                    for &track_id in &broadcast[..broadcast_count] {
                         self.mixer
-                            .pitch_bend(armed_id, bend, crate::synth::NoteSource::Live);
+                            .control_change(track_id, cc, value, NoteSource::Live);
+                    }
+                } else {
+                    for &track_id in &targets[..count] {
+                        self.mixer
+                            .control_change(track_id, cc, value, NoteSource::Live);
                     }
                 }
-                LiveMidiEvent::AllNotesOff => {
-                    // Hardware CC 123 releases only live damper/keys;
-                    // sequencer voices keep their own damper state. The
-                    // built-in CLAP instruments' sustain latch must also
-                    // clear, or their latched note-offs never release.
-                    for i in 0..self.mixer.channels.len() {
-                        if self.mixer.channels[i].in_use {
-                            let tid = self.mixer.channels[i].track_id;
-                            self.mixer
-                                .control_change(tid, 64, 0, crate::synth::NoteSource::Live);
-                        }
+            }
+            LiveMidiEvent::PitchBend(bend) => {
+                for &track_id in &targets[..count] {
+                    self.mixer.pitch_bend(track_id, bend, NoteSource::Live);
+                }
+            }
+            LiveMidiEvent::AllNotesOff => {
+                for index in 0..self.mixer.channels.len() {
+                    if self.mixer.channels[index].in_use {
+                        let track_id = self.mixer.channels[index].track_id;
+                        self.mixer.control_change(track_id, 64, 0, NoteSource::Live);
                     }
-                    for slot in &mut self.mixer.channels {
-                        if slot.in_use {
-                            slot.synth.set_damper(false);
-                        }
+                }
+                for slot in &mut self.mixer.channels {
+                    if slot.in_use {
+                        slot.synth.set_damper(false);
                     }
-                    for (pitch, track) in self.midi_held_track.iter_mut().enumerate() {
-                        let track_id = std::mem::take(track);
-                        if track_id != 0 {
-                            self.mixer
-                                .note_off(track_id, pitch as u8, NoteSource::Live, None);
-                        }
+                }
+                for (pitch, track) in self.midi_held_track.iter_mut().enumerate() {
+                    let track_id = std::mem::take(track);
+                    if track_id != 0 {
+                        self.mixer
+                            .note_off(track_id, pitch as u8, NoteSource::Live, None);
                     }
                 }
             }
@@ -2825,6 +2944,34 @@ impl AudioEngine {
                     if let Some(slot) = self.mixer.find_slot_mut(track_id) {
                         slot.solo = solo;
                     }
+                }
+                Command::SetTrackMidiInput {
+                    track_id,
+                    port_mask,
+                    channel,
+                } => {
+                    if let Some(slot) = self.mixer.find_slot_mut(track_id) {
+                        slot.midi_in_port_mask = port_mask;
+                        slot.midi_in_channel = channel.map(|channel| channel.min(15));
+                    }
+                }
+                Command::SetTrackMidiOutput {
+                    track_id,
+                    port_index,
+                    channel,
+                } => {
+                    if let Some(slot) = self.mixer.find_slot_mut(track_id) {
+                        slot.midi_out_port = port_index.filter(|port| *port < 8);
+                        slot.midi_out_channel = channel.min(15);
+                    }
+                }
+                Command::SetTrackMidiArmed { track_id, armed } => {
+                    if let Some(slot) = self.mixer.find_slot_mut(track_id) {
+                        slot.midi_armed = armed;
+                    }
+                }
+                Command::SetConsumedMidiCcs { mask_by_channel } => {
+                    self.consumed_midi_ccs = mask_by_channel;
                 }
                 Command::SetTrackWaveform { track_id, waveform } => {
                     if let Some(slot) = self.mixer.find_slot_mut(track_id) {
@@ -3947,6 +4094,113 @@ mod tests {
             (hz - 440.0).abs() < 30.0,
             "expected ~440 Hz after +12 st repitch, got {hz}"
         );
+    }
+
+    #[test]
+    fn multi_port_midi_routes_to_matching_armed_tracks() {
+        let mut project = Project::demo_4bar();
+        let first = project.tracks[0].id;
+        let second = project.add_track("Second").unwrap();
+        let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+        channels
+            .cmd_tx
+            .push(Command::SetTrackMidiArmed {
+                track_id: first,
+                armed: true,
+            })
+            .unwrap();
+        channels
+            .cmd_tx
+            .push(Command::SetTrackMidiArmed {
+                track_id: second,
+                armed: true,
+            })
+            .unwrap();
+        channels
+            .cmd_tx
+            .push(Command::SetTrackMidiInput {
+                track_id: first,
+                port_mask: 0b0000_0001,
+                channel: Some(0),
+            })
+            .unwrap();
+        channels
+            .cmd_tx
+            .push(Command::SetTrackMidiInput {
+                track_id: second,
+                port_mask: 0b0000_0010,
+                channel: Some(1),
+            })
+            .unwrap();
+        channels.midi_in_txs[0]
+            .push(TaggedMidiEvent {
+                port_index: 0,
+                channel: 0,
+                event: LiveMidiEvent::NoteOn {
+                    pitch: 60,
+                    velocity: 100,
+                },
+            })
+            .unwrap();
+        channels.midi_in_txs[1]
+            .push(TaggedMidiEvent {
+                port_index: 1,
+                channel: 1,
+                event: LiveMidiEvent::NoteOn {
+                    pitch: 64,
+                    velocity: 100,
+                },
+            })
+            .unwrap();
+        let mut buffer = [0.0_f32; 512 * 2];
+        for _ in 0..4 {
+            engine.render_interleaved_f32(&mut buffer, 2);
+        }
+        let snapshot = channels.telemetry.read_and_reset_peaks();
+        assert!(
+            snapshot.track_peak(first).0 > 0.001 || snapshot.track_peak(first).1 > 0.001,
+            "port 0/ch 1 reaches the first track"
+        );
+        assert!(
+            snapshot.track_peak(second).0 > 0.001 || snapshot.track_peak(second).1 > 0.001,
+            "port 1/ch 2 reaches the second track"
+        );
+    }
+
+    #[test]
+    fn sequencer_notes_queue_hardware_midi_output_packets() {
+        let project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+        channels
+            .cmd_tx
+            .push(Command::SetTrackMidiOutput {
+                track_id: track,
+                port_index: Some(0),
+                channel: 2,
+            })
+            .unwrap();
+        channels
+            .cmd_tx
+            .push(Command::NoteOn {
+                track_id: track,
+                pitch: 60,
+                velocity: 100,
+            })
+            .unwrap();
+        channels
+            .cmd_tx
+            .push(Command::NoteOff {
+                track_id: track,
+                pitch: 60,
+            })
+            .unwrap();
+        let mut buffer = [0.0_f32; 2];
+        engine.render_interleaved_f32(&mut buffer, 2);
+        let on = channels.midi_out_rx.pop().expect("note-on packet");
+        let off = channels.midi_out_rx.pop().expect("note-off packet");
+        assert_eq!((on.port_index, on.bytes, on.len), (0, [0x92, 60, 100], 3));
+        assert_eq!((off.port_index, off.bytes, off.len), (0, [0x82, 60, 0], 3));
     }
 
     #[test]

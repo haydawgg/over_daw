@@ -22,6 +22,7 @@ mod engine_commands;
 mod keyboard_input;
 mod media;
 mod midi_input;
+mod midi_learn;
 mod mixer;
 mod piano_roll;
 mod plugin_worker;
@@ -225,6 +226,11 @@ struct DawApp {
     output_buffer_size: Option<u32>,
 
     midi: MidiInput,
+    midi_output: Option<daw_engine::MidiOutputHost>,
+    available_midi_output_ports: Vec<String>,
+    enabled_midi_output_ports: Vec<String>,
+    midi_learn_mode: bool,
+    midi_learn_target: Option<daw_core::MidiLearnTarget>,
 
     transport: TransportBar,
     timeline: TimelineView,
@@ -352,7 +358,16 @@ impl DawApp {
             audio_backend_note: None,
             output_sample_rate: settings.output_sample_rate,
             output_buffer_size: settings.output_buffer_size,
-            midi: MidiInput::new(available_midi_ports),
+            midi: {
+                let mut midi = MidiInput::new(available_midi_ports);
+                midi.enabled_ports = settings.midi_input_ports.clone();
+                midi
+            },
+            midi_output: None,
+            available_midi_output_ports: daw_engine::list_midi_output_ports().unwrap_or_default(),
+            enabled_midi_output_ports: settings.midi_output_ports.clone(),
+            midi_learn_mode: false,
+            midi_learn_target: None,
             transport: TransportBar::default(),
             timeline: TimelineView::default(),
             piano_roll: PianoRollView::default(),
@@ -637,6 +652,8 @@ impl DawApp {
             mixer_tab: self.bottom_tab == BottomTab::Mixer,
             record_audio: self.recording.record_audio,
             midi_overdub: self.recording.midi_overdub,
+            midi_input_ports: self.midi.enabled_ports.clone(),
+            midi_output_ports: self.enabled_midi_output_ports.clone(),
             input_device: self.recording.input_device.clone(),
             input_channels: self.recording.input_channel_map,
             output_sample_rate: self.output_sample_rate,
@@ -727,6 +744,8 @@ impl DawApp {
         let EngineChannels {
             cmd_tx,
             midi_tx,
+            midi_in_txs,
+            midi_out_rx,
             armed_track_id,
             telemetry,
             garbage_rx,
@@ -788,7 +807,21 @@ impl DawApp {
 
         armed_track_id.store(0, Ordering::Relaxed);
 
-        self.midi.attach(midi_tx);
+        self.midi.attach(midi_in_txs);
+        // A prior output host belongs to the old engine queue; replace it.
+        self.midi_output = Some(daw_engine::MidiOutputHost::new(midi_out_rx));
+        for port in self.enabled_midi_output_ports.clone() {
+            if let Some(output) = &mut self.midi_output
+                && let Err(err) = output.connect_port(&port)
+            {
+                self.set_status(
+                    format!("Could not open MIDI output “{port}”: {err}"),
+                    true,
+                    self.last_ui_time,
+                );
+            }
+        }
+        let _ = midi_tx;
         self.audio_host = Some(host);
         self.channels = Some(ActiveEngine {
             cmd_tx: EngineCommands::new(cmd_tx),
@@ -1067,6 +1100,7 @@ impl DawApp {
         }
 
         self.engine_track_ids = self.project.tracks.iter().map(|t| t.id).collect();
+        self.sync_consumed_midi_ccs();
         self.sync_armed_track();
     }
 
@@ -2026,6 +2060,20 @@ impl eframe::App for DawApp {
                             .clicked()
                         {
                             self.show_audio_settings = !self.show_audio_settings;
+                        }
+                        if ui
+                            .add(
+                                Button::new("MIDI")
+                                    .pill()
+                                    .toggled(self.midi_learn_mode, role::AUTO_PARAM, OnStyle::Tint)
+                                    .tooltip("MIDI Learn: arm a control in Audio & MIDI, then move a hardware knob"),
+                            )
+                            .clicked()
+                        {
+                            self.midi_learn_mode = !self.midi_learn_mode;
+                            if !self.midi_learn_mode {
+                                self.midi_learn_target = None;
+                            }
                         }
                         if ui
                             .add(
@@ -3261,6 +3309,7 @@ fn projects_differ_ignoring_runtime(a: &Project, b: &Project) -> bool {
         master_mono,
         master_volume_automation,
         master_param_automation,
+        midi_mappings,
     } = a;
     let daw_core::TransportState {
         playing: _,
@@ -3279,6 +3328,7 @@ fn projects_differ_ignoring_runtime(a: &Project, b: &Project) -> bool {
         || *master_mono != b.master_mono
         || *master_volume_automation != b.master_volume_automation
         || *master_param_automation != b.master_param_automation
+        || *midi_mappings != b.midi_mappings
         || *markers != b.markers
         || *bpm != b.transport.bpm
         || *tempo_points != b.tempo_points

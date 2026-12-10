@@ -8,7 +8,7 @@ use daw_core::{
     Command, LiveMidiEvent, MidiControlKind, MidiControlPoint, MidiNote, MidiTake, Project,
     TelemetrySnapshot, TempoMap, monotonic_ns,
 };
-use daw_engine::{TimedMidiEvent, clap_host::ClapTrackCommand};
+use daw_engine::clap_host::ClapTrackCommand;
 use eframe::egui;
 
 use crate::{DawApp, SelectedClip, app_settings};
@@ -209,7 +209,8 @@ impl RecordingState {
 }
 
 impl DawApp {
-    pub(super) fn sync_armed_track(&self) {
+    #[allow(clippy::type_complexity)]
+    pub(super) fn sync_armed_track(&mut self) {
         if let Some(ch) = &self.channels {
             let monitored = self
                 .project
@@ -218,6 +219,49 @@ impl DawApp {
                 .find(|t| t.armed && t.monitor_input && t.accepts_clips())
                 .map_or(0, |t| t.id);
             ch.armed_track_id.store(monitored, Ordering::Relaxed);
+        }
+        let routing: Vec<(u64, bool, u8, Option<u8>, Option<u8>, u8)> = self
+            .project
+            .tracks
+            .iter()
+            .map(|track| {
+                let mask = track
+                    .midi_input_port
+                    .as_ref()
+                    .and_then(|name| self.midi.enabled_ports.iter().position(|p| p == name))
+                    .and_then(|index| 1_u8.checked_shl(index as u32))
+                    .unwrap_or(0xFF);
+                let output = track
+                    .midi_output_port
+                    .as_ref()
+                    .and_then(|name| {
+                        self.enabled_midi_output_ports
+                            .iter()
+                            .position(|port| port == name)
+                    })
+                    .and_then(|index| u8::try_from(index).ok());
+                (
+                    track.id,
+                    track.armed && track.accepts_clips(),
+                    mask,
+                    track.midi_input_channel,
+                    output,
+                    track.midi_output_channel,
+                )
+            })
+            .collect();
+        for (track_id, armed, mask, channel, output, output_channel) in routing {
+            self.send_command(Command::SetTrackMidiArmed { track_id, armed });
+            self.send_command(Command::SetTrackMidiInput {
+                track_id,
+                port_mask: mask,
+                channel,
+            });
+            self.send_command(Command::SetTrackMidiOutput {
+                track_id,
+                port_index: output,
+                channel: output_channel,
+            });
         }
     }
 
@@ -1459,7 +1503,10 @@ impl DawApp {
             // Keep the input drained and its meter moving.
             ctx.request_repaint_after(Duration::from_millis(33));
         }
-        let mut hw_events: Vec<TimedMidiEvent> = Vec::new();
+        if let Some(output) = &mut self.midi_output {
+            output.poll();
+        }
+        let mut hw_events: Vec<(daw_core::TaggedMidiEvent, u64)> = Vec::new();
         if let Some(midi_host) = &mut self.midi.host {
             midi_host.drain_recorded_events(&mut hw_events);
         }
@@ -1519,8 +1566,14 @@ impl DawApp {
         // audio passes alike); this also stamps audio pass frames.
         self.poll_loop_wraps();
 
+        for (tagged, _) in &hw_events {
+            if !self.handle_midi_learn(tagged, ui_time) {
+                self.apply_midi_mappings(tagged, ui_time);
+            }
+        }
         if self.is_recording() {
-            for (ev, at_ns) in hw_events {
+            for (tagged, at_ns) in hw_events {
+                let ev = tagged.event;
                 match ev {
                     LiveMidiEvent::NoteOn { pitch, velocity } => {
                         self.record_note_on(pitch, velocity, at_ns);
@@ -1562,9 +1615,9 @@ impl DawApp {
             }
         } else {
             // Not recording: keep the phrase for retrospective capture.
-            for (ev, at_ns) in hw_events {
+            for (tagged, at_ns) in hw_events {
                 let song_tick = self.retro_song_tick();
-                self.retro.push(ev, at_ns, song_tick);
+                self.retro.push(tagged.event, at_ns, song_tick);
             }
         }
     }

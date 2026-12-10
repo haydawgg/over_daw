@@ -24,6 +24,9 @@ pub const MAX_TRACKS: usize = 64;
 pub const MAX_TRACK_EFFECTS: usize = 8;
 /// Return (send effect) tracks a project may have.
 pub const MAX_RETURNS: usize = 8;
+pub const MAX_MIDI_IN_PORTS: usize = 8;
+pub const MAX_MIDI_OUT_PORTS: usize = 8;
+pub const MAX_MIDI_MAPPINGS: usize = 256;
 /// Most plug-in parameter automation lanes per track.
 pub const MAX_PARAM_LANES: usize = 16;
 /// Maximum loop repetitions expanded for any single clip.
@@ -1220,6 +1223,72 @@ pub struct SendLane {
     pub lane: AutomationLane,
 }
 
+/// Hardware gesture that can drive a MIDI Learn mapping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MidiLearnSourceKind {
+    Cc(u8),
+    Note(u8),
+}
+
+/// Source of one MIDI Learn mapping, including its channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct MidiControlSource {
+    /// `0..=15`.
+    pub channel: u8,
+    pub kind: MidiLearnSourceKind,
+}
+
+/// Destination a learned CC/note drives.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MidiLearnTarget {
+    TransportPlay,
+    TransportStop,
+    TransportRecord,
+    MasterVolume,
+    TrackVolume {
+        track_id: u64,
+    },
+    TrackPan {
+        track_id: u64,
+    },
+    TrackMute {
+        track_id: u64,
+    },
+    TrackSolo {
+        track_id: u64,
+    },
+    TrackSend {
+        track_id: u64,
+        return_id: u64,
+    },
+    TrackMacro {
+        track_id: u64,
+        mod_index: u8,
+    },
+    ClapParam {
+        track_id: u64,
+        slot: u8,
+        param_id: u32,
+    },
+}
+
+const fn default_one() -> f32 {
+    1.0
+}
+
+/// One MIDI Learn mapping.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MidiMapping {
+    pub source: MidiControlSource,
+    pub target: MidiLearnTarget,
+    #[serde(default)]
+    pub min: f32,
+    #[serde(default = "default_one")]
+    pub max: f32,
+    #[serde(default)]
+    pub invert: bool,
+}
+
 /// LFO waveform shapes for host modulators.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum LfoShape {
@@ -1421,6 +1490,18 @@ pub struct Track {
     /// Pre-instrument note effects (arp/chord/scale/chance), at most [`MAX_NOTE_FX`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub note_fx: Vec<NoteFxConfig>,
+    /// MIDI input port name filter (`None` = every enabled port).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub midi_input_port: Option<String>,
+    /// MIDI input channel filter (`None` = omni).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub midi_input_channel: Option<u8>,
+    /// MIDI output port name (`None` = no hardware output).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub midi_output_port: Option<String>,
+    /// MIDI output channel (`0..=15`).
+    #[serde(default)]
+    pub midi_output_channel: u8,
 }
 
 const fn default_stereo_width() -> f32 {
@@ -1461,6 +1542,10 @@ impl Track {
             stereo_width: 1.0,
             modulators: Vec::new(),
             note_fx: Vec::new(),
+            midi_input_port: None,
+            midi_input_channel: None,
+            midi_output_port: None,
+            midi_output_channel: 0,
         }
     }
 
@@ -1957,6 +2042,9 @@ pub struct Project {
     /// Master insert plug-in parameter automation lanes (at most [`MAX_PARAM_LANES`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub master_param_automation: Vec<ParamLane>,
+    /// MIDI Learn hardware-control mappings (at most [`MAX_MIDI_MAPPINGS`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub midi_mappings: Vec<MidiMapping>,
 }
 
 /// A named position on the timeline.
@@ -2159,6 +2247,10 @@ impl Project {
                 stereo_width: 1.0,
                 modulators: Vec::new(),
                 note_fx: Vec::new(),
+                midi_input_port: None,
+                midi_input_channel: None,
+                midi_output_port: None,
+                midi_output_channel: 0,
             }));
             notes.push(
                 "replaced empty or all-return track list with a fresh instrument track".to_owned(),
@@ -2233,6 +2325,62 @@ impl Project {
         for param in &mut self.master_param_automation {
             param.lane.sanitize(0.0..=1.0);
         }
+        for mapping in &mut self.midi_mappings {
+            mapping.source.channel = mapping.source.channel.min(15);
+            if !mapping.min.is_finite() {
+                mapping.min = 0.0;
+            }
+            if !mapping.max.is_finite() {
+                mapping.max = 1.0;
+            }
+            if mapping.max < mapping.min {
+                std::mem::swap(&mut mapping.min, &mut mapping.max);
+            }
+        }
+        let mut seen_sources = Vec::new();
+        self.midi_mappings.retain(|mapping| {
+            let keep = !seen_sources.contains(&mapping.source);
+            seen_sources.push(mapping.source);
+            keep
+        });
+        self.midi_mappings.truncate(MAX_MIDI_MAPPINGS);
+        let track_ids: Vec<u64> = self.tracks.iter().map(|track| track.id).collect();
+        let track_shapes: Vec<(u64, bool, usize, usize)> = self
+            .tracks
+            .iter()
+            .map(|track| {
+                (
+                    track.id,
+                    track.clap_instrument.is_some(),
+                    track.clap_effects.len(),
+                    track.modulators.len(),
+                )
+            })
+            .collect();
+        self.midi_mappings.retain(|mapping| {
+            let Some(track_id) = midi_target_track_id(&mapping.target) else {
+                return true;
+            };
+            let Some(&(_, has_instrument, effects, modulators)) =
+                track_shapes.iter().find(|(id, ..)| *id == track_id)
+            else {
+                return false;
+            };
+            match &mapping.target {
+                MidiLearnTarget::TrackSend { return_id, .. } => track_ids.contains(return_id),
+                MidiLearnTarget::TrackMacro { mod_index, .. } => {
+                    usize::from(*mod_index) < modulators
+                }
+                MidiLearnTarget::ClapParam { slot, .. } => {
+                    if *slot == 0 {
+                        has_instrument
+                    } else {
+                        usize::from(*slot) <= effects
+                    }
+                }
+                _ => true,
+            }
+        });
 
         let mut max_id = 0_u64;
         for track in &self.tracks {
@@ -2375,6 +2523,22 @@ impl Project {
                         }
                     }
                 }
+            }
+            track.midi_input_channel = track.midi_input_channel.map(|channel| channel.min(15));
+            track.midi_output_channel = track.midi_output_channel.min(15);
+            if track
+                .midi_input_port
+                .as_deref()
+                .is_some_and(|port| port.trim().is_empty())
+            {
+                track.midi_input_port = None;
+            }
+            if track
+                .midi_output_port
+                .as_deref()
+                .is_some_and(|port| port.trim().is_empty())
+            {
+                track.midi_output_port = None;
             }
             track.patch.adsr = track.patch.adsr.sanitized();
             track.patch.gain = if track.patch.gain.is_finite() {
@@ -3175,6 +3339,10 @@ impl Project {
             stereo_width: 1.0,
             modulators: Vec::new(),
             note_fx: Vec::new(),
+            midi_input_port: None,
+            midi_input_channel: None,
+            midi_output_port: None,
+            midi_output_channel: 0,
         };
 
         Self {
@@ -3198,6 +3366,7 @@ impl Project {
             master_mono: false,
             master_volume_automation: AutomationLane::default(),
             master_param_automation: Vec::new(),
+            midi_mappings: Vec::new(),
         }
     }
 
@@ -3267,6 +3436,10 @@ impl Project {
             stereo_width: 1.0,
             modulators: Vec::new(),
             note_fx: Vec::new(),
+            midi_input_port: None,
+            midi_input_channel: None,
+            midi_output_port: None,
+            midi_output_channel: 0,
         }));
         Some(id)
     }
@@ -3875,6 +4048,8 @@ impl Project {
             track
                 .send_automation
                 .retain(|lane| lane.return_id != track_id);
+            self.midi_mappings
+                .retain(|mapping| midi_target_track_id(&mapping.target) != Some(track_id));
             if track.output_bus == Some(track_id) {
                 track.output_bus = None;
             }
@@ -6442,6 +6617,22 @@ const fn splitmix64(state: u64) -> u64 {
     z ^ (z >> 31)
 }
 
+fn midi_target_track_id(target: &MidiLearnTarget) -> Option<u64> {
+    match target {
+        MidiLearnTarget::TrackVolume { track_id }
+        | MidiLearnTarget::TrackPan { track_id }
+        | MidiLearnTarget::TrackMute { track_id }
+        | MidiLearnTarget::TrackSolo { track_id }
+        | MidiLearnTarget::TrackSend { track_id, .. }
+        | MidiLearnTarget::TrackMacro { track_id, .. }
+        | MidiLearnTarget::ClapParam { track_id, .. } => Some(*track_id),
+        MidiLearnTarget::TransportPlay
+        | MidiLearnTarget::TransportStop
+        | MidiLearnTarget::TransportRecord
+        | MidiLearnTarget::MasterVolume => None,
+    }
+}
+
 fn repair_unique_id(id: &mut u64, seen_ids: &mut HashSet<u64>, next_fresh: &mut u64) -> bool {
     if *id == 0 || !seen_ids.insert(*id) {
         let assigned = *next_fresh;
@@ -8034,6 +8225,10 @@ mod tests {
             stereo_width: 1.0,
             modulators: Vec::new(),
             note_fx: Vec::new(),
+            midi_input_port: None,
+            midi_input_channel: None,
+            midi_output_port: None,
+            midi_output_channel: 0,
         })];
 
         let seq = project.compile_sequence();
@@ -9725,6 +9920,65 @@ mod tests {
         let (project, _) = project.sanitized_with_report();
         assert_eq!(project.master_param_automation.len(), 1);
         assert_eq!(project.master_param_automation[0].slot, 1);
+    }
+
+    #[test]
+    fn midi_mappings_round_trip_and_clean_up_with_their_track() {
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let _other = project.add_track("Other").unwrap();
+        let ret = project.add_return_track("Delay").unwrap();
+        project.midi_mappings.push(MidiMapping {
+            source: MidiControlSource {
+                channel: 3,
+                kind: MidiLearnSourceKind::Cc(74),
+            },
+            target: MidiLearnTarget::TrackSend {
+                track_id: track,
+                return_id: ret,
+            },
+            min: 0.0,
+            max: 1.0,
+            invert: false,
+        });
+        project.midi_mappings.push(MidiMapping {
+            source: MidiControlSource {
+                channel: 0,
+                kind: MidiLearnSourceKind::Note(60),
+            },
+            target: MidiLearnTarget::TrackVolume { track_id: track },
+            min: 0.0,
+            max: 1.0,
+            invert: true,
+        });
+        let json = project.to_json_pretty().unwrap();
+        let back: Project = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.midi_mappings, project.midi_mappings);
+        assert!(back.midi_mappings[1].invert);
+
+        assert!(project.delete_track(track));
+        assert!(project.midi_mappings.is_empty());
+    }
+
+    #[test]
+    fn midi_channels_are_clamped_on_load() {
+        let mut project = Project::demo_4bar();
+        project.tracks[0].midi_input_channel = Some(200);
+        project.tracks[0].midi_output_channel = 200;
+        project.midi_mappings.push(MidiMapping {
+            source: MidiControlSource {
+                channel: 200,
+                kind: MidiLearnSourceKind::Cc(1),
+            },
+            target: MidiLearnTarget::MasterVolume,
+            min: 0.0,
+            max: 1.0,
+            invert: false,
+        });
+        let (project, _) = project.sanitized_with_report();
+        assert_eq!(project.tracks[0].midi_input_channel, Some(15));
+        assert_eq!(project.tracks[0].midi_output_channel, 15);
+        assert_eq!(project.midi_mappings[0].source.channel, 15);
     }
 
     #[test]

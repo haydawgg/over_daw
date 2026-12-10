@@ -281,6 +281,22 @@ pub enum LiveMidiEvent {
     AllNotesOff,
 }
 
+/// A hardware MIDI event tagged with its input port and channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaggedMidiEvent {
+    pub port_index: u8,
+    pub channel: u8,
+    pub event: LiveMidiEvent,
+}
+
+/// One outgoing 3-byte MIDI message for a hardware output port.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MidiOutPacket {
+    pub port_index: u8,
+    pub bytes: [u8; 3],
+    pub len: u8,
+}
+
 /// Commands sent from the UI thread to the real-time audio engine via `rtrb`.
 // Fixed-size `Copy` payloads (modulators/note-FX) are deliberate: boxing
 // them would allocate on send and deallocate on the audio thread.
@@ -391,6 +407,27 @@ pub enum Command {
     SetTrackSolo {
         track_id: u64,
         solo: bool,
+    },
+    /// Restrict live MIDI input to a port mask and optional channel.
+    SetTrackMidiInput {
+        track_id: u64,
+        port_mask: u8,
+        channel: Option<u8>,
+    },
+    /// Route this track's notes/CCs to a hardware MIDI output.
+    SetTrackMidiOutput {
+        track_id: u64,
+        port_index: Option<u8>,
+        channel: u8,
+    },
+    /// Include this track in live MIDI input routing (multiple tracks may arm).
+    SetTrackMidiArmed {
+        track_id: u64,
+        armed: bool,
+    },
+    /// CCs already consumed by MIDI Learn, so they do not also reach instruments.
+    SetConsumedMidiCcs {
+        mask_by_channel: [[u64; 2]; 16],
     },
     /// Switch active oscillator waveform for `track_id`.
     SetTrackWaveform {
