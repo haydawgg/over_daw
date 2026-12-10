@@ -12,8 +12,10 @@ use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::host::{AudioHostError, resolve_host};
 
-/// Seconds of stereo audio the ring buffer holds between UI drains.
+/// Seconds of audio the ring buffer holds between UI drains.
 const BUFFER_SECONDS: usize = 4;
+/// Hardware input channels captured raw for multi-track recording.
+pub const MAX_CAPTURE_CHANNELS: usize = 16;
 
 /// Which of the input device's channels feed the stereo take.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -68,10 +70,16 @@ pub struct AudioInput {
     pub channels: u16,
     pub device_name: String,
     consumer: Consumer<f32>,
+    /// Interleaved hardware channels captured raw.
+    capture_channels: usize,
+    /// Scratch used to re-frame ring-buffer chunks split at the wrap point.
+    raw_scratch: Vec<f32>,
     /// Frames lost because the UI did not drain in time.
     dropped: Arc<AtomicU64>,
     /// Peak level since the last [`AudioInput::take_peak`], as `f32` bits.
     peak: Arc<AtomicU32>,
+    /// Peak per hardware input channel, lock-free.
+    channel_peaks: Arc<[AtomicU32; MAX_CAPTURE_CHANNELS]>,
     errors: Arc<AtomicU64>,
     /// The low-latency copy of the input for monitoring, until handed to the engine.
     monitor_feed: Option<MonitorFeed>,
@@ -109,9 +117,13 @@ impl AudioInput {
         let sample_rate = config.sample_rate;
         let channels = config.channels;
 
-        let (producer, consumer) = RingBuffer::new(sample_rate as usize * 2 * BUFFER_SECONDS);
+        let capture_channels = usize::from(channels.max(1)).min(MAX_CAPTURE_CHANNELS);
+        let (producer, consumer) =
+            RingBuffer::new(sample_rate as usize * capture_channels * BUFFER_SECONDS);
         let dropped = Arc::new(AtomicU64::new(0));
         let peak = Arc::new(AtomicU32::new(0));
+        let channel_peaks: Arc<[AtomicU32; MAX_CAPTURE_CHANNELS]> =
+            Arc::new(std::array::from_fn(|_| AtomicU32::new(0)));
         let errors = Arc::new(AtomicU64::new(0));
         let channel_map = Arc::new(AtomicU32::new(channel_map.encode()));
         let (monitor_producer, monitor_consumer) = RingBuffer::new(MONITOR_CAPACITY_FRAMES * 2);
@@ -119,8 +131,10 @@ impl AudioInput {
             producer,
             monitor: monitor_producer,
             channels: usize::from(channels.max(1)),
+            capture_channels,
             dropped: Arc::clone(&dropped),
             peak: Arc::clone(&peak),
+            channel_peaks: Arc::clone(&channel_peaks),
             channel_map: Arc::clone(&channel_map),
         };
         let stream = match sample_format {
@@ -143,8 +157,11 @@ impl AudioInput {
             channels,
             device_name,
             consumer,
+            capture_channels,
+            raw_scratch: Vec::new(),
             dropped,
             peak,
+            channel_peaks,
             errors,
             monitor_feed: Some(MonitorFeed::new(monitor_consumer, sample_rate)),
             channel_map,
@@ -169,24 +186,60 @@ impl AudioInput {
         self.monitor_feed.take()
     }
 
-    /// Appends every captured stereo frame (interleaved L, R) to `out`.
+    /// Appends every captured frame folded through `channel_map` to stereo.
     pub fn drain_into(&mut self, out: &mut Vec<f32>) {
-        let available = self.consumer.slots() & !1;
-        if let Ok(chunk) = self.consumer.read_chunk(available) {
+        let map = self.channel_map();
+        let mut raw = std::mem::take(&mut self.raw_scratch);
+        raw.clear();
+        self.drain_raw_into(&mut raw);
+        demux_interleaved(&raw, self.capture_channels, map, out);
+        self.raw_scratch = raw;
+    }
+
+    /// Appends every captured hardware sample, interleaved across
+    /// [`Self::capture_channels`], and returns that channel count.
+    pub fn drain_raw_into(&mut self, out: &mut Vec<f32>) -> usize {
+        let channels = self.capture_channels.max(1);
+        let available = self.consumer.slots();
+        let aligned = available - available % channels;
+        if aligned > 0
+            && let Ok(chunk) = self.consumer.read_chunk(aligned)
+        {
             let (a, b) = chunk.as_slices();
+            let start = out.len();
+            out.reserve(a.len() + b.len());
             out.extend_from_slice(a);
             out.extend_from_slice(b);
+            debug_assert_eq!(out.len() - start, aligned);
             chunk.commit_all();
         }
+        channels
     }
 
     /// Throws away everything captured so far (e.g. during a count-in).
     pub fn discard(&mut self) {
-        // Whole frames only: the writer may have pushed a left sample without its right yet.
-        let available = self.consumer.slots() & !1;
-        if let Ok(chunk) = self.consumer.read_chunk(available) {
+        let channels = self.capture_channels.max(1);
+        let available = self.consumer.slots();
+        let aligned = available - available % channels;
+        if aligned > 0
+            && let Ok(chunk) = self.consumer.read_chunk(aligned)
+        {
             chunk.commit_all();
         }
+    }
+
+    /// Per-hardware-channel peaks since the last call.
+    #[must_use]
+    pub fn take_channel_peaks(&self) -> [f32; MAX_CAPTURE_CHANNELS] {
+        std::array::from_fn(|index| {
+            f32::from_bits(self.channel_peaks[index].swap(0, Ordering::Relaxed))
+        })
+    }
+
+    /// Number of hardware channels captured raw.
+    #[must_use]
+    pub fn capture_channels(&self) -> usize {
+        self.capture_channels
     }
 
     /// Frames lost to a full buffer since the stream started.
@@ -212,15 +265,16 @@ struct Capture {
     /// Monitoring copy; when full (nobody listening) frames are simply not copied.
     monitor: Producer<f32>,
     channels: usize,
+    capture_channels: usize,
     dropped: Arc<AtomicU64>,
     peak: Arc<AtomicU32>,
+    channel_peaks: Arc<[AtomicU32; MAX_CAPTURE_CHANNELS]>,
     channel_map: Arc<AtomicU32>,
 }
 
 impl Capture {
-    /// Folds the selected device channels to stereo: a mono pick duplicates
-    /// one channel to L+R; a stereo pair reads its two channels (duplicating
-    /// the left when the pair's right side is out of range).
+    /// Captures every hardware channel raw; the monitoring copy is folded to
+    /// stereo through the live channel map.
     fn push<T>(&mut self, data: &[T])
     where
         T: SizedSample,
@@ -231,6 +285,7 @@ impl Capture {
             sanitize(<f32 as FromSample<T>>::from_sample_(frame[index]))
         };
         let mut peak = 0.0_f32;
+        let mut channel_peaks = [0.0_f32; MAX_CAPTURE_CHANNELS];
         for frame in data.chunks_exact(self.channels) {
             let (left, right) = match map {
                 InputChannelMap::Mono(channel) => {
@@ -251,17 +306,68 @@ impl Capture {
                 let _ = self.monitor.push(left);
                 let _ = self.monitor.push(right);
             }
-            if self.producer.slots() < 2 {
+            if self.producer.slots() < self.capture_channels {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
-            let _ = self.producer.push(left);
-            let _ = self.producer.push(right);
+            for (channel, peak) in channel_peaks
+                .iter_mut()
+                .enumerate()
+                .take(self.capture_channels)
+            {
+                let sample = sample_at(frame, channel.min(self.channels - 1));
+                *peak = peak.max(sample.abs());
+                let _ = self.producer.push(sample);
+            }
         }
         let previous = f32::from_bits(self.peak.load(Ordering::Relaxed));
         if peak > previous {
             self.peak.store(peak.to_bits(), Ordering::Relaxed);
         }
+        for (index, peak) in channel_peaks.iter().enumerate() {
+            let previous = f32::from_bits(self.channel_peaks[index].load(Ordering::Relaxed));
+            if *peak > previous {
+                self.channel_peaks[index].store(peak.to_bits(), Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// Extracts `Mono(ch)` or `StereoPair(ch)` from an interleaved multi-channel
+/// stream into interleaved stereo samples.
+pub fn demux_interleaved(
+    raw: &[f32],
+    raw_channels: usize,
+    map: InputChannelMap,
+    dst_stereo: &mut Vec<f32>,
+) {
+    let channels = raw_channels.max(1);
+    let frames = raw.len() / channels;
+    dst_stereo.reserve(frames * 2);
+    for frame in 0..frames {
+        let samples = &raw[frame * channels..(frame + 1) * channels];
+        let (left, right) = match map {
+            InputChannelMap::Mono(channel) => {
+                let sample = samples
+                    .get(usize::from(channel))
+                    .copied()
+                    .or_else(|| samples.last().copied())
+                    .unwrap_or(0.0);
+                (sample, sample)
+            }
+            InputChannelMap::StereoPair(channel) => {
+                let index = usize::from(channel);
+                let left = samples
+                    .get(index)
+                    .copied()
+                    .or_else(|| samples.last().copied())
+                    .unwrap_or(0.0);
+                let right = samples.get(index + 1).copied().unwrap_or(left);
+                (left, right)
+            }
+        };
+        dst_stereo.push(left);
+        dst_stereo.push(right);
     }
 }
 
@@ -634,8 +740,10 @@ mod tests {
                     producer,
                     monitor,
                     channels: 4,
+                    capture_channels: 4,
                     dropped: Arc::new(AtomicU64::new(0)),
                     peak: Arc::new(AtomicU32::new(0)),
+                    channel_peaks: Arc::new(std::array::from_fn(|_| AtomicU32::new(0))),
                     channel_map: Arc::new(AtomicU32::new(map.encode())),
                 },
                 consumer,
@@ -660,13 +768,34 @@ mod tests {
         ] {
             let (mut capture, mut consumer) = capture_with(map);
             capture.push::<f32>(&frame);
-            assert_eq!(drain(&mut consumer), expected, "{map:?}");
+            let raw = drain(&mut consumer);
+            let mut stereo = Vec::new();
+            demux_interleaved(&raw, 4, map, &mut stereo);
+            assert_eq!(stereo, expected, "{map:?}");
         }
         assert_eq!(InputChannelMap::Mono(1).label(), "Input 2 (Mono)");
         assert_eq!(
             InputChannelMap::StereoPair(2).label(),
             "Inputs 3–4 (Stereo)"
         );
+    }
+
+    #[test]
+    fn demux_extracts_mono_and_stereo_pairs_without_crosstalk() {
+        // Two frames of four channels: ch0, ch1, ch2, ch3.
+        let raw = [0.1_f32, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8];
+        let mut out = Vec::new();
+        demux_interleaved(&raw, 4, InputChannelMap::Mono(0), &mut out);
+        assert_eq!(out, vec![0.1, 0.1, 0.5, 0.5]);
+        out.clear();
+        demux_interleaved(&raw, 4, InputChannelMap::Mono(1), &mut out);
+        assert_eq!(out, vec![0.2, 0.2, 0.6, 0.6]);
+        out.clear();
+        demux_interleaved(&raw, 4, InputChannelMap::StereoPair(0), &mut out);
+        assert_eq!(out, vec![0.1, 0.2, 0.5, 0.6]);
+        out.clear();
+        demux_interleaved(&raw, 4, InputChannelMap::StereoPair(2), &mut out);
+        assert_eq!(out, vec![0.3, 0.4, 0.7, 0.8]);
     }
 
     #[test]

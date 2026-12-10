@@ -91,6 +91,11 @@ impl DawApp {
 
                 let midi_input_ports = self.midi.available_ports.clone();
                 let midi_output_ports = self.enabled_midi_output_ports.clone();
+                let device_channels = self
+                    .recording
+                    .live_input
+                    .as_ref()
+                    .map_or(8, |input| usize::from(input.channels).min(16));
                 let inspector_returns: Vec<(u64, String)> =
                     self.project.tracks.iter().filter(|t| t.is_return()).map(|t| (t.id, t.name.clone())).collect();
                 let inspector_groups: Vec<(u64, String)> =
@@ -318,6 +323,73 @@ impl DawApp {
                             track.midi_output_channel =
                                 u8::try_from(out_channel - 1).unwrap_or(0).min(15);
                             midi_routing_changed = true;
+                            synth_discrete = true;
+                        }
+                        ui.add_space(6.0);
+                        theme::caption_fixed(ui, "Rec Input");
+                        let label = match track.input_source {
+                            daw_core::TrackInputSource::Midi => "MIDI".to_owned(),
+                            daw_core::TrackInputSource::AudioMono(channel) => {
+                                format!("Audio {} (Mono)", channel + 1)
+                            }
+                            daw_core::TrackInputSource::AudioStereo(channel) => {
+                                format!("Audio {}–{} (Stereo)", channel + 1, channel + 2)
+                            }
+                        };
+                        let mut chosen_input: Option<daw_core::TrackInputSource> = None;
+                        theme::Dropdown::new(format!("track_input_{tid}"), label)
+                            .small()
+                            .width(140.0)
+                            .tooltip("Live input recorded when this track is armed")
+                            .show(ui, |ui| {
+                                if ui
+                                    .selectable_label(
+                                        track.input_source == daw_core::TrackInputSource::Midi,
+                                        "MIDI",
+                                    )
+                                    .clicked()
+                                {
+                                    chosen_input = Some(daw_core::TrackInputSource::Midi);
+                                    ui.close();
+                                }
+                                for channel in 0..device_channels as u16 {
+                                    if ui
+                                        .selectable_label(
+                                            track.input_source
+                                                == daw_core::TrackInputSource::AudioMono(channel),
+                                            format!("Audio {} (Mono)", channel + 1),
+                                        )
+                                        .clicked()
+                                    {
+                                        chosen_input =
+                                            Some(daw_core::TrackInputSource::AudioMono(channel));
+                                        ui.close();
+                                    }
+                                    if channel + 1 < device_channels as u16
+                                        && ui
+                                            .selectable_label(
+                                                track.input_source
+                                                    == daw_core::TrackInputSource::AudioStereo(
+                                                        channel,
+                                                    ),
+                                                format!(
+                                                    "Audio {}–{} (Stereo)",
+                                                    channel + 1,
+                                                    channel + 2
+                                                ),
+                                            )
+                                            .clicked()
+                                    {
+                                        chosen_input =
+                                            Some(daw_core::TrackInputSource::AudioStereo(channel));
+                                        ui.close();
+                                    }
+                                }
+                            });
+                        if let Some(source) = chosen_input
+                            && track.input_source != source
+                        {
+                            track.input_source = source;
                             synth_discrete = true;
                         }
                     });

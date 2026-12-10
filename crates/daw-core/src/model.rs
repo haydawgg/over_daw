@@ -1178,6 +1178,17 @@ impl ClapPluginConfig {
     }
 }
 
+/// Which live input feeds an armed track while recording.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum TrackInputSource {
+    #[default]
+    Midi,
+    /// Stereo pair starting at the given 0-based hardware channel.
+    AudioStereo(u16),
+    /// One 0-based hardware channel, recorded to both sides.
+    AudioMono(u16),
+}
+
 /// What a track carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum TrackKind {
@@ -1502,6 +1513,9 @@ pub struct Track {
     /// MIDI output channel (`0..=15`).
     #[serde(default)]
     pub midi_output_channel: u8,
+    /// Live recording input source.
+    #[serde(default)]
+    pub input_source: TrackInputSource,
 }
 
 const fn default_stereo_width() -> f32 {
@@ -1546,6 +1560,7 @@ impl Track {
             midi_input_channel: None,
             midi_output_port: None,
             midi_output_channel: 0,
+            input_source: TrackInputSource::Midi,
         }
     }
 
@@ -1984,6 +1999,8 @@ pub struct TransportState {
     pub playing: bool,
     pub bpm: f64,
     pub loop_region: LoopRegion,
+    #[serde(default)]
+    pub punch_region: crate::time::PunchRegion,
     pub time_signature: TimeSignature,
     pub playhead_tick: u64,
 }
@@ -1994,6 +2011,7 @@ impl Default for TransportState {
             playing: false,
             bpm: DEFAULT_BPM,
             loop_region: LoopRegion::default(),
+            punch_region: crate::time::PunchRegion::default(),
             time_signature: TimeSignature::FOUR_FOUR,
             playhead_tick: 0,
         }
@@ -2251,6 +2269,7 @@ impl Project {
                 midi_input_channel: None,
                 midi_output_port: None,
                 midi_output_channel: 0,
+                input_source: TrackInputSource::Midi,
             }));
             notes.push(
                 "replaced empty or all-return track list with a fresh instrument track".to_owned(),
@@ -2297,6 +2316,13 @@ impl Project {
                     .end_tick
                     .saturating_sub(bar_ticks);
             }
+        }
+        if self.transport.punch_region.punch_out && !self.transport.punch_region.is_valid() {
+            self.transport.punch_region.end_tick = self
+                .transport
+                .punch_region
+                .start_tick
+                .saturating_add(self.transport.time_signature.ticks_per_bar());
         }
         self.master_volume = if self.master_volume.is_finite() {
             self.master_volume.clamp(0.0, 1.5)
@@ -2526,6 +2552,15 @@ impl Project {
             }
             track.midi_input_channel = track.midi_input_channel.map(|channel| channel.min(15));
             track.midi_output_channel = track.midi_output_channel.min(15);
+            track.input_source = match track.input_source {
+                TrackInputSource::Midi => TrackInputSource::Midi,
+                TrackInputSource::AudioStereo(channel) => {
+                    TrackInputSource::AudioStereo(channel.min(15))
+                }
+                TrackInputSource::AudioMono(channel) => {
+                    TrackInputSource::AudioMono(channel.min(15))
+                }
+            };
             if track
                 .midi_input_port
                 .as_deref()
@@ -3343,6 +3378,7 @@ impl Project {
             midi_input_channel: None,
             midi_output_port: None,
             midi_output_channel: 0,
+            input_source: TrackInputSource::Midi,
         };
 
         Self {
@@ -3352,6 +3388,7 @@ impl Project {
                 playing: false,
                 bpm: DEFAULT_BPM,
                 loop_region: LoopRegion::bars(0, 4, sig, true),
+                punch_region: crate::time::PunchRegion::default(),
                 time_signature: sig,
                 playhead_tick: 0,
             },
@@ -3440,6 +3477,7 @@ impl Project {
             midi_input_channel: None,
             midi_output_port: None,
             midi_output_channel: 0,
+            input_source: TrackInputSource::Midi,
         }));
         Some(id)
     }
@@ -8229,6 +8267,7 @@ mod tests {
             midi_input_channel: None,
             midi_output_port: None,
             midi_output_channel: 0,
+            input_source: TrackInputSource::Midi,
         })];
 
         let seq = project.compile_sequence();
@@ -9920,6 +9959,25 @@ mod tests {
         let (project, _) = project.sanitized_with_report();
         assert_eq!(project.master_param_automation.len(), 1);
         assert_eq!(project.master_param_automation[0].slot, 1);
+    }
+
+    #[test]
+    fn punch_region_round_trips_and_repairs_invalid_out_bounds() {
+        let mut project = Project::demo_4bar();
+        let bar = project.transport.time_signature.ticks_per_bar();
+        project.transport.punch_region = crate::time::PunchRegion {
+            punch_in: true,
+            punch_out: true,
+            start_tick: bar,
+            end_tick: 0,
+        };
+        let json = project.to_json_pretty().unwrap();
+        let back: Project = serde_json::from_str(&json).unwrap();
+        assert!(back.transport.punch_region.punch_out);
+        let (project, _) = project.sanitized_with_report();
+        assert_eq!(project.transport.punch_region.start_tick, bar);
+        assert_eq!(project.transport.punch_region.end_tick, bar * 2);
+        assert!(project.transport.punch_region.is_valid());
     }
 
     #[test]

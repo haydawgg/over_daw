@@ -28,6 +28,9 @@ pub(crate) struct AppSettings {
     pub metronome_enabled: bool,
     pub metronome_gain: f32,
     pub count_in_bars: u8,
+    /// Bars of pre-roll context played before punch-in (0..=4).
+    #[serde(default)]
+    pub pre_roll_bars: u8,
     /// The first-run tip strip was closed.
     pub tips_dismissed: bool,
     /// Interface zoom (Ctrl+= / Ctrl+− / Ctrl+0).
@@ -78,6 +81,7 @@ impl Default for AppSettings {
             metronome_enabled: false,
             metronome_gain: 0.5,
             count_in_bars: 1,
+            pre_roll_bars: 0,
             tips_dismissed: true,
             ui_zoom: 1.0,
             recent_projects: Vec::new(),
@@ -122,6 +126,7 @@ impl AppSettings {
             Self::default().metronome_gain
         };
         settings.count_in_bars = settings.count_in_bars.min(2);
+        settings.pre_roll_bars = settings.pre_roll_bars.min(4);
         let defaults = Self::default();
         settings.ui_zoom = if settings.ui_zoom.is_finite() {
             settings.ui_zoom.clamp(0.5, 2.5)
@@ -188,6 +193,7 @@ mod tests {
             metronome_enabled: true,
             metronome_gain: 0.8,
             count_in_bars: 2,
+            pre_roll_bars: 2,
             tips_dismissed: true,
             ui_zoom: 1.25,
             recent_projects: vec![PathBuf::from("song.json")],

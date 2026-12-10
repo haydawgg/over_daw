@@ -80,6 +80,26 @@ impl Default for LoopRegion {
     }
 }
 
+/// Automatic punch-in / punch-out bounds in PPQ ticks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PunchRegion {
+    #[serde(default)]
+    pub punch_in: bool,
+    #[serde(default)]
+    pub punch_out: bool,
+    #[serde(default)]
+    pub start_tick: u64,
+    #[serde(default)]
+    pub end_tick: u64,
+}
+
+impl PunchRegion {
+    #[must_use]
+    pub const fn is_valid(self) -> bool {
+        self.end_tick > self.start_tick
+    }
+}
+
 impl LoopRegion {
     /// Creates a loop spanning `[start_bar, end_bar)` (0-based bar indices).
     #[must_use]
