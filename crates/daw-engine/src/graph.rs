@@ -2632,14 +2632,14 @@ impl AudioEngine {
             }
             // Feeders keep their own mute state so a muted track stays
             // silent in a Return stem, exactly as it is in the full mix.
-            // Any send slot to a tapped return counts: a zero static level
-            // may still be driven by an enabled automation lane.
-            let feeds_tapped_return = !slot.is_return
+            // Check every audible return, not only the tapped one: nested
+            // returns and return-fed groups pull their feeders in too.
+            let feeds_audible_return = !slot.is_return
                 && slot
                     .sends
                     .iter()
-                    .any(|&(id, _, _)| id != 0 && taps.contains(&id));
-            if taps.contains(&slot.track_id) || !feeds_tapped_return {
+                    .any(|&(id, _, _)| id != 0 && audible.contains(&id));
+            if taps.contains(&slot.track_id) || !feeds_audible_return {
                 slot.muted = false;
             }
         }
