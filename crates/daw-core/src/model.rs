@@ -2832,26 +2832,59 @@ impl Project {
                 }
             }
         }
-        // Output buses must point at a surviving group (groups/returns always
-        // output to Master, so cycles and nesting are impossible).
-        let group_ids: Vec<u64> = self
+        // Output buses point at a surviving group or return. Nesting is
+        // allowed; self-links and cycles are cleared (a loaded file must not
+        // feed audio back into itself).
+        let bus_ids: Vec<u64> = self
             .tracks
             .iter()
-            .filter(|t| t.is_group())
+            .filter(|t| t.is_group() || t.is_return())
             .map(|t| t.id)
             .collect();
         let all_ids: Vec<u64> = self.tracks.iter().map(|t| t.id).collect();
+        let edges: Vec<(u64, Option<u64>, Vec<u64>)> = self
+            .tracks
+            .iter()
+            .map(|t| {
+                (
+                    t.id,
+                    t.output_bus,
+                    t.sends.iter().map(|send| send.return_id).collect(),
+                )
+            })
+            .collect();
+        let reaches = |from: u64, target: u64| {
+            let mut stack = vec![from];
+            let mut visited = 0_usize;
+            while let Some(id) = stack.pop() {
+                if id == target {
+                    return true;
+                }
+                visited += 1;
+                if visited > edges.len() * 2 {
+                    return true;
+                }
+                if let Some((_, bus, sends)) = edges.iter().find(|(edge, _, _)| *edge == id) {
+                    if let Some(bus) = bus {
+                        stack.push(*bus);
+                    }
+                    stack.extend(sends);
+                }
+            }
+            false
+        };
         for track in &mut self.tracks {
             let track = &mut **track;
-            if track.output_bus.is_some_and(|id| !group_ids.contains(&id)) {
+            let invalid = track.output_bus.is_some_and(|id| {
+                id == track.id || !bus_ids.contains(&id) || reaches(id, track.id)
+            });
+            if invalid {
                 invalid_output_buses += 1;
-            }
-            if track.is_group()
-                || track.is_return()
-                || track.output_bus.is_some_and(|id| !group_ids.contains(&id))
-            {
                 track.output_bus = None;
             }
+        }
+        for track in &mut self.tracks {
+            let track = &mut **track;
             // Sidechain sources must be other existing tracks.
             let own_id = track.id;
             let clear_invalid = |cfg: &mut ClapPluginConfig| {
@@ -3640,16 +3673,32 @@ impl Project {
         Some(id)
     }
 
-    /// Routes an instrument track into a group bus (`None` = Master).
-    /// Rejected for group/return tracks and non-group targets.
+    /// Routes a track's output into a group or return bus (`None` = Master).
+    /// Instrument tracks may target groups; groups and returns may nest into
+    /// either kind. Cycles are rejected.
     pub fn set_output_bus(&mut self, track_id: u64, group_id: Option<u64>) -> bool {
-        if group_id.is_some_and(|id| !self.track(id).is_some_and(Track::is_group)) {
+        let Some(source) = self.track(track_id) else {
             return false;
+        };
+        if let Some(target_id) = group_id {
+            let Some(target) = self.track(target_id) else {
+                return false;
+            };
+            if target_id == track_id || !(target.is_group() || target.is_return()) {
+                return false;
+            }
+            // Instruments still feed groups (sends handle returns); buses
+            // may nest into either bus kind.
+            if !source.is_group() && !source.is_return() && !target.is_group() {
+                return false;
+            }
+            // The new edge must not close a loop through the target's
+            // output bus or sends.
+            if self.routing_reaches(target_id, track_id) {
+                return false;
+            }
         }
-        let Some(track) = self
-            .track_mut(track_id)
-            .filter(|t| !t.is_group() && !t.is_return())
-        else {
+        let Some(track) = self.track_mut(track_id) else {
             return false;
         };
         if track.output_bus == group_id {
@@ -3657,6 +3706,53 @@ impl Project {
         }
         track.output_bus = group_id;
         true
+    }
+
+    /// Bus ids `track_id` may route its output into without creating a
+    /// cycle: groups for instruments, groups and returns for buses.
+    #[must_use]
+    pub fn output_bus_targets(&self, track_id: u64) -> Vec<u64> {
+        let Some(source) = self.track(track_id) else {
+            return Vec::new();
+        };
+        self.tracks
+            .iter()
+            .filter(|target| target.id != track_id)
+            .filter(|target| {
+                if source.is_group() || source.is_return() {
+                    target.is_group() || target.is_return()
+                } else {
+                    target.is_group()
+                }
+            })
+            .filter(|target| !self.routing_reaches(target.id, track_id))
+            .map(|target| target.id)
+            .collect()
+    }
+
+    /// Whether `from` reaches `target` through output-bus or send edges.
+    fn routing_reaches(&self, from: u64, target: u64) -> bool {
+        let mut stack = vec![from];
+        let mut visited = 0_usize;
+        while let Some(id) = stack.pop() {
+            if id == target {
+                return true;
+            }
+            visited += 1;
+            if visited > self.tracks.len() * 2 {
+                // Defensive: a pre-existing cycle must not hang the UI.
+                return true;
+            }
+            if let Some(track) = self.track(id) {
+                if let Some(bus) = track.output_bus {
+                    stack.push(bus);
+                }
+                for send in &track.sends {
+                    stack.push(send.return_id);
+                }
+            }
+        }
+        false
     }
 
     /// Automation lanes of a track: volume, pan, sends, then every parameter lane.
@@ -7311,14 +7407,32 @@ mod tests {
         let member = project.tracks[0].id;
         let other = project.add_track("Other").unwrap();
         let group = project.add_group_track("Bus").unwrap();
+        let outer = project.add_group_track("Outer").unwrap();
+        let ret = project.add_return_track("Return").unwrap();
         assert!(project.set_output_bus(member, Some(group)));
         assert!(
-            !project.set_output_bus(group, Some(group)),
-            "groups never nest"
+            project.set_output_bus(group, Some(outer)),
+            "groups may nest"
+        );
+        assert!(
+            !project.set_output_bus(outer, Some(group)),
+            "nesting must not create a cycle"
+        );
+        assert!(
+            project.set_output_bus(group, Some(ret)),
+            "groups may feed a return bus"
+        );
+        assert!(
+            !project.set_output_bus(ret, Some(group)),
+            "return -> group would close a cycle through the group's send"
         );
         assert!(
             !project.set_output_bus(member, Some(other)),
-            "target must be a group"
+            "instrument output targets a group"
+        );
+        assert!(
+            !project.set_output_bus(member, Some(ret)),
+            "instrument output targets a group (sends feed returns)"
         );
         assert!(!project.set_output_bus(member, Some(9999)));
 

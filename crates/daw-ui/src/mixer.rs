@@ -265,6 +265,20 @@ impl MixerView {
             .filter(|t| t.is_group())
             .map(|t| (t.id, t.name.clone()))
             .collect();
+        let output_choices: Vec<(u64, Vec<(u64, String)>)> = project
+            .tracks
+            .iter()
+            .map(|track| {
+                let allowed = project.output_bus_targets(track.id);
+                let choices = groups
+                    .iter()
+                    .chain(returns.iter())
+                    .filter(|(id, _)| allowed.contains(id))
+                    .cloned()
+                    .collect();
+                (track.id, choices)
+            })
+            .collect();
         let can_add_return =
             returns.len() < daw_core::MAX_RETURNS && project.tracks.len() < MAX_TRACKS;
         let track_count = project.tracks.len();
@@ -1037,11 +1051,18 @@ impl MixerView {
                                                 {
                                                     ui.separator();
                                                     let mut routing_changed = false;
-                                                    if !track.is_group() {
+                                                    let track_outputs = output_choices
+                                                        .iter()
+                                                        .find(|(id, _)| *id == track.id)
+                                                        .map(|(_, choices)| choices.as_slice())
+                                                        .unwrap_or(&[]);
+                                                    if !track_outputs.is_empty()
+                                                        || track.output_bus.is_some()
+                                                    {
                                                         let current = track
                                                             .output_bus
                                                             .and_then(|gid| {
-                                                                groups
+                                                                track_outputs
                                                                     .iter()
                                                                     .find(|(id, _)| *id == gid)
                                                                     .map(|(_, name)| name.clone())
@@ -1056,7 +1077,7 @@ impl MixerView {
                                                         .small()
                                                         .width(118.0)
                                                         .tooltip(
-                                                            "Send this track's output to the Master bus or a group bus",
+                                                            "Send this track's output to the Master bus, a group bus, or a return bus",
                                                         )
                                                         .show(ui, |ui| {
                                                             if ui
@@ -1069,7 +1090,7 @@ impl MixerView {
                                                                 chosen = Some(None);
                                                                 ui.close();
                                                             }
-                                                            for (gid, gname) in &groups {
+                                                            for (gid, gname) in track_outputs {
                                                                 if ui
                                                                     .selectable_label(
                                                                         track.output_bus
