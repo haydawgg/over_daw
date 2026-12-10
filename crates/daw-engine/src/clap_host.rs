@@ -1443,6 +1443,10 @@ pub struct ClapAudioNode {
     /// truncating (which made loop repeats and chord voices collide).
     held_seq_notes: [Option<HeldNote>; 64],
     next_clap_note_id: u32,
+    /// MIDI channel (0..=15) the node's notes, controllers and bends are
+    /// sent on: the track's MIDI channel setting, so multi-timbral
+    /// instruments can be addressed per channel. Built-ins are omni.
+    midi_channel: u8,
 }
 
 /// One sequenced voice held by a [`ClapAudioNode`].
@@ -1549,6 +1553,7 @@ impl ClapAudioNode {
             steady_time: 0,
             held_seq_notes: [None; 64],
             next_clap_note_id: 0,
+            midi_channel: 0,
         })
     }
 
@@ -1599,6 +1604,11 @@ impl ClapAudioNode {
     /// Room for a release event, keeping two slots for a choke + pedal up.
     fn has_release_room(&self) -> bool {
         (self.input_events.len() as usize) + 2 < CLAP_EVENT_CAPACITY
+    }
+
+    /// Sets the MIDI channel (clamped to 0..=15) for subsequent events.
+    pub const fn set_midi_channel(&mut self, channel: u8) {
+        self.midi_channel = if channel > 15 { 15 } else { channel };
     }
 
     pub const fn set_bypassed(&mut self, bypassed: bool) {
@@ -1719,12 +1729,21 @@ impl ClapAudioNode {
         if self.supports_clap_notes {
             let ev = NoteOnEvent::new(
                 sample_offset,
-                Pckn::new(0_u16, 0_u16, u16::from(pitch), Match::Specific(clap_id)),
+                Pckn::new(
+                    0_u16,
+                    u16::from(self.midi_channel),
+                    u16::from(pitch),
+                    Match::Specific(clap_id),
+                ),
                 f64::from(vel_byte) / 127.0,
             );
             self.input_events.push(&ev);
         } else if self.supports_midi_notes {
-            let ev = MidiEvent::new(sample_offset, 0, [0x90, pitch, vel_byte]);
+            let ev = MidiEvent::new(
+                sample_offset,
+                0,
+                [0x90 | self.midi_channel, pitch, vel_byte],
+            );
             self.input_events.push(&ev);
         }
     }
@@ -1768,13 +1787,18 @@ impl ClapAudioNode {
             if let Some(id) = clap_id {
                 let ev = NoteOffEvent::new(
                     sample_offset,
-                    Pckn::new(0_u16, 0_u16, u16::from(pitch), Match::Specific(id)),
+                    Pckn::new(
+                        0_u16,
+                        u16::from(self.midi_channel),
+                        u16::from(pitch),
+                        Match::Specific(id),
+                    ),
                     0.0,
                 );
                 self.input_events.push(&ev);
             }
         } else if self.supports_midi_notes {
-            let ev = MidiEvent::new(sample_offset, 0, [0x80, pitch, 0]);
+            let ev = MidiEvent::new(sample_offset, 0, [0x80 | self.midi_channel, pitch, 0]);
             self.input_events.push(&ev);
         }
     }
@@ -1789,7 +1813,11 @@ impl ClapAudioNode {
         if !(self.has_room() || release && self.has_release_room()) {
             return;
         }
-        let ev = MidiEvent::new(sample_offset, 0, [0xB0, cc.min(127), value.min(127)]);
+        let ev = MidiEvent::new(
+            sample_offset,
+            0,
+            [0xB0 | self.midi_channel, cc.min(127), value.min(127)],
+        );
         self.input_events.push(&ev);
     }
 
@@ -1805,7 +1833,11 @@ impl ClapAudioNode {
         let ev = MidiEvent::new(
             sample_offset,
             0,
-            [0xE0, (raw & 127) as u8, ((raw >> 7) & 127) as u8],
+            [
+                0xE0 | self.midi_channel,
+                (raw & 127) as u8,
+                ((raw >> 7) & 127) as u8,
+            ],
         );
         self.input_events.push(&ev);
     }
@@ -1851,12 +1883,12 @@ impl ClapAudioNode {
             let choke = NoteChokeEvent::new(0, Pckn::match_all());
             self.input_events.push(&choke);
         } else if self.supports_midi_notes {
-            let cc = MidiEvent::new(0, 0, [0xB0, 123, 0]);
+            let cc = MidiEvent::new(0, 0, [0xB0 | self.midi_channel, 123, 0]);
             self.input_events.push(&cc);
         }
         if self.supports_midi_notes {
             // A held sustain pedal would keep the released notes ringing.
-            let damper_up = MidiEvent::new(0, 0, [0xB0, 64, 0]);
+            let damper_up = MidiEvent::new(0, 0, [0xB0 | self.midi_channel, 64, 0]);
             self.input_events.push(&damper_up);
         }
     }
@@ -2681,6 +2713,15 @@ impl ClapPluginRack {
                     && inst.has_release_room())
         {
             inst.input_events.push(&MidiEvent::new(0, 0, bytes));
+        }
+    }
+
+    /// Sets the MIDI channel `track_id`'s instrument receives events on.
+    pub fn set_instrument_midi_channel(&mut self, track_id: u64, channel: u8) {
+        if let Some(slot) = self.find_slot_mut(track_id)
+            && let Some(inst) = &mut slot.instrument
+        {
+            inst.set_midi_channel(channel);
         }
     }
 
@@ -4038,5 +4079,41 @@ pub(crate) mod tests {
             local_bundle.display().to_string()
         );
         assert_eq!(relink_missing_plugins(&mut project, &[]), 0);
+    }
+
+    #[test]
+    fn instrument_events_use_the_track_midi_channel() {
+        let (mut drums, mut node) = LoadedClapPlugin::load_from_path(
+            Path::new(BUILTIN_BUNDLE_PATH),
+            "org.overdaw.drums",
+            "",
+            ClapPluginRole::Instrument,
+            48_000,
+            256,
+            None,
+        )
+        .unwrap();
+        node.set_midi_channel(5);
+        node.queue_note_on(0, 36, 100, Some(1));
+        node.queue_note_off(10, 36, Some(1));
+        let channels: Vec<i16> = node
+            .input_events
+            .iter()
+            .filter_map(|e| {
+                e.as_event::<NoteOnEvent>()
+                    .map(|n| n.as_raw().channel)
+                    .or_else(|| e.as_event::<NoteOffEvent>().map(|n| n.as_raw().channel))
+            })
+            .collect();
+        assert_eq!(channels, vec![5, 5]);
+        node.set_midi_channel(200);
+        node.input_events.clear();
+        node.queue_note_on(0, 36, 100, None);
+        let channel = node
+            .input_events
+            .iter()
+            .find_map(|e| e.as_event::<NoteOnEvent>().map(|n| n.as_raw().channel));
+        assert_eq!(channel, Some(15), "clamped to 0..=15");
+        drums.deactivate_node(node);
     }
 }

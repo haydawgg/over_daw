@@ -1013,7 +1013,7 @@ fn render_to_wav_inner(
                 source,
             };
             let state_opt = (!cfg.state_blob.is_empty()).then_some(cfg.state_blob.as_ref());
-            let (loaded, node) = LoadedClapPlugin::load_from_path(
+            let (loaded, mut node) = LoadedClapPlugin::load_from_path(
                 Path::new(&cfg.bundle_path),
                 &cfg.plugin_id,
                 &cfg.plugin_name,
@@ -1023,6 +1023,9 @@ fn render_to_wav_inner(
                 state_opt,
             )
             .map_err(plugin_error)?;
+            // Offline renders address the instrument on the track's MIDI
+            // channel, exactly like live playback.
+            node.set_midi_channel(track.midi_output_channel);
             channels
                 .clap_cmd_tx
                 .push(ClapTrackCommand::SetNode {
