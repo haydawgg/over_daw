@@ -145,23 +145,13 @@ impl DawApp {
         {
             return false;
         }
-        let removed = fx_idx as u8;
-        let map = |s: u8| {
-            if s == removed + 1 {
-                None
-            } else if s > removed + 1 {
-                Some(s - 1)
-            } else {
-                Some(s)
-            }
-        };
-        self.project.remap_midi_param_slots(track_id, map);
         let Some(track) = self.project.track_mut(track_id) else {
             return false;
         };
         track.clap_effects.remove(fx_idx);
-        track.remap_param_slots(map);
-        track.remap_modulator_slots(map);
+        // Lanes, modulator targets and MIDI mappings follow their plug-in
+        // by uid; the removed insert's references are dropped.
+        self.project.normalize_plugin_refs();
         true
     }
 
@@ -193,26 +183,7 @@ impl DawApp {
         if cfg.sidechain_track_id == Some(dst_track) {
             cfg.sidechain_track_id = None;
         }
-        if clone {
-            let Some(dst_len) = self.project.track(dst_track).map(|t| t.clap_effects.len()) else {
-                return false;
-            };
-            if dst_len >= daw_core::MAX_TRACK_EFFECTS {
-                return false;
-            }
-            let at = dst_idx.min(dst_len);
-            let inserted = at as u8;
-            let map = |s: u8| Some(if s > inserted { s + 1 } else { s });
-            self.project.remap_midi_param_slots(dst_track, map);
-            let Some(track) = self.project.track_mut(dst_track) else {
-                return false;
-            };
-            track.clap_effects.insert(at, cfg);
-            track.remap_param_slots(map);
-            track.remap_modulator_slots(map);
-            return true;
-        }
-        if src_track == dst_track {
+        if src_track == dst_track && !clone {
             let Some(len) = self.project.track(dst_track).map(|t| t.clap_effects.len()) else {
                 return false;
             };
@@ -220,53 +191,34 @@ impl DawApp {
             if to == src_idx {
                 return false;
             }
-            let (a, b) = (src_idx as u8 + 1, to as u8 + 1);
-            let map = |s: u8| {
-                Some(if s == a {
-                    b
-                } else if a < b && s > a && s <= b {
-                    s - 1
-                } else if b < a && s >= b && s < a {
-                    s + 1
-                } else {
-                    s
-                })
-            };
-            self.project.remap_midi_param_slots(dst_track, map);
             let Some(track) = self.project.track_mut(dst_track) else {
                 return false;
             };
+            // A reorder keeps the instance's identity, so its references
+            // follow it to the new position.
             let item = track.clap_effects.remove(src_idx);
             track.clap_effects.insert(to, item);
-            track.remap_param_slots(map);
-            track.remap_modulator_slots(map);
+            self.project.normalize_plugin_refs();
             return true;
-        }
-        // Cross-track move: capacity first, then source removal.
-        let dst_ok = self
-            .project
-            .track(dst_track)
-            .is_some_and(|t| t.clap_effects.len() < daw_core::MAX_TRACK_EFFECTS);
-        if !dst_ok {
-            return false;
-        }
-        let src_removed = self.apply_fx_remove(src_track, src_idx);
-        if !src_removed {
-            return false;
         }
         let Some(dst_len) = self.project.track(dst_track).map(|t| t.clap_effects.len()) else {
             return false;
         };
-        let at = dst_idx.min(dst_len);
-        let inserted = at as u8;
-        let map = |s: u8| Some(if s > inserted { s + 1 } else { s });
-        self.project.remap_midi_param_slots(dst_track, map);
+        if dst_len >= daw_core::MAX_TRACK_EFFECTS {
+            return false;
+        }
+        // A copy, or an instance landing on another track, is a new
+        // identity there: none of the destination's references point at it.
+        cfg.uid = 0;
+        if !clone && !self.apply_fx_remove(src_track, src_idx) {
+            return false;
+        }
         let Some(track) = self.project.track_mut(dst_track) else {
             return false;
         };
+        let at = dst_idx.min(track.clap_effects.len());
         track.clap_effects.insert(at, cfg);
-        track.remap_param_slots(map);
-        track.remap_modulator_slots(map);
+        self.project.normalize_plugin_refs();
         true
     }
 

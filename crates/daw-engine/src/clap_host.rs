@@ -297,6 +297,7 @@ pub fn builtin_return_effect(delay: bool) -> daw_core::ClapPluginConfig {
         (daw_plugins::REVERB_ID, "OverDAW Reverb")
     };
     daw_core::ClapPluginConfig {
+        uid: 0,
         bundle_path: BUILTIN_BUNDLE_PATH.to_owned(),
         plugin_id: id.to_owned(),
         plugin_name: name.to_owned(),

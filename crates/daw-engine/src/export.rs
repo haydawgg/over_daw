@@ -1821,6 +1821,7 @@ mod tests {
                 };
                 lane.insert_point(0, 1.0);
                 track.param_automation.push(daw_core::ParamLane {
+                    plugin_uid: 0,
                     slot: 1,
                     param_id: 5,
                     name: "Makeup".to_owned(),

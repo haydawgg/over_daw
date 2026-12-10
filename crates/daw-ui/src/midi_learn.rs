@@ -33,6 +33,7 @@ pub(crate) fn midi_target_label(target: &MidiLearnTarget) -> String {
             track_id,
             slot,
             param_id,
+            ..
         } => format!("Track {track_id} Plug-in Slot {slot} Param {param_id}"),
     }
 }
@@ -320,6 +321,7 @@ impl DawApp {
                 track_id,
                 slot,
                 param_id,
+                ..
             } => {
                 let info = self
                     .project

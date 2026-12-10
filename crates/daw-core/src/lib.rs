@@ -11,6 +11,7 @@ pub mod history;
 mod intervals;
 pub mod midi;
 pub mod model;
+mod plugin_refs;
 mod shared;
 pub mod tempo;
 pub mod time;

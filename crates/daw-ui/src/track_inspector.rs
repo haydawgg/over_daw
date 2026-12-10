@@ -665,12 +665,14 @@ impl DawApp {
                                     before.as_ref().map(|cfg| cfg.bundle_path.clone());
                                 let after_bundle =
                                     instrument_slot.as_ref().map(|cfg| cfg.bundle_path.clone());
+                                let mut instrument_slot = instrument_slot;
                                 if before_id != after_id || before_bundle != after_bundle {
-                                    // A lane automates one plug-in's parameter: drop
-                                    // the instrument slot's lanes — and its
-                                    // modulator targets — on a swap.
-                                    track.param_automation.retain(|p| p.slot != 0);
-                                    track.remap_modulator_slots(|s| (s != 0).then_some(s));
+                                    // A swapped instrument is a new instance: the
+                                    // frame commit's uid normalization drops the old
+                                    // one's lanes, modulator targets and mappings.
+                                    if let Some(cfg) = instrument_slot.as_mut() {
+                                        cfg.uid = 0;
+                                    }
                                 }
                                 track.clap_instrument = instrument_slot;
                                 clap_sync_needed = true;

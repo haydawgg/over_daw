@@ -321,9 +321,9 @@ impl DawApp {
                         // mounting over an existing instrument replaces it
                         // cleanly (its slot-0 automation lanes go with it).
                         if track.accepts_clips() {
+                            // A new instance (uid 0): normalizing drops the
+                            // old instrument's lanes, targets and mappings.
                             track.clap_instrument = Some(config);
-                            track.param_automation.retain(|lane| lane.slot != 0);
-                            track.remap_modulator_slots(|s| (s != 0).then_some(s));
                             mounted = true;
                         }
                     } else if !track.is_frozen()
@@ -334,11 +334,7 @@ impl DawApp {
                     }
                 }
                 if mounted {
-                    if instrument {
-                        // The old instrument's learned params die with it.
-                        self.project
-                            .remap_midi_param_slots(track_id, |s| (s != 0).then_some(s));
-                    }
+                    self.project.normalize_plugin_refs();
                     let track_label = self
                         .project
                         .track(track_id)

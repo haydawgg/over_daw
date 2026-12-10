@@ -252,6 +252,7 @@ fn lane_mut(
                     return None;
                 }
                 project.master_param_automation.push(daw_core::ParamLane {
+                    plugin_uid: 0,
                     slot,
                     param_id,
                     name: "Parameter".to_owned(),
@@ -298,6 +299,7 @@ fn lane_mut(
                         return None;
                     }
                     track.param_automation.push(daw_core::ParamLane {
+                        plugin_uid: 0,
                         slot,
                         param_id,
                         name: "Parameter".to_owned(),
@@ -6837,6 +6839,7 @@ mod tests {
         let t = project.track_mut(track).unwrap();
         for (slot, param_id, name) in [(1_u8, 5_u32, "First"), (2, 9, "Second")] {
             t.param_automation.push(daw_core::ParamLane {
+                plugin_uid: 0,
                 slot,
                 param_id,
                 name: name.to_owned(),

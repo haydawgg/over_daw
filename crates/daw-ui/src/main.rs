@@ -500,6 +500,7 @@ impl DawApp {
                     lane.insert_point(2 * bar, 0.8);
                     lane.insert_point(4 * bar, 0.3);
                     track.param_automation.push(daw_core::ParamLane {
+                        plugin_uid: 0,
                         slot: 1,
                         param_id: 5,
                         name: "Makeup".to_owned(),
@@ -2960,18 +2961,6 @@ impl eframe::App for DawApp {
                                 && index < app.project.master_effects.len()
                             {
                                 app.project.master_effects.remove(index);
-                                // Keep master automation attached to the right
-                                // insert: drop the removed slot and shift later
-                                // slots down by one.
-                                let removed_slot = u8::try_from(index + 1).unwrap_or(u8::MAX);
-                                app.project
-                                    .master_param_automation
-                                    .retain(|p| p.slot != removed_slot);
-                                for param in &mut app.project.master_param_automation {
-                                    if param.slot > removed_slot {
-                                        param.slot -= 1;
-                                    }
-                                }
                             }
                             if let Some(index) = m_out.master_fx_bypass_request
                                 && let Some(cfg) = app.project.master_effects.get_mut(index)
@@ -3017,6 +3006,11 @@ impl eframe::App for DawApp {
         self.sync_selection_bounds();
 
         let frame_before = self.frame_before.take();
+        if frame_before.is_some() {
+            // Widget edits (device chain, mixer inserts) may have changed a
+            // chain or created references this frame.
+            self.project.normalize_plugin_refs();
+        }
         let ended_gesture = commit_frame_undo(
             &mut self.history,
             &mut self.gesture_in_progress,
