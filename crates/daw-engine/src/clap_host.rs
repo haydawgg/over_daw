@@ -2855,6 +2855,16 @@ impl ClapPluginRack {
         }
     }
 
+    /// Whether any mounted effect uses `track_id` as its sidechain source.
+    #[must_use]
+    pub fn is_sidechain_source(&self, track_id: u64) -> bool {
+        track_id != 0
+            && self
+                .slots
+                .iter()
+                .any(|slot| slot.track_id != 0 && slot.sidechain_sources.contains(&track_id))
+    }
+
     /// Sidechain source track configured for one effect slot (0 = none).
     #[must_use]
     pub fn sidechain_source(&self, track_id: u64, effect_index: usize) -> u64 {
