@@ -27,6 +27,10 @@ struct Render {
     stems: Option<Vec<(u64, PathBuf)>>,
     #[serde(default)]
     metadata: ExportMetadata,
+    /// File whose appearance requests cooperative cancellation inside the
+    /// worker (so a running ffmpeg grandchild is killed, not orphaned).
+    #[serde(default)]
+    cancel_path: Option<PathBuf>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -95,6 +99,7 @@ fn child(
     idle_timeout: Option<Duration>,
     progress_out: Option<(&std::sync::atomic::AtomicU64, &std::sync::atomic::AtomicU64)>,
     cancel: Option<&AtomicBool>,
+    cancel_file: Option<&Path>,
 ) -> io::Result<()> {
     let mut command = Command::new(std::env::current_exe()?);
     #[cfg(windows)]
@@ -110,17 +115,32 @@ fn child(
     let deadline = timeout.map(|timeout| Instant::now() + timeout);
     let mut watchdog = idle_timeout.map(IdleWatchdog::new);
     let mut last_read = Instant::now() - Duration::from_secs(1);
+    // With a cancel file, first ask the worker to stop cooperatively (it
+    // kills its own ffmpeg child and cleans up); only force-kill if it
+    // does not exit within the grace period.
+    let mut cancel_requested_at: Option<Instant> = None;
     let status = loop {
         if let Some(status) = process.try_wait()? {
             break status;
         }
         if cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed)) {
-            let _ = process.kill();
-            let _ = process.wait();
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "Export cancelled",
-            ));
+            let force_kill = match (cancel_file, cancel_requested_at) {
+                (Some(path), None) => {
+                    let _ = fs::write(path, b"cancel");
+                    cancel_requested_at = Some(Instant::now());
+                    false
+                }
+                (Some(_), Some(requested)) => requested.elapsed() >= Duration::from_secs(3),
+                (None, _) => true,
+            };
+            if force_kill {
+                let _ = process.kill();
+                let _ = process.wait();
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "Export cancelled",
+                ));
+            }
         }
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             let _ = process.kill();
@@ -221,6 +241,24 @@ pub fn run_requested() -> Option<io::Result<()>> {
                     }
                 })
             });
+            // Cooperative cancellation from the parent: a watcher thread
+            // turns the cancel file into the flag ExportOptions polls, so
+            // a running ffmpeg is killed inside this worker instead of
+            // being orphaned when the parent kills us.
+            let job_cancel = std::sync::Arc::new(AtomicBool::new(false));
+            if let Some(cancel_path) = &job.cancel_path {
+                let flag = std::sync::Arc::clone(&job_cancel);
+                let path = cancel_path.clone();
+                std::thread::spawn(move || {
+                    while !flag.load(Ordering::Relaxed) {
+                        if path.exists() {
+                            flag.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                });
+            }
             let options = ExportOptions {
                 overwrite: job.overwrite,
                 allow_missing_media: job.allow_missing_media,
@@ -228,6 +266,7 @@ pub fn run_requested() -> Option<io::Result<()>> {
                 progress_done: Some(&progress_done),
                 progress_total: Some(&progress_total),
                 progress_rendered: Some(&progress_rendered),
+                cancel: Some(&job_cancel),
                 metadata: Some(&job.metadata),
             };
             let rendered = if let Some(stems) = job.stems.clone() {
@@ -368,6 +407,7 @@ pub fn run_requested() -> Option<io::Result<()>> {
                         progress_done: Some(&stem_done),
                         progress_total: Some(&stem_total),
                         progress_rendered: Some(&stem_rendered),
+                        cancel: Some(&job_cancel),
                         metadata: Some(&job.metadata),
                     };
                     let result = daw_engine::export_tracks_to_audio(
@@ -478,6 +518,7 @@ pub fn export(
             track_id: None,
             stems: None,
             metadata,
+            cancel_path: None,
         },
         Some(cancel),
         progress,
@@ -503,6 +544,7 @@ pub fn render_track(
             track_id: Some(track_id),
             stems: None,
             metadata: ExportMetadata::default(),
+            cancel_path: None,
         },
         None,
         None,
@@ -537,6 +579,7 @@ pub fn export_stems(
             track_id: None,
             stems: Some(stems),
             metadata,
+            cancel_path: None,
         },
         Some(cancel),
         progress,
@@ -544,7 +587,7 @@ pub fn export_stems(
 }
 
 fn run_render(
-    job: Render,
+    mut job: Render,
     cancel: Option<&AtomicBool>,
     progress: Option<(&AtomicU64, &AtomicU64)>,
 ) -> Result<ExportSummary, ExportError> {
@@ -552,6 +595,10 @@ fn run_render(
     let input = dir.path().join("render.json");
     let output = dir.path().join("result.json");
     let progress_path = dir.path().join("progress.txt");
+    let cancel_file = dir.path().join("cancel.flag");
+    if cancel.is_some() {
+        job.cancel_path = Some(cancel_file.clone());
+    }
     serde_json::to_writer(fs::File::create(&input)?, &job).map_err(io::Error::other)?;
     child(
         "--render-wav",
@@ -562,6 +609,7 @@ fn run_render(
         Some(EXPORT_IDLE_TIMEOUT),
         progress,
         cancel,
+        job.cancel_path.as_deref(),
     )?;
     match serde_json::from_reader(fs::File::open(output)?).map_err(io::Error::other)? {
         RenderResult::Finished(summary) => Ok(summary),
@@ -600,6 +648,7 @@ pub fn scan() -> Vec<DiscoveredClapPlugin> {
             &output,
             None,
             Some(SCAN_TIMEOUT),
+            None,
             None,
             None,
             None,

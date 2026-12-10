@@ -241,7 +241,7 @@ impl DawApp {
                                     .size(11.0)
                                     .color(palette::TEXT_MUTED),
                                 )
-                                .on_hover_text("WAV export in progress");
+                                .on_hover_text("Export in progress");
                             }
                         }
                         if self.audio_host.is_some() {

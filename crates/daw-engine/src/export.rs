@@ -2,7 +2,7 @@
 
 use core::fmt;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use daw_core::file_io::{AtomicFile, paths_refer_to_same_file};
 use daw_core::{Command, MAX_TRACKS, Project};
@@ -272,6 +272,9 @@ pub struct ExportOptions<'a> {
     /// slow-but-progressing render from a wedged one while `progress_done`
     /// (written frames) is still zero.
     pub progress_rendered: Option<&'a AtomicU64>,
+    /// Cooperative cancellation: when set, a running ffmpeg transcode is
+    /// killed promptly instead of running to completion.
+    pub cancel: Option<&'a AtomicBool>,
     /// Tags written by MP3 / OGG exports.
     pub metadata: Option<&'a ExportMetadata>,
 }
@@ -314,7 +317,7 @@ impl fmt::Display for ExportError {
                 f,
                 "a plug-in changed latency while rendering; retry with a fixed plug-in configuration"
             ),
-            Self::Io(err) => write!(f, "could not publish WAV: {err}"),
+            Self::Io(err) => write!(f, "could not publish export: {err}"),
             Self::Wav(err) => write!(f, "WAV encoding failed: {err}"),
             Self::EncoderUnavailable(detail) => write!(f, "{detail}"),
             Self::Encode(detail) => write!(f, "audio encoding failed: {detail}"),
@@ -554,12 +557,9 @@ pub fn export_tracks_to_wav(
         path,
         config,
         options,
-        matches!(
-            config.effective_format(),
-            ExportFormat::Wav(WavFormat::Float32)
-                | ExportFormat::Mp3 { .. }
-                | ExportFormat::OggVorbis { .. }
-        ),
+        // Only Float32 WAV stems carry out-of-range floats; lossy/PCM/FLAC
+        // stem encodes clamp to [-1, 1] instead of feeding >0 dBFS onward.
+        config.effective_format() == ExportFormat::Wav(WavFormat::Float32),
         TrackRenderFlags {
             dry_muted_ids: &dry_muted_ids,
             is_track_render: true,
@@ -657,6 +657,15 @@ fn render_encoded(
             .tempfile_in(parent)?;
         temporary.path().to_path_buf()
     };
+    // RAII cleanup: the intermediate WAV (potentially hundreds of MB) must
+    // not leak on any error or cancellation path below.
+    struct TempCleanup(std::path::PathBuf);
+    impl Drop for TempCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _temp_cleanup = TempCleanup(temporary_path.clone());
     let wav_format = format.intermediate_wav();
     let temp_config = ExportConfig {
         container: Some(ExportFormat::Wav(wav_format)),
@@ -669,6 +678,7 @@ fn render_encoded(
         progress_done: options.progress_done,
         progress_total: options.progress_total,
         progress_rendered: options.progress_rendered,
+        cancel: options.cancel,
         metadata: None,
     };
     let summary = render_to_wav_inner(
@@ -682,18 +692,35 @@ fn render_encoded(
         wav_format,
     )?;
 
-    let mut output = AtomicFile::create(path)?;
+    validate_destination(source_project, path, options.project_path)?;
+    // Rendering is done; encoding/transcoding can take a while on huge
+    // songs, so bump the rendered counter to keep idle watchdogs alive.
+    if let Some(rendered) = options.progress_rendered {
+        rendered.fetch_add(1, Ordering::Relaxed);
+    }
     match format {
-        ExportFormat::Flac16 => encode_flac_file(&temporary_path, 16, &mut output)?,
-        ExportFormat::Flac24 => encode_flac_file(&temporary_path, 24, &mut output)?,
+        ExportFormat::Flac16 | ExportFormat::Flac24 => {
+            let mut output = AtomicFile::create(path)?;
+            let bits = if format == ExportFormat::Flac16 {
+                16
+            } else {
+                24
+            };
+            encode_flac_file(&temporary_path, bits, &mut output)?;
+            output.commit(options.overwrite)?;
+        }
         ExportFormat::Mp3 { .. } | ExportFormat::OggVorbis { .. } => {
-            transcode_with_ffmpeg(&temporary_path, &mut output, format, options.metadata)?
+            // ffmpeg writes the staging file itself: no live handle may be
+            // held on it, so publish through commit_external.
+            let metadata = options.metadata;
+            let cancel = options.cancel;
+            let wav_path = &temporary_path;
+            AtomicFile::commit_external(path, options.overwrite, |staging| {
+                transcode_with_ffmpeg(wav_path, staging, format, metadata, cancel)
+            })?;
         }
         ExportFormat::Wav(_) => unreachable!(),
     }
-    validate_destination(source_project, path, options.project_path)?;
-    output.commit(options.overwrite)?;
-    let _ = std::fs::remove_file(&temporary_path);
     Ok(summary)
 }
 
@@ -765,13 +792,16 @@ fn encode_flac_file(
     Ok(())
 }
 
-/// Runs ffmpeg on the staged WAV, writing MP3 / OGG into the AtomicFile's
-/// staging path so the destination still appears atomically.
+/// Runs ffmpeg on the staged WAV, writing MP3 / OGG into `staging_path` so
+/// the destination still appears atomically via
+/// [`AtomicFile::commit_external`]. Polls the child so `cancel` can kill it
+/// cleanly instead of orphaning a grandchild process.
 fn transcode_with_ffmpeg(
     wav_path: &Path,
-    output: &mut AtomicFile,
+    staging_path: &Path,
     format: ExportFormat,
     metadata: Option<&ExportMetadata>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<(), ExportError> {
     let Some(ffmpeg) = crate::ext_tools::find_executable("ffmpeg") else {
         return Err(ExportError::EncoderUnavailable(
@@ -813,6 +843,8 @@ fn transcode_with_ffmpeg(
             ("artist", metadata.artist.as_str()),
             ("album", metadata.album.as_str()),
         ] {
+            // NUL bytes would truncate the argv string on some platforms.
+            let value: String = value.chars().filter(|ch| *ch != '\0').collect();
             if !value.trim().is_empty() {
                 command.arg("-metadata").arg(format!("{key}={value}"));
             }
@@ -827,16 +859,45 @@ fn transcode_with_ffmpeg(
         }
         _ => {}
     }
-    command.arg(output.staging_path());
+    command.arg(staging_path);
     crate::ext_tools::configure_child(&mut command);
-    let result = command
-        .output()
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    let mut child = command
+        .spawn()
         .map_err(|err| ExportError::Encode(format!("could not start ffmpeg: {err}")))?;
-    if !result.status.success() {
-        let stderr = String::from_utf8_lossy(&result.stderr);
+    let status = loop {
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|err| ExportError::Encode(format!("could not wait for ffmpeg: {err}")))?
+        {
+            break status;
+        }
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(ExportError::Encode(
+                "ffmpeg cancelled before it finished".to_owned(),
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    // The child has exited; collect its stderr diagnostics.
+    let stderr = child
+        .stderr
+        .take()
+        .map(|mut pipe| {
+            use std::io::Read;
+            let mut text = String::new();
+            let _ = pipe.read_to_string(&mut text);
+            text
+        })
+        .unwrap_or_default();
+    if !status.success() {
         return Err(ExportError::Encode(format!(
-            "ffmpeg exited with {}: {}",
-            result.status,
+            "ffmpeg exited with {status}: {}",
             stderr.trim()
         )));
     }
@@ -1427,6 +1488,7 @@ mod tests {
             progress_done: None,
             progress_total: None,
             progress_rendered: None,
+            cancel: None,
             metadata: None,
         };
         for path in [&source, &alias] {
@@ -2216,6 +2278,7 @@ mod tests {
             progress_done: None,
             progress_total: None,
             progress_rendered: None,
+            cancel: None,
             metadata: None,
         };
         let wet = export_tracks_to_wav(&project, &wet_path, config, options, &[ret]).unwrap();
@@ -2255,6 +2318,7 @@ mod tests {
             progress_done: None,
             progress_total: None,
             progress_rendered: None,
+            cancel: None,
             metadata: None,
         };
         let base_project = |configure: &dyn Fn(&mut Project, u64, u64)| {
@@ -2330,6 +2394,7 @@ mod tests {
             progress_done: None,
             progress_total: None,
             progress_rendered: None,
+            cancel: None,
             metadata: None,
         };
         export_tracks_to_wav(&project, &out_path, config, options, &[track]).unwrap();
@@ -2578,6 +2643,7 @@ mod tests {
             progress_done: None,
             progress_total: None,
             progress_rendered: None,
+            cancel: None,
             metadata: None,
         };
         let build = |with_group: bool| {
@@ -2796,6 +2862,81 @@ mod tests {
             export_project_to_audio(&project, &path, config, ExportOptions::default()).unwrap_err();
         assert!(matches!(error, ExportError::DestinationExists));
         assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn flac_short_clip_under_one_block_round_trips() {
+        // ~0.01 s at 48 kHz: a few hundred frames, far below one FLAC block.
+        let mut project = Project::demo_4bar();
+        project.transport.loop_region.start_tick = 0;
+        project.transport.loop_region.end_tick = 20;
+        let dir = tempfile::tempdir().unwrap();
+        for format in [ExportFormat::Flac16, ExportFormat::Flac24] {
+            let path = dir.path().join(format!("short.{}", format.extension()));
+            let config = ExportConfig {
+                sample_rate: 48_000,
+                container: Some(format),
+                range: ExportRange::LoopRegion,
+                tail_secs: 0.0,
+                dither: false,
+                ..ExportConfig::default()
+            };
+            let summary = export_project_to_audio(
+                &project,
+                &path,
+                config,
+                ExportOptions {
+                    overwrite: true,
+                    ..ExportOptions::default()
+                },
+            )
+            .unwrap();
+            assert!(
+                summary.frames_written > 0 && summary.frames_written < 4096,
+                "expected a sub-block export, got {} frames",
+                summary.frames_written
+            );
+            let decoded = crate::decode_audio_file(&path).unwrap();
+            assert_eq!(decoded.sample_rate, 48_000);
+            assert_eq!(decoded.left.len() as u64, summary.frames_written);
+        }
+    }
+
+    #[test]
+    fn render_encoded_cleans_up_temp_wav_on_error() {
+        let mut project = Project::demo_4bar();
+        let dir = tempfile::tempdir().unwrap();
+        let recording_id = project.add_track("Recording track").unwrap();
+        let missing = dir.path().join("does-not-exist.wav");
+        project
+            .add_audio_clip(recording_id, "Missing", missing.to_string_lossy(), 0, 960)
+            .unwrap();
+        let path = dir.path().join("song.flac");
+        let config = ExportConfig {
+            sample_rate: 48_000,
+            container: Some(ExportFormat::Flac16),
+            range: ExportRange::FullSong,
+            tail_secs: 0.0,
+            ..ExportConfig::default()
+        };
+        let result = export_project_to_audio(
+            &project,
+            &path,
+            config,
+            ExportOptions {
+                overwrite: true,
+                allow_missing_media: false,
+                ..ExportOptions::default()
+            },
+        );
+        assert!(result.is_err(), "missing media must fail the export");
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".overdaw-export-"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp WAV leaked: {leftovers:?}");
     }
 
     #[test]

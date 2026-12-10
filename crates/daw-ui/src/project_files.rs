@@ -117,6 +117,9 @@ pub(crate) struct ExportDialog {
     stem_selection_initialized: bool,
     include_returns: bool,
     metadata: ExportMetadata,
+    /// Cached `ffmpeg_available()` probe; cleared when the dialog closes
+    /// so re-opening refreshes it (probing PATH every frame is wasteful).
+    ffmpeg_available: Option<bool>,
 }
 
 #[derive(Default)]
@@ -528,7 +531,7 @@ impl DawApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             if self.files.export.is_running() {
                 self.set_status(
-                    "Wait for the WAV export to finish before closing",
+                    "Wait for the export to finish before closing",
                     true,
                     ui_time,
                 );
@@ -1480,13 +1483,13 @@ impl DawApp {
                                 Mp3,
                                 Ogg,
                             }
+                            let prev_ext = export.config.effective_format().extension();
                             let mut container = match export.config.effective_format() {
                                 ExportFormat::Wav(_) => Container::Wav,
                                 ExportFormat::Flac16 | ExportFormat::Flac24 => Container::Flac,
                                 ExportFormat::Mp3 { .. } => Container::Mp3,
                                 ExportFormat::OggVorbis { .. } => Container::Ogg,
                             };
-                            let mut container_changed = false;
                             row(ui, "Container", &mut |ui| {
                                 let changed = crate::theme::segmented(
                                     ui,
@@ -1507,7 +1510,6 @@ impl DawApp {
                                         Container::Mp3 => ExportFormat::Mp3 { bitrate_kbps: 192 },
                                         Container::Ogg => ExportFormat::OggVorbis { quality: 6 },
                                     });
-                                    container_changed = true;
                                 }
                                 changed
                             });
@@ -1527,7 +1529,6 @@ impl DawApp {
                                     if changed {
                                         export.config.container =
                                             Some(ExportFormat::Wav(export.config.format));
-                                        container_changed = true;
                                     }
                                     changed
                                 }
@@ -1547,7 +1548,6 @@ impl DawApp {
                                         } else {
                                             ExportFormat::Flac16
                                         });
-                                        container_changed = true;
                                     }
                                     changed
                                 }
@@ -1571,7 +1571,6 @@ impl DawApp {
                                     if changed {
                                         export.config.container =
                                             Some(ExportFormat::Mp3 { bitrate_kbps: kbps });
-                                        container_changed = true;
                                     }
                                     changed
                                 }
@@ -1594,20 +1593,28 @@ impl DawApp {
                                     if changed {
                                         export.config.container =
                                             Some(ExportFormat::OggVorbis { quality });
-                                        container_changed = true;
                                     }
                                     changed
                                 }
                             });
-                            if container_changed
-                                && export.mode == ExportMode::MasterMix
-                                && let Some(path) = &mut export.destination
-                            {
-                                path.set_extension(export.config.effective_format().extension());
+                            // Only an actual extension change renames the
+                            // destination and resets overwrite consent (in
+                            // both modes); bit-depth/bitrate tweaks that keep
+                            // the extension must not silently drop consent.
+                            let next_ext = export.config.effective_format().extension();
+                            if prev_ext != next_ext {
+                                if export.mode == ExportMode::MasterMix
+                                    && let Some(path) = &mut export.destination
+                                {
+                                    path.set_extension(next_ext);
+                                }
                                 export.overwrite = false;
                             }
                             let effective = export.config.effective_format();
-                            if effective.requires_ffmpeg() && !daw_engine::ffmpeg_available() {
+                            let ffmpeg_ok = *export
+                                .ffmpeg_available
+                                .get_or_insert_with(daw_engine::ffmpeg_available);
+                            if effective.requires_ffmpeg() && !ffmpeg_ok {
                                 ui.colored_label(
                                     ui.visuals().warn_fg_color,
                                     "ffmpeg was not found on PATH: MP3/OGG export is unavailable.",
@@ -1628,9 +1635,6 @@ impl DawApp {
                                 )
                                 .changed()
                             });
-                            if export.metadata.title.trim().is_empty() {
-                                export.metadata.title = self.project.name.clone();
-                            }
                             egui::CollapsingHeader::new("Tags (Metadata)")
                                 .default_open(false)
                                 .show(ui, |ui| {
@@ -1641,10 +1645,14 @@ impl DawApp {
                                     ] {
                                         ui.horizontal(|ui| {
                                             crate::theme::caption_fixed(ui, label);
-                                            ui.add(
-                                                egui::TextEdit::singleline(field)
-                                                    .desired_width(240.0),
-                                            );
+                                            let mut edit = egui::TextEdit::singleline(field)
+                                                .desired_width(240.0);
+                                            if label == "Title" {
+                                                // Blank means "no title tag";
+                                                // the project name is only a hint.
+                                                edit = edit.hint_text(self.project.name.clone());
+                                            }
+                                            ui.add(edit);
                                         });
                                     }
                                 });
@@ -1850,6 +1858,9 @@ impl DawApp {
                     });
             });
         export.open = open;
+        if !open {
+            export.ffmpeg_available = None;
+        }
         if show_folder {
             // Stems mode: destination IS the folder; Master Mix: its parent.
             self.show_export_folder(ctx.input(|input| input.time));

@@ -26,10 +26,45 @@ impl AtomicFile {
         self.staging.as_file_mut()
     }
 
-    /// Path of the staged file, for tools that write to a path themselves.
-    #[must_use]
-    pub fn staging_path(&self) -> &Path {
-        self.staging.path()
+    /// Stages a file for an external tool (e.g. `ffmpeg`) that writes to a
+    /// path itself, syncs the result, and publishes it atomically.
+    ///
+    /// The `NamedTempFile` handle is closed before `write` runs, so the
+    /// external tool never races a live handle on the staging path (which
+    /// matters on Windows file sharing). RAII still removes the staging
+    /// file if `write` fails.
+    pub fn commit_external<E>(
+        destination: &Path,
+        overwrite: bool,
+        write: impl FnOnce(&Path) -> Result<(), E>,
+    ) -> Result<(), E>
+    where
+        E: From<io::Error>,
+    {
+        let parent = destination
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let temp_path = tempfile::NamedTempFile::new_in(parent)?.into_temp_path();
+        write(&temp_path)?;
+        {
+            // Read+write: sync_all on a read-only handle is denied on Windows.
+            let staged = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&temp_path)?;
+            staged.sync_all()?;
+        }
+        if overwrite {
+            temp_path
+                .persist(destination)
+                .map_err(|err| E::from(err.error))?;
+        } else {
+            temp_path
+                .persist_noclobber(destination)
+                .map_err(|err| E::from(err.error))?;
+        }
+        Ok(())
     }
 
     pub fn commit(self, overwrite: bool) -> io::Result<()> {
@@ -93,6 +128,36 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"existing");
         write_atomically(&path, b"replacement", true).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
+    }
+    #[test]
+    fn commit_external_publishes_tool_output_and_respects_no_clobber() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("song.mp3");
+        AtomicFile::commit_external(&path, false, |staging| -> io::Result<()> {
+            std::fs::write(staging, b"encoded")
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"encoded");
+
+        let err = AtomicFile::commit_external(&path, false, |staging| -> io::Result<()> {
+            std::fs::write(staging, b"replacement")
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&path).unwrap(), b"encoded");
+
+        // A failing external write leaves no staging litter behind.
+        let err = AtomicFile::commit_external(&path, true, |_staging| -> io::Result<()> {
+            Err(io::Error::other("tool failed"))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+        let leftovers: Vec<_> = std::fs::read_dir(temp.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path() != path)
+            .collect();
+        assert!(leftovers.is_empty(), "staging files leaked: {leftovers:?}");
     }
     #[test]
     fn same_file_check_tolerates_missing_other_path() {
