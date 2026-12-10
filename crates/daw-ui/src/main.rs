@@ -9,6 +9,7 @@
 mod app_settings;
 mod audio_clip_editor;
 mod audio_settings;
+mod audio_to_midi;
 mod auto_write;
 mod capture;
 mod clap_sync;
@@ -246,6 +247,7 @@ struct DawApp {
     samples: sample_browser::SampleBrowser,
     track_render: Option<track_render::TrackRenderJob>,
     clip_process: Option<clip_process::ClipProcessJob>,
+    audio_to_midi: audio_to_midi::AudioToMidiPanel,
 
     show_audio_settings: bool,
     show_synth_panel: bool,
@@ -286,6 +288,9 @@ impl Drop for DawApp {
         if !self.is_dirty {
             self.clear_recovery();
         }
+        // Stop the import worker (and any yt-dlp/ffmpeg child) before the
+        // process exits; its temp dir is cleaned by the worker's own guards.
+        self.audio_to_midi.abandon();
         self.retire_all_clap_nodes(CLAP_TEARDOWN_TIMEOUT);
         self.audio_host = None;
         self.drain_clap_garbage();
@@ -375,6 +380,7 @@ impl DawApp {
             ),
             track_render: None,
             clip_process: None,
+            audio_to_midi: audio_to_midi::AudioToMidiPanel::default(),
             show_audio_settings: false,
             show_synth_panel: true,
             show_compact_inspector: false,
@@ -1559,7 +1565,11 @@ impl eframe::App for DawApp {
         self.poll_media(ui_time);
         self.poll_track_render(ui_time);
         self.poll_clip_process(ui_time);
-        if self.track_render.is_some() || self.clip_process.is_some() {
+        self.poll_audio_to_midi(ui_time);
+        if self.track_render.is_some()
+            || self.clip_process.is_some()
+            || self.audio_to_midi.is_running()
+        {
             // Worker threads don't wake the UI, so check back for their results.
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
@@ -1622,6 +1632,7 @@ impl eframe::App for DawApp {
                 dialog_keyboard_id(),
                 self.files.blocks_editor_keys()
                     || self.show_audio_settings
+                    || self.audio_to_midi.open
                     || (compact && self.show_compact_inspector),
             )
         });
@@ -1736,6 +1747,10 @@ impl eframe::App for DawApp {
                         if item(ui, "Import Audio…", None) {
                             ui.close();
                             self.files.picker = Some(FilePicker::ImportAudio);
+                        }
+                        if item(ui, "Import Audio / YouTube to MIDI…", None) {
+                            ui.close();
+                            self.audio_to_midi.open = true;
                         }
                         if item(ui, "Export MIDI…", None) {
                             ui.close();
@@ -2914,6 +2929,7 @@ impl eframe::App for DawApp {
             }
         }
 
+        self.draw_audio_to_midi_panel(&ctx, ui_time);
         self.draw_audio_settings(&ctx, ui_time);
         if !self.show_audio_settings {
             // Every close path (window X, Escape, top-bar toggle) lands here;

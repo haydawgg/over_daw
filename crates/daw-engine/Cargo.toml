@@ -11,6 +11,12 @@ jack = ["cpal/jack"]
 pipewire = ["cpal/pipewire"]
 realtime = ["cpal/realtime"]
 realtime-dbus = ["cpal/realtime-dbus"]
+# Audio & YouTube-to-MIDI pipeline. The pure-Rust DSP fallbacks (stem split,
+# spectral transcription, drum detection) always work; `onnx` additionally
+# enables ONNX Runtime inference (HTDemucs stems + Spotify Basic Pitch) with
+# on-first-use model downloads into the user cache directory.
+onnx = ["dep:ort"]
+cuda = ["onnx", "ort/cuda"]
 
 [dependencies]
 audio-stretch = { version = "0.1.0", default-features = false }
@@ -24,6 +30,11 @@ symphonia.workspace = true
 daw-plugins.workspace = true
 clack-host = { workspace = true, features = ["clack-plugin"] }
 clack-extensions.workspace = true
+directories.workspace = true
+sha2.workspace = true
+ureq.workspace = true
+tempfile.workspace = true
+ort = { version = "2.0.0-rc.15", optional = true }
 
 [dev-dependencies]
 assert_no_alloc.workspace = true
