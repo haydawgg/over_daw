@@ -1,5 +1,7 @@
 use daw_core::Project;
-use daw_engine::{DiscoveredClapPlugin, ExportConfig, ExportError, ExportOptions, ExportSummary};
+use daw_engine::{
+    DiscoveredClapPlugin, ExportConfig, ExportError, ExportMetadata, ExportOptions, ExportSummary,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -20,9 +22,11 @@ struct Render {
     allow_missing_media: bool,
     #[serde(default)]
     track_id: Option<u64>,
-    /// Stem mode: render each `(track_id, destination)` to its own WAV.
+    /// Stem mode: render each `(track_id, destination)` to its own file.
     #[serde(default)]
     stems: Option<Vec<(u64, PathBuf)>>,
+    #[serde(default)]
+    metadata: ExportMetadata,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -224,6 +228,7 @@ pub fn run_requested() -> Option<io::Result<()>> {
                 progress_done: Some(&progress_done),
                 progress_total: Some(&progress_total),
                 progress_rendered: Some(&progress_rendered),
+                metadata: Some(&job.metadata),
             };
             let rendered = if let Some(stems) = job.stems.clone() {
                 // Stems: render each track to its own file, publishing
@@ -304,8 +309,9 @@ pub fn run_requested() -> Option<io::Result<()>> {
                             .map(|name| name.to_string_lossy().into_owned())
                             .unwrap_or_else(|| "stem".to_owned());
                         staged.set_file_name(format!(
-                            ".{file_name}.stemstage-{}-{index}.tmp.wav",
-                            std::process::id()
+                            ".{file_name}.stemstage-{}-{index}.tmp.{}",
+                            std::process::id(),
+                            job.config.effective_format().extension()
                         ));
                         staged
                     })
@@ -362,8 +368,9 @@ pub fn run_requested() -> Option<io::Result<()>> {
                         progress_done: Some(&stem_done),
                         progress_total: Some(&stem_total),
                         progress_rendered: Some(&stem_rendered),
+                        metadata: Some(&job.metadata),
                     };
-                    let result = daw_engine::export_tracks_to_wav(
+                    let result = daw_engine::export_tracks_to_audio(
                         &job.project,
                         staged_path,
                         stem_config,
@@ -418,14 +425,14 @@ pub fn run_requested() -> Option<io::Result<()>> {
                 }
             } else {
                 match job.track_id {
-                    Some(id) => daw_engine::export_tracks_to_wav(
+                    Some(id) => daw_engine::export_tracks_to_audio(
                         &job.project,
                         &job.path,
                         job.config,
                         options,
                         &[id],
                     ),
-                    None => daw_engine::export_project_to_wav_with_options(
+                    None => daw_engine::export_project_to_audio(
                         &job.project,
                         &job.path,
                         job.config,
@@ -456,6 +463,7 @@ pub fn export(
     config: ExportConfig,
     overwrite: bool,
     allow_missing_media: bool,
+    metadata: ExportMetadata,
     cancel: &AtomicBool,
     progress: Option<(&AtomicU64, &AtomicU64)>,
 ) -> Result<ExportSummary, ExportError> {
@@ -469,6 +477,7 @@ pub fn export(
             allow_missing_media,
             track_id: None,
             stems: None,
+            metadata,
         },
         Some(cancel),
         progress,
@@ -493,6 +502,7 @@ pub fn render_track(
             allow_missing_media: false,
             track_id: Some(track_id),
             stems: None,
+            metadata: ExportMetadata::default(),
         },
         None,
         None,
@@ -508,6 +518,7 @@ pub fn export_stems(
     config: ExportConfig,
     overwrite: bool,
     allow_missing_media: bool,
+    metadata: ExportMetadata,
     cancel: &AtomicBool,
     progress: Option<(&AtomicU64, &AtomicU64)>,
 ) -> Result<ExportSummary, ExportError> {
@@ -525,6 +536,7 @@ pub fn export_stems(
             allow_missing_media,
             track_id: None,
             stems: Some(stems),
+            metadata,
         },
         Some(cancel),
         progress,

@@ -4,7 +4,8 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use daw_core::file_io::{paths_refer_to_same_file, write_atomically};
 use daw_core::{Project, export_project_to_midi_bytes, import_midi_file, tick_to_musical_position};
 use daw_engine::{
-    AudioBufferCache, ExportConfig, ExportError, ExportRange, ExportSummary, WavFormat,
+    AudioBufferCache, ExportConfig, ExportError, ExportFormat, ExportMetadata, ExportRange,
+    ExportSummary, WavFormat,
 };
 use eframe::egui;
 use serde::{Deserialize, Serialize};
@@ -24,7 +25,7 @@ pub(crate) enum FilePicker {
     ImportAudio,
     ImportMedia,
     RelinkAudio(PathBuf),
-    ExportWav,
+    ExportWav(ExportFormat),
     /// Choose the output folder for stem exports.
     ExportStemsFolder,
     /// Save a parked failed take to a chosen WAV destination.
@@ -113,6 +114,7 @@ pub(crate) struct ExportDialog {
     /// once true, an empty selection stays empty (zero-stem export).
     stem_selection_initialized: bool,
     include_returns: bool,
+    metadata: ExportMetadata,
 }
 
 #[derive(Default)]
@@ -980,44 +982,79 @@ impl DawApp {
             if let Some(dir) = &self.files.last_directory {
                 dialog = dialog.set_directory(dir);
             }
-            let (title, filter, extensions, save_name) = match &request {
-                OpenProject => ("Open Project", "OverDAW project", &["json"][..], None),
-                SaveProject { .. } => (
-                    "Save Project",
+            let (title, filter, extensions, save_name): (
+                String,
+                &'static str,
+                &'static [&'static str],
+                Option<String>,
+            ) = match &request {
+                OpenProject => (
+                    "Open Project".to_owned(),
                     "OverDAW project",
                     &["json"][..],
-                    Some("Untitled.overdaw.json"),
+                    None,
                 ),
-                ImportMidi => ("Import MIDI", "MIDI files", &["mid", "midi"][..], None),
+                SaveProject { .. } => (
+                    "Save Project".to_owned(),
+                    "OverDAW project",
+                    &["json"][..],
+                    Some("Untitled.overdaw.json".to_owned()),
+                ),
+                ImportMidi => (
+                    "Import MIDI".to_owned(),
+                    "MIDI files",
+                    &["mid", "midi"][..],
+                    None,
+                ),
                 ExportMidi => (
-                    "Export MIDI",
+                    "Export MIDI".to_owned(),
                     "MIDI files",
                     &["mid"][..],
-                    Some("OverDAW.mid"),
+                    Some("OverDAW.mid".to_owned()),
                 ),
                 ImportMedia => (
-                    "Import Audio or MIDI",
+                    "Import Audio or MIDI".to_owned(),
                     "Audio and MIDI",
                     &["wav", "flac", "mp3", "ogg", "mid", "midi"][..],
                     None,
                 ),
-                ImportAudio => ("Import Audio", "Audio files", AUDIO_EXTENSIONS, None),
-                RelinkAudio(_) => ("Locate Source Audio", "Audio files", AUDIO_EXTENSIONS, None),
-                ExportWav => (
-                    "Choose WAV Destination",
-                    "WAV audio",
-                    &["wav"][..],
-                    Some("OverDAW.wav"),
+                ImportAudio => (
+                    "Import Audio".to_owned(),
+                    "Audio files",
+                    AUDIO_EXTENSIONS,
+                    None,
                 ),
-                ExportStemsFolder => ("Export Stems Folder", "", &[][..], None),
+                RelinkAudio(_) => (
+                    "Locate Source Audio".to_owned(),
+                    "Audio files",
+                    AUDIO_EXTENSIONS,
+                    None,
+                ),
+                ExportWav(format) => (
+                    format!("Choose {} Destination", format.label()),
+                    format.label(),
+                    match format {
+                        ExportFormat::Wav(_) => &["wav"][..],
+                        ExportFormat::Flac16 | ExportFormat::Flac24 => &["flac"][..],
+                        ExportFormat::Mp3 { .. } => &["mp3"][..],
+                        ExportFormat::OggVorbis { .. } => &["ogg"][..],
+                    },
+                    Some(format!("OverDAW.{}", format.extension())),
+                ),
+                ExportStemsFolder => ("Export Stems Folder".to_owned(), "", &[][..], None),
                 SaveTakeAs => (
-                    "Save Recording",
+                    "Save Recording".to_owned(),
                     "WAV audio",
                     &["wav"][..],
-                    Some("Take.wav"),
+                    Some("Take.wav".to_owned()),
                 ),
-                SampleBrowserFolder => ("Choose Sample Folder", "", &[][..], None),
-                LoadSampleAudio(..) => ("Load Sample Audio", "Audio files", AUDIO_EXTENSIONS, None),
+                SampleBrowserFolder => ("Choose Sample Folder".to_owned(), "", &[][..], None),
+                LoadSampleAudio(..) => (
+                    "Load Sample Audio".to_owned(),
+                    "Audio files",
+                    AUDIO_EXTENSIONS,
+                    None,
+                ),
             };
             let dialog = dialog.set_title(title);
             let is_folder = matches!(request, ExportStemsFolder | SampleBrowserFolder);
@@ -1061,7 +1098,7 @@ impl DawApp {
             request,
             FilePicker::SaveProject { .. }
                 | FilePicker::ExportMidi
-                | FilePicker::ExportWav
+                | FilePicker::ExportWav(_)
                 | FilePicker::SaveTakeAs
         );
 
@@ -1070,6 +1107,12 @@ impl DawApp {
             let (suffix, accepted): (&str, &[&str]) = match request {
                 SaveProject { .. } => (".overdaw.json", &["json"]),
                 ExportMidi => (".mid", &["mid", "midi"]),
+                ExportWav(format) => match format {
+                    ExportFormat::Wav(_) => (".wav", &["wav"]),
+                    ExportFormat::Flac16 | ExportFormat::Flac24 => (".flac", &["flac"]),
+                    ExportFormat::Mp3 { .. } => (".mp3", &["mp3"]),
+                    ExportFormat::OggVorbis { .. } => (".ogg", &["ogg"]),
+                },
                 _ => (".wav", &["wav"]),
             };
             // Append (not replace) the extension, so "My.Song" becomes "My.Song.overdaw.json".
@@ -1123,7 +1166,7 @@ impl DawApp {
             }
             ImportAudio | ImportMedia => self.import_audio(path, ui_time),
             RelinkAudio(previous) => self.relink_audio(previous, path),
-            ExportWav => {
+            ExportWav(_) => {
                 self.files.export.destination = Some(path);
                 self.files.export.overwrite = overwrite;
                 self.files.export.state = ExportState::Idle;
@@ -1248,7 +1291,7 @@ impl DawApp {
         let mut start = None;
         let mut show_folder = false;
         let running = export.is_running();
-        egui::Window::new("Export WAV")
+        egui::Window::new("Export Audio")
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .open(&mut open)
             .collapsible(false)
@@ -1277,7 +1320,7 @@ impl DawApp {
                                     self.files.picker = Some(if stems_mode {
                                         FilePicker::ExportStemsFolder
                                     } else {
-                                        FilePicker::ExportWav
+                                        FilePicker::ExportWav(export.config.effective_format())
                                     });
                                 }
                             });
@@ -1364,9 +1407,10 @@ impl DawApp {
                                     }
                                     if export.stem_selection.contains(&track.id) {
                                         preview.push(format!(
-                                            "{:02} - {}.wav",
+                                            "{:02} - {}.{}",
                                             preview.len() + 1,
-                                            stem_filename(&track.name)
+                                            stem_filename(&track.name),
+                                            export.config.effective_format().extension()
                                         ));
                                     }
                                 }
@@ -1389,9 +1433,10 @@ impl DawApp {
                                         .filter(|(index, track)| {
                                             folder
                                                 .join(format!(
-                                                    "{:02} - {}.wav",
+                                                    "{:02} - {}.{}",
                                                     index + 1,
-                                                    stem_filename(&track.name)
+                                                    stem_filename(&track.name),
+                                                    export.config.effective_format().extension()
                                                 ))
                                                 .exists()
                                         })
@@ -1417,28 +1462,181 @@ impl DawApp {
                                     crate::theme::Size::Small,
                                 )
                             });
-                            row(ui, "Format", &mut |ui| {
-                                crate::theme::segmented(
+                            #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+                            enum Container {
+                                Wav,
+                                Flac,
+                                Mp3,
+                                Ogg,
+                            }
+                            let mut container = match export.config.effective_format() {
+                                ExportFormat::Wav(_) => Container::Wav,
+                                ExportFormat::Flac16 | ExportFormat::Flac24 => Container::Flac,
+                                ExportFormat::Mp3 { .. } => Container::Mp3,
+                                ExportFormat::OggVorbis { .. } => Container::Ogg,
+                            };
+                            let mut container_changed = false;
+                            row(ui, "Container", &mut |ui| {
+                                let changed = crate::theme::segmented(
                                     ui,
-                                    "export_format",
-                                    &mut export.config.format,
+                                    "export_container",
+                                    &mut container,
                                     &[
-                                        (WavFormat::Pcm16, WavFormat::Pcm16.label()),
-                                        (WavFormat::Pcm24, WavFormat::Pcm24.label()),
-                                        (WavFormat::Float32, WavFormat::Float32.label()),
+                                        (Container::Wav, "WAV"),
+                                        (Container::Flac, "FLAC"),
+                                        (Container::Mp3, "MP3"),
+                                        (Container::Ogg, "OGG"),
                                     ],
                                     crate::theme::Size::Small,
-                                )
+                                );
+                                if changed {
+                                    export.config.container = Some(match container {
+                                        Container::Wav => ExportFormat::Wav(export.config.format),
+                                        Container::Flac => ExportFormat::Flac16,
+                                        Container::Mp3 => ExportFormat::Mp3 { bitrate_kbps: 192 },
+                                        Container::Ogg => ExportFormat::OggVorbis { quality: 6 },
+                                    });
+                                    container_changed = true;
+                                }
+                                changed
                             });
+                            row(ui, "Format", &mut |ui| match container {
+                                Container::Wav => {
+                                    let changed = crate::theme::segmented(
+                                        ui,
+                                        "export_format",
+                                        &mut export.config.format,
+                                        &[
+                                            (WavFormat::Pcm16, WavFormat::Pcm16.label()),
+                                            (WavFormat::Pcm24, WavFormat::Pcm24.label()),
+                                            (WavFormat::Float32, WavFormat::Float32.label()),
+                                        ],
+                                        crate::theme::Size::Small,
+                                    );
+                                    if changed {
+                                        export.config.container =
+                                            Some(ExportFormat::Wav(export.config.format));
+                                        container_changed = true;
+                                    }
+                                    changed
+                                }
+                                Container::Flac => {
+                                    let mut bits24 =
+                                        export.config.effective_format() == ExportFormat::Flac24;
+                                    let changed = crate::theme::segmented(
+                                        ui,
+                                        "export_flac_depth",
+                                        &mut bits24,
+                                        &[(false, "16-bit"), (true, "24-bit")],
+                                        crate::theme::Size::Small,
+                                    );
+                                    if changed {
+                                        export.config.container = Some(if bits24 {
+                                            ExportFormat::Flac24
+                                        } else {
+                                            ExportFormat::Flac16
+                                        });
+                                        container_changed = true;
+                                    }
+                                    changed
+                                }
+                                Container::Mp3 => {
+                                    let mut kbps = match export.config.effective_format() {
+                                        ExportFormat::Mp3 { bitrate_kbps } => bitrate_kbps,
+                                        _ => 192,
+                                    };
+                                    let changed = crate::theme::segmented(
+                                        ui,
+                                        "export_mp3_bitrate",
+                                        &mut kbps,
+                                        &[
+                                            (128_u16, "128k"),
+                                            (192, "192k"),
+                                            (256, "256k"),
+                                            (320, "320k"),
+                                        ],
+                                        crate::theme::Size::Small,
+                                    );
+                                    if changed {
+                                        export.config.container =
+                                            Some(ExportFormat::Mp3 { bitrate_kbps: kbps });
+                                        container_changed = true;
+                                    }
+                                    changed
+                                }
+                                Container::Ogg => {
+                                    let mut quality = match export.config.effective_format() {
+                                        ExportFormat::OggVorbis { quality } => quality,
+                                        _ => 6,
+                                    };
+                                    let changed = crate::theme::segmented(
+                                        ui,
+                                        "export_ogg_quality",
+                                        &mut quality,
+                                        &[
+                                            (4_u8, "Q4 (~128k)"),
+                                            (6, "Q6 (~192k)"),
+                                            (8, "Q8 (~256k)"),
+                                        ],
+                                        crate::theme::Size::Small,
+                                    );
+                                    if changed {
+                                        export.config.container =
+                                            Some(ExportFormat::OggVorbis { quality });
+                                        container_changed = true;
+                                    }
+                                    changed
+                                }
+                            });
+                            if container_changed
+                                && export.mode == ExportMode::MasterMix
+                                && let Some(path) = &mut export.destination
+                            {
+                                path.set_extension(export.config.effective_format().extension());
+                                export.overwrite = false;
+                            }
+                            let effective = export.config.effective_format();
+                            if effective.requires_ffmpeg() && !daw_engine::ffmpeg_available() {
+                                ui.colored_label(
+                                    ui.visuals().warn_fg_color,
+                                    "ffmpeg was not found on PATH: MP3/OGG export is unavailable.",
+                                );
+                            }
                             row(ui, "Dither", &mut |ui| {
+                                let dither_applies = matches!(
+                                    effective,
+                                    ExportFormat::Wav(WavFormat::Pcm16) | ExportFormat::Flac16
+                                );
                                 ui.add_enabled(
-                                    export.config.format == WavFormat::Pcm16,
+                                    dither_applies,
                                     crate::theme::Switch::new(&mut export.config.dither)
                                         .text("TPDF dither"),
                                 )
-                                .on_disabled_hover_text("Dither applies to 16-bit PCM exports")
+                                .on_disabled_hover_text(
+                                    "Dither applies to 16-bit PCM and 16-bit FLAC exports",
+                                )
                                 .changed()
                             });
+                            if export.metadata.title.trim().is_empty() {
+                                export.metadata.title = self.project.name.clone();
+                            }
+                            egui::CollapsingHeader::new("Tags (Metadata)")
+                                .default_open(false)
+                                .show(ui, |ui| {
+                                    for (label, field) in [
+                                        ("Title", &mut export.metadata.title),
+                                        ("Artist", &mut export.metadata.artist),
+                                        ("Album", &mut export.metadata.album),
+                                    ] {
+                                        ui.horizontal(|ui| {
+                                            crate::theme::caption_fixed(ui, label);
+                                            ui.add(
+                                                egui::TextEdit::singleline(field)
+                                                    .desired_width(240.0),
+                                            );
+                                        });
+                                    }
+                                });
                             row(ui, "Loudness", &mut |ui| {
                                 // LUFS targets set normalize_target_lufs; the
                                 // -1 dB Peak option sets the peak ceiling field.
@@ -1722,7 +1920,12 @@ impl DawApp {
                 let n = items.len() + 1;
                 items.push((
                     track.id,
-                    folder.join(format!("{:02} - {}.wav", n, stem_filename(&track.name))),
+                    folder.join(format!(
+                        "{:02} - {}.{}",
+                        n,
+                        stem_filename(&track.name),
+                        self.files.export.config.effective_format().extension()
+                    )),
                 ));
             }
         }
@@ -1738,6 +1941,7 @@ impl DawApp {
         let origin = self.current_project_path.clone();
         let config = self.files.export.config;
         let overwrite = self.files.export.overwrite;
+        let metadata = self.files.export.metadata.clone();
         self.files.export.bound_generation = self.project_generation;
         let (tx, rx) = mpsc::channel();
         self.files.export.state = ExportState::Rendering(rx);
@@ -1772,6 +1976,7 @@ impl DawApp {
                     config,
                     overwrite,
                     allow_missing_media,
+                    metadata,
                     &cancel,
                     Some((&progress_done, &progress_total)),
                 )
@@ -1783,6 +1988,7 @@ impl DawApp {
                     config,
                     overwrite,
                     allow_missing_media,
+                    metadata,
                     &cancel,
                     Some((&progress_done, &progress_total)),
                 )
