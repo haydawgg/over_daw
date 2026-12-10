@@ -1,0 +1,63 @@
+# Architecture Remediation — Implementation Status
+
+Branch: `arch-remediation`. Baseline: `main` @ `e1d3a36`.
+Full gate after every batch: `cargo fmt --all -- --check`,
+`cargo clippy --workspace --all-targets -- -D warnings`,
+`cargo test --workspace` (542 tests: 140 core, 197 engine + 2 golden,
+36 plugins, 167 UI). Goldens are unchanged except where a commit says
+otherwise.
+
+## Landed
+
+| Plan item | Commit | Notes |
+|---|---|---|
+| Phase 0 | `9d4b43e`-era batches | Golden corpus (9 fixtures), counters/benchmarks, test plug-in. |
+| 1.1 Dirty-gated CLAP snapshots | `…` | Save only dirty instances; snapshot-all on save/export/freeze. |
+| 1.2 Drum pad meta without restart | `…` | Live pad atomics + PCM-only restart. |
+| 1.3 Note-instance identity | `6178e79` | Splitmix-based ids + CLAP voice map. |
+| 1.4 CLAP event buffer/param_sent | `8b42886` | Reserved note-off headroom, keyed sent values. |
+| 1.5 Fixed control block | `9f2040e` | 128-frame control grid; goldens re-blessed for the intentional timing fix. |
+| 1.6 Polyphase resampler | `a87d7d7` | 6× measured, SNR ≥ 100 dB. |
+| 1.7 Chase checkpoints | `314b18c` | No `RefCell`; checkpointed controller chase. |
+| 1.8 Small RT/thread fixes | `9d4b43e` | Telemetry seqlock, boxed commands, MIDI-out blocking, idle repaint, recovery skip. |
+| Phase 2 | `e2581b8` | Central edit funnel, shared gesture/undo, MIDI split + fade math in `daw-core`. |
+| 3.1 Stable plug-in ids | `642d373` | `uid` in config, `PluginRef` in lanes; slot remaps deleted. |
+| 3.2 Cross-machine relink | `420e8d5` | Resolve by plug-in id against local scan. |
+| 3.3 Clip-relative warp markers | `854e339` | Format 2 + migration. |
+| 3.4 Clip source window | `6778fda` | `source_window_secs` + cycle-aware edits. |
+| 3.5 One active take | `d688d8c` | Accessors + invariant; `trim_left` slices takes. |
+| 3.7 Multi-channel CLAP MIDI | `4ac546c` | Per-track channel through note/CC/bend. |
+| Phase 4 | `a716d87` | Sample refs instead of PCM; background decode; Collect All includes samples. 4.5 skipped (project media retention already bounds the cache). |
+| 5.1 Routing plan | **not done** | Per-block routing order is in place, but it is not compiled off-RT and latency compensation is still per-stage, not per-node. |
+| 5.2 Allocate on need | `ecb1eb1` | Live engines start with empty compensation lines; UI grows them. Offline stays preallocated. |
+| 5.3 Same-block sidechain / one pass | `7365709`, `3a4807c` | Sources ordered before consumers; sidechain tap copies post-fader once. |
+| 5.4 Nested routing | `30722f4` | Group/return → group/return in model, engine and mixer/inspector pickers. Return-source picker still missing (returns do not show the output card). |
+| 5.5 Stem export via taps | `6b96a78` | Engine taps replace the clone-and-rewrite stem path; audible closure only. |
+| 6.1 Curated host API | `0f6948a` | `daw_plugins::host_api`: named ids, EQ response, sampler peaks, drum codec. |
+
+## Remaining
+
+- **5.1 RoutingPlan (XL):** compile node/edge order and per-node PDC off-RT,
+  swap atomically, then delete the per-block topo sort. This is also the
+  prerequisite for fully correct latency through nested buses.
+- **6.2 Metering extension:** replace `METER_PARAM_ID` with
+  `com.overdaw.meter/1`; keep reading the old parameter for one version.
+- **6.3 One DSP implementation:** move master Delay/Reverb onto the CLAP
+  master rack; delete duplicate `fx.rs` types. Requires a migration and
+  golden re-bless.
+- **6.4 `DawApp` decomposition:** `ModalStack`/`FocusManager`, split
+  `timeline.rs` and `piano_roll.rs`.
+- **6.5 Plug-in loading off the frame:** preload/discover off-UI, spread
+  instantiate/activate across frames.
+- **7.1–7.4:** streaming recording/export, JSON-lines worker IPC and
+  staged stem-directory swap, and plug-in crash probing/isolation. Each is
+  an XL epic needing its own design note first, as the plan says.
+
+## Deviations / decisions
+
+- 3.6 (track enum split) stays deferred, as planned.
+- 4.5 was skipped: `retain_project_media` already keeps the decode cache
+  to the project, which is the budget that matters for the stated symptom.
+- Nested bus latency is currently stage-based; equal-depth paths align and
+  all zero-latency built-ins (goldens included) are unchanged. Deeper
+  latent nesting needs the 5.1 plan.
