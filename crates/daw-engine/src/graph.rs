@@ -3132,6 +3132,9 @@ impl AudioEngine {
                 Command::SetPlaying(playing) => {
                     self.mixer.metronome.cancel_count_in();
                     self.sequencer.set_playing(playing, &mut self.mixer);
+                    // Start automation/modulation on the play/seek frame, not
+                    // at whatever remainder an idle host buffer left.
+                    self.mixer.control_frames_left = 0;
                 }
                 Command::SetPlayingAcknowledged {
                     playing,
@@ -3140,6 +3143,7 @@ impl AudioEngine {
                     self.mixer.metronome.cancel_count_in();
                     self.sequencer.set_playing(playing, &mut self.mixer);
                     self.sequencer.acknowledge_transport(generation);
+                    self.mixer.control_frames_left = 0;
                 }
                 Command::SetMetronome { enabled, gain } => {
                     self.mixer.metronome.set_params(enabled, gain);
@@ -3163,10 +3167,12 @@ impl AudioEngine {
                     self.mixer.metronome.cancel_count_in();
                     self.sequencer.stop_and_rewind(generation, &mut self.mixer);
                     self.mixer.reset_compensation();
+                    self.mixer.control_frames_left = 0;
                 }
                 Command::SeekTick { tick, generation } => {
                     self.sequencer.seek_tick(tick, generation, &mut self.mixer);
                     self.mixer.reset_compensation();
+                    self.mixer.control_frames_left = 0;
                 }
                 Command::SetBpm(bpm) => {
                     self.sequencer.set_bpm(bpm);
@@ -3381,6 +3387,7 @@ impl AudioEngine {
                         .swap_prepared_sequence(&mut new_seq, &mut self.mixer);
                     self.retire_garbage(Garbage::PreparedSequence(new_seq));
                     self.mixer.forget_all_sent_params();
+                    self.mixer.control_frames_left = 0;
                 }
                 Command::SwapAudioClips(new_schedule) => {
                     let old = std::mem::replace(
@@ -4178,6 +4185,36 @@ mod tests {
         other.volume_automation.insert_point(0, 0.2);
         other.volume_automation.insert_point(3_840, 0.8);
         assert!(render(&project, 512) == reference);
+    }
+
+    #[test]
+    fn transport_resets_the_control_grid_after_an_odd_idle_buffer() {
+        let project = Project::demo_4bar();
+        let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+        let mut buf = vec![0.0_f32; 480 * 2];
+        engine.render_interleaved_f32(&mut buf, 2);
+        assert_ne!(
+            engine.mixer.control_frames_left, 0,
+            "a 480-frame idle buffer leaves a partial control block"
+        );
+
+        channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+        engine.drain_commands();
+        assert_eq!(engine.mixer.control_frames_left, 0);
+        engine.render_interleaved_f32(&mut buf, 2);
+        assert!(engine.mixer.control_frames_left < CONTROL_BLOCK_FRAMES);
+
+        engine.render_interleaved_f32(&mut buf, 2);
+        assert_ne!(engine.mixer.control_frames_left, 0);
+        channels
+            .cmd_tx
+            .push(Command::SeekTick {
+                tick: 960,
+                generation: 1,
+            })
+            .unwrap();
+        engine.drain_commands();
+        assert_eq!(engine.mixer.control_frames_left, 0);
     }
 
     #[test]

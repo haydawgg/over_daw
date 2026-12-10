@@ -151,6 +151,9 @@ fn run_worker(mut consumer: Consumer<MidiOutPacket>, cmd_rx: Receiver<MidiOutCmd
             if !handle_cmd(cmd, &mut consumer, &mut connections, &mut names) {
                 break;
             }
+            // Packets queued while no port was open are stale; a Connect
+            // command must not replay them to the newly opened port.
+            while consumer.pop().is_ok() {}
             continue;
         }
         // Handle every pending command before draining packets.

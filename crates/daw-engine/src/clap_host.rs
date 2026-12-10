@@ -1104,15 +1104,21 @@ impl LoadedClapPlugin {
         if !(self.poll_dirty() || self.gui_open) {
             return None;
         }
-        self.dirty = false;
-        Some(self.save_state())
+        let result = self.save_state();
+        if result.is_ok() {
+            self.dirty = false;
+        }
+        Some(result)
     }
 
     /// Unconditionally saves state and clears the dirty flag (forced snapshots).
     pub fn save_state_clearing_dirty(&mut self) -> Result<Vec<u8>, ClapHostError> {
         self.poll_dirty();
-        self.dirty = false;
-        self.save_state()
+        let result = self.save_state();
+        if result.is_ok() {
+            self.dirty = false;
+        }
+        result
     }
 
     /// Activates the same plug-in instance after its previous node has been returned and deactivated.
@@ -1455,6 +1461,8 @@ struct HeldNote {
     note_id: u64,
     pitch: u8,
     clap_id: u32,
+    /// Channel the note-on was sent on; note-off must use the same one.
+    channel: u8,
 }
 
 /// Highest CLAP note ID the node allocates; `0x4000_0000 + pitch` is
@@ -1606,9 +1614,17 @@ impl ClapAudioNode {
         (self.input_events.len() as usize) + 2 < CLAP_EVENT_CAPACITY
     }
 
-    /// Sets the MIDI channel (clamped to 0..=15) for subsequent events.
-    pub const fn set_midi_channel(&mut self, channel: u8) {
-        self.midi_channel = if channel > 15 { 15 } else { channel };
+    /// Sets the MIDI channel (clamped to 0..=15) for subsequent events. Any
+    /// notes or pedals still sounding on the previous channel are released
+    /// before the switch, so changing it mid-playback cannot stick them.
+    pub fn set_midi_channel(&mut self, channel: u8) {
+        let channel = channel.min(15);
+        if channel != self.midi_channel {
+            // `queue_all_notes_off` uses the current (old) channel for the
+            // MIDI-dialect CCs and clears `held_seq_notes`.
+            self.queue_all_notes_off();
+            self.midi_channel = channel;
+        }
     }
 
     pub const fn set_bypassed(&mut self, bypassed: bool) {
@@ -1715,11 +1731,13 @@ impl ClapAudioNode {
             Some(nid) => {
                 let clap_id = self.next_clap_note_id;
                 self.next_clap_note_id = (clap_id + 1) & CLAP_NOTE_ID_MASK;
+                let channel = self.midi_channel;
                 if let Some(slot) = self.held_seq_notes.iter_mut().find(|s| s.is_none()) {
                     *slot = Some(HeldNote {
                         note_id: nid,
                         pitch,
                         clap_id,
+                        channel,
                     });
                 }
                 clap_id
@@ -1760,25 +1778,29 @@ impl ClapAudioNode {
             return;
         }
         let pitch = pitch.min(127);
-        let clap_match = match note_id {
+        let (clap_match, channel) = match note_id {
             Some(nid) => {
                 let held = self
                     .held_seq_notes
                     .iter_mut()
                     .find(|slot| slot.is_some_and(|h| h.note_id == nid && h.pitch == pitch));
-                // A note that never started (dropped at note-on) yields
-                // `None`: nothing to stop on a CLAP-dialect plug-in, and
-                // stopping the whole key would cut other same-pitch voices.
-                held.and_then(Option::take).map(|h| h.clap_id)
+                match held.and_then(Option::take) {
+                    Some(held) => (Some(held.clap_id), held.channel),
+                    // A note that never started (dropped at note-on) yields
+                    // `None`: nothing to stop on a CLAP-dialect plug-in, and
+                    // stopping the whole key would cut other same-pitch voices.
+                    None => (None, self.midi_channel),
+                }
             }
-            None => Some(0x4000_0000 + u32::from(pitch)),
+            None => (Some(0x4000_0000 + u32::from(pitch)), self.midi_channel),
         };
-        self.push_note_off(sample_offset, pitch, clap_match);
+        self.push_note_off(sample_offset, pitch, clap_match, channel);
     }
 
     /// Pushes a note-off in the plug-in's dialect. `clap_id` is the CLAP
-    /// note ID to stop (`None` skips the CLAP-dialect event).
-    fn push_note_off(&mut self, sample_offset: u32, pitch: u8, clap_id: Option<u32>) {
+    /// note ID to stop (`None` skips the CLAP-dialect event); `channel` is
+    /// the channel the matching note-on used.
+    fn push_note_off(&mut self, sample_offset: u32, pitch: u8, clap_id: Option<u32>, channel: u8) {
         if !self.has_release_room() {
             self.queue_all_notes_off();
             return;
@@ -1789,7 +1811,7 @@ impl ClapAudioNode {
                     sample_offset,
                     Pckn::new(
                         0_u16,
-                        u16::from(self.midi_channel),
+                        u16::from(channel),
                         u16::from(pitch),
                         Match::Specific(id),
                     ),
@@ -1798,7 +1820,7 @@ impl ClapAudioNode {
                 self.input_events.push(&ev);
             }
         } else if self.supports_midi_notes {
-            let ev = MidiEvent::new(sample_offset, 0, [0x80 | self.midi_channel, pitch, 0]);
+            let ev = MidiEvent::new(sample_offset, 0, [0x80 | channel, pitch, 0]);
             self.input_events.push(&ev);
         }
     }
@@ -1846,7 +1868,7 @@ impl ClapAudioNode {
     pub fn release_sequencer_notes(&mut self) {
         for i in 0..self.held_seq_notes.len() {
             if let Some(held) = self.held_seq_notes[i].take() {
-                self.push_note_off(0, held.pitch, Some(held.clap_id));
+                self.push_note_off(0, held.pitch, Some(held.clap_id), held.channel);
             }
         }
         // Never leave a sequencer pedal or bend latched across a stop/wrap.
@@ -1865,7 +1887,7 @@ impl ClapAudioNode {
                 && !keep(track_id, held.note_id, held.pitch)
             {
                 self.held_seq_notes[i] = None;
-                self.push_note_off(0, held.pitch, Some(held.clap_id));
+                self.push_note_off(0, held.pitch, Some(held.clap_id), held.channel);
             }
         }
     }
@@ -4124,6 +4146,34 @@ pub(crate) mod tests {
             .iter()
             .find_map(|e| e.as_event::<NoteOnEvent>().map(|n| n.as_raw().channel));
         assert_eq!(channel, Some(15), "clamped to 0..=15");
+        drums.deactivate_node(node);
+    }
+
+    #[test]
+    fn changing_the_midi_channel_releases_held_notes() {
+        let (mut drums, mut node) = LoadedClapPlugin::load_from_path(
+            Path::new(BUILTIN_BUNDLE_PATH),
+            "org.overdaw.drums",
+            "",
+            ClapPluginRole::Instrument,
+            48_000,
+            256,
+            None,
+        )
+        .unwrap();
+        node.set_midi_channel(5);
+        node.queue_note_on(0, 36, 100, Some(1));
+        assert!(node.held_seq_notes.iter().any(Option::is_some));
+        node.input_events.clear();
+        node.set_midi_channel(6);
+        assert!(
+            node.held_seq_notes.iter().all(Option::is_none),
+            "held voices are released when the channel changes"
+        );
+        assert!(
+            !node.input_events.is_empty(),
+            "a choke / all-notes-off is queued on the old channel"
+        );
         drums.deactivate_node(node);
     }
 }

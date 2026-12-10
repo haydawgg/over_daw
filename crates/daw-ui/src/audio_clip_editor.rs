@@ -482,7 +482,9 @@ impl AudioClipEditor {
         };
         let tick_at_x = |x: f32| -> u64 {
             let frac = ((source_at_x(x) - clip.offset_secs) / window_secs).clamp(0.0, 1.0);
-            let tick = clip.start_tick + (frac * clip.length_ticks as f64).round().max(0.0) as u64;
+            let tick = clip
+                .start_tick
+                .saturating_add((frac * clip.length_ticks as f64).round().max(0.0) as u64);
             tick.min(clip.end_tick())
         };
         let x_of_tick = |tick: u64| -> f32 {
@@ -633,7 +635,7 @@ impl AudioClipEditor {
         // Warp markers: diamonds on the ruler strip + hairlines, drawn at
         // their timeline clip tick so dragging moves the diamond with the pointer.
         for marker in &clip.warp_markers {
-            let x = x_of_tick(clip.start_tick + marker.offset_ticks);
+            let x = x_of_tick(clip.start_tick.saturating_add(marker.offset_ticks));
             if x < wave_rect.left() || x > wave_rect.right() {
                 continue;
             }
@@ -717,7 +719,10 @@ impl AudioClipEditor {
             let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(pos);
             let warp_hit = if origin.y < wave_rect.top() + 16.0 {
                 clip.warp_markers.iter().position(|m| {
-                    near_handle(origin.x, x_of_tick(clip.start_tick + m.offset_ticks))
+                    near_handle(
+                        origin.x,
+                        x_of_tick(clip.start_tick.saturating_add(m.offset_ticks)),
+                    )
                 })
             } else {
                 None
@@ -817,12 +822,12 @@ impl AudioClipEditor {
                         let prev_tick = idx.checked_sub(1).and_then(|i| {
                             ac.warp_markers
                                 .get(i)
-                                .map(|m| clip.start_tick + m.offset_ticks)
+                                .map(|m| clip.start_tick.saturating_add(m.offset_ticks))
                         });
                         let next_tick = ac
                             .warp_markers
                             .get(idx + 1)
-                            .map(|m| clip.start_tick + m.offset_ticks);
+                            .map(|m| clip.start_tick.saturating_add(m.offset_ticks));
                         let lo = lo_tick.max(prev_tick.map_or(lo_tick, |t| t.saturating_add(1)));
                         let hi = hi_tick.min(next_tick.map_or(hi_tick, |t| t.saturating_sub(1)));
                         if hi >= lo
@@ -889,7 +894,10 @@ impl AudioClipEditor {
                         .filter(|m| m.offset_ticks < offset)
                         .max_by_key(|m| m.offset_ticks)
                         .map_or((clip.start_tick, clip.offset_secs), |m| {
-                            (clip.start_tick + m.offset_ticks, m.source_secs)
+                            (
+                                clip.start_tick.saturating_add(m.offset_ticks),
+                                m.source_secs,
+                            )
                         });
                     let (next_tick, next_secs) = ac
                         .warp_markers
@@ -897,7 +905,10 @@ impl AudioClipEditor {
                         .filter(|m| m.offset_ticks > offset)
                         .min_by_key(|m| m.offset_ticks)
                         .map_or((window_end_tick, clip_end_secs), |m| {
-                            (clip.start_tick + m.offset_ticks, m.source_secs)
+                            (
+                                clip.start_tick.saturating_add(m.offset_ticks),
+                                m.source_secs,
+                            )
                         });
                     let source_secs = if next_tick > prev_tick {
                         prev_secs
@@ -920,10 +931,12 @@ impl AudioClipEditor {
         }
         if wave_resp.secondary_clicked()
             && let Some(pos) = wave_resp.interact_pointer_pos()
-            && let Some(idx) = clip
-                .warp_markers
-                .iter()
-                .position(|m| near_handle(pos.x, x_of_tick(clip.start_tick + m.offset_ticks)))
+            && let Some(idx) = clip.warp_markers.iter().position(|m| {
+                near_handle(
+                    pos.x,
+                    x_of_tick(clip.start_tick.saturating_add(m.offset_ticks)),
+                )
+            })
             && let Some(ac) = project.audio_clip_mut(track_id, clip_id)
             && idx < ac.warp_markers.len()
         {
@@ -1043,7 +1056,8 @@ impl crate::DawApp {
             } else {
                 0.0
             };
-            clip.start_tick + (frac * clip.length_ticks as f64) as u64
+            clip.start_tick
+                .saturating_add((frac * clip.length_ticks as f64) as u64)
         };
         let first_tick = clip_ticks_for_frame(transients[0]);
         let last_tick = clip_ticks_for_frame(*transients.last().unwrap());

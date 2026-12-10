@@ -36,6 +36,8 @@ impl Sync {
     pub(crate) const CLAP: Self = Self(1 << 3);
     /// Every track's mixer/routing/modulator state (full engine resync).
     pub(crate) const TRACKS: Self = Self(1 << 4);
+    /// Modulator targets and learned-CC ownership (after plug-in refs change).
+    pub(crate) const MODULATION: Self = Self(1 << 5);
     /// Plug-ins plus the sequence that addresses their parameters.
     pub(crate) const PLUGINS: Self = Self(Self::CLAP.0 | Self::SEQUENCE.0);
 
@@ -90,6 +92,13 @@ impl DawApp {
         if !self.gesture_in_progress {
             // During a widget gesture the gesture's begin snapshot already
             // precedes this edit; recording here would split the step.
+            // An earlier same-frame widget edit is not yet in history: record
+            // its snapshot before this edit's, or rebasing below would drop it.
+            if let Some(frame_before) = self.frame_before.as_ref()
+                && crate::projects_differ_ignoring_runtime(frame_before, before)
+            {
+                self.history.record_snapshot(frame_before);
+            }
             self.history.record_snapshot(before);
         }
         self.rebase_frame_undo();
@@ -140,6 +149,10 @@ impl DawApp {
         if sync.contains(Sync::AUDIO) {
             self.sync_audio_clips_to_engine();
         }
+        if sync.contains(Sync::MODULATION) {
+            self.sync_modulators_to_engine();
+            self.sync_consumed_midi_ccs();
+        }
     }
 
     /// Starts a continuous parameter gesture keyed by `key` (a plug-in
@@ -155,6 +168,7 @@ impl DawApp {
         self.snapshot_clap_states_into_project();
         self.history.record_snapshot(&self.project);
         self.param_gesture = Some(key);
+        self.rebase_frame_undo();
         true
     }
 
@@ -167,6 +181,7 @@ impl DawApp {
         }
         self.param_gesture = None;
         self.snapshot_clap_states_into_project();
+        self.rebase_frame_undo();
         self.update_dirty_state();
     }
 
@@ -228,6 +243,36 @@ mod tests {
             !crate::projects_differ_ignoring_runtime(&step3, &original),
             "all edits undone"
         );
+    }
+
+    #[test]
+    fn explicit_edit_after_a_same_frame_widget_edit_keeps_both_undo_steps() {
+        let mut app = app();
+        let original = app.project.clone();
+        app.frame_before = Some(app.project.clone());
+        // A widget mutates directly before the explicit edit.
+        app.project.tracks[0].volume = 0.25;
+        // The explicit edit captures the post-widget state and mutates again.
+        app.edit(Sync::NONE, |app| app.project.master_volume = 0.5);
+        let frame_before = app.frame_before.take();
+        crate::commit_frame_undo(
+            &mut app.history,
+            &mut app.gesture_in_progress,
+            &app.project,
+            frame_before.as_ref(),
+            false,
+            true,
+        );
+        assert_eq!(
+            app.history.undo_len(),
+            2,
+            "widget fader and explicit edit are separate steps"
+        );
+        let step1 = app.history.undo(&app.project).unwrap();
+        assert_eq!(step1.master_volume, original.master_volume);
+        assert_eq!(step1.tracks[0].volume, 0.25, "fader edit survives");
+        let step2 = app.history.undo(&step1).unwrap();
+        assert_eq!(step2.tracks[0].volume, original.tracks[0].volume);
     }
 
     #[test]

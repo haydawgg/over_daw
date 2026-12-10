@@ -1851,7 +1851,9 @@ impl DawApp {
                 }
                 self.commit_edit(
                     &before,
-                    crate::edit::Sync::CLAP | crate::edit::Sync::SEQUENCE,
+                    crate::edit::Sync::CLAP
+                        | crate::edit::Sync::SEQUENCE
+                        | crate::edit::Sync::MODULATION,
                 );
             }
             ChainRequest::MoveEffect(index, dir) => {
@@ -1887,7 +1889,9 @@ impl DawApp {
                 }
                 self.commit_edit(
                     &before,
-                    crate::edit::Sync::CLAP | crate::edit::Sync::SEQUENCE,
+                    crate::edit::Sync::CLAP
+                        | crate::edit::Sync::SEQUENCE
+                        | crate::edit::Sync::MODULATION,
                 );
             }
             ChainRequest::AddEffect(discovered_idx) => {
