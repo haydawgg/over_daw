@@ -1092,7 +1092,7 @@ impl PianoRollView {
                     .and_then(|track| track.clap_instrument.as_ref())
                     .filter(|cfg| cfg.plugin_id == daw_plugins::DRUM_RACK_ID)
                     .map(|cfg| {
-                        daw_engine::clap_host::parse_pad_metas(&cfg.state_blob)
+                        daw_engine::sample_refs::pad_metas(&cfg.state_blob)
                             .iter()
                             .map(|meta| meta.name.clone())
                             .collect()

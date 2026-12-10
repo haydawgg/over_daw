@@ -977,9 +977,7 @@ impl crate::DawApp {
         let window_end_frame = ((window_end * sr).round() as usize)
             .min(buf.left.len())
             .max(window_start_frame);
-        let win_left: Vec<f32> = buf.left[window_start_frame..window_end_frame].to_vec();
-        let win_right: Vec<f32> = buf.right[window_start_frame..window_end_frame].to_vec();
-        let win_len = win_left.len();
+        let win_len = window_end_frame - window_start_frame;
         if win_len > daw_plugins::sampler::MAX_SAMPLE_FRAMES {
             self.set_status(
                 format!(
@@ -1016,13 +1014,16 @@ impl crate::DawApp {
                 (frame as u32, end as u32)
             })
             .collect();
-        let state_blob: std::sync::Arc<[u8]> = daw_engine::clap_host::pack_sliced_sampler_state(
+        // Reference the clip's source window instead of copying its PCM
+        // into the project; the host expands it when loading the sampler.
+        let state_blob: std::sync::Arc<[u8]> = daw_engine::sample_refs::pack_sampler_ref_state(
             &[],
-            buf.sample_rate,
-            &win_left,
-            &win_right,
-            36,
-            &slices,
+            &daw_engine::sample_refs::SampleRef {
+                path: clip.file_path.clone(),
+                start_frame: u32::try_from(window_start_frame).unwrap_or(u32::MAX),
+                frames: u32::try_from(win_len).unwrap_or(u32::MAX),
+            },
+            Some((36, &slices)),
         )
         .into();
         if let Some(track) = self.project.track_mut(new_track) {

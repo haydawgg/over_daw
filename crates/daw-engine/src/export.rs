@@ -966,6 +966,8 @@ fn render_to_wav_inner(
     }
     // The plugin instances outlive the audio nodes, including during error unwinding.
     let mut mounted_claps = Vec::new();
+    // Decoded sample-reference files, shared across plug-ins.
+    let mut sample_cache = crate::AudioBufferCache::default();
     let (mut engine, mut channels) =
         AudioEngine::from_project_with_audio(sample_rate, render_project, audio_schedule);
     // Track/stem/freeze renders are summation ingredients: never let the
@@ -1012,7 +1014,14 @@ fn render_to_wav_inner(
                 plugin_id: cfg.plugin_id.clone(),
                 source,
             };
-            let state_opt = (!cfg.state_blob.is_empty()).then_some(cfg.state_blob.as_ref());
+            // Sample references expand to inline PCM, exactly as live mounts do.
+            let expanded = crate::sample_refs::expand_for_plugin(
+                &cfg.plugin_id,
+                &cfg.state_blob,
+                &mut sample_cache,
+            )
+            .map_err(|err| plugin_error(ClapHostError::State(err.to_string())))?;
+            let state_opt = (!expanded.is_empty()).then_some(expanded.as_ref());
             let (loaded, mut node) = LoadedClapPlugin::load_from_path(
                 Path::new(&cfg.bundle_path),
                 &cfg.plugin_id,
@@ -1058,7 +1067,13 @@ fn render_to_wav_inner(
             plugin_id: cfg.plugin_id.clone(),
             source,
         };
-        let state_opt = (!cfg.state_blob.is_empty()).then_some(cfg.state_blob.as_ref());
+        let expanded = crate::sample_refs::expand_for_plugin(
+            &cfg.plugin_id,
+            &cfg.state_blob,
+            &mut sample_cache,
+        )
+        .map_err(|err| plugin_error(ClapHostError::State(err.to_string())))?;
+        let state_opt = (!expanded.is_empty()).then_some(expanded.as_ref());
         let (loaded, node) = LoadedClapPlugin::load_from_path(
             Path::new(&cfg.bundle_path),
             &cfg.plugin_id,
@@ -1335,7 +1350,14 @@ fn validate_destination(
         } else {
             Ok(())
         }
-    })
+    })?;
+    // Samples referenced by built-in samplers/drum racks are media too.
+    for sample in crate::sample_refs::project_sample_paths(project) {
+        if paths_refer_to_same_file(path, Path::new(&sample))? {
+            return Err(ExportError::ProtectedDestination);
+        }
+    }
+    Ok(())
 }
 
 /// Linear gain for LUFS/peak normalization of a collected interleaved render.

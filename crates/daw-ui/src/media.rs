@@ -26,6 +26,16 @@ pub(crate) enum MediaUse {
     Tempo(TempoClipRender),
     /// Audition decode for the sample browser preview path.
     Preview,
+    /// A sample for a sampler slot (applied when the decode lands).
+    SamplerSample {
+        track_id: u64,
+        role: daw_engine::clap_host::ClapPluginRole,
+    },
+    /// A sample for a drum rack pad (applied when the decode lands).
+    DrumPadSample {
+        track_id: u64,
+        pad: usize,
+    },
 }
 
 struct Request {
@@ -245,6 +255,16 @@ impl DawApp {
 
             match usage {
                 MediaUse::Session => {}
+                MediaUse::SamplerSample { track_id, role } => {
+                    self.audio_cache.insert(path.clone(), Arc::clone(&buffer));
+                    self.apply_sampler_sample(track_id, role, &path, &buffer, ui_time);
+                    continue;
+                }
+                MediaUse::DrumPadSample { track_id, pad } => {
+                    self.audio_cache.insert(path.clone(), Arc::clone(&buffer));
+                    self.apply_drum_pad_sample(track_id, pad, &path, &buffer, ui_time);
+                    continue;
+                }
                 MediaUse::Preview => {
                     if self.samples.preview_pending.as_deref() == Some(path.as_path()) {
                         self.samples.preview_pending = None;

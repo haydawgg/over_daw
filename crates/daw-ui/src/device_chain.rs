@@ -1303,7 +1303,15 @@ impl DawApp {
         {
             return peaks.clone();
         }
-        let peaks = decode_sampler_peaks(blob, 128);
+        let peaks = match daw_engine::sample_refs::sampler_sample_ref(blob) {
+            // Reference form: draw from the decoded file (cached at load).
+            Some(sample) => self
+                .audio_cache
+                .get_cached(std::path::Path::new(&sample.path))
+                .map(|audio| daw_engine::sample_refs::window_peaks(audio, &sample, 128))
+                .unwrap_or_default(),
+            None => decode_sampler_peaks(blob, 128),
+        };
         self.device_chain.sampler_peaks.insert(
             instance_id,
             (std::sync::Arc::downgrade(blob), blob.len(), peaks.clone()),
@@ -1324,7 +1332,7 @@ impl DawApp {
         {
             return (**metas).clone();
         }
-        let metas = daw_engine::clap_host::parse_pad_metas(blob);
+        let metas = daw_engine::sample_refs::pad_metas(blob);
         self.device_chain.drum_rack_metas.insert(
             instance_id,
             (
@@ -1352,7 +1360,14 @@ impl DawApp {
         {
             return peaks.clone();
         }
-        let peaks = daw_engine::clap_host::decode_pad_peaks(blob.as_ref(), pad, 96);
+        let peaks = match daw_engine::sample_refs::pad_sample_ref(blob, pad) {
+            Some(sample) => self
+                .audio_cache
+                .get_cached(std::path::Path::new(&sample.path))
+                .map(|audio| daw_engine::sample_refs::window_peaks(audio, &sample, 96))
+                .unwrap_or_default(),
+            None => daw_engine::clap_host::decode_pad_peaks(blob.as_ref(), pad, 96),
+        };
         self.device_chain.drum_pad_peaks.insert(
             instance_id,
             (
@@ -1650,7 +1665,7 @@ impl DawApp {
             return;
         };
         cfg.state_blob =
-            daw_engine::clap_host::update_pad_in_state(&cfg.state_blob, pad, &meta, None).into();
+            daw_engine::sample_refs::update_pad_meta(&cfg.state_blob, pad, &meta).into();
         self.commit_edit(
             &before,
             crate::edit::Sync::CLAP | crate::edit::Sync::SEQUENCE,
@@ -1667,7 +1682,7 @@ impl DawApp {
         else {
             return;
         };
-        cfg.state_blob = daw_engine::clap_host::clear_pad_in_state(&cfg.state_blob, pad).into();
+        cfg.state_blob = daw_engine::sample_refs::clear_pad(&cfg.state_blob, pad).into();
         self.commit_edit(
             &before,
             crate::edit::Sync::CLAP | crate::edit::Sync::SEQUENCE,
@@ -1675,6 +1690,9 @@ impl DawApp {
     }
 
     /// Decodes `path` and loads it onto one drum-rack pad as one undo step.
+    /// Loads `path` onto drum rack `pad`: applied at once when the file is
+    /// already decoded, otherwise decoded on the media thread and applied by
+    /// `poll_media` when it lands (no UI freeze on long files).
     pub(crate) fn load_drum_pad_sample(
         &mut self,
         track_id: u64,
@@ -1682,80 +1700,103 @@ impl DawApp {
         path: std::path::PathBuf,
         ui_time: f64,
     ) {
-        match daw_engine::decode_audio_file(&path) {
-            Ok(decoded) => {
-                let frames = decoded.left.len().min(decoded.right.len());
-                if frames > daw_plugins::MAX_PAD_FRAMES {
-                    self.set_status(
-                        format!(
-                            "Sample is too long for a drum pad ({} frames, max {})",
-                            frames,
-                            daw_plugins::MAX_PAD_FRAMES
-                        ),
-                        true,
-                        ui_time,
-                    );
-                    return;
-                }
-                // Reject up front (instead of a silent no-op in replace_pad
-                // plus a false "Loaded" status) when the rack would exceed
-                // its total-frame memory cap.
-                let other_frames = {
-                    let Some(cfg) = self
-                        .project
-                        .track_mut(track_id)
-                        .and_then(|track| track.clap_instrument.as_mut())
-                    else {
-                        return;
-                    };
-                    let metas = daw_engine::clap_host::parse_pad_metas(&cfg.state_blob);
-                    metas
-                        .iter()
-                        .enumerate()
-                        .filter(|(index, _)| *index != pad)
-                        .map(|(_, meta)| meta.frame_count as usize)
-                        .sum::<usize>()
-                };
-                if other_frames.saturating_add(frames) > daw_plugins::MAX_RACK_TOTAL_FRAMES {
-                    self.set_status(
-                        "Drum rack sample memory limit reached; clear another pad first",
-                        true,
-                        ui_time,
-                    );
-                    return;
-                }
-                let name = crate::project_files::media_name(&path);
-                self.snapshot_clap_states_into_project();
-                let before = self.project.clone();
-                let Some(cfg) = self
-                    .project
-                    .track_mut(track_id)
-                    .and_then(|track| track.clap_instrument.as_mut())
-                else {
-                    return;
-                };
-                let metas = daw_engine::clap_host::parse_pad_metas(&cfg.state_blob);
-                let mut meta = metas[pad].clone();
-                meta.name = name;
-                cfg.state_blob = daw_engine::clap_host::update_pad_in_state(
-                    &cfg.state_blob,
-                    pad,
-                    &meta,
-                    Some((decoded.sample_rate, &decoded.left, &decoded.right)),
-                )
-                .into();
-                self.commit_edit(
-                    &before,
-                    crate::edit::Sync::CLAP | crate::edit::Sync::SEQUENCE,
-                );
-                self.set_status(
-                    format!("Loaded sample onto drum pad {}", pad + 1),
-                    false,
-                    ui_time,
-                );
-            }
-            Err(err) => self.set_status(format!("Couldn't load the sample: {err}"), true, ui_time),
+        if let Some(decoded) = self.audio_cache.get_cached(&path).cloned() {
+            self.apply_drum_pad_sample(track_id, pad, &path, &decoded, ui_time);
+        } else if self.media_loader.request(
+            path.clone(),
+            crate::media::MediaUse::DrumPadSample { track_id, pad },
+        ) {
+            self.set_status(
+                format!("Loading {}…", crate::project_files::media_name(&path)),
+                false,
+                ui_time,
+            );
         }
+    }
+
+    /// Points drum rack `pad` at a decoded sample file (one undo step).
+    pub(crate) fn apply_drum_pad_sample(
+        &mut self,
+        track_id: u64,
+        pad: usize,
+        path: &std::path::Path,
+        decoded: &daw_core::DecodedAudio,
+        ui_time: f64,
+    ) {
+        let frames = decoded.left.len().min(decoded.right.len());
+        if frames > daw_plugins::MAX_PAD_FRAMES {
+            self.set_status(
+                format!(
+                    "Sample is too long for a drum pad ({} frames, max {})",
+                    frames,
+                    daw_plugins::MAX_PAD_FRAMES
+                ),
+                true,
+                ui_time,
+            );
+            return;
+        }
+        // Reject up front (instead of a silent no-op in replace_pad
+        // plus a false "Loaded" status) when the rack would exceed
+        // its total-frame memory cap.
+        let other_frames = {
+            let Some(cfg) = self
+                .project
+                .track_mut(track_id)
+                .and_then(|track| track.clap_instrument.as_mut())
+            else {
+                return;
+            };
+            daw_engine::sample_refs::pad_sample_frames(&cfg.state_blob)
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| *index != pad)
+                .map(|(_, frames)| *frames)
+                .sum::<usize>()
+        };
+        if other_frames.saturating_add(frames) > daw_plugins::MAX_RACK_TOTAL_FRAMES {
+            self.set_status(
+                "Drum rack sample memory limit reached; clear another pad first",
+                true,
+                ui_time,
+            );
+            return;
+        }
+        let name = crate::project_files::media_name(path);
+        self.snapshot_clap_states_into_project();
+        let before = self.project.clone();
+        let Some(cfg) = self
+            .project
+            .track_mut(track_id)
+            .and_then(|track| track.clap_instrument.as_mut())
+        else {
+            return;
+        };
+        let metas = daw_engine::sample_refs::pad_metas(&cfg.state_blob);
+        let mut meta = metas[pad].clone();
+        meta.name = name;
+        // The project references the file; the host expands it to
+        // PCM when loading the rack.
+        cfg.state_blob = daw_engine::sample_refs::set_pad_sample_ref(
+            &cfg.state_blob,
+            pad,
+            &meta,
+            daw_engine::sample_refs::SampleRef {
+                path: path.to_string_lossy().into_owned(),
+                start_frame: 0,
+                frames: u32::try_from(frames).unwrap_or(u32::MAX),
+            },
+        )
+        .into();
+        self.commit_edit(
+            &before,
+            crate::edit::Sync::CLAP | crate::edit::Sync::SEQUENCE,
+        );
+        self.set_status(
+            format!("Loaded sample onto drum pad {}", pad + 1),
+            false,
+            ui_time,
+        );
     }
 
     fn apply_chain_request(&mut self, track_id: u64, request: ChainRequest, ui_time: f64) {

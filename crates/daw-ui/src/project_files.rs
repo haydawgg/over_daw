@@ -415,6 +415,85 @@ impl DawApp {
         relinked
     }
 
+    /// Loads `path` into a sampler slot: applied immediately when the file is
+    /// already decoded, otherwise decoded on the media thread and applied
+    /// by `poll_media` when it lands.
+    pub(crate) fn load_sample_into_sampler(
+        &mut self,
+        track_id: u64,
+        role: daw_engine::clap_host::ClapPluginRole,
+        path: PathBuf,
+        ui_time: f64,
+    ) {
+        if let Some(decoded) = self.audio_cache.get_cached(&path).cloned() {
+            self.apply_sampler_sample(track_id, role, &path, &decoded, ui_time);
+        } else if self.media_loader.request(
+            path.clone(),
+            crate::media::MediaUse::SamplerSample { track_id, role },
+        ) {
+            self.set_status(
+                format!("Loading sample {}…", media_name(&path)),
+                false,
+                ui_time,
+            );
+        }
+    }
+
+    /// Points a sampler slot at a decoded sample file (one undo step).
+    pub(crate) fn apply_sampler_sample(
+        &mut self,
+        track_id: u64,
+        role: daw_engine::clap_host::ClapPluginRole,
+        path: &Path,
+        decoded: &daw_core::DecodedAudio,
+        ui_time: f64,
+    ) {
+        if decoded.left.len() > daw_plugins::sampler::MAX_SAMPLE_FRAMES {
+            self.set_status(
+                format!(
+                    "Sample {} is too long for the sampler ({} frames, max {})",
+                    media_name(path),
+                    decoded.left.len(),
+                    daw_plugins::sampler::MAX_SAMPLE_FRAMES
+                ),
+                true,
+                ui_time,
+            );
+            return;
+        }
+        self.snapshot_clap_states_into_project();
+        let before = self.project.clone();
+        let mut applied = false;
+        if let Some(cfg) =
+            crate::clap_ui::project_plugin_slot_mut(&mut self.project, track_id, role)
+        {
+            // Full ODP1 blob (params preserved) referencing the sample file:
+            // the project stores the path, the host expands it to PCM when
+            // loading the plug-in.
+            cfg.state_blob = daw_engine::sample_refs::pack_sampler_ref_state(
+                &cfg.state_blob,
+                &daw_engine::sample_refs::SampleRef::whole(path.to_string_lossy().into_owned()),
+                None,
+            )
+            .into();
+            applied = true;
+        }
+        if applied {
+            self.commit_edit(&before, crate::edit::Sync::CLAP);
+            self.set_status(
+                format!(
+                    "Loaded sample {} ({:.1} s)",
+                    media_name(path),
+                    decoded.duration_secs()
+                ),
+                false,
+                ui_time,
+            );
+        } else {
+            self.set_status("Sampler slot no longer exists".to_owned(), true, ui_time);
+        }
+    }
+
     pub(crate) fn save_project_or_pick(&mut self, before_action: bool, ui_time: f64) {
         if let Some(path) = self.current_project_path.clone() {
             self.finish_save(path, true, before_action, ui_time);
@@ -494,6 +573,13 @@ impl DawApp {
                 }
             }
         }
+        // Sampler / drum rack sample files are project media too.
+        for sample in daw_engine::sample_refs::project_sample_paths(&self.project) {
+            let path = PathBuf::from(sample);
+            if !sources.contains(&path) {
+                sources.push(path);
+            }
+        }
         if sources.is_empty() {
             self.set_status("This project references no audio files", false, ui_time);
             return;
@@ -529,7 +615,13 @@ impl DawApp {
                 }
             }
         }
-        self.commit_edit(&before, crate::edit::Sync::NONE);
+        daw_engine::sample_refs::remap_project_sample_paths(&mut self.project, |reference| {
+            mapping
+                .iter()
+                .find(|(source, _)| source == Path::new(reference))
+                .map(|(_, destination)| destination.to_string_lossy().into_owned())
+        });
+        self.commit_edit(&before, crate::edit::Sync::CLAP);
         self.sync_audio_clips_to_engine();
         self.finish_save(project_path, true, false, ui_time);
         if !self.is_dirty {
@@ -1234,61 +1326,13 @@ impl DawApp {
             LoadDrumPadSample(track_id, pad) => {
                 self.load_drum_pad_sample(track_id, pad, path, ui_time);
             }
-            LoadSampleAudio(track_id, role) => match daw_engine::decode_audio_file(&path) {
-                Ok(decoded) if decoded.left.len() > daw_plugins::sampler::MAX_SAMPLE_FRAMES => {
-                    self.set_status(
-                        format!(
-                            "Sample {} is too long for the sampler ({} frames, max {})",
-                            crate::project_files::media_name(&path),
-                            decoded.left.len(),
-                            daw_plugins::sampler::MAX_SAMPLE_FRAMES
-                        ),
-                        true,
-                        ui_time,
-                    );
-                }
-                Ok(decoded) => {
-                    self.snapshot_clap_states_into_project();
-                    let before = self.project.clone();
-                    let mut applied = false;
-                    if let Some(cfg) =
-                        crate::clap_ui::project_plugin_slot_mut(&mut self.project, track_id, role)
-                    {
-                        // Full ODP1 blob (params preserved) with the sample in
-                        // the extra section — a bare ODS1 payload is rejected
-                        // by the framework loader and unmounts the sampler.
-                        cfg.state_blob = daw_engine::clap_host::pack_full_state(
-                            &cfg.state_blob,
-                            decoded.sample_rate,
-                            &decoded.left,
-                            &decoded.right,
-                        )
-                        .into();
-                        applied = true;
-                    }
-                    if applied {
-                        self.commit_edit(&before, crate::edit::Sync::CLAP);
-                        self.set_status(
-                            format!(
-                                "Loaded sample {} ({:.1} s)",
-                                crate::project_files::media_name(&path),
-                                decoded.duration_secs()
-                            ),
-                            false,
-                            ui_time,
-                        );
-                    } else {
-                        self.set_status("Sampler slot no longer exists".to_owned(), true, ui_time);
-                    }
-                }
-                Err(err) => {
-                    self.set_status(
-                        format!("Couldn't load sample {}: {err}", path.display()),
-                        true,
-                        ui_time,
-                    );
-                }
-            },
+            // Decoded through the shared cache: the mount's reference
+            // expansion reuses this decode instead of reading the file again.
+            LoadSampleAudio(track_id, role) => {
+                // Decoded on the media thread (cache hits apply at once), so
+                // a long sample never freezes the window.
+                self.load_sample_into_sampler(track_id, role, path, ui_time);
+            }
             SampleBrowserFolder => {
                 self.samples.add_folder(path.clone());
                 self.set_status(

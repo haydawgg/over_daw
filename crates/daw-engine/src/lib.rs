@@ -16,6 +16,7 @@ pub mod metronome;
 pub mod midi_in;
 pub mod midi_out;
 pub mod note_fx;
+pub mod sample_refs;
 pub mod sequencer;
 pub mod synth;
 mod tempo_clip;
