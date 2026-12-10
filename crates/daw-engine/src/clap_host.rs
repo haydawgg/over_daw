@@ -41,7 +41,14 @@ use daw_core::{MAX_TRACKS, PPQ, TimeSignature};
 
 use crate::sequencer::AudioRenderContext;
 
-const CLAP_EVENT_CAPACITY: usize = 256;
+/// Input events per plug-in per block (preallocated; never grows on the RT thread).
+const CLAP_EVENT_CAPACITY: usize = 1024;
+/// Slots only note-offs, pedal releases and chokes may use, so a block
+/// saturated by automation, modulation or chords can still release voices.
+const RELEASE_RESERVE: usize = 128;
+/// Slots parameter values and modulation may not use, so automation and
+/// modulators can never starve notes (lowest-priority events drop first).
+const PARAM_RESERVE: usize = 384;
 const MAX_PLUGIN_CHANNELS: usize = 8;
 const MAX_SCAN_DEPTH: usize = 8;
 pub(crate) const MAX_PLUGIN_LATENCY: usize = 32_768;
@@ -1508,6 +1515,22 @@ impl ClapAudioNode {
         }
     }
 
+    /// Room for an ordinary event (note-on, parameter, modulation, CC),
+    /// keeping [`RELEASE_RESERVE`] slots free for releases.
+    fn has_room(&self) -> bool {
+        (self.input_events.len() as usize) + RELEASE_RESERVE < CLAP_EVENT_CAPACITY
+    }
+
+    /// Room for a parameter value or modulation event (lowest priority).
+    fn has_param_room(&self) -> bool {
+        (self.input_events.len() as usize) + PARAM_RESERVE < CLAP_EVENT_CAPACITY
+    }
+
+    /// Room for a release event, keeping two slots for a choke + pedal up.
+    fn has_release_room(&self) -> bool {
+        (self.input_events.len() as usize) + 2 < CLAP_EVENT_CAPACITY
+    }
+
     pub const fn set_bypassed(&mut self, bypassed: bool) {
         self.bypassed = bypassed;
     }
@@ -1522,12 +1545,14 @@ impl ClapAudioNode {
 
     /// Like [`Self::queue_param_value`], for automation playback: the project's saved
     /// state is left alone, so playing automation doesn't mark the project edited.
-    pub fn queue_automation_value(&mut self, param_id: u32, value: f64) {
-        self.push_param_event(param_id, value);
+    /// Returns whether the event was queued (callers must not treat a
+    /// dropped value as sent).
+    pub fn queue_automation_value(&mut self, param_id: u32, value: f64) -> bool {
+        self.push_param_event(param_id, value)
     }
 
     fn push_param_event(&mut self, param_id: u32, value: f64) -> bool {
-        if (self.input_events.len() as usize) >= CLAP_EVENT_CAPACITY {
+        if !self.has_param_room() {
             return false;
         }
         if !value.is_finite() {
@@ -1559,7 +1584,7 @@ impl ClapAudioNode {
     /// Queues a non-destructive parameter modulation delta (PARAM_MOD) for
     /// the next `process_block` call. `amount` is in parameter-value units.
     pub fn queue_param_mod(&mut self, param_id: u32, amount: f64) -> bool {
-        if (self.input_events.len() as usize) >= CLAP_EVENT_CAPACITY || !amount.is_finite() {
+        if !self.has_param_room() || !amount.is_finite() {
             return false;
         }
         // Unknown parameters are dropped (same validation as values).
@@ -1595,7 +1620,7 @@ impl ClapAudioNode {
         velocity: u8,
         note_id: Option<u64>,
     ) {
-        if (self.input_events.len() as usize) >= CLAP_EVENT_CAPACITY {
+        if !self.has_room() {
             return;
         }
         if note_id.is_some() && self.held_seq_notes.iter().all(Option::is_some) {
@@ -1639,7 +1664,9 @@ impl ClapAudioNode {
         if self.bypassed {
             return;
         }
-        if self.input_events.len() as usize >= CLAP_EVENT_CAPACITY {
+        if !self.has_release_room() {
+            // Even the release reserve is exhausted: a choke is the only
+            // way left to guarantee nothing sticks.
             self.queue_all_notes_off();
             return;
         }
@@ -1663,7 +1690,8 @@ impl ClapAudioNode {
     /// Pushes a note-off in the plug-in's dialect. `clap_id` is the CLAP
     /// note ID to stop (`None` skips the CLAP-dialect event).
     fn push_note_off(&mut self, sample_offset: u32, pitch: u8, clap_id: Option<u32>) {
-        if (self.input_events.len() as usize) >= CLAP_EVENT_CAPACITY {
+        if !self.has_release_room() {
+            self.queue_all_notes_off();
             return;
         }
         if self.supports_clap_notes {
@@ -1686,7 +1714,9 @@ impl ClapAudioNode {
         if self.bypassed || !self.supports_midi_notes {
             return;
         }
-        if (self.input_events.len() as usize) >= CLAP_EVENT_CAPACITY {
+        // Pedal-up / all-notes-off are releases and may use the reserve.
+        let release = value == 0 && matches!(cc, 64 | 123);
+        if !(self.has_room() || release && self.has_release_room()) {
             return;
         }
         let ev = MidiEvent::new(sample_offset, 0, [0xB0, cc.min(127), value.min(127)]);
@@ -1698,7 +1728,7 @@ impl ClapAudioNode {
         if self.bypassed || !self.supports_midi_notes {
             return;
         }
-        if (self.input_events.len() as usize) >= CLAP_EVENT_CAPACITY {
+        if !self.has_room() {
             return;
         }
         let raw = (i32::from(bend.clamp(-8192, 8191)) + 8192) as u16;
@@ -2467,11 +2497,13 @@ impl ClapPluginRack {
         role: ClapPluginRole,
         param_id: u32,
         value: f64,
-    ) {
+    ) -> bool {
         if let Some(slot) = self.find_slot_mut(track_id)
             && let Some(Some(node)) = slot.node_mut(role)
         {
-            node.queue_automation_value(param_id, value);
+            node.queue_automation_value(param_id, value)
+        } else {
+            false
         }
     }
 
@@ -2574,7 +2606,9 @@ impl ClapPluginRack {
             .and_then(|s| s.instrument.as_mut())
             && inst.supports_midi_notes
             && !inst.is_bypassed()
-            && (inst.input_events.len() as usize) < CLAP_EVENT_CAPACITY - 2
+            && (inst.has_room()
+                || (bytes[0] & 0xF0 == 0x80 || (bytes[0] & 0xF0 == 0x90 && bytes[2] == 0))
+                    && inst.has_release_room())
         {
             inst.input_events.push(&MidiEvent::new(0, 0, bytes));
         }
@@ -3829,6 +3863,56 @@ pub(crate) mod tests {
         node.input_events.clear();
         node.queue_note_off(0, 36, Some(999));
         assert!(clap_ids(&node, false).is_empty());
+        drums.deactivate_node(node);
+    }
+
+    #[test]
+    fn saturated_event_buffer_keeps_notes_and_reports_dropped_params() {
+        let (mut drums, mut node) = LoadedClapPlugin::load_from_path(
+            Path::new(BUILTIN_BUNDLE_PATH),
+            "org.overdaw.drums",
+            "",
+            ClapPluginRole::Instrument,
+            48_000,
+            256,
+            None,
+        )
+        .unwrap();
+        let param = drums.list_params()[0].id;
+        let mut queued = 0;
+        let mut dropped = 0;
+        for i in 0..2_000 {
+            if node.queue_automation_value(param, f64::from(i % 7) * 0.1) {
+                queued += 1;
+            } else {
+                dropped += 1;
+            }
+        }
+        assert!(queued > 0 && dropped > 0, "params saturate their share");
+        let count = |node: &ClapAudioNode, on: bool| {
+            node.input_events
+                .iter()
+                .filter(|e| {
+                    if on {
+                        e.as_event::<NoteOnEvent>().is_some()
+                    } else {
+                        e.as_event::<NoteOffEvent>().is_some()
+                    }
+                })
+                .count()
+        };
+        // A chord still gets through a block saturated by automation...
+        for (i, pitch) in [36_u8, 40, 43, 47].iter().enumerate() {
+            node.queue_note_on(0, *pitch, 100, Some(i as u64 + 1));
+        }
+        assert_eq!(count(&node, true), 4);
+        // ...and so do all of its releases, without wiping queued events.
+        for (i, pitch) in [36_u8, 40, 43, 47].iter().enumerate() {
+            node.queue_note_off(10, *pitch, Some(i as u64 + 1));
+        }
+        assert_eq!(count(&node, true), 4, "note-ons survive");
+        assert_eq!(count(&node, false), 4);
+        assert!(node.input_events.len() as usize > queued, "params kept");
         drums.deactivate_node(node);
     }
 }

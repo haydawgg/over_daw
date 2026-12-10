@@ -1134,13 +1134,22 @@ impl TrackMixer {
                 if (sent.0, sent.1, sent.2) == key && (sent.3 - value).abs() < 1e-9 {
                     continue;
                 }
-                *sent = (key.0, key.1, key.2, value);
                 let role = match param.slot {
                     0 => ClapPluginRole::Instrument,
                     n => ClapPluginRole::Effect(n - 1),
                 };
-                self.clap_rack
-                    .queue_automation_value(lane.track_id, role, param.param_id, value);
+                // Only remember values that were actually queued: a value
+                // dropped by a saturated event buffer is retried next chunk.
+                *sent = if self.clap_rack.queue_automation_value(
+                    lane.track_id,
+                    role,
+                    param.param_id,
+                    value,
+                ) {
+                    (key.0, key.1, key.2, value)
+                } else {
+                    (u64::MAX, 0, 0, f64::NAN)
+                };
             }
         }
     }
@@ -1176,13 +1185,17 @@ impl TrackMixer {
             if (sent.0, sent.1, sent.2) == key && (sent.3 - value).abs() < 1e-9 {
                 continue;
             }
-            *sent = (key.0, key.1, key.2, value);
-            self.clap_rack.queue_automation_value(
+            let queued = self.clap_rack.queue_automation_value(
                 daw_core::MASTER_BUS_ID,
                 ClapPluginRole::Effect(param.slot - 1),
                 param.param_id,
                 value,
             );
+            *sent = if queued {
+                (key.0, key.1, key.2, value)
+            } else {
+                (u64::MAX, 0, 0, f64::NAN)
+            };
         }
     }
 
