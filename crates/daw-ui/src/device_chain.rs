@@ -152,6 +152,12 @@ const SYNTH_CARD_PRESETS: [SynthCardPreset; 6] = [
 enum ChainRequest {
     /// Built-in synth card preset pill (index into `SYNTH_CARD_PRESETS`).
     SynthPreset(usize),
+    /// Built-in CLAP preset pill: curated params from
+    /// `daw_plugins::host_api::builtin_presets_for`.
+    BuiltinPreset {
+        role: ClapPluginRole,
+        params: &'static [(u32, f64)],
+    },
     RemoveEffect(usize),
     MoveEffect(usize, i32),
     ToggleBypass(Option<usize>),
@@ -1288,6 +1294,21 @@ impl DawApp {
                 return;
             };
             let params = self.chain_params(instance_id, ui_time);
+            // Curated built-in preset pills (one undo step each).
+            let presets = daw_plugins::host_api::builtin_presets_for(&cfg.plugin_id);
+            if !presets.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    for preset in &presets {
+                        if ui.add(Button::new(preset.name).small()).clicked() {
+                            *request = Some(ChainRequest::BuiltinPreset {
+                                role: role_slot,
+                                params: preset.params,
+                            });
+                        }
+                    }
+                });
+            }
             let by_id = |id: u32, fallback: f64| {
                 params
                     .iter()
@@ -2161,6 +2182,36 @@ impl DawApp {
 
     fn apply_chain_request(&mut self, track_id: u64, request: ChainRequest, ui_time: f64) {
         match request {
+            ChainRequest::BuiltinPreset { role, params } => {
+                // Same semantics as the floating editor's preset bar:
+                // blob = defaults + curated overrides, one undo step.
+                self.snapshot_clap_states_into_project();
+                let before = self.project.clone();
+                let plugin_id =
+                    crate::clap_ui::project_plugin_slot_mut(&mut self.project, track_id, role)
+                        .map(|cfg| cfg.plugin_id.clone());
+                let Some(blob) = plugin_id
+                    .as_deref()
+                    .and_then(|id| daw_plugins::preset_state(id, params))
+                else {
+                    return;
+                };
+                if let Some(cfg) =
+                    crate::clap_ui::project_plugin_slot_mut(&mut self.project, track_id, role)
+                {
+                    cfg.state_blob = blob.into();
+                }
+                self.commit_edit(&before, crate::edit::Sync::CLAP);
+                // Refresh the cached parameter listing for this instance.
+                if let Some(instance_id) = self
+                    .clap
+                    .mounted
+                    .get(&(track_id, role))
+                    .map(|rec| rec.instance_id)
+                {
+                    self.device_chain.param_cache.remove(&instance_id);
+                }
+            }
             ChainRequest::SynthPreset(index) => {
                 // One preset pill = exactly one undo step (single commit).
                 let Some(preset) = SYNTH_CARD_PRESETS.get(index) else {
@@ -2423,6 +2474,46 @@ mod tests {
             restored.track(track_id).unwrap().patch.waveform,
             before_wave,
             "one Undo restores the pre-preset patch"
+        );
+    }
+
+    #[test]
+    fn builtin_clap_preset_applies_in_exactly_one_undo_step() {
+        let mut app = DawApp::new();
+        app.project = daw_core::Project::demo_4bar();
+        let track_id = app.project.tracks[0].id;
+        let plugin_id = daw_plugins::COMPRESSOR_ID;
+        app.project
+            .track_mut(track_id)
+            .unwrap()
+            .clap_effects
+            .push(daw_core::ClapPluginConfig {
+                plugin_id: plugin_id.to_owned(),
+                ..Default::default()
+            });
+        let presets = daw_plugins::host_api::builtin_presets_for(plugin_id);
+        let preset = &presets[0];
+        let expected_blob = daw_plugins::preset_state(plugin_id, preset.params).unwrap();
+        let before_len = app.history.undo_len();
+
+        app.apply_chain_request(
+            track_id,
+            ChainRequest::BuiltinPreset {
+                role: ClapPluginRole::Effect(0),
+                params: preset.params,
+            },
+            0.0,
+        );
+
+        assert_eq!(app.history.undo_len(), before_len + 1);
+        let cfg = &app.project.track(track_id).unwrap().clap_effects[0];
+        assert_eq!(&cfg.state_blob[..], &expected_blob[..]);
+        let restored = app.history.undo(&app.project).unwrap();
+        assert!(
+            restored.track(track_id).unwrap().clap_effects[0]
+                .state_blob
+                .is_empty(),
+            "one Undo restores the pre-preset state"
         );
     }
 

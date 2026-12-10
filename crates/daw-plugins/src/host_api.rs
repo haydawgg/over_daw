@@ -7,6 +7,24 @@
 /// Param values keyed by CLAP id, in any order.
 pub type ParamValues<'a> = &'a [(u32, f64)];
 
+/// One curated built-in plug-in preset: parameter overrides by CLAP id.
+pub struct BuiltinPreset {
+    pub name: &'static str,
+    pub params: &'static [(u32, f64)],
+}
+
+/// Built-in presets for `plugin_id`, in display order (device-card pills).
+#[must_use]
+pub fn builtin_presets_for(plugin_id: &str) -> Vec<BuiltinPreset> {
+    crate::presets::factory_presets_for(plugin_id)
+        .into_iter()
+        .map(|preset| BuiltinPreset {
+            name: preset.name,
+            params: preset.params,
+        })
+        .collect()
+}
+
 /// Built-in EQ parameter ids (see `eq::PARAMS`).
 pub mod eq {
     pub const HP_ON: u32 = 0;
@@ -248,6 +266,46 @@ pub mod drum_rack {
 #[cfg(test)]
 mod tests {
     use super::{envelope, filter::FilterMode};
+    use crate::framework::Kernel;
+    use crate::{Compressor, Drums, Eq};
+
+    #[test]
+    fn builtin_presets_validate_against_live_param_specs() {
+        // Every curated preset param must exist on the live plug-in and sit
+        // inside its declared range (the same specs `list_params` serves).
+        for (plugin_id, specs) in [
+            (Drums::INFO.id, Drums::INFO.params),
+            (Compressor::INFO.id, Compressor::INFO.params),
+            (Eq::INFO.id, Eq::INFO.params),
+        ] {
+            let presets = super::builtin_presets_for(plugin_id);
+            assert!(!presets.is_empty(), "{plugin_id} needs presets");
+            for preset in &presets {
+                assert!(!preset.params.is_empty(), "{} empty", preset.name);
+                for (id, value) in preset.params {
+                    let spec = specs
+                        .iter()
+                        .find(|spec| spec.id == *id)
+                        .unwrap_or_else(|| panic!("{}: param {id} missing", preset.name));
+                    assert!(
+                        *value >= spec.min && *value <= spec.max,
+                        "{} param {}={value} outside {}..={}",
+                        preset.name,
+                        spec.name,
+                        spec.min,
+                        spec.max
+                    );
+                }
+            }
+        }
+        // Drum kits include the Studio starter kit.
+        let drums = super::builtin_presets_for(Drums::INFO.id);
+        assert!(
+            drums.iter().any(|preset| preset.name == "Studio Kit"),
+            "drums presets: {:?}",
+            drums.iter().map(|p| p.name).collect::<Vec<_>>()
+        );
+    }
 
     #[test]
     fn filter_response_passband_flat_stopband_rolloff_and_peak() {
