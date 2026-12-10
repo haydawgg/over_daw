@@ -2,9 +2,12 @@
 
 use std::sync::Arc;
 
-use daw_core::{AudioClip, DecodedAudio, TempoMap};
+use daw_core::{AudioClip, DecodedAudio, StretchMode, TempoMap};
 
-use crate::audio_edit::{AudioEdit, AudioEditError, MAX_CLIP_FRAMES, process_audio_window};
+use crate::audio_edit::{
+    AudioEdit, AudioEditError, MAX_CLIP_FRAMES, process_audio_window, process_audio_window_beats,
+    process_audio_window_repitch,
+};
 use crate::audio_file::compute_waveform_peaks;
 
 /// A render job keyed by its source buffer and the frame counts at each tempo boundary.
@@ -18,6 +21,9 @@ pub struct TempoClipRender {
     source: Arc<DecodedAudio>,
     source_start: usize,
     pub(crate) spans: Vec<(usize, usize)>,
+    /// Total non-destructive transpose applied by the selected mode.
+    pub pitch_semitones: f32,
+    pub stretch_mode: StretchMode,
 }
 
 impl TempoClipRender {
@@ -49,6 +55,8 @@ impl TempoClipRender {
         if iter_end_tick <= iter_start_tick {
             return None;
         }
+        let pitch = clip.total_pitch_semitones();
+        let mode = clip.stretch_mode;
         let cycle = clip.loop_cycle_ticks().max(1);
         let (iter_index, cycle_start) = if clip.looped {
             let index = iter_start_tick.saturating_sub(clip.start_tick) / cycle;
@@ -67,7 +75,7 @@ impl TempoClipRender {
         let offset_start = iter_start_tick.saturating_sub(cycle_start);
         let offset_end = offset_start.saturating_add(iter_end_tick - iter_start_tick);
         if !clip.warp_markers.is_empty() {
-            return Self::from_warp_cycle(
+            let mut render = Self::from_warp_cycle(
                 clip,
                 tempo,
                 source,
@@ -77,14 +85,43 @@ impl TempoClipRender {
                 offset_start,
                 offset_end,
                 iter_index,
-            );
-        }
-        if !clip.follow_tempo {
-            return None;
+            )?;
+            render.pitch_semitones = pitch;
+            render.stretch_mode = mode;
+            return Some(render);
         }
         let rate = source.sample_rate;
         let start = tempo.tick_to_sample(iter_start_tick, rate);
         let end = tempo.tick_to_sample(iter_end_tick, rate);
+        // Repitch plays directly through the schedule's playback rate when
+        // the cycle crosses no tempo change (or the clip does not follow
+        // tempo at all); only spans crossing a tempo change need a render.
+        if mode == StretchMode::Repitch
+            && (!clip.follow_tempo
+                || tempo
+                    .next_change_sample(start, rate)
+                    .is_none_or(|change| change >= end))
+        {
+            return None;
+        }
+        if !clip.follow_tempo {
+            if !clip.has_pitch_shift() {
+                return None;
+            }
+            // Pitch shifting needs an offline render even at natural tempo.
+            let source_frames =
+                ((clip.source_duration_secs(tempo) * f64::from(rate)).round() as usize).max(1);
+            let source_start = (clip.offset_secs * f64::from(rate)).round() as usize;
+            return Some(Self {
+                clip_id: clip.id,
+                iter_index,
+                source: Arc::clone(source),
+                source_start,
+                spans: vec![(source_frames, source_frames)],
+                pitch_semitones: pitch,
+                stretch_mode: mode,
+            });
+        }
         let source_frames_total =
             ((clip.source_duration_secs(tempo) * f64::from(rate)).round() as usize).max(1);
         let within_start = (source_frames_total as f64 * offset_start as f64
@@ -123,7 +160,7 @@ impl TempoClipRender {
             source_frames - source_offset,
             end.saturating_sub(output_offset).max(1) as usize,
         ));
-        if spans.iter().all(|&(input, output)| input == output) {
+        if spans.iter().all(|&(input, output)| input == output) && !clip.has_pitch_shift() {
             return None;
         }
         Some(Self {
@@ -132,6 +169,8 @@ impl TempoClipRender {
             source: Arc::clone(source),
             source_start,
             spans,
+            pitch_semitones: pitch,
+            stretch_mode: mode,
         })
     }
 
@@ -190,6 +229,9 @@ impl TempoClipRender {
             source: Arc::clone(source),
             source_start: (secs_start * f64::from(rate)).round() as usize,
             spans,
+            // Filled in by `for_cycle` from the clip.
+            pitch_semitones: 0.0,
+            stretch_mode: StretchMode::Spectral,
         })
     }
 
@@ -203,18 +245,45 @@ impl TempoClipRender {
             && Arc::ptr_eq(&self.source, &other.source)
             && self.source_start == other.source_start
             && self.spans == other.spans
+            && self.stretch_mode == other.stretch_mode
+            && self.pitch_semitones.to_bits() == other.pitch_semitones.to_bits()
+    }
+
+    /// Renders one span with the clip's selected stretch mode.
+    fn render_span(
+        &self,
+        start: usize,
+        source: usize,
+        target: usize,
+    ) -> Result<Arc<DecodedAudio>, AudioEditError> {
+        match self.stretch_mode {
+            StretchMode::Spectral => process_audio_window(
+                &self.source,
+                start,
+                source,
+                target,
+                AudioEdit {
+                    pitch_semitones: self.pitch_semitones,
+                    ..Default::default()
+                },
+            ),
+            StretchMode::Repitch => {
+                process_audio_window_repitch(&self.source, start, source, target)
+            }
+            StretchMode::Beats => process_audio_window_beats(
+                &self.source,
+                start,
+                source,
+                target,
+                self.pitch_semitones,
+            ),
+        }
     }
 
     /// Prepares stereo PCM for the current song tempo off the audio callback.
     pub fn render(&self) -> Result<Arc<DecodedAudio>, AudioEditError> {
         if let [(source, target)] = self.spans.as_slice() {
-            return process_audio_window(
-                &self.source,
-                self.source_start,
-                *source,
-                *target,
-                AudioEdit::default(),
-            );
+            return self.render_span(self.source_start, *source, *target);
         }
         let output_len = self
             .spans
@@ -232,8 +301,7 @@ impl TempoClipRender {
         }
         let mut start = self.source_start;
         for &(source, target) in &self.spans {
-            let audio =
-                process_audio_window(&self.source, start, source, target, AudioEdit::default())?;
+            let audio = self.render_span(start, source, target)?;
             left.extend_from_slice(&audio.left);
             right.extend_from_slice(&audio.right);
             start = start

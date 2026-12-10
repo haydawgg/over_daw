@@ -7,6 +7,7 @@ use audio_stretch::{AudioInput, AudioOutput, AudioStretch};
 use daw_core::DecodedAudio;
 
 use crate::audio_file::compute_waveform_peaks;
+use crate::graph::{hermite_at, sinc_at};
 
 // Match the decoder's 512 MiB stereo PCM limit.
 pub(crate) const MAX_CLIP_FRAMES: usize = 64 * 1024 * 1024;
@@ -132,6 +133,176 @@ pub fn process_audio_window(
     }))
 }
 
+/// Repitch render: resamples `[source_start, start + frames)` onto
+/// `target_frames` with windowed-sinc filtering when speeding up and cubic
+/// Hermite interpolation when slowing down. Pitch and duration move
+/// together, like varispeed.
+pub fn process_audio_window_repitch(
+    source: &DecodedAudio,
+    source_start_frame: usize,
+    source_frames: usize,
+    target_frames: usize,
+) -> Result<Arc<DecodedAudio>, AudioEditError> {
+    if source.sample_rate == 0 {
+        return Err(AudioEditError::InvalidSampleRate);
+    }
+    if source_frames == 0 || target_frames == 0 {
+        return Err(AudioEditError::ZeroFrameCount);
+    }
+    if source_frames.max(target_frames) > MAX_CLIP_FRAMES || target_frames > MAX_WAVEFORM_FRAMES {
+        return Err(AudioEditError::TooManyFrames);
+    }
+    let step = source_frames as f64 / target_frames as f64;
+    if !step.is_finite() || step <= 0.0 {
+        return Err(AudioEditError::InvalidPitch);
+    }
+    let mut output = StereoOutput::zeroed(target_frames)?;
+    for frame in 0..target_frames {
+        let position = source_start_frame as f64 + frame as f64 * step;
+        let index = position.floor() as usize;
+        let frac = (position - index as f64) as f32;
+        let (left, right) = if step > 1.0 {
+            (
+                sinc_at(&source.left, position, step),
+                sinc_at(&source.right, position, step),
+            )
+        } else {
+            (
+                hermite_at(&source.left, index, frac),
+                hermite_at(&source.right, index, frac),
+            )
+        };
+        output.set_sample(0, frame, f64::from(left));
+        output.set_sample(1, frame, f64::from(right));
+    }
+    let [left, right] = output.channels;
+    let peaks = compute_waveform_peaks(&left, &right);
+    Ok(Arc::new(DecodedAudio {
+        sample_rate: source.sample_rate,
+        left,
+        right,
+        peaks,
+    }))
+}
+
+/// Transient-sliced stretch: detects onsets in the source window, maps each
+/// grain to its proportional output position, and plays it at natural speed
+/// (or resampled by the pitch factor) with a 4 ms equal-power crossfade at
+/// grain boundaries. Falls back to the spectral path without two transients.
+pub fn process_audio_window_beats(
+    source: &DecodedAudio,
+    source_start_frame: usize,
+    source_frames: usize,
+    target_frames: usize,
+    pitch_semitones: f32,
+) -> Result<Arc<DecodedAudio>, AudioEditError> {
+    if source.sample_rate == 0 {
+        return Err(AudioEditError::InvalidSampleRate);
+    }
+    if source_frames == 0 || target_frames == 0 {
+        return Err(AudioEditError::ZeroFrameCount);
+    }
+    if source_frames.max(target_frames) > MAX_CLIP_FRAMES || target_frames > MAX_WAVEFORM_FRAMES {
+        return Err(AudioEditError::TooManyFrames);
+    }
+    let available = source.frame_count();
+    let start = source_start_frame.min(available);
+    let end = source_start_frame
+        .checked_add(source_frames)
+        .ok_or(AudioEditError::TooManyFrames)?
+        .min(available);
+    let window = DecodedAudio {
+        sample_rate: source.sample_rate,
+        left: source.left[start..end].to_vec(),
+        right: source.right[start..end].to_vec(),
+        peaks: Vec::new(),
+    };
+    let mut onsets = detect_transients(&window, 0.6);
+    onsets.retain(|&onset| onset < source_frames);
+    onsets.sort_unstable();
+    onsets.dedup();
+    if onsets.len() < 2 {
+        return process_audio_window(
+            source,
+            source_start_frame,
+            source_frames,
+            target_frames,
+            AudioEdit {
+                pitch_semitones,
+                ..Default::default()
+            },
+        );
+    }
+    if onsets.first().copied() != Some(0) {
+        onsets.insert(0, 0);
+    }
+    if onsets.last().copied() != Some(source_frames) {
+        onsets.push(source_frames);
+    }
+
+    let pitch = if pitch_semitones.is_finite() {
+        pitch_semitones.clamp(-24.0, 24.0)
+    } else {
+        0.0
+    };
+    let step = (f64::from(pitch) / 12.0).exp2();
+    let crossfade = ((f64::from(source.sample_rate) * 0.004).round() as usize).max(1);
+    let mut output = StereoOutput::zeroed(target_frames)?;
+    let scale = target_frames as f64 / source_frames as f64;
+    for pair in onsets.windows(2) {
+        let (grain_start, grain_end) = (pair[0], pair[1]);
+        if grain_end <= grain_start {
+            continue;
+        }
+        let out_start = (grain_start as f64 * scale).round() as usize;
+        let out_end = ((grain_end as f64 * scale).round() as usize).min(target_frames);
+        let dst_len = out_end.saturating_sub(out_start);
+        if dst_len == 0 {
+            continue;
+        }
+        let natural_len = ((grain_end - grain_start) as f64 / step).ceil() as usize;
+        // Let the grain ring a few milliseconds into the next one so the
+        // equal-power fade overlaps instead of cutting a hole.
+        let copy_len = (natural_len + crossfade)
+            .min(dst_len.max(natural_len))
+            .min(target_frames - out_start);
+        let fade = crossfade.min(copy_len);
+        for offset in 0..copy_len {
+            let position = grain_start as f64 + offset as f64 * step;
+            let index = position.floor() as usize;
+            let frac = (position - index as f64) as f32;
+            let sample_l = hermite_at(&window.left, index, frac);
+            let sample_r = hermite_at(&window.right, index, frac);
+            let fade_in = if offset < fade {
+                equal_power_fade(offset as f32 / fade as f32)
+            } else {
+                1.0
+            };
+            let fade_out = if copy_len - offset <= fade {
+                equal_power_fade((copy_len - offset) as f32 / fade as f32)
+            } else {
+                1.0
+            };
+            let envelope = fade_in * fade_out;
+            output.add_sample(0, out_start + offset, f64::from(sample_l * envelope));
+            output.add_sample(1, out_start + offset, f64::from(sample_r * envelope));
+        }
+    }
+    let [left, right] = output.channels;
+    let peaks = compute_waveform_peaks(&left, &right);
+    Ok(Arc::new(DecodedAudio {
+        sample_rate: source.sample_rate,
+        left,
+        right,
+        peaks,
+    }))
+}
+
+/// Equal-power fade weight for a position `0..=1`.
+fn equal_power_fade(position: f32) -> f32 {
+    (position.clamp(0.0, 1.0) * core::f32::consts::FRAC_PI_2).sin()
+}
+
 fn stretch_window(
     mut input: StereoWindow<'_>,
     target_frames: usize,
@@ -252,6 +423,19 @@ impl AudioOutput<f64> for StereoOutput {
     }
 }
 
+impl StereoOutput {
+    /// Adds `value` to an output frame (overlapping crossfades).
+    fn add_sample(&mut self, channel: usize, index: usize, value: f64) {
+        if let Some(frame) = index.checked_sub(self.leading_padding)
+            && let Some(sample) = self.channels[channel].get_mut(frame)
+            && value.is_finite()
+        {
+            let limit = f64::from(f32::MAX);
+            *sample = (f64::from(*sample) + value).clamp(-limit, limit) as f32;
+        }
+    }
+}
+
 /// Detects transients by high-frequency energy flux: per-hop block energies
 /// are differenced, and local flux peaks above a sensitivity-scaled
 /// threshold (with a 100 ms refractory) are returned as frame indices.
@@ -327,6 +511,94 @@ pub fn detect_transients(audio: &DecodedAudio, sensitivity: f32) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use std::f32::consts::TAU;
+
+    fn sine_source(freq: f32, seconds: usize) -> DecodedAudio {
+        let rate = 48_000;
+        let left: Vec<f32> = (0..rate * seconds)
+            .map(|i| (std::f32::consts::TAU * freq * i as f32 / rate as f32).sin() * 0.4)
+            .collect();
+        DecodedAudio {
+            sample_rate: rate as u32,
+            right: left.clone(),
+            left,
+            peaks: Vec::new(),
+        }
+    }
+
+    fn zero_crossings_hz(samples: &[f32], rate: u32) -> f32 {
+        let crossings = samples
+            .windows(2)
+            .filter(|pair| pair[0] <= 0.0 && pair[1] > 0.0)
+            .count();
+        crossings as f32 * rate as f32 / samples.len() as f32
+    }
+
+    #[test]
+    fn repitch_doubles_frequency_at_plus_twelve_semitones() {
+        let source = sine_source(220.0, 1);
+        let output = process_audio_window_repitch(&source, 0, 48_000, 24_000).unwrap();
+        assert_eq!(output.left.len(), 24_000);
+        let hz = zero_crossings_hz(&output.left[2_000..22_000], 48_000);
+        assert!(
+            (hz - 440.0).abs() < 20.0,
+            "expected ~440 Hz after +12 st repitch, got {hz}"
+        );
+    }
+
+    #[test]
+    fn spectral_pitch_preserves_duration_and_shifts_the_fundamental() {
+        let source = sine_source(220.0, 1);
+        let output = process_audio_window(
+            &source,
+            0,
+            48_000,
+            48_000,
+            AudioEdit {
+                pitch_semitones: 12.0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(output.left.len(), 48_000);
+        let hz = zero_crossings_hz(&output.left[4_000..44_000], 48_000);
+        assert!(
+            (hz - 440.0).abs() < 40.0,
+            "expected ~440 Hz after +12 st spectral shift, got {hz}"
+        );
+    }
+
+    #[test]
+    fn beats_mode_places_transient_grains_at_stretched_positions() {
+        let rate = 48_000usize;
+        let mut left = vec![0.0_f32; rate];
+        let mut right = vec![0.0_f32; rate];
+        for start in [12_000usize, 36_000] {
+            for offset in 0..2_000 {
+                let value = 0.9 * (1.0 - offset as f32 / 2_000.0);
+                left[start + offset] = value;
+                right[start + offset] = value;
+            }
+        }
+        let source = DecodedAudio {
+            sample_rate: rate as u32,
+            left,
+            right,
+            peaks: Vec::new(),
+        };
+        let output = process_audio_window_beats(&source, 0, rate, rate * 2, 0.0).unwrap();
+        assert_eq!(output.left.len(), rate * 2);
+        let peak_near = |center: usize| {
+            output.left[center.saturating_sub(1_000)..(center + 1_000).min(output.left.len())]
+                .iter()
+                .fold(0.0_f32, |a, &v| a.max(v.abs()))
+        };
+        assert!(peak_near(24_000) > 0.5, "second onset lands at 2x");
+        assert!(peak_near(72_000) > 0.5, "third onset lands at 2x");
+        assert!(
+            peak_near(50_000) < 0.1,
+            "the stretched silence between grains stays silent"
+        );
+    }
 
     #[test]
     fn detect_transients_returns_empty_on_silence_and_dc() {

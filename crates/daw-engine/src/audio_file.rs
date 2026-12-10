@@ -335,8 +335,10 @@ fn canonical_tempo_iters(requests: &[Option<crate::TempoClipRender>]) -> Vec<u64
                 .find_map(|earlier| {
                     requests[earlier].as_ref().and_then(|first| {
                         (first.source_start() == request.source_start()
-                            && first.spans == request.spans)
-                            .then_some(earlier as u64)
+                            && first.spans == request.spans
+                            && first.stretch_mode == request.stretch_mode
+                            && first.pitch_semitones.to_bits() == request.pitch_semitones.to_bits())
+                        .then_some(earlier as u64)
                     })
                 })
                 .unwrap_or(iter as u64),
@@ -526,7 +528,9 @@ impl AudioBufferCache {
             .flat_map(|t| t.media_clips())
             // Warped clips render through the tempo cache too: evicting
             // their entries here loops sync -> re-stretch -> silence.
-            .filter(|clip| clip.follow_tempo || !clip.warp_markers.is_empty())
+            .filter(|clip| {
+                clip.follow_tempo || !clip.warp_markers.is_empty() || clip.has_pitch_shift()
+            })
             .map(|clip| clip.id)
             .collect::<std::collections::HashSet<_>>();
         self.tempo_audio.retain(|(id, _), _| follows.contains(id));
@@ -647,7 +651,7 @@ impl AudioBufferCache {
                             if end_tick <= start_tick {
                                 break;
                             }
-                            let (buffer, offset_secs) = match request {
+                            let (buffer, offset_secs, playback_rate) = match request {
                                 None => {
                                     let offset = if clip.looped {
                                         let phase = start_tick - clip.start_tick;
@@ -656,7 +660,30 @@ impl AudioBufferCache {
                                     } else {
                                         clip.offset_secs
                                     };
-                                    (Arc::clone(&source), offset)
+                                    // Repitch has no offline render when the
+                                    // cycle does not cross a tempo change:
+                                    // the schedule carries the rate directly.
+                                    let rate = if clip.stretch_mode
+                                        == daw_core::StretchMode::Repitch
+                                    {
+                                        let pitch_ratio = 2.0_f64
+                                            .powf(f64::from(clip.total_pitch_semitones()) / 12.0);
+                                        let tempo_ratio = if clip.follow_tempo {
+                                            let target_secs = (tempo.tick_to_seconds(end_tick)
+                                                - tempo.tick_to_seconds(start_tick))
+                                            .max(1e-6);
+                                            let src_secs = clip.source_duration_secs(&tempo)
+                                                * ((end_tick - start_tick) as f64
+                                                    / cycle.max(1) as f64);
+                                            (src_secs / target_secs).clamp(0.25, 4.0)
+                                        } else {
+                                            1.0
+                                        };
+                                        (pitch_ratio * tempo_ratio).clamp(0.125, 8.0)
+                                    } else {
+                                        1.0
+                                    };
+                                    (Arc::clone(&source), offset, rate)
                                 }
                                 Some(request) => {
                                     let effective_iter = canonical_iters[iter];
@@ -683,7 +710,7 @@ impl AudioBufferCache {
                                         continue;
                                     };
                                     match rendered {
-                                        Ok(buffer) => (buffer, 0.0),
+                                        Ok(buffer) => (buffer, 0.0, 1.0),
                                         Err(error) => {
                                             first_error.get_or_insert(error);
                                             continue;
@@ -706,6 +733,7 @@ impl AudioBufferCache {
                                 },
                                 fade_in_curve: clip.fade_in_curve,
                                 fade_out_curve: clip.fade_out_curve,
+                                playback_rate,
                                 buffer,
                             });
                             added += 1;

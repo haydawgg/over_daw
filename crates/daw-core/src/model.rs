@@ -712,6 +712,39 @@ fn sanitize_offset_secs(offset_secs: f64) -> f64 {
     }
 }
 
+/// How a non-destructive pitch shift is rendered when the clip is stretched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum StretchMode {
+    /// Phase-vocoder spectral stretch: keeps duration and shifts pitch independently.
+    #[default]
+    Spectral,
+    /// Resampling: pitch and speed move together (turntable-style).
+    Repitch,
+    /// Transient-sliced stretch: preserves sharp drum attacks.
+    Beats,
+}
+
+impl StretchMode {
+    pub const ALL: [Self; 3] = [Self::Spectral, Self::Repitch, Self::Beats];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Spectral => "Spectral",
+            Self::Repitch => "Repitch",
+            Self::Beats => "Beats",
+        }
+    }
+}
+
+fn is_zero_i8(value: &i8) -> bool {
+    *value == 0
+}
+
+fn is_zero_f32(value: &f32) -> bool {
+    *value == 0.0
+}
+
 /// An audio sample clip placed on a track timeline, referencing an audio file on disk.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AudioClip {
@@ -761,9 +794,30 @@ pub struct AudioClip {
     /// Warp markers pinning source positions to clip ticks, strictly increasing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warp_markers: Vec<WarpMarker>,
+    /// Non-destructive transpose in semitones (`-24..=24`).
+    #[serde(default, skip_serializing_if = "is_zero_i8")]
+    pub pitch_semitones: i8,
+    /// Fine tuning in cents (`-100.0..=100.0`).
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub detune_cents: f32,
+    /// How stretching and pitch shifting are rendered.
+    #[serde(default)]
+    pub stretch_mode: StretchMode,
 }
 
 impl AudioClip {
+    /// Total non-destructive transpose in semitones (coarse + fine).
+    #[must_use]
+    pub fn total_pitch_semitones(&self) -> f32 {
+        f32::from(self.pitch_semitones) + self.detune_cents * 0.01
+    }
+
+    /// Whether the clip needs a pitch-shifting render.
+    #[must_use]
+    pub fn has_pitch_shift(&self) -> bool {
+        self.pitch_semitones != 0 || self.detune_cents.abs() > 1e-4
+    }
+
     /// Length of one loop cycle in ticks (`length_ticks` when unset/zero).
     #[must_use]
     pub fn loop_cycle_ticks(&self) -> u64 {
@@ -2409,6 +2463,12 @@ impl Project {
                     id_repairs += 1;
                 }
                 audio_clip.length_ticks = audio_clip.length_ticks.max(1);
+                audio_clip.pitch_semitones = audio_clip.pitch_semitones.clamp(-24, 24);
+                audio_clip.detune_cents = if audio_clip.detune_cents.is_finite() {
+                    audio_clip.detune_cents.clamp(-100.0, 100.0)
+                } else {
+                    0.0
+                };
                 if audio_clip.color.is_some_and(|c| c >= TRACK_COLOR_COUNT) {
                     audio_clip.color = None;
                 }
@@ -2709,6 +2769,9 @@ impl Project {
         fn sanitize_audio_clip(clip: &mut AudioClip) -> usize {
             let mut repaired = usize::from(finite64(&mut clip.offset_secs, 0.0));
             repaired += usize::from(finite32(&mut clip.gain, 1.0));
+            repaired += usize::from(finite32(&mut clip.detune_cents, 0.0));
+            clip.pitch_semitones = clip.pitch_semitones.clamp(-24, 24);
+            clip.detune_cents = clip.detune_cents.clamp(-100.0, 100.0);
             if clip.duration_secs.is_some_and(|secs| !secs.is_finite()) {
                 clip.duration_secs = None;
                 repaired += 1;
@@ -4010,6 +4073,9 @@ impl Project {
             muted: false,
             color: None,
             warp_markers: Vec::new(),
+            pitch_semitones: 0,
+            detune_cents: 0.0,
+            stretch_mode: StretchMode::Spectral,
         });
         Some(clip_id)
     }
@@ -9659,6 +9725,49 @@ mod tests {
         let (project, _) = project.sanitized_with_report();
         assert_eq!(project.master_param_automation.len(), 1);
         assert_eq!(project.master_param_automation[0].slot, 1);
+    }
+
+    #[test]
+    fn old_audio_clip_json_defaults_pitch_and_stretch_fields() {
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        project
+            .add_audio_clip(track, "Loop", "loop.wav", 0, 1_920)
+            .unwrap();
+        let clip = project.track(track).unwrap().audio_clips[0].clone();
+        let mut value = serde_json::to_value(&clip).unwrap();
+        let object = value.as_object_mut().unwrap();
+        object.remove("pitch_semitones");
+        object.remove("detune_cents");
+        object.remove("stretch_mode");
+        let loaded: AudioClip = serde_json::from_value(value).unwrap();
+        assert_eq!(loaded.pitch_semitones, 0);
+        assert_eq!(loaded.detune_cents, 0.0);
+        assert_eq!(loaded.stretch_mode, StretchMode::Spectral);
+        assert!(!loaded.has_pitch_shift());
+        let json = serde_json::to_string(&loaded).unwrap();
+        assert!(!json.contains("pitch_semitones"));
+        assert!(!json.contains("detune_cents"));
+        assert!(json.contains("\"stretch_mode\":\"Spectral\""));
+    }
+
+    #[test]
+    fn audio_clip_pitch_and_detune_are_clamped_on_load() {
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        project
+            .add_audio_clip(track, "Loop", "loop.wav", 0, 1_920)
+            .unwrap();
+        {
+            let clip = &mut project.track_mut(track).unwrap().audio_clips[0];
+            clip.pitch_semitones = 100;
+            clip.detune_cents = 500.0;
+        }
+        let (project, _) = project.sanitized_with_report();
+        let clip = &project.track(track).unwrap().audio_clips[0];
+        assert_eq!(clip.pitch_semitones, 24);
+        assert_eq!(clip.detune_cents, 100.0);
+        assert!((clip.total_pitch_semitones() - 25.0).abs() < 1e-4);
     }
 
     #[test]

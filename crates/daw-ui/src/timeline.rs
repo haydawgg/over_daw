@@ -2899,13 +2899,22 @@ Double-click or press F2 to rename · right-click for track options"
                                     }) {
                                         rename_rect = Some(header_rect.intersect(lp.clip_rect()));
                                     }
-                                    let title_label = if missing {
+                                    let mut title_label = if missing {
                                         format!("AUD · {} (missing)", ac.name)
                                     } else if ac.muted {
                                         format!("[Muted] AUD · {}", ac.name)
                                     } else {
                                         format!("AUD · {}", ac.name)
                                     };
+                                    if ac.has_pitch_shift() {
+                                        let semis = i32::from(ac.pitch_semitones);
+                                        let cents = ac.detune_cents.round() as i32;
+                                        title_label.push_str(&match (semis, cents) {
+                                            (0, c) => format!(" ({c:+} ct)"),
+                                            (s, 0) => format!(" ({s:+} st)"),
+                                            (s, c) => format!(" ({s:+} st {c:+} ct)"),
+                                        });
+                                    }
                                     lp.with_clip_rect(header_rect).text(
                                         egui::pos2(cr.left() + 6.0, cr.top() + 2.0),
                                         egui::Align2::LEFT_TOP,
