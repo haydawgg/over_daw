@@ -23,6 +23,7 @@ use clack_extensions::params::{
     PluginAudioProcessorParams, PluginMainThreadParams, PluginParams,
 };
 use clack_extensions::state::{PluginState, PluginStateImpl};
+use clack_extensions::tail::{HostTail, PluginTail, PluginTailImpl, TailLength};
 use clack_plugin::events::Match;
 use clack_plugin::events::spaces::CoreEventSpace;
 use clack_plugin::host::HostInfo;
@@ -36,6 +37,8 @@ pub const MAX_PARAMS: usize = 24;
 /// carries the kernel's published meter value (gain reduction dB as f32 for
 /// dynamics plug-ins, active-voice bitmask for drums).
 pub const METER_PARAM_ID: u32 = 0xFFFF_0001;
+/// Largest effect input sample a kernel ever sees (+24 dBFS).
+pub const MAX_INPUT_SAMPLE: f32 = 16.0;
 /// Pitch-bend range applied to MIDI pitch-wheel messages, in semitones.
 pub const PITCH_BEND_RANGE: f32 = 2.0;
 
@@ -210,6 +213,14 @@ pub trait Kernel: Send + Sized + 'static {
     fn latency_samples(_sample_rate: f32) -> u32 {
         0
     }
+    /// Estimated tail length in frames at the kernel's active sample rate
+    /// (captured in [`Kernel::new`]) for the parameter snapshot `params`,
+    /// indexed like [`PluginInfo::params`]. `0` means no tail. Reported to
+    /// hosts through the CLAP `tail` extension, so it must stay cheap,
+    /// allocation-free and lock-free.
+    fn tail_frames(&self, _params: &[f32]) -> u32 {
+        0
+    }
     /// Renders one span of audio. Effects receive their input already in `left`/`right`;
     /// instruments receive silence. `params` is indexed like [`PluginInfo::params`].
     fn render(&mut self, params: &[f32], left: &mut [f32], right: &mut [f32]);
@@ -367,6 +378,11 @@ pub struct BuiltinMainThread<'a, K> {
 pub struct BuiltinProcessor<'a, K> {
     kernel: K,
     shared: &'a SharedParams,
+    host: HostAudioProcessorHandle<'a>,
+    /// The host's `tail` extension, notified when the reported tail changes.
+    host_tail: Option<HostTail>,
+    /// Tail length last reported to (or computed for) the host, in frames.
+    reported_tail: u32,
     /// Sustain pedal (CC 64) state: while `damper` is down, note-offs are
     /// latched into `sustained` instead of reaching the kernel.
     damper: bool,
@@ -399,7 +415,8 @@ impl<K: Kernel> Plugin for BuiltinPlugin<K> {
             .register::<PluginAudioPorts>()
             .register::<PluginLatency>()
             .register::<PluginParams>()
-            .register::<PluginState>();
+            .register::<PluginState>()
+            .register::<PluginTail>();
         if K::INFO.instrument {
             builder.register::<PluginNotePorts>();
         }
@@ -669,7 +686,7 @@ impl<'a, K: Kernel> PluginAudioProcessor<'a, SharedParams, BuiltinMainThread<'a,
     for BuiltinProcessor<'a, K>
 {
     fn activate(
-        _host: HostAudioProcessorHandle<'a>,
+        host: HostAudioProcessorHandle<'a>,
         _main_thread: &BuiltinMainThread<'a, K>,
         shared: &'a SharedParams,
         audio_config: PluginAudioConfiguration,
@@ -685,9 +702,13 @@ impl<'a, K: Kernel> PluginAudioProcessor<'a, SharedParams, BuiltinMainThread<'a,
         }
         shared.set_latency(K::latency_samples(audio_config.sample_rate as f32));
         shared.active.store(true, Ordering::Release);
-        Ok(Self {
+        let host_tail = host.get_extension::<HostTail>();
+        let mut processor = Self {
             kernel,
             shared,
+            host,
+            host_tail,
+            reported_tail: 0,
             damper: false,
             sustained: [false; 128],
             params: [0.0; MAX_PARAMS],
@@ -706,7 +727,9 @@ impl<'a, K: Kernel> PluginAudioProcessor<'a, SharedParams, BuiltinMainThread<'a,
             },
             live_seen,
             live_buf: Box::new([0; LIVE_EXTRA_BYTES]),
-        })
+        };
+        processor.reported_tail = processor.current_tail();
+        Ok(processor)
     }
 
     fn process(
@@ -795,6 +818,19 @@ impl<'a, K: Kernel> PluginAudioProcessor<'a, SharedParams, BuiltinMainThread<'a,
             None => (Default::default(), Default::default(), false),
         };
         let frames = frames.min(left.len()).min(right.len());
+        if !K::INFO.instrument {
+            // One shared input policy for every effect kernel, so no kernel
+            // has to defend its feedback state on its own: non-finite samples
+            // become silence and huge finite ones are clamped (+24 dBFS) before
+            // they can overflow comb/delay/detector state to `Inf`/`NaN`.
+            for sample in left[..frames].iter_mut().chain(right[..frames].iter_mut()) {
+                *sample = if sample.is_finite() {
+                    sample.clamp(-MAX_INPUT_SAMPLE, MAX_INPUT_SAMPLE)
+                } else {
+                    0.0
+                };
+            }
+        }
 
         let mut cursor = 0;
         for event in events.input {
@@ -859,6 +895,15 @@ impl<'a, K: Kernel> PluginAudioProcessor<'a, SharedParams, BuiltinMainThread<'a,
         }
         // Publish the live meter for host UIs (one relaxed atomic store).
         self.shared.set_meter(self.kernel.publish_meter());
+        // Tell the host when a parameter edit changed the tail length
+        // (a few float ops, no allocation; `changed` is an audio-thread call).
+        let tail = self.kernel.tail_frames(&self.effective_params[..]);
+        if tail != self.reported_tail {
+            self.reported_tail = tail;
+            if let Some(host_tail) = self.host_tail {
+                host_tail.changed(&mut self.host);
+            }
+        }
         Ok(ProcessStatus::Continue)
     }
 
@@ -1034,6 +1079,26 @@ fn handle_event<K: Kernel>(
             }
             _ => {}
         }
+    }
+}
+
+impl<K: Kernel> BuiltinProcessor<'_, K> {
+    /// Tail for the latest shared parameter values plus any live modulation.
+    /// Reads atomics into stack arrays only: safe on the main or audio thread.
+    fn current_tail(&self) -> u32 {
+        let mut params = [0.0_f32; MAX_PARAMS];
+        for (index, value) in params.iter_mut().enumerate().take(K::INFO.params.len()) {
+            *value = self.shared.get(index) as f32;
+        }
+        let mut effective = [0.0_f32; MAX_PARAMS];
+        compute_effective::<K>(&params, &self.mod_offsets, &mut effective);
+        self.kernel.tail_frames(&effective[..])
+    }
+}
+
+impl<K: Kernel> PluginTailImpl for BuiltinProcessor<'_, K> {
+    fn get(&self) -> TailLength {
+        TailLength::from_raw(self.current_tail())
     }
 }
 
