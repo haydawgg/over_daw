@@ -138,6 +138,37 @@ struct AudioTake {
     sample_rate: u32,
     /// The input's dropped-frame count when the take began.
     dropped_at_start: u64,
+    /// Dropped-frame count already accounted for by silence padding.
+    dropped_seen: u64,
+    /// The input stream's backend error count when the take began.
+    errors_at_start: u64,
+}
+
+/// Longest gap (in seconds) one drain pads with silence; anything longer
+/// means the counter is not a real-time stall and is ignored.
+const MAX_DROP_PAD_SECS: u64 = 600;
+
+impl AudioTake {
+    /// Appends captured input to the take. Frames the input dropped because
+    /// the ring was full (a UI stall over its 4 s capacity) are replaced by
+    /// silence so the rest of the take stays aligned to the timeline instead
+    /// of being spliced early. A full ring holds the frames from before the
+    /// stall, so the drained audio comes first and the gap follows it.
+    fn drain_from(&mut self, input: &mut daw_engine::AudioInput) {
+        let dropped = input.dropped_frames();
+        input.drain_into(&mut self.samples);
+        self.pad_dropped(dropped);
+    }
+
+    /// Appends silence for frames dropped since the last drain.
+    fn pad_dropped(&mut self, dropped: u64) {
+        let gap = dropped.saturating_sub(self.dropped_seen);
+        self.dropped_seen = self.dropped_seen.max(dropped);
+        if gap > 0 && gap <= u64::from(self.sample_rate) * MAX_DROP_PAD_SECS {
+            let len = self.samples.len() + gap as usize * 2;
+            self.samples.resize(len, 0.0);
+        }
+    }
 }
 
 /// A finished audio take that could not be saved yet. The record session is
@@ -153,6 +184,43 @@ pub(super) struct UnsavedTake {
     /// Loop-pass source offsets (seconds) captured before the save failed.
     take_offsets: Vec<f64>,
     loop_span: Option<(u64, u64)>,
+}
+
+/// Loop and tempo captured when a take starts. The take's loop passes and
+/// tick positions are measured against them, so they stay fixed until the
+/// take ends (see [`DawApp::enforce_timing_lock`]).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct TimingLock {
+    pub(crate) loop_region: daw_core::LoopRegion,
+    pub(crate) bpm: f64,
+    pub(crate) tempo_points: Vec<daw_core::TempoPoint>,
+}
+
+impl TimingLock {
+    fn of(project: &daw_core::Project) -> Self {
+        Self {
+            loop_region: project.transport.loop_region,
+            bpm: project.transport.bpm,
+            tempo_points: project.tempo_points.clone(),
+        }
+    }
+
+    /// The engine command carrying the locked value instead of `cmd`'s, for
+    /// loop/tempo commands; every other command passes through unchanged.
+    pub(crate) fn pin(&self, cmd: Command) -> Command {
+        match cmd {
+            Command::SetLoopEnabled(_) => Command::SetLoopEnabled(self.loop_region.enabled),
+            Command::SetLoopRange { .. } => Command::SetLoopRange {
+                start_tick: self.loop_region.start_tick,
+                end_tick: self.loop_region.end_tick,
+            },
+            Command::SetBpm(_) => Command::SetBpm(self.bpm),
+            Command::SwapTempoMap(_) => {
+                Command::SwapTempoMap(TempoMap::new(self.bpm, &self.tempo_points))
+            }
+            other => other,
+        }
+    }
 }
 
 /// Audio input and recording state: the shared input stream, monitoring, the
@@ -195,6 +263,8 @@ pub(crate) struct RecordingState {
     /// key still matches, `update_live_input` does not retry every frame;
     /// toggling monitoring/testing or changing device/backend clears it.
     pub(crate) input_failure: Option<(Option<String>, Option<daw_engine::HostId>, Option<u32>)>,
+    /// Loop/tempo frozen for the take in progress (`None` without a session).
+    pub(crate) timing_lock: Option<TimingLock>,
 }
 
 impl RecordingState {
@@ -221,6 +291,7 @@ impl RecordingState {
             session: None,
             unsaved_take: None,
             input_failure: None,
+            timing_lock: None,
         }
     }
 }
@@ -640,6 +711,8 @@ impl DawApp {
                 started: false,
                 sample_rate: input.sample_rate,
                 dropped_at_start: input.dropped_frames(),
+                dropped_seen: input.dropped_frames(),
+                errors_at_start: input.error_count(),
             })
         } else {
             None
@@ -648,6 +721,7 @@ impl DawApp {
         if let Some(input) = &self.recording.live_input {
             let sample_rate = input.sample_rate;
             let dropped_at_start = input.dropped_frames();
+            let errors_at_start = input.error_count();
             self.recording.extra_audio = self
                 .project
                 .tracks
@@ -666,6 +740,8 @@ impl DawApp {
                             started: false,
                             sample_rate,
                             dropped_at_start,
+                            dropped_seen: dropped_at_start,
+                            errors_at_start,
                         },
                     )
                 })
@@ -711,6 +787,7 @@ impl DawApp {
             self.transport
                 .set_playing(&mut self.project.transport, false, cmd_tx);
             self.send_command(Command::StartCountIn { beats: total_beats });
+            self.recording.timing_lock = Some(TimingLock::of(&self.project));
             self.recording.session = Some(RecordSession {
                 track_id,
                 audio,
@@ -751,6 +828,7 @@ impl DawApp {
             let cmd_tx = self.channels.as_mut().map(|c| &mut c.cmd_tx);
             self.transport
                 .set_playing(&mut self.project.transport, true, cmd_tx);
+            self.recording.timing_lock = Some(TimingLock::of(&self.project));
             self.recording.session = Some(RecordSession {
                 track_id,
                 audio,
@@ -777,6 +855,7 @@ impl DawApp {
         };
         self.recording.punch_out_tick = None;
         self.recording.pending_punch = None;
+        self.recording.timing_lock = None;
         let cmd_tx = self.channels.as_mut().map(|c| &mut c.cmd_tx);
         self.transport
             .set_playing(&mut self.project.transport, false, cmd_tx);
@@ -1258,6 +1337,7 @@ impl DawApp {
             RecordPhase::Recording { .. } if !engine_playing => input.discard(),
             RecordPhase::Recording { start_tick, .. } => {
                 let start_tick = *start_tick;
+                let dropped = input.dropped_frames();
                 let mut raw = Vec::new();
                 let raw_channels = input.drain_raw_into(&mut raw);
                 let apply = |take: &mut AudioTake, map: daw_engine::InputChannelMap| {
@@ -1265,12 +1345,18 @@ impl DawApp {
                     daw_engine::demux_interleaved(&raw, raw_channels, map, &mut fresh);
                     if take.started {
                         take.samples.extend_from_slice(&fresh);
+                        // Silence-pad frames dropped since the last drain so
+                        // the take stays timeline-aligned (origin drain_from
+                        // order: drained audio first, gap after it).
+                        take.pad_dropped(dropped);
                     } else {
                         let elapsed = tempo
                             .tick_to_sample(now_tick, take.sample_rate)
                             .saturating_sub(tempo.tick_to_sample(start_tick, take.sample_rate));
                         let keep = (elapsed as usize * 2).min(fresh.len());
                         take.samples.extend_from_slice(&fresh[fresh.len() - keep..]);
+                        // Drops before the trimmed start are irrelevant.
+                        take.dropped_seen = dropped;
                         take.started = true;
                     }
                 };
@@ -1319,19 +1405,21 @@ impl DawApp {
         pass_frames: &[usize],
         ui_time: f64,
     ) -> bool {
+        let mut take = take;
+        let mut dropped = 0;
+        let mut stream_errors = 0;
+        if let Some(input) = &mut self.recording.live_input {
+            if take.started {
+                take.drain_from(input);
+            }
+            dropped = input.dropped_frames().saturating_sub(take.dropped_at_start);
+            stream_errors = input.error_count().saturating_sub(take.errors_at_start);
+        }
         let AudioTake {
             mut samples,
-            started,
             sample_rate,
-            dropped_at_start,
+            ..
         } = take;
-        let mut dropped = 0;
-        if let Some(input) = &mut self.recording.live_input {
-            if started {
-                input.drain_into(&mut samples);
-            }
-            dropped = input.dropped_frames().saturating_sub(dropped_at_start);
-        }
         apply_record_offset(&mut samples, self.recording.offset_ms, sample_rate);
         let frames = samples.len() / 2;
         // Pass frames were stamped against the unadjusted buffer; shift
@@ -1385,6 +1473,19 @@ impl DawApp {
             )
             .is_ok()
         {
+            if stream_errors > 0 {
+                // A dead or glitching input stream stops delivering audio
+                // without failing the take: say so instead of reporting a
+                // normal recording.
+                self.set_status(
+                    format!(
+                        "The audio input reported {stream_errors} error(s) during the take; \
+                         the recording may be incomplete"
+                    ),
+                    true,
+                    ui_time,
+                );
+            }
             return true;
         }
         // The take failed to land: park it instead of dropping it on the
@@ -1540,7 +1641,7 @@ impl DawApp {
         let secs = frames as f64 / f64::from(sample_rate);
         if dropped > 0 {
             self.set_status(
-                format!("Recorded {secs:.1} s of audio; {dropped} frames were lost (the interface was busy)"),
+                format!("Recorded {secs:.1} s of audio; {dropped} frames were lost while the app was busy and replaced with silence"),
                 true,
                 ui_time,
             );
@@ -1655,8 +1756,39 @@ impl DawApp {
         ui.add_space(4.0);
     }
 
+    /// Keeps loop and tempo at their record-start values while a take is in
+    /// progress. Engine commands are already pinned in `send_command`; this
+    /// restores the model if any editor (ruler drag, Ctrl+L, tempo lane, …)
+    /// changed it, so the take is never measured against a moved loop or a
+    /// different tempo, and the UI shows what the engine plays.
+    pub(super) fn enforce_timing_lock(&mut self, ui_time: f64) {
+        if self.recording.session.is_none() {
+            self.recording.timing_lock = None;
+            return;
+        }
+        let current = TimingLock::of(&self.project);
+        let Some(lock) = &self.recording.timing_lock else {
+            self.recording.timing_lock = Some(current);
+            return;
+        };
+        if *lock == current {
+            return;
+        }
+        let lock = lock.clone();
+        let edited_tempo = self.project.tempo_map();
+        self.project.transport.loop_region = lock.loop_region;
+        self.project.transport.bpm = lock.bpm;
+        self.project.tempo_points = lock.tempo_points;
+        // A tempo edit retimed audio clips; undo that against the restored map.
+        self.project.retime_audio_for_tempo(&edited_tempo);
+        self.sync_project_to_engine(false, Some(ui_time));
+        self.update_dirty_state();
+        self.set_status("Loop and tempo are locked while recording", true, ui_time);
+    }
+
     pub(super) fn poll_recording(&mut self, ctx: &egui::Context, ui_time: f64) {
         self.update_live_input(ui_time);
+        self.enforce_timing_lock(ui_time);
         if self.recording.live_input.is_some() {
             // Keep the input drained and its meter moving.
             ctx.request_repaint_after(Duration::from_millis(33));
@@ -2286,6 +2418,8 @@ mod tests {
                 started: true,
                 sample_rate: 48_000,
                 dropped_at_start: 0,
+                dropped_seen: 0,
+                errors_at_start: 0,
             }),
         });
 
@@ -2933,6 +3067,8 @@ mod tests {
                 started: true,
                 sample_rate: 48_000,
                 dropped_at_start: 0,
+                dropped_seen: 0,
+                errors_at_start: 0,
             }),
         });
 
@@ -3154,6 +3290,8 @@ mod tests {
                 started: true,
                 sample_rate: 48_000,
                 dropped_at_start: 0,
+                dropped_seen: 0,
+                errors_at_start: 0,
             }),
         });
 
@@ -3197,5 +3335,72 @@ mod tests {
             app.recording.session.is_some(),
             "Escape closes the editor window first; the take survives"
         );
+    }
+
+    #[test]
+    fn input_overflow_is_padded_with_silence_to_keep_the_take_aligned() {
+        let mut take = AudioTake {
+            samples: vec![0.5; 8],
+            started: true,
+            sample_rate: 48_000,
+            dropped_at_start: 10,
+            dropped_seen: 10,
+            errors_at_start: 0,
+        };
+        take.pad_dropped(10);
+        assert_eq!(take.samples.len(), 8, "no drop, no padding");
+        take.pad_dropped(13);
+        assert_eq!(
+            take.samples.len(),
+            14,
+            "3 dropped frames -> 3 silent frames"
+        );
+        assert!(take.samples[8..].iter().all(|s| *s == 0.0));
+        take.pad_dropped(13);
+        assert_eq!(take.samples.len(), 14, "a gap is padded once");
+        // A counter jump far beyond any real stall is not padded.
+        take.pad_dropped(u64::MAX);
+        assert_eq!(take.samples.len(), 14);
+    }
+
+    #[test]
+    fn loop_and_tempo_stay_locked_while_a_take_records() {
+        let mut app = DawApp::new();
+        app.project = Project::demo_4bar();
+        let track_id = app.project.tracks[0].id;
+        app.recording.session = Some(midi_recording_session(track_id));
+        app.enforce_timing_lock(0.0);
+        let locked = app.recording.timing_lock.clone().expect("lock captured");
+
+        // Engine commands carry the locked values whatever an editor sends.
+        let lock = app.recording.timing_lock.as_ref().unwrap();
+        assert!(matches!(
+            lock.pin(Command::SetLoopEnabled(!locked.loop_region.enabled)),
+            Command::SetLoopEnabled(enabled) if enabled == locked.loop_region.enabled
+        ));
+        assert!(matches!(
+            lock.pin(Command::SetLoopRange { start_tick: 1, end_tick: 2 }),
+            Command::SetLoopRange { start_tick, end_tick }
+                if (start_tick, end_tick)
+                    == (locked.loop_region.start_tick, locked.loop_region.end_tick)
+        ));
+        assert!(
+            matches!(lock.pin(Command::SetBpm(61.0)), Command::SetBpm(bpm) if bpm == locked.bpm)
+        );
+
+        // An editor moves the loop and changes the tempo mid-take: restored.
+        app.project.transport.loop_region.end_tick += 960;
+        app.project.transport.loop_region.enabled = !locked.loop_region.enabled;
+        app.project.transport.bpm = locked.bpm / 2.0;
+        app.enforce_timing_lock(1.0);
+        assert_eq!(TimingLock::of(&app.project), locked);
+
+        // Ending the take releases the lock.
+        app.recording.session = None;
+        app.enforce_timing_lock(2.0);
+        assert!(app.recording.timing_lock.is_none());
+        app.project.transport.bpm = 90.0;
+        app.enforce_timing_lock(3.0);
+        assert_eq!(app.project.transport.bpm, 90.0);
     }
 }

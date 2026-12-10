@@ -2,6 +2,7 @@
 
 use clack_plugin::plugin::features::{AUDIO_EFFECT, REVERB, STEREO};
 
+use crate::delay::{MAX_TAIL_SECONDS, tail_from_feedback};
 use crate::dsp::Smoothed;
 use crate::framework::{Kernel, ParamSpec, PluginInfo, Unit};
 
@@ -121,6 +122,40 @@ impl Kernel for Reverb {
             dc_x1: [0.0; 2],
             dc_y1: [0.0; 2],
         }
+    }
+
+    fn tail_frames(&self, params: &[f32]) -> u32 {
+        // The longest comb sets the decay: each pass through it scales the
+        // signal by the comb feedback (the damping low-pass has unity DC gain).
+        let longest_comb = self.combs.iter().flatten().map(|comb| comb.buf.len()).max();
+        let Some(longest_comb) = longest_comb else {
+            return 0;
+        };
+        let feedback = f64::from(params[SIZE]) * 0.28 + 0.7;
+        let decay = tail_from_feedback(
+            longest_comb as f64,
+            feedback,
+            f64::from(params[MIX]),
+            f64::from(self.sample_rate),
+        );
+        if decay == 0 {
+            return 0;
+        }
+        // Pre-delay and the all-pass diffusers delay the decay further.
+        let predelay = (f64::from(params[PREDELAY]) * 0.001 * f64::from(self.sample_rate)) as u32;
+        let diffusion: usize = self
+            .allpasses
+            .iter()
+            .flatten()
+            .map(|ap| ap.buf.len())
+            .max()
+            .unwrap_or(0)
+            * ALLPASS_TUNING.len();
+        let cap = (MAX_TAIL_SECONDS * f64::from(self.sample_rate)) as u32;
+        decay
+            .saturating_add(predelay)
+            .saturating_add(diffusion as u32)
+            .min(cap)
     }
 
     fn reset(&mut self) {
