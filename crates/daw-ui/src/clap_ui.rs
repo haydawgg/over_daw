@@ -749,17 +749,25 @@ impl DawApp {
             ClapPluginRole::Instrument => 0,
             ClapPluginRole::Effect(i) => i + 1,
         };
-        let automated: Vec<(u32, bool)> = self
-            .project
-            .track(track_id)
-            .map(|t| {
-                t.param_automation
-                    .iter()
-                    .filter(|p| p.slot == automation_slot)
-                    .map(|p| (p.param_id, p.lane.is_active()))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let automated: Vec<(u32, bool)> = if track_id == daw_core::MASTER_BUS_ID {
+            self.project
+                .master_param_automation
+                .iter()
+                .filter(|p| p.slot == automation_slot)
+                .map(|p| (p.param_id, p.lane.is_active()))
+                .collect()
+        } else {
+            self.project
+                .track(track_id)
+                .map(|t| {
+                    t.param_automation
+                        .iter()
+                        .filter(|p| p.slot == automation_slot)
+                        .map(|p| (p.param_id, p.lane.is_active()))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
 
         egui::Window::new(format!("{plugin_name} ({track_name} · {role_label})"))
             .id(egui::Id::NULL.with("clap_plugin_editor_window"))
@@ -947,10 +955,7 @@ impl DawApp {
                                             if active { theme::OnStyle::Solid } else { theme::OnStyle::Tint },
                                         );
                                     }
-                                    // The master bus has no parameter lanes
-                                    // in the model: never offer automation.
-                                    let auto_enabled = track_id != daw_core::MASTER_BUS_ID
-                                        && !p.is_readonly;
+                                    let auto_enabled = !p.is_readonly;
                                     if ui.add_enabled(auto_enabled, auto_btn).clicked() {
                                         let mut lane = daw_core::ParamLane {
                                             slot: automation_slot,
@@ -1000,9 +1005,7 @@ impl DawApp {
                                         if resp.changed() {
                                             val = f64::from(val_f);
                                         }
-                                        if (resp.dragged() || primary_held)
-                                            && track_id != daw_core::MASTER_BUS_ID
-                                        {
+                                        if resp.dragged() || primary_held {
                                             let norm = if p.max_value > p.min_value {
                                                 ((val - p.min_value)
                                                     / (p.max_value - p.min_value))
@@ -1108,27 +1111,50 @@ impl DawApp {
         if let Some(new_lane) = automate {
             let (new_slot, new_param_id) = (new_lane.slot, new_lane.param_id);
             let before = self.project.clone();
-            let mut shown = None;
+            let mut added = false;
             let mut full = false;
-            if let Some(track) = self.project.track_mut(track_id) {
-                if let Some(index) = track.param_lane_index(new_lane.slot, new_lane.param_id) {
-                    shown = Some(index);
+            if track_id == daw_core::MASTER_BUS_ID {
+                if self
+                    .project
+                    .master_param_automation
+                    .iter()
+                    .any(|p| p.slot == new_lane.slot && p.param_id == new_lane.param_id)
+                {
+                    added = true;
+                } else if self.project.master_param_automation.len() < daw_core::MAX_PARAM_LANES {
+                    self.project.master_param_automation.push(new_lane);
+                    added = true;
+                } else {
+                    full = true;
+                }
+            } else if let Some(track) = self.project.track_mut(track_id) {
+                if track
+                    .param_lane_index(new_lane.slot, new_lane.param_id)
+                    .is_some()
+                {
+                    added = true;
                 } else if track.param_automation.len() < daw_core::MAX_PARAM_LANES {
                     track.param_automation.push(new_lane);
-                    shown = Some(track.param_automation.len() - 1);
+                    added = true;
                 } else {
                     full = true;
                 }
             }
-            if let Some(index) = shown {
-                let lanes = self.timeline.automation_lanes.entry(track_id).or_default();
+            if added {
                 let param = timeline::AutoParam::Plugin {
                     slot: new_slot,
                     param_id: new_param_id,
                 };
-                let _ = index;
-                if !lanes.contains(&param) {
-                    lanes.push(param);
+                if track_id == daw_core::MASTER_BUS_ID {
+                    self.timeline.show_master_automation = true;
+                    if !self.timeline.master_auto_lanes.contains(&param) {
+                        self.timeline.master_auto_lanes.push(param);
+                    }
+                } else {
+                    let lanes = self.timeline.automation_lanes.entry(track_id).or_default();
+                    if !lanes.contains(&param) {
+                        lanes.push(param);
+                    }
                 }
                 if self.project != before {
                     self.history.record_snapshot(&before);
@@ -1331,14 +1357,20 @@ pub(crate) fn switch_param_lane_off(
     slot: u8,
     param_id: u32,
 ) -> bool {
-    let Some(track) = project.track_mut(track_id) else {
-        return false;
+    let lane = if track_id == daw_core::MASTER_BUS_ID {
+        project
+            .master_param_automation
+            .iter_mut()
+            .find(|lane| lane.slot == slot && lane.param_id == param_id)
+    } else {
+        project.track_mut(track_id).and_then(|track| {
+            track
+                .param_automation
+                .iter_mut()
+                .find(|lane| lane.slot == slot && lane.param_id == param_id)
+        })
     };
-    let Some(lane) = track
-        .param_automation
-        .iter_mut()
-        .find(|lane| lane.slot == slot && lane.param_id == param_id)
-    else {
+    let Some(lane) = lane else {
         return false;
     };
     if lane.lane.is_active() {
@@ -1502,6 +1534,44 @@ mod tests {
                 lane,
             });
         (app, track_id)
+    }
+
+    #[test]
+    fn master_param_hand_edit_switches_lane_off_and_undo_restores_it() {
+        let mut app = DawApp::new();
+        app.project = daw_core::Project::demo_4bar();
+        let mut lane = daw_core::AutomationLane {
+            enabled: true,
+            points: Vec::new(),
+        };
+        lane.insert_point(0, 0.25);
+        app.project
+            .master_param_automation
+            .push(daw_core::ParamLane {
+                slot: 1,
+                param_id: 5,
+                name: "Makeup".to_owned(),
+                min: 0.0,
+                max: 24.0,
+                stepped: false,
+                lane,
+            });
+
+        let before = app.project.clone();
+        app.history.record_snapshot(&before);
+        assert!(switch_param_lane_off(
+            &mut app.project,
+            daw_core::MASTER_BUS_ID,
+            1,
+            5
+        ));
+        assert!(!app.project.master_param_automation[0].lane.enabled);
+
+        let restored = app.history.undo(&app.project).unwrap();
+        assert!(
+            restored.master_param_automation[0].lane.enabled,
+            "one Undo restores the master lane to Read"
+        );
     }
 
     #[test]

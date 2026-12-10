@@ -76,6 +76,12 @@ pub struct SequenceData {
     /// Volume / pan automation for tracks whose lanes are in Read.
     #[serde(default)]
     pub automation: Vec<TrackAutomation>,
+    /// Master fader automation in Read.
+    #[serde(default)]
+    pub master_volume: Vec<AutomationPoint>,
+    /// Master insert plug-in parameter lanes in Read.
+    #[serde(default)]
+    pub master_params: Vec<ParamAutomation>,
 }
 
 /// One track's active automation (an empty list leaves that parameter on its fader).
@@ -84,9 +90,19 @@ pub struct TrackAutomation {
     pub track_id: u64,
     pub volume: Vec<AutomationPoint>,
     pub pan: Vec<AutomationPoint>,
+    /// Send-level automation lanes in Read.
+    #[serde(default)]
+    pub sends: Vec<SendAutomation>,
     /// Plug-in parameter lanes in Read.
     #[serde(default)]
     pub params: Vec<ParamAutomation>,
+}
+
+/// One return send's automation as the engine plays it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SendAutomation {
+    pub return_id: u64,
+    pub points: Vec<AutomationPoint>,
 }
 
 /// One plug-in parameter's automation as the engine plays it (points normalized `0..=1`).

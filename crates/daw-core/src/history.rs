@@ -192,6 +192,10 @@ pub fn describe_change(before: &Project, after: &Project) -> String {
         Some("Master Plug-in")
     } else if before.master_mono != after.master_mono {
         Some("Master Mono")
+    } else if before.master_volume_automation != after.master_volume_automation {
+        Some("Master Volume Automation")
+    } else if before.master_param_automation != after.master_param_automation {
+        Some("Master Plug-in Automation")
     } else {
         None
     };
@@ -316,6 +320,8 @@ fn describe_track_change(b: &Track, a: &Track) -> String {
         format!("Volume Automation: {name}")
     } else if b.pan_automation != a.pan_automation {
         format!("Pan Automation: {name}")
+    } else if b.send_automation != a.send_automation {
+        format!("Send Automation: {name}")
     } else if b.param_automation != a.param_automation {
         format!("Plug-in Automation: {name}")
     } else if b.sends != a.sends {

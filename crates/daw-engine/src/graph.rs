@@ -140,6 +140,8 @@ struct TrackChannel {
     /// Automation overrides for `volume` / `pan` (set per render chunk).
     auto_volume: Option<f32>,
     auto_pan: Option<f32>,
+    /// Send-level automation overrides, indexed like `sends`.
+    auto_sends: [Option<f32>; MAX_RETURNS],
     muted: bool,
     solo: bool,
     frozen: bool,
@@ -229,6 +231,7 @@ impl TrackChannel {
             note_fx: TrackNoteFxChain::new(sample_rate),
             auto_volume: None,
             auto_pan: None,
+            auto_sends: [None; MAX_RETURNS],
             muted: false,
             solo: false,
             frozen: false,
@@ -273,6 +276,7 @@ impl TrackChannel {
         self.pan = sanitize_pan(params.pan);
         self.auto_volume = None;
         self.auto_pan = None;
+        self.auto_sends = [None; MAX_RETURNS];
         self.muted = params.muted;
         self.solo = params.solo;
         self.frozen = params.frozen;
@@ -412,7 +416,10 @@ impl TrackMixer {
             // Four latency stages (instrument + group + return + master)
             // can each contribute up to MAX_CHAIN_LATENCY.
             metronome: Metronome::new(sample_rate, MAX_BLOCK_FRAMES, MAX_CHAIN_LATENCY * 4),
-            param_sent: vec![(u64::MAX, 0, 0, f64::NAN); MAX_TRACKS * daw_core::MAX_PARAM_LANES],
+            param_sent: vec![
+                (u64::MAX, 0, 0, f64::NAN);
+                (MAX_TRACKS + 1) * daw_core::MAX_PARAM_LANES
+            ],
             monitor: None,
             monitor_track: 0,
             pending_fx: Box::new([(0, FxOut::new()); MAX_TRACKS]),
@@ -974,6 +981,7 @@ impl TrackMixer {
         for slot in &mut self.channels {
             slot.auto_volume = None;
             slot.auto_pan = None;
+            slot.auto_sends = [None; MAX_RETURNS];
         }
         let (track_latency, group_latency, return_latency) = self.latencies();
         let mut sent_index = 0;
@@ -994,6 +1002,40 @@ impl TrackMixer {
                     slot.auto_volume =
                         daw_core::automation_value(&lane.volume, tick).map(sanitize_volume);
                     slot.auto_pan = daw_core::automation_value(&lane.pan, tick).map(sanitize_pan);
+                }
+            }
+            if !lane.sends.is_empty()
+                && let Some(slot) = self.find_slot_mut(lane.track_id)
+            {
+                for send_auto in &lane.sends {
+                    // A lane can exist without a static send entry (its fader
+                    // sits at zero, which removes `TrackSend`). Route it into
+                    // a free slot so the automation is still audible even if
+                    // the UI has not pushed an updated routing table yet.
+                    let send_index = slot
+                        .sends
+                        .iter()
+                        .position(|send| send.0 == send_auto.return_id)
+                        .or_else(|| {
+                            let index = slot.sends.iter().position(|send| send.0 == 0)?;
+                            slot.sends[index] = (send_auto.return_id, 0.0, false);
+                            Some(index)
+                        });
+                    let Some(send_index) = send_index else {
+                        continue;
+                    };
+                    // Pre-fader taps happen before the fader but after the
+                    // track's compensation point; post-fader taps follow
+                    // the fader (and for returns/groups, their latency).
+                    let delay = if slot.sends[send_index].2 {
+                        track_latency
+                    } else {
+                        fader_delay
+                    };
+                    let tick = tick_delayed_by(delay as u64);
+                    slot.auto_sends[send_index] =
+                        daw_core::automation_value(&send_auto.points, tick)
+                            .map(|value| value.clamp(0.0, 1.0));
                 }
             }
             for param in &lane.params {
@@ -1039,6 +1081,47 @@ impl TrackMixer {
         }
     }
 
+    /// Applies master insert automation, aligning each effect lane to the
+    /// audio that reaches that effect behind the mix's plug-in latency.
+    fn apply_master_automation(
+        &mut self,
+        params: &[daw_core::ParamAutomation],
+        tick_delayed_by: impl Fn(u64) -> u64,
+    ) {
+        let total_latency = self.total_latency();
+        // Master lanes use a reserved tail of `param_sent`, so track lanes
+        // and master lanes can never collide.
+        let base = MAX_TRACKS * daw_core::MAX_PARAM_LANES;
+        for (lane_index, param) in params.iter().enumerate() {
+            if param.slot == 0 {
+                continue;
+            }
+            let effect_index = usize::from(param.slot - 1);
+            let delay = total_latency
+                + self
+                    .clap_rack
+                    .effect_input_latency(daw_core::MASTER_BUS_ID, effect_index);
+            let tick = tick_delayed_by(delay as u64);
+            let Some(value) = param.value_at(tick).filter(|v| v.is_finite()) else {
+                continue;
+            };
+            let Some(sent) = self.param_sent.get_mut(base + lane_index) else {
+                continue;
+            };
+            let key = (daw_core::MASTER_BUS_ID, param.slot, param.param_id);
+            if (sent.0, sent.1, sent.2) == key && (sent.3 - value).abs() < 1e-9 {
+                continue;
+            }
+            *sent = (key.0, key.1, key.2, value);
+            self.clap_rack.queue_automation_value(
+                daw_core::MASTER_BUS_ID,
+                ClapPluginRole::Effect(param.slot - 1),
+                param.param_id,
+                value,
+            );
+        }
+    }
+
     fn snap_all_gains(&mut self) {
         let any_solo = self.any_solo();
         for index in 0..self.channels.len() {
@@ -1051,7 +1134,7 @@ impl TrackMixer {
                 // Offline renders start from snapped send levels, not a
                 // slow ramp from whatever the live engine last smoothed to.
                 for i in 0..MAX_RETURNS {
-                    slot.send_current[i] = slot.sends[i].1;
+                    slot.send_current[i] = slot.auto_sends[i].unwrap_or(slot.sends[i].1);
                 }
             }
         }
@@ -1546,6 +1629,7 @@ impl NoteSink for TrackMixer {
                             .iter()
                             .any(|&(id, level, pre)| id != 0 && pre && level > 0.0)
                         && !slot.send_current.iter().any(|&s| s >= 1e-6)
+                        && !slot.auto_sends.iter().any(Option::is_some)
                     {
                         slot.current_gain_l = 0.0;
                         slot.current_gain_r = 0.0;
@@ -1689,14 +1773,17 @@ impl NoteSink for TrackMixer {
                 // target level, and whether it taps pre-fader.
                 let mut send_targets = [(usize::MAX, 0.0_f32, false); MAX_RETURNS];
                 if pass != 2 {
-                    for (target, &(id, level, pre_fader)) in send_targets
+                    for (send_slot, (target, &(id, level, pre_fader))) in send_targets
                         .iter_mut()
                         .zip(&self.channels[slot_index].sends)
+                        .enumerate()
                     {
                         if id != 0
                             && let Some(index) =
                                 self.returns.iter().position(|input| input.track_id == id)
                         {
+                            let level =
+                                self.channels[slot_index].auto_sends[send_slot].unwrap_or(level);
                             *target = (index, level, pre_fader);
                         }
                     }
@@ -1951,6 +2038,8 @@ pub struct AudioEngine {
     sample_position: u64,
     current_master_gain: f32,
     target_master_gain: f32,
+    /// Master fader automation override for the current chunk, if any.
+    auto_master_volume: Option<f32>,
     /// Master mono compatibility check (target + smoothed amount `0.0..=1.0`).
     master_mono: bool,
     master_mono_current: f32,
@@ -2081,6 +2170,16 @@ impl AudioEngine {
                 sequencer.tick_delayed_by(delay)
             });
         engine.mixer.snap_all_gains();
+        // Start on the automated master value so the first block doesn't
+        // fade from the static fader.
+        if let Some(value) = daw_core::automation_value(
+            sequencer.master_volume_automation(),
+            sequencer.tick_delayed_by(engine.output_latency_frames() as u64),
+        ) {
+            let mv = sanitize_volume(value);
+            engine.current_master_gain = mv;
+            engine.target_master_gain = mv;
+        }
 
         engine.publish_telemetry(0.0, 0.0);
         (engine, channels)
@@ -2115,6 +2214,7 @@ impl AudioEngine {
             sample_position: 0,
             current_master_gain: 0.8,
             target_master_gain: 0.8,
+            auto_master_volume: None,
             master_mono: false,
             master_mono_current: 0.0,
             output_soft_clip: true,
@@ -2247,10 +2347,10 @@ impl AudioEngine {
         let mut remaining = total_frames;
 
         // Automation is evaluated per chunk, so keep chunks short while any lane is active.
-        let chunk_limit = if self.sequencer.automation().is_empty() {
-            MAX_BLOCK_FRAMES
-        } else {
+        let chunk_limit = if self.sequencer.has_any_automation() {
             AUTOMATION_BLOCK_FRAMES
+        } else {
+            MAX_BLOCK_FRAMES
         };
         while remaining > 0 {
             let chunk_frames = remaining.min(chunk_limit);
@@ -2259,6 +2359,16 @@ impl AudioEngine {
                 .apply_automation(sequencer.automation(), |delay| {
                     sequencer.tick_delayed_by(delay)
                 });
+            self.mixer
+                .apply_master_automation(sequencer.master_param_automation(), |delay| {
+                    sequencer.tick_delayed_by(delay)
+                });
+            self.auto_master_volume = daw_core::automation_value(
+                sequencer.master_volume_automation(),
+                sequencer.tick_delayed_by(self.output_latency_frames() as u64),
+            )
+            .map(sanitize_volume);
+            let target_master = self.auto_master_volume.unwrap_or(self.target_master_gain);
             self.scratch_left[..chunk_frames].fill(0.0);
             self.scratch_right[..chunk_frames].fill(0.0);
             self.mixer.metronome.begin_block(chunk_frames);
@@ -2321,7 +2431,7 @@ impl AudioEngine {
 
             for i in 0..chunk_frames {
                 self.current_master_gain +=
-                    (self.target_master_gain - self.current_master_gain) * self.gain_smooth_coeff;
+                    (target_master - self.current_master_gain) * self.gain_smooth_coeff;
 
                 let l = self.scratch_left[i] * self.current_master_gain;
                 let r = self.scratch_right[i] * self.current_master_gain;
@@ -3273,12 +3383,14 @@ mod tests {
                 track_id: track,
                 volume: point.clone(),
                 pan: Vec::new(),
+                sends: Vec::new(),
                 params: vec![param(1), param(2)],
             },
             TrackAutomation {
                 track_id: ret,
                 volume: point.clone(),
                 pan: Vec::new(),
+                sends: Vec::new(),
                 params: vec![param(1)],
             },
         ];
@@ -3768,6 +3880,113 @@ mod tests {
         };
         let (left, right) = render(&panned);
         assert!(left > 0.01 && right < 1e-4, "hard left: {left} {right}");
+    }
+
+    #[test]
+    fn send_automation_drives_a_return_even_without_a_static_send() {
+        use daw_core::{AutomationLane, AutomationPoint, SendLane};
+        let render = |project: &Project| {
+            let (mut engine, mut channels) = AudioEngine::from_project(48_000, project);
+            channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+            let mut buffer = vec![0.0_f32; 4_096 * 2];
+            engine.render_interleaved_f32(&mut buffer, 2);
+            buffer.iter().fold(0.0_f32, |a, &x| a.max(x.abs()))
+        };
+
+        let mut dry = Project::demo_4bar();
+        let track = dry.tracks[0].id;
+        let ret = dry.add_return_track("Parallel").unwrap();
+        dry.track_mut(ret).unwrap().volume = 1.0;
+        let dry_peak = render(&dry);
+
+        let mut automated = dry.clone();
+        automated
+            .track_mut(track)
+            .unwrap()
+            .send_automation
+            .push(SendLane {
+                return_id: ret,
+                lane: AutomationLane {
+                    enabled: true,
+                    points: vec![AutomationPoint {
+                        tick: 0,
+                        value: 1.0,
+                        curve: 0.0,
+                    }],
+                },
+            });
+        let wet_peak = render(&automated);
+        assert!(
+            wet_peak > dry_peak * 1.2,
+            "send automation adds a return copy: dry {dry_peak}, automated {wet_peak}"
+        );
+
+        // The same lane switched Off leaves the (absent) static send in charge.
+        automated.track_mut(track).unwrap().send_automation[0]
+            .lane
+            .enabled = false;
+        assert!((render(&automated) - dry_peak).abs() < 1e-4);
+    }
+
+    #[test]
+    fn master_volume_automation_overrides_the_master_fader() {
+        use daw_core::{AutomationLane, AutomationPoint, ParamLane};
+        let render = |project: &Project| {
+            let (mut engine, mut channels) = AudioEngine::from_project(48_000, project);
+            channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+            let mut buffer = vec![0.0_f32; 4_096 * 2];
+            assert_no_alloc(|| engine.render_interleaved_f32(&mut buffer, 2));
+            buffer.iter().fold(0.0_f32, |a, &x| a.max(x.abs()))
+        };
+
+        let project = Project::demo_4bar();
+        let base_peak = render(&project);
+        assert!(base_peak > 0.01);
+
+        let mut muted = project.clone();
+        muted.master_volume_automation = AutomationLane {
+            enabled: true,
+            points: vec![AutomationPoint {
+                tick: 0,
+                value: 0.0,
+                curve: 0.0,
+            }],
+        };
+        let muted_peak = render(&muted);
+        assert!(
+            muted_peak < 1e-4,
+            "master automation silences the output: {muted_peak}"
+        );
+
+        // Master insert parameter automation runs on the audio thread without
+        // allocating, even when no master effect is mounted.
+        let mut with_param = project.clone();
+        with_param.master_volume_automation = AutomationLane {
+            enabled: true,
+            points: vec![AutomationPoint {
+                tick: 0,
+                value: 1.0,
+                curve: 0.0,
+            }],
+        };
+        with_param.master_param_automation = vec![ParamLane {
+            slot: 1,
+            param_id: 1,
+            name: "Mix".to_owned(),
+            min: 0.0,
+            max: 1.0,
+            stepped: false,
+            lane: AutomationLane {
+                enabled: true,
+                points: vec![AutomationPoint {
+                    tick: 0,
+                    value: 0.5,
+                    curve: 0.0,
+                }],
+            },
+        }];
+        let with_param_peak = render(&with_param);
+        assert!((with_param_peak - base_peak).abs() < 0.05);
     }
 
     #[test]
@@ -5935,6 +6154,7 @@ mod tests {
             track_id: group,
             volume: point.clone(),
             pan: Vec::new(),
+            sends: Vec::new(),
             params: vec![param(1), param(2)],
         }];
         let delays = RefCell::new(Vec::new());

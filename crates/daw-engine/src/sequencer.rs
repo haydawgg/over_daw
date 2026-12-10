@@ -364,6 +364,27 @@ impl Sequencer {
         &self.sequence.automation
     }
 
+    /// Master fader automation from the current sequence.
+    #[must_use]
+    pub fn master_volume_automation(&self) -> &[daw_core::AutomationPoint] {
+        &self.sequence.master_volume
+    }
+
+    /// Master insert plug-in automation from the current sequence.
+    #[must_use]
+    pub fn master_param_automation(&self) -> &[daw_core::ParamAutomation] {
+        &self.sequence.master_params
+    }
+
+    /// Whether any track or master automation is active (so the engine must
+    /// step in short chunks even when only the master is automated).
+    #[must_use]
+    pub fn has_any_automation(&self) -> bool {
+        !self.sequence.automation.is_empty()
+            || !self.sequence.master_volume.is_empty()
+            || !self.sequence.master_params.is_empty()
+    }
+
     /// Tick of the audio that entered the mix `delay` samples before the playhead, i.e.
     /// what a stage behind `delay` samples of plug-in latency is processing now. While
     /// looping it wraps back to the end of the loop instead of stopping at the loop start.

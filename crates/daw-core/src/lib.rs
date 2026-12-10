@@ -18,8 +18,8 @@ pub mod time;
 pub use command::{
     AudioClipSchedule, Command, ControlEvent, DecodedAudio, Garbage, LiveMidiEvent, NoteEvent,
     NoteEventKind, ParamAutomation, PreparedAudioClips, PreparedSequence, ScheduledAudioClip,
-    SequenceData, SequenceNoteIndex, SharedTelemetry, TelemetrySnapshot, TrackAutomation,
-    TrackPeakSnapshot, monotonic_ns,
+    SendAutomation, SequenceData, SequenceNoteIndex, SharedTelemetry, TelemetrySnapshot,
+    TrackAutomation, TrackPeakSnapshot, monotonic_ns,
 };
 pub use history::{UndoHistory, describe_change};
 pub(crate) mod base64;
@@ -36,8 +36,9 @@ pub use model::{
     MAX_MODULATORS, MAX_NOTE_FX, MAX_PARAM_LANES, MAX_RETURNS, MAX_SCHEDULED_AUDIO_CLIPS,
     MAX_TRACK_EFFECTS, MAX_TRACKS, Marker, MasterDelayParams, MasterReverbParams, MidiControlKind,
     MidiControlPoint, MidiNote, MidiTake, ModSource, ModTarget, NoteFxConfig, ParamLane, Project,
-    SynthPatch, TRACK_COLOR_COUNT, Track, TrackKind, TrackModulator, TrackSend, TransportState,
-    WarpMarker, Waveform, automation_curve, automation_value, thin_automation_points,
+    SendLane, SynthPatch, TRACK_COLOR_COUNT, Track, TrackKind, TrackModulator, TrackSend,
+    TransportState, WarpMarker, Waveform, automation_curve, automation_value,
+    thin_automation_points,
 };
 pub use shared::Shared;
 pub use tempo::{TempoMap, TempoPoint, normalize_tempo_points};
