@@ -153,7 +153,7 @@ pub const CHASE_CHECKPOINT_EVENTS: usize = 4_096;
 /// built off the audio thread, so chasing controllers at a seek, play start
 /// or loop wrap costs at most [`CHASE_CHECKPOINT_EVENTS`] steps instead of
 /// a scan back through every earlier control event in the song.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub struct ControlChaseIndex {
     /// Dense key (distinct `(track, controller)`) of each control event.
     event_keys: Vec<u32>,
@@ -164,6 +164,20 @@ pub struct ControlChaseIndex {
     /// Audio-thread scratch, preallocated to `key_count` (never grows).
     latest: Vec<u32>,
     fired: Vec<u32>,
+}
+
+impl Clone for ControlChaseIndex {
+    fn clone(&self) -> Self {
+        Self {
+            event_keys: self.event_keys.clone(),
+            key_count: self.key_count,
+            checkpoints: self.checkpoints.clone(),
+            latest: self.latest.clone(),
+            // Keep the RT scratch preallocated: cloning a Vec only preserves
+            // length, and `fired` is intentionally length 0 between chases.
+            fired: Vec::with_capacity(self.key_count),
+        }
+    }
 }
 
 impl ControlChaseIndex {
@@ -1049,6 +1063,24 @@ mod tests {
                 assert_eq!(got, want, "before={before} track={track:?}");
             }
         }
+    }
+
+    #[test]
+    fn cloned_chase_index_keeps_scratch_capacity() {
+        let events: Vec<ControlEvent> = (0..32_u64)
+            .map(|i| ControlEvent {
+                tick: i,
+                track_id: 1,
+                kind: MidiControlKind::ControlChange((i % 4) as u8),
+                value: i as i16,
+            })
+            .collect();
+        let index = ControlChaseIndex::new(&events);
+        let cloned = index.clone();
+        assert!(
+            cloned.fired.capacity() >= cloned.key_count,
+            "cloning must not drop the allocation-free chase scratch"
+        );
     }
 
     #[test]

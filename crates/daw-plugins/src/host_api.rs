@@ -133,9 +133,10 @@ pub mod sampler {
             let to = (usable * (i + 1) / buckets).max(from + 1).min(usable);
             let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
             for frame in from..to {
-                let (l, _) = read(frame);
-                lo = lo.min(l);
-                hi = hi.max(l);
+                let (l, r) = read(frame);
+                let mono = (l + r) * 0.5;
+                lo = lo.min(mono);
+                hi = hi.max(mono);
             }
             out.push((lo.clamp(-1.0, 1.0), hi.clamp(-1.0, 1.0)));
         }

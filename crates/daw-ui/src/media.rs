@@ -398,13 +398,24 @@ impl DawApp {
                             }
                         }
                         // Sampler / drum rack references point at the same
-                        // missing file: relink them too.
-                        let relinked_samples = daw_engine::sample_refs::remap_project_sample_paths(
-                            &mut self.project,
-                            |reference| {
-                                (Path::new(reference) == previous).then(|| new_path.clone())
-                            },
-                        );
+                        // missing file: relink them too. Drum pads store the
+                        // file length, so refresh their frame window to the
+                        // replacement's actual length.
+                        let relinked_samples =
+                            daw_engine::sample_refs::remap_project_sample_paths_with_frames(
+                                &mut self.project,
+                                |reference| {
+                                    (Path::new(reference) == previous).then(|| {
+                                        (
+                                            new_path.clone(),
+                                            Some(
+                                                u32::try_from(buffer.frame_count())
+                                                    .unwrap_or(u32::MAX),
+                                            ),
+                                        )
+                                    })
+                                },
+                            );
                         self.commit_edit(
                             &before,
                             if relinked_samples > 0 {
@@ -528,7 +539,11 @@ mod tests {
                     &[],
                     0,
                     &daw_plugins::DrumPadMeta::default(),
-                    daw_engine::sample_refs::SampleRef::whole(missing.to_string_lossy()),
+                    daw_engine::sample_refs::SampleRef {
+                        path: missing.to_string_lossy().into_owned(),
+                        start_frame: 0,
+                        frames: 1_600,
+                    },
                 )
                 .into(),
                 ..Default::default()
@@ -566,6 +581,10 @@ mod tests {
             .and_then(|cfg| daw_engine::sample_refs::pad_sample_ref(&cfg.state_blob, 0))
             .unwrap();
         assert_eq!(Path::new(&pad.path), replacement);
+        assert_eq!(
+            pad.frames, 8_000,
+            "relink must refresh the drum pad's stored frame length"
+        );
         assert!(!references(&app.project, &missing));
     }
 }

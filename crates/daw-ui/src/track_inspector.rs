@@ -1121,7 +1121,7 @@ impl DawApp {
                     // engine drops the old instrument's lanes/modulators.
                     self.queue_sync(crate::edit::Sync::TRACKS);
                 } else if clap_sync_needed {
-                    self.queue_sync(crate::edit::Sync::CLAP | crate::edit::Sync::SEQUENCE);
+                    self.queue_sync(crate::edit::Sync::PLUGINS);
                 }
 
                 theme::card(ui, |ui| {

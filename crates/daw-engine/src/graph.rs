@@ -2630,16 +2630,11 @@ impl AudioEngine {
                 slot.sends = [(0, 0.0, false); MAX_RETURNS];
                 continue;
             }
-            // Feeders keep their own mute state so a muted track stays
-            // silent in a Return stem, exactly as it is in the full mix.
-            // Check every audible return, not only the tapped one: nested
-            // returns and return-fed groups pull their feeders in too.
-            let feeds_audible_return = !slot.is_return
-                && slot
-                    .sends
-                    .iter()
-                    .any(|&(id, _, _)| id != 0 && audible.contains(&id));
-            if taps.contains(&slot.track_id) || !feeds_audible_return {
+            // Only a directly selected node overrides its project mute.
+            // Dependencies pulled into the closure keep the mute they have
+            // in the full mix (muted ones are excluded from `audible`
+            // entirely by the export closure).
+            if taps.contains(&slot.track_id) {
                 slot.muted = false;
             }
         }
@@ -2765,13 +2760,52 @@ impl AudioEngine {
                 // Master-bus inserts run after the built-in delay/reverb and
                 // before the master gain, so the click (mixed in below, delayed
                 // by the full output latency) is never colored by them.
-                self.mixer.clap_rack.process_effect_in_place(
-                    daw_core::MASTER_BUS_ID,
-                    &mut self.scratch_left,
-                    &mut self.scratch_right,
-                    chunk_frames,
-                    Some(&master_transport),
-                );
+                // Master inserts get the same sidechain tap treatment as
+                // track inserts: their source track's pre-compensation tap is
+                // copied before the effect consumes it.
+                for fx_index in 0..daw_core::MAX_TRACK_EFFECTS {
+                    let source_id = self
+                        .mixer
+                        .clap_rack
+                        .sidechain_source(daw_core::MASTER_BUS_ID, fx_index);
+                    let src_index = (source_id != 0).then(|| {
+                        self.mixer
+                            .channels
+                            .iter()
+                            .position(|c| c.in_use && c.track_id == source_id)
+                    });
+                    match src_index.flatten() {
+                        Some(src_index) => {
+                            self.mixer.sc_scratch_l[..chunk_frames].copy_from_slice(
+                                &self.mixer.channels[src_index].sc_tap_l[..chunk_frames],
+                            );
+                            self.mixer.sc_scratch_r[..chunk_frames].copy_from_slice(
+                                &self.mixer.channels[src_index].sc_tap_r[..chunk_frames],
+                            );
+                            self.mixer.clap_rack.process_effect_at(
+                                daw_core::MASTER_BUS_ID,
+                                fx_index,
+                                &mut self.scratch_left,
+                                &mut self.scratch_right,
+                                chunk_frames,
+                                Some(&master_transport),
+                                Some((
+                                    &self.mixer.sc_scratch_l[..chunk_frames],
+                                    &self.mixer.sc_scratch_r[..chunk_frames],
+                                )),
+                            );
+                        }
+                        None => self.mixer.clap_rack.process_effect_at(
+                            daw_core::MASTER_BUS_ID,
+                            fx_index,
+                            &mut self.scratch_left,
+                            &mut self.scratch_right,
+                            chunk_frames,
+                            Some(&master_transport),
+                            None,
+                        ),
+                    }
+                }
                 let latency = self.output_latency_frames();
                 self.mixer.metronome.mix_into(
                     &mut self.scratch_left,

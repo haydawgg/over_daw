@@ -1533,6 +1533,10 @@ impl DawApp {
         self.drain_clap_garbage();
         self.service_clap_instances();
 
+        // Delay-line growth is capped per frame: one latent insert can ask
+        // for dozens of large buffers, and allocating them all in one frame
+        // stalls the UI. Leftover requests stay in the ring for next frame.
+        let mut grow_requests = [None; 32];
         let (snap, retired_now) = {
             let Some(ch) = &mut self.channels else {
                 return;
@@ -1542,8 +1546,11 @@ impl DawApp {
 
             // Growable live engines start with empty compensation delay lines;
             // allocate what they asked for here (never on the audio thread).
-            while let Ok(request) = ch.delay_grow_rx.pop() {
-                ch.cmd_tx.send(daw_engine::grow_delay_line(request));
+            for slot in &mut grow_requests {
+                let Ok(request) = ch.delay_grow_rx.pop() else {
+                    break;
+                };
+                *slot = Some(request);
             }
 
             let mut retired = 0_u64;
@@ -1563,6 +1570,9 @@ impl DawApp {
             let snap = ch.telemetry.read_and_reset_peaks();
             (snap, retired)
         };
+        for request in grow_requests.into_iter().flatten() {
+            self.send_command(daw_engine::grow_delay_line(request));
+        }
 
         self.retired_garbage_count += retired_now;
 

@@ -445,11 +445,18 @@ pub fn export_tracks_to_wav(
             .track(taps[index])
             .and_then(|track| track.output_bus);
         let mut covered = false;
+        let mut visited: Vec<u64> = Vec::new();
         while let Some(id) = bus {
             if taps.contains(&id) {
                 covered = true;
                 break;
             }
+            // A hand-edited/corrupt project may contain an output-bus cycle;
+            // stop instead of spinning forever.
+            if visited.contains(&id) {
+                break;
+            }
+            visited.push(id);
             bus = project.track(id).and_then(|track| track.output_bus);
         }
         if covered {
@@ -469,6 +476,13 @@ pub fn export_tracks_to_wav(
         let mut grew = false;
         for track in &project.tracks {
             if audible.contains(&track.id) {
+                continue;
+            }
+            // A muted dependency contributes silence in the full mix. Keep
+            // it out of the render entirely so it neither bleeds into a bus
+            // nor forces its media/plug-ins to load. Selection still
+            // overrides mute for directly tapped tracks.
+            if track.muted && !taps.contains(&track.id) {
                 continue;
             }
             let member_of_audible_bus = track.output_bus.is_some_and(|bus| audible.contains(&bus));
@@ -962,8 +976,6 @@ fn render_to_wav_inner(
     }
     // The plugin instances outlive the audio nodes, including during error unwinding.
     let mut mounted_claps = Vec::new();
-    // Decoded sample-reference files, shared across plug-ins.
-    let mut sample_cache = crate::AudioBufferCache::default();
     // Relative sample-reference paths resolve against the project folder.
     let project_dir = options.project_path.and_then(Path::parent);
     let (mut engine, mut channels) =
@@ -1022,7 +1034,7 @@ fn render_to_wav_inner(
             let (expanded, warnings) = match crate::sample_refs::expand_for_plugin_in_reporting(
                 &cfg.plugin_id,
                 &cfg.state_blob,
-                &mut sample_cache,
+                &mut buffer_cache,
                 project_dir,
             ) {
                 Ok(result) => result,
@@ -1088,7 +1100,7 @@ fn render_to_wav_inner(
             let (expanded, warnings) = match crate::sample_refs::expand_for_plugin_in_reporting(
                 &cfg.plugin_id,
                 &cfg.state_blob,
-                &mut sample_cache,
+                &mut buffer_cache,
                 project_dir,
             ) {
                 Ok(result) => result,
@@ -2565,6 +2577,56 @@ mod tests {
             "a muted automated feeder must stay silent: {}",
             summary.peak_amplitude
         );
+
+        // Muted member of a group that feeds the return.
+        let (mut project, track) = base_project();
+        let group = project.add_group_track("Bus").unwrap();
+        let ret = project.add_return_track("Return").unwrap();
+        assert!(project.set_output_bus(track, Some(group)));
+        assert!(project.set_send_level(group, ret, 1.0));
+        let summary = render(&project, ret, "muted_group_member_stem");
+        assert!(
+            summary.peak_amplitude < 1e-5,
+            "a muted group member must not bleed into a return stem: {}",
+            summary.peak_amplitude
+        );
+
+        // Muted inner return feeding the tapped outer return.
+        let (mut project, track) = base_project();
+        project.track_mut(track).unwrap().muted = false;
+        let inner = project.add_return_track("Inner").unwrap();
+        let outer = project.add_return_track("Outer").unwrap();
+        assert!(project.set_send_level(track, inner, 1.0));
+        assert!(project.set_output_bus(inner, Some(outer)));
+        project.track_mut(inner).unwrap().muted = true;
+        let summary = render(&project, outer, "muted_inner_return_stem");
+        assert!(
+            summary.peak_amplitude < 1e-5,
+            "a muted inner return must stay silent in the outer stem: {}",
+            summary.peak_amplitude
+        );
+
+        // A muted feeder's missing media must not fail the stem: it is not
+        // part of the render at all.
+        let (mut project, track) = base_project();
+        let ret = project.add_return_track("Return").unwrap();
+        project.track_mut(track).unwrap().audio_clips[0].file_path = "missing/muted.wav".to_owned();
+        assert!(project.set_send_level(track, ret, 1.0));
+        let path = temp_wav_path("muted_missing_feeder_stem");
+        let summary = export_tracks_to_wav(
+            &project,
+            &path,
+            config,
+            ExportOptions {
+                overwrite: true,
+                allow_missing_media: false,
+                ..ExportOptions::default()
+            },
+            &[ret],
+        )
+        .expect("a muted feeder's missing media must not fail the stem");
+        assert!(summary.peak_amplitude < 1e-5);
+        let _ = std::fs::remove_file(&path);
 
         let _ = std::fs::remove_file(&source_path);
     }

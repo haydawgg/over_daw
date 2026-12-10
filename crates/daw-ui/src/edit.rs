@@ -82,6 +82,23 @@ impl DawApp {
     /// whether the project changed. Callers capture `before` after
     /// `snapshot_clap_states_into_project`, as [`Self::edit`] does.
     pub(crate) fn commit_edit(&mut self, before: &Project, sync: Sync) -> bool {
+        self.commit_edit_inner(before, sync, true)
+    }
+
+    /// Commits a multi-frame session whose `before` predates this frame (live
+    /// automation writes). The frame's widget snapshot is not flushed: it
+    /// already contains the session's intermediate points, and recording it
+    /// before `before` would put the undo stack out of order.
+    pub(crate) fn commit_session_edit(&mut self, before: &Project, sync: Sync) -> bool {
+        self.commit_edit_inner(before, sync, false)
+    }
+
+    fn commit_edit_inner(
+        &mut self,
+        before: &Project,
+        sync: Sync,
+        flush_frame_before: bool,
+    ) -> bool {
         // Chain edits only mutate chains: references re-derive their slots
         // from stable plug-in uids here (and drop when their plug-in left).
         self.project.normalize_derived_state();
@@ -95,7 +112,8 @@ impl DawApp {
             // precedes this edit; recording here would split the step.
             // An earlier same-frame widget edit is not yet in history: record
             // its snapshot before this edit's, or rebasing below would drop it.
-            if let Some(frame_before) = self.frame_before.as_ref()
+            if flush_frame_before
+                && let Some(frame_before) = self.frame_before.as_ref()
                 && crate::projects_differ_ignoring_runtime(frame_before, before)
             {
                 self.history.record_snapshot(frame_before);

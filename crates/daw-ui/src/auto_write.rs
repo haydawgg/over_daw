@@ -254,7 +254,7 @@ impl DawApp {
             // commit does not record a second, slightly different step.
             self.history.cancel_gesture();
             self.gesture_in_progress = false;
-            self.commit_edit(&session.before, crate::edit::Sync::SEQUENCE);
+            self.commit_session_edit(&session.before, crate::edit::Sync::SEQUENCE);
         } else {
             self.sync_sequence_to_engine();
         }
@@ -299,6 +299,11 @@ impl DawApp {
         track_id: u64,
         kind: &AutoLaneKind,
     ) -> Option<&'a mut AutomationLane> {
+        if let AutoLaneKind::Send { return_id } = kind
+            && !project.send_targets(track_id).contains(return_id)
+        {
+            return None;
+        }
         if track_id == daw_core::MASTER_BUS_ID {
             return match kind {
                 AutoLaneKind::Volume => Some(&mut project.master_volume_automation),
@@ -459,6 +464,38 @@ mod tests {
         assert_eq!(app.history.undo_len(), 1);
         assert!(!app.history.end_gesture(&app.project));
         assert_eq!(app.history.undo_len(), 1);
+    }
+
+    #[test]
+    fn finish_after_multiple_frames_does_not_record_an_out_of_order_snapshot() {
+        let (mut app, track) = playing_app(AutoWriteMode::Touch);
+        let before = app.project.clone();
+        app.transport.playhead_tick = 0;
+        app.note_auto_write_with_snapshot(
+            track,
+            AutoLaneKind::Volume,
+            0.5,
+            0.0,
+            Some(before.clone()),
+        );
+        app.transport.playhead_tick = 480;
+        app.note_auto_write(track, AutoLaneKind::Volume, 0.8, 0.01);
+        // A later frame's widget snapshot already contains the written
+        // points; flushing it before the session's pre-gesture snapshot would
+        // put the undo stack out of order.
+        app.frame_before = Some(app.project.clone());
+        app.finish_auto_write(0.02);
+        assert_eq!(app.history.undo_len(), 1, "one step for the whole write");
+        let restored = app.history.undo(&app.project).unwrap();
+        let lane = &restored.track(track).unwrap().volume_automation;
+        assert!(
+            !lane.enabled && lane.points.is_empty(),
+            "undo must land on the pre-gesture lane"
+        );
+        assert!(
+            app.history.undo(&restored).is_none(),
+            "no intermediate frame snapshot may remain on the undo stack"
+        );
     }
 
     #[test]

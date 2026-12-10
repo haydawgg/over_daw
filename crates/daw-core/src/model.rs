@@ -2884,7 +2884,7 @@ impl Project {
                 (t.id, t.output_bus, sends)
             })
             .collect();
-        let reaches = |from: u64, target: u64| {
+        let reaches = |edges: &[(u64, Option<u64>, Vec<u64>)], from: u64, target: u64| {
             let mut stack = vec![from];
             let mut seen: Vec<u64> = Vec::new();
             while let Some(id) = stack.pop() {
@@ -2906,19 +2906,25 @@ impl Project {
             }
             false
         };
+        let mut edges = edges;
         for track in &mut self.tracks {
             let track = &mut **track;
             let instrument = !track.is_group() && !track.is_return();
             let invalid = track.output_bus.is_some_and(|id| {
                 id == track.id
                     || !bus_ids.contains(&id)
-                    || reaches(id, track.id)
+                    || reaches(&edges, id, track.id)
                     // Instruments feed groups; returns are fed by sends.
                     || (instrument && !group_ids.contains(&id))
             });
             if invalid {
                 invalid_output_buses += 1;
                 track.output_bus = None;
+                // Keep the edge snapshot current so clearing one node of a
+                // hand-edited A <-> B cycle does not also clear the other.
+                if let Some(edge) = edges.iter_mut().find(|edge| edge.0 == track.id) {
+                    edge.1 = None;
+                }
             }
         }
         for track in &mut self.tracks {
@@ -4157,7 +4163,9 @@ impl Project {
                         .and_then(|track| track.plugin_id_at_slot(*slot));
                     src.is_some() && src == dst
                 }
-                AutoLaneKey::Send { .. } => !target_is_return,
+                AutoLaneKey::Send { return_id } => {
+                    !target_is_return && !self.routing_reaches(*return_id, to_track)
+                }
                 _ => true,
             };
             allowed.push(ok);
