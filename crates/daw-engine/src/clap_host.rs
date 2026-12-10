@@ -338,6 +338,10 @@ pub fn pack_sliced_sampler_state(
     )
 }
 
+pub use daw_plugins::{
+    DrumPadMeta, clear_pad_in_state, decode_pad_peaks, parse_pad_metas, update_pad_in_state,
+};
+
 /// One factory preset ready to apply: display name plus a full state blob.
 pub struct FactoryPresetInfo {
     pub name: String,

@@ -655,7 +655,10 @@ impl PianoRollView {
                 && project
                     .track(tid)
                     .and_then(|track| track.clap_instrument.as_ref())
-                    .is_some_and(|cfg| cfg.plugin_id == "org.overdaw.drums")
+                    .is_some_and(|cfg| {
+                        cfg.plugin_id == "org.overdaw.drums"
+                            || cfg.plugin_id == daw_plugins::DRUM_RACK_ID
+                    })
             {
                 self.pitch_view_mode = PitchViewMode::DrumKit;
             }
@@ -1083,6 +1086,21 @@ impl PianoRollView {
         }
 
         if let Some(gutter_resp) = gutter_resp_opt {
+            let drum_names: Vec<String> = if self.pitch_view_mode == PitchViewMode::DrumKit {
+                project
+                    .track(track_id)
+                    .and_then(|track| track.clap_instrument.as_ref())
+                    .filter(|cfg| cfg.plugin_id == daw_plugins::DRUM_RACK_ID)
+                    .map(|cfg| {
+                        daw_engine::clap_host::parse_pad_metas(&cfg.state_blob)
+                            .iter()
+                            .map(|meta| meta.name.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             self.paint_and_handle_pitch_gutter(
                 ui,
                 track_id,
@@ -1090,6 +1108,7 @@ impl PianoRollView {
                 gutter_rect,
                 &gutter_resp,
                 scroll_offset.y,
+                &drum_names,
                 &mut out,
             );
         }
@@ -3198,6 +3217,7 @@ impl PianoRollView {
         gutter_rect: egui::Rect,
         gutter_resp: &egui::Response,
         scroll_y: f32,
+        drum_names: &[String],
         out: &mut PianoRollOutput,
     ) {
         let gp = ui.painter_at(gutter_rect);
@@ -3264,8 +3284,16 @@ impl PianoRollView {
             };
             gp.rect_filled(key_rect, 1.0, fill);
             if self.pitch_view_mode == PitchViewMode::DrumKit {
+                let rack_pad = pitch
+                    .checked_sub(daw_plugins::RACK_BASE_KEY)
+                    .filter(|pad| usize::from(*pad) < drum_names.len());
+                let loaded = rack_pad
+                    .and_then(|pad| drum_names.get(usize::from(pad)))
+                    .filter(|name| !name.is_empty());
                 let name = drum_pad_name(pitch);
-                let label = if name.is_empty() {
+                let label = if let Some(name) = loaded {
+                    name.clone()
+                } else if name.is_empty() {
                     pitch_name(pitch)
                 } else {
                     name.to_owned()

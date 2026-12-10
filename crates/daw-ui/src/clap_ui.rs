@@ -1396,6 +1396,7 @@ pub(crate) enum BuiltinKind {
     Compressor,
     Limiter,
     Drums,
+    DrumRack,
     Sampler,
     Other,
 }
@@ -1406,6 +1407,7 @@ pub(crate) fn builtin_kind(plugin_id: &str) -> BuiltinKind {
         daw_plugins::COMPRESSOR_ID => BuiltinKind::Compressor,
         daw_plugins::LIMITER_ID => BuiltinKind::Limiter,
         daw_plugins::DRUMS_ID => BuiltinKind::Drums,
+        daw_plugins::DRUM_RACK_ID => BuiltinKind::DrumRack,
         daw_plugins::SAMPLER_ID => BuiltinKind::Sampler,
         _ => BuiltinKind::Other,
     }

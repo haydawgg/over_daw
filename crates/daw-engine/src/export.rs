@@ -2799,6 +2799,58 @@ mod tests {
     }
 
     #[test]
+    fn drum_rack_project_exports_audio() {
+        let mut project = Project::demo_4bar();
+        project.tracks[0].clips.clear();
+        let track = project.tracks[0].id;
+        let frames = 48_000;
+        let pcm = vec![0.4_f32; frames];
+        let state = daw_plugins::update_pad_in_state(
+            &[],
+            0,
+            &daw_plugins::DrumPadMeta {
+                name: "Kick".to_owned(),
+                sample_rate: 48_000,
+                frame_count: frames as u32,
+                one_shot: true,
+                ..Default::default()
+            },
+            Some((48_000, &pcm, &pcm)),
+        );
+        project.track_mut(track).unwrap().clap_instrument = Some(daw_core::ClapPluginConfig {
+            bundle_path: crate::clap_host::BUILTIN_BUNDLE_PATH.to_owned(),
+            plugin_id: daw_plugins::DRUM_RACK_ID.to_owned(),
+            plugin_name: "OverDAW Drum Rack".to_owned(),
+            state_blob: state.into(),
+            ..Default::default()
+        });
+        let clip = project.add_clip(track, "Beat", 0, 1_920).unwrap();
+        project
+            .add_note(track, clip, daw_plugins::RACK_BASE_KEY, 120, 0, 240)
+            .unwrap();
+        let path = temp_wav_path("drum_rack_export");
+        let summary = export_project_to_wav_with_options(
+            &project,
+            &path,
+            ExportConfig {
+                sample_rate: 48_000,
+                format: WavFormat::Float32,
+                range: ExportRange::LoopRegion,
+                tail_secs: 0.1,
+                dither: false,
+                ..ExportConfig::default()
+            },
+            ExportOptions {
+                overwrite: true,
+                ..ExportOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(summary.peak_amplitude > 0.01);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn mp3_and_ogg_export_or_report_ffmpeg_missing_cleanly() {
         let project = Project::demo_4bar();
         let dir = tempfile::tempdir().unwrap();
