@@ -96,6 +96,15 @@ enum PianoDrag {
         from: egui::Pos2,
         to: egui::Pos2,
     },
+    /// DrumKit Draw-mode paint drag: horizontal drag paints new hits
+    /// (`erase == false`) or erases existing ones along one pitch row.
+    DrumPaint {
+        track_id: u64,
+        pitch: u8,
+        erase: bool,
+        last_tick: u64,
+        changed: bool,
+    },
     /// DrumKit step mode: vertical drag adjusts a hit's velocity.
     /// `track_id`/`pitch` identify the auditioned note released on pointer-up.
     StepVelocity {
@@ -408,6 +417,8 @@ pub struct PianoRollView {
     pub pitch_view_mode: PitchViewMode,
     /// Row-major visible pitches (highest first), rebuilt each frame for the open clip.
     visible_pitches: Vec<u8>,
+    /// Per-pitch flash from selected-track telemetry (set by the app shell).
+    pub pitch_flash: [f32; 128],
     /// Contextual hint for the status bar while hovering the grid.
     pub hover_hint: Option<&'static str>,
 }
@@ -442,6 +453,7 @@ impl Default for PianoRollView {
             controller_lane: ControllerLane::Velocity,
             pitch_view_mode: PitchViewMode::Piano,
             visible_pitches: (MIN_PITCH..=MAX_PITCH).rev().collect(),
+            pitch_flash: [0.0; 128],
             hover_hint: None,
         }
     }
@@ -564,6 +576,12 @@ impl PianoRollView {
             | PianoDrag::StepVelocity {
                 track_id, pitch, ..
             } => Some((track_id, pitch)),
+            PianoDrag::DrumPaint {
+                track_id,
+                pitch,
+                erase,
+                ..
+            } => (!erase).then_some((track_id, pitch)),
             PianoDrag::None
             | PianoDrag::Resizing { .. }
             | PianoDrag::EditingVelocity
@@ -626,6 +644,18 @@ impl PianoRollView {
                     track_id, pitch, ..
                 } => {
                     out.audition_events.push((track_id, false, pitch, 0));
+                }
+                PianoDrag::DrumPaint {
+                    track_id,
+                    pitch,
+                    erase,
+                    changed,
+                    ..
+                } => {
+                    if !erase {
+                        out.audition_events.push((track_id, false, pitch, 0));
+                    }
+                    out.discrete_edited |= changed;
                 }
                 PianoDrag::Erasing { erased } => out.discrete_edited |= erased,
                 // The velocity/controller lanes apply their ramps on release.
@@ -957,13 +987,14 @@ impl PianoRollView {
             let (low, high) = pitches.fold((first, first), |(lo, hi), p| (lo.min(p), hi.max(p)));
             let padded_rows = f32::from(high - low) + 3.0;
             self.row_height = 15.0_f32.min(grid_viewport_h / padded_rows);
-            // Centre in *visible row* space: fold/drum views have far fewer
-            // rows than the full piano range, so MAX_PITCH-based math
-            // scrolled drum clips far past their canvas.
-            let mid_row = (pitch_row(low, &self.visible_pitches)
-                + pitch_row(high, &self.visible_pitches)
-                + 1) as f32
-                * 0.5;
+            // Centre in *visible row* space on the mean pitch of the clip's
+            // notes (C4 when empty): fold/drum views have far fewer rows
+            // than the full piano range, so MAX_PITCH-based math scrolled
+            // drum clips far past their canvas.
+            let target_pitch =
+                mean_pitch(&clip.notes).map_or(60, |mean| mean.round().clamp(0.0, 127.0) as u8);
+            let target_pitch = self.constrain_visible_pitch(target_pitch);
+            let mid_row = pitch_row(target_pitch, &self.visible_pitches) as f32 + 0.5;
             self.pending_center_scroll = Some(mid_row * self.row_height);
         }
         let canvas_height = (self.visible_pitches.len().max(1) as f32) * self.row_height;
@@ -1444,12 +1475,13 @@ impl PianoRollView {
                     );
                 } else {
                     let pitch = ui.label("Pitch");
+                    let scale = self.scale;
                     responses.push(
                         ui.add(
                             egui::DragValue::new(&mut value.pitch)
                                 .range(0..=127)
-                                .custom_formatter(|v, _| {
-                                    pitch_name(v.round().clamp(0.0, 127.0) as u8)
+                                .custom_formatter(move |v, _| {
+                                    pitch_name_for_scale(v.round().clamp(0.0, 127.0) as u8, scale)
                                 })
                                 .custom_parser(|text| parse_pitch_name(text).map(f64::from)),
                         )
@@ -2291,7 +2323,39 @@ impl PianoRollView {
             });
 
             if let Some((note, is_resize)) = hit {
-                if self.drum_step_mode
+                let drum_draw =
+                    self.tool == NoteTool::Draw && self.pitch_view_mode == PitchViewMode::DrumKit;
+                let mut drum_handled = false;
+                if drum_draw && shift && !is_resize {
+                    // Drum-mode Shift+click cycles velocity 61→104→125,
+                    // with an audio preview of the new velocity.
+                    let next = cycle_drum_velocity(note.velocity);
+                    if project.set_note_velocity(track_id, clip_id, note.id, next) {
+                        out.sequence_dirty = true;
+                        out.discrete_edited = true;
+                        out.audition_events.push((track_id, true, note.pitch, next));
+                        self.pending_click_audition =
+                            Some((track_id, note.pitch, ui_time + CLICK_AUDITION_SECS));
+                        ui.ctx().request_repaint_after(Duration::from_millis(16));
+                        self.selected_notes = vec![note.id];
+                    }
+                    drum_handled = true;
+                } else if drum_draw && !self.drum_step_mode && !is_resize {
+                    // Drum Draw paint drag starting on a hit erases along
+                    // the row as one undo gesture (discrete on release).
+                    if project.delete_notes(track_id, clip_id, &[note.id]) > 0 {
+                        out.sequence_dirty = true;
+                    }
+                    self.selected_notes.clear();
+                    self.drag = PianoDrag::DrumPaint {
+                        track_id,
+                        pitch: note.pitch,
+                        erase: true,
+                        last_tick: note.start_tick,
+                        changed: true,
+                    };
+                    drum_handled = true;
+                } else if self.drum_step_mode
                     && self.pitch_view_mode == PitchViewMode::DrumKit
                     && !is_resize
                 {
@@ -2314,9 +2378,11 @@ impl PianoRollView {
                     self.selected_notes.push(note.id);
                 }
 
-                // Step-velocity owns this press: never fall through to the
-                // resize/move setup below (it would overwrite the drag).
-                let step_velocity_active = matches!(self.drag, PianoDrag::StepVelocity { .. });
+                // Step-velocity / drum paint-cycle own this press: never fall
+                // through to the resize/move setup below (it would overwrite
+                // the drag).
+                let step_velocity_active =
+                    drum_handled || matches!(self.drag, PianoDrag::StepVelocity { .. });
                 if !step_velocity_active && is_resize && self.selected_notes.contains(&note.id) {
                     let initial = project
                         .clip(track_id, clip_id)
@@ -2412,6 +2478,41 @@ impl PianoRollView {
                             note_id: new_id,
                             origin_y: pos.y,
                             start_vel: 100,
+                        };
+                    }
+                }
+            } else if self.tool == NoteTool::Draw
+                && self.pitch_view_mode == PitchViewMode::DrumKit
+                && !self.drum_step_mode
+            {
+                // Drum Draw paint: a press on an empty cell paints a hit;
+                // dragging horizontally paints more along the same row.
+                self.selected_notes.clear();
+                let raw_tick = x_to_tick(grid_rect.left(), pos.x, px_per_tick);
+                if raw_tick < clip_len {
+                    let start_tick = snap_tick_floor(raw_tick, snap_step);
+                    let pitch = y_to_pitch(
+                        grid_rect.top(),
+                        pos.y,
+                        self.row_height,
+                        &self.visible_pitches,
+                    );
+                    let dur = self
+                        .last_duration_ticks
+                        .max(min_note_len)
+                        .min(clip_len - start_tick);
+                    if let Some(new_id) =
+                        project.add_note(track_id, clip_id, pitch, 100, start_tick, dur)
+                    {
+                        self.selected_notes.push(new_id);
+                        out.sequence_dirty = true;
+                        out.audition_events.push((track_id, true, pitch, 100));
+                        self.drag = PianoDrag::DrumPaint {
+                            track_id,
+                            pitch,
+                            erase: false,
+                            last_tick: start_tick,
+                            changed: true,
                         };
                     }
                 }
@@ -2522,7 +2623,22 @@ impl PianoRollView {
                 }
             }
             if let Some(note) = hit {
-                if self.drum_step_mode && self.pitch_view_mode == PitchViewMode::DrumKit {
+                if shift
+                    && self.tool == NoteTool::Draw
+                    && self.pitch_view_mode == PitchViewMode::DrumKit
+                {
+                    // Drum-mode Shift+click cycles velocity with preview.
+                    let next = cycle_drum_velocity(note.velocity);
+                    if project.set_note_velocity(track_id, clip_id, note.id, next) {
+                        out.sequence_dirty = true;
+                        out.discrete_edited = true;
+                        out.audition_events.push((track_id, true, note.pitch, next));
+                        self.pending_click_audition =
+                            Some((track_id, note.pitch, ui_time + CLICK_AUDITION_SECS));
+                        ui.ctx().request_repaint_after(Duration::from_millis(16));
+                        self.selected_notes = vec![note.id];
+                    }
+                } else if self.drum_step_mode && self.pitch_view_mode == PitchViewMode::DrumKit {
                     // Step mode: a plain click on a hit removes it.
                     if project.delete_notes(track_id, clip_id, &[note.id]) > 0 {
                         out.sequence_dirty = true;
@@ -2645,6 +2761,68 @@ impl PianoRollView {
                     if project.resize_note(track_id, clip_id, *note_id, new_dur) {
                         self.last_duration_ticks = new_dur;
                         out.sequence_dirty = true;
+                    }
+                }
+                PianoDrag::DrumPaint {
+                    pitch,
+                    erase,
+                    last_tick,
+                    changed,
+                    ..
+                } => {
+                    // Horizontal paint along the press row: every snapped
+                    // cell between the last painted tick and the pointer
+                    // gets a hit (or loses its hit when erasing).
+                    let target =
+                        snap_tick_floor(pointer_tick, snap_step).min(clip_len.saturating_sub(1));
+                    let step = snap_step.max(1);
+                    let dur = self.last_duration_ticks.max(min_note_len);
+                    let mut tick = *last_tick;
+                    loop {
+                        if *erase {
+                            let existing = project.clip(track_id, clip_id).and_then(|clip| {
+                                clip.notes
+                                    .iter()
+                                    .find(|note| note.pitch == *pitch && note.start_tick == tick)
+                                    .map(|note| note.id)
+                            });
+                            if let Some(id) = existing
+                                && project.delete_notes(track_id, clip_id, &[id]) > 0
+                            {
+                                out.sequence_dirty = true;
+                                *changed = true;
+                                self.selected_notes.retain(|&selected| selected != id);
+                            }
+                        } else {
+                            let occupied = project.clip(track_id, clip_id).is_some_and(|clip| {
+                                clip.notes
+                                    .iter()
+                                    .any(|note| note.pitch == *pitch && note.start_tick == tick)
+                            });
+                            if !occupied && tick < clip_len {
+                                let dur = dur.min(clip_len - tick);
+                                if let Some(new_id) =
+                                    project.add_note(track_id, clip_id, *pitch, 100, tick, dur)
+                                {
+                                    out.sequence_dirty = true;
+                                    *changed = true;
+                                    out.audition_events.push((track_id, true, *pitch, 100));
+                                    self.selected_notes.push(new_id);
+                                }
+                            }
+                        }
+                        if tick == target {
+                            break;
+                        }
+                        tick = if tick < target {
+                            (tick + step).min(target)
+                        } else {
+                            tick.saturating_sub(step).max(target)
+                        };
+                    }
+                    *last_tick = target;
+                    if *changed {
+                        out.gesture_active = true;
                     }
                 }
                 PianoDrag::StepVelocity {
@@ -3277,7 +3455,7 @@ impl PianoRollView {
             );
             let is_black = matches!(pitch % 12, 1 | 3 | 6 | 8 | 10);
             let is_active = active_key == Some(pitch);
-            let fill = if is_active {
+            let mut fill = if is_active {
                 theme::role::ACCENT
             } else if self.pitch_view_mode == PitchViewMode::DrumKit {
                 egui::Color32::from_rgb(32, 38, 48)
@@ -3286,6 +3464,17 @@ impl PianoRollView {
             } else {
                 egui::Color32::from_rgb(203, 210, 222)
             };
+            if !is_active {
+                let flash = self
+                    .pitch_flash
+                    .get(usize::from(pitch))
+                    .copied()
+                    .unwrap_or(0.0)
+                    .clamp(0.0, 1.0);
+                if flash > 0.0 {
+                    fill = theme::mix(fill, theme::role::ACCENT, flash * 0.75);
+                }
+            }
             gp.rect_filled(key_rect, 1.0, fill);
             if self.pitch_view_mode == PitchViewMode::DrumKit {
                 let rack_pad = pitch
@@ -3335,6 +3524,16 @@ impl PianoRollView {
                         theme::role::ACCENT
                     } else {
                         theme::role::ACCENT.gamma_multiply(0.45)
+                    },
+                );
+                // Scale-key dot on the bar (larger/brighter on the root).
+                gp.circle_filled(
+                    egui::pos2(key_rect.left() + width * 0.5, key_rect.center().y),
+                    if is_root { 2.2 } else { 1.4 },
+                    if is_root {
+                        egui::Color32::WHITE
+                    } else {
+                        theme::palette::BG0
                     },
                 );
             }
@@ -3985,6 +4184,58 @@ fn paint_piano_ruler(
             egui::Stroke::new(1.0, egui::Color32::from_rgb(106, 121, 145)),
         );
     }
+}
+
+/// Next velocity in the drum-mode Shift+click cycle `61 → 104 → 125 → 61`
+/// (a velocity below a step advances to that step).
+fn cycle_drum_velocity(velocity: u8) -> u8 {
+    if velocity < 61 {
+        61
+    } else if velocity < 104 {
+        104
+    } else if velocity < 125 {
+        125
+    } else {
+        61
+    }
+}
+
+/// Mean pitch of a clip's notes (`None` when empty) — the auto-center target.
+fn mean_pitch(notes: &[daw_core::MidiNote]) -> Option<f32> {
+    if notes.is_empty() {
+        return None;
+    }
+    let total: u32 = notes.iter().map(|note| u32::from(note.pitch)).sum();
+    Some(total as f32 / notes.len() as f32)
+}
+
+/// Whether a scale reads conventionally with flats (minor-family scales).
+fn scale_uses_flats(kind: ScaleKind) -> bool {
+    matches!(
+        kind,
+        ScaleKind::NaturalMinor | ScaleKind::HarmonicMinor | ScaleKind::MinorPentatonic
+    )
+}
+
+/// Pitch name honouring the highlighted scale's conventional spelling:
+/// flat names (`B♭`, `E♭`, `A♭`, `D♭`, `G♭`) for flat/minor scales, sharps
+/// otherwise. Both spellings parse back via [`parse_pitch_name`].
+fn pitch_name_for_scale(pitch: u8, scale: Option<(u8, ScaleKind)>) -> String {
+    const SHARP_NAMES: [&str; 12] = [
+        "C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B",
+    ];
+    const FLAT_NAMES: [&str; 12] = [
+        "C", "D♭", "D", "E♭", "E", "F", "G♭", "G", "A♭", "A", "B♭", "B",
+    ];
+    let names = match scale {
+        Some((_, kind)) if scale_uses_flats(kind) => FLAT_NAMES,
+        _ => SHARP_NAMES,
+    };
+    format!(
+        "{}{}",
+        names[usize::from(pitch % 12)],
+        i16::from(pitch / 12) - 1
+    )
 }
 
 fn pitch_name(pitch: u8) -> String {
@@ -4886,6 +5137,51 @@ mod tests {
             .map(|n| n.start_tick)
             .collect();
         assert_eq!(starts, vec![320, 800]);
+    }
+
+    #[test]
+    fn mean_pitch_centers_on_note_average() {
+        let notes: Vec<daw_core::MidiNote> = [60_u8, 64, 67]
+            .iter()
+            .enumerate()
+            .map(|(index, &pitch)| daw_core::MidiNote {
+                id: index as u64 + 1,
+                pitch,
+                velocity: 100,
+                start_tick: 0,
+                duration_ticks: 120,
+            })
+            .collect();
+        assert_eq!(mean_pitch(&notes), Some(191.0 / 3.0));
+        assert_eq!(mean_pitch(&[]), None);
+    }
+
+    #[test]
+    fn flat_names_for_minor_scales_sharps_otherwise() {
+        let minor = Some((9_u8, ScaleKind::NaturalMinor));
+        // Bb3 = 58, Eb4 = 63, Ab3 = 56, Db4 = 61, Gb3 = 54.
+        assert_eq!(pitch_name_for_scale(58, minor), "B♭3");
+        assert_eq!(pitch_name_for_scale(63, minor), "E♭4");
+        assert_eq!(pitch_name_for_scale(56, minor), "A♭3");
+        assert_eq!(pitch_name_for_scale(61, minor), "D♭4");
+        assert_eq!(pitch_name_for_scale(54, minor), "G♭3");
+        assert_eq!(pitch_name_for_scale(60, minor), "C4");
+        let major = Some((0_u8, ScaleKind::Major));
+        assert_eq!(pitch_name_for_scale(58, major), "A♯3");
+        assert_eq!(pitch_name_for_scale(58, None), "A♯3");
+        // Both spellings parse back to the same pitch.
+        assert_eq!(parse_pitch_name("Bb3"), Some(58));
+        assert_eq!(parse_pitch_name("A#3"), Some(58));
+    }
+
+    #[test]
+    fn drum_velocity_cycle_steps_61_104_125() {
+        assert_eq!(cycle_drum_velocity(61), 104);
+        assert_eq!(cycle_drum_velocity(104), 125);
+        assert_eq!(cycle_drum_velocity(125), 61);
+        assert_eq!(cycle_drum_velocity(50), 61);
+        assert_eq!(cycle_drum_velocity(100), 104);
+        assert_eq!(cycle_drum_velocity(127), 61);
     }
 
     #[test]
