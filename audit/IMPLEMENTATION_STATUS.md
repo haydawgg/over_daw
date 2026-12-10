@@ -3,8 +3,8 @@
 Branch: `arch-remediation`. Baseline: `main` @ `e1d3a36`.
 Full gate after every batch: `cargo fmt --all -- --check`,
 `cargo clippy --workspace --all-targets -- -D warnings`,
-`cargo test --workspace` (561 tests: 144 core, 206 engine + 2 golden,
-37 plugins, 172 UI). Goldens are unchanged except where a commit says
+`cargo test --workspace` (566 tests: 145 core, 209 engine + 2 golden,
+37 plugins, 173 UI). Goldens are unchanged except where a commit says
 otherwise.
 
 ## Landed
@@ -36,6 +36,7 @@ otherwise.
 | 6.1 Curated host API | `0f6948a` | `daw_plugins::host_api`: named ids, EQ response, sampler peaks, drum codec. |
 | Review pass 1 fixes | `31f5bdb` | Loop-copy window, pad frame bounds, control-grid reset, MIDI-channel release, same-frame undo, take-switch hidden head, insert-ref resync, stale MIDI-out drain, marker bounds, dirty-on-error. |
 | Review pass 2 fixes | `fd56617`, `0550a62` | Pre-compensation sidechain taps, diamond-safe cycle checks, send-cycle rejection, nested stem audible closure and bus-tap alignment, muted feeders (nested returns and automated sends), master-mono stem snap, relative `SampleRef` save/load/relink/export with a CLAP resync on relink, safe `ODPR` parsing, lenient pad expansion, stale-decode guards, take offset reset. |
+| Review pass 3 fixes | `pending` | Multi-frame automation undo sessions, master-insert sidechain taps and routing, muted-stem dependency/mount pruning, capped per-frame delay-line growth, 128-note CLAP held table, GUI-close dirty snapshot, Drum Rack relink frame refresh, `Sync::PLUGINS` on both chain-edit surfaces, Device Chain frame rebase, send-automation cycle filtering, bounded stem tap dedupe, clone-safe chase scratch, shared export decode cache, release-room for sustain/all-notes-off, stereo sampler peaks, incremental sanitize edges. |
 
 ## Remaining
 
@@ -62,4 +63,8 @@ otherwise.
   to the project, which is the budget that matters for the stated symptom.
 - Nested bus latency is currently stage-based; equal-depth paths align and
   all zero-latency built-ins (goldens included) are unchanged. Deeper
-  latent nesting needs the 5.1 plan.
+  latent nesting needs the 5.1 plan. In particular, because 5.4 allows
+  `Return -> Group`, a depth-1 `Track -> send -> Return -> Group(latent)`
+  path pays `group_latency` on both the send and the group and is
+  double-delayed while `output_latency_frames()` reports one stage; 5.1's
+  per-node/edge PDC is required to fix it.

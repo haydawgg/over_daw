@@ -1052,9 +1052,7 @@ impl MixerView {
                                                         );
                                                     }
                                                 }
-                                                if !track.is_return()
-                                                    && (!returns.is_empty() || !groups.is_empty())
-                                                {
+                                                if !returns.is_empty() || !groups.is_empty() {
                                                     ui.separator();
                                                     let mut routing_changed = false;
                                                     let track_outputs = output_choices
@@ -1118,84 +1116,86 @@ impl MixerView {
                                                             out.discrete_edited = true;
                                                         }
                                                     }
-                                                    for (return_id, return_name) in &returns {
-                                                        let send_allowed = send_choices
-                                                            .iter()
-                                                            .find(|(id, _)| *id == track.id)
-                                                            .is_none_or(|(_, allowed)| {
-                                                                allowed.contains(return_id)
-                                                            });
-                                                        if !send_allowed {
-                                                            continue;
-                                                        }
-                                                        let mut level = track.send_level(*return_id);
-                                                        let resp = percent_slider_2row(
-                                                            ui,
-                                                            return_name,
-                                                            &mut level,
-                                                            1.0,
-                                                            Some(0.0),
-                                                        )
-                                                        .on_hover_text(format!(
-                                                            "Send to “{return_name}” (post-fader). Double-click to reset."
-                                                        ));
-                                                        if resp.double_clicked() {
-                                                            level = 0.0;
-                                                        }
-                                                        if resp.changed() || resp.double_clicked() {
-                                                            track.set_send(*return_id, level);
-                                                            routing_changed = true;
-                                                        }
-                                                        if resp.double_clicked() {
-                                                            out.discrete_edited = true;
-                                                        }
-                                                        if resp.dragged()
-                                                            || (resp.is_pointer_button_down_on()
-                                                                && ui.input(|i| {
-                                                                    i.pointer.primary_down()
-                                                                }))
-                                                        {
-                                                            out.auto_write = Some((
-                                                                track.id,
-                                                                crate::auto_write::AutoLaneKind::Send {
-                                                                    return_id: *return_id,
-                                                                },
-                                                                level,
+                                                    if !track.is_return() {
+                                                        for (return_id, return_name) in &returns {
+                                                            let send_allowed = send_choices
+                                                                .iter()
+                                                                .find(|(id, _)| *id == track.id)
+                                                                .is_none_or(|(_, allowed)| {
+                                                                    allowed.contains(return_id)
+                                                                });
+                                                            if !send_allowed {
+                                                                continue;
+                                                            }
+                                                            let mut level = track.send_level(*return_id);
+                                                            let resp = percent_slider_2row(
+                                                                ui,
+                                                                return_name,
+                                                                &mut level,
+                                                                1.0,
+                                                                Some(0.0),
+                                                            )
+                                                            .on_hover_text(format!(
+                                                                "Send to “{return_name}” (post-fader). Double-click to reset."
                                                             ));
-                                                        }
-                                                        track_continuous_undo(
-                                                            &resp,
-                                                            &mut out.gesture_active,
-                                                            &mut out.discrete_edited,
-                                                        );
-                                                        if let Some(send) = track
-                                                            .sends
-                                                            .iter_mut()
-                                                            .find(|s| s.return_id == *return_id)
-                                                        {
-                                                            let pre = send.pre_fader;
-                                                            if ui
-                                                                .add(
-                                                                    Button::new(if pre {
-                                                                        "Pre"
-                                                                    } else {
-                                                                        "Post"
-                                                                    })
-                                                                    .small()
-                                                                    .toggled(
-                                                                        pre,
-                                                                        role::ACCENT,
-                                                                        OnStyle::Tint,
-                                                                    )
-                                                                    .tooltip(
-                                                                        "Tap this send before (Pre) or after (Post) the track fader",
-                                                                    ),
-                                                                )
-                                                                .clicked()
-                                                            {
-                                                                send.pre_fader = !pre;
+                                                            if resp.double_clicked() {
+                                                                level = 0.0;
+                                                            }
+                                                            if resp.changed() || resp.double_clicked() {
+                                                                track.set_send(*return_id, level);
                                                                 routing_changed = true;
+                                                            }
+                                                            if resp.double_clicked() {
                                                                 out.discrete_edited = true;
+                                                            }
+                                                            if resp.dragged()
+                                                                || (resp.is_pointer_button_down_on()
+                                                                    && ui.input(|i| {
+                                                                        i.pointer.primary_down()
+                                                                    }))
+                                                            {
+                                                                out.auto_write = Some((
+                                                                    track.id,
+                                                                    crate::auto_write::AutoLaneKind::Send {
+                                                                        return_id: *return_id,
+                                                                    },
+                                                                    level,
+                                                                ));
+                                                            }
+                                                            track_continuous_undo(
+                                                                &resp,
+                                                                &mut out.gesture_active,
+                                                                &mut out.discrete_edited,
+                                                            );
+                                                            if let Some(send) = track
+                                                                .sends
+                                                                .iter_mut()
+                                                                .find(|s| s.return_id == *return_id)
+                                                            {
+                                                                let pre = send.pre_fader;
+                                                                if ui
+                                                                    .add(
+                                                                        Button::new(if pre {
+                                                                            "Pre"
+                                                                        } else {
+                                                                            "Post"
+                                                                        })
+                                                                        .small()
+                                                                        .toggled(
+                                                                            pre,
+                                                                            role::ACCENT,
+                                                                            OnStyle::Tint,
+                                                                        )
+                                                                        .tooltip(
+                                                                            "Tap this send before (Pre) or after (Post) the track fader",
+                                                                        ),
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    send.pre_fader = !pre;
+                                                                    routing_changed = true;
+                                                                    out.discrete_edited = true;
+                                                                }
                                                             }
                                                         }
                                                     }

@@ -174,6 +174,10 @@ impl DawApp {
                 }
             }
             if switched_off {
+                // The lane switch mutated the project after the gesture's
+                // snapshot and rebased frame transaction; re-anchor it so
+                // frame end does not record a second undo step.
+                self.rebase_frame_undo();
                 self.sync_sequence_to_engine();
             }
         }

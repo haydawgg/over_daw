@@ -266,6 +266,11 @@ fn lane_mut(
             AutoParam::Pan | AutoParam::Send { .. } => None,
         },
         LaneTarget::Track(track_id) => {
+            if let AutoParam::Send { return_id } = param
+                && !project.send_targets(track_id).contains(&return_id)
+            {
+                return None;
+            }
             let track = project.track_mut(track_id)?;
             Some(match param {
                 AutoParam::Volume => &mut track.volume_automation,
@@ -328,12 +333,12 @@ impl AutoParam {
     fn all(project: &daw_core::Project, track: &daw_core::Track) -> Vec<AutoParam> {
         let mut lanes = vec![Self::Volume, Self::Pan];
         if !track.is_return() {
+            // Only returns a send could reach without closing a routing cycle.
             lanes.extend(
                 project
-                    .tracks
-                    .iter()
-                    .filter(|t| t.is_return())
-                    .map(|t| Self::Send { return_id: t.id }),
+                    .send_targets(track.id)
+                    .into_iter()
+                    .map(|return_id| Self::Send { return_id }),
             );
         }
         lanes.extend(track.param_automation.iter().map(|p| Self::Plugin {
@@ -347,9 +352,12 @@ impl AutoParam {
     fn exists(self, project: &daw_core::Project, track: &daw_core::Track) -> bool {
         match self {
             Self::Plugin { .. } => self.param_lane(track).is_some(),
-            Self::Send { return_id } => project
-                .track(return_id)
-                .is_some_and(daw_core::Track::is_return),
+            Self::Send { return_id } => {
+                project
+                    .track(return_id)
+                    .is_some_and(daw_core::Track::is_return)
+                    && project.send_targets(track.id).contains(&return_id)
+            }
             _ => true,
         }
     }
@@ -7823,6 +7831,25 @@ mod tests {
         assert_eq!(
             project.compile_sequence().automation[0].sends[0].return_id,
             ret
+        );
+
+        // A return that outputs into a group must not offer that group a send
+        // automation lane: it would close Return -> Group -> Return.
+        let group = project.add_group_track("Bus").unwrap();
+        assert!(project.set_output_bus(ret, Some(group)));
+        let group_track = project.track(group).unwrap();
+        assert!(
+            !AutoParam::all(&project, group_track).contains(&AutoParam::Send { return_id: ret }),
+            "cycle-forming send automation must not be offered"
+        );
+        assert!(
+            lane_mut(
+                &mut project,
+                LaneTarget::Track(group),
+                AutoParam::Send { return_id: ret }
+            )
+            .is_none(),
+            "cycle-forming send automation must not be creatable"
         );
     }
 

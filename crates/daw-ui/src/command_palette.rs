@@ -339,10 +339,7 @@ impl DawApp {
                         .project
                         .track(track_id)
                         .map_or_else(String::new, |track| track.name.clone());
-                    self.commit_edit(
-                        &before,
-                        crate::edit::Sync::CLAP | crate::edit::Sync::SEQUENCE,
-                    );
+                    self.commit_edit(&before, crate::edit::Sync::PLUGINS);
                     self.set_status(
                         format!("Added {} to {track_label}", plugin.name),
                         false,

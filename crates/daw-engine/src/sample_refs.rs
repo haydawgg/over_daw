@@ -44,6 +44,10 @@ pub struct SampleRef {
     pub frames: u32,
 }
 
+/// Relink map: replacement path plus an optional replacement drum-pad frame
+/// count (sampler windows keep their own length).
+type RelinkMap<'a> = dyn FnMut(&str) -> Option<(String, Option<u32>)> + 'a;
+
 impl SampleRef {
     /// The whole file.
     #[must_use]
@@ -248,12 +252,26 @@ pub fn remap_sample_ref_paths(
     blob: &[u8],
     mut map: impl FnMut(&str) -> Option<String>,
 ) -> Option<Vec<u8>> {
+    remap_sample_ref_paths_with_frames(plugin_id, blob, &mut |path| {
+        map(path).map(|path| (path, None))
+    })
+}
+
+/// Rewrites sample paths and optionally refreshes each drum pad's stored
+/// frame count (a relink to a longer/shorter file must not keep the old
+/// truncation). Sampler references keep their own window length.
+fn remap_sample_ref_paths_with_frames(
+    plugin_id: &str,
+    blob: &[u8],
+    map: &mut RelinkMap<'_>,
+) -> Option<Vec<u8>> {
     let (params, Some(extra)) = split_state(blob)? else {
         return None;
     };
     if is_sampler(plugin_id) {
         let (mut sample, tail) = parse_sampler_ref(extra)?;
-        sample.path = map(&sample.path)?;
+        let (path, _) = map(&sample.path)?;
+        sample.path = path;
         let mut new_extra = Vec::new();
         new_extra.extend_from_slice(SAMPLER_REF_MAGIC);
         new_extra.push(REF_VERSION);
@@ -265,8 +283,11 @@ pub fn remap_sample_ref_paths(
         let (rack, mut refs) = parse_pad_refs(extra)?;
         let mut changed = false;
         for (_, sample) in &mut refs {
-            if let Some(path) = map(&sample.path) {
+            if let Some((path, frames)) = map(&sample.path) {
                 sample.path = path;
+                if let Some(frames) = frames {
+                    sample.frames = frames;
+                }
                 changed = true;
             }
         }
@@ -575,10 +596,27 @@ pub fn remap_project_sample_paths(
     project: &mut daw_core::Project,
     mut map: impl FnMut(&str) -> Option<String>,
 ) -> usize {
+    remap_project_sample_paths_inner(project, &mut |path| map(path).map(|path| (path, None)))
+}
+
+/// Like [`remap_project_sample_paths`], but the map also returns the new
+/// drum-pad frame count for a relinked file. Sampler references keep their
+/// stored window (a whole-file reference remains `frames: 0`).
+pub fn remap_project_sample_paths_with_frames(
+    project: &mut daw_core::Project,
+    mut map: impl FnMut(&str) -> Option<(String, Option<u32>)>,
+) -> usize {
+    remap_project_sample_paths_inner(project, &mut map)
+}
+
+fn remap_project_sample_paths_inner(
+    project: &mut daw_core::Project,
+    map: &mut RelinkMap<'_>,
+) -> usize {
     let mut changed = 0;
-    let apply = |cfg: &mut daw_core::ClapPluginConfig,
-                 map: &mut dyn FnMut(&str) -> Option<String>| {
-        if let Some(blob) = remap_sample_ref_paths(&cfg.plugin_id, &cfg.state_blob, map) {
+    let apply = |cfg: &mut daw_core::ClapPluginConfig, map: &mut RelinkMap<'_>| {
+        if let Some(blob) = remap_sample_ref_paths_with_frames(&cfg.plugin_id, &cfg.state_blob, map)
+        {
             cfg.state_blob = blob.into();
             true
         } else {
@@ -600,11 +638,11 @@ pub fn remap_project_sample_paths(
             .iter_mut()
             .chain(track.clap_effects.iter_mut())
         {
-            changed += usize::from(apply(cfg, &mut map));
+            changed += usize::from(apply(cfg, map));
         }
     }
     for cfg in &mut project.master_effects {
-        changed += usize::from(apply(cfg, &mut map));
+        changed += usize::from(apply(cfg, map));
     }
     changed
 }
@@ -618,7 +656,9 @@ pub fn pad_sample_frames(state: &[u8]) -> [usize; daw_plugins::PAD_COUNT] {
     let mut frames: [usize; daw_plugins::PAD_COUNT] =
         std::array::from_fn(|pad| metas[pad].frame_count as usize);
     for (pad, sample) in refs {
-        frames[pad] = sample.frames as usize;
+        if sample.frames > 0 {
+            frames[pad] = sample.frames as usize;
+        }
     }
     frames
 }
@@ -648,7 +688,11 @@ pub fn pad_metas(state: &[u8]) -> [daw_plugins::DrumPadMeta; daw_plugins::PAD_CO
     let (rack, refs) = split_pad_refs(state);
     let mut metas = daw_plugins::parse_pad_metas(&rack);
     for (pad, sample) in refs {
-        metas[pad].frame_count = sample.frames;
+        // `frames: 0` means "to the end of the file"; the rack metadata is
+        // the only available length hint, so do not overwrite it with zero.
+        if sample.frames > 0 {
+            metas[pad].frame_count = sample.frames;
+        }
     }
     metas
 }

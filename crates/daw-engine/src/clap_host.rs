@@ -1195,6 +1195,10 @@ impl LoadedClapPlugin {
             return;
         }
         self.gui_open = false;
+        // Editors may change opaque state without `mark_dirty`; closing the
+        // window is the last chance to snapshot it. Keep the sticky dirty
+        // flag set so `save_state_if_dirty` reads the plug-in again.
+        self.dirty = true;
         self.instance
             .access_shared_handler(|h| h.clear_gui_requests());
         if let Some(gui) = self
@@ -1227,9 +1231,12 @@ impl LoadedClapPlugin {
         };
         let handle = self.instance.plugin_handle();
         if closed {
-            // The user closed the floating window: release the editor's resources.
+            // The user closed the floating window: release the editor's
+            // resources, but keep a dirty flag so silent GUI state edits are
+            // captured before recovery/save loses them.
             gui.destroy(&handle);
             self.gui_open = false;
+            self.dirty = true;
         } else if hide {
             let _ = gui.hide(&handle);
         } else if show {
@@ -1447,13 +1454,18 @@ pub struct ClapAudioNode {
     /// for each. Sequencer/Note-FX note IDs are 64-bit; CLAP note IDs are
     /// 31-bit, so the node allocates its own per-voice IDs instead of
     /// truncating (which made loop repeats and chord voices collide).
-    held_seq_notes: [Option<HeldNote>; 64],
+    held_seq_notes: [Option<HeldNote>; MAX_HELD_SEQ_NOTES],
     next_clap_note_id: u32,
     /// MIDI channel (0..=15) the node's notes, controllers and bends are
     /// sent on: the track's MIDI channel setting, so multi-timbral
     /// instruments can be addressed per channel. Built-ins are omni.
     midi_channel: u8,
 }
+
+/// Notes a CLAP-dialect instrument can hold with a stable note id. Sustain
+/// pedals plus dense chords can exceed the old 64-slot ceiling; at 128 the
+/// host refuses a note-on it could not match with a later note-off.
+const MAX_HELD_SEQ_NOTES: usize = 128;
 
 /// One sequenced voice held by a [`ClapAudioNode`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1559,7 +1571,7 @@ impl ClapAudioNode {
             out_bufs,
             input_events: EventBuffer::with_capacity(CLAP_EVENT_CAPACITY),
             steady_time: 0,
-            held_seq_notes: [None; 64],
+            held_seq_notes: [None; MAX_HELD_SEQ_NOTES],
             next_clap_note_id: 0,
             midi_channel: 0,
         })
@@ -2730,11 +2742,20 @@ impl ClapPluginRack {
             .and_then(|s| s.instrument.as_mut())
             && inst.supports_midi_notes
             && !inst.is_bypassed()
-            && (inst.has_room()
-                || (bytes[0] & 0xF0 == 0x80 || (bytes[0] & 0xF0 == 0x90 && bytes[2] == 0))
-                    && inst.has_release_room())
+            && (inst.has_room() || Self::is_release_message(bytes) && inst.has_release_room())
         {
             inst.input_events.push(&MidiEvent::new(0, 0, bytes));
+        }
+    }
+
+    /// Note-off, note-on velocity 0, sustain-up and all-notes-off may use the
+    /// event buffer's release reserve.
+    fn is_release_message(bytes: [u8; 3]) -> bool {
+        match bytes[0] & 0xF0 {
+            0x80 => true,
+            0x90 => bytes[2] == 0,
+            0xB0 => bytes[2] == 0 && matches!(bytes[1], 64 | 123),
+            _ => false,
         }
     }
 
@@ -2881,10 +2902,11 @@ impl ClapPluginRack {
     #[must_use]
     pub fn is_sidechain_source(&self, track_id: u64) -> bool {
         track_id != 0
-            && self
-                .slots
-                .iter()
-                .any(|slot| slot.track_id != 0 && slot.sidechain_sources.contains(&track_id))
+            && (self.master_slot.sidechain_sources.contains(&track_id)
+                || self
+                    .slots
+                    .iter()
+                    .any(|slot| slot.track_id != 0 && slot.sidechain_sources.contains(&track_id)))
     }
 
     /// Sidechain source track configured for one effect slot (0 = none).
@@ -3433,6 +3455,30 @@ pub(crate) mod tests {
         assert_eq!(event.loop_end_seconds, SecondsTime::from_float(5.0));
         assert_eq!(event.bar_start, BeatTime::from_float(3.0));
         assert_eq!(event.bar_number, 1);
+    }
+
+    #[test]
+    fn closing_a_plugin_editor_forces_a_state_snapshot() {
+        let (synth_entry, _) = load_test_entries();
+        let (mut synth, _node) = LoadedClapPlugin::load_from_entry(
+            &synth_entry,
+            "/virtual/synth.clap",
+            "org.overdaw.test.synth",
+            "",
+            ClapPluginRole::Instrument,
+            48_000,
+            256,
+            None,
+        )
+        .unwrap();
+        synth.open_editor("Snapshot Me").unwrap();
+        synth.close_editor();
+        assert!(
+            synth
+                .save_state_if_dirty()
+                .is_some_and(|saved| saved.is_ok()),
+            "closing the native editor must snapshot silently edited state"
+        );
     }
 
     #[test]
@@ -4175,5 +4221,49 @@ pub(crate) mod tests {
             "a choke / all-notes-off is queued on the old channel"
         );
         drums.deactivate_node(node);
+    }
+
+    #[test]
+    fn master_effect_sidechain_marks_its_source_as_tapped() {
+        let mut rack = ClapPluginRack::new(256);
+        rack.set_sidechain_source(daw_core::MASTER_BUS_ID, 0, 42);
+        assert!(
+            rack.is_sidechain_source(42),
+            "the dedicated master slot must participate in sidechain source detection"
+        );
+        assert!(!rack.is_sidechain_source(41));
+    }
+
+    #[test]
+    fn held_note_table_overflow_refuses_the_note_on_instead_of_leaking() {
+        let (synth_entry, _) = load_test_entries();
+        let (_loaded, mut node) = LoadedClapPlugin::load_from_entry(
+            &synth_entry,
+            "/virtual/synth.clap",
+            "org.overdaw.test.synth",
+            "",
+            ClapPluginRole::Instrument,
+            48_000,
+            256,
+            None,
+        )
+        .unwrap();
+        node.input_events.clear();
+        for id in 0..MAX_HELD_SEQ_NOTES as u64 {
+            node.queue_note_on(0, 60, 100, Some(id));
+        }
+        assert!(node.held_seq_notes.iter().all(Option::is_some));
+        let queued = node.input_events.len();
+        node.queue_note_on(0, 60, 100, Some(MAX_HELD_SEQ_NOTES as u64));
+        assert_eq!(
+            node.input_events.len(),
+            queued,
+            "an unmatched note-on must not be emitted when the table is full"
+        );
+        node.queue_note_off(0, 60, Some(MAX_HELD_SEQ_NOTES as u64));
+        assert!(
+            node.held_seq_notes.iter().all(Option::is_some),
+            "the refused note-off must not steal a held voice"
+        );
     }
 }
