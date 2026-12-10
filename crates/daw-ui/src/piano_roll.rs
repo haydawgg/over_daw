@@ -991,10 +991,7 @@ impl PianoRollView {
             // notes (C4 when empty): fold/drum views have far fewer rows
             // than the full piano range, so MAX_PITCH-based math scrolled
             // drum clips far past their canvas.
-            let target_pitch =
-                mean_pitch(&clip.notes).map_or(60, |mean| mean.round().clamp(0.0, 127.0) as u8);
-            let target_pitch = self.constrain_visible_pitch(target_pitch);
-            let mid_row = pitch_row(target_pitch, &self.visible_pitches) as f32 + 0.5;
+            let mid_row = center_scroll_row(&clip.notes, &self.visible_pitches);
             self.pending_center_scroll = Some(mid_row * self.row_height);
         }
         let canvas_height = (self.visible_pitches.len().max(1) as f32) * self.row_height;
@@ -1367,6 +1364,7 @@ impl PianoRollView {
                 | PianoDrag::EditingVelocity
                 | PianoDrag::EditingController { .. }
                 | PianoDrag::Erasing { .. }
+                | PianoDrag::DrumPaint { .. }
                 | PianoDrag::StepVelocity { .. }
         );
 
@@ -4209,6 +4207,20 @@ fn mean_pitch(notes: &[daw_core::MidiNote]) -> Option<f32> {
     Some(total as f32 / notes.len() as f32)
 }
 
+/// Visible-row scroll target (row index + 0.5) centring on the notes' mean
+/// pitch (C4 when empty). The mean is constrained to the nearest *visible*
+/// pitch unconditionally — unlike `constrain_visible_pitch`, which only
+/// applies under Scale Lock — so folded views (FoldUsed/FoldScale/DrumKit)
+/// never target `pitch_row`'s invisible-pitch fallback past the canvas.
+fn center_scroll_row(notes: &[daw_core::MidiNote], visible: &[u8]) -> f32 {
+    if visible.is_empty() {
+        return 0.5;
+    }
+    let target = mean_pitch(notes).map_or(60, |mean| mean.round().clamp(0.0, 127.0) as u8);
+    let target = constrain_to_visible(target, visible);
+    pitch_row(target, visible) as f32 + 0.5
+}
+
 /// Whether a scale reads conventionally with flats (minor-family scales).
 fn scale_uses_flats(kind: ScaleKind) -> bool {
     matches!(
@@ -4368,6 +4380,7 @@ fn find_note_hit<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{DawApp, SelectedClip};
 
     struct Editor {
         ctx: egui::Context,
@@ -5280,6 +5293,224 @@ mod tests {
             empty.view.visible_pitches,
             (60..=71).rev().collect::<Vec<_>>()
         );
+    }
+
+    /// DawApp-level frame runner mirroring main.rs: frame_before is cloned
+    /// at frame start, view.ui runs, then commit_frame_undo applies the
+    /// frame's gesture/discrete signals (the real undo funnel path).
+    fn drum_paint_app() -> (DawApp, egui::Context, u64, u64) {
+        let mut app = DawApp::new();
+        app.project = crate::blank_project();
+        let track = app.project.tracks[0].id;
+        let clip = app.project.tracks[0].clips[0].id;
+        app.project.tracks[0].clips[0].length_ticks = 3840;
+        app.selected_track_id = Some(track);
+        app.selected_clip = Some(SelectedClip::Midi(clip));
+        app.piano_roll.pitch_view_mode = PitchViewMode::DrumKit;
+        app.piano_roll.tool = NoteTool::Draw;
+        app.piano_roll.drum_step_mode = false;
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        (app, ctx, track, clip)
+    }
+
+    fn drum_frame(
+        app: &mut DawApp,
+        ctx: &egui::Context,
+        track: u64,
+        clip: u64,
+        events: Vec<egui::Event>,
+    ) -> PianoRollOutput {
+        let frame_before = app.project.clone();
+        let mut out = PianoRollOutput::default();
+        let mut frame = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(850.0, 460.0),
+                )),
+                focused: true,
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                out = app.piano_roll.ui(
+                    ui,
+                    &mut app.project,
+                    Some(track),
+                    Some(clip),
+                    &mut app.editor_focus,
+                    0,
+                );
+            },
+        );
+        frame.textures_delta.clear();
+        crate::commit_frame_undo(
+            &mut app.history,
+            &mut app.gesture_in_progress,
+            &app.project,
+            Some(&frame_before),
+            out.gesture_active,
+            out.discrete_edited,
+        );
+        out
+    }
+
+    /// Screen position of the centre of the Kick row (GM index 17) at `tick`.
+    fn kick_pos(app: &DawApp, tick: f32) -> egui::Pos2 {
+        let (rect, offset) = app.piano_roll.last_viewport.unwrap();
+        let px_per_tick = app.piano_roll.pixels_per_beat / 960.0;
+        egui::pos2(
+            rect.left() - offset.x + tick * px_per_tick,
+            rect.top() - offset.y + 17.5 * app.piano_roll.row_height,
+        )
+    }
+
+    fn paint_drag(
+        app: &mut DawApp,
+        ctx: &egui::Context,
+        track: u64,
+        clip: u64,
+        from_tick: f32,
+        to_tick: f32,
+    ) {
+        let start = kick_pos(app, from_tick);
+        let mid = kick_pos(app, (from_tick + to_tick) / 2.0);
+        let end = kick_pos(app, to_tick);
+        let button = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        drum_frame(
+            app,
+            ctx,
+            track,
+            clip,
+            vec![egui::Event::PointerMoved(start)],
+        );
+        drum_frame(app, ctx, track, clip, vec![button(start, true)]);
+        drum_frame(app, ctx, track, clip, vec![egui::Event::PointerMoved(mid)]);
+        if end != mid {
+            drum_frame(app, ctx, track, clip, vec![egui::Event::PointerMoved(end)]);
+        }
+        drum_frame(app, ctx, track, clip, vec![button(end, false)]);
+    }
+
+    fn clip_notes(app: &DawApp, track: u64, clip: u64) -> Vec<daw_core::MidiNote> {
+        app.project
+            .clip(track, clip)
+            .map_or_else(Vec::new, |clip| clip.notes.clone())
+    }
+
+    #[test]
+    fn drum_paint_drag_is_one_undo_step_restoring_first_cell() {
+        // Regression: DrumPaint was missing from the gesture tail in ui(),
+        // so the press frame's first painted cell landed before the
+        // gesture snapshot and Undo kept it. Multi-cell and single-cell
+        // drags must each be exactly one undo step restoring the clip.
+        let (mut app, ctx, track, clip) = drum_paint_app();
+        drum_frame(&mut app, &ctx, track, clip, vec![]);
+        drum_frame(&mut app, &ctx, track, clip, vec![]);
+        let original = clip_notes(&app, track, clip);
+        assert_eq!(app.history.undo_len(), 0);
+
+        paint_drag(&mut app, &ctx, track, clip, 480.0, 1_440.0);
+        let painted: Vec<(u64, u8)> = clip_notes(&app, track, clip)
+            .iter()
+            .map(|note| (note.start_tick, note.pitch))
+            .collect();
+        assert_eq!(
+            painted,
+            vec![(480, 36), (720, 36), (960, 36), (1_200, 36), (1_440, 36)],
+            "painted cells along the kick row"
+        );
+        assert_eq!(
+            app.history.undo_len(),
+            1,
+            "the whole paint drag is one undo step"
+        );
+        app.perform_undo(0.0);
+        assert_eq!(
+            clip_notes(&app, track, clip),
+            original,
+            "Undo removes every painted note including the first cell"
+        );
+
+        // Single-cell press-release (with a sub-cell move so the drag
+        // starts) is likewise one step.
+        paint_drag(&mut app, &ctx, track, clip, 480.0, 481.0);
+        assert_eq!(clip_notes(&app, track, clip).len(), 1);
+        assert_eq!(app.history.undo_len(), 1, "single-cell paint: one step");
+        app.perform_undo(1.0);
+        assert_eq!(
+            clip_notes(&app, track, clip),
+            original,
+            "Undo removes the single painted note"
+        );
+    }
+
+    #[test]
+    fn drum_paint_erase_drag_is_one_undo_step_restoring_first_erased_note() {
+        let (mut app, ctx, track, clip) = drum_paint_app();
+        // Seed a distinctive hit (velocity/duration must survive Undo).
+        let seed = app.project.add_note(track, clip, 36, 77, 480, 240).unwrap();
+        drum_frame(&mut app, &ctx, track, clip, vec![]);
+        drum_frame(&mut app, &ctx, track, clip, vec![]);
+        let original = clip_notes(&app, track, clip);
+        assert_eq!(app.history.undo_len(), 0);
+
+        paint_drag(&mut app, &ctx, track, clip, 480.0, 960.0);
+        assert!(
+            clip_notes(&app, track, clip).is_empty(),
+            "erase drag removes the seeded hit"
+        );
+        assert_eq!(app.history.undo_len(), 1, "erase drag is one undo step");
+        app.perform_undo(0.0);
+        let restored = clip_notes(&app, track, clip);
+        assert_eq!(restored, original, "Undo restores the erased hit exactly");
+        assert_eq!(restored[0].id, seed);
+        assert_eq!(restored[0].velocity, 77);
+        assert_eq!(restored[0].duration_ticks, 240);
+    }
+
+    #[test]
+    fn center_scroll_row_targets_visible_rows_in_folded_views() {
+        let note = |id: u64, pitch: u8| daw_core::MidiNote {
+            id,
+            pitch,
+            velocity: 100,
+            start_tick: 0,
+            duration_ticks: 120,
+        };
+        // FoldUsed-style visible set {64, 60}: mean 62 is NOT visible; the
+        // centre must land on a visible row (60, row 1), never pitch_row's
+        // invisible fallback (row 65 in a 2-row canvas).
+        let visible = vec![64_u8, 60];
+        let row = center_scroll_row(&[note(1, 60), note(2, 64)], &visible);
+        assert_eq!(row, pitch_row(60, &visible) as f32 + 0.5);
+        assert!(row < visible.len() as f32);
+
+        // DrumKit-style GM set: notes 51+59 mean 55, which is not a GM row;
+        // nearest visible is 56 (row 2).
+        let notes = [note(1, 51), note(2, 59)];
+        let row = center_scroll_row(&notes, &GM_DRUM_PITCHES);
+        assert_eq!(row, pitch_row(56, &GM_DRUM_PITCHES) as f32 + 0.5);
+        assert!(row < GM_DRUM_PITCHES.len() as f32);
+
+        // FoldScale-style set (C-major rows + clip pitches 61/65): mean 63
+        // is invisible; nearest visible (tie -> lower) is 62.
+        let mut visible_scale: Vec<u8> = (0..=127_u8)
+            .rev()
+            .filter(|&pitch| {
+                scale_degree(pitch, 0, ScaleKind::Major).is_some() || pitch == 61 || pitch == 65
+            })
+            .collect();
+        visible_scale.sort_unstable_by(|a, b| b.cmp(a));
+        let row = center_scroll_row(&[note(1, 61), note(2, 65)], &visible_scale);
+        assert_eq!(row, pitch_row(62, &visible_scale) as f32 + 0.5);
+        assert!(row < visible_scale.len() as f32);
     }
 
     #[test]
