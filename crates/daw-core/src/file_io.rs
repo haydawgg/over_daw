@@ -26,6 +26,12 @@ impl AtomicFile {
         self.staging.as_file_mut()
     }
 
+    /// Path of the staged file, for tools that write to a path themselves.
+    #[must_use]
+    pub fn staging_path(&self) -> &Path {
+        self.staging.path()
+    }
+
     pub fn commit(self, overwrite: bool) -> io::Result<()> {
         self.staging.as_file().sync_all()?;
         if overwrite {

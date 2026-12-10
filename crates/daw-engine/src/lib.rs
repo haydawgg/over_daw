@@ -7,6 +7,7 @@ pub mod audio_file;
 pub mod audio_input;
 pub mod clap_host;
 pub mod export;
+pub mod ext_tools;
 pub mod fx;
 pub mod graph;
 pub mod host;
@@ -31,9 +32,11 @@ pub use clap_host::{
     OverDawClapHost, default_clap_search_paths, scan_clap_plugins,
 };
 pub use export::{
-    ExportConfig, ExportError, ExportOptions, ExportRange, ExportSummary, WavFormat,
-    export_project_to_wav, export_project_to_wav_with_options, export_tracks_to_wav,
+    ExportConfig, ExportError, ExportFormat, ExportMetadata, ExportOptions, ExportRange,
+    ExportSummary, WavFormat, export_project_to_audio, export_project_to_wav,
+    export_project_to_wav_with_options, export_tracks_to_audio, export_tracks_to_wav,
 };
+pub use ext_tools::ffmpeg_available;
 pub use fx::{StereoDelay, StereoReverb, StereoSvfFilter};
 pub use graph::{AudioEngine, EngineChannels, MAX_BLOCK_FRAMES};
 pub use host::{
