@@ -1053,13 +1053,33 @@ impl MixerView {
                                                     }
                                                 }
                                                 if !returns.is_empty() || !groups.is_empty() {
-                                                    ui.separator();
                                                     let mut routing_changed = false;
                                                     let track_outputs = output_choices
                                                         .iter()
                                                         .find(|(id, _)| *id == track.id)
                                                         .map(|(_, choices)| choices.as_slice())
                                                         .unwrap_or(&[]);
+                                                    // Only draw the separator when the
+                                                    // routing section renders something:
+                                                    // an output picker (choices exist or
+                                                    // a bus is already assigned) or at
+                                                    // least one allowed send. A lone
+                                                    // Return/Group strip has neither.
+                                                    let has_sends = !track.is_return()
+                                                        && returns.iter().any(|(return_id, _)| {
+                                                            send_choices
+                                                                .iter()
+                                                                .find(|(id, _)| *id == track.id)
+                                                                .is_none_or(|(_, allowed)| {
+                                                                    allowed.contains(return_id)
+                                                                })
+                                                        });
+                                                    if !track_outputs.is_empty()
+                                                        || track.output_bus.is_some()
+                                                        || has_sends
+                                                    {
+                                                        ui.separator();
+                                                    }
                                                     if !track_outputs.is_empty()
                                                         || track.output_bus.is_some()
                                                     {

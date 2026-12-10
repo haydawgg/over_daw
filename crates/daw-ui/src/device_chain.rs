@@ -760,95 +760,101 @@ impl DawApp {
         theme::card(ui, |ui| {
             ui.set_width(190.0);
             ui.label(theme::micro_heading("Note FX"));
-            let toggle = |selff: &mut Self,
-                          ui: &mut egui::Ui,
-                          label: &str,
-                          on: bool,
-                          make: &dyn Fn(bool) -> daw_core::NoteFxConfig|
-             -> bool {
+            // Chips flow on their own wrapped rows: inside the horizontal
+            // device-chain strip the card's layout is left-to-right, so
+            // unwrapped chips (Arp / Mode: Up / Chord / Scale / Chance)
+            // overflow the 190px card and clip into each other.
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let toggle =
+                    |selff: &mut Self,
+                     ui: &mut egui::Ui,
+                     label: &str,
+                     on: bool,
+                     make: &dyn Fn(bool) -> daw_core::NoteFxConfig|
+                     -> bool {
+                        if ui
+                            .add(Button::new(label).small().toggled(
+                                on,
+                                role::ACCENT,
+                                OnStyle::Tint,
+                            ))
+                            .clicked()
+                            && let Some(track) = selff.project.track_mut(track_id)
+                        {
+                            let probe = make(true);
+                            let fx_len = track.note_fx.len();
+                            match track.note_fx.iter_mut().find(|c| {
+                                std::mem::discriminant(*c) == std::mem::discriminant(&probe)
+                            }) {
+                                Some(existing) => *existing = make(!on),
+                                None if fx_len < daw_core::MAX_NOTE_FX => {
+                                    track.note_fx.push(make(true));
+                                }
+                                None => {}
+                            }
+                            return true;
+                        }
+                        false
+                    };
+                changed |= toggle(self, ui, "Arp", arp_on, &|enabled| {
+                    daw_core::NoteFxConfig::Arpeggiator {
+                        enabled,
+                        rate: daw_core::GridDivision::Sixteenth,
+                        mode: arp_mode,
+                        octaves: 2,
+                        gate: 0.9,
+                    }
+                });
                 if ui
                     .add(
-                        Button::new(label)
-                            .small()
-                            .toggled(on, role::ACCENT, OnStyle::Tint),
+                        Button::new(format!(
+                            "Mode: {}",
+                            match arp_mode {
+                                daw_core::ArpMode::Up => "Up",
+                                daw_core::ArpMode::Down => "Down",
+                                daw_core::ArpMode::UpDown => "UpDown",
+                                daw_core::ArpMode::Random => "Random",
+                            }
+                        ))
+                        .small(),
                     )
                     .clicked()
-                    && let Some(track) = selff.project.track_mut(track_id)
+                    && let Some(track) = self.project.track_mut(track_id)
                 {
-                    let probe = make(true);
-                    let fx_len = track.note_fx.len();
-                    match track
-                        .note_fx
-                        .iter_mut()
-                        .find(|c| std::mem::discriminant(*c) == std::mem::discriminant(&probe))
-                    {
-                        Some(existing) => *existing = make(!on),
-                        None if fx_len < daw_core::MAX_NOTE_FX => {
-                            track.note_fx.push(make(true));
+                    let next = match arp_mode {
+                        daw_core::ArpMode::Up => daw_core::ArpMode::Down,
+                        daw_core::ArpMode::Down => daw_core::ArpMode::UpDown,
+                        daw_core::ArpMode::UpDown => daw_core::ArpMode::Random,
+                        daw_core::ArpMode::Random => daw_core::ArpMode::Up,
+                    };
+                    for cfg in &mut track.note_fx {
+                        if let daw_core::NoteFxConfig::Arpeggiator { mode, .. } = cfg {
+                            *mode = next;
                         }
-                        None => {}
                     }
-                    return true;
+                    changed = true;
+                    discrete = true;
                 }
-                false
-            };
-            changed |= toggle(self, ui, "Arp", arp_on, &|enabled| {
-                daw_core::NoteFxConfig::Arpeggiator {
-                    enabled,
-                    rate: daw_core::GridDivision::Sixteenth,
-                    mode: arp_mode,
-                    octaves: 2,
-                    gate: 0.9,
-                }
-            });
-            if ui
-                .add(
-                    Button::new(format!(
-                        "Mode: {}",
-                        match arp_mode {
-                            daw_core::ArpMode::Up => "Up",
-                            daw_core::ArpMode::Down => "Down",
-                            daw_core::ArpMode::UpDown => "UpDown",
-                            daw_core::ArpMode::Random => "Random",
-                        }
-                    ))
-                    .small(),
-                )
-                .clicked()
-                && let Some(track) = self.project.track_mut(track_id)
-            {
-                let next = match arp_mode {
-                    daw_core::ArpMode::Up => daw_core::ArpMode::Down,
-                    daw_core::ArpMode::Down => daw_core::ArpMode::UpDown,
-                    daw_core::ArpMode::UpDown => daw_core::ArpMode::Random,
-                    daw_core::ArpMode::Random => daw_core::ArpMode::Up,
-                };
-                for cfg in &mut track.note_fx {
-                    if let daw_core::NoteFxConfig::Arpeggiator { mode, .. } = cfg {
-                        *mode = next;
+                changed |= toggle(self, ui, "Chord", chord_on, &|enabled| {
+                    daw_core::NoteFxConfig::Chord {
+                        enabled,
+                        intervals: [4, 7, 12, 0],
                     }
-                }
-                changed = true;
-                discrete = true;
-            }
-            changed |= toggle(self, ui, "Chord", chord_on, &|enabled| {
-                daw_core::NoteFxConfig::Chord {
-                    enabled,
-                    intervals: [4, 7, 12, 0],
-                }
-            });
-            changed |= toggle(self, ui, "Scale", scale_on, &|enabled| {
-                daw_core::NoteFxConfig::ScaleEnforcer {
-                    enabled,
-                    root: 0,
-                    kind: 0,
-                }
-            });
-            changed |= toggle(self, ui, "Chance", chance_on, &|enabled| {
-                daw_core::NoteFxConfig::NoteChance {
-                    enabled,
-                    probability,
-                }
+                });
+                changed |= toggle(self, ui, "Scale", scale_on, &|enabled| {
+                    daw_core::NoteFxConfig::ScaleEnforcer {
+                        enabled,
+                        root: 0,
+                        kind: 0,
+                    }
+                });
+                changed |= toggle(self, ui, "Chance", chance_on, &|enabled| {
+                    daw_core::NoteFxConfig::NoteChance {
+                        enabled,
+                        probability,
+                    }
+                });
             });
             // Toggles/mode above are discrete edits; the probability slider
             // below tracks gesture vs discrete separately.
