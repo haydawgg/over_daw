@@ -3,8 +3,8 @@
 Branch: `arch-remediation`. Baseline: `main` @ `e1d3a36`.
 Full gate after every batch: `cargo fmt --all -- --check`,
 `cargo clippy --workspace --all-targets -- -D warnings`,
-`cargo test --workspace` (542 tests: 140 core, 197 engine + 2 golden,
-36 plugins, 167 UI). Goldens are unchanged except where a commit says
+`cargo test --workspace` (549 tests: 142 core, 199 engine + 2 golden,
+37 plugins, 169 UI). Goldens are unchanged except where a commit says
 otherwise.
 
 ## Landed
@@ -34,6 +34,7 @@ otherwise.
 | 5.4 Nested routing | `30722f4`, `532f00c` | Group/return → group/return in model, engine and mixer/inspector pickers, including return-source output. |
 | 5.5 Stem export via taps | `6b96a78` | Engine taps replace the clone-and-rewrite stem path; audible closure only. |
 | 6.1 Curated host API | `0f6948a` | `daw_plugins::host_api`: named ids, EQ response, sampler peaks, drum codec. |
+| Review pass 1 fixes | `31f5bdb` | Loop-copy window, pad frame bounds, control-grid reset, MIDI-channel release, same-frame undo, take-switch hidden head, insert-ref resync, stale MIDI-out drain, marker bounds, dirty-on-error. |
 
 ## Remaining
 
