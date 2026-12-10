@@ -391,13 +391,13 @@ impl DawApp {
                         let audio_cache = &mut self.audio_cache;
                         let loaded = target.is_some_and(|blob| {
                             // Sample references expand to inline PCM for the
-                            // plug-in; a missing file loads without the sample.
-                            let expanded = daw_engine::sample_refs::expand_for_plugin(
+                            // plug-in; a missing pad loads silently.
+                            let expanded = daw_engine::sample_refs::expand_for_plugin_reporting(
                                 &cfg.plugin_id,
                                 &blob,
                                 audio_cache,
                             )
-                            .map_or_else(|_| blob.to_vec(), std::borrow::Cow::into_owned);
+                            .map_or_else(|_| blob.to_vec(), |(state, _)| state.into_owned());
                             self.clap
                                 .instances
                                 .get_mut(&rec.instance_id)
@@ -425,12 +425,19 @@ impl DawApp {
                 continue;
             }
 
-            let expanded = match daw_engine::sample_refs::expand_for_plugin(
+            let expanded = match daw_engine::sample_refs::expand_for_plugin_reporting(
                 &cfg.plugin_id,
                 &cfg.state_blob,
                 &mut self.audio_cache,
             ) {
-                Ok(expanded) => expanded.into_owned(),
+                Ok((expanded, warnings)) => {
+                    // A missing drum pad is skipped, not fatal: report it
+                    // while still mounting the other pads.
+                    if let Some(warning) = warnings.into_iter().next() {
+                        first_err.get_or_insert_with(|| format!("{}: {warning}", cfg.plugin_name));
+                    }
+                    expanded.into_owned()
+                }
                 Err(err) => {
                     // Like missing timeline media: mount without the sample
                     // (the reference stays in the project for a relink).

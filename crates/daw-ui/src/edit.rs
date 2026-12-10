@@ -38,8 +38,9 @@ impl Sync {
     pub(crate) const TRACKS: Self = Self(1 << 4);
     /// Modulator targets and learned-CC ownership (after plug-in refs change).
     pub(crate) const MODULATION: Self = Self(1 << 5);
-    /// Plug-ins plus the sequence that addresses their parameters.
-    pub(crate) const PLUGINS: Self = Self(Self::CLAP.0 | Self::SEQUENCE.0);
+    /// Plug-ins plus the sequence that addresses their parameters, and the
+    /// modulator/CC state that references their slot/UIDs.
+    pub(crate) const PLUGINS: Self = Self(Self::CLAP.0 | Self::SEQUENCE.0 | Self::MODULATION.0);
 
     pub(crate) const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0 && other.0 != 0

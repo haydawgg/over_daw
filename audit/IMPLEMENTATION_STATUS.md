@@ -3,8 +3,8 @@
 Branch: `arch-remediation`. Baseline: `main` @ `e1d3a36`.
 Full gate after every batch: `cargo fmt --all -- --check`,
 `cargo clippy --workspace --all-targets -- -D warnings`,
-`cargo test --workspace` (549 tests: 142 core, 199 engine + 2 golden,
-37 plugins, 169 UI). Goldens are unchanged except where a commit says
+`cargo test --workspace` (560 tests: 144 core, 206 engine + 2 golden,
+37 plugins, 171 UI). Goldens are unchanged except where a commit says
 otherwise.
 
 ## Landed

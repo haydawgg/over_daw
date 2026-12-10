@@ -98,6 +98,18 @@ impl DawApp {
                     .map_or(8, |input| usize::from(input.channels).min(16));
                 let inspector_returns: Vec<(u64, String)> =
                     self.project.tracks.iter().filter(|t| t.is_return()).map(|t| (t.id, t.name.clone())).collect();
+                // Sends that would close a Return -> Group -> Return loop are hidden.
+                let inspector_send_returns: Vec<(u64, String)> = self
+                    .active_track_id()
+                    .map(|id| {
+                        let allowed = self.project.send_targets(id);
+                        inspector_returns
+                            .iter()
+                            .filter(|(return_id, _)| allowed.contains(return_id))
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 let inspector_groups: Vec<(u64, String)> =
                     self.project.tracks.iter().filter(|t| t.is_group()).map(|t| (t.id, t.name.clone())).collect();
                 let inspector_outputs: Vec<(u64, String)> = self
@@ -883,7 +895,7 @@ impl DawApp {
                     }
                     });
                     if !track.is_return()
-                        && (!inspector_returns.is_empty() || !inspector_groups.is_empty())
+                        && (!inspector_send_returns.is_empty() || !inspector_groups.is_empty())
                     {
                         theme::card(ui, |ui| {
                         ui.label(theme::micro_heading("Sends"));
@@ -934,7 +946,7 @@ impl DawApp {
                                 synth_discrete = true;
                             }
                         }
-                        for (return_id, return_name) in &inspector_returns {
+                        for (return_id, return_name) in &inspector_send_returns {
                             let mut level = track.send_level(*return_id);
                             let resp = theme::param_with_reset(
                                 ui,

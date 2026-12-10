@@ -1143,6 +1143,11 @@ impl DawApp {
                 }
             }
             if switched_off {
+                // The lane switch mutated the project after the gesture's
+                // snapshot and after `begin_param_gesture` rebased the frame
+                // transaction; re-anchor it so the frame end does not record
+                // this as a second undo step.
+                self.rebase_frame_undo();
                 // The engine still compiles the lane as Read until the next
                 // sequence sync, and would override this hand edit within a
                 // chunk. Push the recompiled sequence now (the SetParam

@@ -279,6 +279,12 @@ impl MixerView {
                 (track.id, choices)
             })
             .collect();
+        // Sends that would close a Return -> Group -> Return loop are hidden.
+        let send_choices: Vec<(u64, Vec<u64>)> = project
+            .tracks
+            .iter()
+            .map(|track| (track.id, project.send_targets(track.id)))
+            .collect();
         let can_add_return =
             returns.len() < daw_core::MAX_RETURNS && project.tracks.len() < MAX_TRACKS;
         let track_count = project.tracks.len();
@@ -1113,6 +1119,15 @@ impl MixerView {
                                                         }
                                                     }
                                                     for (return_id, return_name) in &returns {
+                                                        let send_allowed = send_choices
+                                                            .iter()
+                                                            .find(|(id, _)| *id == track.id)
+                                                            .is_none_or(|(_, allowed)| {
+                                                                allowed.contains(return_id)
+                                                            });
+                                                        if !send_allowed {
+                                                            continue;
+                                                        }
                                                         let mut level = track.send_level(*return_id);
                                                         let resp = percent_slider_2row(
                                                             ui,
