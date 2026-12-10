@@ -1938,33 +1938,9 @@ impl NoteSink for TrackMixer {
                         );
                     }
                 }
-                // Snapshot the pre-compensation signal for sidechain taps.
-                // Utility + fader gains are replayed onto it after the dry
-                // path's gain loops (see below), yielding a post-fader tap
-                // that compensation delays cannot shift. Only tracks some
-                // effect actually sidechains from pay for the tap and the
-                // replayed gain loops.
+                // Only tracks some effect actually sidechains from pay for
+                // the tap copy below.
                 let sidechain_tapped = self.clap_rack.is_sidechain_source(track_id);
-                let (
-                    saved_util_trim,
-                    saved_util_phase,
-                    saved_util_width,
-                    saved_gain_l,
-                    saved_gain_r,
-                ) = {
-                    let slot = &mut self.channels[slot_index];
-                    if sidechain_tapped {
-                        slot.sc_tap_l[..frames].copy_from_slice(&self.scratch_l[..frames]);
-                        slot.sc_tap_r[..frames].copy_from_slice(&self.scratch_r[..frames]);
-                    }
-                    (
-                        slot.util_trim_current,
-                        slot.util_phase_current,
-                        slot.util_width_current,
-                        slot.current_gain_l,
-                        slot.current_gain_r,
-                    )
-                };
                 // Align to this stage's compensation point (sends tap here).
                 let compensation = match pass {
                     2 => return_latency.saturating_sub(effect_latency),
@@ -2124,49 +2100,13 @@ impl NoteSink for TrackMixer {
                     slot.out_l[..frames].copy_from_slice(&self.scratch_l[..frames]);
                     slot.out_r[..frames].copy_from_slice(&self.scratch_r[..frames]);
                 }
-                // Replay utility + fader gains onto the pre-compensation
-                // snapshot: restoring the saved smoothing currents and
-                // running the identical loops lands both paths at the same
-                // end state, so the tap is post-fader yet unshifted by any
-                // compensation delay (zero allocation, fixed loops).
+                // Post-fader, pre-compensation copy for sidechain taps. The
+                // copy happens after the one utility/fader pass instead of
+                // replaying those smoothing loops a second time.
                 if sidechain_tapped {
                     let slot = &mut self.channels[slot_index];
-                    slot.util_trim_current = saved_util_trim;
-                    slot.util_phase_current = saved_util_phase;
-                    slot.util_width_current = saved_util_width;
-                    slot.current_gain_l = saved_gain_l;
-                    slot.current_gain_r = saved_gain_r;
-                    if !frozen
-                        && (slot.util_trim_current != slot.util_trim_target
-                            || slot.util_phase_current != slot.util_phase_target
-                            || slot.util_width_current != slot.util_width_target
-                            || slot.util_trim_current != 1.0
-                            || slot.util_phase_current != 1.0
-                            || slot.util_width_current != 1.0)
-                    {
-                        for i in 0..frames {
-                            slot.util_trim_current +=
-                                (slot.util_trim_target - slot.util_trim_current) * coeff;
-                            slot.util_phase_current +=
-                                (slot.util_phase_target - slot.util_phase_current) * coeff;
-                            slot.util_width_current +=
-                                (slot.util_width_target - slot.util_width_current) * coeff;
-                            let l =
-                                slot.sc_tap_l[i] * slot.util_trim_current * slot.util_phase_current;
-                            let r =
-                                slot.sc_tap_r[i] * slot.util_trim_current * slot.util_phase_current;
-                            let mid = 0.5 * (l + r);
-                            let side = 0.5 * (l - r) * slot.util_width_current;
-                            slot.sc_tap_l[i] = mid + side;
-                            slot.sc_tap_r[i] = mid - side;
-                        }
-                    }
-                    for i in 0..frames {
-                        slot.current_gain_l += (target_gl - slot.current_gain_l) * coeff;
-                        slot.current_gain_r += (target_gr - slot.current_gain_r) * coeff;
-                        slot.sc_tap_l[i] *= slot.current_gain_l;
-                        slot.sc_tap_r[i] *= slot.current_gain_r;
-                    }
+                    slot.sc_tap_l[..frames].copy_from_slice(&self.scratch_l[..frames]);
+                    slot.sc_tap_r[..frames].copy_from_slice(&self.scratch_r[..frames]);
                 }
 
                 if pass == 0 && output_bus != 0 && group_target.is_some() {
