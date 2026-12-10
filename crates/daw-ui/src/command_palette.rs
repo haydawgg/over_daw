@@ -39,7 +39,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("Open demo", ""),
     ("Import audio", ""),
     ("Import MIDI", ""),
-    ("Export WAV", ""),
+    ("Export Audio", ""),
     ("Export stems", ""),
     ("Export MIDI", ""),
     ("Undo", "Ctrl+Z"),
@@ -269,7 +269,7 @@ impl DawApp {
                 "Import audio" => self.files.picker = Some(FilePicker::ImportAudio),
                 "Import MIDI" => self.files.picker = Some(FilePicker::ImportMidi),
                 "Export MIDI" => self.files.picker = Some(FilePicker::ExportMidi),
-                "Export WAV" => {
+                "Export Audio" => {
                     if !self.files.export.is_running() {
                         if self.files.export.mode != crate::project_files::ExportMode::MasterMix {
                             // Switching modes invalidates the old destination/state.

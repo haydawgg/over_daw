@@ -1764,7 +1764,7 @@ impl eframe::App for DawApp {
                             ui.close();
                             self.files.picker = Some(FilePicker::ExportMidi);
                         }
-                        if item(ui, "Export WAV…", None) {
+                        if item(ui, "Export Audio…", None) {
                             ui.close();
                             self.files.export.open = true;
                         }
@@ -2080,7 +2080,7 @@ impl eframe::App for DawApp {
                             .add(
                                 Button::new("Export")
                                     .pill()
-                                    .tooltip("Render the song to a WAV file"),
+                                    .tooltip("Render the song to an audio file"),
                             )
                             .clicked()
                         {
