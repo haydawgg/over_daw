@@ -397,7 +397,7 @@ impl DawApp {
     }
 
     fn finish_save(&mut self, path: PathBuf, overwrite: bool, before_action: bool, ui_time: f64) {
-        self.snapshot_clap_states_into_project();
+        self.snapshot_all_clap_states_into_project();
         let mut saved = self.project.clone();
         if let Some(folder) = path.parent().and_then(|dir| std::path::absolute(dir).ok()) {
             relativize_saved_project_paths(&mut saved, &folder);
@@ -1958,7 +1958,7 @@ impl DawApp {
         let Some(path) = self.files.export.destination.clone() else {
             return;
         };
-        self.snapshot_clap_states_into_project();
+        self.snapshot_all_clap_states_into_project();
         let project = self.project.clone();
         let origin = self.current_project_path.clone();
         let config = self.files.export.config;

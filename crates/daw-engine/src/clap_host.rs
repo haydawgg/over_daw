@@ -32,7 +32,9 @@ use clack_host::events::event_types::{
     MidiEvent, NoteChokeEvent, NoteOffEvent, NoteOnEvent, ParamModEvent, ParamValueEvent,
     TransportEvent, TransportFlags,
 };
-use clack_host::events::{EventFlags, EventHeader, Match, Pckn};
+use clack_host::events::io::{OutputEventBuffer, TryPushError};
+use clack_host::events::spaces::CoreEventSpace;
+use clack_host::events::{EventFlags, EventHeader, Match, Pckn, UnknownEvent};
 use clack_host::prelude::*;
 use clack_host::utils::{BeatTime, ClapId, SecondsTime};
 use daw_core::{MAX_TRACKS, PPQ, TimeSignature};
@@ -628,6 +630,27 @@ impl HostParamsImplShared for OverDawSharedHandler {
     }
 }
 
+/// Allocation-free output-event sink that only records whether the plug-in
+/// reported a parameter change (value or gesture end). Plug-in-generated
+/// events are not routed anywhere; the flag lets the host know the plug-in's
+/// saved state is stale without polling `save_state` every frame.
+#[derive(Default)]
+struct ParamOutputDetector {
+    changed: bool,
+}
+
+impl OutputEventBuffer for ParamOutputDetector {
+    fn try_push(&mut self, event: &UnknownEvent) -> Result<(), TryPushError> {
+        if matches!(
+            event.as_core_event(),
+            Some(CoreEventSpace::ParamValue(_) | CoreEventSpace::ParamGestureEnd(_))
+        ) {
+            self.changed = true;
+        }
+        Ok(())
+    }
+}
+
 /// Main-thread CLAP host handler receiving non-RT extension notifications.
 pub struct OverDawMainThreadHandler<'a> {
     shared: &'a OverDawSharedHandler,
@@ -762,6 +785,10 @@ pub struct LoadedClapPlugin {
     has_sidechain: bool,
     /// Whether the plug-in's own floating editor window currently exists.
     gui_open: bool,
+    /// Sticky "saved state is stale" flag, accumulated from `mark_dirty`,
+    /// applied host parameter changes and plug-in parameter output until the
+    /// host snapshots the state (see [`Self::save_state_if_dirty`]).
+    dirty: bool,
 }
 
 impl Drop for LoadedClapPlugin {
@@ -909,6 +936,7 @@ impl LoadedClapPlugin {
             instance,
             has_sidechain: node.has_sidechain(),
             gui_open: false,
+            dirty: false,
         };
         Ok((loaded, Box::new(node)))
     }
@@ -971,12 +999,43 @@ impl LoadedClapPlugin {
             })
     }
 
-    pub fn take_state_dirty(&self) -> bool {
+    fn take_state_dirty(&self) -> bool {
         self.instance
             .access_handler(|handler| handler.take_state_dirty())
             | self
                 .instance
                 .access_shared_handler(|h| h.params_applied.swap(false, Ordering::AcqRel))
+    }
+
+    /// Folds pending dirty notifications into the sticky flag and returns it.
+    /// Does not clear it: only a snapshot ([`Self::save_state_if_dirty`]) does.
+    pub fn poll_dirty(&mut self) -> bool {
+        self.dirty |= self.take_state_dirty();
+        self.dirty
+    }
+
+    /// Marks the saved state stale (e.g. after the host changed it out of band).
+    pub fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    /// Saves state only when it may have changed since the last snapshot:
+    /// the plug-in marked itself dirty, applied or emitted a parameter change,
+    /// or its own editor is open (editors may change state without telling
+    /// the host). Returns `None` when the last snapshot is still current.
+    pub fn save_state_if_dirty(&mut self) -> Option<Result<Vec<u8>, ClapHostError>> {
+        if !(self.poll_dirty() || self.gui_open) {
+            return None;
+        }
+        self.dirty = false;
+        Some(self.save_state())
+    }
+
+    /// Unconditionally saves state and clears the dirty flag (forced snapshots).
+    pub fn save_state_clearing_dirty(&mut self) -> Result<Vec<u8>, ClapHostError> {
+        self.poll_dirty();
+        self.dirty = false;
+        self.save_state()
     }
 
     /// Activates the same plug-in instance after its previous node has been returned and deactivated.
@@ -1284,6 +1343,9 @@ pub struct ClapAudioNode {
     param_specs: Vec<(u32, f64, f64, f64, bool)>,
     params: Option<PluginParams>,
     param_pending: bool,
+    /// The plug-in emitted parameter output (e.g. its own editor moved a
+    /// knob) since the last acknowledgement; its saved state is stale.
+    plugin_param_output: bool,
     supports_clap_notes: bool,
     supports_midi_notes: bool,
     max_frames: usize,
@@ -1379,6 +1441,7 @@ impl ClapAudioNode {
             param_specs,
             params,
             param_pending: false,
+            plugin_param_output: false,
             supports_clap_notes: clap_notes,
             supports_midi_notes: midi_notes,
             max_frames,
@@ -1666,7 +1729,9 @@ impl ClapAudioNode {
     }
 
     fn acknowledge_params(&mut self) {
-        if std::mem::take(&mut self.param_pending) {
+        let host_sent = std::mem::take(&mut self.param_pending);
+        let plugin_sent = std::mem::take(&mut self.plugin_param_output);
+        if host_sent || plugin_sent {
             self.processor
                 .access_shared_handler(|h| h.params_applied.store(true, Ordering::Release));
         }
@@ -1679,11 +1744,13 @@ impl ClapAudioNode {
         if let Some(params) = self.params
             && (requested || !self.input_events.is_empty())
         {
+            let mut detector = ParamOutputDetector::default();
             params.flush_active(
                 &mut self.processor.plugin_handle(),
                 &self.input_events.as_input(),
-                &mut OutputEvents::void(),
+                &mut OutputEvents::from_buffer(&mut detector),
             );
+            self.plugin_param_output |= detector.changed;
         }
         self.acknowledge_params();
         self.input_events.clear();
@@ -1778,10 +1845,12 @@ impl ClapAudioNode {
         }
         self.input_events.sort();
 
+        let mut param_output = ParamOutputDetector::default();
         let status_ok = {
             let input_events = self.input_events.as_input();
-            // Neither instrument nor insert slots route plugin-generated events downstream.
-            let mut output_events = OutputEvents::void();
+            // Neither instrument nor insert slots route plugin-generated events downstream;
+            // parameter output only marks the plug-in's state dirty for the host.
+            let mut output_events = OutputEvents::from_buffer(&mut param_output);
 
             // Port 1 (sidechain): mark constant silence when no source is
             // routed, variable when one is — plug-ins detect connection from
@@ -1837,6 +1906,7 @@ impl ClapAudioNode {
                 .is_some()
         };
 
+        self.plugin_param_output |= param_output.changed;
         self.acknowledge_params();
         self.input_events.clear();
         self.steady_time = self.steady_time.saturating_add(frames as u64);
@@ -3549,5 +3619,53 @@ pub(crate) mod tests {
         if let Some(node) = retired {
             loaded.deactivate_node(node);
         }
+    }
+
+    #[test]
+    fn state_snapshots_only_happen_after_a_change() {
+        let (mut comp, node) = LoadedClapPlugin::load_from_path(
+            Path::new(BUILTIN_BUNDLE_PATH),
+            "org.overdaw.compressor",
+            "",
+            ClapPluginRole::Effect(0),
+            48_000,
+            256,
+            None,
+        )
+        .unwrap();
+        let mut rack = ClapPluginRack::new(256);
+        rack.swap_node(1, ClapPluginRole::Effect(0), Some(node))
+            .unwrap();
+        let mut l = [0.0_f32; 256];
+        let mut r = [0.0_f32; 256];
+        rack.process_effect_in_place(1, &mut l, &mut r, 256, None);
+        // Idle: nothing to snapshot, repeatedly.
+        assert!(comp.save_state_if_dirty().is_none());
+        assert!(comp.save_state_if_dirty().is_none());
+
+        // A host parameter change applied by the audio thread dirties the state once.
+        let before = comp.save_state().unwrap();
+        let param = comp.list_params()[0].clone();
+        rack.queue_param_value(1, ClapPluginRole::Effect(0), param.id, param.min_value);
+        rack.process_effect_in_place(1, &mut l, &mut r, 256, None);
+        let after = comp
+            .save_state_if_dirty()
+            .expect("applied param change marks the state dirty")
+            .unwrap();
+        assert_ne!(before, after);
+        assert!(
+            comp.save_state_if_dirty().is_none(),
+            "flag clears on snapshot"
+        );
+
+        // The flag is sticky across polls until a snapshot consumes it.
+        rack.queue_param_value(1, ClapPluginRole::Effect(0), param.id, param.max_value);
+        rack.process_effect_in_place(1, &mut l, &mut r, 256, None);
+        assert!(comp.poll_dirty());
+        assert!(comp.poll_dirty());
+        assert!(comp.save_state_if_dirty().is_some());
+
+        let (_, fx) = rack.take_track(1);
+        comp.deactivate_node(fx.into_iter().flatten().next().unwrap());
     }
 }

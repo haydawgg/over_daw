@@ -709,7 +709,7 @@ impl DawApp {
         let position = self.transport.playhead_tick;
         let was_playing = self.project.transport.playing;
         self.release_all_live_inputs();
-        self.snapshot_clap_states_into_project();
+        self.snapshot_all_clap_states_into_project();
         self.project.transport.playing = false;
 
         self.audio_host = None;
@@ -884,7 +884,7 @@ impl DawApp {
 
     /// Copies a track (clips, notes, plug-ins) below itself and selects the copy.
     fn duplicate_track(&mut self, id: u64, ui_time: f64) {
-        self.snapshot_clap_states_into_project();
+        self.snapshot_all_clap_states_into_project();
         let name = self
             .project
             .track(id)

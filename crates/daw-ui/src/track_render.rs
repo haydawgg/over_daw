@@ -108,7 +108,7 @@ impl DawApp {
             return false;
         }
 
-        self.snapshot_clap_states_into_project();
+        self.snapshot_all_clap_states_into_project();
         let project = self.project.clone();
         let source = project.track(track_id).expect("checked track").clone();
         let origin = self.current_project_path.clone();
