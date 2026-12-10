@@ -114,6 +114,7 @@ struct ActiveEngine {
     clap_cmd_tx: engine_commands::ClapCommands,
     clap_garbage_rx: Consumer<ClapPluginGarbage>,
     monitor_garbage_rx: Consumer<Box<daw_engine::MonitorFeed>>,
+    delay_grow_rx: Consumer<daw_engine::DelayGrowRequest>,
 }
 
 fn main() -> eframe::Result {
@@ -764,6 +765,7 @@ impl DawApp {
             clap_cmd_tx,
             clap_garbage_rx,
             monitor_garbage_rx,
+            delay_grow_rx,
         } = ch;
 
         self.selected_host_id = Some(host.host_id);
@@ -842,6 +844,7 @@ impl DawApp {
             clap_cmd_tx: engine_commands::ClapCommands::new(clap_cmd_tx),
             clap_garbage_rx,
             monitor_garbage_rx,
+            delay_grow_rx,
         });
         self.sync_armed_track();
         // The fresh engine starts with a zeroed consumed-CC mask; resync so
@@ -1532,6 +1535,12 @@ impl DawApp {
             };
             ch.cmd_tx.flush();
             ch.clap_cmd_tx.flush();
+
+            // Growable live engines start with empty compensation delay lines;
+            // allocate what they asked for here (never on the audio thread).
+            while let Ok(request) = ch.delay_grow_rx.pop() {
+                ch.cmd_tx.send(daw_engine::grow_delay_line(request));
+            }
 
             let mut retired = 0_u64;
             while let Ok(garbage) = ch.garbage_rx.pop() {

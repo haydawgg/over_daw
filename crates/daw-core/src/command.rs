@@ -597,6 +597,14 @@ pub enum Command {
     /// `Some` starts playback from the first frame, `None` stops. A replaced
     /// buffer is retired through [`Garbage::PreviewAudio`].
     PreviewAudio(Option<Arc<DecodedAudio>>),
+    /// A larger buffer for a growable plug-in-delay-compensation line the
+    /// audio thread asked for (allocated here, swapped in there; the old
+    /// buffer comes back as [`Garbage::DelayBuffer`]).
+    GrowDelayLine {
+        slot: u16,
+        line: u8,
+        buffer: Box<Vec<[f32; 2]>>,
+    },
 }
 
 /// Stereo peak snapshot for a single track slot (`track_id == 0` indicates unused slot).
@@ -986,6 +994,8 @@ pub enum Garbage {
     MidiCcMask(Box<[[u64; 2]; 16]>),
     /// A consumed [`Command::SetTrackRouting`] send table.
     Sends(Box<TrackSendTable>),
+    /// The buffer a [`Command::GrowDelayLine`] replaced.
+    DelayBuffer(Box<Vec<[f32; 2]>>),
     AudioClips(Box<AudioClipSchedule>),
     PreparedAudioClips(Box<PreparedAudioClips>),
     /// A preview (audition) buffer replaced or finished on the audio thread.
