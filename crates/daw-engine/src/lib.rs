@@ -5,6 +5,7 @@
 pub mod audio_edit;
 pub mod audio_file;
 pub mod audio_input;
+pub mod audio_to_midi;
 pub mod clap_host;
 pub mod export;
 pub mod fx;
@@ -25,6 +26,14 @@ pub use audio_file::{
 pub use audio_input::{
     AudioInput, InputChannelMap, MonitorFeed, recording_to_decoded, write_audio_buffer_wav,
     write_recording_wav, write_recording_wav_with_overwrite,
+};
+pub use audio_to_midi::ingest::{
+    decode_local_file, prepare_for_separation, prepare_for_transcription,
+};
+pub use audio_to_midi::{
+    AudioBuffer as AudioToMidiBuffer, AudioSource, AudioToMidiError, ImportResult, PipelineConfig,
+    PipelineProgress, SeparatorBackend, StemKind as AudioToMidiStemKind, TranscriptionConfig,
+    apply_import_result, spawn_pipeline,
 };
 pub use clap_host::{
     ClapAudioNode, ClapHostError, ClapParamInfo, ClapPluginRack, DiscoveredClapPlugin,
