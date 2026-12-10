@@ -998,11 +998,7 @@ impl TrackMixer {
             }
             slot.is_return = is_return;
             slot.is_group = is_group;
-            slot.output_bus = if is_return || is_group {
-                0
-            } else {
-                output_bus.unwrap_or(0)
-            };
+            slot.output_bus = output_bus.unwrap_or(0);
             for (index, (current, (id, level, pre_fader))) in
                 slot.sends.iter_mut().zip(sends).enumerate()
             {
@@ -1703,8 +1699,8 @@ impl NoteSink for TrackMixer {
 
         let mut monitored = false;
         // Pass 0: instruments (feed groups, returns, master). Pass 1: groups
-        // (feed returns/master). Pass 2: returns (feed master).
-        for pass in 0..3_u8 {
+        // and returns in routing order (feed their target bus or master).
+        for pass in 0..2_u8 {
             // Zero this pass's sidechain taps at its start so skipped/silent
             // slots of this pass tap silence. Later-pass slots keep the
             // previous chunk's rendered audio until their pass runs, so a
@@ -1714,13 +1710,7 @@ impl NoteSink for TrackMixer {
                 if !slot.in_use {
                     continue;
                 }
-                let slot_pass = if slot.is_return {
-                    2
-                } else if slot.is_group {
-                    1
-                } else {
-                    0
-                };
+                let slot_pass = u8::from(slot.is_return || slot.is_group);
                 if slot_pass == pass {
                     slot.out_l[..frames].fill(0.0);
                     slot.out_r[..frames].fill(0.0);
@@ -1728,28 +1718,18 @@ impl NoteSink for TrackMixer {
                     slot.sc_tap_r[..frames].fill(0.0);
                 }
             }
-            // Passes 0 and 1 render in sidechain dependency order (sources
-            // before consumers, cycles broken cleanly) so a consumer never
-            // taps a source that has not rendered yet this chunk. This
-            // matters for groups too: pass 1 zeroes every group's taps at
-            // its start, so a group sidechaining from a later-slotted group
-            // would otherwise read silence. Fixed stack arrays only — this
-            // runs on the audio callback. Slot count is bounded by
-            // MAX_TRACKS (16), far under the array size.
+            // Render in routing dependency order: sidechain sources before
+            // consumers, and a bus before the bus/master it feeds. Cycles are
+            // broken cleanly. Fixed stack arrays only — this runs on the audio
+            // callback. Slot count is bounded by MAX_TRACKS (64).
             let slot_count = self.channels.len().min(64);
             let mut order = [0_usize; 64];
             let mut order_len = slot_count;
-            if pass <= 1 && slot_count == self.channels.len() {
+            if slot_count == self.channels.len() {
                 let mut eligible = [false; 64];
                 let mut eligible_count = 0_usize;
                 for (idx, slot) in self.channels.iter().enumerate() {
-                    let slot_pass = if slot.is_return {
-                        2
-                    } else if slot.is_group {
-                        1
-                    } else {
-                        0
-                    };
+                    let slot_pass = u8::from(slot.is_return || slot.is_group);
                     if slot.in_use && slot_pass == pass {
                         eligible[idx] = true;
                         eligible_count += 1;
@@ -1761,6 +1741,21 @@ impl NoteSink for TrackMixer {
                         continue;
                     }
                     let track_id = self.channels[idx].track_id;
+                    // A bus feeding another bus (or a send into a return)
+                    // must render after its source.
+                    for (target_idx, target) in self.channels.iter().enumerate() {
+                        if !eligible[target_idx] {
+                            continue;
+                        }
+                        let fed_by_this = self.channels[idx].output_bus == target.track_id
+                            || self.channels[idx]
+                                .sends
+                                .iter()
+                                .any(|send| send.0 == target.track_id);
+                        if fed_by_this {
+                            deps[target_idx] |= 1_u64 << idx;
+                        }
+                    }
                     for fx in 0..daw_core::MAX_TRACK_EFFECTS {
                         let source = self.clap_rack.sidechain_source(track_id, fx);
                         if source != 0
@@ -1809,44 +1804,38 @@ impl NoteSink for TrackMixer {
                 }
             }
             for &slot_index in &order[..order_len] {
-                let slot_pass = {
+                let (is_return, is_group) = {
                     let slot = &self.channels[slot_index];
                     if !slot.in_use {
                         continue;
                     }
-                    if slot.is_return {
-                        2
-                    } else if slot.is_group {
-                        1
-                    } else {
-                        0
-                    }
+                    (slot.is_return, slot.is_group)
                 };
-                if slot_pass != pass {
+                if u8::from(is_return || is_group) != pass {
                     continue;
                 }
                 let audible = self.solo_audible(&self.channels[slot_index]);
                 let (target_gl, target_gr) =
                     self.channels[slot_index].target_gains(any_solo, audible);
                 let track_id = self.channels[slot_index].track_id;
-                let return_index = (pass == 2)
-                    .then(|| {
-                        self.returns
-                            .iter()
-                            .position(|input| input.track_id == track_id)
-                    })
-                    .flatten();
-                let group_index = (pass == 1)
-                    .then(|| {
-                        self.groups
-                            .iter()
-                            .position(|input| input.track_id == track_id)
-                    })
-                    .flatten();
-                if pass == 2 && return_index.is_none() {
+                let return_index = if is_return {
+                    self.returns
+                        .iter()
+                        .position(|input| input.track_id == track_id)
+                } else {
+                    None
+                };
+                let group_index = if is_group {
+                    self.groups
+                        .iter()
+                        .position(|input| input.track_id == track_id)
+                } else {
+                    None
+                };
+                if is_return && return_index.is_none() {
                     continue;
                 }
-                if pass == 1 && group_index.is_none() {
+                if is_group && group_index.is_none() {
                     continue;
                 }
 
@@ -1982,10 +1971,12 @@ impl NoteSink for TrackMixer {
                 // the tap copy below.
                 let sidechain_tapped = self.clap_rack.is_sidechain_source(track_id);
                 // Align to this stage's compensation point (sends tap here).
-                let compensation = match pass {
-                    2 => return_latency.saturating_sub(effect_latency),
-                    1 => group_latency.saturating_sub(effect_latency),
-                    _ => instr_latency.saturating_sub(instrument_latency + effect_latency),
+                let compensation = if is_return {
+                    return_latency.saturating_sub(effect_latency)
+                } else if is_group {
+                    group_latency.saturating_sub(effect_latency)
+                } else {
+                    instr_latency.saturating_sub(instrument_latency + effect_latency)
                 };
                 self.channels[slot_index].track_compensation.process(
                     compensation,
@@ -1996,7 +1987,7 @@ impl NoteSink for TrackMixer {
                 // Where each send goes this block (index into `returns`), its
                 // target level, and whether it taps pre-fader.
                 let mut send_targets = [(usize::MAX, 0.0_f32, false); MAX_RETURNS];
-                if pass != 2 {
+                if !is_return {
                     for (send_slot, (target, &(id, level, pre_fader))) in send_targets
                         .iter_mut()
                         .zip(&self.channels[slot_index].sends)
@@ -2016,12 +2007,17 @@ impl NoteSink for TrackMixer {
                     .iter()
                     .any(|&(index, _, _)| index != usize::MAX);
                 let output_bus = self.channels[slot_index].output_bus;
-                let group_target = if pass == 0 && output_bus != 0 {
-                    self.groups
-                        .iter()
-                        .position(|input| input.track_id == output_bus)
+                let (group_target, return_target) = if output_bus != 0 {
+                    (
+                        self.groups
+                            .iter()
+                            .position(|input| input.track_id == output_bus),
+                        self.returns
+                            .iter()
+                            .position(|input| input.track_id == output_bus),
+                    )
                 } else {
-                    None
+                    (None, None)
                 };
                 // Instrument sends tap before the group/return alignment the
                 // dry path receives, so with groups in use they would arrive
@@ -2149,9 +2145,9 @@ impl NoteSink for TrackMixer {
                     slot.sc_tap_r[..frames].copy_from_slice(&self.scratch_r[..frames]);
                 }
 
-                if pass == 0 && output_bus != 0 && group_target.is_some() {
-                    // Group-bound stems tap here: the member's signal is
-                    // aligned by the group's own stage, not the master's.
+                if output_bus != 0 && (group_target.is_some() || return_target.is_some()) {
+                    // Bus-bound stems tap here: the signal is aligned by the
+                    // target bus's stage, not by the master's.
                     if self.stem_tap_count > 0
                         && self.stem_taps[..self.stem_tap_count].contains(&track_id)
                     {
@@ -2160,13 +2156,17 @@ impl NoteSink for TrackMixer {
                             self.tap_r[i] += self.scratch_r[i];
                         }
                     }
-                    // Sum into the group bus (no master alignment yet); the
-                    // member still meters its own post-fader level. When the
-                    // group is absent (freeze/stem renders drop it), fall
-                    // through so the member sums to Master instead of going
-                    // silent.
+                    // Sum into the target bus (no master alignment yet); the
+                    // source still meters its own post-fader level. When the
+                    // bus is absent, fall through to Master.
                     if let Some(group_idx) = group_target {
                         let input = &mut self.groups[group_idx];
+                        for i in 0..frames {
+                            input.left[i] += self.scratch_l[i];
+                            input.right[i] += self.scratch_r[i];
+                        }
+                    } else if let Some(return_idx) = return_target {
+                        let input = &mut self.returns[return_idx];
                         for i in 0..frames {
                             input.left[i] += self.scratch_l[i];
                             input.right[i] += self.scratch_r[i];
@@ -2182,10 +2182,12 @@ impl NoteSink for TrackMixer {
                     slot.return_alignment.reset();
                     continue;
                 }
-                let align_delay = match pass {
-                    0 => group_latency + return_latency,
-                    1 => return_latency,
-                    _ => 0,
+                let align_delay = if is_return {
+                    0
+                } else if is_group {
+                    return_latency
+                } else {
+                    group_latency + return_latency
                 };
                 if align_delay > 0 {
                     self.channels[slot_index].return_alignment.process(
@@ -6964,6 +6966,73 @@ mod tests {
         assert!(
             offline.mixer.channels[0].delay_capacity() >= 196_000,
             "offline engines still preallocate every line"
+        );
+    }
+
+    #[test]
+    fn nested_group_buses_render_and_apply_each_stage_gain() {
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let inner = project.add_group_track("Inner").unwrap();
+        let outer = project.add_group_track("Outer").unwrap();
+        assert!(project.set_output_bus(track, Some(inner)));
+        assert!(project.set_output_bus(inner, Some(outer)));
+        project.track_mut(inner).unwrap().volume = 0.5;
+        project.track_mut(outer).unwrap().volume = 0.5;
+
+        let nested = render_project_no_alloc(&project, 24_000);
+
+        let mut flat = project.clone();
+        assert!(flat.set_output_bus(track, None));
+        let flat = render_project_no_alloc(&flat, 24_000);
+
+        let nested_rms = rms_range(&nested, 6_000, 18_000);
+        let flat_rms = rms_range(&flat, 6_000, 18_000);
+        assert!(
+            nested_rms > 0.001,
+            "nested groups must not swallow the signal: nested {nested_rms} flat {flat_rms}"
+        );
+        let ratio = nested_rms / flat_rms;
+        // Each group stage applies its 0.5 fader and the mixer's centre-pan
+        // law (1/sqrt(2)); the source track already has one centre-pan law in
+        // both renders.
+        assert!(
+            (ratio - 0.125).abs() < 0.01,
+            "each group stage must apply its fader: ratio {ratio}"
+        );
+    }
+
+    #[test]
+    fn nested_returns_and_return_into_group_render() {
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let inner = project.add_return_track("Inner").unwrap();
+        let outer = project.add_return_track("Outer").unwrap();
+        assert!(project.set_send_level(track, inner, 1.0));
+        assert!(project.set_output_bus(inner, Some(outer)));
+        let nested = render_project_no_alloc(&project, 24_000);
+
+        let mut flat = project.clone();
+        assert!(flat.set_output_bus(inner, None));
+        let flat = render_project_no_alloc(&flat, 24_000);
+        let nested_rms = rms_range(&nested, 6_000, 18_000);
+        let flat_rms = rms_range(&flat, 6_000, 18_000);
+        assert!(nested_rms > 0.01, "return chain silent: {nested_rms}");
+        assert!(
+            nested_rms < flat_rms,
+            "the extra bus stage should attenuate, not boost: {nested_rms} vs {flat_rms}"
+        );
+
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let bus = project.add_group_track("Bus").unwrap();
+        let ret = project.add_return_track("Return").unwrap();
+        assert!(project.set_send_level(track, ret, 1.0));
+        assert!(project.set_output_bus(ret, Some(bus)));
+        let nested = render_project_no_alloc(&project, 24_000);
+        assert!(
+            rms_range(&nested, 6_000, 18_000) > 0.01,
+            "return -> group must render"
         );
     }
 

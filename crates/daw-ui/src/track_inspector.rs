@@ -100,6 +100,17 @@ impl DawApp {
                     self.project.tracks.iter().filter(|t| t.is_return()).map(|t| (t.id, t.name.clone())).collect();
                 let inspector_groups: Vec<(u64, String)> =
                     self.project.tracks.iter().filter(|t| t.is_group()).map(|t| (t.id, t.name.clone())).collect();
+                let inspector_outputs: Vec<(u64, String)> = self
+                    .active_track_id()
+                    .map(|id| self.project.output_bus_targets(id))
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|id| {
+                        self.project
+                            .track(id)
+                            .map(|track| (id, track.name.clone()))
+                    })
+                    .collect();
                 // CLAP instrument state is snapshotted before borrowing the track
                 // mutably, and applied after that borrow ends.
                 let mut clap_sync_needed = false;
@@ -875,11 +886,11 @@ impl DawApp {
                         theme::card(ui, |ui| {
                         ui.label(theme::micro_heading("Sends"));
                         let mut routing_changed = false;
-                        if !track.is_group() {
+                        {
                             let current = track
                                 .output_bus
                                 .and_then(|gid| {
-                                    inspector_groups
+                                    inspector_outputs
                                         .iter()
                                         .find(|(id, _)| *id == gid)
                                         .map(|(_, name)| name.clone())
@@ -893,7 +904,7 @@ impl DawApp {
                             .small()
                             .width(160.0)
                             .tooltip(
-                                "Send this track's output to the Master bus or a group bus",
+                                "Send this track's output to the Master bus, a group bus, or a return bus",
                             )
                             .show(ui, |ui| {
                                 if ui
@@ -903,7 +914,7 @@ impl DawApp {
                                     chosen = Some(None);
                                     ui.close();
                                 }
-                                for (gid, gname) in &inspector_groups {
+                                for (gid, gname) in &inspector_outputs {
                                     if ui
                                         .selectable_label(track.output_bus == Some(*gid), gname)
                                         .clicked()
