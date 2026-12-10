@@ -69,8 +69,11 @@ impl ClipboardItem {
                     } else {
                         0.0
                     };
-                    if clip.duration_secs.is_some_and(|secs| !secs.is_finite()) {
-                        clip.duration_secs = None;
+                    if clip
+                        .source_window_secs
+                        .is_some_and(|secs| !secs.is_finite())
+                    {
+                        clip.source_window_secs = None;
                     }
                     for marker in &mut clip.warp_markers {
                         if !marker.source_secs.is_finite() {
@@ -101,8 +104,8 @@ impl ClipboardItem {
                 }
                 SelectedClip::Audio(id) => {
                     let mut c = project.audio_clip(track, id)?.clone();
-                    if c.duration_secs.is_none() {
-                        c.duration_secs = Some(
+                    if c.source_window_secs.is_none() {
+                        c.source_window_secs = Some(
                             tempo.tick_to_seconds(c.end_tick())
                                 - tempo.tick_to_seconds(c.start_tick),
                         );

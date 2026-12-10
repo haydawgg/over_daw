@@ -4378,7 +4378,7 @@ mod tests {
             .unwrap();
         {
             let stored = project.audio_clip_mut(track, clip).unwrap();
-            stored.duration_secs = Some(1.0);
+            stored.source_window_secs = Some(1.0);
             stored.pitch_semitones = 12;
             stored.stretch_mode = StretchMode::Repitch;
         }

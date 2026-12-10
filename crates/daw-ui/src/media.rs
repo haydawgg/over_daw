@@ -282,7 +282,7 @@ impl DawApp {
                         continue;
                     };
                     if let Some(clip) = self.project.audio_clip_mut(track_id, id) {
-                        clip.duration_secs = Some(buffer.duration_secs());
+                        clip.source_window_secs = Some(buffer.duration_secs());
                     }
                     // Track + clip land as one atomic undo step.
                     self.commit_edit(&before, crate::edit::Sync::NONE);
@@ -324,7 +324,7 @@ impl DawApp {
                         continue;
                     };
                     if let Some(clip) = self.project.audio_clip_mut(track_id, id) {
-                        clip.duration_secs = Some(buffer.duration_secs());
+                        clip.source_window_secs = Some(buffer.duration_secs());
                     }
                     self.commit_edit(&before, crate::edit::Sync::NONE);
                     self.selected_track_id = Some(track_id);
@@ -362,12 +362,12 @@ impl DawApp {
                                 clip.file_path = new_path.clone();
                                 // Refresh a stale/absent duration against
                                 // the newly linked file's actual length.
-                                let refresh = match clip.duration_secs {
+                                let refresh = match clip.source_window_secs {
                                     None => true,
                                     Some(duration) => clip.offset_secs + duration > new_duration,
                                 };
                                 if refresh {
-                                    clip.duration_secs =
+                                    clip.source_window_secs =
                                         Some((new_duration - clip.offset_secs).max(0.0));
                                 }
                             }

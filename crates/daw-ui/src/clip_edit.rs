@@ -366,7 +366,7 @@ mod tests {
             let c = project.audio_clip_mut(track, clip).unwrap();
             c.looped = true;
             c.loop_length_ticks = Some(1_920);
-            c.duration_secs = Some(2.0);
+            c.source_window_secs = Some(2.0);
         }
         let SelectedClip::Audio(right) = SelectedClip::Audio(clip)
             .split(&mut project, track, 2_880)
@@ -437,7 +437,7 @@ mod tests {
             let c = project.audio_clip_mut(track, clip).unwrap();
             c.looped = true;
             c.loop_length_ticks = Some(1_920);
-            c.duration_secs = Some(1.0);
+            c.source_window_secs = Some(1.0);
             c.follow_tempo = true;
         }
         assert!(SelectedClip::Audio(clip).trim_start(&mut project, track, 960));
@@ -445,7 +445,7 @@ mod tests {
         assert_eq!(clips.len(), 2);
         assert!(!clips[0].looped);
         assert!((clips[0].offset_secs - 0.5).abs() < 1e-9);
-        assert_eq!(clips[0].duration_secs, Some(0.5));
+        assert_eq!(clips[0].source_window_secs, Some(0.5));
         assert!(clips[1].looped);
         assert_eq!(clips[1].start_tick, 1_920);
         assert!((clips[1].offset_secs - 0.0).abs() < 1e-9);

@@ -233,7 +233,7 @@ impl DawApp {
             };
             clip.file_path = path.to_string_lossy().into_owned();
             clip.offset_secs = 0.0;
-            clip.duration_secs = Some(duration);
+            clip.source_window_secs = Some(duration);
             if matches!(process, ClipProcess::Reverse | ClipProcess::Pitch(_)) {
                 // Warp pins describe the previous file's timing; never
                 // apply them to the reversed/pitch-shifted audio.
@@ -282,7 +282,7 @@ mod tests {
             .unwrap();
         let mut clip = project.audio_clip(track, id).unwrap().clone();
         clip.offset_secs = offset_secs;
-        clip.duration_secs = Some(duration_secs);
+        clip.source_window_secs = Some(duration_secs);
         clip
     }
 
