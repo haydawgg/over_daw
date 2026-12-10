@@ -32,6 +32,8 @@ pub(crate) enum FilePicker {
     SaveTakeAs,
     /// Load an audio file into the sampler on `(track, role)`.
     LoadSampleAudio(u64, daw_engine::clap_host::ClapPluginRole),
+    /// Load an audio file onto a drum-rack pad `(track, pad_index)`.
+    LoadDrumPadSample(u64, usize),
     /// Add a folder to the docked sample browser.
     SampleBrowserFolder,
 }
@@ -1055,6 +1057,12 @@ impl DawApp {
                     AUDIO_EXTENSIONS,
                     None,
                 ),
+                LoadDrumPadSample(..) => (
+                    "Load Drum Pad Sample".to_owned(),
+                    "Audio files",
+                    AUDIO_EXTENSIONS,
+                    None,
+                ),
             };
             let dialog = dialog.set_title(title);
             let is_folder = matches!(request, ExportStemsFolder | SampleBrowserFolder);
@@ -1180,6 +1188,9 @@ impl DawApp {
                         false
                     }
                 };
+            }
+            LoadDrumPadSample(track_id, pad) => {
+                self.load_drum_pad_sample(track_id, pad, path, ui_time);
             }
             LoadSampleAudio(track_id, role) => match daw_engine::decode_audio_file(&path) {
                 Ok(decoded) if decoded.left.len() > daw_plugins::sampler::MAX_SAMPLE_FRAMES => {

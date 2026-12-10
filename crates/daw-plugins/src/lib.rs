@@ -12,6 +12,7 @@ use clack_plugin::plugin::{PluginDescriptor, PluginInstance};
 mod chorus;
 mod compressor;
 mod delay;
+mod drum_rack;
 mod drums;
 pub mod dsp;
 mod eq;
@@ -25,6 +26,11 @@ pub mod sampler;
 pub use chorus::Chorus;
 pub use compressor::{Compressor, gain_reduction};
 pub use delay::Delay;
+pub use drum_rack::{
+    DRUM_RACK_MAGIC, DRUM_RACK_VERSION, DrumPadMeta, DrumRack, MAX_PAD_FRAMES,
+    MAX_RACK_TOTAL_FRAMES, PAD_COUNT, RACK_BASE_KEY, clear_pad_in_state, decode_pad_peaks,
+    parse_pad_metas, update_pad_in_state,
+};
 pub use drums::Drums;
 pub use eq::Eq;
 pub use framework::{
@@ -52,6 +58,8 @@ pub const LIMITER_ID: &str = "org.overdaw.limiter";
 pub const DRUMS_ID: &str = "org.overdaw.drums";
 /// Built-in sampler's plug-in id.
 pub const SAMPLER_ID: &str = "org.overdaw.sampler";
+/// Built-in 16-pad multi-sample drum rack's plug-in id.
+pub const DRUM_RACK_ID: &str = "org.overdaw.drum-rack";
 
 /// Saved-state bytes for a built-in plug-in with some parameters changed from their
 /// defaults, e.g. a 100 %-wet reverb for a return track. `None` for unknown plug-ins.
@@ -67,6 +75,7 @@ pub fn preset_state(plugin_id: &str, overrides: &[(u32, f64)]) -> Option<Vec<u8>
         Eq::INFO,
         Limiter::INFO,
         Sampler::INFO,
+        DrumRack::INFO,
     ]
     .into_iter()
     .find(|info| info.id == plugin_id)?
@@ -81,10 +90,10 @@ pub fn preset_state(plugin_id: &str, overrides: &[(u32, f64)]) -> Option<Vec<u8>
         state.extend(spec.id.to_le_bytes());
         state.extend(value.clamp(spec.min, spec.max).to_le_bytes());
     }
-    if plugin_id == SAMPLER_ID {
-        // Explicit empty sample payload: applying a factory preset must
-        // clear any previously loaded sample (Undo back to a preset with
-        // no sample otherwise keeps the stale `extra`).
+    if plugin_id == SAMPLER_ID || plugin_id == DRUM_RACK_ID {
+        // Explicit empty extra payload: applying a factory preset must
+        // clear any previously loaded samples (Undo back to a preset with
+        // no samples otherwise keeps the stale `extra`).
         state.extend(b"ODX1");
         state.extend(0_u32.to_le_bytes());
     }
@@ -126,6 +135,7 @@ impl OverDawFactory {
                 Self::entry::<Eq>(),
                 Self::entry::<Limiter>(),
                 Self::entry::<Sampler>(),
+                Self::entry::<DrumRack>(),
             ],
         }
     }

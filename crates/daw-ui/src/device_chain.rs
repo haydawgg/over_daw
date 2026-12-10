@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use daw_core::{ClapPluginConfig, Command, MAX_TRACK_EFFECTS};
 use daw_engine::ClapParamInfo;
-use daw_engine::clap_host::{ClapPluginRole, ClapTrackCommand};
+use daw_engine::clap_host::{ClapPluginRole, ClapTrackCommand, DrumPadMeta};
 use eframe::egui;
 
 use crate::DawApp;
@@ -22,6 +22,14 @@ pub(crate) struct DeviceChainState {
     meters: HashMap<u64, f32>,
     /// Sampler waveform peaks cache: `(instance_id, blob_len, hash) -> peaks`.
     sampler_peaks: HashMap<u64, SamplerPeakCache>,
+    /// Drum-rack pad headers cache, keyed by the state blob allocation.
+    drum_rack_metas: HashMap<u64, DrumRackMetaCache>,
+    /// Currently inspected drum-rack pad (0..16).
+    pub(crate) selected_drum_pad: usize,
+    /// Pad under a sample-browser drag: `(track_id, pad_index)`.
+    pub(crate) drum_rack_pad_drop: Option<(u64, usize)>,
+    /// Uncommitted pad edits while a control is dragged.
+    drum_pad_draft: Option<(u64, usize, daw_engine::clap_host::DrumPadMeta)>,
     /// EQ handle being dragged: `(track_id, effect role, handle_index)`,
     /// locked at grab time so the band cannot switch mid-drag and two EQs
     /// on one track cannot cross-drag.
@@ -35,6 +43,11 @@ pub(crate) struct DeviceChainState {
 /// itself, so a cache hit is O(1) (no byte-wise hash of multi-MB sample
 /// blobs on every repaint) and never pins an old sample buffer alive.
 type SamplerPeakCache = (std::sync::Weak<[u8]>, usize, Vec<(f32, f32)>);
+type DrumRackMetaCache = (
+    std::sync::Weak<[u8]>,
+    usize,
+    Box<[daw_engine::clap_host::DrumPadMeta; daw_plugins::PAD_COUNT]>,
+);
 
 enum ChainRequest {
     RemoveEffect(usize),
@@ -44,6 +57,12 @@ enum ChainRequest {
     OpenEditor(ClapPluginRole),
     ToggleWindow(u64, String),
     DrumTap(u8),
+    DrumPadCommit {
+        pad: usize,
+        meta: daw_engine::clap_host::DrumPadMeta,
+    },
+    DrumPadClear(usize),
+    DrumPadLoad(usize),
 }
 
 impl DawApp {
@@ -967,6 +986,21 @@ impl DawApp {
                     self.drums_face(ui, meter, request);
                     self.compact_sliders(ui, track_id, &params, edited, param_held, role_slot);
                 }
+                crate::clap_ui::BuiltinKind::DrumRack => {
+                    let meter = self.chain_meter(instance_id);
+                    self.drum_rack_face(
+                        ui,
+                        track_id,
+                        instance_id,
+                        cfg,
+                        &params,
+                        meter,
+                        request,
+                        edited,
+                        param_held,
+                        role_slot,
+                    );
+                }
                 crate::clap_ui::BuiltinKind::Sampler => {
                     self.sampler_face(ui, instance_id, cfg, &params);
                     self.compact_sliders(ui, track_id, &params, edited, param_held, role_slot);
@@ -1272,6 +1306,386 @@ impl DawApp {
         peaks
     }
 
+    fn drum_rack_metas_for(
+        &mut self,
+        instance_id: u64,
+        cfg: &ClapPluginConfig,
+    ) -> [DrumPadMeta; daw_plugins::PAD_COUNT] {
+        let blob = &cfg.state_blob;
+        if let Some((weak, len, metas)) = self.device_chain.drum_rack_metas.get(&instance_id)
+            && *len == blob.len()
+            && weak.strong_count() > 0
+            && std::sync::Weak::ptr_eq(weak, &std::sync::Arc::downgrade(blob))
+        {
+            return (**metas).clone();
+        }
+        let metas = daw_engine::clap_host::parse_pad_metas(blob);
+        self.device_chain.drum_rack_metas.insert(
+            instance_id,
+            (
+                std::sync::Arc::downgrade(blob),
+                blob.len(),
+                Box::new(metas.clone()),
+            ),
+        );
+        metas
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn drum_rack_face(
+        &mut self,
+        ui: &mut egui::Ui,
+        track_id: u64,
+        instance_id: u64,
+        cfg: &ClapPluginConfig,
+        params: &[ClapParamInfo],
+        meter: f32,
+        request: &mut Option<ChainRequest>,
+        edited: &mut Vec<(ClapPluginRole, u32, f64)>,
+        param_held: &mut bool,
+        role_slot: ClapPluginRole,
+    ) {
+        let metas = self.drum_rack_metas_for(instance_id, cfg);
+        if self.samples.dragging {
+            self.device_chain.drum_rack_pad_drop = None;
+        }
+        let mask = meter as u32;
+        let selected = self
+            .device_chain
+            .selected_drum_pad
+            .min(daw_plugins::PAD_COUNT - 1);
+        let mut selected_now = selected;
+        let mut commit: Option<(usize, DrumPadMeta)> = None;
+        let mut discrete = false;
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                for row in [
+                    [12_usize, 13, 14, 15],
+                    [8, 9, 10, 11],
+                    [4, 5, 6, 7],
+                    [0, 1, 2, 3],
+                ] {
+                    ui.horizontal(|ui| {
+                        for pad in row {
+                            let meta = &metas[pad];
+                            let (rect, resp) = ui
+                                .allocate_exact_size(egui::vec2(58.0, 44.0), egui::Sense::click());
+                            let active = mask & (1 << pad) != 0;
+                            let painter = ui.painter_at(rect);
+                            painter.rect_filled(
+                                rect,
+                                3.0,
+                                if active {
+                                    theme::role::RECORD.gamma_multiply(0.55)
+                                } else if pad == selected {
+                                    theme::role::ACCENT.gamma_multiply(0.28)
+                                } else {
+                                    egui::Color32::from_rgb(30, 35, 44)
+                                },
+                            );
+                            let hovering_drop = self.samples.dragging
+                                && ui
+                                    .ctx()
+                                    .pointer_latest_pos()
+                                    .is_some_and(|pos| rect.contains(pos));
+                            if hovering_drop {
+                                self.device_chain.drum_rack_pad_drop = Some((track_id, pad));
+                                painter.rect_stroke(
+                                    rect,
+                                    3.0,
+                                    egui::Stroke::new(2.0, theme::role::DROP_TARGET),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+                            let name = if meta.name.is_empty() {
+                                format!("Pad {}", pad + 1)
+                            } else {
+                                meta.name.clone()
+                            };
+                            let name: String = name.chars().take(8).collect();
+                            painter.text(
+                                rect.left_top() + egui::vec2(4.0, 3.0),
+                                egui::Align2::LEFT_TOP,
+                                name,
+                                egui::FontId::proportional(10.0),
+                                theme::palette::TEXT,
+                            );
+                            painter.text(
+                                rect.left_bottom() + egui::vec2(4.0, -3.0),
+                                egui::Align2::LEFT_BOTTOM,
+                                drum_pad_key_label(pad),
+                                egui::FontId::monospace(9.0),
+                                theme::palette::TEXT_FAINT,
+                            );
+                            if meta.muted || meta.solo {
+                                painter.text(
+                                    rect.right_top() + egui::vec2(-4.0, 3.0),
+                                    egui::Align2::RIGHT_TOP,
+                                    if meta.muted { "M" } else { "S" },
+                                    egui::FontId::proportional(9.0),
+                                    if meta.muted {
+                                        theme::role::MUTE
+                                    } else {
+                                        theme::role::SOLO
+                                    },
+                                );
+                            }
+                            if resp.clicked() {
+                                selected_now = pad;
+                                *request = Some(ChainRequest::DrumTap(
+                                    daw_plugins::RACK_BASE_KEY + pad as u8,
+                                ));
+                            }
+                            resp.context_menu(|ui| {
+                                if ui.button("Load Sample…").clicked() {
+                                    *request = Some(ChainRequest::DrumPadLoad(pad));
+                                    ui.close();
+                                }
+                                if ui.button("Clear Pad").clicked() {
+                                    *request = Some(ChainRequest::DrumPadClear(pad));
+                                    ui.close();
+                                }
+                                let mut changed_meta = meta.clone();
+                                if ui.checkbox(&mut changed_meta.muted, "Mute").changed() {
+                                    *request = Some(ChainRequest::DrumPadCommit {
+                                        pad,
+                                        meta: changed_meta.clone(),
+                                    });
+                                    ui.close();
+                                }
+                                if ui.checkbox(&mut changed_meta.solo, "Solo").changed() {
+                                    *request = Some(ChainRequest::DrumPadCommit {
+                                        pad,
+                                        meta: changed_meta,
+                                    });
+                                    ui.close();
+                                }
+                            });
+                        }
+                    });
+                }
+            });
+            ui.separator();
+            ui.vertical(|ui| {
+                ui.set_width(230.0);
+                let mut meta = match &self.device_chain.drum_pad_draft {
+                    Some((draft_instance, draft_pad, meta))
+                        if *draft_instance == instance_id && *draft_pad == selected =>
+                    {
+                        meta.clone()
+                    }
+                    _ => metas[selected].clone(),
+                };
+                ui.strong(format!(
+                    "Pad {} · {}",
+                    selected + 1,
+                    drum_pad_key_label(selected)
+                ));
+                let peaks =
+                    daw_engine::clap_host::decode_pad_peaks(cfg.state_blob.as_ref(), selected, 96);
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(220.0, 48.0), egui::Sense::hover());
+                let painter = ui.painter_at(rect);
+                painter.rect_filled(rect, 3.0, egui::Color32::from_rgb(18, 22, 28));
+                if peaks.is_empty() {
+                    ui.weak("Drop a sample on a pad, or Load Sample…");
+                } else {
+                    let mid = rect.center().y;
+                    for (index, (lo, hi)) in peaks.iter().enumerate() {
+                        let x =
+                            rect.left() + (index as f32 / peaks.len().max(1) as f32) * rect.width();
+                        painter.vline(
+                            x,
+                            (mid - hi * rect.height() * 0.45)..=(mid - lo * rect.height() * 0.45),
+                            egui::Stroke::new(1.0, theme::role::ACCENT),
+                        );
+                    }
+                    for frac in [meta.start_frac, meta.end_frac] {
+                        let x = rect.left() + frac.clamp(0.0, 1.0) * rect.width();
+                        painter.vline(
+                            x,
+                            rect.y_range(),
+                            egui::Stroke::new(1.5, theme::role::RECORD),
+                        );
+                    }
+                }
+                let mut changed = false;
+                let mut row = |ui: &mut egui::Ui,
+                               label: &str,
+                               value: &mut f32,
+                               range: std::ops::RangeInclusive<f32>,
+                               suffix: &'static str| {
+                    ui.horizontal(|ui| {
+                        theme::caption_fixed(ui, label);
+                        let resp = ui.add(
+                            egui::DragValue::new(value)
+                                .range(range)
+                                .speed(0.05)
+                                .custom_formatter(move |v, _| format!("{v:.2}{suffix}")),
+                        );
+                        changed |= resp.changed();
+                        discrete |= resp.drag_stopped();
+                    });
+                };
+                row(ui, "Gain", &mut meta.gain_db, -24.0..=6.0, " dB");
+                row(ui, "Pan", &mut meta.pan, -1.0..=1.0, "");
+                row(ui, "Pitch", &mut meta.pitch_semitones, -24.0..=24.0, " st");
+                row(ui, "Start", &mut meta.start_frac, 0.0..=1.0, "");
+                row(ui, "End", &mut meta.end_frac, 0.0..=1.0, "");
+                row(ui, "Decay", &mut meta.decay_secs, 0.0..=10.0, " s");
+                discrete |= ui.checkbox(&mut meta.one_shot, "One-Shot").changed();
+                discrete |= ui.checkbox(&mut meta.reverse, "Reverse").changed();
+                let mut choke = i32::from(meta.choke_group);
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut choke)
+                            .range(0..=4)
+                            .prefix("Choke "),
+                    )
+                    .changed()
+                {
+                    meta.choke_group = u8::try_from(choke).unwrap_or(0);
+                    changed = true;
+                }
+                if meta.end_frac <= meta.start_frac {
+                    meta.end_frac = (meta.start_frac + 0.01).min(1.0);
+                }
+                if changed {
+                    self.device_chain.drum_pad_draft = Some((instance_id, selected, meta.clone()));
+                }
+                if discrete || (changed && !ui.input(|i| i.pointer.primary_down())) {
+                    commit = Some((selected, meta.clone()));
+                    self.device_chain.drum_pad_draft = None;
+                }
+                ui.horizontal(|ui| {
+                    if ui.add(Button::new("Load Sample…").small()).clicked() {
+                        *request = Some(ChainRequest::DrumPadLoad(selected));
+                    }
+                    if ui.add(Button::danger("Clear Pad").small()).clicked() {
+                        *request = Some(ChainRequest::DrumPadClear(selected));
+                    }
+                });
+            });
+        });
+        ui.horizontal_wrapped(|ui| {
+            for id in [16_u32, 17, 18, 19] {
+                let Some(param) = params.iter().find(|p| p.id == id) else {
+                    continue;
+                };
+                let mut value = param.value;
+                let resp = ui.add(
+                    egui::Slider::new(&mut value, param.min_value..=param.max_value)
+                        .text(&param.name),
+                );
+                let primary_held =
+                    resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down());
+                *param_held |= resp.dragged() || primary_held;
+                if resp.dragged() || primary_held {
+                    self.queue_param_auto_write(track_id, role_slot, param, value);
+                }
+                if resp.changed() {
+                    edited.push((role_slot, id, value));
+                }
+            }
+        });
+        if let Some((pad, meta)) = commit {
+            *request = Some(ChainRequest::DrumPadCommit { pad, meta });
+        }
+        self.device_chain.selected_drum_pad = selected_now;
+    }
+
+    fn commit_drum_pad_meta(&mut self, track_id: u64, pad: usize, meta: DrumPadMeta, ui_time: f64) {
+        self.snapshot_clap_states_into_project();
+        let before = self.project.clone();
+        let Some(cfg) = self
+            .project
+            .track_mut(track_id)
+            .and_then(|track| track.clap_instrument.as_mut())
+        else {
+            return;
+        };
+        cfg.state_blob =
+            daw_engine::clap_host::update_pad_in_state(&cfg.state_blob, pad, &meta, None).into();
+        self.history.record_snapshot(&before);
+        self.sync_clap_plugins_to_engine(Some(ui_time));
+        self.sync_sequence_to_engine();
+        self.update_dirty_state();
+    }
+
+    fn commit_drum_pad_clear(&mut self, track_id: u64, pad: usize, ui_time: f64) {
+        self.snapshot_clap_states_into_project();
+        let before = self.project.clone();
+        let Some(cfg) = self
+            .project
+            .track_mut(track_id)
+            .and_then(|track| track.clap_instrument.as_mut())
+        else {
+            return;
+        };
+        cfg.state_blob = daw_engine::clap_host::clear_pad_in_state(&cfg.state_blob, pad).into();
+        self.history.record_snapshot(&before);
+        self.sync_clap_plugins_to_engine(Some(ui_time));
+        self.sync_sequence_to_engine();
+        self.update_dirty_state();
+    }
+
+    /// Decodes `path` and loads it onto one drum-rack pad as one undo step.
+    pub(crate) fn load_drum_pad_sample(
+        &mut self,
+        track_id: u64,
+        pad: usize,
+        path: std::path::PathBuf,
+        ui_time: f64,
+    ) {
+        match daw_engine::decode_audio_file(&path) {
+            Ok(decoded) => {
+                let frames = decoded.left.len().min(decoded.right.len());
+                if frames > daw_plugins::MAX_PAD_FRAMES {
+                    self.set_status(
+                        format!(
+                            "Sample is too long for a drum pad ({} frames, max {})",
+                            frames,
+                            daw_plugins::MAX_PAD_FRAMES
+                        ),
+                        true,
+                        ui_time,
+                    );
+                    return;
+                }
+                let name = crate::project_files::media_name(&path);
+                self.snapshot_clap_states_into_project();
+                let before = self.project.clone();
+                let Some(cfg) = self
+                    .project
+                    .track_mut(track_id)
+                    .and_then(|track| track.clap_instrument.as_mut())
+                else {
+                    return;
+                };
+                let metas = daw_engine::clap_host::parse_pad_metas(&cfg.state_blob);
+                let mut meta = metas[pad].clone();
+                meta.name = name;
+                cfg.state_blob = daw_engine::clap_host::update_pad_in_state(
+                    &cfg.state_blob,
+                    pad,
+                    &meta,
+                    Some((decoded.sample_rate, &decoded.left, &decoded.right)),
+                )
+                .into();
+                self.history.record_snapshot(&before);
+                self.sync_clap_plugins_to_engine(Some(ui_time));
+                self.sync_sequence_to_engine();
+                self.update_dirty_state();
+                self.set_status(
+                    format!("Loaded sample onto drum pad {}", pad + 1),
+                    false,
+                    ui_time,
+                );
+            }
+            Err(err) => self.set_status(format!("Couldn't load the sample: {err}"), true, ui_time),
+        }
+    }
+
     fn apply_chain_request(&mut self, track_id: u64, request: ChainRequest, ui_time: f64) {
         match request {
             ChainRequest::ToggleBypass(slot) => {
@@ -1446,8 +1860,28 @@ impl DawApp {
                     pitch: key,
                 });
             }
+            ChainRequest::DrumPadCommit { pad, meta } => {
+                self.commit_drum_pad_meta(track_id, pad, meta, ui_time);
+            }
+            ChainRequest::DrumPadClear(pad) => {
+                self.commit_drum_pad_clear(track_id, pad, ui_time);
+            }
+            ChainRequest::DrumPadLoad(pad) => {
+                self.files.picker = Some(crate::project_files::FilePicker::LoadDrumPadSample(
+                    track_id, pad,
+                ));
+            }
         }
     }
+}
+
+/// Pad label matching the rack's `C1..D#2` range (pad 0 = C1).
+fn drum_pad_key_label(pad: usize) -> String {
+    const NOTES: [&str; 12] = [
+        "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+    ];
+    let octave = 1 + pad / 12;
+    format!("{}{octave}", NOTES[pad % 12])
 }
 
 /// GM drum key → PIECES index (mirrors `daw_plugins::drums::Piece::index`).

@@ -2446,7 +2446,10 @@ impl eframe::App for DawApp {
             // candidate once and branch inside it: taking again in an
             // else-if made the new-track branch unreachable.
             if let Some(path) = self.samples.drop_candidate.take() {
-                if let Some((track_id, tick)) = self.timeline.file_drop_target {
+                if let Some((track_id, pad)) = self.device_chain.drum_rack_pad_drop.take() {
+                    self.stop_sample_preview();
+                    self.load_drum_pad_sample(track_id, pad, path, ui_time);
+                } else if let Some((track_id, tick)) = self.timeline.file_drop_target {
                     self.stop_sample_preview();
                     self.import_audio_at(path, track_id, tick);
                 } else if let Some(tick) = self.timeline.file_drop_new_track_tick {

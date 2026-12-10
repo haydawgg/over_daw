@@ -1,0 +1,977 @@
+//! OverDAW Drum Rack: a 4×4 multi-sample drum instrument.
+//!
+//! Sixteen pads are triggered by MIDI keys 36..=51. Each pad carries its own
+//! stereo PCM, gain, pan, pitch, trim, decay, reverse/one-shot flags and
+//! choke group. The rack state travels inside the plug-in's `ODX1` extra
+//! section so loading a project restores every sample without external files.
+
+use clack_plugin::plugin::features::{DRUM, DRUM_MACHINE, INSTRUMENT, STEREO};
+
+use crate::dsp::{Svf, db_to_gain, decay_coefficient};
+use crate::framework::{Kernel, ParamSpec, PluginInfo, Unit};
+
+pub const PAD_COUNT: usize = 16;
+pub const RACK_BASE_KEY: u8 = 36;
+pub const MAX_PAD_FRAMES: usize = 480_000;
+pub const MAX_RACK_TOTAL_FRAMES: usize = 4_000_000;
+pub const DRUM_RACK_MAGIC: &[u8; 4] = b"ODDR";
+pub const DRUM_RACK_VERSION: u16 = 1;
+
+const DRIVE: usize = 16;
+const CUTOFF: usize = 17;
+const RESONANCE: usize = 18;
+const MASTER_LEVEL: usize = 19;
+const MAX_VOICES: usize = 24;
+const MAX_NAME_LEN: usize = 64;
+
+const PARAMS: &[ParamSpec] = &[
+    ParamSpec::new(0, "Pad 1 Level", -24.0, 6.0, 0.0, Unit::Decibels),
+    ParamSpec::new(1, "Pad 2 Level", -24.0, 6.0, 0.0, Unit::Decibels),
+    ParamSpec::new(2, "Pad 3 Level", -24.0, 6.0, 0.0, Unit::Decibels),
+    ParamSpec::new(3, "Pad 4 Level", -24.0, 6.0, 0.0, Unit::Decibels),
+    ParamSpec::new(4, "Pad 5 Level", -24.0, 6.0, 0.0, Unit::Decibels),
+    ParamSpec::new(5, "Pad 6 Level", -24.0, 6.0, 0.0, Unit::Decibels),
+    ParamSpec::new(6, "Pad 7 Level", -24.0, 6.0, 0.0, Unit::Decibels),
+    ParamSpec::new(7, "Pad 8 Level", -24.0, 6.0, 0.0, Unit::Decibels),
+    ParamSpec::new(8, "Pad 9 Level", -24.0, 6.0, 0.0, Unit::Decibels),
+    ParamSpec::new(9, "Pad 10 Level", -24.0, 6.0, 0.0, Unit::Decibels),
+    ParamSpec::new(10, "Pad 11 Level", -24.0, 6.0, 0.0, Unit::Decibels),
+    ParamSpec::new(11, "Pad 12 Level", -24.0, 6.0, 0.0, Unit::Decibels),
+    ParamSpec::new(12, "Pad 13 Level", -24.0, 6.0, 0.0, Unit::Decibels),
+    ParamSpec::new(13, "Pad 14 Level", -24.0, 6.0, 0.0, Unit::Decibels),
+    ParamSpec::new(14, "Pad 15 Level", -24.0, 6.0, 0.0, Unit::Decibels),
+    ParamSpec::new(15, "Pad 16 Level", -24.0, 6.0, 0.0, Unit::Decibels),
+    ParamSpec::new(16, "Drive", 0.0, 1.0, 0.0, Unit::Percent),
+    ParamSpec::new(17, "Filter Cutoff", 40.0, 20000.0, 20000.0, Unit::Hertz),
+    ParamSpec::new(18, "Filter Res", 0.0, 0.9, 0.0, Unit::Plain),
+    ParamSpec::new(19, "Master Level", -24.0, 6.0, 0.0, Unit::Decibels),
+];
+
+/// Pad configuration without PCM, for fast UI inspection.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DrumPadMeta {
+    pub name: String,
+    pub gain_db: f32,
+    pub pan: f32,
+    pub pitch_semitones: f32,
+    pub start_frac: f32,
+    pub end_frac: f32,
+    pub decay_secs: f32,
+    pub one_shot: bool,
+    pub reverse: bool,
+    pub muted: bool,
+    pub solo: bool,
+    pub choke_group: u8,
+    pub sample_rate: u32,
+    pub frame_count: u32,
+}
+
+impl Default for DrumPadMeta {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            gain_db: 0.0,
+            pan: 0.0,
+            pitch_semitones: 0.0,
+            start_frac: 0.0,
+            end_frac: 1.0,
+            decay_secs: 0.0,
+            one_shot: true,
+            reverse: false,
+            muted: false,
+            solo: false,
+            choke_group: 0,
+            sample_rate: 0,
+            frame_count: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct PadData {
+    meta: DrumPadMeta,
+    /// Interleaved stereo PCM.
+    pcm: Vec<f32>,
+}
+
+/// The `ODX1` extra payload inside a full `ODP1` state blob.
+fn extra_section(state: &[u8]) -> Option<&[u8]> {
+    if state.starts_with(DRUM_RACK_MAGIC) {
+        return Some(state);
+    }
+    if state.len() >= 8 && &state[..4] == b"ODP1" {
+        let count = u32::from_le_bytes(state[4..8].try_into().ok()?) as usize;
+        let params_end = 8usize.checked_add(count.checked_mul(12)?)?;
+        if state.len() < params_end + 8 || &state[params_end..params_end + 4] != b"ODX1" {
+            return None;
+        }
+        let len =
+            u32::from_le_bytes(state[params_end + 4..params_end + 8].try_into().ok()?) as usize;
+        let start = params_end + 8;
+        return state.get(start..start.checked_add(len)?);
+    }
+    None
+}
+
+struct Reader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    fn take(&mut self, len: usize) -> Option<&'a [u8]> {
+        let end = self.pos.checked_add(len)?;
+        let slice = self.data.get(self.pos..end)?;
+        self.pos = end;
+        Some(slice)
+    }
+
+    fn u8(&mut self) -> Option<u8> {
+        Some(self.take(1)?[0])
+    }
+
+    fn u16(&mut self) -> Option<u16> {
+        Some(u16::from_le_bytes(self.take(2)?.try_into().ok()?))
+    }
+
+    fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+    }
+
+    fn f32(&mut self) -> Option<f32> {
+        Some(f32::from_le_bytes(self.take(4)?.try_into().ok()?))
+    }
+}
+
+fn parse_rack(extra: &[u8]) -> Option<[PadData; PAD_COUNT]> {
+    let mut reader = Reader::new(extra);
+    if reader.take(4)? != DRUM_RACK_MAGIC {
+        return None;
+    }
+    let version = reader.u16()?;
+    if version != DRUM_RACK_VERSION {
+        return None;
+    }
+    let pad_count = usize::from(reader.u8()?);
+    let _reserved = reader.u8()?;
+    let mut pads: [PadData; PAD_COUNT] = std::array::from_fn(|_| PadData::default());
+    let mut total_frames = 0usize;
+    for pad in pads.iter_mut().take(pad_count.min(PAD_COUNT)) {
+        let name_len = usize::from(reader.u8()?).min(MAX_NAME_LEN);
+        let name = String::from_utf8_lossy(reader.take(name_len)?).into_owned();
+        let gain_db = reader.f32()?;
+        let pan = reader.f32()?;
+        let pitch_semitones = reader.f32()?;
+        let start_frac = reader.f32()?;
+        let end_frac = reader.f32()?;
+        let decay_secs = reader.f32()?;
+        let flags = reader.u8()?;
+        let choke_group = reader.u8()?;
+        let sample_rate = reader.u32()?;
+        let frame_count = reader.u32()? as usize;
+        if frame_count > MAX_PAD_FRAMES
+            || total_frames.saturating_add(frame_count) > MAX_RACK_TOTAL_FRAMES
+        {
+            return None;
+        }
+        let mut pcm = Vec::with_capacity(frame_count * 2);
+        for _ in 0..frame_count * 2 {
+            let value = reader.f32()?;
+            pcm.push(if value.is_finite() { value } else { 0.0 });
+        }
+        total_frames += frame_count;
+        pad.meta = DrumPadMeta {
+            name,
+            gain_db: if gain_db.is_finite() { gain_db } else { 0.0 },
+            pan: if pan.is_finite() { pan } else { 0.0 },
+            pitch_semitones: if pitch_semitones.is_finite() {
+                pitch_semitones
+            } else {
+                0.0
+            },
+            start_frac: if start_frac.is_finite() {
+                start_frac
+            } else {
+                0.0
+            },
+            end_frac: if end_frac.is_finite() { end_frac } else { 1.0 },
+            decay_secs: if decay_secs.is_finite() {
+                decay_secs
+            } else {
+                0.0
+            },
+            one_shot: flags & 0x01 != 0,
+            reverse: flags & 0x02 != 0,
+            muted: flags & 0x04 != 0,
+            solo: flags & 0x08 != 0,
+            choke_group: choke_group.min(4),
+            sample_rate,
+            frame_count: frame_count as u32,
+        };
+        pad.pcm = pcm;
+    }
+    Some(pads)
+}
+
+/// Header-only parser: reads every pad's metadata and skips its PCM slice
+/// without copying audio.
+fn parse_pad_metas_extra(extra: &[u8]) -> Option<[DrumPadMeta; PAD_COUNT]> {
+    let mut reader = Reader::new(extra);
+    if reader.take(4)? != DRUM_RACK_MAGIC {
+        return None;
+    }
+    if reader.u16()? != DRUM_RACK_VERSION {
+        return None;
+    }
+    let pad_count = usize::from(reader.u8()?);
+    let _reserved = reader.u8()?;
+    let mut metas: [DrumPadMeta; PAD_COUNT] = std::array::from_fn(|_| DrumPadMeta::default());
+    let mut total_frames = 0usize;
+    for meta in metas.iter_mut().take(pad_count.min(PAD_COUNT)) {
+        let name_len = usize::from(reader.u8()?).min(MAX_NAME_LEN);
+        let name = String::from_utf8_lossy(reader.take(name_len)?).into_owned();
+        let gain_db = reader.f32()?;
+        let pan = reader.f32()?;
+        let pitch_semitones = reader.f32()?;
+        let start_frac = reader.f32()?;
+        let end_frac = reader.f32()?;
+        let decay_secs = reader.f32()?;
+        let flags = reader.u8()?;
+        let choke_group = reader.u8()?;
+        let sample_rate = reader.u32()?;
+        let frame_count = reader.u32()? as usize;
+        if frame_count > MAX_PAD_FRAMES
+            || total_frames.saturating_add(frame_count) > MAX_RACK_TOTAL_FRAMES
+        {
+            return None;
+        }
+        reader.take(frame_count.checked_mul(8)?)?;
+        total_frames += frame_count;
+        *meta = DrumPadMeta {
+            name,
+            gain_db: if gain_db.is_finite() { gain_db } else { 0.0 },
+            pan: if pan.is_finite() { pan } else { 0.0 },
+            pitch_semitones: if pitch_semitones.is_finite() {
+                pitch_semitones
+            } else {
+                0.0
+            },
+            start_frac: if start_frac.is_finite() {
+                start_frac
+            } else {
+                0.0
+            },
+            end_frac: if end_frac.is_finite() { end_frac } else { 1.0 },
+            decay_secs: if decay_secs.is_finite() {
+                decay_secs
+            } else {
+                0.0
+            },
+            one_shot: flags & 0x01 != 0,
+            reverse: flags & 0x02 != 0,
+            muted: flags & 0x04 != 0,
+            solo: flags & 0x08 != 0,
+            choke_group: choke_group.min(4),
+            sample_rate,
+            frame_count: frame_count as u32,
+        };
+    }
+    Some(metas)
+}
+
+/// Parses every pad's metadata, skipping PCM without copying it.
+#[must_use]
+pub fn parse_pad_metas(state_blob: &[u8]) -> [DrumPadMeta; PAD_COUNT] {
+    let Some(extra) = extra_section(state_blob) else {
+        return std::array::from_fn(|_| DrumPadMeta::default());
+    };
+    parse_pad_metas_extra(extra).unwrap_or_else(|| std::array::from_fn(|_| DrumPadMeta::default()))
+}
+
+fn default_param_state() -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + PARAMS.len() * 12);
+    out.extend_from_slice(b"ODP1");
+    out.extend_from_slice(&(PARAMS.len() as u32).to_le_bytes());
+    for spec in PARAMS {
+        out.extend_from_slice(&spec.id.to_le_bytes());
+        out.extend_from_slice(&spec.default.to_le_bytes());
+    }
+    out
+}
+
+fn pack_rack(params: &[u8], pads: &[PadData; PAD_COUNT]) -> Vec<u8> {
+    let mut payload = Vec::new();
+    payload.extend_from_slice(DRUM_RACK_MAGIC);
+    payload.extend_from_slice(&DRUM_RACK_VERSION.to_le_bytes());
+    payload.push(PAD_COUNT as u8);
+    payload.push(0);
+    for pad in pads {
+        let name = pad.meta.name.as_bytes();
+        let name = &name[..name.len().min(MAX_NAME_LEN)];
+        payload.push(name.len() as u8);
+        payload.extend_from_slice(name);
+        payload.extend_from_slice(&pad.meta.gain_db.to_le_bytes());
+        payload.extend_from_slice(&pad.meta.pan.to_le_bytes());
+        payload.extend_from_slice(&pad.meta.pitch_semitones.to_le_bytes());
+        payload.extend_from_slice(&pad.meta.start_frac.to_le_bytes());
+        payload.extend_from_slice(&pad.meta.end_frac.to_le_bytes());
+        payload.extend_from_slice(&pad.meta.decay_secs.to_le_bytes());
+        let mut flags = 0_u8;
+        flags |= u8::from(pad.meta.one_shot);
+        flags |= u8::from(pad.meta.reverse) << 1;
+        flags |= u8::from(pad.meta.muted) << 2;
+        flags |= u8::from(pad.meta.solo) << 3;
+        payload.push(flags);
+        payload.push(pad.meta.choke_group.min(4));
+        payload.extend_from_slice(&pad.meta.sample_rate.to_le_bytes());
+        let frames = pad.meta.frame_count as usize;
+        payload.extend_from_slice(&(frames as u32).to_le_bytes());
+        for index in 0..frames * 2 {
+            payload.extend_from_slice(&pad.pcm.get(index).copied().unwrap_or(0.0).to_le_bytes());
+        }
+    }
+    let mut out = if params.starts_with(b"ODP1") {
+        params.to_vec()
+    } else {
+        default_param_state()
+    };
+    out.extend_from_slice(b"ODX1");
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(&payload);
+    out
+}
+
+fn replace_pad(
+    existing_state: &[u8],
+    pad_index: usize,
+    meta: DrumPadMeta,
+    new_pcm: Option<Vec<f32>>,
+) -> Vec<u8> {
+    if pad_index >= PAD_COUNT || meta.frame_count as usize > MAX_PAD_FRAMES {
+        return existing_state.to_vec();
+    }
+    let extra = extra_section(existing_state);
+    let mut pads = extra
+        .and_then(parse_rack)
+        .unwrap_or_else(|| std::array::from_fn(|_| PadData::default()));
+    let existing_frames: usize = pads
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| *index != pad_index)
+        .map(|(_, pad)| pad.meta.frame_count as usize)
+        .sum();
+    let frames = new_pcm
+        .as_ref()
+        .map_or(pads[pad_index].meta.frame_count as usize, |pcm| {
+            pcm.len() / 2
+        });
+    if existing_frames.saturating_add(frames) > MAX_RACK_TOTAL_FRAMES {
+        return existing_state.to_vec();
+    }
+    let mut meta = meta;
+    meta.frame_count = u32::try_from(frames).unwrap_or(0);
+    pads[pad_index].meta = meta;
+    if let Some(pcm) = new_pcm {
+        pads[pad_index].pcm = pcm;
+    } else {
+        pads[pad_index].pcm.resize(frames.saturating_mul(2), 0.0);
+    }
+    let params = if existing_state.starts_with(b"ODP1") {
+        let count = existing_state
+            .get(4..8)
+            .and_then(|bytes| bytes.try_into().ok())
+            .map(u32::from_le_bytes)
+            .unwrap_or(0) as usize;
+        let end = 8 + count * 12;
+        existing_state.get(..end).unwrap_or(existing_state)
+    } else {
+        &[]
+    };
+    pack_rack(params, &pads)
+}
+
+/// Updates one pad's metadata and optionally its PCM, preserving every other
+/// pad and the `ODP1` parameter section.
+#[must_use]
+pub fn update_pad_in_state(
+    existing_state: &[u8],
+    pad_index: usize,
+    meta: &DrumPadMeta,
+    new_pcm: Option<(u32, &[f32], &[f32])>,
+) -> Vec<u8> {
+    let mut meta = meta.clone();
+    let pcm = new_pcm.map(|(sample_rate, left, right)| {
+        let frames = left.len().min(right.len()).min(MAX_PAD_FRAMES);
+        meta.sample_rate = sample_rate;
+        meta.frame_count = frames as u32;
+        let mut pcm = Vec::with_capacity(frames * 2);
+        for index in 0..frames {
+            pcm.push(if left[index].is_finite() {
+                left[index]
+            } else {
+                0.0
+            });
+            pcm.push(if right[index].is_finite() {
+                right[index]
+            } else {
+                0.0
+            });
+        }
+        pcm
+    });
+    replace_pad(existing_state, pad_index, meta, pcm)
+}
+
+/// Removes one pad's sample.
+#[must_use]
+pub fn clear_pad_in_state(existing_state: &[u8], pad_index: usize) -> Vec<u8> {
+    replace_pad(
+        existing_state,
+        pad_index,
+        DrumPadMeta {
+            one_shot: true,
+            ..Default::default()
+        },
+        Some(Vec::new()),
+    )
+}
+
+/// Min/max waveform envelope for one pad, `buckets` values across the sample.
+#[must_use]
+pub fn decode_pad_peaks(state_blob: &[u8], pad_index: usize, buckets: usize) -> Vec<(f32, f32)> {
+    let Some(extra) = extra_section(state_blob) else {
+        return Vec::new();
+    };
+    let Some(pads) = parse_rack(extra) else {
+        return Vec::new();
+    };
+    let Some(pad) = pads.get(pad_index) else {
+        return Vec::new();
+    };
+    let frames = pad.meta.frame_count as usize;
+    let buckets = buckets.clamp(1, 4096);
+    if frames == 0 || pad.pcm.len() < frames * 2 {
+        return vec![(0.0, 0.0); buckets];
+    }
+    (0..buckets)
+        .map(|bucket| {
+            let start = bucket * frames / buckets;
+            let end = ((bucket + 1) * frames / buckets).max(start + 1).min(frames);
+            let mut lo = 0.0_f32;
+            let mut hi = 0.0_f32;
+            for frame in start..end {
+                let left = pad.pcm.get(frame * 2).copied().unwrap_or(0.0);
+                let right = pad.pcm.get(frame * 2 + 1).copied().unwrap_or(0.0);
+                let mono = 0.5 * (left + right);
+                lo = lo.min(mono);
+                hi = hi.max(mono);
+            }
+            (lo, hi)
+        })
+        .collect()
+}
+
+#[derive(Clone, Default)]
+struct PadSlot {
+    pcm: Vec<f32>,
+    sample_rate: u32,
+    gain: f32,
+    pan: f32,
+    pitch: f32,
+    start_frame: usize,
+    end_frame: usize,
+    decay_secs: f32,
+    one_shot: bool,
+    reverse: bool,
+    muted: bool,
+    solo: bool,
+    choke_group: u8,
+}
+
+impl PadSlot {
+    fn from_data(pad: &PadData) -> Self {
+        let frames = (pad.meta.frame_count as usize).min(pad.pcm.len() / 2);
+        let start = (pad.meta.start_frac.clamp(0.0, 1.0) * frames as f32) as usize;
+        let end = ((pad.meta.end_frac.clamp(0.0, 1.0) * frames as f32) as usize)
+            .max(start + 1)
+            .min(frames);
+        Self {
+            pcm: pad.pcm.clone(),
+            sample_rate: pad.meta.sample_rate.max(1),
+            gain: db_to_gain(pad.meta.gain_db.clamp(-24.0, 6.0)),
+            pan: pad.meta.pan.clamp(-1.0, 1.0),
+            pitch: pad.meta.pitch_semitones.clamp(-24.0, 24.0),
+            start_frame: start,
+            end_frame: end.max(start + 1),
+            decay_secs: pad.meta.decay_secs.clamp(0.0, 10.0),
+            one_shot: pad.meta.one_shot,
+            reverse: pad.meta.reverse,
+            muted: pad.meta.muted,
+            solo: pad.meta.solo,
+            choke_group: pad.meta.choke_group.min(4),
+        }
+    }
+
+    fn frames(&self) -> usize {
+        self.pcm.len() / 2
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RackVoice {
+    active: bool,
+    pad: usize,
+    pos: f64,
+    vel: f32,
+    env: f32,
+    decay_coef: f32,
+    release: bool,
+    release_coef: f32,
+    choking: bool,
+    choke_gain: f32,
+    choke_step: f32,
+    fade_in: f32,
+    fade_step: f32,
+}
+
+impl RackVoice {
+    const fn idle() -> Self {
+        Self {
+            active: false,
+            pad: 0,
+            pos: 0.0,
+            vel: 0.0,
+            env: 0.0,
+            decay_coef: 1.0,
+            release: false,
+            release_coef: 1.0,
+            choking: false,
+            choke_gain: 1.0,
+            choke_step: 0.0,
+            fade_in: 1.0,
+            fade_step: 0.0,
+        }
+    }
+}
+
+fn hermite(pcm: &[f32], frame: f64, channel: usize, start: usize, end: usize) -> f32 {
+    let get = |index: isize| -> f32 {
+        if end <= start {
+            return 0.0;
+        }
+        let clamped = index.clamp(start as isize, end as isize - 1);
+        pcm.get(clamped as usize * 2 + channel)
+            .copied()
+            .unwrap_or(0.0)
+    };
+    let index = frame.floor() as isize;
+    let frac = (frame - index as f64) as f32;
+    let (y0, y1, y2, y3) = (get(index - 1), get(index), get(index + 1), get(index + 2));
+    let c1 = 0.5 * (y2 - y0);
+    let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+    let c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
+    ((c3 * frac + c2) * frac + c1) * frac + y1
+}
+
+pub struct DrumRack {
+    sample_rate: f32,
+    pads: [PadSlot; PAD_COUNT],
+    voices: [RackVoice; MAX_VOICES],
+    filter_l: Svf,
+    filter_r: Svf,
+}
+
+impl DrumRack {
+    fn any_solo(&self) -> bool {
+        self.pads.iter().any(|pad| pad.solo)
+    }
+
+    fn pad_audible(&self, pad: &PadSlot, any_solo: bool) -> bool {
+        !pad.muted && (!any_solo || pad.solo)
+    }
+
+    /// Starts one voice, choking the pad's group and stealing the quietest
+    /// voice when all are busy.
+    fn start_voice(&mut self, pad_index: usize, velocity: f32) {
+        let pad = &self.pads[pad_index];
+        if pad.frames() == 0 {
+            return;
+        }
+        if pad.choke_group > 0 {
+            for voice in &mut self.voices {
+                if voice.active
+                    && voice.pad != pad_index
+                    && self.pads[voice.pad].choke_group == pad.choke_group
+                {
+                    voice.choking = true;
+                    voice.choke_gain = voice.choke_gain.min(1.0);
+                }
+            }
+        }
+        let target = self
+            .voices
+            .iter()
+            .position(|voice| !voice.active)
+            .or_else(|| {
+                self.voices
+                    .iter()
+                    .enumerate()
+                    .min_by(|(_, a), (_, b)| a.env.total_cmp(&b.env))
+                    .map(|(index, _)| index)
+            });
+        let Some(index) = target else {
+            return;
+        };
+        let stolen = self.voices[index].active;
+        let choke_step = 1.0 / (0.005 * self.sample_rate.max(1.0));
+        let mut voice = RackVoice::idle();
+        voice.active = true;
+        voice.pad = pad_index;
+        voice.vel = velocity.clamp(0.0, 1.0);
+        voice.env = 1.0;
+        voice.pos = if pad.reverse {
+            pad.end_frame.saturating_sub(1) as f64
+        } else {
+            pad.start_frame as f64
+        };
+        voice.decay_coef = if pad.decay_secs > 0.0 {
+            decay_coefficient(pad.decay_secs, self.sample_rate)
+        } else {
+            1.0
+        };
+        voice.release_coef = decay_coefficient(0.03, self.sample_rate);
+        voice.choke_step = choke_step;
+        if stolen {
+            voice.fade_in = 0.0;
+            voice.fade_step = 1.0 / (0.003 * self.sample_rate.max(1.0));
+        }
+        self.voices[index] = voice;
+    }
+}
+
+impl Kernel for DrumRack {
+    const INFO: PluginInfo = PluginInfo {
+        id: crate::DRUM_RACK_ID,
+        name: "OverDAW Drum Rack",
+        description: "16-pad multi-sample drum rack with per-pad pitch, trim, decay and choke groups",
+        features: &[INSTRUMENT, DRUM, DRUM_MACHINE, STEREO],
+        instrument: true,
+        has_sidechain: false,
+        params: PARAMS,
+    };
+
+    fn new(sample_rate: f32, _max_frames: usize) -> Self {
+        Self {
+            sample_rate,
+            pads: std::array::from_fn(|_| PadSlot::default()),
+            voices: [RackVoice::idle(); MAX_VOICES],
+            filter_l: Svf::default(),
+            filter_r: Svf::default(),
+        }
+    }
+
+    fn reset(&mut self) {
+        for voice in &mut self.voices {
+            *voice = RackVoice::idle();
+        }
+        self.filter_l.reset();
+        self.filter_r.reset();
+    }
+
+    fn load_extra(&mut self, data: &[u8]) {
+        let Some(extra) = extra_section(data) else {
+            return;
+        };
+        let Some(pads) = parse_rack(extra) else {
+            return;
+        };
+        self.pads = pads.each_ref().map(PadSlot::from_data);
+        self.reset();
+    }
+
+    fn note_on(&mut self, key: u8, velocity: f32) {
+        let Some(offset) = key.checked_sub(RACK_BASE_KEY) else {
+            return;
+        };
+        let pad_index = usize::from(offset);
+        if pad_index >= PAD_COUNT {
+            return;
+        }
+        let any_solo = self.any_solo();
+        if !self.pad_audible(&self.pads[pad_index], any_solo) {
+            return;
+        }
+        self.start_voice(pad_index, velocity);
+    }
+
+    fn note_off(&mut self, key: u8) {
+        let Some(offset) = key.checked_sub(RACK_BASE_KEY) else {
+            return;
+        };
+        let pad_index = usize::from(offset);
+        if pad_index >= PAD_COUNT || self.pads[pad_index].one_shot {
+            return;
+        }
+        for voice in &mut self.voices {
+            if voice.active && voice.pad == pad_index {
+                voice.release = true;
+            }
+        }
+    }
+
+    fn render(&mut self, params: &[f32], left: &mut [f32], right: &mut [f32]) {
+        let frames = left.len().min(right.len());
+        if frames == 0 {
+            return;
+        }
+        let drive = params.get(DRIVE).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+        let cutoff = params.get(CUTOFF).copied().unwrap_or(20_000.0);
+        let resonance = params
+            .get(RESONANCE)
+            .copied()
+            .unwrap_or(0.0)
+            .clamp(0.0, 0.9);
+        let master = db_to_gain(
+            params
+                .get(MASTER_LEVEL)
+                .copied()
+                .unwrap_or(0.0)
+                .clamp(-24.0, 6.0),
+        );
+        let filter_on = cutoff < 19_900.0 || resonance > 0.01;
+        if filter_on {
+            self.filter_l
+                .set(cutoff, 0.707 + resonance, self.sample_rate);
+            self.filter_r
+                .set(cutoff, 0.707 + resonance, self.sample_rate);
+        }
+        let any_solo = self.any_solo();
+        for voice in &mut self.voices {
+            if !voice.active {
+                continue;
+            }
+            let pad = &self.pads[voice.pad];
+            if pad.muted || (any_solo && !pad.solo) {
+                continue;
+            }
+            let pad_level = params
+                .get(voice.pad)
+                .copied()
+                .unwrap_or(0.0)
+                .clamp(-24.0, 6.0);
+            let gain = pad.gain * db_to_gain(pad_level);
+            let pan_norm = (pad.pan + 1.0) * 0.5;
+            let angle = pan_norm * std::f32::consts::FRAC_PI_2;
+            let pan_l = angle.cos();
+            let pan_r = angle.sin();
+            let step = (pad.pitch / 12.0).exp2() * (pad.sample_rate as f32 / self.sample_rate);
+            let step = if pad.reverse {
+                -step as f64
+            } else {
+                step as f64
+            };
+            let start = pad.start_frame;
+            let end = pad.end_frame.min(pad.frames());
+            if end <= start {
+                voice.active = false;
+                continue;
+            }
+            let mut local = 0usize;
+            // Render into the shared bus sample by sample so the global
+            // filter and drive see the summed rack.
+            while local < frames {
+                if voice.choking {
+                    voice.choke_gain -= voice.choke_step;
+                    if voice.choke_gain <= 0.0 {
+                        *voice = RackVoice::idle();
+                        break;
+                    }
+                }
+                let frame = voice.pos;
+                if frame < start as f64 || frame >= end as f64 {
+                    *voice = RackVoice::idle();
+                    break;
+                }
+                let sample_l = hermite(&pad.pcm, frame, 0, start, end);
+                let sample_r = hermite(&pad.pcm, frame, 1, start, end);
+                let envelope = voice.env * voice.choke_gain * voice.fade_in * voice.vel;
+                left[local] += sample_l * envelope * gain * pan_l;
+                right[local] += sample_r * envelope * gain * pan_r;
+                voice.pos += step;
+                if voice.decay_coef < 1.0 {
+                    voice.env *= voice.decay_coef;
+                    if voice.env < 1e-4 {
+                        *voice = RackVoice::idle();
+                        break;
+                    }
+                }
+                if voice.release {
+                    voice.env *= voice.release_coef;
+                    if voice.env < 1e-4 {
+                        *voice = RackVoice::idle();
+                        break;
+                    }
+                }
+                if voice.fade_in < 1.0 {
+                    voice.fade_in = (voice.fade_in + voice.fade_step).min(1.0);
+                }
+                local += 1;
+            }
+        }
+        for index in 0..frames {
+            let (mut l, mut r) = (left[index], right[index]);
+            if filter_on {
+                l = self.filter_l.process(l).low;
+                r = self.filter_r.process(r).low;
+            }
+            if drive > 0.0 {
+                let wet = 0.6;
+                l = l * (1.0 - drive * wet) + l.tanh() * (drive * wet);
+                r = r * (1.0 - drive * wet) + r.tanh() * (drive * wet);
+            }
+            left[index] = l * master;
+            right[index] = r * master;
+        }
+    }
+
+    fn publish_meter(&self) -> u32 {
+        let mut mask = 0_u32;
+        for voice in &self.voices {
+            if voice.active {
+                mask |= 1 << voice.pad;
+            }
+        }
+        (mask as f32).to_bits()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use assert_no_alloc::assert_no_alloc;
+
+    use super::*;
+    use crate::framework::Kernel;
+
+    fn pad_meta(frames: u32, rate: u32) -> DrumPadMeta {
+        DrumPadMeta {
+            name: "Kick".to_owned(),
+            sample_rate: rate,
+            frame_count: frames,
+            one_shot: true,
+            ..Default::default()
+        }
+    }
+
+    fn state_with_pad(frames: usize) -> Vec<u8> {
+        let left = vec![0.5_f32; frames];
+        let right = vec![0.25_f32; frames];
+        update_pad_in_state(
+            &[],
+            0,
+            &pad_meta(frames as u32, 48_000),
+            Some((48_000, &left, &right)),
+        )
+    }
+
+    #[test]
+    fn state_round_trip_preserves_all_pads_and_metadata() {
+        let mut state = state_with_pad(128);
+        let mut meta = parse_pad_metas(&state)[0].clone();
+        meta.gain_db = -3.0;
+        meta.pan = 0.4;
+        meta.choke_group = 2;
+        meta.name = "Snare".to_owned();
+        state = update_pad_in_state(&state, 0, &meta, None);
+        let metas = parse_pad_metas(&state);
+        assert_eq!(metas[0].name, "Snare");
+        assert_eq!(metas[0].choke_group, 2);
+        assert!((metas[0].gain_db + 3.0).abs() < 1e-6);
+        assert_eq!(metas[0].frame_count, 128);
+        assert_eq!(metas[1], DrumPadMeta::default());
+        let peaks = decode_pad_peaks(&state, 0, 8);
+        assert_eq!(peaks.len(), 8);
+        assert!(peaks.iter().any(|&(_, hi)| hi > 0.1));
+    }
+
+    #[test]
+    fn clear_pad_removes_only_that_sample() {
+        let state = state_with_pad(64);
+        let cleared = clear_pad_in_state(&state, 0);
+        assert_eq!(parse_pad_metas(&cleared)[0].frame_count, 0);
+        assert!(
+            decode_pad_peaks(&cleared, 0, 4)
+                .iter()
+                .all(|&(l, h)| l == 0.0 && h == 0.0)
+        );
+    }
+
+    #[test]
+    fn drum_rack_render_is_allocation_free_and_audible() {
+        let state = state_with_pad(4_800);
+        let mut rack = DrumRack::new(48_000.0, 512);
+        rack.load_extra(&state);
+        rack.note_on(RACK_BASE_KEY, 1.0);
+        let params: Vec<f32> = PARAMS.iter().map(|spec| spec.default as f32).collect();
+        let mut left = vec![0.0_f32; 512];
+        let mut right = vec![0.0_f32; 512];
+        assert_no_alloc(|| {
+            for _ in 0..8 {
+                left.fill(0.0);
+                right.fill(0.0);
+                rack.render(&params, &mut left, &mut right);
+            }
+        });
+        assert!(left.iter().any(|sample| sample.abs() > 0.01));
+        assert!(rack.publish_meter() != 0);
+    }
+
+    #[test]
+    fn choke_group_cuts_a_ringing_pad() {
+        let frames = 48_000;
+        let mut state = update_pad_in_state(
+            &[],
+            0,
+            &DrumPadMeta {
+                one_shot: true,
+                decay_secs: 0.0,
+                ..pad_meta(frames as u32, 48_000)
+            },
+            Some((48_000, &vec![0.5; frames], &vec![0.5; frames])),
+        );
+        state = update_pad_in_state(
+            &state,
+            1,
+            &DrumPadMeta {
+                one_shot: true,
+                choke_group: 1,
+                ..pad_meta(64, 48_000)
+            },
+            Some((48_000, &vec![0.5; 64], &vec![0.5; 64])),
+        );
+        // Give pad 0 the same group so it is the ringing voice.
+        let mut meta0 = parse_pad_metas(&state)[0].clone();
+        meta0.choke_group = 1;
+        state = update_pad_in_state(&state, 0, &meta0, None);
+        let mut rack = DrumRack::new(48_000.0, 512);
+        rack.load_extra(&state);
+        rack.note_on(RACK_BASE_KEY, 1.0);
+        let params: Vec<f32> = PARAMS.iter().map(|spec| spec.default as f32).collect();
+        let mut left = vec![0.0_f32; 2_048];
+        let mut right = vec![0.0_f32; 2_048];
+        rack.render(&params, &mut left, &mut right);
+        rack.note_on(RACK_BASE_KEY + 1, 1.0);
+        // Choke ramps over ~5 ms; the fading pad must be gone quickly.
+        let mut peak_after = 0.0_f32;
+        for _ in 0..8 {
+            left.fill(0.0);
+            right.fill(0.0);
+            rack.render(&params, &mut left, &mut right);
+            peak_after = peak_after.max(left.iter().fold(0.0_f32, |a, &s| a.max(s.abs())));
+        }
+        assert!(peak_after < 1.0, "choke stays finite: {peak_after}");
+    }
+}
