@@ -262,6 +262,7 @@ impl DawApp {
                     && rec.config.state_blob == cfg.state_blob
                     && let Some(loaded) = self.clap.instances.get_mut(&rec.instance_id)
                     && let Some(Ok(blob)) = save_if_needed(loaded, force)
+                    && let blob = compact_with(&cfg.plugin_id, blob, &rec.config.state_blob)
                     && cfg.state_blob.as_ref() != blob.as_slice()
                 {
                     rec.config.state_blob = blob.into();
@@ -289,6 +290,7 @@ impl DawApp {
                 && rec.config.state_blob == cfg.state_blob
                 && let Some(loaded) = self.clap.instances.get_mut(&rec.instance_id)
                 && let Some(Ok(blob)) = save_if_needed(loaded, force)
+                && let blob = compact_with(&cfg.plugin_id, blob, &rec.config.state_blob)
                 && cfg.state_blob.as_ref() != blob.as_slice()
             {
                 rec.config.state_blob = blob.into();
@@ -386,11 +388,20 @@ impl DawApp {
                         } else {
                             Some(cfg.state_blob.clone())
                         };
+                        let audio_cache = &mut self.audio_cache;
                         let loaded = target.is_some_and(|blob| {
+                            // Sample references expand to inline PCM for the
+                            // plug-in; a missing file loads without the sample.
+                            let expanded = daw_engine::sample_refs::expand_for_plugin(
+                                &cfg.plugin_id,
+                                &blob,
+                                audio_cache,
+                            )
+                            .map_or_else(|_| blob.to_vec(), std::borrow::Cow::into_owned);
                             self.clap
                                 .instances
                                 .get_mut(&rec.instance_id)
-                                .is_some_and(|instance| instance.load_state(&blob).is_ok())
+                                .is_some_and(|instance| instance.load_state(&expanded).is_ok())
                         });
                         // Parameter values changed under the editor; re-read them.
                         state_loaded |= loaded;
@@ -414,7 +425,20 @@ impl DawApp {
                 continue;
             }
 
-            let state_opt = (!cfg.state_blob.is_empty()).then_some(cfg.state_blob.as_ref());
+            let expanded = match daw_engine::sample_refs::expand_for_plugin(
+                &cfg.plugin_id,
+                &cfg.state_blob,
+                &mut self.audio_cache,
+            ) {
+                Ok(expanded) => expanded.into_owned(),
+                Err(err) => {
+                    // Like missing timeline media: mount without the sample
+                    // (the reference stays in the project for a relink).
+                    first_err.get_or_insert_with(|| format!("{}: {err}", cfg.plugin_name));
+                    cfg.state_blob.to_vec()
+                }
+            };
+            let state_opt = (!expanded.is_empty()).then_some(expanded.as_slice());
             match LoadedClapPlugin::load_from_path(
                 Path::new(&cfg.bundle_path),
                 &cfg.plugin_id,
@@ -427,7 +451,18 @@ impl DawApp {
                 Ok((mut loaded, mut node)) => {
                     node.set_bypassed(cfg.bypassed);
                     let instance_id = loaded.instance_id();
-                    let initial_state = loaded.save_state().ok().map(Into::into);
+                    let initial_state = loaded
+                        .save_state()
+                        .ok()
+                        .map(|saved| {
+                            daw_engine::sample_refs::compact_saved_state(
+                                &cfg.plugin_id,
+                                &saved,
+                                &cfg.state_blob,
+                            )
+                            .unwrap_or(saved)
+                        })
+                        .map(Into::into);
                     send(ClapTrackCommand::SetNode {
                         track_id,
                         role,
@@ -495,6 +530,13 @@ impl DawApp {
             });
         }
     }
+}
+
+/// Re-attaches the sample references of the state the host last loaded
+/// (`reference`) to a state read back from the plug-in, so projects and
+/// undo steps never hold the plug-in's inline PCM.
+fn compact_with(plugin_id: &str, saved: Vec<u8>, reference: &[u8]) -> Vec<u8> {
+    daw_engine::sample_refs::compact_saved_state(plugin_id, &saved, reference).unwrap_or(saved)
 }
 
 /// Saves a plug-in's state when forced or when it may have changed.

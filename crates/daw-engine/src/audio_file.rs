@@ -513,10 +513,14 @@ impl AudioBufferCache {
 
     /// Retains only media referenced by the current project.
     pub fn retain_project_media(&mut self, project: &Project) {
+        // Sampler/drum rack sample files stay cached too: the mount
+        // expands them and the device chain draws their waveforms.
+        let sample_paths = crate::sample_refs::project_sample_paths(project);
         let paths: std::collections::HashSet<&Path> = project
             .tracks
             .iter()
             .flat_map(|t| t.all_media_paths())
+            .chain(sample_paths.iter().map(String::as_str))
             .map(Path::new)
             .collect();
         self.entries
