@@ -3010,7 +3010,7 @@ impl eframe::App for DawApp {
         if frame_before.is_some() {
             // Widget edits (device chain, mixer inserts) may have changed a
             // chain or created references this frame.
-            self.project.normalize_plugin_refs();
+            self.project.normalize_derived_state();
         }
         let ended_gesture = commit_frame_undo(
             &mut self.history,

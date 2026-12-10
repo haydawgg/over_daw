@@ -13,6 +13,7 @@ pub mod midi;
 pub mod model;
 mod plugin_refs;
 mod shared;
+mod takes;
 pub mod tempo;
 pub mod time;
 pub mod voice;

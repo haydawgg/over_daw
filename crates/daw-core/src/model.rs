@@ -599,6 +599,8 @@ impl Clip {
             });
         }
         let end = self.start_tick.saturating_add(self.length_ticks);
+        // Signed clip-relative move of the left edge, for the alternate takes.
+        let take_shift = i128::from(next) - i128::from(self.start_tick);
         let shift = self.start_tick.saturating_sub(next);
         let leading_silence = shift.saturating_sub(self.offset_ticks);
         let offset = self
@@ -660,10 +662,18 @@ impl Clip {
         }
         kept_controls.sort_by_key(|p| (p.tick, p.kind.order_key()));
         self.control_events = kept_controls;
-        // Alternate takes are full-pattern snapshots; a left trim would leave
-        // them describing pre-trim content, so they are discarded.
-        self.takes.clear();
-        self.active_take = 0;
+        // Alternate takes ride the same edge move (destructively: they keep
+        // no hidden head), so comping still works after a left trim instead
+        // of every take being discarded. The active take mirrors the clip.
+        let new_length = end.saturating_sub(next).max(1);
+        for take in &mut self.takes {
+            take.notes = shift_take_notes(&take.notes, take_shift, new_length);
+            take.control_events = shift_take_controls(&take.control_events, take_shift, new_length);
+        }
+        if let Some(active) = self.takes.get_mut(self.active_take) {
+            active.notes = self.notes.clone();
+            active.control_events = self.control_events.clone();
+        }
         self.offset_ticks = offset;
         self.start_tick = next;
         self.length_ticks = end.saturating_sub(next).max(1);
@@ -1455,6 +1465,43 @@ pub struct WarpMarker {
     /// converted on load.
     #[serde(alias = "clip_tick")]
     pub offset_ticks: u64,
+}
+
+/// Take notes after the clip's left edge moved by `shift` ticks (positive =
+/// trimmed inward), clipped to `[0, length)` of the new clip.
+fn shift_take_notes(notes: &[MidiNote], shift: i128, length: u64) -> Vec<MidiNote> {
+    notes
+        .iter()
+        .filter_map(|note| {
+            let start = i128::from(note.start_tick) - shift;
+            let end = start + i128::from(note.duration_ticks);
+            let from = start.max(0);
+            let to = end.min(i128::from(length));
+            (from < to).then(|| MidiNote {
+                start_tick: u64::try_from(from).unwrap_or(0),
+                duration_ticks: u64::try_from(to - from).unwrap_or(0),
+                ..*note
+            })
+        })
+        .collect()
+}
+
+/// Take controller points after the clip's left edge moved by `shift`.
+fn shift_take_controls(
+    points: &[MidiControlPoint],
+    shift: i128,
+    length: u64,
+) -> Vec<MidiControlPoint> {
+    points
+        .iter()
+        .filter_map(|point| {
+            let tick = i128::from(point.tick) - shift;
+            (tick >= 0 && tick < i128::from(length)).then(|| MidiControlPoint {
+                tick: u64::try_from(tick).unwrap_or(0),
+                ..*point
+            })
+        })
+        .collect()
 }
 
 /// `clip`'s warp markers whose song tick lies strictly inside `(from, to)`,
@@ -2967,7 +3014,7 @@ impl Project {
         self.ensure_valid_next_id();
         // Older files have no plug-in uids: assign them and bind every lane,
         // modulator target and MIDI mapping to the plug-in at its slot.
-        self.normalize_plugin_refs();
+        self.normalize_derived_state();
         (self, notes)
     }
 
