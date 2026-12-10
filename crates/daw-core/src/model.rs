@@ -2684,10 +2684,19 @@ impl Project {
                 if audio_clip.color.is_some_and(|c| c >= TRACK_COLOR_COUNT) {
                     audio_clip.color = None;
                 }
-                // Warp markers: finite, sorted, strictly increasing in both axes.
-                audio_clip
-                    .warp_markers
-                    .retain(|m| m.source_secs.is_finite() && m.source_secs >= 0.0);
+                // Warp markers: finite, inside the clip's source window,
+                // sorted, strictly increasing in both axes.
+                let marker_window = if audio_clip.looped {
+                    audio_clip.loop_cycle_ticks()
+                } else {
+                    audio_clip.length_ticks
+                }
+                .max(1);
+                audio_clip.warp_markers.retain(|m| {
+                    m.source_secs.is_finite()
+                        && m.source_secs >= 0.0
+                        && m.offset_ticks < marker_window
+                });
                 audio_clip.warp_markers.sort_by_key(|m| m.offset_ticks);
                 let mut last: Option<WarpMarker> = None;
                 audio_clip.warp_markers.retain(|m| {
@@ -4627,6 +4636,10 @@ impl Project {
         clip.takes[outgoing].notes = clip.notes.clone();
         clip.takes[outgoing].control_events = clip.control_events.clone();
         clip.active_take = index;
+        // The hidden head belongs to the outgoing take's content. Carrying it
+        // across would inject the old take's notes into the new one when the
+        // left edge is extended again.
+        clip.trimmed_notes.clear();
         let take = clip.takes[index].clone();
         clip.notes = take.notes;
         clip.control_events = take.control_events;
@@ -7989,6 +8002,49 @@ mod tests {
     }
 
     #[test]
+    fn switching_takes_does_not_resurrect_the_previous_hidden_head() {
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let mut clip = trim_fixture();
+        let take_a = clip.notes.clone();
+        clip.takes = vec![
+            MidiTake {
+                name: "A".to_owned(),
+                notes: take_a,
+                control_events: Vec::new(),
+            },
+            MidiTake {
+                name: "B".to_owned(),
+                notes: vec![MidiNote {
+                    id: 20,
+                    pitch: 67,
+                    velocity: 90,
+                    start_tick: 0,
+                    duration_ticks: 1_920,
+                }],
+                control_events: Vec::new(),
+            },
+        ];
+        clip.trim_left(2_880);
+        assert!(!clip.trimmed_notes.is_empty(), "A has a hidden head");
+        project.tracks[0].clips = vec![clip];
+        let clip_id = project.tracks[0].clips[0].id;
+        assert!(project.set_midi_clip_take(track, clip_id, 1));
+        assert!(
+            project.tracks[0].clips[0].trimmed_notes.is_empty(),
+            "B must not inherit A's hidden notes"
+        );
+
+        // Extending the left edge again must not inject A's note into B.
+        project.tracks[0].clips[0].trim_left(1_920);
+        let clip = &project.tracks[0].clips[0];
+        assert!(
+            clip.notes.iter().all(|note| note.pitch != 60),
+            "old take's hidden head came back"
+        );
+    }
+
+    #[test]
     fn editing_a_trimmed_note_keeps_its_hidden_head_consistent() {
         let mut project = Project::demo_4bar();
         let track = project.tracks[0].id;
@@ -9350,6 +9406,29 @@ mod tests {
         );
         let middle = clips.iter().find(|c| c.start_tick == 960).unwrap();
         assert_eq!(middle.file_path, "b.wav");
+    }
+
+    #[test]
+    fn warp_markers_outside_the_clip_window_are_dropped() {
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let id = project
+            .add_audio_clip(track, "Warp", "w.wav", 0, 960)
+            .unwrap();
+        project.audio_clip_mut(track, id).unwrap().warp_markers = vec![
+            WarpMarker {
+                source_secs: 0.5,
+                offset_ticks: 480,
+            },
+            WarpMarker {
+                source_secs: 2.0,
+                offset_ticks: u64::MAX,
+            },
+        ];
+        let clean = project.sanitized();
+        let markers = &clean.audio_clip(track, id).unwrap().warp_markers;
+        assert_eq!(markers.len(), 1);
+        assert_eq!(markers[0].offset_ticks, 480);
     }
 
     #[test]

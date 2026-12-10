@@ -105,10 +105,7 @@ impl ClipboardItem {
                 SelectedClip::Audio(id) => {
                     let mut c = project.audio_clip(track, id)?.clone();
                     if c.source_window_secs.is_none() {
-                        c.source_window_secs = Some(
-                            tempo.tick_to_seconds(c.end_tick())
-                                - tempo.tick_to_seconds(c.start_tick),
-                        );
+                        c.source_window_secs = Some(c.source_duration_secs(&tempo));
                     }
                     (c.start_tick, CopiedClipData::Audio(c))
                 }
@@ -501,6 +498,36 @@ pub(crate) fn copied_text(output: &egui::FullOutput) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copying_a_looped_clip_stamps_one_cycle_not_the_arranged_span() {
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let clip_id = project
+            .add_audio_clip(track, "Loop", "loop.wav", 0, 4 * 960)
+            .unwrap();
+        let tempo = project.tempo_map();
+        let expected = {
+            let clip = project.audio_clip_mut(track, clip_id).unwrap();
+            clip.looped = true;
+            clip.loop_length_ticks = Some(960);
+            clip.source_window_secs = None;
+            clip.source_duration_secs(&tempo)
+        };
+        let item = ClipboardItem::from_clips(&project, &[(track, SelectedClip::Audio(clip_id))])
+            .expect("audio clip copies");
+        let ClipboardItem::Clips(entries) = item else {
+            panic!("expected arrangement clips");
+        };
+        let CopiedClipData::Audio(copied) = &entries[0].data else {
+            panic!("expected an audio clip");
+        };
+        assert_eq!(
+            copied.source_window_secs,
+            Some(expected),
+            "looped copy must store one cycle, not the four-cycle span"
+        );
+    }
 
     #[test]
     fn clipboard_text_round_trips_and_rejects_foreign_text() {

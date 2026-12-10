@@ -586,10 +586,7 @@ struct PadSlot {
 impl PadSlot {
     fn from_data(pad: &PadData) -> Self {
         let frames = (pad.meta.frame_count as usize).min(pad.pcm.len() / 2);
-        let start = (pad.meta.start_frac.clamp(0.0, 1.0) * frames as f32) as usize;
-        let end = ((pad.meta.end_frac.clamp(0.0, 1.0) * frames as f32) as usize)
-            .max(start + 1)
-            .min(frames);
+        let (start, end) = Self::pad_frame_range(pad.meta.start_frac, pad.meta.end_frac, frames);
         Self {
             pcm: pad.pcm.clone(),
             sample_rate: pad.meta.sample_rate.max(1),
@@ -597,7 +594,7 @@ impl PadSlot {
             pan: pad.meta.pan.clamp(-1.0, 1.0),
             pitch: pad.meta.pitch_semitones.clamp(-24.0, 24.0),
             start_frame: start,
-            end_frame: end.max(start + 1),
+            end_frame: end,
             decay_secs: pad.meta.decay_secs.clamp(0.0, 10.0),
             one_shot: pad.meta.one_shot,
             reverse: pad.meta.reverse,
@@ -609,6 +606,19 @@ impl PadSlot {
 
     fn frames(&self) -> usize {
         self.pcm.len() / 2
+    }
+
+    /// Clamps a fraction pair to an in-bounds, non-empty `[start, end)` range.
+    /// Empty PCM yields `(0, 0)`; every other pad keeps `start < end <= frames`.
+    fn pad_frame_range(start_frac: f32, end_frac: f32, frames: usize) -> (usize, usize) {
+        if frames == 0 {
+            return (0, 0);
+        }
+        let start = ((start_frac.clamp(0.0, 1.0) * frames as f32) as usize).min(frames - 1);
+        let end = ((end_frac.clamp(0.0, 1.0) * frames as f32) as usize)
+            .max(start + 1)
+            .min(frames);
+        (start, end)
     }
 
     /// Applies one pad's live snapshot (no allocation; PCM untouched).
@@ -626,12 +636,9 @@ impl PadSlot {
         self.gain = db_to_gain(f(0).unwrap_or(0.0).clamp(-24.0, 6.0));
         self.pan = f(1).unwrap_or(0.0).clamp(-1.0, 1.0);
         self.pitch = f(2).unwrap_or(0.0).clamp(-24.0, 24.0);
-        let start = (f(3).unwrap_or(0.0).clamp(0.0, 1.0) * frames as f32) as usize;
-        let end = ((f(4).unwrap_or(1.0).clamp(0.0, 1.0) * frames as f32) as usize)
-            .max(start + 1)
-            .min(frames);
+        let (start, end) = Self::pad_frame_range(f(3).unwrap_or(0.0), f(4).unwrap_or(1.0), frames);
         self.start_frame = start;
-        self.end_frame = end.max(start + 1);
+        self.end_frame = end;
         self.decay_secs = f(5).unwrap_or(0.0).clamp(0.0, 10.0);
         let flags = bytes[24];
         self.one_shot = flags & 0x01 != 0;
@@ -1036,6 +1043,40 @@ mod tests {
             &pad_meta(frames as u32, 48_000),
             Some((48_000, &left, &right)),
         )
+    }
+
+    #[test]
+    fn pad_frame_range_never_exceeds_the_sample() {
+        let empty = PadSlot::from_data(&PadData::default());
+        assert_eq!((empty.start_frame, empty.end_frame), (0, 0));
+
+        let data = PadData {
+            meta: DrumPadMeta {
+                frame_count: 64,
+                start_frac: 1.0,
+                end_frac: 1.0,
+                ..Default::default()
+            },
+            pcm: vec![0.0; 128],
+        };
+        let slot = PadSlot::from_data(&data);
+        assert_eq!(slot.frames(), 64);
+        assert!(slot.start_frame < slot.frames());
+        assert!(slot.end_frame <= slot.frames());
+
+        let mut slot = PadSlot::from_data(&PadData {
+            meta: DrumPadMeta {
+                frame_count: 64,
+                ..Default::default()
+            },
+            pcm: vec![0.0; 128],
+        });
+        let mut live = [0u8; LIVE_PAD_BYTES];
+        live[12..16].copy_from_slice(&1.0_f32.to_le_bytes());
+        live[16..20].copy_from_slice(&1.0_f32.to_le_bytes());
+        slot.apply_live(&live);
+        assert!(slot.start_frame < slot.frames());
+        assert!(slot.end_frame <= slot.frames());
     }
 
     #[test]

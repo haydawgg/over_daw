@@ -114,6 +114,7 @@ impl DawApp {
                 // CLAP instrument state is snapshotted before borrowing the track
                 // mutably, and applied after that borrow ends.
                 let mut clap_sync_needed = false;
+                let mut instrument_swapped = false;
                 let mut clap_scan_request = false;
                 let mut clap_open_instrument = false;
                 let mut clap_toggle_window: Option<(u64, String)> = None;
@@ -684,6 +685,7 @@ impl DawApp {
                                     if let Some(cfg) = instrument_slot.as_mut() {
                                         cfg.uid = 0;
                                     }
+                                    instrument_swapped = true;
                                 }
                                 track.clap_instrument = instrument_slot;
                                 clap_sync_needed = true;
@@ -1102,9 +1104,12 @@ impl DawApp {
                         self.set_status(message, true, ui_time);
                     }
                 }
-                if clap_sync_needed {
-                    self.sync_clap_plugins_to_engine(Some(ui_time));
-                    self.sync_sequence_to_engine();
+                if instrument_swapped {
+                    // Resync after the end-of-frame normalization, so the
+                    // engine drops the old instrument's lanes/modulators.
+                    self.queue_sync(crate::edit::Sync::TRACKS);
+                } else if clap_sync_needed {
+                    self.queue_sync(crate::edit::Sync::CLAP | crate::edit::Sync::SEQUENCE);
                 }
 
                 theme::card(ui, |ui| {

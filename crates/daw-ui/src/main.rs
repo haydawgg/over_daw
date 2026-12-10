@@ -1015,6 +1015,21 @@ impl DawApp {
         }
     }
 
+    fn sync_modulators_to_engine(&mut self) {
+        let mod_cmds: Vec<Command> = self
+            .project
+            .tracks
+            .iter()
+            .map(|t| Command::SetTrackModulators {
+                track_id: t.id,
+                modulators: Box::new(t.fixed_modulators()),
+            })
+            .collect();
+        for cmd in mod_cmds {
+            self.send_command(cmd);
+        }
+    }
+
     fn sync_project_to_engine(&mut self, stop_and_rewind: bool, ui_time: Option<f64>) {
         self.project.ensure_valid_next_id();
         self.sync_selection_bounds();
@@ -1076,18 +1091,7 @@ impl DawApp {
         for cmd in utility_cmds {
             self.send_command(cmd);
         }
-        let mod_cmds: Vec<Command> = self
-            .project
-            .tracks
-            .iter()
-            .map(|t| Command::SetTrackModulators {
-                track_id: t.id,
-                modulators: Box::new(t.fixed_modulators()),
-            })
-            .collect();
-        for cmd in mod_cmds {
-            self.send_command(cmd);
-        }
+        self.sync_modulators_to_engine();
         let fx_cmds: Vec<Command> = self
             .project
             .tracks
