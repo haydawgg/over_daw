@@ -36,7 +36,7 @@ otherwise.
 | 6.1 Curated host API | `0f6948a` | `daw_plugins::host_api`: named ids, EQ response, sampler peaks, drum codec. |
 | Review pass 1 fixes | `31f5bdb` | Loop-copy window, pad frame bounds, control-grid reset, MIDI-channel release, same-frame undo, take-switch hidden head, insert-ref resync, stale MIDI-out drain, marker bounds, dirty-on-error. |
 | Review pass 2 fixes | `fd56617`, `0550a62` | Pre-compensation sidechain taps, diamond-safe cycle checks, send-cycle rejection, nested stem audible closure and bus-tap alignment, muted feeders (nested returns and automated sends), master-mono stem snap, relative `SampleRef` save/load/relink/export with a CLAP resync on relink, safe `ODPR` parsing, lenient pad expansion, stale-decode guards, take offset reset. |
-| Review pass 3 fixes | `pending` | Multi-frame automation undo sessions, master-insert sidechain taps and routing, muted-stem dependency/mount pruning, capped per-frame delay-line growth, 128-note CLAP held table, GUI-close dirty snapshot, Drum Rack relink frame refresh, `Sync::PLUGINS` on both chain-edit surfaces, Device Chain frame rebase, send-automation cycle filtering, bounded stem tap dedupe, clone-safe chase scratch, shared export decode cache, release-room for sustain/all-notes-off, stereo sampler peaks, incremental sanitize edges. |
+| Review pass 3 fixes | `c32fad6` | Multi-frame automation undo sessions, master-insert sidechain taps and routing, muted-stem dependency/mount pruning, capped per-frame delay-line growth, 128-note CLAP held table, GUI-close dirty snapshot, Drum Rack relink frame refresh, `Sync::PLUGINS` on both chain-edit surfaces, Device Chain frame rebase, send-automation cycle filtering, bounded stem tap dedupe, clone-safe chase scratch, shared export decode cache, release-room for sustain/all-notes-off, stereo sampler peaks, incremental sanitize edges. |
 
 ## Remaining
 
@@ -51,7 +51,9 @@ otherwise.
 - **6.4 `DawApp` decomposition:** `ModalStack`/`FocusManager`, split
   `timeline.rs` and `piano_roll.rs`.
 - **6.5 Plug-in loading off the frame:** preload/discover off-UI, spread
-  instantiate/activate across frames.
+  instantiate/activate across frames. Drum Rack pad-mix edits still rebuild
+  inline PCM on the UI thread for the state compare; a direct live-meta
+  command belongs here.
 - **7.1–7.4:** streaming recording/export, JSON-lines worker IPC and
   staged stem-directory swap, and plug-in crash probing/isolation. Each is
   an XL epic needing its own design note first, as the plan says.
