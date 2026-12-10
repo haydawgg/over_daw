@@ -41,7 +41,7 @@ pub use export::{
 };
 pub use ext_tools::ffmpeg_available;
 pub use fx::{StereoDelay, StereoReverb, StereoSvfFilter};
-pub use graph::{AudioEngine, EngineChannels, MAX_BLOCK_FRAMES};
+pub use graph::{AudioEngine, DelayGrowRequest, EngineChannels, MAX_BLOCK_FRAMES, grow_delay_line};
 pub use host::{
     AudioHost, AudioHostError, AudioHostInfo, AudioOutputOptions, DeviceCapabilities, HostId,
     OutputDeviceInfo, STANDARD_SAMPLE_RATES, clamp_buffer_size, list_available_hosts,

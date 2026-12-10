@@ -309,7 +309,10 @@ impl AudioHost {
         let error_count = Arc::new(AtomicU64::new(0));
         let build_once =
             |config: StreamConfig| -> Result<(cpal::Stream, EngineChannels), AudioHostError> {
-                let (engine, engine_channels) = AudioEngine::from_project(sample_rate, project);
+                // Live playback: delay lines grow on demand instead of
+                // preallocating the worst case for every channel.
+                let (engine, engine_channels) =
+                    AudioEngine::from_project_live(sample_rate, project);
                 let stream = match sample_format {
                     SampleFormat::F32 => {
                         build_stream::<f32>(&device, config, engine, Arc::clone(&error_count))?

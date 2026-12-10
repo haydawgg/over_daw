@@ -25,6 +25,11 @@ pub(crate) struct CompensationDelay {
     /// Delay being faded away from (valid while `fade_remaining > 0`).
     fade_from: usize,
     fade_remaining: usize,
+    /// Largest delay asked for beyond the buffer's capacity since the last
+    /// growth (0 = the buffer is big enough). See [`Self::growth_request`].
+    wanted: usize,
+    /// Capacity already requested from the host (avoids re-requesting).
+    requested: usize,
 }
 
 impl CompensationDelay {
@@ -36,6 +41,43 @@ impl CompensationDelay {
             filled: 0,
             fade_from: 0,
             fade_remaining: 0,
+            wanted: 0,
+            requested: 0,
+        }
+    }
+
+    /// A delay line that starts empty and grows on demand (live engine):
+    /// delays beyond capacity are clamped until the host installs a larger
+    /// buffer via [`Self::install_buffer`].
+    pub(crate) fn growable() -> Self {
+        Self::new(0)
+    }
+
+    /// Capacity (frames) to allocate for this line, if it needs more than it
+    /// has and that size was not already requested. Marks it requested.
+    pub(crate) fn growth_request(&mut self, max_frames: usize) -> Option<usize> {
+        let wanted = self.wanted.min(max_frames);
+        if wanted <= self.buffer.len() || wanted <= self.requested {
+            return None;
+        }
+        self.requested = wanted;
+        Some(wanted)
+    }
+
+    /// Swaps in a larger buffer allocated off the audio thread; `buffer`
+    /// comes back holding the old one (to be freed off the audio thread).
+    /// Smaller buffers are ignored (returned unchanged).
+    pub(crate) fn install_buffer(&mut self, buffer: &mut Vec<[f32; 2]>) {
+        if buffer.len() <= self.buffer.len() {
+            return;
+        }
+        std::mem::swap(&mut self.buffer, buffer);
+        self.cursor = 0;
+        self.filled = 0;
+        self.fade_remaining = 0;
+        self.frames = 0;
+        if self.wanted <= self.buffer.len() {
+            self.wanted = 0;
         }
     }
 
@@ -43,6 +85,12 @@ impl CompensationDelay {
         self.cursor = 0;
         self.filled = 0;
         self.fade_remaining = 0;
+    }
+
+    /// Frames the buffer can hold (0 for an ungrown live line).
+    #[cfg(test)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.buffer.capacity()
     }
 
     /// Sample `delay` frames ago (the current input when `delay == 0`,
@@ -60,6 +108,9 @@ impl CompensationDelay {
     }
 
     pub(crate) fn process(&mut self, delay: usize, l: &mut [f32], r: &mut [f32]) {
+        if delay > self.buffer.len() {
+            self.wanted = self.wanted.max(delay);
+        }
         let delay = delay.min(self.buffer.len());
         if delay != self.frames {
             // Mid-stream change while primed at the old delay: crossfade

@@ -69,6 +69,29 @@ pub struct EngineChannels {
     pub clap_garbage_rx: Consumer<ClapPluginGarbage>,
     /// Monitor feeds the engine replaced, to drop on this (non-audio) thread.
     pub monitor_garbage_rx: Consumer<Box<MonitorFeed>>,
+    /// Growable delay lines asking for more capacity (live engine only):
+    /// answer each with [`Command::GrowDelayLine`] (see [`grow_delay_line`]).
+    pub delay_grow_rx: Consumer<DelayGrowRequest>,
+}
+
+/// A growable compensation delay line of channel `slot` (`line` index into
+/// its five lines) needs at least `frames` of capacity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DelayGrowRequest {
+    pub slot: u16,
+    pub line: u8,
+    pub frames: u32,
+}
+
+/// Builds the command answering a [`DelayGrowRequest`] (allocates; call it
+/// off the audio thread).
+#[must_use]
+pub fn grow_delay_line(request: DelayGrowRequest) -> Command {
+    Command::GrowDelayLine {
+        slot: request.slot,
+        line: request.line,
+        buffer: Box::new(vec![[0.0; 2]; request.frames as usize]),
+    }
 }
 
 /// Longest plug-in chain (instrument plus inserts, or a return's inserts) the mixer
@@ -218,21 +241,60 @@ struct TrackParams {
     filter: FilterParams,
 }
 
+/// Maximum capacity of each channel delay line: dry, track, return
+/// alignment, pre-fader send, post-fader send.
+const DELAY_LINE_MAX: [usize; 5] = [
+    MAX_PLUGIN_LATENCY,
+    MAX_CHAIN_LATENCY,
+    2 * MAX_CHAIN_LATENCY,
+    MAX_CHAIN_LATENCY,
+    MAX_CHAIN_LATENCY,
+];
+
 impl TrackChannel {
-    fn new(sample_rate: u32) -> Self {
+    /// The channel's delay lines, indexed like [`DELAY_LINE_MAX`].
+    fn delay_line_mut(&mut self, line: u8) -> Option<&mut CompensationDelay> {
+        Some(match line {
+            0 => &mut self.dry_compensation,
+            1 => &mut self.track_compensation,
+            2 => &mut self.return_alignment,
+            3 => &mut self.send_pre_delay,
+            4 => &mut self.send_post_delay,
+            _ => return None,
+        })
+    }
+
+    /// Frames reserved by the five compensation lines (live engines start at 0).
+    #[cfg(test)]
+    fn delay_capacity(&self) -> usize {
+        self.dry_compensation.capacity()
+            + self.track_compensation.capacity()
+            + self.return_alignment.capacity()
+            + self.send_pre_delay.capacity()
+            + self.send_post_delay.capacity()
+    }
+
+    fn new(sample_rate: u32, growable: bool) -> Self {
+        let line = |max: usize| {
+            if growable {
+                CompensationDelay::growable()
+            } else {
+                CompensationDelay::new(max)
+            }
+        };
         Self {
             in_use: false,
             track_id: 0,
             sample_rate: sample_rate.max(1),
             synth: Synth::new(sample_rate),
             filter: StereoSvfFilter::new(sample_rate),
-            dry_compensation: CompensationDelay::new(MAX_PLUGIN_LATENCY),
-            track_compensation: CompensationDelay::new(MAX_CHAIN_LATENCY),
+            dry_compensation: line(DELAY_LINE_MAX[0]),
+            track_compensation: line(DELAY_LINE_MAX[1]),
             // Group + return alignment can each approach MAX_CHAIN_LATENCY,
             // so the buffer must hold their sum.
-            return_alignment: CompensationDelay::new(2 * MAX_CHAIN_LATENCY),
-            send_pre_delay: CompensationDelay::new(MAX_CHAIN_LATENCY),
-            send_post_delay: CompensationDelay::new(MAX_CHAIN_LATENCY),
+            return_alignment: line(DELAY_LINE_MAX[2]),
+            send_pre_delay: line(DELAY_LINE_MAX[3]),
+            send_post_delay: line(DELAY_LINE_MAX[4]),
             send_post_l: vec![0.0; MAX_BLOCK_FRAMES],
             send_post_r: vec![0.0; MAX_BLOCK_FRAMES],
             volume: 0.8,
@@ -417,9 +479,9 @@ impl AudioClips {
 }
 
 impl TrackMixer {
-    fn new(sample_rate: u32, midi_out_tx: Producer<MidiOutPacket>) -> Self {
+    fn new(sample_rate: u32, midi_out_tx: Producer<MidiOutPacket>, growable: bool) -> Self {
         let channels = (0..MAX_TRACKS)
-            .map(|_| TrackChannel::new(sample_rate))
+            .map(|_| TrackChannel::new(sample_rate, growable))
             .collect();
         Self {
             channels,
@@ -2213,6 +2275,8 @@ pub struct AudioEngine {
     preview: Option<Arc<DecodedAudio>>,
     preview_pos: f64,
     preview_active: bool,
+    /// Requests for larger compensation delay buffers (growable engines).
+    delay_grow_tx: Producer<DelayGrowRequest>,
 }
 
 impl AudioEngine {
@@ -2223,7 +2287,8 @@ impl AudioEngine {
         initial_sequence: SequenceData,
         loop_region: LoopRegion,
     ) -> (Self, EngineChannels) {
-        let mut engine_and_ch = Self::create_empty(sample_rate, initial_sequence, loop_region);
+        let mut engine_and_ch =
+            Self::create_empty(sample_rate, initial_sequence, loop_region, false);
         engine_and_ch.0.mixer.upsert_track_immediate(TrackParams {
             track_id: 1,
             frozen: false,
@@ -2244,16 +2309,40 @@ impl AudioEngine {
         Self::from_project_with_audio(sample_rate, project, AudioClipSchedule::default())
     }
 
+    /// Live-playback engine from `project`: its plug-in delay compensation
+    /// lines start empty and grow on demand (answer
+    /// [`EngineChannels::delay_grow_rx`]), instead of preallocating the
+    /// worst case for every one of the 64 channels (~100 MiB).
+    #[must_use]
+    pub fn from_project_live(sample_rate: u32, project: &Project) -> (Self, EngineChannels) {
+        Self::build_from_project(sample_rate, project, AudioClipSchedule::default(), true)
+    }
+
     /// Creates a multi-track engine populated from `project` and an initial `audio_schedule`.
+    /// Delay lines are preallocated, so offline renders compensate fully
+    /// from the first sample.
     #[must_use]
     pub fn from_project_with_audio(
         sample_rate: u32,
         project: &Project,
         audio_schedule: AudioClipSchedule,
     ) -> (Self, EngineChannels) {
+        Self::build_from_project(sample_rate, project, audio_schedule, false)
+    }
+
+    fn build_from_project(
+        sample_rate: u32,
+        project: &Project,
+        audio_schedule: AudioClipSchedule,
+        growable: bool,
+    ) -> (Self, EngineChannels) {
         let sequence = project.compile_sequence();
-        let (mut engine, channels) =
-            Self::create_empty(sample_rate, sequence, project.transport.loop_region);
+        let (mut engine, channels) = Self::create_empty(
+            sample_rate,
+            sequence,
+            project.transport.loop_region,
+            growable,
+        );
 
         let initial_armed = project.tracks.first().map_or(1, |t| t.id);
         engine
@@ -2338,8 +2427,10 @@ impl AudioEngine {
         sample_rate: u32,
         initial_sequence: SequenceData,
         loop_region: LoopRegion,
+        growable: bool,
     ) -> (Self, EngineChannels) {
         let sample_rate = sample_rate.max(1);
+        let (delay_grow_tx, delay_grow_rx) = RingBuffer::new(MAX_TRACKS * DELAY_LINE_MAX.len());
         let (cmd_tx, cmd_rx) = RingBuffer::new(RING_CAPACITY);
         let mut midi_in_pairs = Vec::with_capacity(MAX_MIDI_IN_PORTS);
         for _ in 0..MAX_MIDI_IN_PORTS {
@@ -2367,7 +2458,7 @@ impl AudioEngine {
 
         let engine = Self {
             sequencer,
-            mixer: TrackMixer::new(sample_rate, midi_out_tx),
+            mixer: TrackMixer::new(sample_rate, midi_out_tx, growable),
             master_delay: StereoDelay::new(sample_rate),
             master_reverb: StereoReverb::new(sample_rate),
             sample_rate,
@@ -2399,6 +2490,7 @@ impl AudioEngine {
             preview: None,
             preview_pos: 0.0,
             preview_active: false,
+            delay_grow_tx,
         };
 
         let channels = EngineChannels {
@@ -2411,6 +2503,7 @@ impl AudioEngine {
             clap_cmd_tx,
             clap_garbage_rx,
             monitor_garbage_rx,
+            delay_grow_rx,
         };
         (engine, channels)
     }
@@ -2644,6 +2737,34 @@ impl AudioEngine {
         let used_ns = monotonic_ns().saturating_sub(started_ns) as f64;
         self.telemetry.record_dsp_load((used_ns / budget_ns) as f32);
         self.publish_telemetry(peak_left, peak_right);
+        self.request_delay_growth();
+    }
+
+    /// Asks the host for larger buffers for delay lines that had to clamp
+    /// their delay this block (growable engines; allocation-free here).
+    fn request_delay_growth(&mut self) {
+        for (slot, channel) in self.mixer.channels.iter_mut().enumerate() {
+            if !channel.in_use {
+                continue;
+            }
+            for (line, max) in DELAY_LINE_MAX.iter().enumerate() {
+                if self.delay_grow_tx.is_full() {
+                    return;
+                }
+                let Some(delay) = channel.delay_line_mut(line as u8) else {
+                    continue;
+                };
+                if let Some(frames) = delay.growth_request(*max) {
+                    // Round up so small latency changes don't re-grow.
+                    let frames = frames.next_power_of_two().min(*max);
+                    let _ = self.delay_grow_tx.push(DelayGrowRequest {
+                        slot: slot as u16,
+                        line: line as u8,
+                        frames: frames as u32,
+                    });
+                }
+            }
+        }
     }
 
     fn publish_telemetry(&self, peak_left: f32, peak_right: f32) {
@@ -3185,6 +3306,22 @@ impl AudioEngine {
                     self.mixer.set_note_fx(track_id, &note_fx);
                     self.mixer
                         .sync_note_fx_tempo(self.sample_rate, self.sequencer.bpm());
+                }
+                Command::GrowDelayLine {
+                    slot,
+                    line,
+                    mut buffer,
+                } => {
+                    if let Some(delay) = self
+                        .mixer
+                        .channels
+                        .get_mut(usize::from(slot))
+                        .and_then(|channel| channel.delay_line_mut(line))
+                    {
+                        delay.install_buffer(&mut buffer);
+                    }
+                    // `buffer` now holds the replaced allocation.
+                    self.retire_garbage(Garbage::DelayBuffer(buffer));
                 }
                 Command::SwapSequence(new_seq) => {
                     let old = self.sequencer.swap_sequence(new_seq, &mut self.mixer);
@@ -6693,6 +6830,98 @@ mod tests {
         assert!(channels.telemetry.read_and_reset_peaks().latency_capped);
         drop(engine);
         drop(loaded);
+    }
+
+    #[test]
+    fn live_engine_grows_compensation_lines_on_demand() {
+        use crate::clap_host::LoadedClapPlugin;
+
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        project.add_track("Plain").unwrap();
+        let entry = crate::clap_host::tests::load_long_latency_entry();
+        let (mut engine, mut channels) = AudioEngine::from_project_live(48_000, &project);
+        let (plugin, node) = LoadedClapPlugin::load_from_entry(
+            &entry,
+            "/virtual/long-latency.clap",
+            "org.overdaw.test.latency",
+            "Long Delay",
+            ClapPluginRole::Effect(0),
+            48_000,
+            MAX_BLOCK_FRAMES,
+            None,
+        )
+        .unwrap();
+        channels
+            .clap_cmd_tx
+            .push(ClapTrackCommand::SetNode {
+                track_id: track,
+                role: ClapPluginRole::Effect(0),
+                node: Some(node),
+            })
+            .unwrap();
+        channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+
+        let mut output = vec![0.0_f32; 512];
+        for block in output.chunks_mut(256) {
+            engine.render_interleaved_f32(block, 2);
+        }
+
+        let mut requests = Vec::new();
+        while let Ok(request) = channels.delay_grow_rx.pop() {
+            requests.push(request);
+        }
+        assert!(
+            !requests.is_empty(),
+            "a live engine must ask for compensation buffers instead of preallocating them"
+        );
+        assert!(
+            requests.iter().any(|request| request.frames >= 10_000),
+            "the 10k-frame plug-in latency must be covered: {requests:?}"
+        );
+        let requested = requests.len();
+        for request in requests {
+            channels.cmd_tx.push(grow_delay_line(request)).unwrap();
+        }
+        engine.render_interleaved_f32(&mut output, 2);
+
+        let mut replaced = 0;
+        while let Ok(garbage) = channels.garbage_rx.pop() {
+            if matches!(garbage, Garbage::DelayBuffer(_)) {
+                replaced += 1;
+            }
+        }
+        assert_eq!(replaced, requested, "every old line must be retired");
+
+        // Once the installed buffers cover the delays, nothing asks again.
+        for block in output.chunks_mut(256) {
+            engine.render_interleaved_f32(block, 2);
+        }
+        assert!(channels.delay_grow_rx.pop().is_err());
+        drop(engine);
+        drop(plugin);
+    }
+
+    #[test]
+    fn live_engine_starts_with_empty_compensation_buffers() {
+        let project = Project::demo_4bar();
+        let (live, _channels) = AudioEngine::from_project_live(48_000, &project);
+        assert!(
+            live.mixer
+                .channels
+                .iter()
+                .all(|channel| channel.delay_capacity() == 0),
+            "live engines must not reserve the delay worst case up front"
+        );
+        drop(live);
+
+        // Offline renders keep full preallocation so compensation is exact
+        // from the first sample.
+        let (offline, _channels) = AudioEngine::from_project(48_000, &project);
+        assert!(
+            offline.mixer.channels[0].delay_capacity() >= 196_000,
+            "offline engines still preallocate every line"
+        );
     }
 
     #[test]
