@@ -265,6 +265,8 @@ struct DawApp {
     computer_keyboard_enabled: bool,
 
     latest_telemetry: Option<TelemetrySnapshot>,
+    /// Per-pitch flash intensity (selected-track triggers), decayed per frame.
+    pitch_flash: [f32; 128],
     meter_peak_left: f32,
     /// Master output went over 0 dBFS; shown on the transport meter until clicked.
     master_clipped: bool,
@@ -403,6 +405,7 @@ impl DawApp {
             show_keyboard_panel: false,
             computer_keyboard_enabled: false,
             latest_telemetry: None,
+            pitch_flash: [0.0; 128],
             meter_peak_left: 0.0,
             master_clipped: false,
             meter_peak_right: 0.0,
@@ -847,6 +850,7 @@ impl DawApp {
             delay_grow_rx,
         });
         self.sync_armed_track();
+        self.sync_selected_track_telemetry();
         // The fresh engine starts with a zeroed consumed-CC mask; resync so
         // learned-CC suppression survives a device restart.
         self.sync_consumed_midi_ccs();
@@ -1545,7 +1549,21 @@ impl DawApp {
         }
     }
 
+    /// Keeps the engine's selected-track telemetry target in sync (called on
+    /// engine init and every frame the queues drain, covering all selection
+    /// changes without patching each assignment site).
+    fn sync_selected_track_telemetry(&self) {
+        if let Some(ch) = &self.channels {
+            ch.telemetry
+                .set_selected_track_id(self.selected_track_id.unwrap_or(0));
+        }
+    }
+
     fn drain_engine_queues(&mut self, dt_secs: f32) {
+        self.sync_selected_track_telemetry();
+        for flash in &mut self.pitch_flash {
+            *flash = (*flash - dt_secs / 0.14).max(0.0);
+        }
         self.drain_clap_garbage();
         self.service_clap_instances();
 
@@ -1597,6 +1615,12 @@ impl DawApp {
         self.meter_peak_right = (self.meter_peak_right * decay).max(snap.peak_right);
         self.master_clipped |= snap.peak_left.max(snap.peak_right) >= 1.0;
 
+        for pitch in 0..128 {
+            let word = snap.triggered_pitches[pitch / 64];
+            if word >> (pitch % 64) & 1 == 1 {
+                self.pitch_flash[pitch] = 1.0;
+            }
+        }
         self.mixer.update_track_meters(&snap, dt_secs);
         self.status_bar.update_engine_load(&snap, dt_secs);
         self.transport
