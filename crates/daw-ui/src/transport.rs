@@ -14,6 +14,9 @@ pub struct TransportRecordUi<'a> {
     pub recording: bool,
     pub count_in_beats_left: Option<u32>,
     pub count_in_bars: &'a mut u8,
+    pub pre_roll_bars: &'a mut u8,
+    pub punch_region: &'a mut daw_core::PunchRegion,
+    pub loop_region: daw_core::LoopRegion,
     /// Record the audio input (true) or MIDI (false).
     pub record_audio: &'a mut bool,
     /// MIDI recording overdubs into an existing overlapping clip (true) or replaces (false).
@@ -461,6 +464,30 @@ impl TransportBar {
                         Size::Small,
                     ) {
                         *record.count_in_bars = bars;
+                    }
+                    ui.label(theme::heading("Pre-Roll"));
+                    let mut pre_roll = *record.pre_roll_bars;
+                    if theme::segmented(
+                        ui,
+                        "pre_roll",
+                        &mut pre_roll,
+                        &[(0, "Off"), (1, "1 bar"), (2, "2 bars")],
+                        Size::Small,
+                    ) {
+                        *record.pre_roll_bars = pre_roll.min(4);
+                    }
+                    ui.add_space(6.0);
+                    ui.label(theme::heading("Auto Punch"));
+                    ui.checkbox(&mut record.punch_region.punch_in, "Punch In");
+                    ui.checkbox(&mut record.punch_region.punch_out, "Punch Out");
+                    if ui
+                        .add(Button::new("Set Punch = Loop").small())
+                        .clicked()
+                    {
+                        record.punch_region.start_tick = record.loop_region.start_tick;
+                        record.punch_region.end_tick = record.loop_region.end_tick;
+                        record.punch_region.punch_in = true;
+                        record.punch_region.punch_out = true;
                     }
                     ui.add_space(6.0);
                     ui.label(theme::heading("Metronome level"));
@@ -1202,6 +1229,9 @@ mod tests {
                             recording,
                             count_in_beats_left,
                             count_in_bars: &mut count_in_bars,
+                            pre_roll_bars: &mut 0,
+                            punch_region: &mut daw_core::PunchRegion::default(),
+                            loop_region: daw_core::LoopRegion::default(),
                             record_audio: &mut false,
                             midi_overdub: &mut false,
                             monitor_audio: &mut false,

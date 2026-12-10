@@ -1622,7 +1622,16 @@ Double-click or press F2 to rename · right-click for track options"
                                         ))
                                         .clicked()
                                     {
-                                        crate::recording::set_track_armed(project, track_id, !armed);
+                                        let alt = ui.input(|i| i.modifiers.alt);
+                                        if alt {
+                                            crate::recording::set_track_armed_exclusive(
+                                                project, track_id, !armed,
+                                            );
+                                        } else {
+                                            crate::recording::set_track_armed(
+                                                project, track_id, !armed,
+                                            );
+                                        }
                                         out.discrete_edited = true;
                                     }
                                     if ui
@@ -4255,6 +4264,24 @@ Double-click or press F2 to rename · right-click for track options"
                         x,
                         ruler_viewport_rect.y_range(),
                         egui::Stroke::new(2.0, theme::role::LOOP),
+                    );
+                }
+            }
+
+            let punch = project.transport.punch_region;
+            if (punch.punch_in || punch.punch_out) && punch.is_valid() {
+                let px0 = ruler_origin_x + (punch.start_tick as f32) * px_per_tick;
+                let px1 = ruler_origin_x + (punch.end_tick as f32) * px_per_tick;
+                let bar = egui::Rect::from_min_max(
+                    egui::pos2(px0, ruler_viewport_rect.bottom() - 5.0),
+                    egui::pos2(px1, ruler_viewport_rect.bottom() - 1.0),
+                );
+                rp.rect_filled(bar, 1.0, theme::role::RECORD.gamma_multiply(0.85));
+                for x in [px0, px1] {
+                    rp.vline(
+                        x,
+                        (ruler_viewport_rect.bottom() - 8.0)..=ruler_viewport_rect.bottom(),
+                        egui::Stroke::new(2.0, theme::role::RECORD),
                     );
                 }
             }

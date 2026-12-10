@@ -38,15 +38,15 @@ pub use model::{
     MasterDelayParams, MasterReverbParams, MidiControlKind, MidiControlPoint, MidiControlSource,
     MidiLearnSourceKind, MidiLearnTarget, MidiMapping, MidiNote, MidiTake, ModSource, ModTarget,
     NoteFxConfig, ParamLane, Project, SendLane, StretchMode, SynthPatch, TRACK_COLOR_COUNT, Track,
-    TrackKind, TrackModulator, TrackSend, TransportState, WarpMarker, Waveform, automation_curve,
-    automation_value, thin_automation_points,
+    TrackInputSource, TrackKind, TrackModulator, TrackSend, TransportState, WarpMarker, Waveform,
+    automation_curve, automation_value, thin_automation_points,
 };
 pub use shared::Shared;
 pub use tempo::{TempoMap, TempoPoint, normalize_tempo_points};
 pub use time::{
-    DEFAULT_BPM, GridDivision, LoopRegion, MAX_BPM, MIN_BPM, MusicalPosition, PPQ, SegmentStep,
-    TimeSignature, clamp_bpm, next_loop_segment, sample_to_beat_f64, sample_to_musical_position,
-    sample_to_tick, sample_to_tick_floor, samples_per_beat, samples_per_tick, snap_tick,
-    snap_tick_floor, snap_tick_with_swing, tick_to_musical_position, tick_to_sample,
-    wrap_sample_in_loop, wrap_tick_in_loop,
+    DEFAULT_BPM, GridDivision, LoopRegion, MAX_BPM, MIN_BPM, MusicalPosition, PPQ, PunchRegion,
+    SegmentStep, TimeSignature, clamp_bpm, next_loop_segment, sample_to_beat_f64,
+    sample_to_musical_position, sample_to_tick, sample_to_tick_floor, samples_per_beat,
+    samples_per_tick, snap_tick, snap_tick_floor, snap_tick_with_swing, tick_to_musical_position,
+    tick_to_sample, wrap_sample_in_loop, wrap_tick_in_loop,
 };

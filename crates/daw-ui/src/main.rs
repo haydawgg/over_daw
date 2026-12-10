@@ -643,6 +643,7 @@ impl DawApp {
             metronome_enabled: self.metronome_enabled,
             metronome_gain: self.metronome_gain,
             count_in_bars: self.recording.count_in_bars,
+            pre_roll_bars: self.recording.pre_roll_bars,
             tips_dismissed: self.tips_dismissed,
             ui_zoom: self.ui_zoom,
             recent_projects: self.recent_projects.clone(),
@@ -2169,6 +2170,8 @@ impl eframe::App for DawApp {
                     .marker_ticks
                     .extend(self.project.markers.iter().map(|m| m.tick));
                 let previous_tempo = self.project.tempo_map();
+                let mut punch_region = self.project.transport.punch_region;
+                let loop_region = self.project.transport.loop_region;
                 let transport_out = self.transport.ui(
                     ui,
                     &mut self.project.transport,
@@ -2180,6 +2183,9 @@ impl eframe::App for DawApp {
                         recording,
                         count_in_beats_left,
                         count_in_bars: &mut self.recording.count_in_bars,
+                        pre_roll_bars: &mut self.recording.pre_roll_bars,
+                        punch_region: &mut punch_region,
+                        loop_region,
                         record_audio: &mut self.recording.record_audio,
                         midi_overdub: &mut self.recording.midi_overdub,
                         monitor_audio: &mut self.recording.monitor_audio,
@@ -2211,6 +2217,10 @@ impl eframe::App for DawApp {
                     },
                     cmd_tx,
                 );
+                if punch_region != self.project.transport.punch_region {
+                    self.project.transport.punch_region = punch_region;
+                    frame_discrete_edited = true;
+                }
                 if previous_tempo.base_bpm() != self.project.transport.bpm {
                     self.project.retime_audio_for_tempo(&previous_tempo);
                     self.sync_tempo_to_engine();
@@ -3315,6 +3325,7 @@ fn projects_differ_ignoring_runtime(a: &Project, b: &Project) -> bool {
         playing: _,
         bpm,
         loop_region,
+        punch_region,
         time_signature,
         playhead_tick: _,
     } = transport;
@@ -3333,6 +3344,7 @@ fn projects_differ_ignoring_runtime(a: &Project, b: &Project) -> bool {
         || *bpm != b.transport.bpm
         || *tempo_points != b.tempo_points
         || *loop_region != b.transport.loop_region
+        || *punch_region != b.transport.punch_region
         || *time_signature != b.transport.time_signature
 }
 

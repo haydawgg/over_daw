@@ -25,8 +25,9 @@ pub use audio_file::{
     AudioBufferCache, AudioDecodeError, MissingMedia, decode_audio_bytes, decode_audio_file,
 };
 pub use audio_input::{
-    AudioInput, InputChannelMap, MonitorFeed, recording_to_decoded, write_audio_buffer_wav,
-    write_recording_wav, write_recording_wav_with_overwrite,
+    AudioInput, InputChannelMap, MAX_CAPTURE_CHANNELS, MonitorFeed, demux_interleaved,
+    recording_to_decoded, write_audio_buffer_wav, write_recording_wav,
+    write_recording_wav_with_overwrite,
 };
 pub use clap_host::{
     ClapAudioNode, ClapHostError, ClapParamInfo, ClapPluginRack, DiscoveredClapPlugin,

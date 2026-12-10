@@ -182,6 +182,8 @@ pub fn describe_change(before: &Project, after: &Project) -> String {
         Some("Change Time Signature")
     } else if bt.loop_region != at.loop_region {
         Some("Change Loop")
+    } else if bt.punch_region != at.punch_region {
+        Some("Change Punch Region")
     } else if before.master_volume != after.master_volume {
         Some("Master Volume")
     } else if before.master_delay != after.master_delay {
