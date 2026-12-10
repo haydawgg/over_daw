@@ -58,8 +58,6 @@ const GARBAGE_OVERFLOW_SLOTS: usize = 16;
 /// UI-side endpoints returned when constructing [`AudioEngine`].
 pub struct EngineChannels {
     pub cmd_tx: Producer<Command>,
-    /// Legacy single-port input (kept for tests and simple hosts).
-    pub midi_tx: Producer<LiveMidiEvent>,
     /// Per-port tagged MIDI input for up to [`MAX_MIDI_IN_PORTS`] devices.
     pub midi_in_txs: [Producer<TaggedMidiEvent>; MAX_MIDI_IN_PORTS],
     /// Outgoing hardware MIDI messages for the UI's output host.
@@ -2189,7 +2187,6 @@ pub struct AudioEngine {
     scratch_left: Vec<f32>,
     scratch_right: Vec<f32>,
     cmd_rx: Consumer<Command>,
-    midi_rx: Consumer<LiveMidiEvent>,
     midi_in_rxs: [Consumer<TaggedMidiEvent>; MAX_MIDI_IN_PORTS],
     consumed_midi_ccs: [[u64; 2]; 16],
     armed_track_id: Arc<AtomicU64>,
@@ -2337,7 +2334,6 @@ impl AudioEngine {
     ) -> (Self, EngineChannels) {
         let sample_rate = sample_rate.max(1);
         let (cmd_tx, cmd_rx) = RingBuffer::new(RING_CAPACITY);
-        let (midi_tx, midi_rx) = RingBuffer::new(RING_CAPACITY);
         let mut midi_in_pairs = Vec::with_capacity(MAX_MIDI_IN_PORTS);
         for _ in 0..MAX_MIDI_IN_PORTS {
             midi_in_pairs.push(RingBuffer::<TaggedMidiEvent>::new(RING_CAPACITY));
@@ -2379,7 +2375,6 @@ impl AudioEngine {
             scratch_left: vec![0.0; MAX_BLOCK_FRAMES],
             scratch_right: vec![0.0; MAX_BLOCK_FRAMES],
             cmd_rx,
-            midi_rx,
             midi_in_rxs,
             consumed_midi_ccs: [[0; 2]; 16],
             armed_track_id: Arc::clone(&armed_track_id),
@@ -2401,7 +2396,6 @@ impl AudioEngine {
 
         let channels = EngineChannels {
             cmd_tx,
-            midi_tx,
             midi_in_txs,
             midi_out_rx,
             armed_track_id,
@@ -2667,15 +2661,14 @@ impl AudioEngine {
             self.sequencer.applied_seek_generation(),
             &track_peaks,
             timing,
-        );
-        self.telemetry.publish_output_latency(
-            u32::try_from(self.output_latency_frames()).unwrap_or(u32::MAX),
-            self.mixer.latency_capped() || self.mixer.master_latency_capped(),
-        );
-        self.telemetry.publish_loudness(
-            self.loudness.momentary_lufs(),
-            self.loudness.short_term_lufs(),
-            self.loudness.integrated_lufs(),
+            daw_core::TelemetryBlockExtras {
+                output_latency_frames: u32::try_from(self.output_latency_frames())
+                    .unwrap_or(u32::MAX),
+                latency_capped: self.mixer.latency_capped() || self.mixer.master_latency_capped(),
+                momentary_lufs: self.loudness.momentary_lufs(),
+                short_term_lufs: self.loudness.short_term_lufs(),
+                integrated_lufs: self.loudness.integrated_lufs(),
+            },
         );
     }
 
@@ -2724,10 +2717,6 @@ impl AudioEngine {
             while let Ok(tagged) = self.midi_in_rxs[port].pop() {
                 self.handle_live_midi(tagged.port_index, tagged.channel, tagged.event);
             }
-        }
-        // Legacy single-port producer (tests and simple hosts).
-        while let Ok(event) = self.midi_rx.pop() {
-            self.handle_live_midi(0, 0, event);
         }
     }
 
@@ -3071,7 +3060,8 @@ impl AudioEngine {
                     output_bus,
                     sends,
                 } => {
-                    self.mixer.set_routing(track_id, kind, output_bus, sends);
+                    self.mixer.set_routing(track_id, kind, output_bus, *sends);
+                    self.retire_garbage(Garbage::Sends(sends));
                 }
                 Command::RemoveTrack { track_id } => {
                     if let Some(slot_idx) = self
@@ -3137,7 +3127,8 @@ impl AudioEngine {
                     }
                 }
                 Command::SetConsumedMidiCcs { mask_by_channel } => {
-                    self.consumed_midi_ccs = mask_by_channel;
+                    self.consumed_midi_ccs = *mask_by_channel;
+                    self.retire_garbage(Garbage::MidiCcMask(mask_by_channel));
                 }
                 Command::SetTrackWaveform { track_id, waveform } => {
                     if let Some(slot) = self.mixer.find_slot_mut(track_id) {
@@ -3176,6 +3167,7 @@ impl AudioEngine {
                     modulators,
                 } => {
                     self.mixer.set_modulators(track_id, &modulators);
+                    self.retire_garbage(Garbage::Modulators(modulators));
                 }
                 Command::SetTrackNoteFx { track_id, note_fx } => {
                     self.mixer.set_note_fx(track_id, &note_fx);
@@ -3188,11 +3180,12 @@ impl AudioEngine {
                     // Lanes may have been re-enabled or edited: send every value again.
                     self.mixer.forget_all_sent_params();
                 }
-                Command::SwapPreparedSequence(new_seq) => {
-                    let old = self
-                        .sequencer
-                        .swap_prepared_sequence(new_seq, &mut self.mixer);
-                    self.retire_garbage(Garbage::PreparedSequence(old));
+                Command::SwapPreparedSequence(mut new_seq) => {
+                    // Swap in place: the box comes back holding the old
+                    // sequence and is retired without freeing here.
+                    self.sequencer
+                        .swap_prepared_sequence(&mut new_seq, &mut self.mixer);
+                    self.retire_garbage(Garbage::PreparedSequence(new_seq));
                     self.mixer.forget_all_sent_params();
                 }
                 Command::SwapAudioClips(new_schedule) => {
@@ -3647,6 +3640,18 @@ pub(crate) fn hermite_at(samples: &[f32], index: usize, frac: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Sends a live MIDI event on input port 0, channel 1.
+    fn push_live(
+        channels: &mut EngineChannels,
+        event: LiveMidiEvent,
+    ) -> Result<(), rtrb::PushError<TaggedMidiEvent>> {
+        channels.midi_in_txs[0].push(TaggedMidiEvent {
+            port_index: 0,
+            channel: 0,
+            event,
+        })
+    }
 
     /// The original per-tap trig implementation, kept as the reference.
     fn sinc_at_reference(samples: &[f32], src_pos: f64, step: f64) -> f32 {
@@ -5120,10 +5125,13 @@ mod tests {
         channels.armed_track_id.store(track, Ordering::Relaxed);
         let _ = channels.cmd_tx.push(Command::SetPlaying(true));
         let mut buf = vec![0.0_f32; 512 * 2];
-        let _ = channels.midi_tx.push(LiveMidiEvent::NoteOn {
-            pitch: 72,
-            velocity: 120,
-        });
+        let _ = push_live(
+            &mut channels,
+            LiveMidiEvent::NoteOn {
+                pitch: 72,
+                velocity: 120,
+            },
+        );
         for _ in 0..8 {
             engine.render_interleaved_f32(&mut buf, 2);
         }
@@ -5134,7 +5142,7 @@ mod tests {
         );
 
         assert_no_alloc(|| {
-            let _ = channels.midi_tx.push(LiveMidiEvent::AllNotesOff);
+            let _ = push_live(&mut channels, LiveMidiEvent::AllNotesOff);
             // ~1 s: long enough for any released voice to finish its tail.
             for _ in 0..100 {
                 engine.render_interleaved_f32(&mut buf, 2);
@@ -5161,10 +5169,13 @@ mod tests {
 
         let mut buf = vec![0.0_f32; 512 * 2];
         assert_no_alloc(|| {
-            let _ = channels.midi_tx.push(LiveMidiEvent::NoteOn {
-                pitch: 69,
-                velocity: 120,
-            });
+            let _ = push_live(
+                &mut channels,
+                LiveMidiEvent::NoteOn {
+                    pitch: 69,
+                    velocity: 120,
+                },
+            );
             for _ in 0..4 {
                 engine.render_interleaved_f32(&mut buf, 2);
             }
@@ -5180,12 +5191,15 @@ mod tests {
         );
 
         assert_no_alloc(|| {
-            let _ = channels.midi_tx.push(LiveMidiEvent::AllNotesOff);
+            let _ = push_live(&mut channels, LiveMidiEvent::AllNotesOff);
             channels.armed_track_id.store(1, Ordering::Relaxed);
-            let _ = channels.midi_tx.push(LiveMidiEvent::NoteOn {
-                pitch: 60,
-                velocity: 120,
-            });
+            let _ = push_live(
+                &mut channels,
+                LiveMidiEvent::NoteOn {
+                    pitch: 60,
+                    velocity: 120,
+                },
+            );
             for _ in 0..8 {
                 engine.render_interleaved_f32(&mut buf, 2);
             }
@@ -5207,23 +5221,21 @@ mod tests {
 
         // Hold MIDI note on Track 1, then switch armed track to Track 2 before NoteOff arrives.
         channels.armed_track_id.store(1, Ordering::Relaxed);
-        channels
-            .midi_tx
-            .push(LiveMidiEvent::NoteOn {
+        push_live(
+            &mut channels,
+            LiveMidiEvent::NoteOn {
                 pitch: 64,
                 velocity: 115,
-            })
-            .unwrap();
+            },
+        )
+        .unwrap();
 
         let mut buf = [0.0_f32; 512 * 2];
         engine.render_interleaved_f32(&mut buf, 2);
         assert_eq!(engine.active_voice_count(), 1);
 
         channels.armed_track_id.store(t2, Ordering::Relaxed);
-        channels
-            .midi_tx
-            .push(LiveMidiEvent::NoteOff { pitch: 64 })
-            .unwrap();
+        push_live(&mut channels, LiveMidiEvent::NoteOff { pitch: 64 }).unwrap();
 
         // Render enough frames for ADSR release (~0.25 s = ~24 blocks) and verify voice releases to 0.
         for _ in 0..32 {
@@ -6856,22 +6868,24 @@ mod tests {
         let track = project.tracks[0].id;
         let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
         let mut out = [0.0_f32; 512];
+        // Boxing the bulk payload happens on the UI thread; pushing it and
+        // applying it on the audio thread must not allocate or free.
+        let modulators = Command::SetTrackModulators {
+            track_id: track,
+            modulators: Box::new(
+                [Some(daw_core::FixedTrackModulator {
+                    source: daw_core::ModSource::Macro { value: 0.75 },
+                    targets: [daw_core::ModTarget {
+                        slot: 0,
+                        param_id: 9,
+                        depth: 0.5,
+                    }; daw_core::MAX_MOD_TARGETS],
+                    target_count: 1,
+                }); daw_core::MAX_MODULATORS],
+            ),
+        };
         assert_no_alloc(|| {
-            channels
-                .cmd_tx
-                .push(Command::SetTrackModulators {
-                    track_id: track,
-                    modulators: [Some(daw_core::FixedTrackModulator {
-                        source: daw_core::ModSource::Macro { value: 0.75 },
-                        targets: [daw_core::ModTarget {
-                            slot: 0,
-                            param_id: 9,
-                            depth: 0.5,
-                        }; daw_core::MAX_MOD_TARGETS],
-                        target_count: 1,
-                    }); daw_core::MAX_MODULATORS],
-                })
-                .unwrap();
+            channels.cmd_tx.push(modulators).unwrap();
             channels
                 .cmd_tx
                 .push(Command::SetTrackNoteFx {
@@ -6957,7 +6971,7 @@ mod tests {
                 .cmd_tx
                 .push(Command::SetTrackModulators {
                     track_id: track,
-                    modulators: mods,
+                    modulators: Box::new(mods),
                 })
                 .unwrap();
             let rms = render_rms(&mut engine, 24_000);
@@ -6979,7 +6993,7 @@ mod tests {
                 .cmd_tx
                 .push(Command::SetTrackModulators {
                     track_id: track,
-                    modulators: macro_mod(1.0),
+                    modulators: Box::new(macro_mod(1.0)),
                 })
                 .unwrap();
             let _ = render_rms(&mut engine, 2_000);
@@ -6987,7 +7001,7 @@ mod tests {
                 .cmd_tx
                 .push(Command::SetTrackModulators {
                     track_id: track,
-                    modulators: [None; daw_core::MAX_MODULATORS],
+                    modulators: Box::new([None; daw_core::MAX_MODULATORS]),
                 })
                 .unwrap();
             let rms = render_rms(&mut engine, 24_000);

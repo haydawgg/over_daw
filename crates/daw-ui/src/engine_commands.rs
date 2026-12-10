@@ -4,10 +4,16 @@ use daw_core::Command;
 use daw_engine::clap_host::ClapTrackCommand;
 use rtrb::{Producer, PushError};
 
+/// Most commands kept waiting while the audio callback is not consuming.
+/// Beyond this the engine is stalled (device gone or hung); the backlog is
+/// dropped — a restarted engine is rebuilt from the project anyway.
+const MAX_PENDING_COMMANDS: usize = 4_096;
+
 /// Keeps pending UI commands in order until the audio callback can consume them.
 pub(crate) struct EngineCommands {
     producer: Producer<Command>,
     pending: VecDeque<Command>,
+    overflowed: bool,
 }
 
 impl EngineCommands {
@@ -15,20 +21,38 @@ impl EngineCommands {
         Self {
             producer,
             pending: VecDeque::new(),
+            overflowed: false,
         }
     }
 
     pub(crate) fn send(&mut self, command: Command) {
         self.flush();
-        if self
+        // Every coalescing command is an idempotent "set state" command, so
+        // the latest one supersedes any queued one for the same target, not
+        // only the last queued command (alternating edits used to pile up).
+        if let Some(index) = self
             .pending
-            .back()
-            .is_some_and(|last| coalesces(last, &command))
+            .iter()
+            .rposition(|queued| coalesces(queued, &command))
         {
-            self.pending.pop_back();
+            self.pending.remove(index);
+        }
+        if self.pending.len() >= MAX_PENDING_COMMANDS {
+            self.pending.clear();
+            self.overflowed = true;
         }
         self.pending.push_back(command);
         self.flush();
+    }
+
+    /// Whether the backlog overflowed (and was dropped) since the last call.
+    pub(crate) fn take_overflowed(&mut self) -> bool {
+        std::mem::take(&mut self.overflowed)
+    }
+
+    #[cfg(test)]
+    fn pending_len(&self) -> usize {
+        self.pending.len()
     }
 
     pub(crate) fn flush(&mut self) {
@@ -271,10 +295,10 @@ mod tests {
         ));
         assert!(coalesces(
             &Command::SetConsumedMidiCcs {
-                mask_by_channel: mask,
+                mask_by_channel: Box::new(mask),
             },
             &Command::SetConsumedMidiCcs {
-                mask_by_channel: mask,
+                mask_by_channel: Box::new(mask),
             },
         ));
         assert!(!coalesces(
@@ -283,9 +307,45 @@ mod tests {
                 armed: true,
             },
             &Command::SetConsumedMidiCcs {
-                mask_by_channel: mask,
+                mask_by_channel: Box::new(mask),
             },
         ));
+    }
+
+    #[test]
+    fn alternating_edits_coalesce_across_the_backlog_and_stay_bounded() {
+        let (producer, _consumer) = rtrb::RingBuffer::new(1);
+        let mut commands = EngineCommands::new(producer);
+        commands.send(Command::SetPlaying(true)); // fills the ring
+        for i in 0..1_000 {
+            commands.send(Command::SetTrackVolume {
+                track_id: 1,
+                volume: i as f32 / 1_000.0,
+            });
+            commands.send(Command::SetTrackPan {
+                track_id: 1,
+                pan: 0.0,
+            });
+        }
+        assert_eq!(commands.pending_len(), 2, "one volume + one pan");
+        assert!(!commands.take_overflowed());
+        for i in 0..(MAX_PENDING_COMMANDS as u64 + 10) {
+            commands.send(Command::SeekTick {
+                tick: i,
+                generation: i,
+            });
+            commands.send(Command::SetTrackMute {
+                track_id: 1,
+                muted: true,
+            });
+            commands.send(Command::NoteOn {
+                track_id: 1,
+                pitch: 60,
+                velocity: 1,
+            });
+        }
+        assert!(commands.pending_len() <= MAX_PENDING_COMMANDS);
+        assert!(commands.take_overflowed());
     }
 
     #[test]

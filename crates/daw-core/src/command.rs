@@ -412,7 +412,6 @@ pub struct MidiOutPacket {
 // Fixed-size `Copy` payloads (modulators/note-FX) are deliberate: boxing
 // them would allocate on send and deallocate on the audio thread.
 #[derive(Debug, Clone)]
-#[allow(clippy::large_enum_variant)]
 pub enum Command {
     /// Trigger a live note on `track_id` (on-screen keyboard / QWERTY / piano roll audition).
     NoteOn {
@@ -493,7 +492,8 @@ pub enum Command {
         track_id: u64,
         kind: crate::model::TrackKind,
         output_bus: Option<u64>,
-        sends: [(u64, f32, bool); crate::model::MAX_RETURNS],
+        /// Boxed (128 bytes); retired through [`Garbage::Sends`].
+        sends: Box<TrackSendTable>,
     },
     /// Remove a track DSP channel strip from the engine mixer.
     RemoveTrack {
@@ -538,7 +538,9 @@ pub enum Command {
     },
     /// CCs already consumed by MIDI Learn, so they do not also reach instruments.
     SetConsumedMidiCcs {
-        mask_by_channel: [[u64; 2]; 16],
+        /// Boxed (256 bytes) to keep `Command` small; retired through
+        /// [`Garbage::MidiCcMask`] after the audio thread copies it.
+        mask_by_channel: Box<[[u64; 2]; 16]>,
     },
     /// Switch active oscillator waveform for `track_id`.
     SetTrackWaveform {
@@ -573,7 +575,9 @@ pub enum Command {
     /// audio thread never allocates or deallocates handling it.
     SetTrackModulators {
         track_id: u64,
-        modulators: [Option<crate::model::FixedTrackModulator>; crate::model::MAX_MODULATORS],
+        /// Boxed (~350 bytes) to keep `Command` small; retired through
+        /// [`Garbage::Modulators`] after the audio thread copies it.
+        modulators: Box<TrackModulatorSet>,
     },
     /// Replace a track's pre-instrument note-FX chain configuration.
     /// Fixed-size `Copy` payload, same RT guarantee as above.
@@ -583,7 +587,9 @@ pub enum Command {
     },
     /// Swap a newly compiled sequence into the engine; the old one is returned via [`Garbage`].
     SwapSequence(Box<SequenceData>),
-    SwapPreparedSequence(PreparedSequence),
+    /// The audio thread swaps contents with the boxed sequence in place and
+    /// retires the box (now holding the old sequence) via [`Garbage`].
+    SwapPreparedSequence(Box<PreparedSequence>),
     /// Swap a newly built audio clip schedule into the engine; the old one is returned via [`Garbage`].
     SwapAudioClips(Box<AudioClipSchedule>),
     SwapPreparedAudioClips(Box<PreparedAudioClips>),
@@ -771,6 +777,9 @@ impl SharedTelemetry {
     }
 
     /// Publishes audio-block state and max-merges master + per-track peak amplitudes atomically.
+    /// Latency and loudness are published inside the same seqlock window
+    /// (`extras`), so a reader never sees them from a different block than
+    /// the playhead.
     #[allow(clippy::too_many_arguments)]
     pub fn publish(
         &self,
@@ -787,6 +796,7 @@ impl SharedTelemetry {
         applied_seek_generation: u64,
         track_peaks: &[TrackPeakSnapshot],
         timing: (u32, u64, u32),
+        extras: TelemetryBlockExtras,
     ) {
         self.publication.fetch_add(1, Ordering::Relaxed);
         // Seqlock writer: the odd generation must be visible before any payload store.
@@ -802,6 +812,16 @@ impl SharedTelemetry {
         self.active_voices.store(active_voices, Ordering::Relaxed);
         self.applied_seek_generation
             .store(applied_seek_generation, Ordering::Relaxed);
+        self.output_latency_frames
+            .store(extras.output_latency_frames, Ordering::Relaxed);
+        self.latency_capped
+            .store(extras.latency_capped, Ordering::Relaxed);
+        self.loudness_momentary_bits
+            .store(extras.momentary_lufs.to_bits(), Ordering::Relaxed);
+        self.loudness_short_term_bits
+            .store(extras.short_term_lufs.to_bits(), Ordering::Relaxed);
+        self.loudness_integrated_bits
+            .store(extras.integrated_lufs.to_bits(), Ordering::Relaxed);
 
         atomic_max_f32(&self.peak_left_bits, peak_left);
         atomic_max_f32(&self.peak_right_bits, peak_right);
@@ -826,24 +846,6 @@ impl SharedTelemetry {
         self.sample_position
             .store(sample_position, Ordering::Release);
         self.publication.fetch_add(1, Ordering::Release);
-    }
-
-    /// Publishes the mix's plug-in delay compensation (see
-    /// [`TelemetrySnapshot::output_latency_frames`]).
-    pub fn publish_output_latency(&self, frames: u32, capped: bool) {
-        self.output_latency_frames.store(frames, Ordering::Relaxed);
-        self.latency_capped.store(capped, Ordering::Relaxed);
-    }
-
-    /// Publishes the latest BS.1770 loudness readings (see
-    /// [`TelemetrySnapshot::integrated_lufs`]).
-    pub fn publish_loudness(&self, momentary: f32, short_term: f32, integrated: f32) {
-        self.loudness_momentary_bits
-            .store(momentary.to_bits(), Ordering::Relaxed);
-        self.loudness_short_term_bits
-            .store(short_term.to_bits(), Ordering::Relaxed);
-        self.loudness_integrated_bits
-            .store(integrated.to_bits(), Ordering::Relaxed);
     }
 
     /// Publishes timing details used for count-in display and timestamped MIDI recording.
@@ -929,6 +931,24 @@ impl SharedTelemetry {
     }
 }
 
+/// One track's fixed-size modulator table as sent to the audio thread.
+pub type TrackModulatorSet =
+    [Option<crate::model::FixedTrackModulator>; crate::model::MAX_MODULATORS];
+
+/// A track's `(return id, level, pre-fader)` sends as sent to the audio thread.
+pub type TrackSendTable = [(u64, f32, bool); crate::model::MAX_RETURNS];
+
+/// Per-block values published with [`SharedTelemetry::publish`].
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct TelemetryBlockExtras {
+    /// See [`TelemetrySnapshot::output_latency_frames`].
+    pub output_latency_frames: u32,
+    pub latency_capped: bool,
+    pub momentary_lufs: f32,
+    pub short_term_lufs: f32,
+    pub integrated_lufs: f32,
+}
+
 #[inline]
 fn atomic_max_f32(atom: &AtomicU32, value: f32) {
     let v = if value.is_finite() {
@@ -959,7 +979,13 @@ fn atomic_max_f32(atom: &AtomicU32, value: f32) {
 pub enum Garbage {
     TempoMap(crate::TempoMap),
     Sequence(Box<SequenceData>),
-    PreparedSequence(PreparedSequence),
+    PreparedSequence(Box<PreparedSequence>),
+    /// A consumed [`Command::SetTrackModulators`] payload.
+    Modulators(Box<TrackModulatorSet>),
+    /// A consumed [`Command::SetConsumedMidiCcs`] payload.
+    MidiCcMask(Box<[[u64; 2]; 16]>),
+    /// A consumed [`Command::SetTrackRouting`] send table.
+    Sends(Box<TrackSendTable>),
     AudioClips(Box<AudioClipSchedule>),
     PreparedAudioClips(Box<PreparedAudioClips>),
     /// A preview (audition) buffer replaced or finished on the audio thread.
@@ -1099,6 +1125,7 @@ mod tests {
             1,
             &t_peaks_1,
             (0, 0, 0),
+            TelemetryBlockExtras::default(),
         );
         telemetry.publish(
             1024,
@@ -1114,10 +1141,25 @@ mod tests {
             2,
             &t_peaks_2,
             (0, 0, 0),
+            TelemetryBlockExtras {
+                output_latency_frames: 64,
+                latency_capped: true,
+                momentary_lufs: -14.0,
+                short_term_lufs: -15.0,
+                integrated_lufs: -16.0,
+            },
         );
 
         let snap = telemetry.read_and_reset_peaks();
         assert_eq!(snap.sample_position, 1024);
+        assert_eq!(
+            (
+                snap.output_latency_frames,
+                snap.latency_capped,
+                snap.integrated_lufs
+            ),
+            (64, true, -16.0)
+        );
         assert_eq!(snap.playhead_tick, 40);
         assert_eq!(snap.bpm, 124.5);
         assert_eq!(snap.active_voices, 2);
@@ -1137,5 +1179,19 @@ mod tests {
         assert_eq!(snap2.peak_right, 0.0);
         assert_eq!(snap2.track_peak(1), (0.0, 0.0));
         assert_eq!(snap2.track_peak(2), (0.0, 0.0));
+    }
+}
+
+#[cfg(test)]
+mod size_tests {
+    #[test]
+    fn command_stays_small_enough_to_copy_per_event() {
+        // Every NoteOn / fader tick moves a whole `Command` through the
+        // 2048-slot ring; bulk payloads are boxed to keep it small.
+        assert!(
+            std::mem::size_of::<super::Command>() <= 64,
+            "Command is {} bytes",
+            std::mem::size_of::<super::Command>()
+        );
     }
 }

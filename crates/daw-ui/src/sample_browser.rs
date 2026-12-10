@@ -239,7 +239,10 @@ impl DawApp {
         }
         self.samples.poll_scans();
         if self.samples.is_scanning {
-            ui.ctx().request_repaint();
+            // Scan results arrive from a worker thread; poll at 10 Hz rather
+            // than repainting every frame flat out.
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(100));
         }
         let mut open = true;
         let panel_resp = egui::Panel::right("sample_browser_panel")

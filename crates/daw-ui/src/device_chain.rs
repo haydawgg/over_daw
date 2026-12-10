@@ -712,7 +712,7 @@ impl DawApp {
             let mods = track.fixed_modulators();
             self.send_command(daw_core::Command::SetTrackModulators {
                 track_id,
-                modulators: mods,
+                modulators: Box::new(mods),
             });
         }
         (gesture, discrete)
