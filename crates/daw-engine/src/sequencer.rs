@@ -2,8 +2,9 @@
 //! and multi-track [`NoteSink`] dispatch.
 
 use daw_core::{
-    ControlEvent, DEFAULT_BPM, LoopRegion, MidiControlKind, NoteEvent, NoteEventKind, PPQ,
-    PreparedSequence, SequenceData, SequenceNoteIndex, TempoMap, clamp_bpm, next_loop_segment,
+    ControlChaseIndex, ControlEvent, DEFAULT_BPM, LoopRegion, MidiControlKind, NoteEvent,
+    NoteEventKind, PPQ, PreparedSequence, SequenceData, SequenceNoteIndex, TempoMap, clamp_bpm,
+    next_loop_segment,
 };
 
 use crate::synth::NoteSource;
@@ -81,7 +82,10 @@ pub struct Sequencer {
     /// (reverse scan), fired in forward order afterwards. Capacity covers
     /// the maximum distinct keys from a sanitized project (`MAX_TRACKS`
     /// (64) tracks × 129 kinds), so chasing never allocates.
-    chase_scratch: std::cell::RefCell<Vec<ControlEvent>>,
+    chase_scratch: Vec<ControlEvent>,
+    /// Checkpointed controller-chase index of the current prepared sequence
+    /// (stale after a legacy unprepared swap; see `ControlChaseIndex::covers`).
+    controls: ControlChaseIndex,
     playhead_sample: u64,
     next_event_idx: usize,
     next_control_idx: usize,
@@ -98,10 +102,15 @@ impl Sequencer {
             loop_region.start_tick.saturating_add(u64::from(PPQ))
         };
 
-        let PreparedSequence { sequence, notes } = PreparedSequence::new(initial_sequence);
+        let PreparedSequence {
+            sequence,
+            notes,
+            controls,
+        } = PreparedSequence::new(initial_sequence);
         Self {
             sequence,
             notes,
+            controls,
             notes_indexed: true,
             chase_pending: false,
             playing: false,
@@ -111,7 +120,7 @@ impl Sequencer {
                 end_tick: loop_end_tick,
                 ..loop_region
             },
-            chase_scratch: std::cell::RefCell::new(Vec::with_capacity(daw_core::MAX_TRACKS * 129)),
+            chase_scratch: Vec::with_capacity(daw_core::MAX_TRACKS * 129),
             playhead_sample: 0,
             next_event_idx: 0,
             next_control_idx: 0,
@@ -330,6 +339,7 @@ impl Sequencer {
         PreparedSequence {
             sequence: std::mem::replace(&mut self.sequence, new_sequence.sequence),
             notes: std::mem::replace(&mut self.notes, new_sequence.notes),
+            controls: std::mem::replace(&mut self.controls, new_sequence.controls),
         }
     }
 
@@ -642,13 +652,13 @@ impl Sequencer {
             .partition_point(|ev| self.tick_to_sample(ev.tick) < target_sample);
     }
 
-    pub(crate) fn restore_track_notes(&self, track_id: u64, sink: &mut impl NoteSink) {
+    pub(crate) fn restore_track_notes(&mut self, track_id: u64, sink: &mut impl NoteSink) {
         if self.playing && !self.chase_pending {
             self.chase_at(self.playhead_sample, Some(track_id), sink);
         }
     }
 
-    fn chase_at(&self, target_sample: u64, track: Option<u64>, sink: &mut impl NoteSink) {
+    fn chase_at(&mut self, target_sample: u64, track: Option<u64>, sink: &mut impl NoteSink) {
         let position = |tick| self.tick_to_sample(tick);
         let mut trigger = |event: NoteEvent, end_tick| {
             if track.is_none_or(|track| event.track_id == track)
@@ -690,57 +700,60 @@ impl Sequencer {
 
         // Chase the latest controller value per (track, kind) strictly before
         // the target, so a mid-clip start inherits pedal down / bent pitch.
-        // Reverse scan: the first event met per (track, kind) is the latest.
-        // Seen-set is a fixed per-track kind bitset (CC 0..=127 + pitch bend
-        // = 129 kinds, <= MAX_TRACKS (64) tracks) on the stack — linear in event count,
-        // zero allocation. Latest events are collected (reverse order) into
-        // the preallocated scratch, then fired in forward tick order as
-        // before. Tracks beyond the cap (impossible from a sanitized
-        // project, which allows at most MAX_TRACKS) are skipped rather than
-        // fired with a stale value.
         let controls = &self.sequence.control_events;
         let before = controls.partition_point(|ev| position(ev.tick) < target_sample);
-        let latest = {
-            let mut seen: [(u64, [u64; 3]); daw_core::MAX_TRACKS] =
-                [(0, [0; 3]); daw_core::MAX_TRACKS];
-            let mut seen_count = 0_usize;
-            let mut scratch = self.chase_scratch.borrow_mut();
-            scratch.clear();
-            for ev in controls[..before].iter().rev() {
-                if track.is_some_and(|track| ev.track_id != track) {
-                    continue;
-                }
-                let kind_idx = match ev.kind {
-                    MidiControlKind::ControlChange(cc) => usize::from(cc),
-                    MidiControlKind::PitchBend => 128,
-                };
-                let mask = match seen[..seen_count]
-                    .iter_mut()
-                    .find(|(id, _)| *id == ev.track_id)
-                {
-                    Some((_, mask)) => mask,
-                    None => {
-                        if seen_count >= seen.len() {
-                            continue;
-                        }
-                        seen[seen_count] = (ev.track_id, [0; 3]);
-                        seen_count += 1;
-                        &mut seen[seen_count - 1].1
+        if self.notes_indexed && self.controls.covers(controls) {
+            // Checkpointed index: at most one checkpoint span is scanned.
+            self.controls
+                .visit_latest_before(controls, before, track, |ev| {
+                    fire_control_event(ev, sink);
+                });
+            return;
+        }
+        // Legacy (unprepared) sequence: reverse scan. The first event met
+        // per (track, kind) is the latest. Seen-set is a fixed per-track
+        // kind bitset (CC 0..=127 + pitch bend = 129 kinds, <= MAX_TRACKS
+        // tracks) on the stack — linear in event count, zero allocation.
+        // Latest events are collected (reverse order) into the preallocated
+        // scratch, then fired in forward tick order.
+        let mut seen: [(u64, [u64; 3]); daw_core::MAX_TRACKS] = [(0, [0; 3]); daw_core::MAX_TRACKS];
+        let mut seen_count = 0_usize;
+        let scratch = &mut self.chase_scratch;
+        scratch.clear();
+        for ev in controls[..before].iter().rev() {
+            if track.is_some_and(|track| ev.track_id != track) {
+                continue;
+            }
+            let kind_idx = match ev.kind {
+                MidiControlKind::ControlChange(cc) => usize::from(cc),
+                MidiControlKind::PitchBend => 128,
+            };
+            let mask = match seen[..seen_count]
+                .iter_mut()
+                .find(|(id, _)| *id == ev.track_id)
+            {
+                Some((_, mask)) => mask,
+                None => {
+                    if seen_count >= seen.len() {
+                        continue;
                     }
-                };
-                let bit = 1_u64 << (kind_idx % 64);
-                if mask[kind_idx / 64] & bit != 0 {
-                    continue;
+                    seen[seen_count] = (ev.track_id, [0; 3]);
+                    seen_count += 1;
+                    &mut seen[seen_count - 1].1
                 }
-                mask[kind_idx / 64] |= bit;
+            };
+            let bit = 1_u64 << (kind_idx % 64);
+            if mask[kind_idx / 64] & bit != 0 {
+                continue;
+            }
+            mask[kind_idx / 64] |= bit;
+            if scratch.len() < scratch.capacity() {
                 scratch.push(*ev);
             }
-            std::mem::take(&mut *scratch)
-        };
-        for ev in latest.iter().rev() {
+        }
+        for ev in scratch.iter().rev() {
             fire_control_event(*ev, sink);
         }
-        *self.chase_scratch.borrow_mut() = latest;
     }
 }
 
