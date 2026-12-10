@@ -681,6 +681,9 @@ pub struct TelemetrySnapshot {
     pub short_term_lufs: f32,
     /// 400 ms momentary loudness in LUFS.
     pub momentary_lufs: f32,
+    /// Bitmask of pitches triggered on the selected track since the previous
+    /// UI read: `[0..64]` in `[0]`, `[64..128]` in `[1]`.
+    pub triggered_pitches: [u64; 2],
 }
 
 impl TelemetrySnapshot {
@@ -716,6 +719,9 @@ impl AtomicTrackPeak {
     }
 }
 
+/// Number of mono samples in the selected-track oscilloscope snapshot.
+pub const SCOPE_SAMPLES: usize = 128;
+
 /// Lock-free atomic telemetry bridge between the audio thread and UI thread.
 ///
 /// The audio thread publishes the latest playhead/transport state and accumulates
@@ -747,6 +753,11 @@ pub struct SharedTelemetry {
     loudness_momentary_bits: AtomicU32,
     loudness_short_term_bits: AtomicU32,
     loudness_integrated_bits: AtomicU32,
+    selected_track_id: AtomicU64,
+    triggered_pitches_lo: AtomicU64,
+    triggered_pitches_hi: AtomicU64,
+    scope_seq: AtomicU32,
+    scope_samples: [AtomicU32; SCOPE_SAMPLES],
 }
 
 impl Default for SharedTelemetry {
@@ -784,6 +795,11 @@ impl SharedTelemetry {
             loudness_momentary_bits: AtomicU32::new(f32::NEG_INFINITY.to_bits()),
             loudness_short_term_bits: AtomicU32::new(f32::NEG_INFINITY.to_bits()),
             loudness_integrated_bits: AtomicU32::new(f32::NEG_INFINITY.to_bits()),
+            selected_track_id: AtomicU64::new(0),
+            triggered_pitches_lo: AtomicU64::new(0),
+            triggered_pitches_hi: AtomicU64::new(0),
+            scope_seq: AtomicU32::new(0),
+            scope_samples: std::array::from_fn(|_| AtomicU32::new(0)),
         }
     }
 
@@ -884,6 +900,62 @@ impl SharedTelemetry {
         self.leaked_garbage_count.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Sets the track whose pitches/signal the UI is visualising (UI thread).
+    pub fn set_selected_track_id(&self, track_id: u64) {
+        self.selected_track_id.store(track_id, Ordering::Relaxed);
+    }
+
+    /// The currently selected track id (`0` = none).
+    #[must_use]
+    pub fn get_selected_track_id(&self) -> u64 {
+        self.selected_track_id.load(Ordering::Relaxed)
+    }
+
+    /// Records a triggered pitch (audio thread, lock-free) for the next
+    /// [`Self::read_and_reset_peaks`] snapshot.
+    pub fn record_triggered_pitch(&self, pitch: u8) {
+        let pitch = pitch.min(127);
+        if pitch < 64 {
+            self.triggered_pitches_lo
+                .fetch_or(1_u64 << pitch, Ordering::Relaxed);
+        } else {
+            self.triggered_pitches_hi
+                .fetch_or(1_u64 << (pitch - 64), Ordering::Relaxed);
+        }
+    }
+
+    /// Publishes a mono oscilloscope snapshot (audio thread, single writer,
+    /// seqlock — same pattern as `daw-plugins` `LiveExtra`).
+    pub fn publish_scope(&self, mono: &[f32]) {
+        let seq = self.scope_seq.load(Ordering::Relaxed);
+        self.scope_seq.store(seq.wrapping_add(1), Ordering::Release);
+        std::sync::atomic::fence(Ordering::Release);
+        for (index, slot) in self.scope_samples.iter().enumerate() {
+            let value = mono
+                .get(index)
+                .copied()
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0);
+            slot.store(value.to_bits(), Ordering::Relaxed);
+        }
+        std::sync::atomic::fence(Ordering::Release);
+        self.scope_seq.store(seq.wrapping_add(2), Ordering::Release);
+    }
+
+    /// Reads the latest oscilloscope snapshot (UI thread). Returns `false`
+    /// without touching `out` consistently if a publish was in flight.
+    pub fn read_scope(&self, out: &mut [f32; SCOPE_SAMPLES]) -> bool {
+        let before = self.scope_seq.load(Ordering::Acquire);
+        if before & 1 == 1 {
+            return false;
+        }
+        for (index, slot) in self.scope_samples.iter().enumerate() {
+            out[index] = f32::from_bits(slot.load(Ordering::Relaxed));
+        }
+        std::sync::atomic::fence(Ordering::Acquire);
+        self.scope_seq.load(Ordering::Relaxed) == before
+    }
+
     /// Reads the newest state snapshot and atomically resets master + track peak holds to `0.0`.
     #[must_use]
     pub fn read_and_reset_peaks(&self) -> TelemetrySnapshot {
@@ -908,6 +980,10 @@ impl SharedTelemetry {
         }
 
         let dsp_load = f32::from_bits(self.dsp_load_bits.swap(0, Ordering::AcqRel));
+        let triggered_pitches = [
+            self.triggered_pitches_lo.swap(0, Ordering::AcqRel),
+            self.triggered_pitches_hi.swap(0, Ordering::AcqRel),
+        ];
         loop {
             let generation = self.publication.load(Ordering::Acquire);
             if generation & 1 != 0 {
@@ -944,6 +1020,7 @@ impl SharedTelemetry {
                 momentary_lufs: f32::from_bits(
                     self.loudness_momentary_bits.load(Ordering::Relaxed),
                 ),
+                triggered_pitches,
             };
             std::sync::atomic::fence(Ordering::Acquire);
             if self.publication.load(Ordering::Relaxed) == generation {
@@ -1109,6 +1186,37 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn triggered_pitches_bitmask_and_scope_round_trip() {
+        let telemetry = SharedTelemetry::default();
+        telemetry.set_selected_track_id(42);
+        assert_eq!(telemetry.get_selected_track_id(), 42);
+        for pitch in [0_u8, 36, 63, 64, 127] {
+            telemetry.record_triggered_pitch(pitch);
+        }
+        let snap = telemetry.read_and_reset_peaks();
+        assert_eq!(
+            snap.triggered_pitches[0],
+            (1_u64 << 0) | (1_u64 << 36) | (1_u64 << 63)
+        );
+        assert_eq!(snap.triggered_pitches[1], (1_u64 << 0) | (1_u64 << 63));
+        // Read-and-clear: second read sees no pitches.
+        assert_eq!(telemetry.read_and_reset_peaks().triggered_pitches, [0, 0]);
+
+        let mut mono = [0.0_f32; SCOPE_SAMPLES];
+        mono[0] = 0.5;
+        mono[127] = -0.25;
+        telemetry.publish_scope(&mono);
+        let mut out = [9.0_f32; SCOPE_SAMPLES];
+        assert!(telemetry.read_scope(&mut out));
+        assert_eq!(out[0], 0.5);
+        assert_eq!(out[127], -0.25);
+        // Short publishes zero the tail rather than leaving stale samples.
+        telemetry.publish_scope(&[1.0, 2.0]);
+        assert!(telemetry.read_scope(&mut out));
+        assert_eq!(&out[2..], &[0.0_f32; SCOPE_SAMPLES - 2][..]);
+    }
 
     #[test]
     fn dsp_load_keeps_the_peak_until_read_and_counts_overruns() {

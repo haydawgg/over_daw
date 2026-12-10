@@ -9,8 +9,8 @@ use daw_core::{
     AudioClipSchedule, Command, DecodedAudio, FilterParams, FixedTrackModulator, Garbage,
     LiveMidiEvent, LoopRegion, MAX_MIDI_IN_PORTS, MAX_MOD_TARGETS, MAX_MODULATORS, MAX_RETURNS,
     MAX_TRACKS, MidiOutPacket, ModSource, ModTarget, NoteFxConfig, PreparedAudioClips, Project,
-    SequenceData, SharedTelemetry, SynthPatch, TaggedMidiEvent, TimeSignature, TrackPeakSnapshot,
-    monotonic_ns,
+    SCOPE_SAMPLES, SequenceData, SharedTelemetry, SynthPatch, TaggedMidiEvent, TimeSignature,
+    TrackPeakSnapshot, monotonic_ns,
 };
 use rtrb::{Consumer, Producer, RingBuffer};
 
@@ -483,6 +483,8 @@ struct TrackMixer {
     /// Frames left in the current control block (`0` = the next chunk
     /// starts a new one). See [`CONTROL_BLOCK_FRAMES`].
     control_frames_left: usize,
+    telemetry: Arc<SharedTelemetry>,
+    scope_scratch: [f32; SCOPE_SAMPLES],
 }
 
 enum AudioClips {
@@ -500,7 +502,12 @@ impl AudioClips {
 }
 
 impl TrackMixer {
-    fn new(sample_rate: u32, midi_out_tx: Producer<MidiOutPacket>, growable: bool) -> Self {
+    fn new(
+        sample_rate: u32,
+        midi_out_tx: Producer<MidiOutPacket>,
+        growable: bool,
+        telemetry: Arc<SharedTelemetry>,
+    ) -> Self {
         let channels = (0..MAX_TRACKS)
             .map(|_| TrackChannel::new(sample_rate, growable))
             .collect();
@@ -558,6 +565,15 @@ impl TrackMixer {
             pending_mods_count: 0,
             midi_out_tx,
             control_frames_left: 0,
+            telemetry,
+            scope_scratch: [0.0; SCOPE_SAMPLES],
+        }
+    }
+
+    /// Records a triggered pitch for the UI's selected-track flash (lock-free).
+    fn record_triggered_pitch(&self, track_id: u64, pitch: u8) {
+        if track_id != 0 && track_id == self.telemetry.get_selected_track_id() {
+            self.telemetry.record_triggered_pitch(pitch);
         }
     }
 
@@ -792,6 +808,7 @@ impl TrackMixer {
         for note in out.iter() {
             self.queue_fx_note_midi_out(track_id, &note);
             if note.on {
+                self.record_triggered_pitch(track_id, note.pitch);
                 if self.clap_rack.has_active_instrument(track_id) {
                     self.clap_rack.queue_note_on(
                         track_id,
@@ -945,6 +962,9 @@ impl TrackMixer {
         for idx in 0..self.pending_fx_count {
             let (track_id, out) = self.pending_fx[idx];
             for note in out.iter() {
+                if note.on {
+                    self.record_triggered_pitch(track_id, note.pitch);
+                }
                 self.queue_fx_note_midi_out(track_id, &note);
             }
             if self.clap_rack.has_active_instrument(track_id) {
@@ -1463,6 +1483,11 @@ impl NoteSink for TrackMixer {
         else {
             return;
         };
+        // Inline field access (not the helper): `slot` holds the mutable
+        // channel borrow, and `telemetry` is a disjoint field.
+        if track_id != 0 && track_id == self.telemetry.get_selected_track_id() {
+            self.telemetry.record_triggered_pitch(pitch);
+        }
         if slot.note_fx.has_enabled() {
             let mut out = FxOut::new();
             let tick = slot.note_fx.last_tick();
@@ -2328,6 +2353,25 @@ impl NoteSink for TrackMixer {
             }
             self.master_sc_frames = offset + copy_frames;
         }
+        // Selected-track oscilloscope: mono post-fader signal (out_* holds the
+        // rendered post-fader output) into the preallocated scratch; muted or
+        // absent tracks publish silence rather than a stale waveform.
+        {
+            let selected = self.telemetry.get_selected_track_id();
+            let copy = frames.min(SCOPE_SAMPLES);
+            self.scope_scratch.fill(0.0);
+            if selected != 0
+                && let Some(slot) = self
+                    .channels
+                    .iter()
+                    .find(|slot| slot.in_use && slot.track_id == selected)
+            {
+                for index in 0..copy {
+                    self.scope_scratch[index] = (slot.out_l[index] + slot.out_r[index]) * 0.5;
+                }
+            }
+            self.telemetry.publish_scope(&self.scope_scratch[..]);
+        }
         // Latch this chunk's peaks for next chunk's modulation (env
         // followers read them at chunk start, after the block reset).
         for slot in &mut self.channels {
@@ -2561,7 +2605,7 @@ impl AudioEngine {
 
         let engine = Self {
             sequencer,
-            mixer: TrackMixer::new(sample_rate, midi_out_tx, growable),
+            mixer: TrackMixer::new(sample_rate, midi_out_tx, growable, Arc::clone(&telemetry)),
             master_delay: StereoDelay::new(sample_rate),
             master_reverb: StereoReverb::new(sample_rate),
             sample_rate,
@@ -7223,6 +7267,56 @@ mod tests {
         assert!(
             peak_range(&leaked, 0, 48_000) < 0.01,
             "sidechain signal leaked into the master output"
+        );
+    }
+
+    #[test]
+    fn selected_track_telemetry_records_pitch_and_scope_only_for_selected() {
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        project.tracks[0].clips[0].notes.clear();
+        project
+            .add_note(track, project.tracks[0].clips[0].id, 60, 127, 0, 7_680)
+            .unwrap();
+        let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+        channels.telemetry.set_selected_track_id(track);
+        channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+        let mut output = vec![0.0_f32; 4_800 * 2];
+        assert_no_alloc(|| {
+            for block in output.chunks_mut(512) {
+                engine.render_interleaved_f32(block, 2);
+            }
+        });
+        drop(engine);
+        let snap = channels.telemetry.read_and_reset_peaks();
+        assert_eq!(snap.triggered_pitches[0] >> 60, 1, "pitch 60 bit set");
+        assert_eq!(snap.triggered_pitches[1], 0);
+        let mut scope = [0.0_f32; daw_core::SCOPE_SAMPLES];
+        assert!(channels.telemetry.read_scope(&mut scope));
+        assert!(
+            scope.iter().any(|v| v.abs() > 0.001),
+            "selected track scope must be nonzero"
+        );
+
+        // Unselected/nonexistent target: no pitch bits, scope silenced.
+        let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+        channels.telemetry.set_selected_track_id(999_999);
+        channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+        let _ = channels.telemetry.read_and_reset_peaks();
+        let mut output = vec![0.0_f32; 4_800 * 2];
+        assert_no_alloc(|| {
+            for block in output.chunks_mut(512) {
+                engine.render_interleaved_f32(block, 2);
+            }
+        });
+        drop(engine);
+        let snap = channels.telemetry.read_and_reset_peaks();
+        assert_eq!(snap.triggered_pitches, [0, 0]);
+        let mut scope = [1.0_f32; daw_core::SCOPE_SAMPLES];
+        assert!(channels.telemetry.read_scope(&mut scope));
+        assert!(
+            scope.iter().all(|v| *v == 0.0),
+            "unselected scope stays silent"
         );
     }
 
