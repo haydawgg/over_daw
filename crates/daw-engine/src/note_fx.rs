@@ -84,7 +84,12 @@ struct HeldNote {
 /// Deterministic per-interval voice identity for chord tones: the root
 /// keeps the source note ID, each interval position gets its own.
 fn chord_note_id(base: Option<u64>, interval_index: usize) -> Option<u64> {
-    base.map(|id| id ^ ((interval_index as u64 + 1) << 60))
+    base.map(|id| {
+        daw_core::derive_note_id(
+            id,
+            daw_core::NoteSalt::ChordInterval(u8::try_from(interval_index).unwrap_or(u8::MAX)),
+        )
+    })
 }
 
 /// One arpeggiator pitch currently sounding, with its origin.
