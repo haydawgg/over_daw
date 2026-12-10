@@ -25,6 +25,20 @@ pub const FACTORY_PRESETS: &[FactoryPreset] = &[
     // Open Hat Decay 4, Tom Tune 5, Drive 6, Level 7.
     FactoryPreset {
         plugin_id: DRUMS,
+        name: "Studio Kit",
+        params: &[
+            (0, 50.0),
+            (1, 0.5),
+            (2, 0.6),
+            (3, 0.22),
+            (4, 0.45),
+            (5, 1.0),
+            (6, 0.05),
+            (7, 0.0),
+        ],
+    },
+    FactoryPreset {
+        plugin_id: DRUMS,
         name: "Punchy 808",
         params: &[(0, 42.0), (1, 0.9), (3, 0.15), (6, 0.35), (7, 2.0)],
     },

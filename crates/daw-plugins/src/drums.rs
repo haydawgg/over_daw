@@ -113,6 +113,10 @@ struct Voice {
     noise_coef: f32,
     pitch_env: f32,
     pitch_coef: f32,
+    /// Smooth choke gain (1.0 until a closed hat chokes this voice, then an
+    /// ~8 ms exponential decay instead of a hard cut).
+    choke_gain: f32,
+    choke_coef: f32,
     filter_a: Svf,
     filter_b: Svf,
 }
@@ -132,6 +136,8 @@ impl Voice {
             noise_coef: 0.0,
             pitch_env: 0.0,
             pitch_coef: 0.0,
+            choke_gain: 1.0,
+            choke_coef: 1.0,
             filter_a: Svf::default(),
             filter_b: Svf::default(),
         }
@@ -203,7 +209,12 @@ impl Drums {
                 voice.filter_a = Svf::new(band, 0.9, sr);
                 voice.filter_b = Svf::new(high, 0.707, sr);
                 if piece == Piece::ClosedHat {
-                    self.voices[Piece::OpenHat.index()].active = false;
+                    // Smooth ~8 ms exponential choke of a ringing open hat
+                    // (allocation-free; previously a hard cut that clicked).
+                    let open = &mut self.voices[Piece::OpenHat.index()];
+                    if open.active {
+                        open.choke_coef = decay_coefficient(0.008, sr);
+                    }
                 }
             }
             Piece::TomLow | Piece::TomMid | Piece::TomHigh => {
@@ -296,12 +307,14 @@ impl Drums {
         voice.amp *= voice.amp_coef;
         voice.noise_amp *= voice.noise_coef;
         voice.pitch_env *= voice.pitch_coef;
+        voice.choke_gain *= voice.choke_coef;
         voice.elapsed = voice.elapsed.saturating_add(1);
         let clap_bursting = voice.piece == Piece::Clap && voice.elapsed < (sr * 0.033) as u32;
-        if voice.amp < 1e-4 && voice.noise_amp < 1e-4 && !clap_bursting {
+        let choked_out = voice.choke_coef < 1.0 && voice.choke_gain < 1e-4;
+        if choked_out || (voice.amp < 1e-4 && voice.noise_amp < 1e-4 && !clap_bursting) {
             voice.active = false;
         }
-        out * voice.level
+        out * voice.choke_gain * voice.level
     }
 }
 
@@ -385,6 +398,27 @@ impl Kernel for Drums {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closed_hat_smoothly_chokes_open_hat() {
+        let mut drums = Drums::new(48_000.0, 512);
+        let params: Vec<f32> = PARAMS.iter().map(|spec| spec.default as f32).collect();
+        drums.note_on(46, 1.0); // open hat
+        let (mut left, mut right) = (vec![0.0; 512], vec![0.0; 512]);
+        drums.render(&params, &mut left, &mut right);
+        drums.note_on(42, 1.0); // closed hat chokes it
+        let open = &drums.voices[Piece::OpenHat.index()];
+        assert!(open.active, "choke is a fade, not a hard cut");
+        assert!(open.choke_coef < 1.0, "choke decay engaged");
+        // ~8 ms time constant: after 100 ms the choked voice is gone.
+        for _ in 0..10 {
+            drums.render(&params, &mut left, &mut right);
+        }
+        assert!(
+            !drums.voices[Piece::OpenHat.index()].active,
+            "choked open hat must stop within ~100 ms"
+        );
+    }
 
     #[test]
     fn tick_zero_hit_uses_synced_preset_params() {
