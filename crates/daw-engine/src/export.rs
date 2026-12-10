@@ -2488,17 +2488,6 @@ mod tests {
     fn return_stem_keeps_muted_feeders_silent() {
         let source_path = temp_wav_path("muted_feeder_media");
         crate::audio_input::write_recording_wav(&source_path, 8_000, &[0.2; 8_000]).unwrap();
-        let mut project = Project::demo_4bar();
-        let track = project.tracks[0].id;
-        project.tracks[0].clips.clear();
-        project.tracks[0].volume = 1.0;
-        project.tracks[0].muted = true;
-        project
-            .add_audio_clip(track, "Take", source_path.to_string_lossy(), 0, 960)
-            .unwrap();
-        let ret = project.add_return_track("Return").unwrap();
-        assert!(project.set_send_level(track, ret, 1.0));
-        let path = temp_wav_path("muted_feeder_return_stem");
         let config = ExportConfig {
             sample_rate: 8_000,
             format: WavFormat::Float32,
@@ -2506,24 +2495,77 @@ mod tests {
             tail_secs: 0.0,
             ..ExportConfig::default()
         };
-        let summary = export_tracks_to_wav(
-            &project,
-            &path,
-            config,
-            ExportOptions {
-                overwrite: true,
-                allow_missing_media: true,
-                ..ExportOptions::default()
-            },
-            &[ret],
-        )
-        .unwrap();
+        let options = ExportOptions {
+            overwrite: true,
+            allow_missing_media: true,
+            ..ExportOptions::default()
+        };
+        let base_project = || {
+            let mut project = Project::demo_4bar();
+            let track = project.tracks[0].id;
+            project.tracks[0].clips.clear();
+            project.tracks[0].volume = 1.0;
+            project.tracks[0].muted = true;
+            project
+                .add_audio_clip(track, "Take", source_path.to_string_lossy(), 0, 960)
+                .unwrap();
+            (project, track)
+        };
+        let render = |project: &Project, tap: u64, tag: &str| {
+            let path = temp_wav_path(tag);
+            let summary = export_tracks_to_wav(project, &path, config, options, &[tap]).unwrap();
+            let _ = std::fs::remove_file(&path);
+            summary
+        };
+
+        // Direct feeder.
+        let (mut project, track) = base_project();
+        let ret = project.add_return_track("Return").unwrap();
+        assert!(project.set_send_level(track, ret, 1.0));
+        let summary = render(&project, ret, "muted_feeder_return_stem");
         assert!(
             summary.peak_amplitude < 1e-5,
             "a muted feeder must stay silent in a return stem: {}",
             summary.peak_amplitude
         );
-        let _ = std::fs::remove_file(&path);
+
+        // Feeder of a nested return pulled in by the tapped outer return.
+        let (mut project, track) = base_project();
+        let inner = project.add_return_track("Inner").unwrap();
+        let outer = project.add_return_track("Outer").unwrap();
+        assert!(project.set_send_level(track, inner, 1.0));
+        assert!(project.set_output_bus(inner, Some(outer)));
+        let summary = render(&project, outer, "muted_nested_feeder_stem");
+        assert!(
+            summary.peak_amplitude < 1e-5,
+            "a muted nested-return feeder must stay silent: {}",
+            summary.peak_amplitude
+        );
+
+        // Zero static send with an enabled automation lane: the lane still
+        // routes the track into the return, so its mute must be preserved.
+        let (mut project, track) = base_project();
+        let ret = project.add_return_track("Automated return").unwrap();
+        let mut lane = daw_core::AutomationLane {
+            enabled: true,
+            ..Default::default()
+        };
+        lane.insert_point(0, 1.0);
+        project
+            .track_mut(track)
+            .unwrap()
+            .send_automation
+            .push(daw_core::SendLane {
+                return_id: ret,
+                lane,
+            });
+        let summary = render(&project, ret, "muted_automated_feeder_stem");
+        assert!(
+            summary.peak_amplitude < 1e-5,
+            "a muted automated feeder must stay silent: {}",
+            summary.peak_amplitude
+        );
+
         let _ = std::fs::remove_file(&source_path);
     }
 

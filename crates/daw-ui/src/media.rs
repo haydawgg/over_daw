@@ -399,13 +399,20 @@ impl DawApp {
                         }
                         // Sampler / drum rack references point at the same
                         // missing file: relink them too.
-                        daw_engine::sample_refs::remap_project_sample_paths(
+                        let relinked_samples = daw_engine::sample_refs::remap_project_sample_paths(
                             &mut self.project,
                             |reference| {
                                 (Path::new(reference) == previous).then(|| new_path.clone())
                             },
                         );
-                        self.commit_edit(&before, crate::edit::Sync::NONE);
+                        self.commit_edit(
+                            &before,
+                            if relinked_samples > 0 {
+                                crate::edit::Sync::CLAP
+                            } else {
+                                crate::edit::Sync::NONE
+                            },
+                        );
                     }
                     self.clear_missing_export_error();
                     self.set_status(format!("Loaded {}", path.display()), false, ui_time);
@@ -426,6 +433,9 @@ fn references(project: &Project, path: &Path) -> bool {
         .iter()
         .flat_map(|t| t.all_media_paths())
         .any(|media_path| Path::new(media_path) == path)
+        || daw_engine::sample_refs::project_sample_paths(project)
+            .iter()
+            .any(|media_path| Path::new(media_path) == path)
 }
 
 #[cfg(test)]
@@ -486,5 +496,76 @@ mod tests {
             !references(&app.project, &missing),
             "old missing path no longer referenced"
         );
+    }
+
+    #[test]
+    fn relink_updates_sampler_and_drum_rack_references() {
+        let dir = tempfile::tempdir().unwrap();
+        let replacement = dir.path().join("replacement.wav");
+        let missing = dir.path().join("missing.wav");
+        daw_engine::write_recording_wav(&replacement, 8_000, &[0.1; 16_000]).unwrap();
+
+        let mut app = crate::DawApp::new();
+        let sampler_track = app.project.tracks[0].id;
+        app.project
+            .track_mut(sampler_track)
+            .unwrap()
+            .clap_instrument = Some(daw_core::ClapPluginConfig {
+            plugin_id: daw_plugins::SAMPLER_ID.to_owned(),
+            state_blob: daw_engine::sample_refs::pack_sampler_ref_state(
+                &[],
+                &daw_engine::sample_refs::SampleRef::whole(missing.to_string_lossy()),
+                None,
+            )
+            .into(),
+            ..Default::default()
+        });
+        let rack_track = app.project.add_track("Rack").unwrap();
+        app.project.track_mut(rack_track).unwrap().clap_instrument =
+            Some(daw_core::ClapPluginConfig {
+                plugin_id: daw_plugins::DRUM_RACK_ID.to_owned(),
+                state_blob: daw_engine::sample_refs::set_pad_sample_ref(
+                    &[],
+                    0,
+                    &daw_plugins::DrumPadMeta::default(),
+                    daw_engine::sample_refs::SampleRef::whole(missing.to_string_lossy()),
+                )
+                .into(),
+                ..Default::default()
+            });
+
+        assert!(
+            references(&app.project, &missing),
+            "sample refs count as project media"
+        );
+        app.relink_audio(missing.clone(), replacement.clone());
+        for _ in 0..300 {
+            app.poll_media(0.0);
+            let sampler_done = app
+                .project
+                .track(sampler_track)
+                .and_then(|track| track.clap_instrument.as_ref())
+                .and_then(|cfg| daw_engine::sample_refs::sampler_sample_ref(&cfg.state_blob))
+                .is_some_and(|sample| Path::new(&sample.path) == replacement);
+            if sampler_done {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let sampler = app
+            .project
+            .track(sampler_track)
+            .and_then(|track| track.clap_instrument.as_ref())
+            .and_then(|cfg| daw_engine::sample_refs::sampler_sample_ref(&cfg.state_blob))
+            .unwrap();
+        assert_eq!(Path::new(&sampler.path), replacement);
+        let pad = app
+            .project
+            .track(rack_track)
+            .and_then(|track| track.clap_instrument.as_ref())
+            .and_then(|cfg| daw_engine::sample_refs::pad_sample_ref(&cfg.state_blob, 0))
+            .unwrap();
+        assert_eq!(Path::new(&pad.path), replacement);
+        assert!(!references(&app.project, &missing));
     }
 }
