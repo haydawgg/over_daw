@@ -3122,6 +3122,11 @@ impl AudioEngine {
                         slot.midi_out_port = port_index.filter(|port| *port < 8);
                         slot.midi_out_channel = channel.min(15);
                     }
+                    // The track's MIDI channel also addresses its CLAP
+                    // instrument (multi-timbral plug-ins listen per channel).
+                    self.mixer
+                        .clap_rack
+                        .set_instrument_midi_channel(track_id, channel.min(15));
                 }
                 Command::SetTrackMidiArmed { track_id, armed } => {
                     if let Some(slot) = self.mixer.find_slot_mut(track_id) {
@@ -3237,6 +3242,13 @@ impl AudioEngine {
                         self.mixer.clap_rack.swap_node(track_id, role, node)
                     };
                     if result.is_ok() && role == ClapPluginRole::Instrument {
+                        let channel = self
+                            .mixer
+                            .find_slot_mut(track_id)
+                            .map_or(0, |slot| slot.midi_out_channel);
+                        self.mixer
+                            .clap_rack
+                            .set_instrument_midi_channel(track_id, channel);
                         let now_instrument = self.mixer.clap_rack.has_active_instrument(track_id);
                         if was_instrument != now_instrument || (replacing && now_instrument) {
                             self.refresh_instrument_notes(track_id, now_instrument);
