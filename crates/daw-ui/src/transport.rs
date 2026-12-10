@@ -666,6 +666,11 @@ impl TransportBar {
                             );
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 2.0;
+                                // Tempo is locked while a take is recording: the
+                                // take's timing is measured against it.
+                                if recording {
+                                    ui.disable();
+                                }
                                 let bpm_resp = ui
                                     .add_sized(
                                         [64.0, 20.0],
@@ -752,6 +757,11 @@ impl TransportBar {
                             );
                             ui.horizontal_centered(|ui| {
                                 ui.spacing_mut().item_spacing.x = 2.0;
+                                // Like the Loop toggle, the loop range is locked
+                                // while recording (loop passes become takes).
+                                if recording {
+                                    ui.disable();
+                                }
                                 let start_resp = ui
                                     .add_sized(
                                         [38.0, 20.0],

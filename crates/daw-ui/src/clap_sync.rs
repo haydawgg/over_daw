@@ -10,7 +10,7 @@ use daw_engine::clap_host::{
     ClapPluginGarbage, ClapPluginRole, ClapTrackCommand, LoadedClapPlugin,
 };
 
-use crate::{DawApp, MountedClapRecord};
+use crate::{ClapSlot, DawApp, MountedClapRecord};
 
 impl DawApp {
     pub(crate) fn drain_clap_garbage(&mut self) {
@@ -39,6 +39,41 @@ impl DawApp {
                 }
             }
             self.clap.mounted.retain(|_, rec| rec.instance_id != id);
+        }
+    }
+
+    /// Detaches every mounted plug-in while the stream still runs and waits (bounded) for
+    /// the engine to hand the nodes back, so each one is stopped and deactivated through
+    /// [`LoadedClapPlugin::deactivate_node`] instead of being torn down inside the engine
+    /// when the audio host drops. Plug-ins that do not come back in time (a stalled
+    /// device) fall back to the old drop path.
+    pub(crate) fn retire_all_clap_nodes(&mut self, timeout: std::time::Duration) {
+        if self.audio_host.is_none() {
+            return;
+        }
+        let Some(ch) = &mut self.channels else {
+            return;
+        };
+        // Returned nodes should retire, not wait in `inactive` for a restart.
+        self.clap.restarting.clear();
+        let slots: Vec<ClapSlot> = self.clap.mounted.keys().copied().collect();
+        for (track_id, role) in slots {
+            ch.clap_cmd_tx.send(ClapTrackCommand::SetNode {
+                track_id,
+                role,
+                node: None,
+            });
+        }
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if let Some(ch) = &mut self.channels {
+                ch.clap_cmd_tx.flush();
+            }
+            self.drain_clap_garbage();
+            if self.clap.instances.is_empty() || std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
         }
     }
 
