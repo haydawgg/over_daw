@@ -3493,10 +3493,7 @@ fn render_track_audio_clips(
             // path, folding ultrasonic energy into the audible band;
             // use a windowed sinc there (Hermite stays for step <= 1).
             let (interp_l, interp_r) = if ratio > 1.0 {
-                (
-                    sinc_at(&clip.buffer.left, src_pos, ratio),
-                    sinc_at(&clip.buffer.right, src_pos, ratio),
-                )
+                sinc_at_stereo(&clip.buffer.left, &clip.buffer.right, src_pos, ratio)
             } else {
                 (
                     hermite_at(&clip.buffer.left, idx0, frac),
@@ -3576,32 +3573,55 @@ fn render_track_audio_clips(
 /// stays ~unity while energy above output Nyquist is rejected instead
 /// of aliasing. Stack-only, allocation-free; taps outside the buffer
 /// are skipped (the clip-edge de-click envelope covers the boundary).
-#[inline]
+#[cfg(test)]
 pub(crate) fn sinc_at(samples: &[f32], src_pos: f64, step: f64) -> f32 {
+    sinc_at_stereo(samples, samples, src_pos, step).0
+}
+
+/// [`sinc_at`] for a stereo pair, sharing one set of filter weights.
+///
+/// The tap angles form arithmetic progressions, so the sinc numerator
+/// `sin(pi*fc*d)` and the Hann window `cos(pi*d/16)` are advanced by
+/// complex rotation from one seed each: 6 trig calls per output frame
+/// instead of 128 for the naive per-tap `sin`/`cos` on both channels.
+#[inline]
+pub(crate) fn sinc_at_stereo(left: &[f32], right: &[f32], src_pos: f64, step: f64) -> (f32, f32) {
     const HALF: isize = 16;
     let fc = 0.45 / step.max(1.0);
     let center = src_pos.floor() as isize;
-    let mut acc = 0.0_f64;
+    let first = center - HALF + 1;
+    // Distance from the first tap; each later tap is one sample closer.
+    let d_first = src_pos - first as f64;
+    let pi = core::f64::consts::PI;
+    // sin/cos of pi*fc*d, rotated by -pi*fc per tap.
+    let (mut s, mut c) = (pi * fc * d_first).sin_cos();
+    let (rot_s, rot_c) = (pi * fc).sin_cos();
+    // cos/sin of pi*d/HALF, rotated by -pi/HALF per tap.
+    let (mut ws, mut wc) = (pi * d_first / HALF as f64).sin_cos();
+    let (wrot_s, wrot_c) = (pi / HALF as f64).sin_cos();
+    let len = left.len().min(right.len());
+    let mut acc_l = 0.0_f64;
+    let mut acc_r = 0.0_f64;
     let mut weight_sum = 0.0_f64;
-    for tap in (center - HALF + 1)..=(center + HALF) {
-        if tap < 0 || tap as usize >= samples.len() {
-            continue;
+    for k in 0..(2 * HALF) {
+        let tap = first + k;
+        let d = d_first - k as f64;
+        if tap >= 0 && (tap as usize) < len && d.abs() < HALF as f64 {
+            let window = 0.5 + 0.5 * wc;
+            let x = pi * fc * d;
+            let sinc = if x.abs() < 1e-6 { 1.0 } else { s / x };
+            let weight = sinc * window;
+            acc_l += f64::from(left[tap as usize]) * weight;
+            acc_r += f64::from(right[tap as usize]) * weight;
+            weight_sum += weight;
         }
-        let d = src_pos - tap as f64;
-        if d.abs() >= HALF as f64 {
-            continue;
-        }
-        let window = 0.5 + 0.5 * (core::f64::consts::PI * d / HALF as f64).cos();
-        let x = core::f64::consts::PI * fc * d;
-        let sinc = if x.abs() < 1e-6 { 1.0 } else { x.sin() / x };
-        let weight = sinc * window;
-        acc += f64::from(samples[tap as usize]) * weight;
-        weight_sum += weight;
+        (s, c) = (s * rot_c - c * rot_s, c * rot_c + s * rot_s);
+        (ws, wc) = (ws * wrot_c - wc * wrot_s, wc * wrot_c + ws * wrot_s);
     }
     if weight_sum.abs() < 1e-12 {
-        0.0
+        (0.0, 0.0)
     } else {
-        (acc / weight_sum) as f32
+        ((acc_l / weight_sum) as f32, (acc_r / weight_sum) as f32)
     }
 }
 
@@ -3627,6 +3647,95 @@ pub(crate) fn hermite_at(samples: &[f32], index: usize, frac: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The original per-tap trig implementation, kept as the reference.
+    fn sinc_at_reference(samples: &[f32], src_pos: f64, step: f64) -> f32 {
+        const HALF: isize = 16;
+        let fc = 0.45 / step.max(1.0);
+        let center = src_pos.floor() as isize;
+        let mut acc = 0.0_f64;
+        let mut weight_sum = 0.0_f64;
+        for tap in (center - HALF + 1)..=(center + HALF) {
+            if tap < 0 || tap as usize >= samples.len() {
+                continue;
+            }
+            let d = src_pos - tap as f64;
+            if d.abs() >= HALF as f64 {
+                continue;
+            }
+            let window = 0.5 + 0.5 * (core::f64::consts::PI * d / HALF as f64).cos();
+            let x = core::f64::consts::PI * fc * d;
+            let sinc = if x.abs() < 1e-6 { 1.0 } else { x.sin() / x };
+            let weight = sinc * window;
+            acc += f64::from(samples[tap as usize]) * weight;
+            weight_sum += weight;
+        }
+        if weight_sum.abs() < 1e-12 {
+            0.0
+        } else {
+            (acc / weight_sum) as f32
+        }
+    }
+
+    fn noise(len: usize, seed: u32) -> Vec<f32> {
+        let mut state = seed;
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                (state as f32 / u32::MAX as f32) * 2.0 - 1.0
+            })
+            .collect()
+    }
+
+    #[test]
+    fn rotated_sinc_matches_the_reference_within_120_db() {
+        let left = noise(4_096, 1);
+        let right = noise(4_096, 2);
+        let mut worst = 0.0_f32;
+        for step in [1.0001, 1.0594, 1.5, 2.0, 2.1768, 3.7] {
+            let mut pos = -20.0;
+            while pos < 4_120.0 {
+                let (l, r) = sinc_at_stereo(&left, &right, pos, step);
+                worst = worst
+                    .max((l - sinc_at_reference(&left, pos, step)).abs())
+                    .max((r - sinc_at_reference(&right, pos, step)).abs());
+                pos += 0.618_034 * step;
+            }
+            // Integer positions and exact cutoffs take the x≈0 branch.
+            for pos in [0.0, 1.0, 100.0, 4_095.0] {
+                let ref_l = sinc_at_reference(&left, pos, step);
+                worst = worst.max((sinc_at(&left, pos, step) - ref_l).abs());
+            }
+        }
+        assert!(worst < 1e-6, "max deviation {worst} (> -120 dBFS)");
+    }
+
+    #[test]
+    #[ignore = "benchmark: cargo test -p daw-engine --lib sinc_bench -- --ignored --nocapture"]
+    fn sinc_bench() {
+        let left = noise(96_000, 3);
+        let right = noise(96_000, 4);
+        let frames = 48_000;
+        let t = std::time::Instant::now();
+        let mut sink = 0.0;
+        for i in 0..frames {
+            let pos = i as f64 * 2.0;
+            sink += sinc_at_reference(&left, pos, 2.0) + sinc_at_reference(&right, pos, 2.0);
+        }
+        let reference = t.elapsed();
+        let t = std::time::Instant::now();
+        for i in 0..frames {
+            let (l, r) = sinc_at_stereo(&left, &right, i as f64 * 2.0, 2.0);
+            sink += l + r;
+        }
+        let rotated = t.elapsed();
+        println!(
+            "1 s stereo 96k->48k: reference {reference:?}, rotated {rotated:?} ({:.1}x) [{sink}]",
+            reference.as_secs_f64() / rotated.as_secs_f64()
+        );
+    }
 
     #[test]
     fn hermite_interpolation_hits_samples_and_follows_a_line() {
