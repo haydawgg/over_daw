@@ -161,7 +161,10 @@ fn parse_rack(extra: &[u8]) -> Option<[PadData; PAD_COUNT]> {
     let mut pads: [PadData; PAD_COUNT] = std::array::from_fn(|_| PadData::default());
     let mut total_frames = 0usize;
     for pad in pads.iter_mut().take(pad_count.min(PAD_COUNT)) {
-        let name_len = usize::from(reader.u8()?).min(MAX_NAME_LEN);
+        let name_len = usize::from(reader.u8()?);
+        if name_len > MAX_NAME_LEN {
+            return None;
+        }
         let name = String::from_utf8_lossy(reader.take(name_len)?).into_owned();
         let gain_db = reader.f32()?;
         let pan = reader.f32()?;
@@ -232,7 +235,10 @@ fn parse_pad_metas_extra(extra: &[u8]) -> Option<[DrumPadMeta; PAD_COUNT]> {
     let mut metas: [DrumPadMeta; PAD_COUNT] = std::array::from_fn(|_| DrumPadMeta::default());
     let mut total_frames = 0usize;
     for meta in metas.iter_mut().take(pad_count.min(PAD_COUNT)) {
-        let name_len = usize::from(reader.u8()?).min(MAX_NAME_LEN);
+        let name_len = usize::from(reader.u8()?);
+        if name_len > MAX_NAME_LEN {
+            return None;
+        }
         let name = String::from_utf8_lossy(reader.take(name_len)?).into_owned();
         let gain_db = reader.f32()?;
         let pan = reader.f32()?;
@@ -441,38 +447,84 @@ pub fn clear_pad_in_state(existing_state: &[u8], pad_index: usize) -> Vec<u8> {
 }
 
 /// Min/max waveform envelope for one pad, `buckets` values across the sample.
+///
+/// Streams pad headers like [`parse_pad_metas_extra`]: other pads' PCM is
+/// skipped by offset and only the target pad's bytes are scanned, so this
+/// never materializes the rack's full stereo sample data.
 #[must_use]
 pub fn decode_pad_peaks(state_blob: &[u8], pad_index: usize, buckets: usize) -> Vec<(f32, f32)> {
+    let buckets = buckets.clamp(1, 4096);
     let Some(extra) = extra_section(state_blob) else {
         return Vec::new();
     };
-    let Some(pads) = parse_rack(extra) else {
-        return Vec::new();
-    };
-    let Some(pad) = pads.get(pad_index) else {
-        return Vec::new();
-    };
-    let frames = pad.meta.frame_count as usize;
-    let buckets = buckets.clamp(1, 4096);
-    if frames == 0 || pad.pcm.len() < frames * 2 {
-        return vec![(0.0, 0.0); buckets];
-    }
-    (0..buckets)
-        .map(|bucket| {
-            let start = bucket * frames / buckets;
-            let end = ((bucket + 1) * frames / buckets).max(start + 1).min(frames);
-            let mut lo = 0.0_f32;
-            let mut hi = 0.0_f32;
-            for frame in start..end {
-                let left = pad.pcm.get(frame * 2).copied().unwrap_or(0.0);
-                let right = pad.pcm.get(frame * 2 + 1).copied().unwrap_or(0.0);
-                let mono = 0.5 * (left + right);
-                lo = lo.min(mono);
-                hi = hi.max(mono);
+    let peaks = (|| {
+        let mut reader = Reader::new(extra);
+        if reader.take(4)? != DRUM_RACK_MAGIC {
+            return None;
+        }
+        if reader.u16()? != DRUM_RACK_VERSION {
+            return None;
+        }
+        let pad_count = usize::from(reader.u8()?);
+        let _reserved = reader.u8()?;
+        let mut total_frames = 0usize;
+        for index in 0..pad_count.min(PAD_COUNT) {
+            let name_len = usize::from(reader.u8()?);
+            if name_len > MAX_NAME_LEN {
+                return None;
             }
-            (lo, hi)
-        })
-        .collect()
+            reader.take(name_len)?;
+            for _ in 0..6 {
+                reader.f32()?;
+            }
+            let _flags = reader.u8()?;
+            let _choke_group = reader.u8()?;
+            let _sample_rate = reader.u32()?;
+            let frame_count = reader.u32()? as usize;
+            if frame_count > MAX_PAD_FRAMES
+                || total_frames.saturating_add(frame_count) > MAX_RACK_TOTAL_FRAMES
+            {
+                return None;
+            }
+            let byte_len = frame_count.checked_mul(8)?;
+            if index == pad_index {
+                let pcm_bytes = reader.take(byte_len)?;
+                if frame_count == 0 {
+                    return Some(vec![(0.0, 0.0); buckets]);
+                }
+                let sample_at = |frame: usize, channel: usize| {
+                    let offset = frame * 8 + channel * 4;
+                    let bytes: [u8; 4] = pcm_bytes.get(offset..offset + 4)?.try_into().ok()?;
+                    let value = f32::from_le_bytes(bytes);
+                    Some(if value.is_finite() { value } else { 0.0 })
+                };
+                return Some(
+                    (0..buckets)
+                        .map(|bucket| {
+                            let start = bucket * frame_count / buckets;
+                            let end = ((bucket + 1) * frame_count / buckets)
+                                .max(start + 1)
+                                .min(frame_count);
+                            let mut lo = 0.0_f32;
+                            let mut hi = 0.0_f32;
+                            for frame in start..end {
+                                let left = sample_at(frame, 0).unwrap_or(0.0);
+                                let right = sample_at(frame, 1).unwrap_or(0.0);
+                                let mono = 0.5 * (left + right);
+                                lo = lo.min(mono);
+                                hi = hi.max(mono);
+                            }
+                            (lo, hi)
+                        })
+                        .collect(),
+                );
+            }
+            reader.take(byte_len)?;
+            total_frames += frame_count;
+        }
+        None
+    })();
+    peaks.unwrap_or_default()
 }
 
 #[derive(Clone, Default)]
@@ -756,6 +808,9 @@ impl Kernel for DrumRack {
             }
             let pad = &self.pads[voice.pad];
             if pad.muted || (any_solo && !pad.solo) {
+                // Terminate the voice: skipping here would freeze it active
+                // forever (pool slot + pad LED stuck on).
+                *voice = RackVoice::idle();
                 continue;
             }
             let pad_level = params
@@ -829,9 +884,12 @@ impl Kernel for DrumRack {
                 r = self.filter_r.process(r).low;
             }
             if drive > 0.0 {
-                let wet = 0.6;
-                l = l * (1.0 - drive * wet) + l.tanh() * (drive * wet);
-                r = r * (1.0 - drive * wet) + r.tanh() * (drive * wet);
+                // Gain-compensated saturation, matching drums.rs: pre-gain
+                // into tanh, then normalize so unity stays roughly unity.
+                let drive_gain = 1.0 + drive * 5.0;
+                let norm = drive_gain.sqrt();
+                l = (l * drive_gain).tanh() / norm;
+                r = (r * drive_gain).tanh() / norm;
             }
             left[index] = l * master;
             right[index] = r * master;
@@ -964,14 +1022,28 @@ mod tests {
         let mut right = vec![0.0_f32; 2_048];
         rack.render(&params, &mut left, &mut right);
         rack.note_on(RACK_BASE_KEY + 1, 1.0);
-        // Choke ramps over ~5 ms; the fading pad must be gone quickly.
-        let mut peak_after = 0.0_f32;
-        for _ in 0..8 {
+        // Choke ramps over ~5 ms. Render ~21 ms (2 blocks), by which time
+        // the 64-frame pad 1 has ended and pad 0's choke ramp must be done.
+        for _ in 0..2 {
             left.fill(0.0);
             right.fill(0.0);
             rack.render(&params, &mut left, &mut right);
-            peak_after = peak_after.max(left.iter().fold(0.0_f32, |a, &s| a.max(s.abs())));
         }
-        assert!(peak_after < 1.0, "choke stays finite: {peak_after}");
+        // One more block: the choked pad must be genuinely silent (an
+        // unchoked 0.5-amplitude pad 0 would peak near 0.5 here) and its
+        // meter bit must be clear, proving the voice actually stopped.
+        left.fill(0.0);
+        right.fill(0.0);
+        rack.render(&params, &mut left, &mut right);
+        let peak_after = left
+            .iter()
+            .chain(&right)
+            .fold(0.0_f32, |peak, &s| peak.max(s.abs()));
+        assert!(peak_after < 1e-4, "choked pad still audible: {peak_after}");
+        assert_eq!(
+            (f32::from_bits(rack.publish_meter()) as u32) & 1,
+            0,
+            "pad 0 voice still active after choke"
+        );
     }
 }
