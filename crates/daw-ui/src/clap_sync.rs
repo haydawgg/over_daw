@@ -367,6 +367,7 @@ impl DawApp {
         });
 
         let mut first_err: Option<String> = None;
+        let mut foreign_path_failed = false;
         let mut state_loaded = false;
         for ((track_id, role), cfg) in desired {
             let key = (track_id, role);
@@ -445,6 +446,9 @@ impl DawApp {
                 Err(err) => {
                     first_err
                         .get_or_insert_with(|| format!("Could not load {}: {err}", cfg.plugin_id));
+                    if !daw_engine::clap_host::bundle_path_loads_here(&cfg.bundle_path) {
+                        foreign_path_failed = true;
+                    }
                     if self.clap.mounted.remove(&key).is_some() {
                         send(ClapTrackCommand::SetNode {
                             track_id,
@@ -478,6 +482,17 @@ impl DawApp {
             }
         } else {
             self.clap.error = None;
+        }
+        // A plug-in saved under a path this machine does not have (another
+        // OS or install location): scan once in the background so it can be
+        // relinked by plug-in ID when the scan lands (`poll_clap_scan`).
+        if foreign_path_failed && self.clap.scan_rx.is_none() && !self.clap.auto_scanned {
+            self.clap.auto_scanned = true;
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.clap.scan_rx = Some(rx);
+            std::thread::spawn(move || {
+                let _ = tx.send(crate::plugin_worker::scan());
+            });
         }
     }
 }
