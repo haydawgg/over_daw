@@ -62,6 +62,10 @@ pub(crate) enum AutoWriteMode {
 pub(crate) enum AutoParam {
     Volume,
     Pan,
+    /// Stable `return_id` key into the track's `send_automation`.
+    Send {
+        return_id: u64,
+    },
     /// Stable `(slot, param_id)` key into the track's `param_automation`
     /// (never a vector index, so removing an earlier lane or swapping a
     /// plug-in cannot silently retarget this open lane).
@@ -69,6 +73,244 @@ pub(crate) enum AutoParam {
         slot: u8,
         param_id: u32,
     },
+}
+
+/// Where an automation lane lives: a track or the master bus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LaneTarget {
+    Track(u64),
+    Master,
+}
+
+impl LaneTarget {
+    fn id(self) -> u64 {
+        match self {
+            Self::Track(id) => id,
+            Self::Master => daw_core::MASTER_BUS_ID,
+        }
+    }
+}
+
+/// Empty lane returned for a send that has no stored points yet.
+static EMPTY_AUTOMATION_LANE: daw_core::AutomationLane = daw_core::AutomationLane {
+    enabled: false,
+    points: Vec::new(),
+};
+
+/// Master plug-in parameter lane by stable `(slot, param_id)`.
+fn master_param_lane(
+    project: &daw_core::Project,
+    slot: u8,
+    param_id: u32,
+) -> Option<&daw_core::ParamLane> {
+    project
+        .master_param_automation
+        .iter()
+        .find(|p| p.slot == slot && p.param_id == param_id)
+}
+
+/// Every automation lane available on a target (master only has volume and
+/// master insert parameters).
+fn target_all(project: &daw_core::Project, target: LaneTarget) -> Vec<AutoParam> {
+    match target {
+        LaneTarget::Master => {
+            let mut lanes = vec![AutoParam::Volume];
+            lanes.extend(
+                project
+                    .master_param_automation
+                    .iter()
+                    .map(|p| AutoParam::Plugin {
+                        slot: p.slot,
+                        param_id: p.param_id,
+                    }),
+            );
+            lanes
+        }
+        LaneTarget::Track(id) => project
+            .track(id)
+            .map_or_else(Vec::new, |track| AutoParam::all(project, track)),
+    }
+}
+
+fn lane_exists(project: &daw_core::Project, target: LaneTarget, param: AutoParam) -> bool {
+    match target {
+        LaneTarget::Master => match param {
+            AutoParam::Volume => true,
+            AutoParam::Plugin { slot, param_id } => {
+                master_param_lane(project, slot, param_id).is_some()
+            }
+            AutoParam::Pan | AutoParam::Send { .. } => false,
+        },
+        LaneTarget::Track(id) => project
+            .track(id)
+            .is_some_and(|track| param.exists(project, track)),
+    }
+}
+
+fn lane_title(project: &daw_core::Project, target: LaneTarget, param: AutoParam) -> String {
+    match target {
+        LaneTarget::Master => match param {
+            AutoParam::Volume => "Master Volume".to_owned(),
+            AutoParam::Plugin { slot, param_id } => master_param_lane(project, slot, param_id)
+                .map_or_else(|| "Master Parameter".to_owned(), |p| p.name.clone()),
+            AutoParam::Pan | AutoParam::Send { .. } => "Master".to_owned(),
+        },
+        LaneTarget::Track(id) => project.track(id).map_or_else(
+            || "Automation".to_owned(),
+            |track| param.title(project, track),
+        ),
+    }
+}
+
+fn lane_range(
+    project: &daw_core::Project,
+    target: LaneTarget,
+    param: AutoParam,
+) -> (f64, f64, bool) {
+    if target == LaneTarget::Master
+        && let AutoParam::Plugin { slot, param_id } = param
+    {
+        return master_param_lane(project, slot, param_id)
+            .map_or((0.0, 1.0, false), |p| (p.min, p.max, p.stepped));
+    }
+    if target == LaneTarget::Master && param == AutoParam::Volume {
+        return (0.0, 1.5, false);
+    }
+    project
+        .track(target.id())
+        .map_or((0.0, 1.0, false), |track| param.range(track))
+}
+
+fn lane_static_value(project: &daw_core::Project, target: LaneTarget, param: AutoParam) -> f32 {
+    if target == LaneTarget::Master {
+        return match param {
+            AutoParam::Volume => project.master_volume,
+            AutoParam::Plugin { .. } => 0.5,
+            AutoParam::Pan | AutoParam::Send { .. } => 0.0,
+        };
+    }
+    project
+        .track(target.id())
+        .map_or(0.0, |track| param.static_value(track))
+}
+
+/// Read-only lane lookup for a track or the master bus.
+fn lane_ref(
+    project: &daw_core::Project,
+    target: LaneTarget,
+    param: AutoParam,
+) -> Option<&daw_core::AutomationLane> {
+    match target {
+        LaneTarget::Master => match param {
+            AutoParam::Volume => Some(&project.master_volume_automation),
+            AutoParam::Plugin { slot, param_id } => {
+                master_param_lane(project, slot, param_id).map(|p| &p.lane)
+            }
+            AutoParam::Pan | AutoParam::Send { .. } => None,
+        },
+        LaneTarget::Track(track_id) => {
+            let track = project.track(track_id)?;
+            Some(match param {
+                AutoParam::Volume => &track.volume_automation,
+                AutoParam::Pan => &track.pan_automation,
+                AutoParam::Send { return_id } => track
+                    .send_automation
+                    .iter()
+                    .find(|send| send.return_id == return_id)
+                    .map_or(&EMPTY_AUTOMATION_LANE, |send| &send.lane),
+                AutoParam::Plugin { slot, param_id } => {
+                    &track
+                        .param_automation
+                        .iter()
+                        .find(|p| p.slot == slot && p.param_id == param_id)?
+                        .lane
+                }
+            })
+        }
+    }
+}
+
+/// Mutable lane lookup for a track or the master bus. Send lanes and
+/// master plug-in lanes are created on first edit.
+fn lane_mut(
+    project: &mut daw_core::Project,
+    target: LaneTarget,
+    param: AutoParam,
+) -> Option<&mut daw_core::AutomationLane> {
+    match target {
+        LaneTarget::Master => match param {
+            AutoParam::Volume => Some(&mut project.master_volume_automation),
+            AutoParam::Plugin { slot, param_id } => {
+                let existing = project
+                    .master_param_automation
+                    .iter()
+                    .position(|p| p.slot == slot && p.param_id == param_id);
+                if let Some(index) = existing {
+                    return Some(&mut project.master_param_automation[index].lane);
+                }
+                if project.master_param_automation.len() >= daw_core::MAX_PARAM_LANES {
+                    return None;
+                }
+                project.master_param_automation.push(daw_core::ParamLane {
+                    slot,
+                    param_id,
+                    name: "Parameter".to_owned(),
+                    min: 0.0,
+                    max: 1.0,
+                    stepped: false,
+                    lane: daw_core::AutomationLane::default(),
+                });
+                Some(&mut project.master_param_automation.last_mut().unwrap().lane)
+            }
+            AutoParam::Pan | AutoParam::Send { .. } => None,
+        },
+        LaneTarget::Track(track_id) => {
+            let track = project.track_mut(track_id)?;
+            Some(match param {
+                AutoParam::Volume => &mut track.volume_automation,
+                AutoParam::Pan => &mut track.pan_automation,
+                AutoParam::Send { return_id } => {
+                    let existing = track
+                        .send_automation
+                        .iter()
+                        .position(|send| send.return_id == return_id);
+                    if let Some(index) = existing {
+                        return Some(&mut track.send_automation[index].lane);
+                    }
+                    if track.send_automation.len() >= daw_core::MAX_RETURNS {
+                        return None;
+                    }
+                    track.send_automation.push(daw_core::SendLane {
+                        return_id,
+                        lane: daw_core::AutomationLane::default(),
+                    });
+                    &mut track.send_automation.last_mut().unwrap().lane
+                }
+                AutoParam::Plugin { slot, param_id } => {
+                    let existing = track
+                        .param_automation
+                        .iter()
+                        .position(|param| param.slot == slot && param.param_id == param_id);
+                    if let Some(index) = existing {
+                        return Some(&mut track.param_automation[index].lane);
+                    }
+                    if track.param_automation.len() >= daw_core::MAX_PARAM_LANES {
+                        return None;
+                    }
+                    track.param_automation.push(daw_core::ParamLane {
+                        slot,
+                        param_id,
+                        name: "Parameter".to_owned(),
+                        min: 0.0,
+                        max: 1.0,
+                        stepped: false,
+                        lane: daw_core::AutomationLane::default(),
+                    });
+                    &mut track.param_automation.last_mut().unwrap().lane
+                }
+            })
+        }
+    }
 }
 
 /// Plug-in parameter lanes draw in violet.
@@ -81,19 +323,31 @@ const TAKE_LANE_HEIGHT: f32 = 34.0;
 
 impl AutoParam {
     /// Every lane the track can show, in menu / cycling order.
-    fn all(track: &daw_core::Track) -> impl Iterator<Item = AutoParam> + '_ {
-        [Self::Volume, Self::Pan]
-            .into_iter()
-            .chain(track.param_automation.iter().map(|p| Self::Plugin {
-                slot: p.slot,
-                param_id: p.param_id,
-            }))
+    fn all(project: &daw_core::Project, track: &daw_core::Track) -> Vec<AutoParam> {
+        let mut lanes = vec![Self::Volume, Self::Pan];
+        if !track.is_return() {
+            lanes.extend(
+                project
+                    .tracks
+                    .iter()
+                    .filter(|t| t.is_return())
+                    .map(|t| Self::Send { return_id: t.id }),
+            );
+        }
+        lanes.extend(track.param_automation.iter().map(|p| Self::Plugin {
+            slot: p.slot,
+            param_id: p.param_id,
+        }));
+        lanes
     }
 
     /// Whether this lane still exists on `track`.
-    fn exists(self, track: &daw_core::Track) -> bool {
+    fn exists(self, project: &daw_core::Project, track: &daw_core::Track) -> bool {
         match self {
             Self::Plugin { .. } => self.param_lane(track).is_some(),
+            Self::Send { return_id } => project
+                .track(return_id)
+                .is_some_and(daw_core::Track::is_return),
             _ => true,
         }
     }
@@ -108,27 +362,24 @@ impl AutoParam {
         }
     }
 
-    fn title(self, track: &daw_core::Track) -> String {
+    fn title(self, project: &daw_core::Project, track: &daw_core::Track) -> String {
         match self {
             Self::Volume => "Volume".to_owned(),
             Self::Pan => "Pan".to_owned(),
+            Self::Send { return_id } => project
+                .track(return_id)
+                .map_or_else(|| "Send".to_owned(), |t| format!("Send → {}", t.name)),
             Self::Plugin { .. } => self
                 .param_lane(track)
                 .map_or_else(|| "Parameter".to_owned(), |p| p.name.clone()),
         }
     }
 
-    /// The lane after this one, wrapping to Volume.
-    fn next(self, track: &daw_core::Track) -> Self {
-        let all: Vec<AutoParam> = Self::all(track).collect();
-        let at = all.iter().position(|p| *p == self).unwrap_or(0);
-        all[(at + 1) % all.len()]
-    }
-
     fn color(self) -> egui::Color32 {
         match self {
             Self::Volume => egui::Color32::from_rgb(255, 196, 96),
             Self::Pan => egui::Color32::from_rgb(120, 214, 255),
+            Self::Send { .. } => theme::role::MONITOR,
             Self::Plugin { .. } => PLUGIN_LANE_COLOR,
         }
     }
@@ -137,6 +388,11 @@ impl AutoParam {
         match self {
             Self::Volume => &track.volume_automation,
             Self::Pan => &track.pan_automation,
+            Self::Send { return_id } => track
+                .send_automation
+                .iter()
+                .find(|send| send.return_id == return_id)
+                .map_or(&EMPTY_AUTOMATION_LANE, |send| &send.lane),
             Self::Plugin { slot, param_id } => {
                 &track
                     .param_automation
@@ -152,6 +408,20 @@ impl AutoParam {
         match self {
             Self::Volume => &mut track.volume_automation,
             Self::Pan => &mut track.pan_automation,
+            Self::Send { return_id } => {
+                if let Some(index) = track
+                    .send_automation
+                    .iter()
+                    .position(|send| send.return_id == return_id)
+                {
+                    return &mut track.send_automation[index].lane;
+                }
+                track.send_automation.push(daw_core::SendLane {
+                    return_id,
+                    lane: daw_core::AutomationLane::default(),
+                });
+                &mut track.send_automation.last_mut().unwrap().lane
+            }
             Self::Plugin { slot, param_id } => {
                 &mut track
                     .param_automation
@@ -168,6 +438,7 @@ impl AutoParam {
         match self {
             Self::Volume => crate::mixer::gain_to_fader(value),
             Self::Pan => (value.clamp(-1.0, 1.0) + 1.0) * 0.5,
+            Self::Send { .. } => value.clamp(0.0, 1.0),
             Self::Plugin { .. } => value.clamp(0.0, 1.0),
         }
     }
@@ -181,7 +452,7 @@ impl AutoParam {
                 // Snap to center within 2 %.
                 if pan.abs() < 0.02 { 0.0 } else { pan }
             }
-            Self::Plugin { .. } => norm,
+            Self::Send { .. } | Self::Plugin { .. } => norm,
         }
     }
 
@@ -190,6 +461,7 @@ impl AutoParam {
         match self {
             Self::Volume => crate::mixer::format_db(value),
             Self::Pan => crate::mixer::format_pan(value),
+            Self::Send { .. } => format!("{:.0}%", value.clamp(0.0, 1.0) * 100.0),
             Self::Plugin { .. } => {
                 let (min, max, stepped) = range;
                 let v = min + f64::from(value.clamp(0.0, 1.0)) * (max - min);
@@ -205,8 +477,12 @@ impl AutoParam {
     }
 
     fn range(self, track: &daw_core::Track) -> (f64, f64, bool) {
-        self.param_lane(track)
-            .map_or((0.0, 1.0, false), |p| (p.min, p.max, p.stepped))
+        match self {
+            Self::Send { .. } => (0.0, 1.0, false),
+            _ => self
+                .param_lane(track)
+                .map_or((0.0, 1.0, false), |p| (p.min, p.max, p.stepped)),
+        }
     }
 
     /// The fader / knob value the lane falls back to.
@@ -214,6 +490,7 @@ impl AutoParam {
         match self {
             Self::Volume => track.volume,
             Self::Pan => track.pan,
+            Self::Send { return_id } => track.send_level(return_id),
             Self::Plugin { .. } => 0.5,
         }
     }
@@ -307,6 +584,9 @@ pub struct TimelineView {
     take_menu: Option<(u64, SelectedClip)>,
     /// Tracks showing an automation lane over their clips, and which parameter.
     pub(crate) automation_lanes: HashMap<u64, Vec<AutoParam>>,
+    /// Master automation sub-lane section under the tracks.
+    pub(crate) show_master_automation: bool,
+    pub(crate) master_auto_lanes: Vec<AutoParam>,
     /// Group track ids whose member tracks are folded away (folder view).
     pub(crate) collapsed_groups: HashSet<u64>,
     /// Track ids whose clip take-lanes are expanded vertically.
@@ -378,6 +658,8 @@ impl Default for TimelineView {
             take_pill_rects_next: Vec::new(),
             take_menu: None,
             automation_lanes: HashMap::new(),
+            show_master_automation: false,
+            master_auto_lanes: vec![AutoParam::Volume],
             collapsed_groups: HashSet::new(),
             expanded_takes: HashSet::new(),
             hover_hint: None,
@@ -428,6 +710,19 @@ impl TimelineView {
         }
     }
 
+    /// Closes one open automation lane on a track or the master bus.
+    fn close_target_lane(&mut self, target: LaneTarget, param: AutoParam) {
+        match target {
+            LaneTarget::Track(track_id) => self.close_auto_lane(track_id, param),
+            LaneTarget::Master => {
+                self.master_auto_lanes.retain(|p| *p != param);
+                if self.master_auto_lanes.is_empty() {
+                    self.show_master_automation = false;
+                }
+            }
+        }
+    }
+
     /// Closes one open automation sub-lane on a track.
     pub(crate) fn close_auto_lane(&mut self, track_id: u64, param: AutoParam) {
         let mut remove_track = false;
@@ -455,6 +750,8 @@ impl TimelineView {
         self.menu_lane = None;
         self.selection.clear();
         self.automation_lanes.clear();
+        self.show_master_automation = false;
+        self.master_auto_lanes = vec![AutoParam::Volume];
         self.collapsed_groups.clear();
         self.expanded_takes.clear();
         self.auto_drag = None;
@@ -495,7 +792,7 @@ impl TimelineView {
             let Some(track) = project.track(*id) else {
                 return false;
             };
-            params.retain(|param| param.exists(track));
+            params.retain(|param| param.exists(project, track));
             !params.is_empty()
         });
         if self.auto_drag.is_some_and(|d| {
@@ -837,9 +1134,29 @@ impl TimelineView {
                 egui::FontId::proportional(9.5),
                 theme::palette::TEXT_FAINT,
             );
+            let master_button = egui::Rect::from_center_size(
+                egui::pos2(spacer_rect.right() - 84.0, spacer_rect.center().y),
+                egui::vec2(54.0, 20.0),
+            );
+            if ui
+                .put(
+                    master_button,
+                    Button::new("Master")
+                        .small()
+                        .toggled(
+                            self.show_master_automation,
+                            AutoParam::Volume.color(),
+                            OnStyle::Tint,
+                        )
+                        .tooltip("Show master volume and master plug-in automation lanes"),
+                )
+                .clicked()
+            {
+                self.show_master_automation = !self.show_master_automation;
+            }
             let tempo_button = egui::Rect::from_center_size(
-                egui::pos2(spacer_rect.right() - 30.0, spacer_rect.center().y),
-                egui::vec2(52.0, 20.0),
+                egui::pos2(spacer_rect.right() - 26.0, spacer_rect.center().y),
+                egui::vec2(46.0, 20.0),
             );
             if ui
                 .put(
@@ -1040,9 +1357,10 @@ Shift+drag: draw a new loop · right-click: add a marker (or press M)",
                                     self.automation_lanes.get(&track_id).cloned().unwrap_or_default();
                                 let track = &project.tracks[idx];
                                 let track_is_return = track.is_return();
-                                let params: Vec<(AutoParam, String)> = AutoParam::all(track)
+                                let params: Vec<(AutoParam, String)> = AutoParam::all(project, track)
+                                    .into_iter()
                                     .filter(|_| !track.is_frozen())
-                                    .map(|p| (p, p.title(track)))
+                                    .map(|p| (p, p.title(project, track)))
                                     .collect();
                                 for (param, title) in params {
                                     if ui
@@ -1395,7 +1713,7 @@ Double-click or press F2 to rename · right-click for track options"
                                     );
                                     lane_ui.horizontal(|ui| {
                                             ui.spacing_mut().item_spacing.x = 3.0;
-                                            let title = param.title(&project.tracks[idx]);
+                                            let title = param.title(project, &project.tracks[idx]);
                                             let mut chosen: Option<AutoParam> = None;
                                             theme::Dropdown::new(
                                                 format!("auto_lane_{track_id}_{lane_pos}"),
@@ -1406,7 +1724,7 @@ Double-click or press F2 to rename · right-click for track options"
                                             .tooltip("Automation parameter for this lane")
                                             .show(ui, |ui| {
                                                 for option in
-                                                    AutoParam::all(&project.tracks[idx])
+                                                    AutoParam::all(project, &project.tracks[idx])
                                                 {
                                                     if option != param
                                                         && lane_params.contains(&option)
@@ -1417,7 +1735,7 @@ Double-click or press F2 to rename · right-click for track options"
                                                         .selectable_label(
                                                             option == param,
                                                             option
-                                                                .title(&project.tracks[idx]),
+                                                                .title(project, &project.tracks[idx]),
                                                         )
                                                         .clicked()
                                                     {
@@ -1471,7 +1789,8 @@ Double-click or press F2 to rename · right-click for track options"
                                                 )
                                                 .clicked()
                                                 && let Some(next_param) =
-                                                    AutoParam::all(&project.tracks[idx])
+                                                    AutoParam::all(project, &project.tracks[idx])
+                                                        .into_iter()
                                                         .find(|p| !lane_params.contains(p))
                                             {
                                                 self.automation_lanes
@@ -1612,6 +1931,112 @@ Double-click or press F2 to rename · right-click for track options"
                             && project.move_track(id, to)
                         {
                             out.discrete_edited = true;
+                        }
+
+                        if self.show_master_automation {
+                            let (header_rect, _) = ui.allocate_exact_size(
+                                egui::vec2(gutter_width, lane_height),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().rect_filled(
+                                header_rect,
+                                0.0,
+                                egui::Color32::from_rgb(30, 35, 44),
+                            );
+                            ui.painter().text(
+                                header_rect.left_center() + egui::vec2(8.0, 0.0),
+                                egui::Align2::LEFT_CENTER,
+                                "MASTER",
+                                egui::FontId::proportional(11.0),
+                                theme::palette::TEXT,
+                            );
+                            let master_lanes = self.master_auto_lanes.clone();
+                            for (lane_pos, param) in master_lanes.iter().enumerate() {
+                                let param = *param;
+                                let (rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(gutter_width, AUTO_LANE_HEIGHT),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().rect_filled(
+                                    rect,
+                                    2.0,
+                                    egui::Color32::from_rgb(28, 38, 46),
+                                );
+                                let mut lane_ui = ui.new_child(
+                                    egui::UiBuilder::new().max_rect(rect).layout(
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                    ),
+                                );
+                                lane_ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 3.0;
+                                    let title = lane_title(project, LaneTarget::Master, param);
+                                    let mut chosen: Option<AutoParam> = None;
+                                    theme::Dropdown::new(
+                                        format!("master_auto_lane_{lane_pos}"),
+                                        title,
+                                    )
+                                    .small()
+                                    .width(96.0)
+                                    .tooltip("Master automation parameter for this lane")
+                                    .show(ui, |ui| {
+                                        for option in target_all(project, LaneTarget::Master) {
+                                            if option != param && master_lanes.contains(&option) {
+                                                continue;
+                                            }
+                                            if ui
+                                                .selectable_label(
+                                                    option == param,
+                                                    lane_title(project, LaneTarget::Master, option),
+                                                )
+                                                .clicked()
+                                            {
+                                                chosen = Some(option);
+                                                ui.close();
+                                            }
+                                        }
+                                    });
+                                    if let Some(next) = chosen
+                                        && let Some(slot) =
+                                            self.master_auto_lanes.iter_mut().find(|p| **p == param)
+                                    {
+                                        *slot = next;
+                                    }
+                                    let enabled = lane_ref(project, LaneTarget::Master, param)
+                                        .is_some_and(|lane| lane.enabled);
+                                    if ui
+                                        .add(
+                                            Button::new(if enabled { "Read" } else { "Off" })
+                                                .small()
+                                                .toggled(
+                                                    enabled,
+                                                    role::ACCENT,
+                                                    OnStyle::Tint,
+                                                )
+                                                .tooltip(
+                                                    "Read: the lane drives the master · Off: the fader / knob does",
+                                                ),
+                                        )
+                                        .clicked()
+                                        && let Some(lane) =
+                                            lane_mut(project, LaneTarget::Master, param)
+                                    {
+                                        lane.enabled = !lane.enabled;
+                                        out.sequence_dirty = true;
+                                        out.discrete_edited = true;
+                                    }
+                                    if ui
+                                        .add(
+                                            Button::icon(Icon::Close)
+                                                .small()
+                                                .kind(Kind::Ghost)
+                                                .tooltip("Close this master automation lane"),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.close_target_lane(LaneTarget::Master, param);
+                                    }
+                                });
+                            }
                         }
 
                         if project.tracks.len() < MAX_TRACKS {
@@ -2664,7 +3089,7 @@ Double-click or press F2 to rename · right-click for track options"
                                         self.automation_lane(
                                             ui,
                                             project,
-                                            track_idx,
+                                            LaneTarget::Track(track_id),
                                             param,
                                             sub_rect,
                                             &sub_resp,
@@ -2973,6 +3398,46 @@ Double-click or press F2 to rename · right-click for track options"
                                             }
                                         }
                                     }
+                                }
+                            }
+
+                            if self.show_master_automation {
+                                let (header_rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(canvas_width, lane_height),
+                                    egui::Sense::hover(),
+                                );
+                                lanes_bottom = header_rect.bottom();
+                                let lp = ui.painter_at(header_rect);
+                                lp.rect_filled(
+                                    header_rect,
+                                    0.0,
+                                    egui::Color32::from_rgb(28, 33, 42),
+                                );
+                                lp.text(
+                                    header_rect.left_center() + egui::vec2(8.0, 0.0),
+                                    egui::Align2::LEFT_CENTER,
+                                    "MASTER BUS · fader & insert automation",
+                                    egui::FontId::proportional(11.0),
+                                    theme::palette::TEXT_MUTED,
+                                );
+                                let master_lanes = self.master_auto_lanes.clone();
+                                for param in master_lanes {
+                                    let (sub_rect, sub_resp) = ui.allocate_exact_size(
+                                        egui::vec2(canvas_width, AUTO_LANE_HEIGHT),
+                                        egui::Sense::click_and_drag(),
+                                    );
+                                    lanes_bottom = sub_rect.bottom();
+                                    self.automation_lane(
+                                        ui,
+                                        project,
+                                        LaneTarget::Master,
+                                        param,
+                                        sub_rect,
+                                        &sub_resp,
+                                        px_per_tick,
+                                        snap_step,
+                                        &mut out,
+                                    );
                                 }
                             }
 
@@ -5226,7 +5691,7 @@ impl TimelineView {
         &mut self,
         ui: &egui::Ui,
         project: &mut Project,
-        track_idx: usize,
+        target: LaneTarget,
         param: AutoParam,
         lane_rect: egui::Rect,
         lane_resp: &egui::Response,
@@ -5234,13 +5699,13 @@ impl TimelineView {
         snap_step: u64,
         out: &mut TimelineOutput,
     ) {
-        let track_id = project.tracks[track_idx].id;
-        if !param.exists(&project.tracks[track_idx]) {
-            self.close_auto_lane(track_id, param);
+        let track_id = target.id();
+        if !lane_exists(project, target, param) {
+            self.close_target_lane(target, param);
             return;
         }
-        let title = param.title(&project.tracks[track_idx]);
-        let range = param.range(&project.tracks[track_idx]);
+        let title = lane_title(project, target, param);
+        let range = lane_range(project, target, param);
         let visible = lane_rect.intersect(ui.clip_rect());
         if !visible.is_positive() {
             return;
@@ -5280,29 +5745,52 @@ impl TimelineView {
         name_resp.widget_info(|| {
             egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{title} automation"))
         });
-        let enabled = param.lane(&project.tracks[track_idx]).enabled;
+        let enabled = lane_ref(project, target, param).is_some_and(|lane| lane.enabled);
         mode_resp.widget_info(|| {
             egui::WidgetInfo::selected(egui::Role::Button, true, enabled, "Read automation")
         });
         if name_resp.clicked() {
             // Cycle this lane to the next parameter (closing it if that lane
             // is already open below).
-            let next = param.next(&project.tracks[track_idx]);
-            let mut remove_track = false;
-            if let Some(params) = self.automation_lanes.get_mut(&track_id) {
-                if params.contains(&next) {
-                    params.retain(|p| *p != param);
-                } else if let Some(slot) = params.iter_mut().find(|p| **p == param) {
-                    *slot = next;
+            let all = target_all(project, target);
+            let next = all
+                .iter()
+                .position(|p| *p == param)
+                .map_or(all.first().copied().unwrap_or(param), |at| {
+                    all[(at + 1) % all.len()]
+                });
+            match target {
+                LaneTarget::Track(id) => {
+                    let mut remove_track = false;
+                    if let Some(params) = self.automation_lanes.get_mut(&id) {
+                        if params.contains(&next) {
+                            params.retain(|p| *p != param);
+                        } else if let Some(slot) = params.iter_mut().find(|p| **p == param) {
+                            *slot = next;
+                        }
+                        remove_track = params.is_empty();
+                    }
+                    if remove_track {
+                        self.automation_lanes.remove(&id);
+                    }
                 }
-                remove_track = params.is_empty();
-            }
-            if remove_track {
-                self.automation_lanes.remove(&track_id);
+                LaneTarget::Master => {
+                    if self.master_auto_lanes.contains(&next) {
+                        self.master_auto_lanes.retain(|p| *p != param);
+                    } else if let Some(slot) =
+                        self.master_auto_lanes.iter_mut().find(|p| **p == param)
+                    {
+                        *slot = next;
+                    }
+                    if self.master_auto_lanes.is_empty() {
+                        self.show_master_automation = false;
+                    }
+                }
             }
         }
-        if mode_resp.clicked() {
-            let lane = param.lane_mut(&mut project.tracks[track_idx]);
+        if mode_resp.clicked()
+            && let Some(lane) = lane_mut(project, target, param)
+        {
             lane.enabled = !lane.enabled;
             out.sequence_dirty = true;
             out.discrete_edited = true;
@@ -5317,7 +5805,7 @@ impl TimelineView {
             || press_origin.is_some_and(|p| chip.contains(p));
 
         // Editing.
-        let lane = param.lane(&project.tracks[track_idx]);
+        let lane = lane_ref(project, target, param).unwrap_or(&EMPTY_AUTOMATION_LANE);
         let hovered_point = pos.filter(|_| !on_chip).and_then(|p| point_hit(lane, p));
         if hovered_point.is_some()
             || self
@@ -5331,10 +5819,9 @@ impl TimelineView {
         let mut changed = false;
         if !on_chip && lane_resp.double_clicked() {
             if let Some(index) = hovered_point {
-                param
-                    .lane_mut(&mut project.tracks[track_idx])
-                    .points
-                    .remove(index);
+                if let Some(lane) = lane_mut(project, target, param) {
+                    lane.points.remove(index);
+                }
                 changed = true;
             }
         } else if !on_chip
@@ -5342,7 +5829,7 @@ impl TimelineView {
             && let Some(press) = press_origin
         {
             let alt = ui.input(|i| i.modifiers.alt);
-            let lane = param.lane_mut(&mut project.tracks[track_idx]);
+            let lane = lane_mut(project, target, param).expect("lane exists and is mutable");
             let tick = tick_at_x(press.x);
             if let Some(index) = point_hit(lane, press) {
                 self.auto_drag = Some(AutoDrag {
@@ -5381,7 +5868,7 @@ impl TimelineView {
             && hovered_point.is_none()
             && let Some(pos) = pos
         {
-            let lane = param.lane_mut(&mut project.tracks[track_idx]);
+            let lane = lane_mut(project, target, param).expect("lane exists and is mutable");
             if lane.points.is_empty() {
                 lane.enabled = true;
             }
@@ -5395,7 +5882,7 @@ impl TimelineView {
             .auto_drag
             .filter(|d| d.track_id == track_id && d.param == param)
         {
-            let lane = param.lane_mut(&mut project.tracks[track_idx]);
+            let lane = lane_mut(project, target, param).expect("lane exists and is mutable");
             if let Some(pointer) = ui.input(|i| i.pointer.interact_pos())
                 && drag.index < lane.points.len()
             {
@@ -5468,60 +5955,71 @@ impl TimelineView {
         {
             let point = self.auto_menu.and_then(|(_, _, p)| p);
             lane_resp.context_menu(|ui| {
-                let track = &mut project.tracks[track_idx];
-                let lane = param.lane_mut(track);
-                if let Some(index) = point.filter(|&i| i < lane.points.len()) {
-                    if ui.button("Delete Point").clicked() {
-                        lane.points.remove(index);
-                        changed = true;
-                        ui.close();
+                if let Some(lane) = lane_mut(project, target, param) {
+                    if let Some(index) = point.filter(|&i| i < lane.points.len()) {
+                        if ui.button("Delete Point").clicked() {
+                            lane.points.remove(index);
+                            changed = true;
+                            ui.close();
+                        }
+                        let bent = lane.points.get(index).is_some_and(|p| p.curve != 0.0);
+                        if ui
+                            .add_enabled(bent, egui::Button::new("Straighten Curve"))
+                            .clicked()
+                        {
+                            lane.points[index].curve = 0.0;
+                            changed = true;
+                            ui.close();
+                        }
+                        ui.separator();
                     }
-                    let bent = lane.points.get(index).is_some_and(|p| p.curve != 0.0);
+                    let mut read = lane.enabled;
                     if ui
-                        .add_enabled(bent, egui::Button::new("Straighten Curve"))
+                        .checkbox(&mut read, "Read (the lane drives the parameter)")
+                        .changed()
+                    {
+                        lane.enabled = read;
+                        changed = true;
+                    }
+                    if ui
+                        .add_enabled(
+                            !lane.points.is_empty(),
+                            egui::Button::new(format!("Clear {title} Automation")),
+                        )
                         .clicked()
                     {
-                        lane.points[index].curve = 0.0;
+                        lane.points.clear();
+                        // Clearing the points also clears Read, so an emptied lane
+                        // does not keep driving the parameter.
+                        lane.enabled = false;
                         changed = true;
                         ui.close();
                     }
-                    ui.separator();
-                }
-                let mut read = lane.enabled;
-                if ui
-                    .checkbox(&mut read, "Read (the lane drives the track)")
-                    .changed()
-                {
-                    lane.enabled = read;
-                    changed = true;
-                }
-                if ui
-                    .add_enabled(
-                        !lane.points.is_empty(),
-                        egui::Button::new(format!("Clear {title} Automation")),
-                    )
-                    .clicked()
-                {
-                    lane.points.clear();
-                    // Clearing the points also clears Read, so an emptied lane
-                    // does not keep driving the track.
-                    lane.enabled = false;
-                    changed = true;
-                    ui.close();
                 }
                 ui.separator();
-                let others: Vec<(AutoParam, String)> = AutoParam::all(&project.tracks[track_idx])
+                let others: Vec<(AutoParam, String)> = target_all(project, target)
+                    .into_iter()
                     .filter(|p| *p != param)
-                    .map(|p| (p, p.title(&project.tracks[track_idx])))
+                    .map(|p| (p, lane_title(project, target, p)))
                     .collect();
                 for (other, other_title) in others {
                     if ui
                         .button(format!("Show {other_title} Automation"))
                         .clicked()
                     {
-                        let lanes = self.automation_lanes.entry(track_id).or_default();
-                        if !lanes.contains(&other) {
-                            lanes.push(other);
+                        match target {
+                            LaneTarget::Track(id) => {
+                                let lanes = self.automation_lanes.entry(id).or_default();
+                                if !lanes.contains(&other) {
+                                    lanes.push(other);
+                                }
+                            }
+                            LaneTarget::Master => {
+                                self.show_master_automation = true;
+                                if !self.master_auto_lanes.contains(&other) {
+                                    self.master_auto_lanes.push(other);
+                                }
+                            }
                         }
                         ui.close();
                     }
@@ -5531,17 +6029,40 @@ impl TimelineView {
                 {
                     // Stable (slot, param_id) keys: sibling open lanes need
                     // no index remapping after this removal.
-                    if let Some(at) = project.tracks[track_idx]
-                        .param_automation
-                        .iter()
-                        .position(|p| p.slot == slot && p.param_id == param_id)
-                    {
-                        project.tracks[track_idx].param_automation.remove(at);
+                    match target {
+                        LaneTarget::Track(id) => {
+                            if let Some(track) = project.track_mut(id)
+                                && let Some(at) = track
+                                    .param_automation
+                                    .iter()
+                                    .position(|p| p.slot == slot && p.param_id == param_id)
+                            {
+                                track.param_automation.remove(at);
+                            }
+                        }
+                        LaneTarget::Master => {
+                            if let Some(at) = project
+                                .master_param_automation
+                                .iter()
+                                .position(|p| p.slot == slot && p.param_id == param_id)
+                            {
+                                project.master_param_automation.remove(at);
+                            }
+                        }
                     }
-                    self.close_auto_lane(track_id, param);
-                    let lanes = self.automation_lanes.entry(track_id).or_default();
-                    if !lanes.contains(&AutoParam::Volume) {
-                        lanes.push(AutoParam::Volume);
+                    self.close_target_lane(target, param);
+                    match target {
+                        LaneTarget::Track(id) => {
+                            let lanes = self.automation_lanes.entry(id).or_default();
+                            if !lanes.contains(&AutoParam::Volume) {
+                                lanes.push(AutoParam::Volume);
+                            }
+                        }
+                        LaneTarget::Master => {
+                            if self.master_auto_lanes.is_empty() {
+                                self.master_auto_lanes.push(AutoParam::Volume);
+                            }
+                        }
                     }
                     self.auto_drag = None;
                     out.sequence_dirty = true;
@@ -5550,7 +6071,7 @@ impl TimelineView {
                     return;
                 }
                 if ui.button("Hide Automation").clicked() {
-                    self.close_auto_lane(track_id, param);
+                    self.close_target_lane(target, param);
                     ui.close();
                 }
             });
@@ -5564,13 +6085,12 @@ impl TimelineView {
         }
 
         // The lane menu can remove this lane.
-        if !param.exists(&project.tracks[track_idx]) {
+        if !lane_exists(project, target, param) {
             return;
         }
 
         // Painting: dim the clips, then the curve on top.
-        let track = &project.tracks[track_idx];
-        let lane = param.lane(track);
+        let lane = lane_ref(project, target, param).unwrap_or(&EMPTY_AUTOMATION_LANE);
         let color = if lane.enabled {
             param.color()
         } else {
@@ -5580,6 +6100,7 @@ impl TimelineView {
         let reference = match param {
             AutoParam::Volume => 1.0,
             AutoParam::Pan => 0.0,
+            AutoParam::Send { .. } => 0.0,
             AutoParam::Plugin { .. } => 0.5,
         };
         painter.hline(
@@ -5588,7 +6109,7 @@ impl TimelineView {
             egui::Stroke::new(1.0, egui::Color32::from_white_alpha(28)),
         );
         if lane.points.is_empty() {
-            let y = y_of(param.static_value(track));
+            let y = y_of(lane_static_value(project, target, param));
             let mut x = visible.left();
             while x < visible.right() {
                 painter.hline(
@@ -6299,7 +6820,7 @@ mod tests {
                 .name,
             "Second"
         );
-        assert!(second.exists(project.track(track).unwrap()));
+        assert!(second.exists(&project, project.track(track).unwrap()));
     }
 
     #[test]
@@ -7229,6 +7750,36 @@ mod tests {
                 "Track {index}: header={header}, clip={clip}"
             );
         }
+    }
+
+    #[test]
+    fn send_automation_lanes_are_offered_and_created_on_first_edit() {
+        let mut project = Project::demo_4bar();
+        let track_id = project.tracks[0].id;
+        let ret = project.add_return_track("Delay").unwrap();
+        let track = project.track(track_id).unwrap();
+        let lanes = AutoParam::all(&project, track);
+        assert!(lanes.contains(&AutoParam::Send { return_id: ret }));
+        let return_track = project.track(ret).unwrap();
+        assert!(
+            !AutoParam::all(&project, return_track)
+                .iter()
+                .any(|p| matches!(p, AutoParam::Send { .. })),
+            "return tracks cannot send to themselves"
+        );
+
+        let param = AutoParam::Send { return_id: ret };
+        let lane = lane_mut(&mut project, LaneTarget::Track(track_id), param).unwrap();
+        lane.insert_point(0, 0.75);
+        lane.enabled = true;
+        let track = project.track(track_id).unwrap();
+        let saved = &track.send_automation[0];
+        assert_eq!(saved.return_id, ret);
+        assert_eq!(saved.lane.points[0].value, 0.75);
+        assert_eq!(
+            project.compile_sequence().automation[0].sends[0].return_id,
+            ret
+        );
     }
 
     #[test]

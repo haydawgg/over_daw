@@ -758,6 +758,18 @@ impl DawApp {
                                 routing_changed = true;
                             }
                             track_slider_undo(&resp, &mut synth_gesture, &mut synth_discrete);
+                            if resp.dragged()
+                                || (resp.is_pointer_button_down_on()
+                                    && ui.input(|i| i.pointer.primary_down()))
+                            {
+                                auto_write_local = Some((
+                                    tid,
+                                    crate::auto_write::AutoLaneKind::Send {
+                                        return_id: *return_id,
+                                    },
+                                    level,
+                                ));
+                            }
                             if let Some(send) = track
                                 .sends
                                 .iter_mut()

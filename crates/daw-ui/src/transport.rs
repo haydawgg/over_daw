@@ -56,6 +56,8 @@ pub struct TransportOutput {
     pub open_audio_settings: bool,
     pub metronome_changed: bool,
     pub monitor_toggled: bool,
+    /// Master fader value while dragging, for Touch/Latch automation writes.
+    pub master_volume_written: Option<f32>,
 }
 
 /// Transient UI state for the DAW transport bar (canonical settings live in `TransportState`).
@@ -820,8 +822,12 @@ impl TransportBar {
                                 tx.send(Command::SetMasterVolume(*master.volume));
                             }
                         }
-                        if response.dragged() || response.is_pointer_button_down_on() {
+                        if response.dragged()
+                            || (response.is_pointer_button_down_on()
+                                && ui.input(|i| i.pointer.primary_down()))
+                        {
                             out.gesture_active = true;
+                            out.master_volume_written = Some(*master.volume);
                         } else if response.double_clicked() || response.changed() {
                             out.discrete_edited = true;
                         }

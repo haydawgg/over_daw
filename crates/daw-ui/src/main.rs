@@ -2207,6 +2207,13 @@ impl eframe::App for DawApp {
                 if let Some(tick) = transport_out.overview_tick {
                     self.timeline.scroll_to(tick);
                 }
+                if let Some(volume) = transport_out.master_volume_written {
+                    self.auto_write_request = Some((
+                        daw_core::MASTER_BUS_ID,
+                        auto_write::AutoLaneKind::Volume,
+                        volume,
+                    ));
+                }
                 frame_gesture_active |= transport_out.gesture_active;
                 frame_discrete_edited |= transport_out.discrete_edited;
             });
@@ -2330,7 +2337,14 @@ impl eframe::App for DawApp {
                         * crate::timeline::AUTO_LANE_HEIGHT
                 })
                 .sum();
-            let fit_h = 112.0 + rows * self.timeline.row_height() + sublane_h
+            let master_sublane_h = if self.timeline.show_master_automation {
+                self.timeline.row_height()
+                    + self.timeline.master_auto_lanes.len() as f32
+                        * crate::timeline::AUTO_LANE_HEIGHT
+            } else {
+                0.0
+            };
+            let fit_h = 112.0 + rows * self.timeline.row_height() + sublane_h + master_sublane_h
                 + if self.timeline.tempo_lane.visible { tempo_lane::HEIGHT } else { 0.0 }
                 + if self.project.tempo_points.is_empty() { 0.0 } else { 12.0 };
             let timeline_h = self
@@ -2774,10 +2788,28 @@ impl eframe::App for DawApp {
                                         frame_before.clone(),
                                     );
                                 }
+                                Command::SetMasterVolume(volume) => {
+                                    self.note_auto_write_with_snapshot(
+                                        daw_core::MASTER_BUS_ID,
+                                        auto_write::AutoLaneKind::Volume,
+                                        *volume,
+                                        ui_time,
+                                        frame_before.clone(),
+                                    );
+                                }
                                 _ => {}
                             }
                         }
                         self.send_command(cmd);
+                    }
+                    if let Some((tid, kind, value)) = m_out.auto_write {
+                        self.note_auto_write_with_snapshot(
+                            tid,
+                            kind,
+                            value,
+                            ui_time,
+                            frame_before.clone(),
+                        );
                     }
                     if let Some(action) = m_out.track_render_action {
                         frame_discrete_edited |= self.request_track_render(action, ui_time);
@@ -2830,6 +2862,18 @@ impl eframe::App for DawApp {
                             && index < self.project.master_effects.len()
                         {
                             self.project.master_effects.remove(index);
+                            // Keep master automation attached to the right
+                            // insert: drop the removed slot and shift later
+                            // slots down by one.
+                            let removed_slot = u8::try_from(index + 1).unwrap_or(u8::MAX);
+                            self.project
+                                .master_param_automation
+                                .retain(|p| p.slot != removed_slot);
+                            for param in &mut self.project.master_param_automation {
+                                if param.slot > removed_slot {
+                                    param.slot -= 1;
+                                }
+                            }
                             changed = true;
                         }
                         if let Some(index) = m_out.master_fx_bypass_request
@@ -3212,6 +3256,8 @@ fn projects_differ_ignoring_runtime(a: &Project, b: &Project) -> bool {
         master_effects,
         markers,
         master_mono,
+        master_volume_automation,
+        master_param_automation,
     } = a;
     let daw_core::TransportState {
         playing: _,
@@ -3228,6 +3274,8 @@ fn projects_differ_ignoring_runtime(a: &Project, b: &Project) -> bool {
         || *master_reverb != b.master_reverb
         || *master_effects != b.master_effects
         || *master_mono != b.master_mono
+        || *master_volume_automation != b.master_volume_automation
+        || *master_param_automation != b.master_param_automation
         || *markers != b.markers
         || *bpm != b.transport.bpm
         || *tempo_points != b.tempo_points

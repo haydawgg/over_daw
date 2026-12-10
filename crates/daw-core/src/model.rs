@@ -1159,6 +1159,13 @@ pub struct TrackSend {
     pub pre_fader: bool,
 }
 
+/// Breakpoint automation for one send level.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SendLane {
+    pub return_id: u64,
+    pub lane: AutomationLane,
+}
+
 /// LFO waveform shapes for host modulators.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum LfoShape {
@@ -1329,6 +1336,9 @@ pub struct Track {
     /// Post-fader sends to return tracks.
     #[serde(default)]
     pub sends: Vec<TrackSend>,
+    /// Send-level automation lanes (at most [`MAX_RETURNS`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub send_automation: Vec<SendLane>,
     /// Slot in the UI's track color palette (`0..TRACK_COLOR_COUNT`). Stored so a track
     /// keeps its color when others are added, removed, or reordered.
     #[serde(default)]
@@ -1387,6 +1397,7 @@ impl Track {
             kind: TrackKind::Instrument,
             output_bus: None,
             sends: Vec::new(),
+            send_automation: Vec::new(),
             color: Some(color),
             volume_automation: AutomationLane::default(),
             pan_automation: AutomationLane::default(),
@@ -1488,8 +1499,23 @@ impl Track {
     #[must_use]
     pub fn routing(&self) -> (TrackKind, Option<u64>, [(u64, f32, bool); MAX_RETURNS]) {
         let mut sends = [(0, 0.0, false); MAX_RETURNS];
-        for (slot, send) in sends.iter_mut().zip(&self.sends) {
-            *slot = (send.return_id, send.level, send.pre_fader);
+        let mut count = 0;
+        for send in &self.sends {
+            if count >= MAX_RETURNS {
+                break;
+            }
+            sends[count] = (send.return_id, send.level, send.pre_fader);
+            count += 1;
+        }
+        // An automated send may have no static entry (its fader sits at
+        // zero, which removes `TrackSend`): route it at level 0 so the
+        // engine can still evaluate its lane.
+        for lane in &self.send_automation {
+            if count >= MAX_RETURNS || self.sends.iter().any(|s| s.return_id == lane.return_id) {
+                continue;
+            }
+            sends[count] = (lane.return_id, 0.0, false);
+            count += 1;
         }
         (self.kind, self.output_bus, sends)
     }
@@ -1726,6 +1752,7 @@ pub fn thin_automation_points(
 pub enum AutoLaneKey {
     Volume,
     Pan,
+    Send { return_id: u64 },
     Param { slot: u8, param_id: u32 },
 }
 
@@ -1870,6 +1897,12 @@ pub struct Project {
     /// Master mono compatibility check: collapse the master bus to mono.
     #[serde(default)]
     pub master_mono: bool,
+    /// Master fader automation (linear gain, `0.0..=1.5`).
+    #[serde(default)]
+    pub master_volume_automation: AutomationLane,
+    /// Master insert plug-in parameter automation lanes (at most [`MAX_PARAM_LANES`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub master_param_automation: Vec<ParamLane>,
 }
 
 /// A named position on the timeline.
@@ -2062,6 +2095,7 @@ impl Project {
                 kind: TrackKind::Instrument,
                 output_bus: None,
                 sends: Vec::new(),
+                send_automation: Vec::new(),
                 color: Some(0),
                 volume_automation: AutomationLane::default(),
                 pan_automation: AutomationLane::default(),
@@ -2127,6 +2161,24 @@ impl Project {
         self.master_reverb = self.master_reverb.sanitized();
         self.master_effects.retain(ClapPluginConfig::is_valid);
         self.master_effects.truncate(MAX_TRACK_EFFECTS);
+        self.master_volume_automation.sanitize(0.0..=1.5);
+        let master_effect_count = self.master_effects.len();
+        let mut seen_master_params = Vec::new();
+        self.master_param_automation.retain(|p| {
+            let key = (p.slot, p.param_id);
+            let keep = usize::from(p.slot) >= 1
+                && usize::from(p.slot) <= master_effect_count
+                && p.min.is_finite()
+                && p.max.is_finite()
+                && p.max >= p.min
+                && !seen_master_params.contains(&key);
+            seen_master_params.push(key);
+            keep
+        });
+        self.master_param_automation.truncate(MAX_PARAM_LANES);
+        for param in &mut self.master_param_automation {
+            param.lane.sanitize(0.0..=1.0);
+        }
 
         let mut max_id = 0_u64;
         for track in &self.tracks {
@@ -2473,6 +2525,7 @@ impl Project {
                 track.clap_instrument = None;
                 track.armed = false;
                 track.sends.clear();
+                track.send_automation.clear();
             }
             if track.is_group() {
                 // Groups sum member outputs; they carry no clips of their own
@@ -2570,6 +2623,18 @@ impl Project {
                     0.0
                 };
             }
+            let auto_before = track.send_automation.len();
+            let mut seen = Vec::new();
+            track.send_automation.retain(|lane| {
+                let keep = return_ids.contains(&lane.return_id) && !seen.contains(&lane.return_id);
+                seen.push(lane.return_id);
+                keep
+            });
+            track.send_automation.truncate(MAX_RETURNS);
+            missing_send_targets += auto_before - track.send_automation.len();
+            for auto in &mut track.send_automation {
+                auto.lane.sanitize(0.0..=1.0);
+            }
         }
 
         for marker in &mut self.markers {
@@ -2666,6 +2731,15 @@ impl Project {
             repaired += finite64(&mut point.bpm, DEFAULT_BPM) as usize;
         }
         repaired += finite32(&mut self.master_volume, default_master_volume()) as usize;
+        repaired += sanitize_lane(&mut self.master_volume_automation);
+        for param in &mut self.master_param_automation {
+            repaired += finite64(&mut param.min, 0.0) as usize;
+            if !param.max.is_finite() {
+                param.max = param.min + 1.0;
+                repaired += 1;
+            }
+            repaired += sanitize_lane(&mut param.lane);
+        }
         repaired += [
             self.master_delay.time_ms,
             self.master_delay.feedback,
@@ -2703,6 +2777,9 @@ impl Project {
             }
             repaired += sanitize_lane(&mut track.volume_automation);
             repaired += sanitize_lane(&mut track.pan_automation);
+            for lane in &mut track.send_automation {
+                repaired += sanitize_lane(&mut lane.lane);
+            }
             for lane in &mut track.param_automation {
                 repaired += finite64(&mut lane.min, 0.0) as usize;
                 if !lane.max.is_finite() {
@@ -3025,6 +3102,7 @@ impl Project {
             kind: TrackKind::Instrument,
             output_bus: None,
             sends: Vec::new(),
+            send_automation: Vec::new(),
             color: Some(0),
             volume_automation: AutomationLane::default(),
             pan_automation: AutomationLane::default(),
@@ -3055,6 +3133,8 @@ impl Project {
             master_effects: Vec::new(),
             markers: Vec::new(),
             master_mono: false,
+            master_volume_automation: AutomationLane::default(),
+            master_param_automation: Vec::new(),
         }
     }
 
@@ -3114,6 +3194,7 @@ impl Project {
             kind: TrackKind::Instrument,
             output_bus: None,
             sends: Vec::new(),
+            send_automation: Vec::new(),
             color: Some(color),
             volume_automation: AutomationLane::default(),
             pan_automation: AutomationLane::default(),
@@ -3184,10 +3265,13 @@ impl Project {
         true
     }
 
-    /// Automation lanes of a track: volume, pan, then every parameter lane.
+    /// Automation lanes of a track: volume, pan, sends, then every parameter lane.
     fn automation_lanes_mut(track: &mut Track) -> Vec<&mut AutomationLane> {
         let mut lanes: Vec<&mut AutomationLane> =
             vec![&mut track.volume_automation, &mut track.pan_automation];
+        for send in &mut track.send_automation {
+            lanes.push(&mut send.lane);
+        }
         for param in &mut track.param_automation {
             lanes.push(&mut param.lane);
         }
@@ -3346,6 +3430,15 @@ impl Project {
         };
         collect(&track.volume_automation, AutoLaneKey::Volume, None);
         collect(&track.pan_automation, AutoLaneKey::Pan, None);
+        for send in &track.send_automation {
+            collect(
+                &send.lane,
+                AutoLaneKey::Send {
+                    return_id: send.return_id,
+                },
+                None,
+            );
+        }
         for param in &track.param_automation {
             collect(
                 &param.lane,
@@ -3443,6 +3536,20 @@ impl Project {
             from_track,
             &mut moved,
         );
+        for send in &mut track.send_automation {
+            take(
+                &mut send.lane,
+                AutoLaneKey::Send {
+                    return_id: send.return_id,
+                },
+                None,
+                span_start,
+                span_end,
+                delta_ticks,
+                from_track,
+                &mut moved,
+            );
+        }
         for param in &mut track.param_automation {
             if let Some(allowed) = allowed_params
                 && !allowed.contains(&(param.slot, param.param_id))
@@ -3473,6 +3580,7 @@ impl Project {
         // both tracks host the same plug-in at that slot; otherwise the
         // destination lane would drive an unrelated parameter. Same-track
         // transfers always land.
+        let target_is_return = self.track(to_track).is_some_and(Track::is_return);
         let mut allowed: Vec<bool> = Vec::with_capacity(points.len());
         for transfer in &points {
             let ok = match &transfer.key {
@@ -3485,6 +3593,7 @@ impl Project {
                         .and_then(|track| track.plugin_id_at_slot(*slot));
                     src.is_some() && src == dst
                 }
+                AutoLaneKey::Send { .. } => !target_is_return,
                 _ => true,
             };
             allowed.push(ok);
@@ -3506,6 +3615,25 @@ impl Project {
             let lane = match &key {
                 AutoLaneKey::Volume => Some(&mut track.volume_automation),
                 AutoLaneKey::Pan => Some(&mut track.pan_automation),
+                AutoLaneKey::Send { return_id } => {
+                    let existing = track
+                        .send_automation
+                        .iter_mut()
+                        .find(|send| send.return_id == *return_id);
+                    match existing {
+                        Some(send) => Some(&mut send.lane),
+                        None => {
+                            if track.send_automation.len() >= MAX_RETURNS {
+                                continue;
+                            }
+                            track.send_automation.push(SendLane {
+                                return_id: *return_id,
+                                lane: AutomationLane::default(),
+                            });
+                            Some(&mut track.send_automation.last_mut().unwrap().lane)
+                        }
+                    }
+                }
                 AutoLaneKey::Param { slot, param_id } => {
                     let existing = track
                         .param_automation
@@ -3681,6 +3809,9 @@ impl Project {
             if track.sends.iter().any(|send| send.return_id == track_id) {
                 track.sends.retain(|send| send.return_id != track_id);
             }
+            track
+                .send_automation
+                .retain(|lane| lane.return_id != track_id);
             if track.output_bus == Some(track_id) {
                 track.output_bus = None;
             }
@@ -5491,6 +5622,13 @@ impl Project {
                     }
                 }
             }
+            for send in &mut track.send_automation {
+                for point in &mut send.lane.points {
+                    if point.tick >= at_tick {
+                        point.tick = point.tick.saturating_add(length_ticks);
+                    }
+                }
+            }
             for param in &mut track.param_automation {
                 for point in &mut param.lane.points {
                     if point.tick >= at_tick {
@@ -5500,6 +5638,18 @@ impl Project {
             }
         }
         self.next_id = next_id;
+        for point in &mut self.master_volume_automation.points {
+            if point.tick >= at_tick {
+                point.tick = point.tick.saturating_add(length_ticks);
+            }
+        }
+        for param in &mut self.master_param_automation {
+            for point in &mut param.lane.points {
+                if point.tick >= at_tick {
+                    point.tick = point.tick.saturating_add(length_ticks);
+                }
+            }
+        }
         for marker in &mut self.markers {
             if marker.tick >= at_tick {
                 marker.tick = marker.tick.saturating_add(length_ticks);
@@ -5712,6 +5862,16 @@ impl Project {
                     }
                 }
             }
+            for send in &mut track.send_automation {
+                send.lane
+                    .points
+                    .retain(|p| !(start_tick..end_tick).contains(&p.tick));
+                for point in &mut send.lane.points {
+                    if point.tick >= end_tick {
+                        point.tick -= removed;
+                    }
+                }
+            }
             for param in &mut track.param_automation {
                 param
                     .lane
@@ -5725,6 +5885,25 @@ impl Project {
             }
         }
         self.next_id = next_id;
+        self.master_volume_automation
+            .points
+            .retain(|p| !(start_tick..end_tick).contains(&p.tick));
+        for point in &mut self.master_volume_automation.points {
+            if point.tick >= end_tick {
+                point.tick -= removed;
+            }
+        }
+        for param in &mut self.master_param_automation {
+            param
+                .lane
+                .points
+                .retain(|p| !(start_tick..end_tick).contains(&p.tick));
+            for point in &mut param.lane.points {
+                if point.tick >= end_tick {
+                    point.tick -= removed;
+                }
+            }
+        }
         self.markers
             .retain(|marker| !(start_tick..end_tick).contains(&marker.tick));
         for marker in &mut self.markers {
@@ -5760,6 +5939,9 @@ impl Project {
         // is dropped (source clips duplicate in lockstep below).
         let mut frozen_invalidated: Vec<usize> = Vec::new();
         let mut auto_copies: Vec<(usize, u8, Option<usize>, AutomationPoint)> = Vec::new();
+        let mut send_auto_copies: Vec<(usize, u64, AutomationPoint)> = Vec::new();
+        let mut master_volume_copies: Vec<AutomationPoint> = Vec::new();
+        let mut master_param_copies: Vec<(usize, AutomationPoint)> = Vec::new();
         for (index, track) in self.tracks.iter().enumerate() {
             let track = &**track;
             if let Some(frozen) = &track.frozen
@@ -5878,6 +6060,49 @@ impl Project {
                     ));
                 }
             }
+            for send in &track.send_automation {
+                for point in send
+                    .lane
+                    .points
+                    .iter()
+                    .filter(|p| (start_tick..end_tick).contains(&p.tick))
+                {
+                    send_auto_copies.push((
+                        index,
+                        send.return_id,
+                        AutomationPoint {
+                            tick: point.tick.saturating_add(len),
+                            ..*point
+                        },
+                    ));
+                }
+            }
+        }
+        master_volume_copies.extend(
+            self.master_volume_automation
+                .points
+                .iter()
+                .filter(|p| (start_tick..end_tick).contains(&p.tick))
+                .map(|point| AutomationPoint {
+                    tick: point.tick.saturating_add(len),
+                    ..*point
+                }),
+        );
+        for (param_index, param) in self.master_param_automation.iter().enumerate() {
+            for point in param
+                .lane
+                .points
+                .iter()
+                .filter(|p| (start_tick..end_tick).contains(&p.tick))
+            {
+                master_param_copies.push((
+                    param_index,
+                    AutomationPoint {
+                        tick: point.tick.saturating_add(len),
+                        ..*point
+                    },
+                ));
+            }
         }
         let marker_copies: Vec<Marker> = self
             .markers
@@ -5941,6 +6166,37 @@ impl Project {
             };
             lane.points.push(point);
             lane.points.sort_by_key(|p| p.tick);
+        }
+        for (index, return_id, point) in send_auto_copies {
+            let track = &mut *self.tracks[index];
+            let lane = if let Some(send) = track
+                .send_automation
+                .iter_mut()
+                .find(|send| send.return_id == return_id)
+            {
+                &mut send.lane
+            } else {
+                if track.send_automation.len() >= MAX_RETURNS {
+                    continue;
+                }
+                track.send_automation.push(SendLane {
+                    return_id,
+                    lane: AutomationLane::default(),
+                });
+                &mut track.send_automation.last_mut().unwrap().lane
+            };
+            lane.points.push(point);
+            lane.points.sort_by_key(|p| p.tick);
+        }
+        self.master_volume_automation
+            .points
+            .extend(master_volume_copies);
+        self.master_volume_automation.points.sort_by_key(|p| p.tick);
+        for (param_index, point) in master_param_copies {
+            if let Some(param) = self.master_param_automation.get_mut(param_index) {
+                param.lane.points.push(point);
+                param.lane.points.sort_by_key(|p| p.tick);
+            }
         }
         for mut marker in marker_copies {
             marker.id = self.allocate_id();
@@ -6052,6 +6308,15 @@ impl Project {
                     }
                 };
                 let (volume, pan) = (lane(&track.volume_automation), lane(&track.pan_automation));
+                let sends: Vec<crate::command::SendAutomation> = track
+                    .send_automation
+                    .iter()
+                    .filter(|send| send.lane.is_active())
+                    .map(|send| crate::command::SendAutomation {
+                        return_id: send.return_id,
+                        points: send.lane.points.clone(),
+                    })
+                    .collect();
                 let params: Vec<ParamAutomation> = track
                     .param_automation
                     .iter()
@@ -6065,20 +6330,40 @@ impl Project {
                         points: p.lane.points.clone(),
                     })
                     .collect();
-                (!volume.is_empty() || !pan.is_empty() || !params.is_empty()).then_some(
-                    TrackAutomation {
+                (!volume.is_empty() || !pan.is_empty() || !sends.is_empty() || !params.is_empty())
+                    .then_some(TrackAutomation {
                         track_id: track.id,
                         volume,
                         pan,
+                        sends,
                         params,
-                    },
-                )
+                    })
+            })
+            .collect();
+        let master_volume = if self.master_volume_automation.is_active() {
+            self.master_volume_automation.points.clone()
+        } else {
+            Vec::new()
+        };
+        let master_params: Vec<ParamAutomation> = self
+            .master_param_automation
+            .iter()
+            .filter(|p| p.lane.is_active())
+            .map(|p| ParamAutomation {
+                slot: p.slot,
+                param_id: p.param_id,
+                min: p.min,
+                max: p.max,
+                stepped: p.stepped,
+                points: p.lane.points.clone(),
             })
             .collect();
         SequenceData {
             events,
             control_events,
             automation,
+            master_volume,
+            master_params,
         }
     }
 }
@@ -7673,6 +7958,7 @@ mod tests {
             kind: TrackKind::Instrument,
             output_bus: None,
             sends: Vec::new(),
+            send_automation: Vec::new(),
             color: Some(0),
             volume_automation: AutomationLane::default(),
             pan_automation: AutomationLane::default(),
@@ -9246,6 +9532,200 @@ mod tests {
         assert!(
             resaved.contains("\"state_blob\":\"T0RTTAD/Kg==\""),
             "re-serializes as base64: {resaved}"
+        );
+    }
+
+    fn point(tick: u64, value: f32) -> AutomationPoint {
+        AutomationPoint {
+            tick,
+            value,
+            curve: 0.0,
+        }
+    }
+
+    fn active_lane(points: Vec<AutomationPoint>) -> AutomationLane {
+        AutomationLane {
+            enabled: true,
+            points,
+        }
+    }
+
+    fn valid_master_effect() -> ClapPluginConfig {
+        ClapPluginConfig {
+            bundle_path: "test.clap".to_owned(),
+            plugin_id: "org.test.effect".to_owned(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn send_and_master_automation_round_trip_and_compile() {
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let ret = project.add_return_track("Delay").unwrap();
+        project
+            .track_mut(track)
+            .unwrap()
+            .send_automation
+            .push(SendLane {
+                return_id: ret,
+                lane: active_lane(vec![point(0, 0.0), point(960, 1.0)]),
+            });
+        project.master_volume_automation = active_lane(vec![point(0, 1.0), point(1_920, 0.0)]);
+        project.master_effects.push(valid_master_effect());
+        project.master_param_automation.push(ParamLane {
+            slot: 1,
+            param_id: 7,
+            name: "Mix".to_owned(),
+            min: 0.0,
+            max: 1.0,
+            stepped: false,
+            lane: active_lane(vec![point(0, 0.25)]),
+        });
+
+        let json = project.to_json_pretty().unwrap();
+        let back: Project = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            back.track(track).unwrap().send_automation,
+            project.track(track).unwrap().send_automation
+        );
+        assert_eq!(
+            back.master_volume_automation,
+            project.master_volume_automation
+        );
+        assert_eq!(
+            back.master_param_automation,
+            project.master_param_automation
+        );
+
+        let sequence = project.compile_sequence();
+        let track_auto = sequence
+            .automation
+            .iter()
+            .find(|a| a.track_id == track)
+            .expect("track automation");
+        assert_eq!(track_auto.sends.len(), 1);
+        assert_eq!(track_auto.sends[0].return_id, ret);
+        assert_eq!(sequence.master_volume.len(), 2);
+        assert_eq!(sequence.master_params.len(), 1);
+    }
+
+    #[test]
+    fn deleting_a_return_cleans_send_automation() {
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let ret = project.add_return_track("Reverb").unwrap();
+        project
+            .track_mut(track)
+            .unwrap()
+            .send_automation
+            .push(SendLane {
+                return_id: ret,
+                lane: active_lane(vec![point(0, 0.5)]),
+            });
+        project.track_mut(track).unwrap().sends.push(TrackSend {
+            return_id: ret,
+            level: 0.5,
+            pre_fader: false,
+        });
+        assert!(project.delete_track(ret));
+        let track = project.track(track).unwrap();
+        assert!(track.send_automation.is_empty());
+        assert!(track.sends.is_empty());
+    }
+
+    #[test]
+    fn sanitize_strips_orphan_master_param_automation() {
+        let mut project = Project::demo_4bar();
+        project.master_effects.push(valid_master_effect());
+        project.master_param_automation.push(ParamLane {
+            slot: 1,
+            param_id: 1,
+            name: "A".to_owned(),
+            min: 0.0,
+            max: 1.0,
+            stepped: false,
+            lane: active_lane(vec![point(0, 0.5)]),
+        });
+        project.master_param_automation.push(ParamLane {
+            slot: 2,
+            param_id: 1,
+            name: "B".to_owned(),
+            min: 0.0,
+            max: 1.0,
+            stepped: false,
+            lane: active_lane(vec![point(0, 0.5)]),
+        });
+        let (project, _) = project.sanitized_with_report();
+        assert_eq!(project.master_param_automation.len(), 1);
+        assert_eq!(project.master_param_automation[0].slot, 1);
+    }
+
+    #[test]
+    fn time_edits_shift_send_and_master_automation() {
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let ret = project.add_return_track("Delay").unwrap();
+        project
+            .track_mut(track)
+            .unwrap()
+            .send_automation
+            .push(SendLane {
+                return_id: ret,
+                lane: active_lane(vec![point(0, 0.0), point(960, 1.0)]),
+            });
+        project.master_volume_automation = active_lane(vec![point(0, 1.0), point(960, 0.5)]);
+        project.master_param_automation.push(ParamLane {
+            slot: 1,
+            param_id: 1,
+            name: "Mix".to_owned(),
+            min: 0.0,
+            max: 1.0,
+            stepped: false,
+            lane: active_lane(vec![point(0, 0.0), point(960, 1.0)]),
+        });
+
+        project.insert_time(480, 480);
+        {
+            let view = project.track(track).unwrap();
+            assert_eq!(view.send_automation[0].lane.points[0].tick, 0);
+            assert_eq!(view.send_automation[0].lane.points[1].tick, 1_440);
+        }
+        assert_eq!(project.master_volume_automation.points[1].tick, 1_440);
+        assert_eq!(
+            project.master_param_automation[0].lane.points[1].tick,
+            1_440
+        );
+
+        project.delete_time(480, 960);
+        {
+            let view = project.track(track).unwrap();
+            assert_eq!(
+                view.send_automation[0].lane.points,
+                vec![point(0, 0.0), point(960, 1.0)]
+            );
+        }
+        assert_eq!(
+            project.master_volume_automation.points,
+            vec![point(0, 1.0), point(960, 0.5)]
+        );
+        assert_eq!(
+            project.master_param_automation[0].lane.points,
+            vec![point(0, 0.0), point(960, 1.0)]
+        );
+
+        project.duplicate_time(0, 960);
+        let track = project.track(track).unwrap();
+        assert!(track.send_automation[0].lane.points.len() >= 3);
+        assert!(project.master_volume_automation.points.len() >= 3);
+        assert!(project.master_param_automation[0].lane.points.len() >= 3);
+        assert!(
+            track.send_automation[0]
+                .lane
+                .points
+                .iter()
+                .any(|p| p.tick == 960 && p.value == 0.0),
+            "duplicated point lands one section later"
         );
     }
 }

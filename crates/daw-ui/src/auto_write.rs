@@ -11,6 +11,9 @@ use crate::DawApp;
 pub(crate) enum AutoLaneKind {
     Volume,
     Pan,
+    Send {
+        return_id: u64,
+    },
     Param {
         slot: u8,
         param_id: u32,
@@ -178,6 +181,9 @@ impl DawApp {
             let underlying = Self::auto_lane_ref(&session.before, session.track_id, &session.kind)
                 .and_then(|lane| daw_core::automation_value(&lane.points, session.last_write_tick))
                 .unwrap_or_else(|| match &session.kind {
+                    AutoLaneKind::Volume if session.track_id == daw_core::MASTER_BUS_ID => {
+                        session.before.master_volume
+                    }
                     AutoLaneKind::Volume => session
                         .before
                         .track(session.track_id)
@@ -186,6 +192,10 @@ impl DawApp {
                         .before
                         .track(session.track_id)
                         .map_or(0.0, |t| t.pan),
+                    AutoLaneKind::Send { return_id } => session
+                        .before
+                        .track(session.track_id)
+                        .map_or(0.0, |t| t.send_level(*return_id)),
                     AutoLaneKind::Param { .. } => session.last_value,
                 });
             if let Some(lane) =
@@ -256,10 +266,26 @@ impl DawApp {
         track_id: u64,
         kind: &AutoLaneKind,
     ) -> Option<&'a AutomationLane> {
+        if track_id == daw_core::MASTER_BUS_ID {
+            return match kind {
+                AutoLaneKind::Volume => Some(&project.master_volume_automation),
+                AutoLaneKind::Param { slot, param_id, .. } => project
+                    .master_param_automation
+                    .iter()
+                    .find(|param| param.slot == *slot && param.param_id == *param_id)
+                    .map(|param| &param.lane),
+                AutoLaneKind::Pan | AutoLaneKind::Send { .. } => None,
+            };
+        }
         let track = project.track(track_id)?;
         match kind {
             AutoLaneKind::Volume => Some(&track.volume_automation),
             AutoLaneKind::Pan => Some(&track.pan_automation),
+            AutoLaneKind::Send { return_id } => track
+                .send_automation
+                .iter()
+                .find(|send| send.return_id == *return_id)
+                .map(|send| &send.lane),
             AutoLaneKind::Param { slot, param_id, .. } => track
                 .param_automation
                 .iter()
@@ -273,10 +299,62 @@ impl DawApp {
         track_id: u64,
         kind: &AutoLaneKind,
     ) -> Option<&'a mut AutomationLane> {
+        if track_id == daw_core::MASTER_BUS_ID {
+            return match kind {
+                AutoLaneKind::Volume => Some(&mut project.master_volume_automation),
+                AutoLaneKind::Param {
+                    slot,
+                    param_id,
+                    min,
+                    max,
+                    stepped,
+                    name,
+                } => {
+                    let existing = project
+                        .master_param_automation
+                        .iter()
+                        .position(|param| param.slot == *slot && param.param_id == *param_id);
+                    if let Some(index) = existing {
+                        return Some(&mut project.master_param_automation[index].lane);
+                    }
+                    if project.master_param_automation.len() >= daw_core::MAX_PARAM_LANES {
+                        return None;
+                    }
+                    project.master_param_automation.push(ParamLane {
+                        slot: *slot,
+                        param_id: *param_id,
+                        name: name.clone(),
+                        min: *min,
+                        max: *max,
+                        stepped: *stepped,
+                        lane: AutomationLane::default(),
+                    });
+                    Some(&mut project.master_param_automation.last_mut().unwrap().lane)
+                }
+                AutoLaneKind::Pan | AutoLaneKind::Send { .. } => None,
+            };
+        }
         let track = project.track_mut(track_id)?;
         match kind {
             AutoLaneKind::Volume => Some(&mut track.volume_automation),
             AutoLaneKind::Pan => Some(&mut track.pan_automation),
+            AutoLaneKind::Send { return_id } => {
+                let existing = track
+                    .send_automation
+                    .iter()
+                    .position(|send| send.return_id == *return_id);
+                if let Some(index) = existing {
+                    return Some(&mut track.send_automation[index].lane);
+                }
+                if track.send_automation.len() >= daw_core::MAX_RETURNS {
+                    return None;
+                }
+                track.send_automation.push(daw_core::SendLane {
+                    return_id: *return_id,
+                    lane: AutomationLane::default(),
+                });
+                Some(&mut track.send_automation.last_mut().unwrap().lane)
+            }
             AutoLaneKind::Param {
                 slot,
                 param_id,

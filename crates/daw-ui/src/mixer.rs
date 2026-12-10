@@ -48,6 +48,8 @@ pub struct MixerOutput {
     pub fx_drop_request: Option<(u64, usize, u64, usize, bool)>,
     /// Open the Device Chain for this track.
     pub open_device_chain: Option<u64>,
+    /// Live Touch/Latch write: `(track id or MASTER_BUS_ID, lane, value)`.
+    pub auto_write: Option<(u64, crate::auto_write::AutoLaneKind, f32)>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -1110,6 +1112,20 @@ impl MixerView {
                                                         }
                                                         if resp.double_clicked() {
                                                             out.discrete_edited = true;
+                                                        }
+                                                        if resp.dragged()
+                                                            || (resp.is_pointer_button_down_on()
+                                                                && ui.input(|i| {
+                                                                    i.pointer.primary_down()
+                                                                }))
+                                                        {
+                                                            out.auto_write = Some((
+                                                                track.id,
+                                                                crate::auto_write::AutoLaneKind::Send {
+                                                                    return_id: *return_id,
+                                                                },
+                                                                level,
+                                                            ));
                                                         }
                                                         track_continuous_undo(
                                                             &resp,
