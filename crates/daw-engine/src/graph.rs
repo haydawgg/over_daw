@@ -1879,7 +1879,10 @@ impl NoteSink for TrackMixer {
                 // Snapshot the pre-compensation signal for sidechain taps.
                 // Utility + fader gains are replayed onto it after the dry
                 // path's gain loops (see below), yielding a post-fader tap
-                // that compensation delays cannot shift.
+                // that compensation delays cannot shift. Only tracks some
+                // effect actually sidechains from pay for the tap and the
+                // replayed gain loops.
+                let sidechain_tapped = self.clap_rack.is_sidechain_source(track_id);
                 let (
                     saved_util_trim,
                     saved_util_phase,
@@ -1888,8 +1891,10 @@ impl NoteSink for TrackMixer {
                     saved_gain_r,
                 ) = {
                     let slot = &mut self.channels[slot_index];
-                    slot.sc_tap_l[..frames].copy_from_slice(&self.scratch_l[..frames]);
-                    slot.sc_tap_r[..frames].copy_from_slice(&self.scratch_r[..frames]);
+                    if sidechain_tapped {
+                        slot.sc_tap_l[..frames].copy_from_slice(&self.scratch_l[..frames]);
+                        slot.sc_tap_r[..frames].copy_from_slice(&self.scratch_r[..frames]);
+                    }
                     (
                         slot.util_trim_current,
                         slot.util_phase_current,
@@ -2062,7 +2067,7 @@ impl NoteSink for TrackMixer {
                 // running the identical loops lands both paths at the same
                 // end state, so the tap is post-fader yet unshifted by any
                 // compensation delay (zero allocation, fixed loops).
-                {
+                if sidechain_tapped {
                     let slot = &mut self.channels[slot_index];
                     slot.util_trim_current = saved_util_trim;
                     slot.util_phase_current = saved_util_phase;
