@@ -1,10 +1,16 @@
 //! Lock-free MIDI output to hardware ports.
 //!
 //! The audio thread only pushes fixed-size [`MidiOutPacket`]s into an SPSC
-//! ring buffer; the UI thread polls the consumer and writes to `midir`
-//! output connections. No locks or OS calls ever run on the audio thread.
+//! ring buffer. A dedicated `overdaw-midi-out` worker thread owns the
+//! consumer and the `midir` output connections, draining packets every
+//! ~500 µs so hardware timing never depends on the UI frame rate. The UI
+//! thread manages ports through an `mpsc` command channel. No locks or OS
+//! calls ever run on the audio thread.
 
 use core::fmt;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::thread::JoinHandle;
+use std::time::Duration;
 
 use daw_core::{MAX_MIDI_OUT_PORTS, MidiOutPacket};
 use midir::{ConnectErrorKind, InitError, MidiOutput, MidiOutputConnection};
@@ -50,20 +56,136 @@ pub fn list_midi_output_ports() -> Result<Vec<String>, MidiOutputError> {
     Ok(names)
 }
 
-/// UI-thread owner of the hardware output connections.
+/// Commands from the UI thread to the MIDI-out worker thread.
+enum MidiOutCmd {
+    Connect {
+        name: String,
+        reply: Sender<Result<u8, MidiOutputError>>,
+    },
+    Disconnect(String),
+    ReplaceConsumer(Consumer<MidiOutPacket>),
+    Shutdown,
+}
+
+/// Opens one output port on the worker thread; returns its slot index.
+fn connect_on_worker(
+    connections: &mut [Option<MidiOutputConnection>; MAX_MIDI_OUT_PORTS],
+    names: &mut [Option<String>; MAX_MIDI_OUT_PORTS],
+    port_name: &str,
+) -> Result<u8, MidiOutputError> {
+    if let Some(index) = names
+        .iter()
+        .position(|name| name.as_deref() == Some(port_name))
+    {
+        return Ok(u8::try_from(index).unwrap_or(0));
+    }
+    let slot = connections
+        .iter()
+        .position(Option::is_none)
+        .ok_or_else(|| MidiOutputError::Connect("all output slots are in use".to_owned()))?;
+    let output = MidiOutput::new(CLIENT_NAME)?;
+    let target = output
+        .ports()
+        .into_iter()
+        .find(|port| output.port_name(port).ok().as_deref() == Some(port_name));
+    let Some(port) = target else {
+        return Err(MidiOutputError::PortNotFound(port_name.to_owned()));
+    };
+    let connection = output
+        .connect(&port, CLIENT_NAME)
+        .map_err(|err| match err.kind() {
+            ConnectErrorKind::InvalidPort => {
+                MidiOutputError::Connect("invalid or disconnected port".to_owned())
+            }
+            ConnectErrorKind::Other(reason) => MidiOutputError::Connect(reason.to_owned()),
+        })?;
+    connections[slot] = Some(connection);
+    names[slot] = Some(port_name.to_owned());
+    Ok(u8::try_from(slot).unwrap_or(0))
+}
+
+/// Worker loop: owns the consumer and connections, drains packets at a
+/// sub-millisecond cadence independent of UI frame rate.
+fn run_worker(mut consumer: Consumer<MidiOutPacket>, cmd_rx: Receiver<MidiOutCmd>) {
+    let mut connections: [Option<MidiOutputConnection>; MAX_MIDI_OUT_PORTS] =
+        std::array::from_fn(|_| None);
+    let mut names: [Option<String>; MAX_MIDI_OUT_PORTS] = std::array::from_fn(|_| None);
+    loop {
+        // Handle every pending command before draining packets.
+        let mut shutdown = false;
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            match cmd {
+                MidiOutCmd::Connect { name, reply } => {
+                    let _ = reply.send(connect_on_worker(&mut connections, &mut names, &name));
+                }
+                MidiOutCmd::Disconnect(name) => {
+                    if let Some(index) = names
+                        .iter()
+                        .position(|n| n.as_deref() == Some(name.as_str()))
+                    {
+                        connections[index] = None;
+                        names[index] = None;
+                    }
+                }
+                MidiOutCmd::ReplaceConsumer(new_consumer) => {
+                    consumer = new_consumer;
+                }
+                MidiOutCmd::Shutdown => {
+                    shutdown = true;
+                    break;
+                }
+            }
+        }
+        if shutdown {
+            break;
+        }
+        let mut drained = false;
+        while let Ok(packet) = consumer.pop() {
+            drained = true;
+            let Some(connection) = connections
+                .get_mut(usize::from(packet.port_index))
+                .and_then(Option::as_mut)
+            else {
+                continue;
+            };
+            let len = usize::from(packet.len).min(packet.bytes.len());
+            let _ = connection.send(&packet.bytes[..len]);
+        }
+        if !drained {
+            std::thread::sleep(Duration::from_micros(500));
+        }
+    }
+}
+
+/// UI-thread handle for hardware MIDI output. A dedicated worker thread
+/// (spawned in [`Self::new`]) owns the consumer and connections; this
+/// handle only mirrors port names and forwards commands, joining the
+/// worker cleanly on drop.
 pub struct MidiOutputHost {
-    consumer: Consumer<MidiOutPacket>,
-    connections: [Option<MidiOutputConnection>; MAX_MIDI_OUT_PORTS],
+    cmd_tx: Option<Sender<MidiOutCmd>>,
+    worker: Option<JoinHandle<()>>,
     names: [Option<String>; MAX_MIDI_OUT_PORTS],
 }
 
 impl MidiOutputHost {
     #[must_use]
     pub fn new(consumer: Consumer<MidiOutPacket>) -> Self {
+        let (cmd_tx, cmd_rx) = channel();
+        let worker = std::thread::Builder::new()
+            .name("overdaw-midi-out".to_owned())
+            .spawn(move || run_worker(consumer, cmd_rx))
+            .ok();
         Self {
-            consumer,
-            connections: std::array::from_fn(|_| None),
+            cmd_tx: worker.as_ref().map(|_| cmd_tx),
+            worker,
             names: std::array::from_fn(|_| None),
+        }
+    }
+
+    /// Hands the worker a fresh engine consumer (after a device restart).
+    pub fn replace_consumer(&mut self, consumer: Consumer<MidiOutPacket>) {
+        if let Some(tx) = &self.cmd_tx {
+            let _ = tx.send(MidiOutCmd::ReplaceConsumer(consumer));
         }
     }
 
@@ -92,30 +214,22 @@ impl MidiOutputHost {
         {
             return Ok(index);
         }
-        let slot = self
-            .connections
-            .iter()
-            .position(Option::is_none)
-            .ok_or_else(|| MidiOutputError::Connect("all output slots are in use".to_owned()))?;
-        let output = MidiOutput::new(CLIENT_NAME)?;
-        let target = output
-            .ports()
-            .into_iter()
-            .find(|port| output.port_name(port).ok().as_deref() == Some(port_name));
-        let Some(port) = target else {
-            return Err(MidiOutputError::PortNotFound(port_name.to_owned()));
+        let Some(tx) = &self.cmd_tx else {
+            return Err(MidiOutputError::Connect(
+                "MIDI output thread is not running".to_owned(),
+            ));
         };
-        let connection = output
-            .connect(&port, CLIENT_NAME)
-            .map_err(|err| match err.kind() {
-                ConnectErrorKind::InvalidPort => {
-                    MidiOutputError::Connect("invalid or disconnected port".to_owned())
-                }
-                ConnectErrorKind::Other(reason) => MidiOutputError::Connect(reason.to_owned()),
-            })?;
-        self.connections[slot] = Some(connection);
-        self.names[slot] = Some(port_name.to_owned());
-        Ok(u8::try_from(slot).unwrap_or(0))
+        let (reply_tx, reply_rx) = channel();
+        tx.send(MidiOutCmd::Connect {
+            name: port_name.to_owned(),
+            reply: reply_tx,
+        })
+        .map_err(|_| MidiOutputError::Connect("MIDI output thread is not running".to_owned()))?;
+        let index = reply_rx
+            .recv()
+            .map_err(|_| MidiOutputError::Connect("MIDI output thread stopped".to_owned()))??;
+        self.names[usize::from(index)] = Some(port_name.to_owned());
+        Ok(index)
     }
 
     pub fn disconnect_port(&mut self, port_name: &str) {
@@ -124,23 +238,26 @@ impl MidiOutputHost {
             .iter()
             .position(|name| name.as_deref() == Some(port_name))
         {
-            self.connections[index] = None;
             self.names[index] = None;
+        }
+        if let Some(tx) = &self.cmd_tx {
+            let _ = tx.send(MidiOutCmd::Disconnect(port_name.to_owned()));
         }
     }
 
-    /// Sends every queued packet. Call once per UI frame.
-    pub fn poll(&mut self) {
-        while let Ok(packet) = self.consumer.pop() {
-            let Some(connection) = self
-                .connections
-                .get_mut(usize::from(packet.port_index))
-                .and_then(Option::as_mut)
-            else {
-                continue;
-            };
-            let len = usize::from(packet.len).min(packet.bytes.len());
-            let _ = connection.send(&packet.bytes[..len]);
+    /// Kept for call-site compatibility: the worker thread drains packets
+    /// continuously, so there is nothing to poll on the UI thread.
+    pub fn poll(&mut self) {}
+}
+
+impl Drop for MidiOutputHost {
+    fn drop(&mut self) {
+        if let Some(tx) = &self.cmd_tx {
+            let _ = tx.send(MidiOutCmd::Shutdown);
+        }
+        self.cmd_tx = None;
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
         }
     }
 }

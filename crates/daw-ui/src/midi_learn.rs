@@ -115,13 +115,6 @@ impl DawApp {
             }
             _ => return,
         };
-        let sources: Vec<MidiLearnSourceKind> = self
-            .project
-            .midi_mappings
-            .iter()
-            .map(|m| m.source.kind)
-            .collect();
-        let _ = sources;
         let mappings: Vec<MidiMapping> = self
             .project
             .midi_mappings

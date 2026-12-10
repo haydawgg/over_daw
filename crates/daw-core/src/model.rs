@@ -2351,63 +2351,6 @@ impl Project {
         for param in &mut self.master_param_automation {
             param.lane.sanitize(0.0..=1.0);
         }
-        for mapping in &mut self.midi_mappings {
-            mapping.source.channel = mapping.source.channel.min(15);
-            if !mapping.min.is_finite() {
-                mapping.min = 0.0;
-            }
-            if !mapping.max.is_finite() {
-                mapping.max = 1.0;
-            }
-            if mapping.max < mapping.min {
-                std::mem::swap(&mut mapping.min, &mut mapping.max);
-            }
-        }
-        let mut seen_sources = Vec::new();
-        self.midi_mappings.retain(|mapping| {
-            let keep = !seen_sources.contains(&mapping.source);
-            seen_sources.push(mapping.source);
-            keep
-        });
-        self.midi_mappings.truncate(MAX_MIDI_MAPPINGS);
-        let track_ids: Vec<u64> = self.tracks.iter().map(|track| track.id).collect();
-        let track_shapes: Vec<(u64, bool, usize, usize)> = self
-            .tracks
-            .iter()
-            .map(|track| {
-                (
-                    track.id,
-                    track.clap_instrument.is_some(),
-                    track.clap_effects.len(),
-                    track.modulators.len(),
-                )
-            })
-            .collect();
-        self.midi_mappings.retain(|mapping| {
-            let Some(track_id) = midi_target_track_id(&mapping.target) else {
-                return true;
-            };
-            let Some(&(_, has_instrument, effects, modulators)) =
-                track_shapes.iter().find(|(id, ..)| *id == track_id)
-            else {
-                return false;
-            };
-            match &mapping.target {
-                MidiLearnTarget::TrackSend { return_id, .. } => track_ids.contains(return_id),
-                MidiLearnTarget::TrackMacro { mod_index, .. } => {
-                    usize::from(*mod_index) < modulators
-                }
-                MidiLearnTarget::ClapParam { slot, .. } => {
-                    if *slot == 0 {
-                        has_instrument
-                    } else {
-                        usize::from(*slot) <= effects
-                    }
-                }
-                _ => true,
-            }
-        });
-
         let mut max_id = 0_u64;
         for track in &self.tracks {
             max_id = max_id.max(track.id);
@@ -2866,6 +2809,71 @@ impl Project {
             .filter(|t| t.is_return())
             .map(|t| t.id)
             .collect();
+        // MIDI Learn mappings are sanitized last, once track IDs, plug-ins,
+        // modulators, and returns are final: validating earlier would check
+        // shapes that later shrink (or IDs that later get reassigned).
+        for mapping in &mut self.midi_mappings {
+            mapping.source.channel = mapping.source.channel.min(15);
+            match &mut mapping.source.kind {
+                MidiLearnSourceKind::Cc(cc) | MidiLearnSourceKind::Note(cc) => {
+                    *cc = (*cc).min(127);
+                }
+            }
+            if !mapping.min.is_finite() {
+                mapping.min = 0.0;
+            }
+            if !mapping.max.is_finite() {
+                mapping.max = 1.0;
+            }
+            mapping.min = mapping.min.clamp(0.0, 1.0);
+            mapping.max = mapping.max.clamp(0.0, 1.0);
+            if mapping.max < mapping.min {
+                std::mem::swap(&mut mapping.min, &mut mapping.max);
+            }
+        }
+        let mut seen_sources = Vec::new();
+        self.midi_mappings.retain(|mapping| {
+            let keep = !seen_sources.contains(&mapping.source);
+            seen_sources.push(mapping.source);
+            keep
+        });
+        self.midi_mappings.truncate(MAX_MIDI_MAPPINGS);
+        let track_shapes: Vec<(u64, bool, usize, usize)> = self
+            .tracks
+            .iter()
+            .map(|track| {
+                (
+                    track.id,
+                    track.clap_instrument.is_some(),
+                    track.clap_effects.len(),
+                    track.modulators.len(),
+                )
+            })
+            .collect();
+        self.midi_mappings.retain(|mapping| {
+            let Some(track_id) = midi_target_track_id(&mapping.target) else {
+                return true;
+            };
+            let Some(&(_, has_instrument, effects, modulators)) =
+                track_shapes.iter().find(|(id, ..)| *id == track_id)
+            else {
+                return false;
+            };
+            match &mapping.target {
+                MidiLearnTarget::TrackSend { return_id, .. } => return_ids.contains(return_id),
+                MidiLearnTarget::TrackMacro { mod_index, .. } => {
+                    usize::from(*mod_index) < modulators
+                }
+                MidiLearnTarget::ClapParam { slot, .. } => {
+                    if *slot == 0 {
+                        has_instrument
+                    } else {
+                        usize::from(*slot) <= effects
+                    }
+                }
+                _ => true,
+            }
+        });
         for track in &mut self.tracks {
             let sends_before = track.sends.len();
             let mut seen = Vec::new();
@@ -3096,6 +3104,10 @@ impl Project {
             if let Some(frozen) = &mut track.frozen {
                 repaired += sanitize_audio_clip(frozen);
             }
+        }
+        for mapping in &mut self.midi_mappings {
+            repaired += finite32(&mut mapping.min, 0.0) as usize;
+            repaired += finite32(&mut mapping.max, 1.0) as usize;
         }
         repaired
     }
@@ -4053,6 +4065,47 @@ impl Project {
 
     /// Deletes `track_id`, refusing to delete the last non-return track (a
     /// project must keep at least one instrument track). Returns `true` if removed.
+    /// Remaps learned CLAP-param targets on `track_id` when insert slots
+    /// change: `map(old_slot)` gives the new slot, or `None` when that
+    /// plug-in was removed (the mapping is dropped).
+    pub fn remap_midi_param_slots(&mut self, track_id: u64, map: impl Fn(u8) -> Option<u8>) {
+        self.midi_mappings
+            .retain_mut(|mapping| match &mut mapping.target {
+                MidiLearnTarget::ClapParam {
+                    track_id: owner,
+                    slot,
+                    ..
+                } if *owner == track_id => match map(*slot) {
+                    Some(new_slot) => {
+                        *slot = new_slot;
+                        true
+                    }
+                    None => false,
+                },
+                _ => true,
+            });
+    }
+
+    /// Remaps learned macro targets on `track_id` when modulator order
+    /// changes: `map(old_index)` gives the new index, or `None` when that
+    /// modulator was removed (the mapping is dropped).
+    pub fn remap_midi_mod_indices(&mut self, track_id: u64, map: impl Fn(u8) -> Option<u8>) {
+        self.midi_mappings
+            .retain_mut(|mapping| match &mut mapping.target {
+                MidiLearnTarget::TrackMacro {
+                    track_id: owner,
+                    mod_index,
+                } if *owner == track_id => match map(*mod_index) {
+                    Some(new_index) => {
+                        *mod_index = new_index;
+                        true
+                    }
+                    None => false,
+                },
+                _ => true,
+            });
+    }
+
     pub fn delete_track(&mut self, track_id: u64) -> bool {
         let Some(pos) = self.tracks.iter().position(|t| t.id == track_id) else {
             return false;
@@ -4079,6 +4132,15 @@ impl Project {
             return false;
         }
         self.tracks.remove(pos);
+        // Drop learn mappings that target the deleted track, and send
+        // mappings that point at it as their return.
+        self.midi_mappings.retain(|mapping| {
+            midi_target_track_id(&mapping.target) != Some(track_id)
+                && !matches!(
+                    &mapping.target,
+                    MidiLearnTarget::TrackSend { return_id, .. } if *return_id == track_id
+                )
+        });
         for track in &mut self.tracks {
             if track.sends.iter().any(|send| send.return_id == track_id) {
                 track.sends.retain(|send| send.return_id != track_id);
@@ -4086,8 +4148,6 @@ impl Project {
             track
                 .send_automation
                 .retain(|lane| lane.return_id != track_id);
-            self.midi_mappings
-                .retain(|mapping| midi_target_track_id(&mapping.target) != Some(track_id));
             if track.output_bus == Some(track_id) {
                 track.output_bus = None;
             }
@@ -10037,6 +10097,177 @@ mod tests {
         assert_eq!(project.tracks[0].midi_input_channel, Some(15));
         assert_eq!(project.tracks[0].midi_output_channel, 15);
         assert_eq!(project.midi_mappings[0].source.channel, 15);
+    }
+
+    #[test]
+    fn midi_mapping_cc_and_range_clamped_on_load() {
+        let mut project = Project::demo_4bar();
+        let mapping = |channel, kind, min, max| MidiMapping {
+            source: MidiControlSource { channel, kind },
+            target: MidiLearnTarget::MasterVolume,
+            min,
+            max,
+            invert: false,
+        };
+        project.midi_mappings = vec![
+            mapping(0, MidiLearnSourceKind::Cc(200), f32::NAN, 2.0),
+            mapping(1, MidiLearnSourceKind::Note(255), -0.5, f32::INFINITY),
+            mapping(2, MidiLearnSourceKind::Cc(7), 0.8, 0.2),
+        ];
+        let (project, _) = project.sanitized_with_report();
+        assert_eq!(project.midi_mappings.len(), 3);
+        assert_eq!(
+            project.midi_mappings[0].source.kind,
+            MidiLearnSourceKind::Cc(127)
+        );
+        assert_eq!(project.midi_mappings[0].min, 0.0);
+        assert_eq!(project.midi_mappings[0].max, 1.0);
+        assert_eq!(
+            project.midi_mappings[1].source.kind,
+            MidiLearnSourceKind::Note(127)
+        );
+        assert_eq!(project.midi_mappings[1].min, 0.0);
+        assert_eq!(project.midi_mappings[1].max, 1.0);
+        // min > max swaps after clamping into 0..=1.
+        assert_eq!(project.midi_mappings[2].min, 0.2);
+        assert_eq!(project.midi_mappings[2].max, 0.8);
+    }
+
+    #[test]
+    fn delete_return_track_removes_tracksend_mappings() {
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let ret = project.add_return_track("Delay").unwrap();
+        project.midi_mappings.push(MidiMapping {
+            source: MidiControlSource {
+                channel: 0,
+                kind: MidiLearnSourceKind::Cc(74),
+            },
+            target: MidiLearnTarget::TrackSend {
+                track_id: track,
+                return_id: ret,
+            },
+            min: 0.0,
+            max: 1.0,
+            invert: false,
+        });
+        assert!(project.delete_track(ret));
+        assert!(
+            project.midi_mappings.is_empty(),
+            "send mapping to the deleted return must be dropped"
+        );
+    }
+
+    #[test]
+    fn orphan_clap_param_mapping_stripped_after_invalid_plugin_removed() {
+        let mut project = Project::demo_4bar();
+        let track_id = project.tracks[0].id;
+        let fx = |id: &str, bundle: &str| ClapPluginConfig {
+            bundle_path: bundle.to_owned(),
+            plugin_id: id.to_owned(),
+            ..Default::default()
+        };
+        project.tracks[0].clap_effects = vec![fx("bad", ""), fx("good", "builtin:overdaw")];
+        for (channel, slot) in [(0_u8, 1_u8), (1, 2)] {
+            project.midi_mappings.push(MidiMapping {
+                source: MidiControlSource {
+                    channel,
+                    kind: MidiLearnSourceKind::Cc(10),
+                },
+                target: MidiLearnTarget::ClapParam {
+                    track_id,
+                    slot,
+                    param_id: 3,
+                },
+                min: 0.0,
+                max: 1.0,
+                invert: false,
+            });
+        }
+        let (project, _) = project.sanitized_with_report();
+        assert_eq!(project.tracks[0].clap_effects.len(), 1);
+        let slots: Vec<u8> = project
+            .midi_mappings
+            .iter()
+            .filter_map(|mapping| match mapping.target {
+                MidiLearnTarget::ClapParam { slot, .. } => Some(slot),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(slots, vec![1], "slot-2 mapping orphaned by the strip");
+    }
+
+    #[test]
+    fn remap_midi_helpers_follow_slot_and_modulator_changes() {
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let other = project.add_track("Other").unwrap();
+        let push = |channel: u8, target: MidiLearnTarget| MidiMapping {
+            source: MidiControlSource {
+                channel,
+                kind: MidiLearnSourceKind::Cc(1),
+            },
+            target,
+            min: 0.0,
+            max: 1.0,
+            invert: false,
+        };
+        project.midi_mappings = vec![
+            push(
+                0,
+                MidiLearnTarget::ClapParam {
+                    track_id: track,
+                    slot: 1,
+                    param_id: 9,
+                },
+            ),
+            push(
+                1,
+                MidiLearnTarget::ClapParam {
+                    track_id: track,
+                    slot: 2,
+                    param_id: 9,
+                },
+            ),
+            push(
+                2,
+                MidiLearnTarget::TrackMacro {
+                    track_id: track,
+                    mod_index: 0,
+                },
+            ),
+            push(
+                3,
+                MidiLearnTarget::ClapParam {
+                    track_id: other,
+                    slot: 1,
+                    param_id: 9,
+                },
+            ),
+        ];
+        // Slot 1 removed: its mapping dies; slot 2 shifts down to 1.
+        project.remap_midi_param_slots(track, |slot| match slot.cmp(&1) {
+            std::cmp::Ordering::Less => Some(slot),
+            std::cmp::Ordering::Equal => None,
+            std::cmp::Ordering::Greater => Some(slot - 1),
+        });
+        let slots: Vec<(u64, u8)> = project
+            .midi_mappings
+            .iter()
+            .filter_map(|mapping| match mapping.target {
+                MidiLearnTarget::ClapParam { track_id, slot, .. } => Some((track_id, slot)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(slots, vec![(track, 1), (other, 1)]);
+        project.remap_midi_mod_indices(track, |_| None);
+        assert!(
+            project
+                .midi_mappings
+                .iter()
+                .all(|m| !matches!(m.target, MidiLearnTarget::TrackMacro { .. })),
+            "removed modulator's macro mapping must be dropped"
+        );
     }
 
     #[test]

@@ -35,6 +35,9 @@ pub struct TransportRecordUi<'a> {
     pub audio_channel_label: Option<String>,
     /// Retrospective buffer holds played notes waiting to be captured.
     pub capture_ready: bool,
+    /// MIDI Learn is on: Play/Stop/Record clicks arm a learn target
+    /// instead of performing their transport action.
+    pub midi_learn_mode: bool,
 }
 
 /// Master output shown at the right end of the transport row, visible in every view.
@@ -46,9 +49,19 @@ pub struct TransportMasterUi<'a> {
     pub clipped: &'a mut bool,
 }
 
+/// Transport button clicked while MIDI Learn is active.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum TransportLearnTarget {
+    #[default]
+    Play,
+    Stop,
+    Record,
+}
+
 /// Action and undo-tracking signals returned by [`TransportBar::ui`].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct TransportOutput {
+    pub learn_transport: Option<TransportLearnTarget>,
     pub gesture_active: bool,
     pub discrete_edited: bool,
     pub overview_tick: Option<u64>,
@@ -274,7 +287,10 @@ impl TransportBar {
                     "Play (Space)"
                 });
             if ui
-                .add_enabled(audio_ready && !recording, play)
+                .add_enabled(
+                    (audio_ready && !recording) || record.midi_learn_mode,
+                    play,
+                )
                 .on_disabled_hover_text(if audio_ready {
                     "Stop recording first"
                 } else {
@@ -282,7 +298,11 @@ impl TransportBar {
                 })
                 .clicked()
             {
-                self.toggle_play(transport, cmd_tx.as_deref_mut());
+                if record.midi_learn_mode {
+                    out.learn_transport = Some(TransportLearnTarget::Play);
+                } else {
+                    self.toggle_play(transport, cmd_tx.as_deref_mut());
+                }
             }
 
             if ui
@@ -294,7 +314,11 @@ impl TransportBar {
                 )
                 .clicked()
             {
-                out.stopped = true;
+                if record.midi_learn_mode {
+                    out.learn_transport = Some(TransportLearnTarget::Stop);
+                } else {
+                    out.stopped = true;
+                }
             }
 
             // Record: red when armed for capture, pulsing while recording, flashing on
@@ -335,10 +359,14 @@ impl TransportBar {
                     |ui| {
                         ui.spacing_mut().item_spacing.x = 0.0;
                         let rec_resp = ui
-                            .add_enabled(audio_ready, rec)
+                            .add_enabled(audio_ready || record.midi_learn_mode, rec)
                             .on_disabled_hover_text("Choose an audio output before recording");
                         if rec_resp.clicked() {
-                            out.record_toggled = true;
+                            if record.midi_learn_mode {
+                                out.learn_transport = Some(TransportLearnTarget::Record);
+                            } else {
+                                out.record_toggled = true;
+                            }
                         }
                         if !active && audio_ready {
                             // Idle record dot stays red so the button reads as "record".
@@ -1242,6 +1270,7 @@ mod tests {
                             audio_input_name: None,
                             audio_channel_label: None,
                             capture_ready: false,
+                            midi_learn_mode: false,
                         },
                         TransportMasterUi {
                             volume: &mut master_volume,

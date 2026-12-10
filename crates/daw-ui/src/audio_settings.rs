@@ -205,6 +205,9 @@ impl DawApp {
                             Ok(ports) => { self.midi.available_ports = ports; self.midi.error = None; }
                             Err(err) => self.midi.error = Some(err.to_string()),
                         }
+                        if let Ok(ports) = daw_engine::list_midi_output_ports() {
+                            self.available_midi_output_ports = ports;
+                        }
                     }
                     if ui.add(crate::theme::Button::new("Reconnect").small().tooltip("Restart the audio output")).clicked() {
                         let device = self.selected_device.clone();
@@ -445,7 +448,12 @@ impl DawApp {
                             ui.weak("Pick a target below, then move a hardware knob or play a note.");
                         }
                     }
-                    let mut targets = vec![daw_core::MidiLearnTarget::MasterVolume];
+                    let mut targets = vec![
+                        daw_core::MidiLearnTarget::MasterVolume,
+                        daw_core::MidiLearnTarget::TransportPlay,
+                        daw_core::MidiLearnTarget::TransportStop,
+                        daw_core::MidiLearnTarget::TransportRecord,
+                    ];
                     if let Some(track_id) = self.selected_track_id {
                         targets.extend([
                             daw_core::MidiLearnTarget::TrackVolume { track_id },
@@ -509,6 +517,35 @@ impl DawApp {
                                     ui.label(crate::midi_learn::midi_target_label(
                                         &mapping.target,
                                     ));
+                                    let mut min = mapping.min;
+                                    let mut max = mapping.max;
+                                    let range_changed = ui
+                                        .add(
+                                            egui::DragValue::new(&mut min)
+                                                .range(0.0..=1.0)
+                                                .speed(0.01)
+                                                .prefix("Min "),
+                                        )
+                                        .changed()
+                                        || ui
+                                            .add(
+                                                egui::DragValue::new(&mut max)
+                                                    .range(0.0..=1.0)
+                                                    .speed(0.01)
+                                                    .prefix("Max "),
+                                            )
+                                            .changed();
+                                    if range_changed {
+                                        let before = self.project.clone();
+                                        if let Some(stored) =
+                                            self.project.midi_mappings.get_mut(index)
+                                        {
+                                            stored.min = min.min(max);
+                                            stored.max = max.max(min);
+                                        }
+                                        self.history.record_snapshot(&before);
+                                        self.update_dirty_state();
+                                    }
                                     let mut invert = mapping.invert;
                                     if ui.checkbox(&mut invert, "Invert").changed() {
                                         let before = self.project.clone();
