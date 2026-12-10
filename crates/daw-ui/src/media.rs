@@ -401,21 +401,25 @@ impl DawApp {
                         // missing file: relink them too. Drum pads store the
                         // file length, so refresh their frame window to the
                         // replacement's actual length.
+                        // Clamp to the pad limit: expansion truncates PCM to
+                        // MAX_PAD_FRAMES, so storing more would over-count
+                        // the rack's total-frame cap in `pad_sample_frames`.
+                        let pad_frames =
+                            u32::try_from(buffer.frame_count().min(daw_plugins::MAX_PAD_FRAMES))
+                                .unwrap_or(u32::MAX);
                         let relinked_samples =
                             daw_engine::sample_refs::remap_project_sample_paths_with_frames(
                                 &mut self.project,
                                 |reference| {
-                                    (Path::new(reference) == previous).then(|| {
-                                        (
-                                            new_path.clone(),
-                                            Some(
-                                                u32::try_from(buffer.frame_count())
-                                                    .unwrap_or(u32::MAX),
-                                            ),
-                                        )
-                                    })
+                                    (Path::new(reference) == previous)
+                                        .then(|| (new_path.clone(), Some(pad_frames)))
                                 },
                             );
+                        // Cache the replacement before the CLAP resync so
+                        // expansion reuses this decode instead of
+                        // synchronously re-decoding the file on the UI
+                        // thread (matching SamplerSample / DrumPadSample).
+                        self.audio_cache.insert(path.clone(), Arc::clone(&buffer));
                         self.commit_edit(
                             &before,
                             if relinked_samples > 0 {
@@ -586,5 +590,77 @@ mod tests {
             "relink must refresh the drum pad's stored frame length"
         );
         assert!(!references(&app.project, &missing));
+    }
+
+    #[test]
+    fn relink_clamps_drum_pad_frames_to_pad_limit() {
+        // Expansion truncates pad PCM to MAX_PAD_FRAMES, so the stored
+        // frame count from a relink must be clamped too — otherwise
+        // `pad_sample_frames` over-counts the rack's total-frame cap and
+        // falsely blocks loading other pads.
+        let dir = tempfile::tempdir().unwrap();
+        let replacement = dir.path().join("long-replacement.wav");
+        let missing = dir.path().join("missing.wav");
+        // Twice the pad limit plus slack (the stereo writer halves the
+        // slice into frames), so the decoded buffer exceeds MAX_PAD_FRAMES.
+        let samples = vec![0.1_f32; daw_plugins::MAX_PAD_FRAMES * 2 + 2_000];
+        daw_engine::write_recording_wav(&replacement, 8_000, &samples).unwrap();
+
+        let mut app = crate::DawApp::new();
+        let rack_track = app.project.add_track("Rack").unwrap();
+        app.project.track_mut(rack_track).unwrap().clap_instrument =
+            Some(daw_core::ClapPluginConfig {
+                plugin_id: daw_plugins::DRUM_RACK_ID.to_owned(),
+                state_blob: daw_engine::sample_refs::set_pad_sample_ref(
+                    &[],
+                    0,
+                    &daw_plugins::DrumPadMeta::default(),
+                    daw_engine::sample_refs::SampleRef {
+                        path: missing.to_string_lossy().into_owned(),
+                        start_frame: 0,
+                        frames: 1_600,
+                    },
+                )
+                .into(),
+                ..Default::default()
+            });
+
+        app.relink_audio(missing.clone(), replacement.clone());
+        for _ in 0..300 {
+            app.poll_media(0.0);
+            let done = app
+                .project
+                .track(rack_track)
+                .and_then(|track| track.clap_instrument.as_ref())
+                .and_then(|cfg| daw_engine::sample_refs::pad_sample_ref(&cfg.state_blob, 0))
+                .is_some_and(|pad| Path::new(&pad.path) == replacement);
+            if done {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let pad = app
+            .project
+            .track(rack_track)
+            .and_then(|track| track.clap_instrument.as_ref())
+            .and_then(|cfg| daw_engine::sample_refs::pad_sample_ref(&cfg.state_blob, 0))
+            .unwrap();
+        assert_eq!(Path::new(&pad.path), replacement);
+        assert_eq!(
+            pad.frames as usize,
+            daw_plugins::MAX_PAD_FRAMES,
+            "relink must clamp the pad frame count to MAX_PAD_FRAMES"
+        );
+        assert!(
+            daw_engine::sample_refs::pad_sample_frames(
+                &app.project
+                    .track(rack_track)
+                    .unwrap()
+                    .clap_instrument
+                    .as_ref()
+                    .unwrap()
+                    .state_blob
+            )[0] <= daw_plugins::MAX_PAD_FRAMES
+        );
     }
 }

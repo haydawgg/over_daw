@@ -1810,8 +1810,10 @@ impl ClapAudioNode {
     }
 
     /// Pushes a note-off in the plug-in's dialect. `clap_id` is the CLAP
-    /// note ID to stop (`None` skips the CLAP-dialect event); `channel` is
-    /// the channel the matching note-on used.
+    /// note ID to stop; `None` means the sequenced note-on was refused
+    /// (held-note table full) and never started, so nothing is pushed in
+    /// either dialect — a MIDI note-off would cut an earlier held voice on
+    /// the same pitch. `channel` is the channel the matching note-on used.
     fn push_note_off(&mut self, sample_offset: u32, pitch: u8, clap_id: Option<u32>, channel: u8) {
         if !self.has_release_room() {
             self.queue_all_notes_off();
@@ -1831,7 +1833,7 @@ impl ClapAudioNode {
                 );
                 self.input_events.push(&ev);
             }
-        } else if self.supports_midi_notes {
+        } else if self.supports_midi_notes && clap_id.is_some() {
             let ev = MidiEvent::new(sample_offset, 0, [0x80 | channel, pitch, 0]);
             self.input_events.push(&ev);
         }
@@ -2902,11 +2904,19 @@ impl ClapPluginRack {
     #[must_use]
     pub fn is_sidechain_source(&self, track_id: u64) -> bool {
         track_id != 0
-            && (self.master_slot.sidechain_sources.contains(&track_id)
+            && (self.is_master_sidechain_source(track_id)
                 || self
                     .slots
                     .iter()
                     .any(|slot| slot.track_id != 0 && slot.sidechain_sources.contains(&track_id)))
+    }
+
+    /// Whether a master-bus effect uses `track_id` as its sidechain source.
+    /// Master inserts run after the whole chunk, so their taps accumulate
+    /// across the chunk's sub-slices (see `TrackMixer::render_chunk`).
+    #[must_use]
+    pub fn is_master_sidechain_source(&self, track_id: u64) -> bool {
+        track_id != 0 && self.master_slot.sidechain_sources.contains(&track_id)
     }
 
     /// Sidechain source track configured for one effect slot (0 = none).
@@ -4232,6 +4242,49 @@ pub(crate) mod tests {
             "the dedicated master slot must participate in sidechain source detection"
         );
         assert!(!rack.is_sidechain_source(41));
+        assert!(rack.is_master_sidechain_source(42));
+        assert!(!rack.is_master_sidechain_source(41));
+    }
+
+    #[test]
+    fn refused_note_off_is_not_emitted_on_midi_dialect_plugins() {
+        // Regression test: when the 129th sequenced note-on is refused
+        // (held-note table full), its note-off must not emit a MIDI
+        // note-off either — that would cut an earlier held voice on the
+        // same pitch. The CLAP branch already skipped it via `clap_id`.
+        let (synth_entry, _) = load_test_entries();
+        let (_loaded, mut node) = LoadedClapPlugin::load_from_entry(
+            &synth_entry,
+            "/virtual/synth.clap",
+            "org.overdaw.test.synth",
+            "Synth",
+            ClapPluginRole::Instrument,
+            48_000,
+            256,
+            None,
+        )
+        .unwrap();
+        node.supports_clap_notes = false;
+        node.supports_midi_notes = true;
+        for id in 0..MAX_HELD_SEQ_NOTES as u64 {
+            node.queue_note_on(0, 60, 100, Some(id));
+        }
+        assert!(node.held_seq_notes.iter().all(Option::is_some));
+        node.input_events.clear();
+        let refused = MAX_HELD_SEQ_NOTES as u64;
+        node.queue_note_on(0, 60, 100, Some(refused));
+        assert!(
+            node.input_events.is_empty(),
+            "refused note-on emits nothing"
+        );
+        node.queue_note_off(0, 60, Some(refused));
+        assert!(
+            node.input_events.is_empty(),
+            "refused note-off must not cut a held voice on a MIDI-dialect plug-in"
+        );
+        // A matched note-off still emits its MIDI note-off.
+        node.queue_note_off(0, 60, Some(0));
+        assert_eq!(node.input_events.len(), 1, "matched note-off is emitted");
     }
 
     #[test]

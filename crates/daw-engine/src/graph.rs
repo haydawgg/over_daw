@@ -220,6 +220,14 @@ struct TrackChannel {
     /// relative to a zero-latency consumer's inserts.
     sc_tap_l: Vec<f32>,
     sc_tap_r: Vec<f32>,
+    /// Master-bus sidechain tap accumulated across the sub-slices of one
+    /// outer chunk. `sc_tap_*` holds only the latest sub-slice (the
+    /// sequencer splits chunks at note/control/loop events and later
+    /// sub-slices overwrite earlier ones at index 0), but master inserts
+    /// run after the whole chunk, so they read this accumulation instead.
+    /// Zeroed at each chunk start (`TrackMixer::begin_master_sidechain_chunk`).
+    master_sc_l: Vec<f32>,
+    master_sc_r: Vec<f32>,
 }
 
 /// Summed send input for one return bus during a block.
@@ -336,6 +344,8 @@ impl TrackChannel {
             out_r: vec![0.0; MAX_BLOCK_FRAMES],
             sc_tap_l: vec![0.0; MAX_BLOCK_FRAMES],
             sc_tap_r: vec![0.0; MAX_BLOCK_FRAMES],
+            master_sc_l: vec![0.0; MAX_BLOCK_FRAMES],
+            master_sc_r: vec![0.0; MAX_BLOCK_FRAMES],
         }
     }
 
@@ -398,6 +408,8 @@ impl TrackChannel {
         self.out_r.fill(0.0);
         self.sc_tap_l.fill(0.0);
         self.sc_tap_r.fill(0.0);
+        self.master_sc_l.fill(0.0);
+        self.master_sc_r.fill(0.0);
     }
 
     fn target_gains(&self, any_solo: bool, solo_audible: bool) -> (f32, f32) {
@@ -436,6 +448,9 @@ struct TrackMixer {
     /// Sidechain scratch (source channel's rendered output, copied per effect).
     sc_scratch_l: Vec<f32>,
     sc_scratch_r: Vec<f32>,
+    /// Frames accumulated into the channels' `master_sc_*` buffers for the
+    /// current outer chunk (see `begin_master_sidechain_chunk`).
+    master_sc_frames: usize,
     clap_rack: ClapPluginRack,
     audio_clips: AudioClips,
     scratch_l: Vec<f32>,
@@ -507,6 +522,7 @@ impl TrackMixer {
                 .collect(),
             sc_scratch_l: vec![0.0; MAX_BLOCK_FRAMES],
             sc_scratch_r: vec![0.0; MAX_BLOCK_FRAMES],
+            master_sc_frames: 0,
             clap_rack: ClapPluginRack::new(MAX_BLOCK_FRAMES),
             audio_clips: AudioClips::Prepared(Box::default()),
             scratch_l: vec![0.0; MAX_BLOCK_FRAMES],
@@ -543,6 +559,20 @@ impl TrackMixer {
             midi_out_tx,
             control_frames_left: 0,
         }
+    }
+
+    /// Starts a new outer chunk's master-sidechain accumulation: zeroes the
+    /// per-channel `master_sc_*` buffers for this chunk's span and resets
+    /// the sub-slice offset. `render_chunk` appends each sub-slice's
+    /// `sc_tap_*` at the running offset; the master effect loop reads the
+    /// accumulated buffers once the whole chunk has rendered.
+    fn begin_master_sidechain_chunk(&mut self, frames: usize) {
+        let frames = frames.min(MAX_BLOCK_FRAMES);
+        for slot in &mut self.channels {
+            slot.master_sc_l[..frames].fill(0.0);
+            slot.master_sc_r[..frames].fill(0.0);
+        }
+        self.master_sc_frames = 0;
     }
 
     /// `(longest instrument chain, longest group chain, longest return chain)`
@@ -2272,6 +2302,32 @@ impl NoteSink for TrackMixer {
         if self.stem_taps_active() {
             self.write_stem_taps(left, right, frames);
         }
+        // Append this sub-slice to the master-bus sidechain taps. Track
+        // inserts consume `sc_tap_*` inside this same sub-slice, but the
+        // master inserts run after the whole outer chunk: reading
+        // `sc_tap_*` there would see only the last sub-slice (scrambled to
+        // index 0, with stale samples beyond it). Skipped/silent slots
+        // contribute silence because their `sc_tap_*` was zeroed at pass
+        // start and never rewritten.
+        let offset = self.master_sc_frames;
+        let copy_frames = frames.min(MAX_BLOCK_FRAMES.saturating_sub(offset));
+        if copy_frames > 0 {
+            for slot_index in 0..self.channels.len() {
+                if !self.channels[slot_index].in_use
+                    || !self
+                        .clap_rack
+                        .is_master_sidechain_source(self.channels[slot_index].track_id)
+                {
+                    continue;
+                }
+                let slot = &mut self.channels[slot_index];
+                slot.master_sc_l[offset..offset + copy_frames]
+                    .copy_from_slice(&slot.sc_tap_l[..copy_frames]);
+                slot.master_sc_r[offset..offset + copy_frames]
+                    .copy_from_slice(&slot.sc_tap_r[..copy_frames]);
+            }
+            self.master_sc_frames = offset + copy_frames;
+        }
         // Latch this chunk's peaks for next chunk's modulation (env
         // followers read them at chunk start, after the block reset).
         for slot in &mut self.channels {
@@ -2725,6 +2781,9 @@ impl AudioEngine {
             let master_transport =
                 transport_event(self.sequencer.render_context(), self.mixer.signature);
 
+            // Master sidechain taps accumulate across this chunk's
+            // sub-slices (note/control/loop splits and count-in splits).
+            self.mixer.begin_master_sidechain_chunk(chunk_frames);
             // A count-in ends on an exact frame: split the chunk there and start playback.
             let mut rendered = 0_usize;
             while rendered < chunk_frames {
@@ -2762,7 +2821,13 @@ impl AudioEngine {
                 // by the full output latency) is never colored by them.
                 // Master inserts get the same sidechain tap treatment as
                 // track inserts: their source track's pre-compensation tap is
-                // copied before the effect consumes it.
+                // copied before the effect consumes it. The tap is the
+                // per-channel accumulation across this chunk's sub-slices
+                // (`master_sc_*`), not `sc_tap_*`, which holds only the last
+                // sub-slice. (The tap is pre-compensation like every track
+                // tap, so with latent stages it triggers ahead of the
+                // compensated master sum by the source's alignment; making
+                // it post-alignment is part of the RoutingPlan work.)
                 for fx_index in 0..daw_core::MAX_TRACK_EFFECTS {
                     let source_id = self
                         .mixer
@@ -2777,10 +2842,10 @@ impl AudioEngine {
                     match src_index.flatten() {
                         Some(src_index) => {
                             self.mixer.sc_scratch_l[..chunk_frames].copy_from_slice(
-                                &self.mixer.channels[src_index].sc_tap_l[..chunk_frames],
+                                &self.mixer.channels[src_index].master_sc_l[..chunk_frames],
                             );
                             self.mixer.sc_scratch_r[..chunk_frames].copy_from_slice(
-                                &self.mixer.channels[src_index].sc_tap_r[..chunk_frames],
+                                &self.mixer.channels[src_index].master_sc_r[..chunk_frames],
                             );
                             self.mixer.clap_rack.process_effect_at(
                                 daw_core::MASTER_BUS_ID,
@@ -6957,6 +7022,207 @@ mod tests {
         assert!(
             peak_range(&leaked, 0, 48_000) < 0.01,
             "sidechain signal leaked into the pad output"
+        );
+    }
+
+    #[test]
+    fn master_sidechain_tap_accumulates_across_chunk_sub_slices() {
+        // Regression test: the master effect loop runs after the whole
+        // 128-frame chunk, but the sequencer splits the chunk at every
+        // note/control event and each sub-slice rewrites `sc_tap_*` from
+        // index 0. Reading `sc_tap_*` for the master sidechain therefore
+        // scrambled the trigger (last sub-slice at index 0, stale samples
+        // after it). The master tap must accumulate sub-slices at their
+        // sample-accurate offsets.
+        use crate::clap_host::LoadedClapPlugin;
+        use daw_core::{DecodedAudio, ScheduledAudioClip};
+
+        let mut project = Project::demo_4bar();
+        project.transport.loop_region.enabled = false;
+        project.master_volume = 1.0;
+        project.tracks[0].clips.clear();
+        project.tracks[0].volume = 1.0;
+        let source = project.tracks[0].id;
+        // A note-on at tick 14 lands at sample 350 (120 BPM at 48 kHz is
+        // exactly 25 samples per tick): inside the 256..384 chunk at
+        // relative frame 94, splitting it into 94 + 34 frame sub-slices.
+        let trigger = project.add_track("Trigger").unwrap();
+        let tclip = project.add_clip(trigger, "T", 0, 960).unwrap();
+        project.add_note(trigger, tclip, 60, 100, 14, 480).unwrap();
+        project.track_mut(trigger).unwrap().muted = true;
+
+        let mut samples = vec![0.0; 512];
+        samples[350] = 0.9;
+        let buffer = Arc::new(DecodedAudio {
+            sample_rate: 48_000,
+            left: samples.clone(),
+            right: samples,
+            peaks: Vec::new(),
+        });
+        let schedule = AudioClipSchedule {
+            clips: vec![ScheduledAudioClip {
+                track_id: source,
+                clip_id: 1,
+                start_tick: 0,
+                end_tick: 960,
+                offset_secs: 0.0,
+                gain: 1.0,
+                fade_in_ticks: 0,
+                fade_out_ticks: 0,
+                fade_in_curve: daw_core::FadeCurve::EqualPower,
+                fade_out_curve: daw_core::FadeCurve::EqualPower,
+                playback_rate: 1.0,
+                buffer,
+            }],
+        };
+        let (loaded, node) = LoadedClapPlugin::load_from_path(
+            std::path::Path::new(crate::clap_host::BUILTIN_BUNDLE_PATH),
+            "org.overdaw.compressor",
+            "",
+            ClapPluginRole::Effect(0),
+            48_000,
+            MAX_BLOCK_FRAMES,
+            None,
+        )
+        .unwrap();
+        let (mut engine, mut channels) =
+            AudioEngine::from_project_with_audio(48_000, &project, schedule);
+        channels
+            .clap_cmd_tx
+            .push(ClapTrackCommand::SetNode {
+                track_id: daw_core::MASTER_BUS_ID,
+                role: ClapPluginRole::Effect(0),
+                node: Some(node),
+            })
+            .unwrap();
+        channels
+            .clap_cmd_tx
+            .push(ClapTrackCommand::SetSidechain {
+                track_id: daw_core::MASTER_BUS_ID,
+                role: ClapPluginRole::Effect(0),
+                source_track_id: Some(source),
+            })
+            .unwrap();
+        channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+        // Render through the end of the chunk containing the impulse.
+        let mut output = vec![0.0_f32; 384 * 2];
+        engine.render_interleaved_f32(&mut output, 2);
+        assert!(
+            engine.mixer.clap_rack.is_master_sidechain_source(source),
+            "master sidechain routing missing"
+        );
+        let slot = engine
+            .mixer
+            .channels
+            .iter()
+            .find(|channel| channel.in_use && channel.track_id == source)
+            .unwrap();
+        // The split really happened: the last sub-slice (34 frames starting
+        // at the impulse) overwrote `sc_tap_*` from index 0.
+        assert!(
+            slot.sc_tap_l[0].abs() > 0.4,
+            "expected the final sub-slice to scramble sc_tap[0], got {}",
+            slot.sc_tap_l[0]
+        );
+        // The accumulated master tap keeps the impulse at its true
+        // position (relative frame 94) and silence before it.
+        assert!(
+            slot.master_sc_l[94].abs() > 0.4,
+            "master tap lost the impulse at rel 94: {}",
+            slot.master_sc_l[94]
+        );
+        assert!(
+            slot.master_sc_l[0].abs() < 0.05 && slot.master_sc_l[93].abs() < 0.05,
+            "master tap scrambled/stale at chunk start: {} / {}",
+            slot.master_sc_l[0],
+            slot.master_sc_l[93]
+        );
+        drop(engine);
+        drop(loaded);
+    }
+
+    #[test]
+    fn master_sidechain_compressor_ducks_pad_from_kick() {
+        // End-to-end: a compressor on the master bus sidechained from a
+        // kick track (routed into a muted group so only its tap is heard)
+        // ducks the sustained pad in the master mix; with no pad note the
+        // kick itself must not leak into the output.
+        use crate::clap_host::LoadedClapPlugin;
+
+        let build = |with_sidechain: bool, pad_notes: bool| {
+            let mut project = Project::demo_4bar();
+            let pad = project.tracks[0].id;
+            project.tracks[0].clips[0].notes.clear();
+            if pad_notes {
+                project
+                    .add_note(pad, project.tracks[0].clips[0].id, 60, 127, 0, 15_360)
+                    .unwrap();
+            }
+            project.track_mut(pad).unwrap().volume = 0.25;
+            let kick = project.add_track("Kick").unwrap();
+            let kclip = project.add_clip(kick, "K", 0, 15_360).unwrap();
+            for tick in (0..15_360).step_by(960) {
+                project.add_note(kick, kclip, 36, 127, tick, 480).unwrap();
+            }
+            project.track_mut(kick).unwrap().volume = 1.5;
+            project.track_mut(kick).unwrap().patch.gain = 1.0;
+            let group = project.add_group_track("Muted Bus").unwrap();
+            assert!(project.set_output_bus(kick, Some(group)));
+            project.track_mut(group).unwrap().volume = 0.0;
+
+            let (loaded, node) = LoadedClapPlugin::load_from_path(
+                std::path::Path::new(crate::clap_host::BUILTIN_BUNDLE_PATH),
+                "org.overdaw.compressor",
+                "",
+                ClapPluginRole::Effect(0),
+                48_000,
+                MAX_BLOCK_FRAMES,
+                None,
+            )
+            .unwrap();
+            let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+            channels
+                .clap_cmd_tx
+                .push(ClapTrackCommand::SetNode {
+                    track_id: daw_core::MASTER_BUS_ID,
+                    role: ClapPluginRole::Effect(0),
+                    node: Some(node),
+                })
+                .unwrap();
+            if with_sidechain {
+                channels
+                    .clap_cmd_tx
+                    .push(ClapTrackCommand::SetSidechain {
+                        track_id: daw_core::MASTER_BUS_ID,
+                        role: ClapPluginRole::Effect(0),
+                        source_track_id: Some(kick),
+                    })
+                    .unwrap();
+            }
+            channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+            let mut output = vec![0.0_f32; 48_000 * 2];
+            assert_no_alloc(|| {
+                for block in output.chunks_mut(512) {
+                    engine.render_interleaved_f32(block, 2);
+                }
+            });
+            drop(engine);
+            drop(loaded);
+            output
+        };
+
+        let ducked = build(true, true);
+        let plain = build(false, true);
+        let ducked_rms = rms_range(&ducked, 6_000, 18_000);
+        let plain_rms = rms_range(&plain, 6_000, 18_000);
+        assert!(
+            ducked_rms < plain_rms * 0.8,
+            "master sidechain did not duck the pad: {ducked_rms} vs {plain_rms}"
+        );
+        let leaked = build(true, false);
+        assert!(
+            peak_range(&leaked, 0, 48_000) < 0.01,
+            "sidechain signal leaked into the master output"
         );
     }
 

@@ -1415,12 +1415,12 @@ impl DawApp {
                     (key(egui::Key::S), "Save"),
                     ("Esc".into(), "Release all notes"),
                     (
-                        format!(
-                            "{} / {}",
-                            ctx.format_shortcut(&egui::gui_zoom::kb_shortcuts::ZOOM_IN_SECONDARY),
-                            ctx.format_shortcut(&egui::gui_zoom::kb_shortcuts::ZOOM_OUT)
-                        ),
-                        "Interface bigger / smaller",
+                        ctx.format_shortcut(&egui::gui_zoom::kb_shortcuts::ZOOM_IN_SECONDARY),
+                        "Interface bigger",
+                    ),
+                    (
+                        ctx.format_shortcut(&egui::gui_zoom::kb_shortcuts::ZOOM_OUT),
+                        "Interface smaller",
                     ),
                     ("F1".into(), "This list"),
                 ],
@@ -1486,15 +1486,23 @@ impl DawApp {
             ),
         ];
         let mut open = true;
+        // Fixed-width window (clamped to the screen) with capped grid columns
+        // and wrapping labels: the long zoom shortcut used to overflow the
+        // 1/3-width General column and collide with the Arrangement column,
+        // and the Computer-keyboard group could clip off the bottom.
+        let window_width = (ctx.content_rect().width() - 48.0).clamp(360.0, 920.0);
+        let window_height = (ctx.content_rect().height() - 80.0).max(300.0);
         egui::Window::new("Keyboard Shortcuts")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
+            .default_width(window_width)
+            .max_width(window_width)
+            .max_height(window_height)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .max_height((ctx.content_rect().height() - 80.0).max(300.0))
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()
-                    .max_height((ui.ctx().content_rect().height() - 140.0).max(180.0))
+                    .max_height((window_height - 60.0).max(180.0))
                     .show(ui, |ui| {
                         ui.columns(3, |cols| {
                             for (index, (title, rows)) in groups.iter().enumerate() {
@@ -1503,18 +1511,26 @@ impl DawApp {
                                 egui::Grid::new(("shortcuts", index))
                                     .num_columns(2)
                                     .spacing(egui::vec2(12.0, 5.0))
+                                    .min_col_width(60.0)
+                                    .max_col_width(135.0)
                                     .show(ui, |ui| {
                                         for (keys, action) in rows {
-                                            ui.label(
-                                                egui::RichText::new(keys)
-                                                    .monospace()
-                                                    .size(12.0)
-                                                    .color(theme::palette::TEXT),
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(keys)
+                                                        .monospace()
+                                                        .size(12.0)
+                                                        .color(theme::palette::TEXT),
+                                                )
+                                                .wrap(),
                                             );
-                                            ui.label(
-                                                egui::RichText::new(*action)
-                                                    .size(12.0)
-                                                    .color(theme::palette::TEXT_MUTED),
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(*action)
+                                                        .size(12.0)
+                                                        .color(theme::palette::TEXT_MUTED),
+                                                )
+                                                .wrap(),
                                             );
                                             ui.end_row();
                                         }
