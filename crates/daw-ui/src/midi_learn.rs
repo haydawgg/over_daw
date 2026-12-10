@@ -95,8 +95,7 @@ impl DawApp {
             invert: false,
         });
         self.project.midi_mappings.truncate(MAX_MIDI_MAPPINGS);
-        self.history.record_snapshot(&before);
-        self.update_dirty_state();
+        self.commit_edit(&before, crate::edit::Sync::NONE);
         self.sync_consumed_midi_ccs();
         self.midi_learn_target = None;
         self.set_status("MIDI mapping learned", false, ui_time);
@@ -150,8 +149,7 @@ impl DawApp {
             changed |= self.apply_midi_target(&mapping.target, norm, rising, ui_time);
         }
         if changed {
-            self.history.record_snapshot(&before);
-            self.update_dirty_state();
+            self.commit_edit(&before, crate::edit::Sync::NONE);
         }
     }
 

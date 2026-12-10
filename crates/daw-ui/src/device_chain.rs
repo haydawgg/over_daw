@@ -36,9 +36,6 @@ pub(crate) struct DeviceChainState {
     /// locked at grab time so the band cannot switch mid-drag and two EQs
     /// on one track cannot cross-drag.
     eq_drag: Option<(u64, ClapPluginRole, usize)>,
-    /// A Device Chain parameter slider is held. Separate from the floating
-    /// editor's flag so the two surfaces never clobber each other.
-    pub(crate) chain_param_gesture: bool,
 }
 
 /// `(blob identity, blob_len, peaks)`. Identity is the `Arc` allocation
@@ -73,7 +70,7 @@ impl DawApp {
     fn chain_params(&mut self, instance_id: u64, ui_time: f64) -> Vec<ClapParamInfo> {
         // Pause refresh mid-drag: a stale engine listing would snap the
         // dragged slider back to its pre-drag value.
-        let stale = !self.device_chain.chain_param_gesture
+        let stale = !self.param_gesture_active(crate::edit::ParamGestureKey::DeviceChain)
             && self
                 .device_chain
                 .param_cache
@@ -158,9 +155,9 @@ impl DawApp {
         // exists, or the lane is switched Off under the first drag.
         let writing = self.project.transport.playing
             && self.timeline.auto_write_mode != crate::timeline::AutoWriteMode::Read;
-        if (param_held || !edited_params.is_empty()) && !self.device_chain.chain_param_gesture {
-            self.snapshot_clap_states_into_project();
-            self.history.record_snapshot(&self.project);
+        if (param_held || !edited_params.is_empty())
+            && self.begin_param_gesture(crate::edit::ParamGestureKey::DeviceChain)
+        {
             let mut switched_off = false;
             if !writing {
                 for (role_slot, param_id, _) in edited_params {
@@ -381,11 +378,9 @@ impl DawApp {
         // Gesture finished: fold the final plug-in state into the project
         // WITHOUT a second undo step, so a later unrelated Undo cannot
         // revert this parameter edit.
-        if self.device_chain.chain_param_gesture && !param_held {
-            self.snapshot_clap_states_into_project();
-            self.update_dirty_state();
+        if !param_held {
+            self.end_param_gesture(crate::edit::ParamGestureKey::DeviceChain);
         }
-        self.device_chain.chain_param_gesture = param_held;
         // Reflect edits in the cached listings immediately so the next
         // frame's sliders show the dragged value, not the engine's stale one.
         for (role_slot, param_id, value) in &edited_params {
@@ -1642,7 +1637,7 @@ impl DawApp {
         self.device_chain.selected_drum_pad = selected_now;
     }
 
-    fn commit_drum_pad_meta(&mut self, track_id: u64, pad: usize, meta: DrumPadMeta, ui_time: f64) {
+    fn commit_drum_pad_meta(&mut self, track_id: u64, pad: usize, meta: DrumPadMeta) {
         self.snapshot_clap_states_into_project();
         let before = self.project.clone();
         let Some(cfg) = self
@@ -1654,13 +1649,13 @@ impl DawApp {
         };
         cfg.state_blob =
             daw_engine::clap_host::update_pad_in_state(&cfg.state_blob, pad, &meta, None).into();
-        self.history.record_snapshot(&before);
-        self.sync_clap_plugins_to_engine(Some(ui_time));
-        self.sync_sequence_to_engine();
-        self.update_dirty_state();
+        self.commit_edit(
+            &before,
+            crate::edit::Sync::CLAP | crate::edit::Sync::SEQUENCE,
+        );
     }
 
-    fn commit_drum_pad_clear(&mut self, track_id: u64, pad: usize, ui_time: f64) {
+    fn commit_drum_pad_clear(&mut self, track_id: u64, pad: usize) {
         self.snapshot_clap_states_into_project();
         let before = self.project.clone();
         let Some(cfg) = self
@@ -1671,10 +1666,10 @@ impl DawApp {
             return;
         };
         cfg.state_blob = daw_engine::clap_host::clear_pad_in_state(&cfg.state_blob, pad).into();
-        self.history.record_snapshot(&before);
-        self.sync_clap_plugins_to_engine(Some(ui_time));
-        self.sync_sequence_to_engine();
-        self.update_dirty_state();
+        self.commit_edit(
+            &before,
+            crate::edit::Sync::CLAP | crate::edit::Sync::SEQUENCE,
+        );
     }
 
     /// Decodes `path` and loads it onto one drum-rack pad as one undo step.
@@ -1747,10 +1742,10 @@ impl DawApp {
                     Some((decoded.sample_rate, &decoded.left, &decoded.right)),
                 )
                 .into();
-                self.history.record_snapshot(&before);
-                self.sync_clap_plugins_to_engine(Some(ui_time));
-                self.sync_sequence_to_engine();
-                self.update_dirty_state();
+                self.commit_edit(
+                    &before,
+                    crate::edit::Sync::CLAP | crate::edit::Sync::SEQUENCE,
+                );
                 self.set_status(
                     format!("Loaded sample onto drum pad {}", pad + 1),
                     false,
@@ -1780,10 +1775,10 @@ impl DawApp {
                         }
                     }
                 }
-                self.history.record_snapshot(&before);
-                self.update_dirty_state();
-                self.sync_clap_plugins_to_engine(Some(ui_time));
-                self.sync_sequence_to_engine();
+                self.commit_edit(
+                    &before,
+                    crate::edit::Sync::CLAP | crate::edit::Sync::SEQUENCE,
+                );
             }
             ChainRequest::RemoveEffect(index) => {
                 // Capture live plug-in state before the chain mutates, so
@@ -1829,10 +1824,10 @@ impl DawApp {
                     }
                     _ => {}
                 }
-                self.history.record_snapshot(&before);
-                self.update_dirty_state();
-                self.sync_clap_plugins_to_engine(Some(ui_time));
-                self.sync_sequence_to_engine();
+                self.commit_edit(
+                    &before,
+                    crate::edit::Sync::CLAP | crate::edit::Sync::SEQUENCE,
+                );
             }
             ChainRequest::MoveEffect(index, dir) => {
                 self.snapshot_clap_states_into_project();
@@ -1904,10 +1899,10 @@ impl DawApp {
                         }
                     }
                 }
-                self.history.record_snapshot(&before);
-                self.update_dirty_state();
-                self.sync_clap_plugins_to_engine(Some(ui_time));
-                self.sync_sequence_to_engine();
+                self.commit_edit(
+                    &before,
+                    crate::edit::Sync::CLAP | crate::edit::Sync::SEQUENCE,
+                );
             }
             ChainRequest::AddEffect(discovered_idx) => {
                 let Some(plugin) = self.clap.discovered.get(discovered_idx).cloned() else {
@@ -1925,10 +1920,10 @@ impl DawApp {
                         ..Default::default()
                     });
                 }
-                self.history.record_snapshot(&before);
-                self.update_dirty_state();
-                self.sync_clap_plugins_to_engine(Some(ui_time));
-                self.sync_sequence_to_engine();
+                self.commit_edit(
+                    &before,
+                    crate::edit::Sync::CLAP | crate::edit::Sync::SEQUENCE,
+                );
             }
             ChainRequest::OpenEditor(role_slot) => {
                 self.clap.editor_slot = Some((track_id, role_slot));
@@ -1954,10 +1949,10 @@ impl DawApp {
                 });
             }
             ChainRequest::DrumPadCommit { pad, meta } => {
-                self.commit_drum_pad_meta(track_id, pad, meta, ui_time);
+                self.commit_drum_pad_meta(track_id, pad, meta);
             }
             ChainRequest::DrumPadClear(pad) => {
-                self.commit_drum_pad_clear(track_id, pad, ui_time);
+                self.commit_drum_pad_clear(track_id, pad);
             }
             ChainRequest::DrumPadLoad(pad) => {
                 self.files.picker = Some(crate::project_files::FilePicker::LoadDrumPadSample(

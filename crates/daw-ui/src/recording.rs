@@ -387,11 +387,7 @@ impl DawApp {
                 );
             }
             Some(RecordPhase::Recording { .. }) => {
-                let before = self.project.clone();
-                if self.finish_recording(ui_time, true) {
-                    self.history.record_snapshot(&before);
-                    self.update_dirty_state();
-                }
+                self.finish_recording_as_edit(ui_time);
             }
             None => {}
         }
@@ -1607,8 +1603,7 @@ impl DawApp {
             ui_time,
         ) {
             Ok(()) => {
-                self.history.record_snapshot(&before);
-                self.update_dirty_state();
+                self.commit_edit(&before, crate::edit::Sync::NONE);
                 true
             }
             Err(()) => {
@@ -2016,8 +2011,7 @@ impl DawApp {
             clip.control_events
                 .sort_by_key(|p| (p.tick, p.kind.order_key()));
         }
-        self.history.record_snapshot(&before);
-        self.update_dirty_state();
+        self.commit_edit(&before, crate::edit::Sync::NONE);
         self.selected_track_id = Some(track_id);
         self.selected_clip = Some(SelectedClip::Midi(clip_id));
         self.sync_sequence_to_engine();

@@ -1,4 +1,4 @@
-use daw_core::{MidiControlPoint, MidiNote, Project};
+use daw_core::Project;
 
 use crate::SelectedClip;
 
@@ -71,66 +71,9 @@ impl SelectedClip {
         }
         match self {
             Self::Midi(id) => {
-                let mut full = project.clip(track, id)?.clone();
-                // Looped clips store one pattern cycle: materialise every
-                // repeat (clamped at cycle ends) so both halves keep exactly
-                // what was audible. Repeats get fresh ids.
-                full.materialize_loop(&mut || project.allocate_id());
-                let mut right = full.clone();
-                right.id = project.allocate_id();
-                right.start_tick = tick;
-                right.length_ticks = length - cut;
-                right.trimmed_notes.clear();
-                right.offset_ticks = 0;
-                right.notes = notes_in_range(&full.notes, cut, length);
-                for note in &mut right.notes {
-                    note.id = project.allocate_id();
-                }
-                right.control_events = control_points_in_range(&full.control_events, cut, length);
-                for point in &mut right.control_events {
-                    point.id = project.allocate_id();
-                }
-                // Takes split with the clip so each half can comp independently.
-                right.takes = full
-                    .takes
-                    .iter()
-                    .map(|take| daw_core::MidiTake {
-                        name: take.name.clone(),
-                        notes: notes_in_range(&take.notes, cut, length),
-                        control_events: control_points_in_range(&take.control_events, cut, length),
-                    })
-                    .collect();
-                right.active_take = if right.takes.is_empty() {
-                    0
-                } else {
-                    full.active_take.min(right.takes.len() - 1)
-                };
-                right.looped = false;
-                right.loop_length_ticks = None;
-                right.reassign_note_ids(|| project.allocate_id());
-                let left = project.clip_mut(track, id)?;
-                left.length_ticks = cut;
-                left.looped = false;
-                left.loop_length_ticks = None;
-                left.notes = notes_in_range(&full.notes, 0, cut);
-                left.control_events = control_points_in_range(&full.control_events, 0, cut);
-                left.takes = full
-                    .takes
-                    .iter()
-                    .map(|take| daw_core::MidiTake {
-                        name: take.name.clone(),
-                        notes: notes_in_range(&take.notes, 0, cut),
-                        control_events: control_points_in_range(&take.control_events, 0, cut),
-                    })
-                    .collect();
-                left.active_take = if left.takes.is_empty() {
-                    0
-                } else {
-                    full.active_take.min(left.takes.len() - 1)
-                };
-                let selected = Self::Midi(right.id);
-                project.track_mut(track)?.clips.push(right);
-                Some(selected)
+                // Model-level split (shared with section edits): looped
+                // clips are materialised, takes slice with their halves.
+                project.split_midi_clip(track, id, tick).map(Self::Midi)
             }
             Self::Audio(id) => {
                 // Model-level split preserves loop repetitions (phase slice
@@ -205,38 +148,6 @@ impl SelectedClip {
         }
         true
     }
-}
-
-fn control_points_in_range(
-    points: &[MidiControlPoint],
-    start: u64,
-    end: u64,
-) -> Vec<MidiControlPoint> {
-    points
-        .iter()
-        .filter(|point| point.tick >= start && point.tick < end)
-        .map(|point| MidiControlPoint {
-            tick: point.tick - start,
-            ..*point
-        })
-        .collect()
-}
-
-/// Materializes one loop cycle of notes across `[0, length)`: every
-/// occurrence is clipped at the clip end; repeats past the first get
-fn notes_in_range(notes: &[MidiNote], start: u64, end: u64) -> Vec<MidiNote> {
-    notes
-        .iter()
-        .filter_map(|note| {
-            let from = note.start_tick.max(start);
-            let to = note.end_tick().min(end);
-            (from < to).then(|| MidiNote {
-                start_tick: from - start,
-                duration_ticks: to - from,
-                ..*note
-            })
-        })
-        .collect()
 }
 
 #[cfg(test)]

@@ -285,8 +285,7 @@ impl DawApp {
                         clip.duration_secs = Some(buffer.duration_secs());
                     }
                     // Track + clip land as one atomic undo step.
-                    self.history.record_snapshot(&before);
-                    self.update_dirty_state();
+                    self.commit_edit(&before, crate::edit::Sync::NONE);
                     self.send_command(cmd);
                     self.selected_track_id = Some(track_id);
                     self.selected_clip = Some(SelectedClip::Audio(id));
@@ -327,8 +326,7 @@ impl DawApp {
                     if let Some(clip) = self.project.audio_clip_mut(track_id, id) {
                         clip.duration_secs = Some(buffer.duration_secs());
                     }
-                    self.history.record_snapshot(&before);
-                    self.update_dirty_state();
+                    self.commit_edit(&before, crate::edit::Sync::NONE);
                     self.selected_track_id = Some(track_id);
                     self.selected_clip = Some(SelectedClip::Audio(id));
                     self.bottom_tab = crate::BottomTab::PianoRoll;
@@ -379,8 +377,7 @@ impl DawApp {
                                 }
                             }
                         }
-                        self.history.record_snapshot(&before);
-                        self.update_dirty_state();
+                        self.commit_edit(&before, crate::edit::Sync::NONE);
                     }
                     self.clear_missing_export_error();
                     self.set_status(format!("Loaded {}", path.display()), false, ui_time);

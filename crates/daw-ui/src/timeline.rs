@@ -6358,7 +6358,8 @@ fn paint_loop_dividers(
     }
 }
 
-/// Shades the faded part of an audio clip and draws the equal-power curve over it.
+/// Shades the faded part of an audio clip and draws its fade curve over it
+/// (the clip's own curve, as the engine renders it).
 fn paint_fades(
     painter: &egui::Painter,
     cr: egui::Rect,
@@ -6377,8 +6378,12 @@ fn paint_fades(
         }
         let edge = if fade_out { cr.right() } else { cr.left() };
         let dir = if fade_out { -1.0 } else { 1.0 };
-        let y_at =
-            |t: f32| cr.bottom() - height * (t.clamp(0.0, 1.0) * std::f32::consts::FRAC_PI_2).sin();
+        let curve = if fade_out {
+            ac.fade_out_curve
+        } else {
+            ac.fade_in_curve
+        };
+        let y_at = |t: f32| cr.bottom() - height * curve.eval(t);
         let steps = (width / 3.0).ceil().max(1.0) as usize;
         for i in 0..steps {
             let t0 = i as f32 / steps as f32;

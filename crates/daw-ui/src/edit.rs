@@ -1,0 +1,343 @@
+//! The single funnel for undoable project edits (Architecture plan, Phase 2).
+//!
+//! Every mutation of `DawApp::project` has to keep five invariants in step:
+//! fold live plug-in state into the project first, record exactly one undo
+//! step from the pre-edit project, refresh the dirty flag, resync the parts
+//! of the engine the edit touched, and leave the per-frame widget-undo
+//! snapshot consistent so a later edit in the same frame is neither lost nor
+//! recorded twice. [`DawApp::edit`] does all of it; call sites only say what
+//! changed ([`Sync`]) and perform the mutation.
+//!
+//! Widget edits that mutate the project in place during drawing (timeline,
+//! piano roll, mixer faders) still use the frame transaction: `frame_before`
+//! is captured at the start of a frame that may edit and committed at its
+//! end. An explicit edit mid-frame *rebases* that snapshot onto its own
+//! result ([`DawApp::rebase_frame_undo`]) instead of suppressing the frame
+//! commit, which used to swallow any second edit made in the same frame.
+
+use daw_core::Project;
+
+use crate::DawApp;
+
+/// Engine state an edit invalidated. Combine with `|`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Sync(u8);
+
+impl Sync {
+    /// Nothing beyond what the edit sent itself.
+    pub(crate) const NONE: Self = Self(0);
+    /// Notes, controllers and automation (recompile and swap the sequence).
+    pub(crate) const SEQUENCE: Self = Self(1);
+    /// Audio clip schedule.
+    pub(crate) const AUDIO: Self = Self(1 << 1);
+    /// Tempo map.
+    pub(crate) const TEMPO: Self = Self(1 << 2);
+    /// Mounted CLAP plug-ins (insert/remove/reorder/state).
+    pub(crate) const CLAP: Self = Self(1 << 3);
+    /// Every track's mixer/routing/modulator state (full engine resync).
+    pub(crate) const TRACKS: Self = Self(1 << 4);
+    /// Plug-ins plus the sequence that addresses their parameters.
+    pub(crate) const PLUGINS: Self = Self(Self::CLAP.0 | Self::SEQUENCE.0);
+
+    pub(crate) const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0 && other.0 != 0
+    }
+
+    pub(crate) const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
+impl std::ops::BitOr for Sync {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl std::ops::BitOrAssign for Sync {
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
+impl DawApp {
+    /// Performs one undoable edit: snapshots dirty plug-in state, runs `f`,
+    /// and — if the project changed — records one undo step, rebases the
+    /// frame snapshot, refreshes the dirty flag and resyncs `sync`.
+    pub(crate) fn edit<R>(&mut self, sync: Sync, f: impl FnOnce(&mut Self) -> R) -> R {
+        self.snapshot_clap_states_into_project();
+        let before = self.project.clone();
+        let result = f(self);
+        self.commit_edit(&before, sync);
+        result
+    }
+
+    /// Commits an edit whose pre-edit project the caller captured itself
+    /// (for flows that must decide what to do before mutating). Returns
+    /// whether the project changed. Callers capture `before` after
+    /// `snapshot_clap_states_into_project`, as [`Self::edit`] does.
+    pub(crate) fn commit_edit(&mut self, before: &Project, sync: Sync) -> bool {
+        if !crate::projects_differ_ignoring_runtime(before, &self.project) {
+            // Engine-only changes (e.g. a send already pushed) still resync.
+            self.apply_sync(sync);
+            return false;
+        }
+        if !self.gesture_in_progress {
+            // During a widget gesture the gesture's begin snapshot already
+            // precedes this edit; recording here would split the step.
+            self.history.record_snapshot(before);
+        }
+        self.rebase_frame_undo();
+        self.update_dirty_state();
+        self.apply_sync(sync);
+        true
+    }
+
+    /// Re-anchors this frame's widget-undo snapshot at the current project,
+    /// after an explicit edit (already recorded) or a project replacement.
+    pub(crate) fn rebase_frame_undo(&mut self) {
+        if self.frame_before.is_some() {
+            self.frame_before = Some(self.project.clone());
+        }
+    }
+
+    /// Defers a resync to the end of the frame, after every editor has
+    /// drawn: several widget edits in one frame resync each subsystem once.
+    pub(crate) fn queue_sync(&mut self, sync: Sync) {
+        self.frame_sync |= sync;
+    }
+
+    /// Applies resyncs queued with [`Self::queue_sync`].
+    pub(crate) fn flush_queued_sync(&mut self) {
+        let sync = std::mem::take(&mut self.frame_sync);
+        self.apply_sync(sync);
+    }
+
+    /// Pushes the engine state named by `sync`.
+    pub(crate) fn apply_sync(&mut self, sync: Sync) {
+        if sync.is_empty() {
+            return;
+        }
+        if sync.contains(Sync::TRACKS) {
+            // A full resync covers every other subsystem too.
+            self.sync_project_to_engine(false, Some(self.last_ui_time));
+            return;
+        }
+        if sync.contains(Sync::TEMPO) {
+            self.sync_tempo_to_engine();
+        }
+        if sync.contains(Sync::CLAP) {
+            self.sync_clap_plugins_to_engine(Some(self.last_ui_time));
+        }
+        if sync.contains(Sync::SEQUENCE) {
+            self.sync_sequence_to_engine();
+        }
+        if sync.contains(Sync::AUDIO) {
+            self.sync_audio_clips_to_engine();
+        }
+    }
+
+    /// Starts a continuous parameter gesture keyed by `key` (a plug-in
+    /// slider drag, a device-chain knob): the first frame records one undo
+    /// step from the pre-edit project; later frames of the same gesture
+    /// fold into it. Returns whether this call started the gesture.
+    pub(crate) fn begin_param_gesture(&mut self, key: ParamGestureKey) -> bool {
+        if self.param_gesture == Some(key) {
+            return false;
+        }
+        // The project still holds the pre-edit state; refresh it from the
+        // plug-ins first so Undo returns to exactly what was heard.
+        self.snapshot_clap_states_into_project();
+        self.history.record_snapshot(&self.project);
+        self.param_gesture = Some(key);
+        true
+    }
+
+    /// Ends the gesture started by [`Self::begin_param_gesture`] (if `key`
+    /// owns it), folding the final plug-in state into the project without
+    /// recording another undo step.
+    pub(crate) fn end_param_gesture(&mut self, key: ParamGestureKey) {
+        if self.param_gesture != Some(key) {
+            return;
+        }
+        self.param_gesture = None;
+        self.snapshot_clap_states_into_project();
+        self.update_dirty_state();
+    }
+
+    /// Whether `key` currently owns the parameter gesture.
+    pub(crate) fn param_gesture_active(&self, key: ParamGestureKey) -> bool {
+        self.param_gesture == Some(key)
+    }
+}
+
+/// Which UI surface owns the current plug-in parameter gesture. One gesture
+/// system for every surface (it used to be one flag per window).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ParamGestureKey {
+    /// The floating generic plug-in parameter window.
+    ClapWindow,
+    /// The device chain's inline parameter knobs.
+    DeviceChain,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::DawApp;
+
+    fn app() -> DawApp {
+        let mut app = DawApp::new();
+        app.project = Project::demo_4bar();
+        app
+    }
+
+    #[test]
+    fn two_explicit_edits_in_one_frame_are_two_undo_steps() {
+        let mut app = app();
+        let original = app.project.clone();
+        // Start of a frame that may edit.
+        app.frame_before = Some(app.project.clone());
+        app.edit(Sync::NONE, |app| app.project.add_marker(0));
+        app.edit(Sync::NONE, |app| app.project.master_volume = 0.5);
+        // A widget edit in the same frame after both explicit edits.
+        app.project.tracks[0].volume = 0.25;
+        let frame_before = app.frame_before.take();
+        crate::commit_frame_undo(
+            &mut app.history,
+            &mut app.gesture_in_progress,
+            &app.project,
+            frame_before.as_ref(),
+            false,
+            true,
+        );
+        assert_eq!(app.history.undo_len(), 3, "marker, master volume, fader");
+        let step1 = app.history.undo(&app.project).unwrap();
+        assert_eq!(step1.tracks[0].volume, original.tracks[0].volume);
+        assert_eq!(step1.master_volume, 0.5, "fader undone alone");
+        let step2 = app.history.undo(&step1).unwrap();
+        assert_eq!(step2.master_volume, original.master_volume);
+        assert_eq!(step2.markers.len(), 1, "master volume undone alone");
+        let step3 = app.history.undo(&step2).unwrap();
+        assert!(
+            !crate::projects_differ_ignoring_runtime(&step3, &original),
+            "all edits undone"
+        );
+    }
+
+    #[test]
+    fn edits_that_change_nothing_record_nothing() {
+        let mut app = app();
+        app.edit(Sync::NONE, |_| {});
+        let volume = app.project.master_volume;
+        app.edit(Sync::NONE, |app| app.project.master_volume = volume);
+        assert_eq!(app.history.undo_len(), 0);
+        assert!(!app.is_dirty);
+    }
+
+    #[test]
+    fn random_edit_sequences_undo_back_to_the_original() {
+        let mut app = app();
+        let original = app.project.clone();
+        let mut state = 0x1234_5678_u32;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state
+        };
+        let mut edits = 0;
+        for _ in 0..40 {
+            let r = next();
+            let changed = app.edit(Sync::NONE, |app| match r % 5 {
+                0 => {
+                    app.project.add_marker(u64::from(r % 10_000));
+                    true
+                }
+                1 => {
+                    app.project.master_volume = (r % 100) as f32 / 100.0;
+                    true
+                }
+                2 => app.project.add_track(format!("T{r}")).is_some(),
+                3 => {
+                    let t = &mut app.project.tracks[0];
+                    t.pan = ((r % 200) as f32 / 100.0) - 1.0;
+                    true
+                }
+                _ => {
+                    app.project.name = format!("Song {r}");
+                    true
+                }
+            });
+            if changed {
+                edits += 1;
+            }
+        }
+        assert!(app.history.undo_len() > 0 && app.history.undo_len() <= edits);
+        while let Some(prev) = app.history.undo(&app.project) {
+            app.project = prev;
+        }
+        assert!(!crate::projects_differ_ignoring_runtime(
+            &app.project,
+            &original
+        ));
+    }
+
+    /// Guard: undo steps are recorded only by the funnel (`edit.rs`) and the
+    /// frame transaction (`commit_frame_undo`). A new direct
+    /// `self.history.record_snapshot` would bypass dirty-state, plug-in
+    /// snapshots and frame rebasing again.
+    #[test]
+    fn undo_steps_are_only_recorded_through_the_funnel() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut offenders = Vec::new();
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if name == "edit.rs" || path.extension().is_none_or(|e| e != "rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            let production = text.split("#[cfg(test)]").next().unwrap_or("");
+            for (line_no, line) in production.lines().enumerate() {
+                if line.contains("self.history.record_snapshot(")
+                    || line.contains("self.history.begin_gesture(")
+                {
+                    offenders.push(format!("{name}:{}: {}", line_no + 1, line.trim()));
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "record undo through DawApp::edit/commit_edit instead:
+{}",
+            offenders.join(
+                "
+"
+            )
+        );
+    }
+
+    #[test]
+    fn queued_syncs_coalesce_until_flushed() {
+        let mut app = app();
+        app.queue_sync(Sync::SEQUENCE);
+        app.queue_sync(Sync::SEQUENCE | Sync::AUDIO);
+        assert_eq!(app.frame_sync, Sync::SEQUENCE | Sync::AUDIO);
+        app.flush_queued_sync();
+        assert!(app.frame_sync.is_empty());
+    }
+
+    #[test]
+    fn sync_flags_combine_and_test() {
+        let s = Sync::SEQUENCE | Sync::AUDIO;
+        assert!(s.contains(Sync::SEQUENCE));
+        assert!(s.contains(Sync::AUDIO));
+        assert!(!s.contains(Sync::CLAP));
+        assert!(Sync::PLUGINS.contains(Sync::CLAP));
+        assert!(!Sync::NONE.contains(Sync::NONE));
+        assert!(Sync::NONE.is_empty());
+    }
+}

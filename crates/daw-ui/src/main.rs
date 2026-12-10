@@ -18,6 +18,7 @@ mod clip_process;
 mod clipboard;
 mod command_palette;
 mod device_chain;
+mod edit;
 mod engine_commands;
 mod keyboard_input;
 mod media;
@@ -170,6 +171,13 @@ struct DawApp {
     audio_cache: AudioBufferCache,
     history: UndoHistory,
     gesture_in_progress: bool,
+    /// This frame's pre-edit project for widget edits made while drawing
+    /// (`None` on frames that cannot edit). See `edit.rs`.
+    frame_before: Option<Project>,
+    /// The surface owning the current plug-in parameter gesture, if any.
+    param_gesture: Option<edit::ParamGestureKey>,
+    /// Engine resyncs requested by this frame's widget edits (`edit.rs`).
+    frame_sync: edit::Sync,
     current_project_path: Option<PathBuf>,
     /// Bumped on every project replacement; exports stamp the generation
     /// they started under so a mid-render switch can't inherit stale state.
@@ -321,6 +329,9 @@ impl DawApp {
             audio_cache: AudioBufferCache::default(),
             history: UndoHistory::default(),
             gesture_in_progress: false,
+            frame_before: None,
+            param_gesture: None,
+            frame_sync: edit::Sync::NONE,
             current_project_path: None,
             project_generation: 0,
             caps_cache: None,
@@ -1563,14 +1574,16 @@ impl DawApp {
         }
     }
 
+    /// Finishes the active recording (keeping the take) as one undoable edit.
+    pub(crate) fn finish_recording_as_edit(&mut self, ui_time: f64) -> bool {
+        let before = self.project.clone();
+        self.finish_recording(ui_time, true) && self.commit_edit(&before, edit::Sync::NONE)
+    }
+
     /// Space / Play-Pause: ends an active recording (keeping the take), else toggles play.
     pub(crate) fn toggle_play_or_finish_recording(&mut self, ui_time: f64) {
         if self.recording.session.is_some() {
-            let before = self.project.clone();
-            if self.finish_recording(ui_time, true) {
-                self.history.record_snapshot(&before);
-                self.update_dirty_state();
-            }
+            self.finish_recording_as_edit(ui_time);
         } else {
             let cmd_tx = self.channels.as_mut().map(|c| &mut c.cmd_tx);
             self.transport
@@ -1682,10 +1695,9 @@ impl eframe::App for DawApp {
             // edit's Undo can never revert a parameter edit (P1-9).
             self.snapshot_clap_states_into_project();
         }
-        let frame_before = may_edit.then(|| self.project.clone());
+        self.frame_before = may_edit.then(|| self.project.clone());
         let mut frame_gesture_active = false;
         let mut frame_discrete_edited = false;
-        let mut skip_frame_undo = false;
 
         let total_display_bars = project_total_bars(&self.project);
 
@@ -1723,7 +1735,7 @@ impl eframe::App for DawApp {
                         if item(ui, "New Project", None) {
                             ui.close();
                             self.request_project_action(ProjectAction::New, ui_time);
-                            skip_frame_undo = true;
+                            self.rebase_frame_undo();
                         }
                         if item(ui, "Open Project…", None) {
                             ui.close();
@@ -1738,7 +1750,7 @@ impl eframe::App for DawApp {
                             Some(RecentChoice::Open(path)) => {
                                 ui.close();
                                 self.request_project_action(ProjectAction::Open(path), ui_time);
-                                skip_frame_undo = true;
+                                self.rebase_frame_undo();
                             }
                             Some(RecentChoice::Clear) => {
                                 ui.close();
@@ -1749,7 +1761,7 @@ impl eframe::App for DawApp {
                         if item(ui, "Open Demo", None) {
                             ui.close();
                             self.request_project_action(ProjectAction::Demo, ui_time);
-                            skip_frame_undo = true;
+                            self.rebase_frame_undo();
                         }
                         ui.separator();
                         if item(ui, "Save", Some(shortcut(&ctx, egui::Key::S))) {
@@ -1807,7 +1819,7 @@ impl eframe::App for DawApp {
                         {
                             ui.close();
                             self.perform_undo(ui_time);
-                            skip_frame_undo = true;
+                            self.rebase_frame_undo();
                         }
                         if ui
                             .add_enabled(
@@ -1819,7 +1831,7 @@ impl eframe::App for DawApp {
                         {
                             ui.close();
                             self.perform_redo(ui_time);
-                            skip_frame_undo = true;
+                            self.rebase_frame_undo();
                         }
                         let history_jump = ui
                             .menu_button("History", |ui| self.history_menu(ui))
@@ -1828,7 +1840,7 @@ impl eframe::App for DawApp {
                         if let Some(steps) = history_jump {
                             ui.close();
                             self.jump_history(steps, ui_time);
-                            skip_frame_undo = true;
+                            self.rebase_frame_undo();
                         }
                         ui.separator();
                         if item(ui, "Release All Notes", Some("Esc".to_owned())) {
@@ -1928,7 +1940,7 @@ impl eframe::App for DawApp {
                         .clicked()
                     {
                         self.perform_undo(ui_time);
-                        skip_frame_undo = true;
+                        self.rebase_frame_undo();
                     }
                     let redo_tip = self
                         .history
@@ -1950,7 +1962,7 @@ impl eframe::App for DawApp {
                         .clicked()
                     {
                         self.perform_redo(ui_time);
-                        skip_frame_undo = true;
+                        self.rebase_frame_undo();
                     }
 
                     ui.add_space(6.0);
@@ -2239,8 +2251,7 @@ impl eframe::App for DawApp {
                 }
                 if previous_tempo.base_bpm() != self.project.transport.bpm {
                     self.project.retime_audio_for_tempo(&previous_tempo);
-                    self.sync_tempo_to_engine();
-                    self.sync_audio_clips_to_engine();
+                    self.queue_sync(edit::Sync::TEMPO | edit::Sync::AUDIO);
                 }
                 if transport_out.open_audio_settings {
                     self.show_audio_settings = true;
@@ -2315,7 +2326,13 @@ impl eframe::App for DawApp {
             &mut frame_discrete_edited,
         );
         if let Some((tid, kind, value)) = self.auto_write_request.take() {
-            self.note_auto_write_with_snapshot(tid, kind, value, ui_time, frame_before.clone());
+            self.note_auto_write_with_snapshot(
+                tid,
+                kind,
+                value,
+                ui_time,
+                self.frame_before.clone(),
+            );
         }
         self.draw_sample_browser(ui, ui_time);
 
@@ -2670,10 +2687,10 @@ impl eframe::App for DawApp {
                         audio_clips_dirty |= editor_out.audio_clips_dirty;
 
                         if timeline_dirty {
-                            self.sync_sequence_to_engine();
+                            self.queue_sync(edit::Sync::SEQUENCE);
                         }
                         if audio_clips_dirty {
-                            self.sync_audio_clips_to_engine();
+                            self.queue_sync(edit::Sync::AUDIO);
                         }
                     } else if self.selected_clip.is_none() {
                         ui.vertical_centered(|ui| {
@@ -2717,15 +2734,15 @@ impl eframe::App for DawApp {
                                 }
                                 if ui.add(theme::Button::new("Open 4-Bar Demo").large()).clicked() {
                                     self.request_project_action(ProjectAction::Demo, ui_time);
-                                    skip_frame_undo = true;
+                                    self.rebase_frame_undo();
                                 }
                             });
                         });
                         if timeline_dirty {
-                            self.sync_sequence_to_engine();
+                            self.queue_sync(edit::Sync::SEQUENCE);
                         }
                         if audio_clips_dirty {
-                            self.sync_audio_clips_to_engine();
+                            self.queue_sync(edit::Sync::AUDIO);
                         }
                     } else {
                         let p_out = self.piano_roll.ui(
@@ -2781,10 +2798,10 @@ impl eframe::App for DawApp {
                         }
 
                         if timeline_dirty || p_out.sequence_dirty {
-                            self.sync_sequence_to_engine();
+                            self.queue_sync(edit::Sync::SEQUENCE);
                         }
                         if audio_clips_dirty {
-                            self.sync_audio_clips_to_engine();
+                            self.queue_sync(edit::Sync::AUDIO);
                         }
                     }
                 }
@@ -2793,18 +2810,18 @@ impl eframe::App for DawApp {
                     frame_gesture_active |= dc_gesture;
                     frame_discrete_edited |= dc_discrete;
                     if timeline_dirty {
-                        self.sync_sequence_to_engine();
+                        self.queue_sync(edit::Sync::SEQUENCE);
                     }
                     if audio_clips_dirty {
-                        self.sync_audio_clips_to_engine();
+                        self.queue_sync(edit::Sync::AUDIO);
                     }
                 }
                 BottomTab::Mixer => {
                     if timeline_dirty {
-                        self.sync_sequence_to_engine();
+                        self.queue_sync(edit::Sync::SEQUENCE);
                     }
                     if audio_clips_dirty {
-                        self.sync_audio_clips_to_engine();
+                        self.queue_sync(edit::Sync::AUDIO);
                     }
                     // Built-in dynamics meters for the strips' GR bars.
                     let mut gr_levels: Vec<(u64, f32)> = Vec::new();
@@ -2867,7 +2884,7 @@ impl eframe::App for DawApp {
                                         auto_write::AutoLaneKind::Volume,
                                         *volume,
                                         ui_time,
-                                        frame_before.clone(),
+                                        self.frame_before.clone(),
                                     );
                                 }
                                 Command::SetTrackPan { track_id, pan } => {
@@ -2876,7 +2893,7 @@ impl eframe::App for DawApp {
                                         auto_write::AutoLaneKind::Pan,
                                         *pan,
                                         ui_time,
-                                        frame_before.clone(),
+                                        self.frame_before.clone(),
                                     );
                                 }
                                 Command::SetMasterVolume(volume) => {
@@ -2885,7 +2902,7 @@ impl eframe::App for DawApp {
                                         auto_write::AutoLaneKind::Volume,
                                         *volume,
                                         ui_time,
-                                        frame_before.clone(),
+                                        self.frame_before.clone(),
                                     );
                                 }
                                 _ => {}
@@ -2899,7 +2916,7 @@ impl eframe::App for DawApp {
                             kind,
                             value,
                             ui_time,
-                            frame_before.clone(),
+                            self.frame_before.clone(),
                         );
                     }
                     if let Some(action) = m_out.track_render_action {
@@ -2917,86 +2934,62 @@ impl eframe::App for DawApp {
                         self.add_group(ui_time);
                         frame_discrete_edited = true;
                     }
-                    // Deferred mixer FX edits: snapshot live CLAP state,
-                    // capture `before`, mutate, then record exactly one
-                    // undo step ourselves (`skip_frame_undo`), so unsaved
-                    // plug-in state survives remove/move/copy and the frame
-                    // commit cannot add a second, stale step.
-                    let mut fx_deferred_changed = false;
+                    // Deferred mixer FX edits: each is one undoable edit
+                    // through the funnel (plug-in state folded in first, one
+                    // undo step, frame snapshot rebased so other mixer edits
+                    // this frame still record).
                     if let Some((track_id, fx_idx)) = m_out.fx_remove_request {
-                        self.snapshot_clap_states_into_project();
-                        let before = self.project.clone();
-                        if self.apply_fx_remove(track_id, fx_idx) {
-                            self.history.record_snapshot(&before);
-                            fx_deferred_changed = true;
-                        }
+                        self.edit(edit::Sync::PLUGINS, |app| {
+                            app.apply_fx_remove(track_id, fx_idx)
+                        });
                     }
                     if let Some((src_track, src_idx, dst_track, dst_idx, clone)) =
                         m_out.fx_drop_request
                     {
-                        self.snapshot_clap_states_into_project();
-                        let before = self.project.clone();
-                        if self.apply_fx_drop(src_track, src_idx, dst_track, dst_idx, clone) {
-                            self.history.record_snapshot(&before);
-                            fx_deferred_changed = true;
-                        }
+                        self.edit(edit::Sync::PLUGINS, |app| {
+                            app.apply_fx_drop(src_track, src_idx, dst_track, dst_idx, clone)
+                        });
                     }
                     // Deferred master-bus structural edits, same ordering.
                     if m_out.master_fx_remove_request.is_some()
                         || m_out.master_fx_bypass_request.is_some()
                         || m_out.master_fx_add_request.is_some()
                     {
-                        self.snapshot_clap_states_into_project();
-                        let before = self.project.clone();
-                        let mut changed = false;
-                        if let Some(index) = m_out.master_fx_remove_request
-                            && index < self.project.master_effects.len()
-                        {
-                            self.project.master_effects.remove(index);
-                            // Keep master automation attached to the right
-                            // insert: drop the removed slot and shift later
-                            // slots down by one.
-                            let removed_slot = u8::try_from(index + 1).unwrap_or(u8::MAX);
-                            self.project
-                                .master_param_automation
-                                .retain(|p| p.slot != removed_slot);
-                            for param in &mut self.project.master_param_automation {
-                                if param.slot > removed_slot {
-                                    param.slot -= 1;
+                        self.edit(edit::Sync::PLUGINS, |app| {
+                            if let Some(index) = m_out.master_fx_remove_request
+                                && index < app.project.master_effects.len()
+                            {
+                                app.project.master_effects.remove(index);
+                                // Keep master automation attached to the right
+                                // insert: drop the removed slot and shift later
+                                // slots down by one.
+                                let removed_slot = u8::try_from(index + 1).unwrap_or(u8::MAX);
+                                app.project
+                                    .master_param_automation
+                                    .retain(|p| p.slot != removed_slot);
+                                for param in &mut app.project.master_param_automation {
+                                    if param.slot > removed_slot {
+                                        param.slot -= 1;
+                                    }
                                 }
                             }
-                            changed = true;
-                        }
-                        if let Some(index) = m_out.master_fx_bypass_request
-                            && let Some(cfg) = self.project.master_effects.get_mut(index)
-                        {
-                            cfg.bypassed = !cfg.bypassed;
-                            changed = true;
-                        }
-                        if let Some(cfg) = m_out.master_fx_add_request
-                            && self.project.master_effects.len() < daw_core::MAX_TRACK_EFFECTS
-                        {
-                            self.project.master_effects.push(cfg);
-                            changed = true;
-                        }
-                        if changed {
-                            self.history.record_snapshot(&before);
-                            fx_deferred_changed = true;
-                        }
-                    }
-                    if fx_deferred_changed {
-                        self.sync_clap_plugins_to_engine(Some(ui_time));
-                        self.sync_sequence_to_engine();
-                        self.update_dirty_state();
-                        skip_frame_undo = true;
+                            if let Some(index) = m_out.master_fx_bypass_request
+                                && let Some(cfg) = app.project.master_effects.get_mut(index)
+                            {
+                                cfg.bypassed = !cfg.bypassed;
+                            }
+                            if let Some(cfg) = m_out.master_fx_add_request.clone()
+                                && app.project.master_effects.len() < daw_core::MAX_TRACK_EFFECTS
+                            {
+                                app.project.master_effects.push(cfg);
+                            }
+                        });
                     }
                     if m_out.master_effects_changed {
-                        self.sync_clap_plugins_to_engine(Some(ui_time));
-                        self.sync_sequence_to_engine();
+                        self.queue_sync(edit::Sync::PLUGINS);
                     }
                     if m_out.effects_changed {
-                        self.sync_clap_plugins_to_engine(Some(ui_time));
-                        self.sync_sequence_to_engine();
+                        self.queue_sync(edit::Sync::PLUGINS);
                     }
                     if let Some(track_id) = m_out.open_device_chain {
                         self.selected_track_id = Some(track_id);
@@ -3023,19 +3016,19 @@ impl eframe::App for DawApp {
 
         self.sync_selection_bounds();
 
-        if !skip_frame_undo {
-            let ended_gesture = commit_frame_undo(
-                &mut self.history,
-                &mut self.gesture_in_progress,
-                &self.project,
-                frame_before.as_ref(),
-                frame_gesture_active,
-                frame_discrete_edited,
-            );
-            if ended_gesture {
-                self.update_dirty_state();
-            }
+        let frame_before = self.frame_before.take();
+        let ended_gesture = commit_frame_undo(
+            &mut self.history,
+            &mut self.gesture_in_progress,
+            &self.project,
+            frame_before.as_ref(),
+            frame_gesture_active,
+            frame_discrete_edited,
+        );
+        if ended_gesture {
+            self.update_dirty_state();
         }
+        self.flush_queued_sync();
 
         self.draw_audio_settings(&ctx, ui_time);
         if !self.show_audio_settings {
@@ -3055,11 +3048,7 @@ impl eframe::App for DawApp {
             .as_ref()
             .is_some_and(capture::Capture::stop_recording_now)
         {
-            let before = self.project.clone();
-            if self.finish_recording(ui_time, true) {
-                self.history.record_snapshot(&before);
-                self.update_dirty_state();
-            }
+            self.finish_recording_as_edit(ui_time);
         }
         if let Some(capture) = &mut self.capture {
             capture.tick(&ctx);

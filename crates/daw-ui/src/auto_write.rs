@@ -249,15 +249,15 @@ impl DawApp {
             (None, None) => false,
         };
         if lane_changed {
-            self.history.record_snapshot(&session.before);
             // The slider drag that drove this write may also have a
             // coalesced gesture entry pending; cancel it so the frame
             // commit does not record a second, slightly different step.
             self.history.cancel_gesture();
             self.gesture_in_progress = false;
-            self.update_dirty_state();
+            self.commit_edit(&session.before, crate::edit::Sync::SEQUENCE);
+        } else {
+            self.sync_sequence_to_engine();
         }
-        self.sync_sequence_to_engine();
     }
 
     /// Read-only lane lookup (never creates a lane, unlike `auto_lane_mut`).
