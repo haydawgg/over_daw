@@ -440,6 +440,12 @@ struct TrackMixer {
     audio_clips: AudioClips,
     scratch_l: Vec<f32>,
     scratch_r: Vec<f32>,
+    /// Offline stem renders: selected node ids whose post-fader,
+    /// post-compensation output is summed instead of the master mix.
+    stem_taps: [u64; MAX_TRACKS],
+    stem_tap_count: usize,
+    tap_l: Vec<f32>,
+    tap_r: Vec<f32>,
     gain_smooth_coeff: f32,
     signature: TimeSignature,
     metronome: Metronome,
@@ -505,6 +511,10 @@ impl TrackMixer {
             audio_clips: AudioClips::Prepared(Box::default()),
             scratch_l: vec![0.0; MAX_BLOCK_FRAMES],
             scratch_r: vec![0.0; MAX_BLOCK_FRAMES],
+            stem_taps: [0; MAX_TRACKS],
+            stem_tap_count: 0,
+            tap_l: vec![0.0; MAX_BLOCK_FRAMES],
+            tap_r: vec![0.0; MAX_BLOCK_FRAMES],
             gain_smooth_coeff: compute_gain_smooth_coeff(sample_rate),
             signature: TimeSignature::FOUR_FOUR,
             // Four latency stages (instrument + group + return + master)
@@ -1008,6 +1018,32 @@ impl TrackMixer {
                 *current = (id, level, pre_fader);
             }
         }
+    }
+
+    /// Offline stem renders: replace the master mix with the sum of the
+    /// selected nodes' outputs (empty = normal master render).
+    fn set_stem_taps(&mut self, ids: &[u64]) {
+        self.stem_tap_count = 0;
+        for &id in ids {
+            if id == 0
+                || self.stem_tap_count >= MAX_TRACKS
+                || self.stem_taps[..self.stem_tap_count].contains(&id)
+            {
+                continue;
+            }
+            self.stem_taps[self.stem_tap_count] = id;
+            self.stem_tap_count += 1;
+        }
+    }
+
+    fn stem_taps_active(&self) -> bool {
+        self.stem_tap_count > 0
+    }
+
+    /// Replaces `left`/`right` with the captured taps for this block.
+    fn write_stem_taps(&mut self, left: &mut [f32], right: &mut [f32], frames: usize) {
+        left[..frames].copy_from_slice(&self.tap_l[..frames]);
+        right[..frames].copy_from_slice(&self.tap_r[..frames]);
     }
 
     fn reset_compensation(&mut self) {
@@ -1596,6 +1632,10 @@ impl NoteSink for TrackMixer {
         if frames == 0 {
             return;
         }
+        if self.stem_taps_active() {
+            self.tap_l[..frames].fill(0.0);
+            self.tap_r[..frames].fill(0.0);
+        }
         self.metronome.render(frames, audio_ctx, self.signature);
         for slot in &mut self.channels {
             slot.chunk_peak_l = 0.0;
@@ -2110,6 +2150,16 @@ impl NoteSink for TrackMixer {
                 }
 
                 if pass == 0 && output_bus != 0 && group_target.is_some() {
+                    // Group-bound stems tap here: the member's signal is
+                    // aligned by the group's own stage, not the master's.
+                    if self.stem_tap_count > 0
+                        && self.stem_taps[..self.stem_tap_count].contains(&track_id)
+                    {
+                        for i in 0..frames {
+                            self.tap_l[i] += self.scratch_l[i];
+                            self.tap_r[i] += self.scratch_r[i];
+                        }
+                    }
                     // Sum into the group bus (no master alignment yet); the
                     // member still meters its own post-fader level. When the
                     // group is absent (freeze/stem renders drop it), fall
@@ -2148,6 +2198,15 @@ impl NoteSink for TrackMixer {
                     // it cannot replay when the delay returns (N -> 0 -> N).
                     self.channels[slot_index].return_alignment.reset();
                 }
+                // Aligned node output for stem taps (master-bound nodes).
+                if self.stem_tap_count > 0
+                    && self.stem_taps[..self.stem_tap_count].contains(&track_id)
+                {
+                    for i in 0..frames {
+                        self.tap_l[i] += self.scratch_l[i];
+                        self.tap_r[i] += self.scratch_r[i];
+                    }
+                }
                 {
                     let slot = &mut self.channels[slot_index];
                     let dry_muted = slot.dry_muted;
@@ -2164,6 +2223,11 @@ impl NoteSink for TrackMixer {
                     }
                 }
             }
+        }
+        // Stem renders never include the master bus: their output is the
+        // selected nodes' sum.
+        if self.stem_taps_active() {
+            self.write_stem_taps(left, right, frames);
         }
         // Latch this chunk's peaks for next chunk's modulation (env
         // followers read them at chunk start, after the block reset).
@@ -2490,15 +2554,40 @@ impl AudioEngine {
         self.output_soft_clip = false;
     }
 
-    /// Offline stem renders only: the track still renders normally (fader,
-    /// pan, automation, sends, group routing) but its dry output is not
-    /// summed into the master bus.
-    pub(crate) fn set_track_dry_muted(&mut self, track_id: u64, dry_muted: bool) {
+    /// Offline stem renders: select the nodes whose output replaces the
+    /// master mix, and take the master bus out of the path (unity gain,
+    /// no built-in delay/reverb/inserts, no metronome).
+    pub(crate) fn set_stem_taps(&mut self, track_ids: &[u64]) {
+        self.mixer.set_stem_taps(track_ids);
+        if self.mixer.stem_taps_active() {
+            self.target_master_gain = 1.0;
+            self.current_master_gain = 1.0;
+            self.auto_master_volume = None;
+        }
+    }
+
+    /// Offline stem renders: force the tapped nodes and their dependencies
+    /// audible, and clear solo so selection overrides mute/solo exactly like
+    /// the previous project-copy path did.
+    pub(crate) fn prepare_stem_render(&mut self, taps: &[u64], audible: &[u64]) {
+        self.set_stem_taps(taps);
         for slot in &mut self.mixer.channels {
-            if slot.in_use && slot.track_id == track_id {
-                slot.dry_muted = dry_muted;
+            if !slot.in_use {
+                continue;
+            }
+            slot.solo = false;
+            if audible.contains(&slot.track_id) {
+                slot.muted = false;
+            } else {
+                // Not part of the tapped closure: keep it out of the render
+                // entirely, matching the old filtered-project stem path.
+                slot.muted = true;
+                slot.sends = [(0, 0.0, false); MAX_RETURNS];
             }
         }
+        // Unmuting must not fade in from the build-time gate: snap the
+        // smoothers so the first block already renders the intended level.
+        self.mixer.snap_all_gains();
     }
 
     /// Renders interleaved audio into an arbitrary sample type `T` using `convert`.
@@ -2561,13 +2650,21 @@ impl AudioEngine {
                     .apply_master_automation(sequencer.master_param_automation(), |delay| {
                         sequencer.tick_delayed_by(delay)
                     });
-                self.auto_master_volume = daw_core::automation_value(
-                    sequencer.master_volume_automation(),
-                    sequencer.tick_delayed_by(self.output_latency_frames() as u64),
-                )
-                .map(sanitize_volume);
+                self.auto_master_volume = if self.mixer.stem_taps_active() {
+                    None
+                } else {
+                    daw_core::automation_value(
+                        sequencer.master_volume_automation(),
+                        sequencer.tick_delayed_by(self.output_latency_frames() as u64),
+                    )
+                    .map(sanitize_volume)
+                };
             }
-            let target_master = self.auto_master_volume.unwrap_or(self.target_master_gain);
+            let target_master = if self.mixer.stem_taps_active() {
+                1.0
+            } else {
+                self.auto_master_volume.unwrap_or(self.target_master_gain)
+            };
             self.scratch_left[..chunk_frames].fill(0.0);
             self.scratch_right[..chunk_frames].fill(0.0);
             self.mixer.metronome.begin_block(chunk_frames);
@@ -2596,34 +2693,36 @@ impl AudioEngine {
                 }
             }
 
-            self.master_delay.process_block(
-                &mut self.scratch_left,
-                &mut self.scratch_right,
-                chunk_frames,
-            );
-            self.master_reverb.process_block(
-                &mut self.scratch_left,
-                &mut self.scratch_right,
-                chunk_frames,
-            );
-            // Master-bus inserts run after the built-in delay/reverb and
-            // before the master gain, so the click (mixed in below, delayed
-            // by the full output latency) is never colored by them.
-            self.mixer.clap_rack.process_effect_in_place(
-                daw_core::MASTER_BUS_ID,
-                &mut self.scratch_left,
-                &mut self.scratch_right,
-                chunk_frames,
-                Some(&master_transport),
-            );
-            let latency = self.output_latency_frames();
-            self.mixer.metronome.mix_into(
-                &mut self.scratch_left,
-                &mut self.scratch_right,
-                chunk_frames,
-                latency,
-            );
-            self.render_preview(chunk_frames);
+            if !self.mixer.stem_taps_active() {
+                self.master_delay.process_block(
+                    &mut self.scratch_left,
+                    &mut self.scratch_right,
+                    chunk_frames,
+                );
+                self.master_reverb.process_block(
+                    &mut self.scratch_left,
+                    &mut self.scratch_right,
+                    chunk_frames,
+                );
+                // Master-bus inserts run after the built-in delay/reverb and
+                // before the master gain, so the click (mixed in below, delayed
+                // by the full output latency) is never colored by them.
+                self.mixer.clap_rack.process_effect_in_place(
+                    daw_core::MASTER_BUS_ID,
+                    &mut self.scratch_left,
+                    &mut self.scratch_right,
+                    chunk_frames,
+                    Some(&master_transport),
+                );
+                let latency = self.output_latency_frames();
+                self.mixer.metronome.mix_into(
+                    &mut self.scratch_left,
+                    &mut self.scratch_right,
+                    chunk_frames,
+                    latency,
+                );
+                self.render_preview(chunk_frames);
+            }
 
             let out_slice =
                 &mut output[frame_offset * channels..(frame_offset + chunk_frames) * channels];
@@ -2635,7 +2734,11 @@ impl AudioEngine {
                 let l = self.scratch_left[i] * self.current_master_gain;
                 let r = self.scratch_right[i] * self.current_master_gain;
                 // Master mono check, smoothed in/out, before soft-clipping.
-                let mono_target = if self.master_mono { 1.0 } else { 0.0 };
+                let mono_target = if self.master_mono && !self.mixer.stem_taps_active() {
+                    1.0
+                } else {
+                    0.0
+                };
                 self.master_mono_current +=
                     (mono_target - self.master_mono_current) * self.gain_smooth_coeff;
                 let (l, r) = if self.master_mono_current > 0.0 {
@@ -2650,7 +2753,7 @@ impl AudioEngine {
                 peak_right = peak_right.max(r.abs());
                 self.loudness.push_frame(l, r);
 
-                let (l, r) = if self.output_soft_clip {
+                let (l, r) = if self.output_soft_clip && !self.mixer.stem_taps_active() {
                     (soft_clip(l), soft_clip(r))
                 } else {
                     (l, r)
@@ -6862,6 +6965,34 @@ mod tests {
             offline.mixer.channels[0].delay_capacity() >= 196_000,
             "offline engines still preallocate every line"
         );
+    }
+
+    #[test]
+    fn stem_tap_of_the_only_track_matches_the_master_mix() {
+        let mut project = Project::demo_4bar();
+        project.master_delay.enabled = false;
+        project.master_reverb.enabled = false;
+        project.master_volume = 1.0;
+        project.tracks[0].pan_automation.enabled = true;
+        project.tracks[0].pan_automation.insert_point(0, -0.6);
+        project.tracks[0].pan_automation.insert_point(960, 0.4);
+        let (mut tapped, mut tapped_ch) = AudioEngine::from_project(48_000, &project);
+        let (mut master, mut master_ch) = AudioEngine::from_project(48_000, &project);
+        let track = project.tracks[0].id;
+        tapped.set_stem_taps(&[track]);
+        for channels in [&mut tapped_ch, &mut master_ch] {
+            channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+        }
+        let mut tapped_out = vec![0.0_f32; 4096 * 2];
+        let mut master_out = vec![0.0_f32; 4096 * 2];
+        tapped.render_interleaved_f32(&mut tapped_out, 2);
+        master.render_interleaved_f32(&mut master_out, 2);
+        let diff = tapped_out
+            .iter()
+            .zip(&master_out)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(diff < 1e-6, "tap must equal the master mix: {diff}");
     }
 
     #[test]

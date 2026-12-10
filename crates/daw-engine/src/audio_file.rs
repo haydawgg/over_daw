@@ -579,6 +579,27 @@ impl AudioBufferCache {
         )
     }
 
+    /// Stem renders: resolve only the audible closure's clips, so an
+    /// unselected track's missing media cannot fail the range.
+    pub(crate) fn build_export_schedule_for_tracks(
+        &mut self,
+        project: &Project,
+        start_tick: u64,
+        end_tick: u64,
+        tracks: &[u64],
+    ) -> (AudioClipSchedule, Vec<MissingMedia>) {
+        self.build_schedule_for(
+            project,
+            |track, clip| {
+                tracks.contains(&track.id)
+                    && clip.gain > 0.0
+                    && clip.start_tick < end_tick
+                    && clip.start_tick.saturating_add(clip.length_ticks) > start_tick
+            },
+            true,
+        )
+    }
+
     /// Builds a schedule using only media already resolved by the loader.
     pub fn build_cached_schedule(
         &mut self,

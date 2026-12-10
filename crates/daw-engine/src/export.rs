@@ -403,7 +403,8 @@ pub fn export_project_to_wav_with_options(
         options,
         false,
         TrackRenderFlags {
-            dry_muted_ids: &[],
+            stem_taps: &[],
+            audible_ids: &[],
             is_track_render: false,
         },
     )
@@ -427,54 +428,69 @@ pub fn export_tracks_to_wav(
     options: ExportOptions<'_>,
     track_ids: &[u64],
 ) -> Result<ExportSummary, ExportError> {
-    let mut render_project = project.clone();
-    // Selecting a return track stems its wet signal. Retention is a
-    // fixpoint: the selected tracks and returns, every track sending to a
-    // retained return, every member of a retained group, and every
-    // sidechain source of a retained track — so group feeders keep their
-    // members (and their wet audio) instead of rendering silence. The
-    // group of a retained member is NOT pulled in: a member sending
-    // directly to a return taps pre-group, and the group would otherwise
-    // leak its dry mix into the return stem.
-    let selected_returns: Vec<u64> = project
-        .tracks
+    let mut taps: Vec<u64> = Vec::new();
+    for &id in track_ids {
+        if id != 0 && project.track(id).is_some() && !taps.contains(&id) {
+            taps.push(id);
+        }
+    }
+    if taps.is_empty() {
+        return Err(ExportError::EmptyRange);
+    }
+    // A selected bus already contains its members: keep only the outermost
+    // tap so selecting a group and one of its tracks does not double it.
+    let mut index = 0;
+    while index < taps.len() {
+        let mut bus = project
+            .track(taps[index])
+            .and_then(|track| track.output_bus);
+        let mut covered = false;
+        while let Some(id) = bus {
+            if taps.contains(&id) {
+                covered = true;
+                break;
+            }
+            bus = project.track(id).and_then(|track| track.output_bus);
+        }
+        if covered {
+            taps.remove(index);
+        } else {
+            index += 1;
+        }
+    }
+
+    // Audible closure: selected nodes, members of selected groups, senders
+    // into selected returns, and sidechain sources of audible inserts all
+    // have to stay unmuted for the tapped node to render exactly as in the
+    // full mix. Their dry master sum is irrelevant — the tap replaces it.
+    let selected_returns: Vec<u64> = taps
         .iter()
-        .filter(|track| track.is_return() && track_ids.contains(&track.id))
-        .map(|track| track.id)
+        .copied()
+        .filter(|id| project.track(*id).is_some_and(daw_core::Track::is_return))
         .collect();
-    let mut retained: Vec<u64> = track_ids.to_vec();
+    let mut audible = taps.clone();
     loop {
         let mut grew = false;
         for track in &project.tracks {
-            if retained.contains(&track.id) {
+            if audible.contains(&track.id) {
                 continue;
             }
-            let sends_to_retained_return = !selected_returns.is_empty()
+            let member_of_audible_bus = track.output_bus.is_some_and(|bus| audible.contains(&bus));
+            let sends_to_selected_return = !selected_returns.is_empty()
                 && track
                     .sends
                     .iter()
                     .any(|send| selected_returns.contains(&send.return_id) && send.level > 0.0);
-            let member_of_retained_group =
-                track.output_bus.is_some_and(|bus| retained.contains(&bus));
-            // Sidechain dependencies: a retained non-frozen track's active
-            // insert effects keyed by this track need it rendered (dry-muted
-            // below) so ducking survives the stem. A group source pulls its
-            // members in via `member_of_retained_group` on the next pass.
-            // Deliberately NOT retained: the group of a retained member —
-            // a member sending directly to a selected return taps pre-group,
-            // and retaining its group would leak the group's whole dry mix
-            // into the return stem.
-            let sidechain_source_of_retained = project.tracks.iter().any(|consumer| {
-                retained.contains(&consumer.id)
+            let sidechain_source_of_audible = project.tracks.iter().any(|consumer| {
+                audible.contains(&consumer.id)
                     && !consumer.is_frozen()
                     && consumer
                         .clap_effects
                         .iter()
                         .any(|cfg| !cfg.bypassed && cfg.sidechain_track_id == Some(track.id))
             });
-            if sends_to_retained_return || member_of_retained_group || sidechain_source_of_retained
-            {
-                retained.push(track.id);
+            if member_of_audible_bus || sends_to_selected_return || sidechain_source_of_audible {
+                audible.push(track.id);
                 grew = true;
             }
         }
@@ -482,77 +498,9 @@ pub fn export_tracks_to_wav(
             break;
         }
     }
-    // Feeders (tracks sending to a selected return) keep their real fader,
-    // pan, automation, pre/post-fader sends and group routing; only their
-    // dry master sum is suppressed, via `dry_muted` on the offline engine.
-    let feeder_ids: Vec<u64> = project
-        .tracks
-        .iter()
-        .filter(|track| {
-            !track.is_return()
-                && track
-                    .sends
-                    .iter()
-                    .any(|send| selected_returns.contains(&send.return_id) && send.level > 0.0)
-        })
-        .map(|track| track.id)
-        .collect();
-    // Every retained track that was not explicitly selected is dry-muted:
-    // feeders, pulled-in group members, and sidechain sources still render
-    // (sends, group summing, and sidechain taps are unaffected — `dry_muted`
-    // only gates the Master sum), but none of them can leak dry signal into
-    // a stem. Members routing into a selected group stay un-muted so they
-    // sum into that group exactly as in the full mix.
-    let dry_muted_ids: Vec<u64> = project
-        .tracks
-        .iter()
-        .filter(|track| {
-            retained.contains(&track.id)
-                && !track_ids.contains(&track.id)
-                && !track.output_bus.is_some_and(|bus| track_ids.contains(&bus))
-        })
-        .map(|track| track.id)
-        .collect();
-    render_project.tracks.retain(|track| {
-        retained.contains(&track.id) && (!track.is_return() || selected_returns.contains(&track.id))
-    });
-    if render_project.tracks.is_empty() {
-        return Err(ExportError::EmptyRange);
-    }
-    let retained_ids: Vec<u64> = render_project.tracks.iter().map(|track| track.id).collect();
-
-    for track in &mut render_project.tracks {
-        track.solo = false;
-        if !track.is_return() && feeder_ids.contains(&track.id) {
-            // Feeder: keep only sends to the selected returns, untouched
-            // (level, pre/post-fader). Dry output is suppressed by the
-            // engine's `dry_muted`, not by rewriting the track.
-            track
-                .sends
-                .retain(|send| selected_returns.contains(&send.return_id));
-            continue;
-        }
-        track.muted = false;
-        track.sends.clear();
-        // Members whose group is not part of this render fall back to
-        // Master instead of summing into a bus that does not exist.
-        if track
-            .output_bus
-            .is_some_and(|bus| !retained_ids.contains(&bus))
-        {
-            track.output_bus = None;
-        }
-    }
-    render_project.master_volume = 1.0;
-    render_project.master_delay.enabled = false;
-    render_project.master_reverb.enabled = false;
-    render_project.master_effects.clear();
-    // A stem is the track as mixed, never folded to mono by a mix-only
-    // compatibility check.
-    render_project.master_mono = false;
 
     render_to_wav(
-        &render_project,
+        project,
         project,
         path,
         config,
@@ -561,7 +509,8 @@ pub fn export_tracks_to_wav(
         // stem encodes clamp to [-1, 1] instead of feeding >0 dBFS onward.
         config.effective_format() == ExportFormat::Wav(WavFormat::Float32),
         TrackRenderFlags {
-            dry_muted_ids: &dry_muted_ids,
+            stem_taps: &taps,
+            audible_ids: &audible,
             is_track_render: true,
         },
     )
@@ -569,7 +518,10 @@ pub fn export_tracks_to_wav(
 
 /// Per-render flags for [`render_to_wav`] track/stem renders.
 struct TrackRenderFlags<'a> {
-    dry_muted_ids: &'a [u64],
+    /// Nodes whose output replaces the master mix (empty = master render).
+    stem_taps: &'a [u64],
+    /// Tracks kept unmuted so the tapped nodes render as in the full mix.
+    audible_ids: &'a [u64],
     is_track_render: bool,
 }
 
@@ -920,7 +872,37 @@ fn render_to_wav_inner(
         return Err(ExportError::DestinationExists);
     }
     let sample_rate = config.sample_rate.clamp(8_000, 192_000);
-    let (start_tick, end_tick) = config.range.bounds(render_project);
+    let (start_tick, end_tick) =
+        if track_flags.stem_taps.is_empty() {
+            config.range.bounds(render_project)
+        } else {
+            match config.range {
+                ExportRange::LoopRegion => {
+                    let region = render_project.transport.loop_region;
+                    (region.start_tick, region.end_tick)
+                }
+                ExportRange::FullSong => {
+                    let end =
+                        render_project
+                            .tracks
+                            .iter()
+                            .filter(|track| track_flags.audible_ids.contains(&track.id))
+                            .flat_map(|track| {
+                                track
+                                    .clips
+                                    .iter()
+                                    .map(|clip| clip.start_tick.saturating_add(clip.length_ticks))
+                                    .chain(track.playback_audio_clips().iter().map(|clip| {
+                                        clip.start_tick.saturating_add(clip.length_ticks)
+                                    }))
+                            })
+                            .max()
+                            .filter(|&tick| tick > 0)
+                            .unwrap_or(render_project.transport.loop_region.end_tick);
+                    (0, end)
+                }
+            }
+        };
 
     if end_tick <= start_tick {
         return Err(ExportError::EmptyRange);
@@ -959,8 +941,16 @@ fn render_to_wav_inner(
 
     let mut buffer_cache = AudioBufferCache::default();
     // Include media before the range when pre-rolling effects and instruments.
-    let (audio_schedule, warnings) =
-        buffer_cache.build_export_schedule(render_project, 0, end_tick);
+    let (audio_schedule, warnings) = if track_flags.stem_taps.is_empty() {
+        buffer_cache.build_export_schedule(render_project, 0, end_tick)
+    } else {
+        buffer_cache.build_export_schedule_for_tracks(
+            render_project,
+            0,
+            end_tick,
+            track_flags.audible_ids,
+        )
+    };
     if !warnings.is_empty() && !options.allow_missing_media {
         return Err(ExportError::MissingMedia(warnings));
     }
@@ -975,8 +965,8 @@ fn render_to_wav_inner(
     if preserve_headroom || track_flags.is_track_render {
         engine.disable_output_soft_clip();
     }
-    for track_id in track_flags.dry_muted_ids {
-        engine.set_track_dry_muted(*track_id, true);
+    if !track_flags.stem_taps.is_empty() {
+        engine.prepare_stem_render(track_flags.stem_taps, track_flags.audible_ids);
     }
 
     let any_solo = render_project
@@ -984,16 +974,21 @@ fn render_to_wav_inner(
         .iter()
         .take(MAX_TRACKS)
         .any(|track| track.solo && !track.is_return());
+    let rendering_stems = !track_flags.stem_taps.is_empty();
     for track in render_project
         .tracks
         .iter()
         .take(MAX_TRACKS)
         .filter(|track| {
             !track.is_frozen()
-                && !track.muted
-                && (!any_solo
-                    || track.is_return()
-                    || daw_core::Track::solo_audible(track, &render_project.tracks))
+                && (if rendering_stems {
+                    track_flags.audible_ids.contains(&track.id)
+                } else {
+                    !track.muted
+                        && (!any_solo
+                            || track.is_return()
+                            || daw_core::Track::solo_audible(track, &render_project.tracks))
+                })
         })
     {
         let effects = track
@@ -1057,47 +1052,50 @@ fn render_to_wav_inner(
     }
 
     // Master-bus inserts ride the dedicated master slot (never a track slot).
-    for (index, cfg) in render_project.master_effects.iter().enumerate() {
-        if cfg.bypassed {
-            continue;
-        }
-        let role = ClapPluginRole::Effect(index as u8);
-        let plugin_error = |source| ExportError::Clap {
-            track_id: daw_core::MASTER_BUS_ID,
-            plugin_id: cfg.plugin_id.clone(),
-            source,
-        };
-        let expanded = crate::sample_refs::expand_for_plugin(
-            &cfg.plugin_id,
-            &cfg.state_blob,
-            &mut sample_cache,
-        )
-        .map_err(|err| plugin_error(ClapHostError::State(err.to_string())))?;
-        let state_opt = (!expanded.is_empty()).then_some(expanded.as_ref());
-        let (loaded, node) = LoadedClapPlugin::load_from_path(
-            Path::new(&cfg.bundle_path),
-            &cfg.plugin_id,
-            &cfg.plugin_name,
-            role,
-            sample_rate,
-            MAX_BLOCK_FRAMES,
-            state_opt,
-        )
-        .map_err(plugin_error)?;
-        channels
-            .clap_cmd_tx
-            .push(ClapTrackCommand::SetNode {
+    // Stems tap the pre-master nodes, so they do not mount master inserts.
+    if track_flags.stem_taps.is_empty() {
+        for (index, cfg) in render_project.master_effects.iter().enumerate() {
+            if cfg.bypassed {
+                continue;
+            }
+            let role = ClapPluginRole::Effect(index as u8);
+            let plugin_error = |source| ExportError::Clap {
+                track_id: daw_core::MASTER_BUS_ID,
+                plugin_id: cfg.plugin_id.clone(),
+                source,
+            };
+            let expanded = crate::sample_refs::expand_for_plugin(
+                &cfg.plugin_id,
+                &cfg.state_blob,
+                &mut sample_cache,
+            )
+            .map_err(|err| plugin_error(ClapHostError::State(err.to_string())))?;
+            let state_opt = (!expanded.is_empty()).then_some(expanded.as_ref());
+            let (loaded, node) = LoadedClapPlugin::load_from_path(
+                Path::new(&cfg.bundle_path),
+                &cfg.plugin_id,
+                &cfg.plugin_name,
+                role,
+                sample_rate,
+                MAX_BLOCK_FRAMES,
+                state_opt,
+            )
+            .map_err(plugin_error)?;
+            channels
+                .clap_cmd_tx
+                .push(ClapTrackCommand::SetNode {
+                    track_id: daw_core::MASTER_BUS_ID,
+                    role,
+                    node: Some(node),
+                })
+                .map_err(|_| plugin_error(ClapHostError::TrackCapacityReached))?;
+            let _ = channels.clap_cmd_tx.push(ClapTrackCommand::SetSidechain {
                 track_id: daw_core::MASTER_BUS_ID,
                 role,
-                node: Some(node),
-            })
-            .map_err(|_| plugin_error(ClapHostError::TrackCapacityReached))?;
-        let _ = channels.clap_cmd_tx.push(ClapTrackCommand::SetSidechain {
-            track_id: daw_core::MASTER_BUS_ID,
-            role,
-            source_track_id: cfg.sidechain_track_id,
-        });
-        mounted_claps.push((daw_core::MASTER_BUS_ID, cfg.sidechain_track_id, loaded));
+                source_track_id: cfg.sidechain_track_id,
+            });
+            mounted_claps.push((daw_core::MASTER_BUS_ID, cfg.sidechain_track_id, loaded));
+        }
     }
 
     // Normalization renders once into memory, measures loudness/peak, then
@@ -1636,7 +1634,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(selected.frames_written, 6_000 + 2_000);
+        assert_eq!(selected.frames_written, 6_000 + 2_000, "{selected:?}");
         assert!(selected.peak_amplitude > 0.01);
         assert_eq!(selected, dry);
         assert_eq!(
