@@ -36,8 +36,8 @@ pub use model::{
     MAX_MODULATORS, MAX_NOTE_FX, MAX_PARAM_LANES, MAX_RETURNS, MAX_SCHEDULED_AUDIO_CLIPS,
     MAX_TRACK_EFFECTS, MAX_TRACKS, Marker, MasterDelayParams, MasterReverbParams, MidiControlKind,
     MidiControlPoint, MidiNote, MidiTake, ModSource, ModTarget, NoteFxConfig, ParamLane, Project,
-    SendLane, SynthPatch, TRACK_COLOR_COUNT, Track, TrackKind, TrackModulator, TrackSend,
-    TransportState, WarpMarker, Waveform, automation_curve, automation_value,
+    SendLane, StretchMode, SynthPatch, TRACK_COLOR_COUNT, Track, TrackKind, TrackModulator,
+    TrackSend, TransportState, WarpMarker, Waveform, automation_curve, automation_value,
     thin_automation_points,
 };
 pub use shared::Shared;

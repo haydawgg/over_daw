@@ -3140,7 +3140,12 @@ fn render_track_audio_clips(
             .filter(|&le| le > clip_start_sample && le <= clip_end_sample);
 
         let buf_sr_f = f64::from(clip.buffer.sample_rate);
-        let ratio = buf_sr_f / f64::from(eng_sr);
+        let playback_rate = if clip.playback_rate.is_finite() && clip.playback_rate > 0.0 {
+            clip.playback_rate.clamp(0.125, 8.0)
+        } else {
+            1.0
+        };
+        let ratio = (buf_sr_f / f64::from(eng_sr)) * playback_rate;
         let offset_samples = clip.offset_secs.max(0.0) * buf_sr_f;
         let gain = clip.gain;
         let fade_in = if clip.fade_in_ticks > 0 {
@@ -3259,7 +3264,7 @@ fn render_track_audio_clips(
 /// of aliasing. Stack-only, allocation-free; taps outside the buffer
 /// are skipped (the clip-edge de-click envelope covers the boundary).
 #[inline]
-fn sinc_at(samples: &[f32], src_pos: f64, step: f64) -> f32 {
+pub(crate) fn sinc_at(samples: &[f32], src_pos: f64, step: f64) -> f32 {
     const HALF: isize = 16;
     let fc = 0.45 / step.max(1.0);
     let center = src_pos.floor() as isize;
@@ -3291,7 +3296,7 @@ fn sinc_at(samples: &[f32], src_pos: f64, step: f64) -> f32 {
 /// treating samples outside the buffer as silence. Much less aliasing than linear
 /// interpolation when a clip's sample rate differs from the engine's.
 #[inline]
-fn hermite_at(samples: &[f32], index: usize, frac: f32) -> f32 {
+pub(crate) fn hermite_at(samples: &[f32], index: usize, frac: f32) -> f32 {
     let at = |i: Option<usize>| i.and_then(|i| samples.get(i)).copied().unwrap_or(0.0);
     let y1 = at(Some(index));
     if frac == 0.0 {
@@ -3880,6 +3885,68 @@ mod tests {
         };
         let (left, right) = render(&panned);
         assert!(left > 0.01 && right < 1e-4, "hard left: {left} {right}");
+    }
+
+    #[test]
+    fn repitch_clip_plays_an_octave_up_through_the_schedule() {
+        use std::sync::Arc;
+
+        use daw_core::StretchMode;
+
+        let rate = 48_000_u32;
+        let source = Arc::new(daw_core::DecodedAudio {
+            sample_rate: rate,
+            left: (0..rate)
+                .map(|i| (std::f32::consts::TAU * 220.0 * i as f32 / rate as f32).sin() * 0.4)
+                .collect(),
+            right: (0..rate)
+                .map(|i| (std::f32::consts::TAU * 220.0 * i as f32 / rate as f32).sin() * 0.4)
+                .collect(),
+            peaks: Vec::new(),
+        });
+        let mut project = Project::default();
+        project.tracks[0].clips.clear();
+        let track = project.tracks[0].id;
+        let clip = project
+            .add_audio_clip(track, "Sine", "sine.wav", 0, 1_920)
+            .unwrap();
+        {
+            let stored = project.audio_clip_mut(track, clip).unwrap();
+            stored.duration_secs = Some(1.0);
+            stored.pitch_semitones = 12;
+            stored.stretch_mode = StretchMode::Repitch;
+        }
+        let mut cache = crate::AudioBufferCache::default();
+        cache.insert("sine.wav", Arc::clone(&source));
+        let (schedule, warnings) = cache.build_schedule(&project);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(schedule.clips.len(), 1);
+        assert!(
+            (schedule.clips[0].playback_rate - 2.0).abs() < 1e-6,
+            "octave up doubles the source rate: {}",
+            schedule.clips[0].playback_rate
+        );
+
+        let (mut engine, mut channels) =
+            AudioEngine::from_project_with_audio(rate, &project, schedule);
+        channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+        let mut out = vec![0.0_f32; 20_000 * 2];
+        assert_no_alloc(|| engine.render_interleaved_f32(&mut out, 2));
+        let mono: Vec<f32> = out
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|frame| frame[0])
+            .collect();
+        let crossings = mono[2_000..18_000]
+            .windows(2)
+            .filter(|pair| pair[0] <= 0.0 && pair[1] > 0.0)
+            .count();
+        let hz = crossings as f32 * rate as f32 / 16_000.0;
+        assert!(
+            (hz - 440.0).abs() < 30.0,
+            "expected ~440 Hz after +12 st repitch, got {hz}"
+        );
     }
 
     #[test]
@@ -4613,6 +4680,7 @@ mod tests {
                 fade_out_ticks: 0,
                 fade_in_curve: daw_core::FadeCurve::EqualPower,
                 fade_out_curve: daw_core::FadeCurve::EqualPower,
+                playback_rate: 1.0,
                 buffer,
             }],
         };
@@ -4655,6 +4723,7 @@ mod tests {
                 fade_out_ticks: 480, // 0.25 s
                 fade_in_curve: daw_core::FadeCurve::EqualPower,
                 fade_out_curve: daw_core::FadeCurve::EqualPower,
+                playback_rate: 1.0,
                 buffer: decoded,
             }],
         }));
@@ -4704,6 +4773,7 @@ mod tests {
                 fade_out_ticks: 480,
                 fade_in_curve: daw_core::FadeCurve::EqualPower,
                 fade_out_curve: daw_core::FadeCurve::EqualPower,
+                playback_rate: 1.0,
                 buffer: Arc::new(DecodedAudio {
                     sample_rate: rate,
                     left: source.clone(),
@@ -4829,6 +4899,7 @@ mod tests {
                 fade_out_ticks: 0,
                 fade_in_curve: daw_core::FadeCurve::EqualPower,
                 fade_out_curve: daw_core::FadeCurve::EqualPower,
+                playback_rate: 1.0,
                 buffer: Arc::clone(&decoded),
             }],
         };
@@ -4844,6 +4915,7 @@ mod tests {
                 fade_out_ticks: 0,
                 fade_in_curve: daw_core::FadeCurve::EqualPower,
                 fade_out_curve: daw_core::FadeCurve::EqualPower,
+                playback_rate: 1.0,
                 buffer: Arc::clone(&decoded),
             }],
         });
@@ -5135,6 +5207,7 @@ mod tests {
                 fade_out_ticks: 0,
                 fade_in_curve: daw_core::FadeCurve::EqualPower,
                 fade_out_curve: daw_core::FadeCurve::EqualPower,
+                playback_rate: 1.0,
                 buffer,
             }],
         };
@@ -5357,6 +5430,7 @@ mod tests {
                 fade_out_ticks: 0,
                 fade_in_curve: daw_core::FadeCurve::EqualPower,
                 fade_out_curve: daw_core::FadeCurve::EqualPower,
+                playback_rate: 1.0,
                 buffer: Arc::new(daw_core::DecodedAudio {
                     sample_rate: 48_000,
                     left: samples.clone(),
@@ -5789,6 +5863,7 @@ mod tests {
                     fade_out_ticks: 0,
                     fade_in_curve: daw_core::FadeCurve::EqualPower,
                     fade_out_curve: daw_core::FadeCurve::EqualPower,
+                    playback_rate: 1.0,
                     buffer: Arc::clone(&buffer),
                 })
                 .collect(),
@@ -5877,6 +5952,7 @@ mod tests {
                 fade_out_ticks: 0,
                 fade_in_curve: daw_core::FadeCurve::EqualPower,
                 fade_out_curve: daw_core::FadeCurve::EqualPower,
+                playback_rate: 1.0,
                 buffer,
             }],
         };
@@ -6476,6 +6552,7 @@ mod tests {
                     fade_out_ticks: 0,
                     fade_in_curve: daw_core::FadeCurve::EqualPower,
                     fade_out_curve: daw_core::FadeCurve::EqualPower,
+                    playback_rate: 1.0,
                     buffer,
                 }],
             };

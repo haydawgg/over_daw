@@ -63,6 +63,12 @@ impl ClipboardItem {
                     if !clip.gain.is_finite() {
                         clip.gain = 1.0;
                     }
+                    clip.pitch_semitones = clip.pitch_semitones.clamp(-24, 24);
+                    clip.detune_cents = if clip.detune_cents.is_finite() {
+                        clip.detune_cents.clamp(-100.0, 100.0)
+                    } else {
+                        0.0
+                    };
                     if clip.duration_secs.is_some_and(|secs| !secs.is_finite()) {
                         clip.duration_secs = None;
                     }

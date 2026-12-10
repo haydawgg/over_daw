@@ -224,6 +224,9 @@ impl DawApp {
                     muted: false,
                     color: None,
                     warp_markers: Vec::new(),
+                    pitch_semitones: 0,
+                    detune_cents: 0.0,
+                    stretch_mode: daw_core::StretchMode::Spectral,
                 });
                 self.timeline.selection.retain(|&(id, _)| id != track_id);
                 if self.selected_track_id == Some(track_id) {

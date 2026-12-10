@@ -280,7 +280,13 @@ fn describe_track_change(b: &Track, a: &Track) -> String {
         if old.takes != clip.takes || old.active_take != clip.active_take {
             return "Comp Take".to_owned();
         }
-        return if old.warp_markers != clip.warp_markers {
+        return if (old.pitch_semitones, old.detune_cents)
+            != (clip.pitch_semitones, clip.detune_cents)
+        {
+            "Clip Pitch"
+        } else if old.stretch_mode != clip.stretch_mode {
+            "Stretch Mode"
+        } else if old.warp_markers != clip.warp_markers {
             "Warp Markers"
         } else if old.follow_tempo != clip.follow_tempo {
             "Follow Tempo"

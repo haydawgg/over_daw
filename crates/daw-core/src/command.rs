@@ -223,6 +223,9 @@ pub struct ScheduledAudioClip {
     pub fade_out_ticks: u64,
     pub fade_in_curve: crate::model::FadeCurve,
     pub fade_out_curve: crate::model::FadeCurve,
+    /// Source playback rate multiplier (1.0 = natural). Repitch mode uses
+    /// this to shift pitch and speed together without an offline render.
+    pub playback_rate: f64,
     pub buffer: Arc<DecodedAudio>,
 }
 

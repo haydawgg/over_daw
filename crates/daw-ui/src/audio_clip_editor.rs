@@ -156,6 +156,91 @@ impl AudioClipEditor {
             }
 
             ui.separator();
+            ui.label("Stretch");
+            let mut chosen_mode = None;
+            theme::Dropdown::new(
+                "audio_clip_stretch_mode",
+                snapshot.stretch_mode.label(),
+            )
+            .small()
+            .width(92.0)
+            .tooltip("Spectral: independent pitch/time · Repitch: tape-style · Beats: transient slicing")
+            .show(ui, |ui| {
+                for mode in daw_core::StretchMode::ALL {
+                    if ui
+                        .selectable_label(snapshot.stretch_mode == mode, mode.label())
+                        .clicked()
+                    {
+                        chosen_mode = Some(mode);
+                        ui.close();
+                    }
+                }
+            });
+            if let Some(mode) = chosen_mode
+                && let Some(clip) = project.audio_clip_mut(track_id, clip_id)
+                && clip.stretch_mode != mode
+            {
+                clip.stretch_mode = mode;
+                out.audio_clips_dirty = true;
+                out.discrete_edited = true;
+            }
+
+            ui.separator();
+            ui.label("Pitch");
+            let mut pitch = i32::from(snapshot.pitch_semitones);
+            let pitch_resp = ui
+                .add(
+                    egui::DragValue::new(&mut pitch)
+                        .range(-24..=24)
+                        .speed(0.1)
+                        .suffix(" st"),
+                )
+                .on_hover_text("Non-destructive transpose (double-click to reset)");
+            if pitch_resp.double_clicked() {
+                pitch = 0;
+            }
+            if (pitch_resp.changed() || pitch_resp.double_clicked())
+                && let Some(clip) = project.audio_clip_mut(track_id, clip_id)
+            {
+                clip.pitch_semitones = i8::try_from(pitch).unwrap_or(0).clamp(-24, 24);
+                out.audio_clips_dirty = true;
+            }
+            crate::track_slider_undo(
+                &pitch_resp,
+                &mut out.gesture_active,
+                &mut out.discrete_edited,
+            );
+
+            ui.label("Detune");
+            let mut detune = snapshot.detune_cents;
+            let detune_resp = ui
+                .add(
+                    egui::DragValue::new(&mut detune)
+                        .range(-100.0..=100.0)
+                        .speed(0.2)
+                        .suffix(" ct"),
+                )
+                .on_hover_text("Fine tuning in cents (double-click to reset)");
+            if detune_resp.double_clicked() {
+                detune = 0.0;
+            }
+            if (detune_resp.changed() || detune_resp.double_clicked())
+                && let Some(clip) = project.audio_clip_mut(track_id, clip_id)
+            {
+                clip.detune_cents = if detune.is_finite() {
+                    detune.clamp(-100.0, 100.0)
+                } else {
+                    0.0
+                };
+                out.audio_clips_dirty = true;
+            }
+            crate::track_slider_undo(
+                &detune_resp,
+                &mut out.gesture_active,
+                &mut out.discrete_edited,
+            );
+
+            ui.separator();
             if ui
                 .add(
                     Button::new("Slice to Sampler")
