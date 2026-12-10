@@ -192,12 +192,13 @@ impl TempoClipRender {
         let rate = source.sample_rate;
         let secs_start = clip.source_secs_at_cycle_offset(offset_start, tempo);
         let secs_end = clip.source_secs_at_cycle_offset(offset_end, tempo);
-        let first_cycle_end = clip.start_tick.saturating_add(clip.loop_cycle_ticks());
+        let cycle = clip.loop_cycle_ticks();
         let mut points: Vec<(u64, f64)> = Vec::with_capacity(clip.warp_markers.len() + 2);
         points.push((iter_start_tick, secs_start));
         for marker in &clip.warp_markers {
-            if marker.clip_tick > clip.start_tick && marker.clip_tick < first_cycle_end {
-                let shifted = cycle_start.saturating_add(marker.clip_tick - clip.start_tick);
+            // Markers are clip-relative; first-cycle pins repeat every cycle.
+            if marker.offset_ticks > 0 && marker.offset_ticks < cycle {
+                let shifted = cycle_start.saturating_add(marker.offset_ticks);
                 if shifted > iter_start_tick && shifted < iter_end_tick {
                     points.push((shifted, marker.source_secs));
                 }
@@ -371,7 +372,7 @@ mod tests {
         // half compresses to 0.5 s of timeline, the second stretches to 1.5 s.
         clip.warp_markers = vec![daw_core::WarpMarker {
             source_secs: 1.0,
-            clip_tick: u64::from(PPQ),
+            offset_ticks: u64::from(PPQ),
         }];
         let render = TempoClipRender::new(&clip, &tempo, &source(2)).unwrap();
         assert_eq!(render.spans, vec![(1_000, 500), (1_000, 1_500)]);

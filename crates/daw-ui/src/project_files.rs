@@ -405,7 +405,8 @@ impl DawApp {
             self.update_dirty_state();
             self.set_status(
                 format!(
-                    "Relinked {relinked} plug-in(s) to this computer's installed copies                      (matched by plug-in ID)"
+                    "Relinked {relinked} plug-in(s) to this computer's installed copies \
+                     (matched by plug-in ID)"
                 ),
                 false,
                 ui_time,

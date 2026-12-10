@@ -915,8 +915,9 @@ impl AudioClip {
         let mut points: Vec<(u64, f64)> = Vec::with_capacity(self.warp_markers.len() + 2);
         points.push((self.start_tick, self.offset_secs));
         for marker in &self.warp_markers {
-            if marker.clip_tick > self.start_tick && marker.clip_tick < window_end {
-                points.push((marker.clip_tick, marker.source_secs));
+            let tick = self.start_tick.saturating_add(marker.offset_ticks);
+            if marker.offset_ticks > 0 && tick < window_end {
+                points.push((tick, marker.source_secs));
             }
         }
         points.push((
@@ -973,20 +974,13 @@ impl AudioClip {
         self.clamp_fades();
     }
 
-    /// Shifts every warp marker by `delta_ticks` (clip moved earlier/later).
-    fn shift_warp_markers(&mut self, delta_ticks: i64) {
-        for marker in &mut self.warp_markers {
-            marker.clip_tick = marker.clip_tick.saturating_add_signed(delta_ticks);
-        }
-    }
-
     /// Keeps warp markers strictly increasing in both axes after a rescale
     /// that may have compressed two markers onto the same tick.
     fn dedup_warp_markers(&mut self) {
         let mut last: Option<WarpMarker> = None;
         self.warp_markers.retain(|m| {
             let keep = last.is_none_or(|prev| {
-                m.clip_tick > prev.clip_tick && m.source_secs > prev.source_secs
+                m.offset_ticks > prev.offset_ticks && m.source_secs > prev.source_secs
             });
             if keep {
                 last = Some(*m);
@@ -999,21 +993,15 @@ impl AudioClip {
     pub fn retime(&mut self, before: &TempoMap, after: &TempoMap, start_tick: u64) {
         // Pure moves never recompute length: follow-tempo clips keep their
         // tick length at any tempo, and an unchanged constant tempo can
-        // only shift the clip (warp markers follow it).
+        // only shift the clip (clip-relative warp markers move with it).
         if self.follow_tempo || (before == after && before.is_constant()) {
-            let delta = i64::try_from(start_tick).unwrap_or(i64::MAX)
-                - i64::try_from(self.start_tick).unwrap_or(i64::MAX);
             self.start_tick = start_tick;
-            if delta != 0 {
-                self.shift_warp_markers(delta);
-            }
             return;
         }
         if self.looped {
             // `duration_secs` is the source window of one cycle. A tempo
             // change rescales the cycle (and therefore the total length at
             // the same repetition count); the window seconds stay fixed.
-            let old_start = self.start_tick;
             let old_length = self.length_ticks.max(1);
             let old_cycle = self.loop_cycle_ticks();
             let cycle_secs = self.source_duration_secs(before);
@@ -1030,13 +1018,12 @@ impl AudioClip {
                 let old_cycle128 = u128::from(old_cycle.max(1));
                 let new_cycle128 = u128::from(new_cycle);
                 for marker in &mut self.warp_markers {
-                    let offset = u128::from(marker.clip_tick.saturating_sub(old_start));
+                    let offset = u128::from(marker.offset_ticks);
                     let cycle_index = offset / old_cycle128;
                     let within = offset % old_cycle128;
                     let scaled_within = within * new_cycle128 / old_cycle128;
                     let new_offset = cycle_index * new_cycle128 + scaled_within;
-                    marker.clip_tick =
-                        start_tick.saturating_add(u64::try_from(new_offset).unwrap_or(u64::MAX));
+                    marker.offset_ticks = u64::try_from(new_offset).unwrap_or(u64::MAX);
                 }
                 self.dedup_warp_markers();
             }
@@ -1055,7 +1042,6 @@ impl AudioClip {
             self.clamp_fades();
             return;
         }
-        let old_start = self.start_tick;
         let old_length = self.length_ticks.max(1);
         let start = before.tick_to_seconds(self.start_tick);
         let end = before.tick_to_seconds(self.end_tick());
@@ -1079,10 +1065,9 @@ impl AudioClip {
         }
         if !self.warp_markers.is_empty() {
             for marker in &mut self.warp_markers {
-                let offset = u128::from(marker.clip_tick.saturating_sub(old_start));
+                let offset = u128::from(marker.offset_ticks);
                 let scaled = offset * u128::from(self.length_ticks) / u128::from(old_length);
-                marker.clip_tick =
-                    start_tick.saturating_add(u64::try_from(scaled).unwrap_or(u64::MAX));
+                marker.offset_ticks = u64::try_from(scaled).unwrap_or(u64::MAX);
             }
             self.dedup_warp_markers();
         }
@@ -1453,11 +1438,31 @@ impl NoteFxConfig {
     }
 }
 
-/// A warp marker: source-audio position pinned to a clip tick.
+/// A warp marker: source-audio position pinned to a tick inside the clip.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct WarpMarker {
     pub source_secs: f64,
-    pub clip_tick: u64,
+    /// Ticks from the clip's `start_tick` (clip-relative, like note
+    /// starts), so moving a clip never touches its markers. Files before
+    /// format version 2 stored song-absolute `clip_tick`; they are
+    /// converted on load.
+    #[serde(alias = "clip_tick")]
+    pub offset_ticks: u64,
+}
+
+/// `clip`'s warp markers whose song tick lies strictly inside `(from, to)`,
+/// re-expressed relative to a piece starting at `from`.
+fn rebase_warp_markers(clip: &AudioClip, from: u64, to: u64) -> Vec<WarpMarker> {
+    clip.warp_markers
+        .iter()
+        .filter_map(|marker| {
+            let tick = clip.start_tick.saturating_add(marker.offset_ticks);
+            (tick > from && tick < to).then(|| WarpMarker {
+                offset_ticks: tick - from,
+                ..*marker
+            })
+        })
+        .collect()
 }
 
 /// A single instrument/MIDI + audio clip track in a project.
@@ -2027,7 +2032,7 @@ impl Default for TransportState {
 /// Current on-disk project schema version. Legacy files without
 /// `format_version` deserialize as 0 and upgrade silently; files from a
 /// newer version are rejected so they cannot be silently downgraded.
-pub const CURRENT_FORMAT_VERSION: u32 = 1;
+pub const CURRENT_FORMAT_VERSION: u32 = 2;
 
 /// Top-level DAW project document.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2221,6 +2226,10 @@ impl Project {
             notes.push(format!(
                 "replaced {repaired_floats} non-finite float value(s)"
             ));
+        }
+        if self.format_version < 2 {
+            // Format 2: warp markers became clip-relative.
+            self.migrate_warp_markers_to_clip_relative();
         }
         self.format_version = CURRENT_FORMAT_VERSION;
         if self.tracks.len() > MAX_TRACKS {
@@ -2624,11 +2633,11 @@ impl Project {
                 audio_clip
                     .warp_markers
                     .retain(|m| m.source_secs.is_finite() && m.source_secs >= 0.0);
-                audio_clip.warp_markers.sort_by_key(|m| m.clip_tick);
+                audio_clip.warp_markers.sort_by_key(|m| m.offset_ticks);
                 let mut last: Option<WarpMarker> = None;
                 audio_clip.warp_markers.retain(|m| {
                     let keep = last.is_none_or(|prev| {
-                        m.clip_tick > prev.clip_tick && m.source_secs > prev.source_secs
+                        m.offset_ticks > prev.offset_ticks && m.source_secs > prev.source_secs
                     });
                     if keep {
                         last = Some(*m);
@@ -3215,6 +3224,35 @@ impl Project {
             }
         }
         Ok(())
+    }
+
+    /// Converts song-absolute warp marker ticks (format < 2) to
+    /// clip-relative offsets. Markers before their clip's start (invalid in
+    /// the old format too) are dropped.
+    fn migrate_warp_markers_to_clip_relative(&mut self) {
+        for track in &mut self.tracks {
+            if track
+                .audio_clips
+                .iter()
+                .chain(&track.frozen)
+                .all(|c| c.warp_markers.is_empty())
+            {
+                continue;
+            }
+            let track = &mut **track;
+            for clip in track.audio_clips.iter_mut().chain(track.frozen.iter_mut()) {
+                let start = clip.start_tick;
+                clip.warp_markers.retain_mut(|marker| {
+                    match marker.offset_ticks.checked_sub(start) {
+                        Some(offset) => {
+                            marker.offset_ticks = offset;
+                            true
+                        }
+                        None => false,
+                    }
+                });
+            }
+        }
     }
 
     /// Parses a project from JSON and sanitizes all fields, IDs, and playback state.
@@ -4473,9 +4511,10 @@ impl Project {
             for marker in &mut clip.warp_markers {
                 marker.source_secs += delta;
             }
+            let start = clip.start_tick;
             clip.warp_markers.retain(|marker| {
-                marker.clip_tick > clip.start_tick
-                    && marker.clip_tick < window_end
+                marker.offset_ticks > 0
+                    && start.saturating_add(marker.offset_ticks) < window_end
                     && marker.source_secs >= clip.offset_secs
                     && marker.source_secs < clip.offset_secs + window_secs
             });
@@ -5507,9 +5546,7 @@ impl Project {
         } else {
             clip.active_take.min(piece.takes.len() - 1)
         };
-        piece
-            .warp_markers
-            .retain(|marker| marker.clip_tick > from && marker.clip_tick < to);
+        piece.warp_markers = rebase_warp_markers(clip, from, to);
         piece
     }
 
@@ -5529,18 +5566,10 @@ impl Project {
         } else {
             clip.active_take.min(piece.takes.len() - 1)
         };
-        let start = clip.start_tick;
-        piece.warp_markers = clip
+        // First-cycle pins keep their in-cycle offset at the new start.
+        piece
             .warp_markers
-            .iter()
-            .filter(|marker| {
-                marker.clip_tick > start && marker.clip_tick < start.saturating_add(cycle)
-            })
-            .map(|marker| WarpMarker {
-                clip_tick: from.saturating_add(marker.clip_tick - start),
-                ..*marker
-            })
-            .collect();
+            .retain(|marker| marker.offset_ticks > 0 && marker.offset_ticks < cycle);
         piece
     }
 
@@ -5843,9 +5872,7 @@ impl Project {
             for take in &mut prepend.takes {
                 take.offset_secs = (take.offset_secs + delta).max(0.0);
             }
-            prepend
-                .warp_markers
-                .retain(|marker| marker.clip_tick > next_start && marker.clip_tick < start);
+            prepend.warp_markers = rebase_warp_markers(&clip, next_start, start);
             let mut remainder = clip.clone();
             remainder.fade_in_ticks = 0;
             let track = self.track_mut(track_id)?;
@@ -5865,12 +5892,7 @@ impl Project {
         let new_offset = new_offset.max(0.0);
         let end_secs = clip.offset_secs + clip.source_duration_secs(&tempo);
         let remaining_secs = (end_secs - new_offset).max(0.0);
-        let retained: Vec<WarpMarker> = clip
-            .warp_markers
-            .iter()
-            .copied()
-            .filter(|marker| marker.clip_tick > next_start && marker.clip_tick < end)
-            .collect();
+        let retained: Vec<WarpMarker> = rebase_warp_markers(&clip, next_start, end);
         let warp_duration = (!retained.is_empty() || clip.follow_tempo).then_some(remaining_secs);
         let delta = new_offset - clip.offset_secs;
         let track = self.track_mut(track_id)?;
@@ -5936,16 +5958,12 @@ impl Project {
                 } else if clip.start_tick >= at_tick {
                     let mut clip = clip;
                     clip.start_tick = clip.start_tick.saturating_add(length_ticks);
-                    clip.shift_warp_markers(i64::try_from(length_ticks).unwrap_or(i64::MAX));
                     audio.push(clip);
                 } else {
                     let pieces = Self::split_audio_at(&mut allocate, &clip, at_tick, &tempo);
                     for mut piece in pieces {
                         if piece.start_tick >= at_tick {
                             piece.start_tick = piece.start_tick.saturating_add(length_ticks);
-                            piece.shift_warp_markers(
-                                i64::try_from(length_ticks).unwrap_or(i64::MAX),
-                            );
                         }
                         audio.push(piece);
                     }
@@ -5963,7 +5981,6 @@ impl Project {
                     track.frozen = Some(frozen);
                 } else if frozen.start_tick >= at_tick {
                     frozen.start_tick = frozen.start_tick.saturating_add(length_ticks);
-                    frozen.shift_warp_markers(i64::try_from(length_ticks).unwrap_or(i64::MAX));
                     track.frozen = Some(frozen);
                 }
             }
@@ -6146,7 +6163,6 @@ impl Project {
                 if clip.start_tick >= end_tick {
                     let mut clip = clip;
                     clip.start_tick -= removed;
-                    clip.shift_warp_markers(-(removed as i64));
                     audio.push(clip);
                     continue;
                 }
@@ -6178,10 +6194,8 @@ impl Project {
                         &tempo,
                         first_id,
                     );
-                    let shift = i64::try_from(removed).unwrap_or(i64::MAX).saturating_neg();
                     for piece in &mut pieces {
                         piece.start_tick -= removed;
-                        piece.shift_warp_markers(shift);
                     }
                     if let Some(first) = pieces.first_mut() {
                         first.fade_in_ticks = 0;
@@ -6201,7 +6215,6 @@ impl Project {
                     track.frozen = Some(frozen);
                 } else if frozen.start_tick >= end_tick {
                     frozen.start_tick -= removed;
-                    frozen.shift_warp_markers(-(removed as i64));
                     track.frozen = Some(frozen);
                 }
             }
@@ -6365,7 +6378,6 @@ impl Project {
                 for (piece_index, mut piece) in pieces.into_iter().enumerate() {
                     piece.id = 0;
                     piece.start_tick = piece.start_tick.saturating_add(len);
-                    piece.shift_warp_markers(i64::try_from(len).unwrap_or(i64::MAX));
                     if piece_index == 0 && from != clip.start_tick {
                         piece.fade_in_ticks = 0;
                     }
@@ -8986,7 +8998,7 @@ mod tests {
             clip.duration_secs = Some(1.0);
             clip.warp_markers = vec![WarpMarker {
                 source_secs: 0.75,
-                clip_tick: 960,
+                offset_ticks: 960,
             }];
         }
         let ids = project.split_audio_clip(track, id, 960).unwrap();
@@ -9082,7 +9094,7 @@ mod tests {
             clip.duration_secs = Some(1.0);
             clip.warp_markers = vec![WarpMarker {
                 source_secs: 0.5,
-                clip_tick: 960,
+                offset_ticks: 960,
             }];
             clip.takes = vec![
                 AudioTake {
@@ -9117,7 +9129,7 @@ mod tests {
             let clip = project.audio_clip_mut(track, id).unwrap();
             clip.warp_markers = vec![WarpMarker {
                 source_secs: 0.5,
-                clip_tick: 960,
+                offset_ticks: 960,
             }];
         }
         assert!(project.set_audio_clip_take(track, id, 2));
@@ -9167,7 +9179,9 @@ mod tests {
 
     #[test]
     fn warp_markers_rebase_on_move_split_and_delete() {
-        // Move: inserting time before the clip shifts markers with it.
+        // Markers are clip-relative: offsets 480/1440 pin song ticks
+        // 1440/2400 of a clip at 960.
+        // Move: inserting time before the clip moves it; offsets unchanged.
         let mut project = Project::demo_4bar();
         let track = project.tracks[0].id;
         let id = project
@@ -9176,11 +9190,11 @@ mod tests {
         project.audio_clip_mut(track, id).unwrap().warp_markers = vec![
             WarpMarker {
                 source_secs: 0.5,
-                clip_tick: 1_440,
+                offset_ticks: 480,
             },
             WarpMarker {
                 source_secs: 1.5,
-                clip_tick: 2_400,
+                offset_ticks: 1_440,
             },
         ];
         project.insert_time(0, 960);
@@ -9190,9 +9204,9 @@ mod tests {
             moved
                 .warp_markers
                 .iter()
-                .map(|m| m.clip_tick)
+                .map(|m| m.offset_ticks)
                 .collect::<Vec<_>>(),
-            vec![2_400, 3_360]
+            vec![480, 1_440]
         );
 
         // Split: each half keeps only the markers strictly inside it.
@@ -9204,11 +9218,11 @@ mod tests {
         project.audio_clip_mut(track, id).unwrap().warp_markers = vec![
             WarpMarker {
                 source_secs: 0.5,
-                clip_tick: 1_440,
+                offset_ticks: 480,
             },
             WarpMarker {
                 source_secs: 1.5,
-                clip_tick: 2_400,
+                offset_ticks: 1_440,
             },
         ];
         project.insert_time(1_920, 960);
@@ -9224,19 +9238,19 @@ mod tests {
             clips[0]
                 .warp_markers
                 .iter()
-                .map(|m| m.clip_tick)
+                .map(|m| m.offset_ticks)
                 .collect::<Vec<_>>(),
-            vec![1_440],
+            vec![480],
             "left half [960,1920) keeps its interior marker"
         );
         assert_eq!(
             clips[1]
                 .warp_markers
                 .iter()
-                .map(|m| m.clip_tick)
+                .map(|m| m.offset_ticks)
                 .collect::<Vec<_>>(),
-            vec![3_360],
-            "right half marker shifts with the inserted space"
+            vec![480],
+            "right half (song 1920.., moved to 2880) keeps tick 2400 at offset 480"
         );
 
         // Delete: the surviving right edge rebases earlier, markers before
@@ -9249,11 +9263,11 @@ mod tests {
         project.audio_clip_mut(track, id).unwrap().warp_markers = vec![
             WarpMarker {
                 source_secs: 0.5,
-                clip_tick: 1_440,
+                offset_ticks: 480,
             },
             WarpMarker {
                 source_secs: 1.5,
-                clip_tick: 2_400,
+                offset_ticks: 1_440,
             },
         ];
         project.delete_time(0, 1_920);
@@ -9263,9 +9277,10 @@ mod tests {
             survivor
                 .warp_markers
                 .iter()
-                .map(|m| m.clip_tick)
+                .map(|m| m.offset_ticks)
                 .collect::<Vec<_>>(),
-            vec![480]
+            vec![480],
+            "survivor covers song [1920, 2880) now at 0: tick 2400 -> offset 480"
         );
     }
 
@@ -9669,7 +9684,7 @@ mod tests {
     fn split_looped_warped_clip_at_half_cycle_keeps_warp_duration() {
         let (mut project, track, id) = looped_follow_fixture();
         project.audio_clip_mut(track, id).unwrap().warp_markers = vec![WarpMarker {
-            clip_tick: 960,
+            offset_ticks: 960,
             source_secs: 0.75,
         }];
         let _ids = project.split_audio_clip(track, id, 960).unwrap();
@@ -9725,11 +9740,11 @@ mod tests {
             clip.follow_tempo = false;
             clip.warp_markers = vec![
                 WarpMarker {
-                    clip_tick: 960,
+                    offset_ticks: 960,
                     source_secs: 0.75,
                 },
                 WarpMarker {
-                    clip_tick: 2_880,
+                    offset_ticks: 2_880,
                     source_secs: 1.75,
                 },
             ];
@@ -9742,7 +9757,10 @@ mod tests {
             clip.offset_secs
         );
         assert_eq!(clip.warp_markers.len(), 1);
-        assert_eq!(clip.warp_markers[0].clip_tick, 2_880);
+        assert_eq!(
+            clip.warp_markers[0].offset_ticks, 960,
+            "song tick 2880 relative to the new start 1920"
+        );
         assert_eq!(clip.duration_secs, Some(0.75));
     }
     #[test]
@@ -9807,23 +9825,58 @@ mod tests {
     #[test]
     fn legacy_project_without_format_version_upgrades_silently() {
         let json = Project::demo_4bar().to_json_pretty().unwrap();
-        assert!(json.contains("\"format_version\": 1"), "stamped on save");
-        let legacy = json.replace("\"format_version\": 1,\n", "");
+        let stamp = format!("\"format_version\": {CURRENT_FORMAT_VERSION}");
+        assert!(json.contains(&stamp), "stamped on save");
+        let legacy = json.replace(&format!("{stamp},\n"), "");
         assert!(!legacy.contains("format_version"));
         let (loaded, notes) = Project::from_json_with_report(&legacy).unwrap();
         assert!(
             notes.is_empty(),
-            "0 -> 1 upgrade alone is not a repair: {notes:?}"
+            "a legacy format upgrade alone is not a repair: {notes:?}"
         );
         assert_eq!(loaded.format_version, CURRENT_FORMAT_VERSION);
         let resaved = loaded.to_json_pretty().unwrap();
-        assert!(resaved.contains("\"format_version\": 1"));
+        assert!(resaved.contains(&stamp));
+    }
+
+    #[test]
+    fn format_1_absolute_warp_markers_load_clip_relative() {
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let id = project
+            .add_audio_clip(track, "Warp", "w.wav", 960, 1_920)
+            .unwrap();
+        project.audio_clip_mut(track, id).unwrap().warp_markers = vec![WarpMarker {
+            source_secs: 0.5,
+            offset_ticks: 480,
+        }];
+        let json = project.to_json_pretty().unwrap();
+        // A format-1 file stored the song tick under `clip_tick`.
+        let legacy = json
+            .replace(
+                &format!("\"format_version\": {CURRENT_FORMAT_VERSION}"),
+                "\"format_version\": 1",
+            )
+            .replace("\"offset_ticks\": 480", "\"clip_tick\": 1440");
+        assert!(legacy.contains("\"clip_tick\": 1440"));
+        let loaded = Project::from_json(&legacy).unwrap();
+        let clip = loaded.audio_clip(track, id).unwrap();
+        assert_eq!(clip.warp_markers[0].offset_ticks, 480);
+        // Current-format files round-trip unchanged.
+        let reloaded = Project::from_json(&json).unwrap();
+        assert_eq!(
+            reloaded.audio_clip(track, id).unwrap().warp_markers[0].offset_ticks,
+            480
+        );
     }
 
     #[test]
     fn future_format_version_is_rejected() {
         let json = Project::demo_4bar().to_json_pretty().unwrap();
-        let future = json.replace("\"format_version\": 1", "\"format_version\": 999");
+        let future = json.replace(
+            &format!("\"format_version\": {CURRENT_FORMAT_VERSION}"),
+            "\"format_version\": 999",
+        );
         let err = Project::from_json_with_report(&future).unwrap_err();
         assert!(
             err.to_string().contains("newer version of OverDAW"),

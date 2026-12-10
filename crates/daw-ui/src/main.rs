@@ -885,7 +885,8 @@ impl DawApp {
         }
         if overflowed {
             self.set_status(
-                "The audio engine stopped responding; pending changes were dropped.                  Restart the audio device to resync.",
+                "The audio engine stopped responding; pending changes were dropped. \
+                 Restart the audio device to resync.",
                 true,
                 self.last_ui_time,
             );
