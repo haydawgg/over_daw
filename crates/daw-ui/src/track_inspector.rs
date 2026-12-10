@@ -559,7 +559,11 @@ impl DawApp {
                         // piano-roll/timeline selection, and double-click
                         // resets to 0 dB.
                         let slider = ui
-                            .add(theme::Slider::new(&mut trim, -24.0..=24.0).reset(0.0))
+                            .add(
+                                theme::Slider::bipolar(&mut trim, -24.0..=24.0)
+                                    .reset(0.0)
+                                    .label("Trim"),
+                            )
                             .on_hover_text("Input trim in dB (pre-fader)");
                         track_slider_undo(&slider, &mut synth_gesture, &mut synth_discrete);
                         if slider.changed() {

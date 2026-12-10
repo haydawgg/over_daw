@@ -971,12 +971,12 @@ impl MixerView {
                                                             ui.spacing_mut().slider_width = 52.0;
                                                             let resp = ui
                                                                 .add(
-                                                                    egui::Slider::new(
+                                                                    theme::Slider::bipolar(
                                                                         &mut trim,
                                                                         -24.0..=24.0,
                                                                     )
-                                                                    .text("")
-                                                                    .show_value(false),
+                                                                    .reset(0.0)
+                                                                    .label("Trim"),
                                                                 )
                                                                 .on_hover_text(format!(
                                                                     "Input trim: {:.1} dB",
@@ -1908,6 +1908,16 @@ where
             slider = slider.reset(reset);
         }
         let slider_resp = ui.add(slider);
+        // Live-value readout: the value box (cutoff Hz, send %, …) is lit
+        // while its slider is hovered or being dragged.
+        if slider_resp.hovered() || slider_resp.dragged() {
+            ui.painter().rect_stroke(
+                value_resp.rect,
+                2.0,
+                egui::Stroke::new(1.0, role::ACCENT),
+                egui::StrokeKind::Outside,
+            );
+        }
         value_resp.union(slider_resp)
     })
     .inner
@@ -2087,7 +2097,7 @@ fn draw_vertical_stereo_meter(ui: &mut egui::Ui, meter: &mut StereoMeterState, s
                     egui::pos2(col_rect.left(), hold_y),
                     egui::pos2(col_rect.right(), hold_y),
                 ],
-                egui::Stroke::new(1.5, hold_color),
+                egui::Stroke::new(2.0, hold_color),
             );
         }
     }

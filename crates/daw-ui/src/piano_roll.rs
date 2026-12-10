@@ -1830,7 +1830,11 @@ impl PianoRollView {
             .clicked()
         {
             *editor_focus = EditorFocus::PianoRoll;
-            out.sequence_dirty |= project.clear_clip(track_id, clip_id);
+            let cleared = project.clear_clip(track_id, clip_id);
+            out.sequence_dirty |= cleared;
+            if cleared {
+                out.status = Some("Cleared clip".to_owned());
+            }
             out.discrete_edited |= out.sequence_dirty;
             self.selected_notes.clear();
             ui.close();

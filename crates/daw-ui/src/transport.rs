@@ -45,8 +45,23 @@ pub struct TransportMasterUi<'a> {
     pub volume: &'a mut f32,
     pub peak_left: f32,
     pub peak_right: f32,
+    /// Decaying peak-hold levels painted as ticks on the master meter.
+    pub hold_left: f32,
+    pub hold_right: f32,
     /// Latched when the output went over 0 dBFS; cleared by clicking the meter.
     pub clipped: &'a mut bool,
+}
+
+/// Center status-well toast between the readout capsule and Master.
+pub struct TransportToastUi {
+    /// Current status message, if any.
+    pub message: Option<String>,
+    /// Subtle context shown when idle (project / selection summary).
+    pub idle_context: String,
+    /// The message came from an undoable edit.
+    pub allow_undo: bool,
+    /// History currently has an undo step to offer.
+    pub can_undo: bool,
 }
 
 /// Transport button clicked while MIDI Learn is active.
@@ -74,6 +89,8 @@ pub struct TransportOutput {
     pub monitor_toggled: bool,
     /// Master fader value while dragging, for Touch/Latch automation writes.
     pub master_volume_written: Option<f32>,
+    /// The undo toast's Undo pill was clicked.
+    pub undo_clicked: bool,
 }
 
 /// Transient UI state for the DAW transport bar (canonical settings live in `TransportState`).
@@ -138,6 +155,22 @@ pub(crate) fn tap_tempo(taps: &[f64]) -> Option<f64> {
     let span = recent[recent.len() - 1] - recent[0];
     let interval = span / (recent.len() - 1) as f64;
     (interval > 0.0).then(|| (60.0 / interval).clamp(MIN_BPM, MAX_BPM))
+}
+
+/// Beat-pulse intensity: `1.0` on the beat, fading to `0` by 22% through it.
+pub(crate) fn beat_pulse_intensity(playhead_tick: u64, ticks_per_beat: u64) -> f32 {
+    let tpb = ticks_per_beat.max(1);
+    let phase = (playhead_tick % tpb) as f32 / tpb as f32;
+    if phase < 0.22 {
+        1.0 - phase / 0.22
+    } else {
+        0.0
+    }
+}
+
+/// One decay step of a meter peak-hold tick (never below the current level).
+pub(crate) fn peak_hold_decay(hold: f32, level: f32, dt_secs: f32) -> f32 {
+    (hold * (-dt_secs.max(0.0) / 1.2).exp()).max(level.max(0.0))
 }
 
 impl TransportBar {
@@ -257,6 +290,7 @@ impl TransportBar {
         viewport: Option<(u64, u64)>,
         record: TransportRecordUi<'_>,
         master: TransportMasterUi<'_>,
+        toast: TransportToastUi,
         mut cmd_tx: Option<&mut EngineCommands>,
     ) -> TransportOutput {
         let mut out = TransportOutput::default();
@@ -630,7 +664,7 @@ impl TransportBar {
                                     .color(palette::TEXT_FAINT),
                             );
                             ui.allocate_ui_with_layout(
-                                egui::vec2(84.0, 20.0),
+                                egui::vec2(104.0, 20.0),
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
                                     let clicked = ui
@@ -653,6 +687,31 @@ impl TransportBar {
                                     if clicked {
                                         self.show_clock = !self.show_clock;
                                     }
+                                    // Beat-pulse dot: lit at each beat's start,
+                                    // green playing / red recording / gray stopped.
+                                    let pulse =
+                                        beat_pulse_intensity(self.playhead_tick, ticks_per_beat);
+                                    let (dot_rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(12.0, 20.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    let dot_color = if record.recording {
+                                        role::RECORD
+                                    } else if playing_target {
+                                        role::ONLINE
+                                    } else {
+                                        palette::TEXT_FAINT
+                                    };
+                                    let alpha = if playing_target || record.recording {
+                                        (0.25 + 0.75 * pulse).clamp(0.0, 1.0)
+                                    } else {
+                                        0.35
+                                    };
+                                    ui.painter().circle_filled(
+                                        dot_rect.center(),
+                                        2.5 + 2.0 * pulse,
+                                        dot_color.gamma_multiply(alpha),
+                                    );
                                 },
                             );
                         });
@@ -842,6 +901,51 @@ impl TransportBar {
                 }
             }
 
+            // Center status well: latest status message (with an Undo pill for
+            // undoable edits) or subtle project context when idle.
+            {
+                let (text, is_message) = match &toast.message {
+                    Some(message) => (message.clone(), true),
+                    None => (toast.idle_context.clone(), false),
+                };
+                egui::Frame::new()
+                    .fill(palette::BG2)
+                    .stroke(egui::Stroke::new(
+                        1.0,
+                        egui::Color32::from_white_alpha(20),
+                    ))
+                    .corner_radius(egui::CornerRadius::same(10))
+                    .inner_margin(egui::Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.set_max_width((ui.available_width() - 460.0).clamp(140.0, 340.0));
+                        ui.horizontal_centered(|ui| {
+                            if is_message {
+                                theme::status_dot(ui, role::ACCENT);
+                            }
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&text)
+                                        .size(11.5)
+                                        .color(if is_message {
+                                            palette::TEXT
+                                        } else {
+                                            palette::TEXT_FAINT
+                                        }),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(&text);
+                            if is_message
+                                && toast.allow_undo
+                                && toast.can_undo
+                                && ui.add(Button::new("Undo").small()).clicked()
+                            {
+                                out.undo_clicked = true;
+                            }
+                        });
+                    });
+            }
+
             // Master output, pinned to the right of the row. When the window is too narrow
             // for it, it moves to its own line instead of painting over the loop controls.
             const MASTER_WIDTH: f32 = 440.0;
@@ -857,7 +961,14 @@ impl TransportBar {
                 .show(ui, |ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
-                        draw_master_meter(ui, master.peak_left, master.peak_right, master.clipped);
+                        draw_master_meter(
+                            ui,
+                            master.peak_left,
+                            master.peak_right,
+                            master.hold_left,
+                            master.hold_right,
+                            master.clipped,
+                        );
                         ui.label(
                             egui::RichText::new(crate::mixer::format_db(*master.volume))
                                 .monospace()
@@ -1115,7 +1226,14 @@ impl TransportBar {
 }
 
 /// Compact horizontal L/R output meter with a latched clip light (click to clear).
-fn draw_master_meter(ui: &mut egui::Ui, peak_left: f32, peak_right: f32, clipped: &mut bool) {
+fn draw_master_meter(
+    ui: &mut egui::Ui,
+    peak_left: f32,
+    peak_right: f32,
+    hold_left: f32,
+    hold_right: f32,
+    clipped: &mut bool,
+) {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(132.0, 22.0), egui::Sense::click());
     response.widget_info(|| {
         egui::WidgetInfo::labeled(
@@ -1150,12 +1268,38 @@ fn draw_master_meter(ui: &mut egui::Ui, peak_left: f32, peak_right: f32, clipped
         egui::pos2(led.left() - 4.0, rect.bottom() - 4.0),
     );
     let row_h = (bars.height() - 2.0) / 2.0;
-    for (index, amp) in [peak_left, peak_right].into_iter().enumerate() {
+    for (index, (amp, hold)) in [(peak_left, hold_left), (peak_right, hold_right)]
+        .into_iter()
+        .enumerate()
+    {
         let row = egui::Rect::from_min_size(
             egui::pos2(bars.left(), bars.top() + index as f32 * (row_h + 2.0)),
             egui::vec2(bars.width(), row_h),
         );
         crate::mixer::paint_zoned_level(&painter, row, amp, false);
+        // 2 px peak-hold tick at the decaying hold level.
+        let hold_db = if hold > 1e-5 {
+            20.0 * hold.log10()
+        } else {
+            -60.0
+        };
+        let hold_norm = ((hold_db + 60.0) / 60.0).clamp(0.0, 1.0);
+        if hold_norm > 0.01 {
+            let x =
+                (row.left() + row.width() * hold_norm).clamp(row.left() + 1.0, row.right() - 1.0);
+            painter.rect_filled(
+                egui::Rect::from_min_max(
+                    egui::pos2(x - 1.0, row.top()),
+                    egui::pos2(x + 1.0, row.bottom()),
+                ),
+                0.0,
+                if hold >= 0.97 {
+                    role::DANGER
+                } else {
+                    egui::Color32::WHITE.gamma_multiply(0.85)
+                },
+            );
+        }
     }
     if response.hovered() && *clipped {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -1276,7 +1420,15 @@ mod tests {
                             volume: &mut master_volume,
                             peak_left: 0.0,
                             peak_right: 0.0,
+                            hold_left: 0.0,
+                            hold_right: 0.0,
                             clipped: &mut master_clipped,
+                        },
+                        TransportToastUi {
+                            message: None,
+                            idle_context: "test".to_owned(),
+                            allow_undo: false,
+                            can_undo: false,
                         },
                         Some(&mut commands),
                     );
@@ -1306,6 +1458,28 @@ mod tests {
         assert_eq!(draw(Some(24), false), idle);
         assert_eq!(draw(Some(1), false), idle);
         assert_eq!(draw(None, true), idle);
+    }
+
+    #[test]
+    fn beat_pulse_lights_first_22_percent_of_each_beat() {
+        let tpb = 960;
+        assert_eq!(beat_pulse_intensity(0, tpb), 1.0);
+        let mid = beat_pulse_intensity(105, tpb); // ~11% through
+        assert!((mid - 0.5).abs() < 0.05, "{mid}");
+        assert_eq!(beat_pulse_intensity(300, tpb), 0.0);
+        assert_eq!(beat_pulse_intensity(tpb, tpb), 1.0);
+        assert_eq!(beat_pulse_intensity(tpb * 3 + 300, tpb), 0.0);
+    }
+
+    #[test]
+    fn peak_hold_decays_toward_level_and_never_below_it() {
+        let mut hold = peak_hold_decay(0.0, 0.8, 0.016);
+        assert_eq!(hold, 0.8);
+        hold = peak_hold_decay(hold, 0.0, 0.016);
+        assert!(hold < 0.8 && hold > 0.7, "{hold}");
+        hold = peak_hold_decay(hold, 0.0, 10.0);
+        assert!(hold < 0.01, "{hold}");
+        assert_eq!(peak_hold_decay(0.1, 0.5, 0.016), 0.5);
     }
 
     #[test]
