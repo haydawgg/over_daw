@@ -382,10 +382,20 @@ impl MultiMidiInputHost {
             self.disconnect_slot(index);
         }
         self.producers = txs.map(Some);
-        for name in names {
-            self.connect_port(&name)?;
+        // Attempt every previously connected port: one unplugged controller
+        // must not drop the remaining ports on audio restart.
+        let mut first_err: Option<MidiInputError> = None;
+        for name in &names {
+            if let Err(err) = self.connect_port(name)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
         }
-        Ok(())
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     /// Drains recorded (event, arrival timestamp) pairs from all ports.

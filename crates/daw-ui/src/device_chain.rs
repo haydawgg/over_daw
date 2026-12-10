@@ -1790,29 +1790,29 @@ impl DawApp {
                 // undo restores the removed effect's settings too.
                 self.snapshot_clap_states_into_project();
                 let before = self.project.clone();
+                let removed = index as u8;
+                let remove_map = |s: u8| {
+                    if s == removed + 1 {
+                        None
+                    } else if s > removed + 1 {
+                        Some(s - 1)
+                    } else {
+                        Some(s)
+                    }
+                };
+                if self
+                    .project
+                    .track(track_id)
+                    .is_some_and(|track| index < track.clap_effects.len())
+                {
+                    self.project.remap_midi_param_slots(track_id, remove_map);
+                }
                 if let Some(track) = self.project.track_mut(track_id)
                     && index < track.clap_effects.len()
                 {
                     track.clap_effects.remove(index);
-                    let removed = index as u8;
-                    track.remap_param_slots(|s| {
-                        if s == removed + 1 {
-                            None
-                        } else if s > removed + 1 {
-                            Some(s - 1)
-                        } else {
-                            Some(s)
-                        }
-                    });
-                    track.remap_modulator_slots(|s| {
-                        if s == removed + 1 {
-                            None
-                        } else if s > removed + 1 {
-                            Some(s - 1)
-                        } else {
-                            Some(s)
-                        }
-                    });
+                    track.remap_param_slots(remove_map);
+                    track.remap_modulator_slots(remove_map);
                 }
                 // Keep the floating editor attached to its plug-in (or
                 // close it when that plug-in was removed).
@@ -1837,6 +1837,24 @@ impl DawApp {
             ChainRequest::MoveEffect(index, dir) => {
                 self.snapshot_clap_states_into_project();
                 let before = self.project.clone();
+                let move_len = self
+                    .project
+                    .track(track_id)
+                    .map_or(0, |track| track.clap_effects.len());
+                let can_move_early = (dir < 0 && index > 0) || (dir > 0 && index + 1 < move_len);
+                if can_move_early {
+                    let a = index as u8 + 1;
+                    let b = (index as i32 + dir) as u8 + 1;
+                    self.project.remap_midi_param_slots(track_id, |s| {
+                        Some(if s == a {
+                            b
+                        } else if s == b {
+                            a
+                        } else {
+                            s
+                        })
+                    });
+                }
                 if let Some(track) = self.project.track_mut(track_id) {
                     let len = track.clap_effects.len();
                     let can_move = (dir < 0 && index > 0) || (dir > 0 && index + 1 < len);

@@ -834,6 +834,9 @@ impl DawApp {
             monitor_garbage_rx,
         });
         self.sync_armed_track();
+        // The fresh engine starts with a zeroed consumed-CC mask; resync so
+        // learned-CC suppression survives a device restart.
+        self.sync_consumed_midi_ccs();
         self.sync_sequence_to_engine();
         self.sync_audio_clips_to_engine();
         self.sync_clap_plugins_to_engine(None);
@@ -2208,6 +2211,7 @@ impl eframe::App for DawApp {
                         ),
                         audio_channel_label: Some(self.recording.input_channel_map.label()),
                         capture_ready: self.retro.has_notes(),
+                        midi_learn_mode: self.midi_learn_mode,
                     },
                     transport::TransportMasterUi {
                         volume: &mut self.project.master_volume,
@@ -2252,6 +2256,20 @@ impl eframe::App for DawApp {
                     } else {
                         self.start_recording(ui_time);
                     }
+                }
+                if let Some(learn) = transport_out.learn_transport {
+                    let target = match learn {
+                        transport::TransportLearnTarget::Play => {
+                            daw_core::MidiLearnTarget::TransportPlay
+                        }
+                        transport::TransportLearnTarget::Stop => {
+                            daw_core::MidiLearnTarget::TransportStop
+                        }
+                        transport::TransportLearnTarget::Record => {
+                            daw_core::MidiLearnTarget::TransportRecord
+                        }
+                    };
+                    self.arm_midi_learn(target, ui_time);
                 }
                 if transport_out.stopped {
                     if self.recording.session.is_some() && self.finish_recording(ui_time, true) {
@@ -3531,6 +3549,27 @@ mod tests {
         );
         b.master_reverb.enabled = !b.master_reverb.enabled;
         assert!(projects_differ_ignoring_runtime(&a, &b));
+    }
+
+    #[test]
+    fn midi_mapping_edits_count_as_project_changes() {
+        let a = Project::demo_4bar();
+        let mut b = a.clone();
+        assert!(!projects_differ_ignoring_runtime(&a, &b));
+        b.midi_mappings.push(daw_core::MidiMapping {
+            source: daw_core::MidiControlSource {
+                channel: 0,
+                kind: daw_core::MidiLearnSourceKind::Cc(7),
+            },
+            target: daw_core::MidiLearnTarget::MasterVolume,
+            min: 0.0,
+            max: 1.0,
+            invert: false,
+        });
+        assert!(
+            projects_differ_ignoring_runtime(&a, &b),
+            "a learned MIDI mapping is project state, not runtime state"
+        );
     }
 
     #[test]

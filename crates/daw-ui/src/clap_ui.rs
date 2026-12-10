@@ -494,6 +494,24 @@ impl DawApp {
         // Snapshot live state first so a same-frame replacement's undo
         // restores the replaced plug-in's settings, not stale blobs.
         self.snapshot_clap_states_into_project();
+        // Learned CLAP-param mappings on slots whose plug-in is being
+        // replaced die with the old plug-in, like param lanes do.
+        let replaced_slots: Vec<u8> = {
+            let after = self
+                .project
+                .track(track_id)
+                .map(slot_plugin_ids)
+                .unwrap_or_default();
+            (0..after.len() as u8)
+                .filter(|slot| {
+                    slots_before.get(usize::from(*slot)) != after.get(usize::from(*slot))
+                })
+                .collect()
+        };
+        if !replaced_slots.is_empty() {
+            self.project
+                .remap_midi_param_slots(track_id, |s| (!replaced_slots.contains(&s)).then_some(s));
+        }
         if let Some(track) = self.project.track_mut(track_id) {
             let before = slots_before;
             track.clap_effects = effect_slots.into_iter().flatten().collect();
@@ -512,6 +530,45 @@ impl DawApp {
         }
         if let Some((index, edit)) = chain_edit {
             self.snapshot_clap_states_into_project();
+            // Learned mappings follow the same slot arithmetic as lanes.
+            let edit_len = self
+                .project
+                .track(track_id)
+                .map_or(0, |track| track.clap_effects.len());
+            let edit_slot = index as u8 + 1;
+            match edit {
+                ChainEdit::Remove if index < edit_len => {
+                    self.project
+                        .remap_midi_param_slots(track_id, |s| match s.cmp(&edit_slot) {
+                            std::cmp::Ordering::Less => Some(s),
+                            std::cmp::Ordering::Equal => None,
+                            std::cmp::Ordering::Greater => Some(s - 1),
+                        });
+                }
+                ChainEdit::MoveUp if index > 0 && index < edit_len => {
+                    self.project.remap_midi_param_slots(track_id, |s| {
+                        Some(if s == edit_slot {
+                            s - 1
+                        } else if s == edit_slot - 1 {
+                            edit_slot
+                        } else {
+                            s
+                        })
+                    });
+                }
+                ChainEdit::MoveDown if index + 1 < edit_len => {
+                    self.project.remap_midi_param_slots(track_id, |s| {
+                        Some(if s == edit_slot {
+                            s + 1
+                        } else if s == edit_slot + 1 {
+                            edit_slot
+                        } else {
+                            s
+                        })
+                    });
+                }
+                _ => {}
+            }
             if let Some(track) = self.project.track_mut(track_id) {
                 let len = track.clap_effects.len();
                 // Effect `i` is automation slot `i + 1`.

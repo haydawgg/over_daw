@@ -5,6 +5,22 @@ use daw_core::{MAX_MIDI_IN_PORTS, TaggedMidiEvent};
 use daw_engine::MultiMidiInputHost;
 use rtrb::Producer;
 
+/// Port bitmask for `port_name` within the enabled-ports order (slot index
+/// = position). `None` (all ports) and unknown names yield `0xFF` (omni).
+pub(crate) fn in_port_mask(enabled_ports: &[String], port_name: Option<&str>) -> u8 {
+    port_name
+        .and_then(|name| enabled_ports.iter().position(|p| p == name))
+        .and_then(|index| 1_u8.checked_shl(index as u32))
+        .unwrap_or(0xFF)
+}
+
+/// Output slot index for `port_name` within the enabled-outputs order.
+pub(crate) fn out_port_index(enabled_ports: &[String], port_name: Option<&str>) -> Option<u8> {
+    port_name
+        .and_then(|name| enabled_ports.iter().position(|p| p == name))
+        .and_then(|index| u8::try_from(index).ok())
+}
+
 #[derive(Default)]
 pub(crate) struct MidiInput {
     pub(crate) host: Option<MultiMidiInputHost>,
@@ -91,5 +107,22 @@ impl MidiInput {
         let increased = dropped > self.last_dropped_count;
         self.last_dropped_count = dropped;
         increased
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn port_helpers_map_enabled_order_and_default_to_omni() {
+        let enabled = vec!["Alpha".to_owned(), "Beta".to_owned()];
+        assert_eq!(in_port_mask(&enabled, None), 0xFF);
+        assert_eq!(in_port_mask(&enabled, Some("Alpha")), 0b01);
+        assert_eq!(in_port_mask(&enabled, Some("Beta")), 0b10);
+        assert_eq!(in_port_mask(&enabled, Some("Missing")), 0xFF);
+        assert_eq!(out_port_index(&enabled, Some("Beta")), Some(1));
+        assert_eq!(out_port_index(&enabled, Some("Missing")), None);
+        assert_eq!(out_port_index(&enabled, None), None);
     }
 }

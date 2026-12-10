@@ -242,21 +242,14 @@ impl DawApp {
             .tracks
             .iter()
             .map(|track| {
-                let mask = track
-                    .midi_input_port
-                    .as_ref()
-                    .and_then(|name| self.midi.enabled_ports.iter().position(|p| p == name))
-                    .and_then(|index| 1_u8.checked_shl(index as u32))
-                    .unwrap_or(0xFF);
-                let output = track
-                    .midi_output_port
-                    .as_ref()
-                    .and_then(|name| {
-                        self.enabled_midi_output_ports
-                            .iter()
-                            .position(|port| port == name)
-                    })
-                    .and_then(|index| u8::try_from(index).ok());
+                let mask = crate::midi_input::in_port_mask(
+                    &self.midi.enabled_ports,
+                    track.midi_input_port.as_deref(),
+                );
+                let output = crate::midi_input::out_port_index(
+                    &self.enabled_midi_output_ports,
+                    track.midi_output_port.as_deref(),
+                );
                 (
                     track.id,
                     track.armed && track.accepts_clips(),

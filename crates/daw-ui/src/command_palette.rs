@@ -350,6 +350,11 @@ impl DawApp {
                     }
                 }
                 if mounted {
+                    if instrument {
+                        // The old instrument's learned params die with it.
+                        self.project
+                            .remap_midi_param_slots(track_id, |s| (s != 0).then_some(s));
+                    }
                     let track_label = self
                         .project
                         .track(track_id)

@@ -56,6 +56,7 @@ fn coalesces(previous: &Command, next: &Command) -> bool {
         | (SetMetronome { .. }, SetMetronome { .. })
         | (SwapPreparedSequence(_), SwapPreparedSequence(_))
         | (SwapPreparedAudioClips(_), SwapPreparedAudioClips(_))
+        | (SetConsumedMidiCcs { .. }, SetConsumedMidiCcs { .. })
         | (PreviewAudio(_), PreviewAudio(_)) => true,
         (SetTrackVolume { track_id: a, .. }, SetTrackVolume { track_id: b, .. })
         | (SetTrackPan { track_id: a, .. }, SetTrackPan { track_id: b, .. })
@@ -65,6 +66,9 @@ fn coalesces(previous: &Command, next: &Command) -> bool {
         | (SetTrackUtility { track_id: a, .. }, SetTrackUtility { track_id: b, .. })
         | (SetTrackModulators { track_id: a, .. }, SetTrackModulators { track_id: b, .. })
         | (SetTrackNoteFx { track_id: a, .. }, SetTrackNoteFx { track_id: b, .. })
+        | (SetTrackMidiInput { track_id: a, .. }, SetTrackMidiInput { track_id: b, .. })
+        | (SetTrackMidiOutput { track_id: a, .. }, SetTrackMidiOutput { track_id: b, .. })
+        | (SetTrackMidiArmed { track_id: a, .. }, SetTrackMidiArmed { track_id: b, .. })
         | (SetTrackRouting { track_id: a, .. }, SetTrackRouting { track_id: b, .. }) => a == b,
         _ => false,
     }
@@ -213,6 +217,74 @@ mod tests {
         assert!(matches!(
             consumer.pop(),
             Ok(Command::StopAndRewind { generation: 3 })
+        ));
+    }
+
+    #[test]
+    fn midi_commands_coalesce_per_track_and_consumed_mask_globally() {
+        let mask = [[0_u64; 2]; 16];
+        assert!(coalesces(
+            &Command::SetTrackMidiInput {
+                track_id: 7,
+                port_mask: 0b01,
+                channel: None,
+            },
+            &Command::SetTrackMidiInput {
+                track_id: 7,
+                port_mask: 0b11,
+                channel: Some(3),
+            },
+        ));
+        assert!(!coalesces(
+            &Command::SetTrackMidiInput {
+                track_id: 7,
+                port_mask: 0b01,
+                channel: None,
+            },
+            &Command::SetTrackMidiInput {
+                track_id: 8,
+                port_mask: 0b11,
+                channel: None,
+            },
+        ));
+        assert!(coalesces(
+            &Command::SetTrackMidiOutput {
+                track_id: 7,
+                port_index: None,
+                channel: 0,
+            },
+            &Command::SetTrackMidiOutput {
+                track_id: 7,
+                port_index: Some(2),
+                channel: 1,
+            },
+        ));
+        assert!(coalesces(
+            &Command::SetTrackMidiArmed {
+                track_id: 7,
+                armed: false,
+            },
+            &Command::SetTrackMidiArmed {
+                track_id: 7,
+                armed: true,
+            },
+        ));
+        assert!(coalesces(
+            &Command::SetConsumedMidiCcs {
+                mask_by_channel: mask,
+            },
+            &Command::SetConsumedMidiCcs {
+                mask_by_channel: mask,
+            },
+        ));
+        assert!(!coalesces(
+            &Command::SetTrackMidiArmed {
+                track_id: 7,
+                armed: true,
+            },
+            &Command::SetConsumedMidiCcs {
+                mask_by_channel: mask,
+            },
         ));
     }
 
