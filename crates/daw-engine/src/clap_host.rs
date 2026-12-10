@@ -3668,4 +3668,72 @@ pub(crate) mod tests {
         let (_, fx) = rack.take_track(1);
         comp.deactivate_node(fx.into_iter().flatten().next().unwrap());
     }
+
+    #[test]
+    fn drum_pad_mix_edits_apply_live_without_restart() {
+        let rate = 48_000;
+        let pcm: Vec<f32> = (0..24_000)
+            .map(|i| ((i as f32) * 0.05).sin() * 0.5)
+            .collect();
+        let meta = DrumPadMeta {
+            one_shot: true,
+            ..Default::default()
+        };
+        let state = update_pad_in_state(&[], 0, &meta, Some((rate, &pcm, &pcm)));
+        let (mut rack_plugin, node) = LoadedClapPlugin::load_from_path(
+            Path::new(BUILTIN_BUNDLE_PATH),
+            daw_plugins::DRUM_RACK_ID,
+            "",
+            ClapPluginRole::Instrument,
+            rate,
+            256,
+            Some(&state),
+        )
+        .unwrap();
+        let mut rack = ClapPluginRack::new(256);
+        rack.swap_node(1, ClapPluginRole::Instrument, Some(node))
+            .unwrap();
+        let mut l = [0.0_f32; 256];
+        let mut r = [0.0_f32; 256];
+        let mut block_peak = |rack: &mut ClapPluginRack| {
+            l.fill(0.0);
+            r.fill(0.0);
+            rack.process_instrument_add(1, &mut l, &mut r, 256, None);
+            l.iter().fold(0.0_f32, |m, s| m.max(s.abs()))
+        };
+        rack.queue_note_on(1, 0, daw_plugins::RACK_BASE_KEY, 127, Some(1));
+        let loud = block_peak(&mut rack);
+        assert!(loud > 0.05, "pad sounds ({loud})");
+
+        // A gain-only edit reloads state without restarting the plug-in.
+        let quieter = DrumPadMeta {
+            gain_db: -12.0,
+            ..parse_pad_metas(&state)[0].clone()
+        };
+        let edited = update_pad_in_state(&state, 0, &quieter, None);
+        assert!(
+            !rack_plugin.take_restart_requested(),
+            "no restart pending after load"
+        );
+        rack_plugin.load_state(&edited).unwrap();
+        assert!(
+            !rack_plugin.take_restart_requested(),
+            "no restart for a mix edit"
+        );
+        let after = block_peak(&mut rack);
+        assert!(after > 0.0, "the sounding voice survives the edit");
+        assert!(
+            after < loud * 0.5,
+            "new gain applies live ({after} vs {loud})"
+        );
+
+        // Replacing PCM still needs re-activation.
+        let other: Vec<f32> = pcm.iter().map(|s| -s).collect();
+        let replaced = update_pad_in_state(&edited, 0, &quieter, Some((rate, &other, &other)));
+        rack_plugin.load_state(&replaced).unwrap();
+        assert!(rack_plugin.take_restart_requested());
+
+        let (inst, _) = rack.take_track(1);
+        rack_plugin.deactivate_node(inst.unwrap());
+    }
 }

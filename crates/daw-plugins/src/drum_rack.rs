@@ -8,7 +8,7 @@
 use clack_plugin::plugin::features::{DRUM, DRUM_MACHINE, INSTRUMENT, STEREO};
 
 use crate::dsp::{Svf, db_to_gain, decay_coefficient};
-use crate::framework::{Kernel, ParamSpec, PluginInfo, Unit};
+use crate::framework::{Kernel, LIVE_EXTRA_BYTES, ParamSpec, PluginInfo, Unit};
 
 pub const PAD_COUNT: usize = 16;
 pub const RACK_BASE_KEY: u8 = 36;
@@ -223,6 +223,12 @@ fn parse_rack(extra: &[u8]) -> Option<[PadData; PAD_COUNT]> {
 /// Header-only parser: reads every pad's metadata and skips its PCM slice
 /// without copying audio.
 fn parse_pad_metas_extra(extra: &[u8]) -> Option<[DrumPadMeta; PAD_COUNT]> {
+    parse_pad_layout(extra).map(|layout| layout.map(|(meta, _)| meta))
+}
+
+/// Header-only parser returning every pad's metadata plus the byte range of
+/// its PCM inside `extra` (empty for pads past the stored count).
+fn parse_pad_layout(extra: &[u8]) -> Option<[(DrumPadMeta, std::ops::Range<usize>); PAD_COUNT]> {
     let mut reader = Reader::new(extra);
     if reader.take(4)? != DRUM_RACK_MAGIC {
         return None;
@@ -232,9 +238,10 @@ fn parse_pad_metas_extra(extra: &[u8]) -> Option<[DrumPadMeta; PAD_COUNT]> {
     }
     let pad_count = usize::from(reader.u8()?);
     let _reserved = reader.u8()?;
-    let mut metas: [DrumPadMeta; PAD_COUNT] = std::array::from_fn(|_| DrumPadMeta::default());
+    let mut metas: [(DrumPadMeta, std::ops::Range<usize>); PAD_COUNT] =
+        std::array::from_fn(|_| (DrumPadMeta::default(), 0..0));
     let mut total_frames = 0usize;
-    for meta in metas.iter_mut().take(pad_count.min(PAD_COUNT)) {
+    for (meta, pcm_range) in metas.iter_mut().take(pad_count.min(PAD_COUNT)) {
         let name_len = usize::from(reader.u8()?);
         if name_len > MAX_NAME_LEN {
             return None;
@@ -255,7 +262,9 @@ fn parse_pad_metas_extra(extra: &[u8]) -> Option<[DrumPadMeta; PAD_COUNT]> {
         {
             return None;
         }
+        let pcm_start = reader.pos;
         reader.take(frame_count.checked_mul(8)?)?;
+        *pcm_range = pcm_start..reader.pos;
         total_frames += frame_count;
         *meta = DrumPadMeta {
             name,
@@ -527,6 +536,36 @@ pub fn decode_pad_peaks(state_blob: &[u8], pad_index: usize, buckets: usize) -> 
     peaks.unwrap_or_default()
 }
 
+/// Bytes per pad in the live snapshot: gain, pan, pitch, start, end, decay
+/// (f32 each), flags, choke group.
+const LIVE_PAD_BYTES: usize = 26;
+const _: () = assert!(LIVE_PAD_BYTES * PAD_COUNT <= LIVE_EXTRA_BYTES);
+
+/// Encodes every pad's mix/playback settings for a restart-free update.
+fn encode_live(metas: &[DrumPadMeta; PAD_COUNT], live: &mut [u8; LIVE_EXTRA_BYTES]) {
+    for (meta, out) in metas
+        .iter()
+        .zip(live.as_chunks_mut::<LIVE_PAD_BYTES>().0.iter_mut())
+    {
+        let floats = [
+            meta.gain_db,
+            meta.pan,
+            meta.pitch_semitones,
+            meta.start_frac,
+            meta.end_frac,
+            meta.decay_secs,
+        ];
+        for (value, bytes) in floats.iter().zip(out.as_chunks_mut::<4>().0.iter_mut()) {
+            bytes.copy_from_slice(&value.to_le_bytes());
+        }
+        out[24] = u8::from(meta.one_shot)
+            | u8::from(meta.reverse) << 1
+            | u8::from(meta.muted) << 2
+            | u8::from(meta.solo) << 3;
+        out[25] = meta.choke_group.min(4);
+    }
+}
+
 #[derive(Clone, Default)]
 struct PadSlot {
     pcm: Vec<f32>,
@@ -570,6 +609,36 @@ impl PadSlot {
 
     fn frames(&self) -> usize {
         self.pcm.len() / 2
+    }
+
+    /// Applies one pad's live snapshot (no allocation; PCM untouched).
+    fn apply_live(&mut self, bytes: &[u8; LIVE_PAD_BYTES]) {
+        let f = |index: usize| {
+            let value = f32::from_le_bytes([
+                bytes[index * 4],
+                bytes[index * 4 + 1],
+                bytes[index * 4 + 2],
+                bytes[index * 4 + 3],
+            ]);
+            if value.is_finite() { Some(value) } else { None }
+        };
+        let frames = self.frames();
+        self.gain = db_to_gain(f(0).unwrap_or(0.0).clamp(-24.0, 6.0));
+        self.pan = f(1).unwrap_or(0.0).clamp(-1.0, 1.0);
+        self.pitch = f(2).unwrap_or(0.0).clamp(-24.0, 24.0);
+        let start = (f(3).unwrap_or(0.0).clamp(0.0, 1.0) * frames as f32) as usize;
+        let end = ((f(4).unwrap_or(1.0).clamp(0.0, 1.0) * frames as f32) as usize)
+            .max(start + 1)
+            .min(frames);
+        self.start_frame = start;
+        self.end_frame = end.max(start + 1);
+        self.decay_secs = f(5).unwrap_or(0.0).clamp(0.0, 10.0);
+        let flags = bytes[24];
+        self.one_shot = flags & 0x01 != 0;
+        self.reverse = flags & 0x02 != 0;
+        self.muted = flags & 0x04 != 0;
+        self.solo = flags & 0x08 != 0;
+        self.choke_group = bytes[25].min(4);
     }
 }
 
@@ -743,6 +812,40 @@ impl Kernel for DrumRack {
         };
         self.pads = pads.each_ref().map(PadSlot::from_data);
         self.reset();
+    }
+
+    fn live_extra_delta(old: &[u8], new: &[u8], live: &mut [u8; LIVE_EXTRA_BYTES]) -> bool {
+        // Pad mix/playback edits only touch headers: when every pad keeps
+        // identical PCM, apply them live instead of re-activating (which
+        // would reload all PCM and cut every sounding voice).
+        let (Some(old_extra), Some(new_extra)) = (extra_section(old), extra_section(new)) else {
+            return false;
+        };
+        let (Some(old_pads), Some(new_pads)) =
+            (parse_pad_layout(old_extra), parse_pad_layout(new_extra))
+        else {
+            return false;
+        };
+        let same_pcm = old_pads.iter().zip(&new_pads).all(|((a, ar), (b, br))| {
+            a.sample_rate == b.sample_rate
+                && a.frame_count == b.frame_count
+                && old_extra[ar.clone()] == new_extra[br.clone()]
+        });
+        if !same_pcm {
+            return false;
+        }
+        encode_live(&new_pads.map(|(meta, _)| meta), live);
+        true
+    }
+
+    fn apply_live(&mut self, live: &[u8; LIVE_EXTRA_BYTES]) {
+        for (pad, bytes) in self
+            .pads
+            .iter_mut()
+            .zip(live.as_chunks::<LIVE_PAD_BYTES>().0)
+        {
+            pad.apply_live(bytes);
+        }
     }
 
     fn note_on(&mut self, key: u8, velocity: f32) {

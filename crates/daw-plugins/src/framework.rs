@@ -218,6 +218,65 @@ pub trait Kernel: Send + Sized + 'static {
     fn publish_meter(&self) -> u32 {
         0
     }
+    /// Main thread: decides whether a changed extra section can be applied
+    /// live, without re-activation. Return `true` after encoding the live
+    /// part of `new` into `live` when `new` differs from `old` only in
+    /// fields [`Self::apply_live`] can apply (e.g. drum pad mix settings,
+    /// not PCM). Default: every extra change needs a restart.
+    fn live_extra_delta(_old: &[u8], _new: &[u8], _live: &mut [u8; LIVE_EXTRA_BYTES]) -> bool {
+        false
+    }
+    /// Audio thread: applies a live snapshot produced by
+    /// [`Self::live_extra_delta`]. Must not allocate.
+    fn apply_live(&mut self, _live: &[u8; LIVE_EXTRA_BYTES]) {}
+}
+
+/// Size of the restart-free live extra snapshot (see [`Kernel::live_extra_delta`]).
+pub const LIVE_EXTRA_BYTES: usize = 512;
+const LIVE_WORDS: usize = LIVE_EXTRA_BYTES / 4;
+
+/// Single-writer seqlock carrying a live extra snapshot from the main thread
+/// to the audio thread without locks or allocation.
+struct LiveExtra {
+    seq: AtomicU32,
+    words: [AtomicU32; LIVE_WORDS],
+}
+
+impl LiveExtra {
+    fn new() -> Self {
+        Self {
+            seq: AtomicU32::new(0),
+            words: std::array::from_fn(|_| AtomicU32::new(0)),
+        }
+    }
+
+    /// Main thread only (single writer).
+    fn publish(&self, bytes: &[u8; LIVE_EXTRA_BYTES]) {
+        let seq = self.seq.load(Ordering::Relaxed);
+        self.seq.store(seq.wrapping_add(1), Ordering::Release);
+        std::sync::atomic::fence(Ordering::Release);
+        for (word, chunk) in self.words.iter().zip(bytes.as_chunks::<4>().0) {
+            word.store(u32::from_le_bytes(*chunk), Ordering::Relaxed);
+        }
+        self.seq.store(seq.wrapping_add(2), Ordering::Release);
+    }
+
+    /// Audio thread: copies a consistent snapshot newer than `seen`.
+    fn read_if_newer(&self, seen: &mut u32, out: &mut [u8; LIVE_EXTRA_BYTES]) -> bool {
+        let before = self.seq.load(Ordering::Acquire);
+        if before == *seen || before & 1 == 1 {
+            return false;
+        }
+        for (word, chunk) in self.words.iter().zip(out.as_chunks_mut::<4>().0) {
+            *chunk = word.load(Ordering::Relaxed).to_le_bytes();
+        }
+        std::sync::atomic::fence(Ordering::Acquire);
+        if self.seq.load(Ordering::Relaxed) != before {
+            return false;
+        }
+        *seen = before;
+        true
+    }
 }
 
 /// Parameter values shared between the main and audio threads (f64 bits per slot).
@@ -230,6 +289,11 @@ pub struct SharedParams {
     /// main-thread state loads to the next activation. Locked only on the
     /// main thread and during activation, never in `process`.
     extra: std::sync::Mutex<Vec<u8>>,
+    /// Restart-free updates to the extra section (see [`Kernel::apply_live`]).
+    live: LiveExtra,
+    /// Whether an audio processor is currently active. A state load while
+    /// inactive needs no restart: the next activation reads the new extra.
+    active: std::sync::atomic::AtomicBool,
 }
 
 impl SharedParams {
@@ -242,6 +306,8 @@ impl SharedParams {
             latency: AtomicU32::new(0),
             meter: AtomicU32::new(0),
             extra: std::sync::Mutex::new(Vec::new()),
+            live: LiveExtra::new(),
+            active: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -273,6 +339,10 @@ impl SharedParams {
         if let Ok(mut slot) = self.extra.lock() {
             *slot = bytes;
         }
+    }
+
+    fn extra_equals(&self, bytes: &[u8]) -> bool {
+        self.extra.lock().is_ok_and(|slot| slot.as_slice() == bytes)
     }
 
     fn extra_bytes(&self) -> Vec<u8> {
@@ -308,6 +378,15 @@ pub struct BuiltinProcessor<'a, K> {
     scratch: Box<[f32]>,
     sidechain_l: Box<[f32]>,
     sidechain_r: Box<[f32]>,
+    /// Last applied live-extra sequence and its receive buffer.
+    live_seen: u32,
+    live_buf: Box<[u8; LIVE_EXTRA_BYTES]>,
+}
+
+impl<K> Drop for BuiltinProcessor<'_, K> {
+    fn drop(&mut self) {
+        self.shared.active.store(false, Ordering::Release);
+    }
 }
 
 impl<K: Kernel> Plugin for BuiltinPlugin<K> {
@@ -565,10 +644,18 @@ impl<K: Kernel> PluginStateImpl for BuiltinMainThread<'_, K> {
                     if input.read_exact(&mut bytes).is_ok() {
                         // Kernels consume extra only at activation, so a
                         // changed extra section must re-activate the plug-in
-                        // (in-place/live state loads otherwise stay silent).
-                        if bytes != self.shared.extra_bytes() {
+                        // (in-place/live state loads otherwise stay silent) —
+                        // unless the kernel can apply the change live.
+                        if !self.shared.extra_equals(&bytes) {
+                            let mut live = [0_u8; LIVE_EXTRA_BYTES];
+                            let live_ok =
+                                K::live_extra_delta(&self.shared.extra_bytes(), &bytes, &mut live);
                             self.shared.set_extra(bytes);
-                            self.host.request_restart();
+                            if live_ok {
+                                self.shared.live.publish(&live);
+                            } else if self.shared.active.load(Ordering::Acquire) {
+                                self.host.request_restart();
+                            }
                         }
                     }
                 }
@@ -589,11 +676,15 @@ impl<'a, K: Kernel> PluginAudioProcessor<'a, SharedParams, BuiltinMainThread<'a,
     ) -> Result<Self, PluginError> {
         let max_frames = (audio_config.max_frames_count as usize).max(1);
         let mut kernel = K::new(audio_config.sample_rate as f32, max_frames);
+        // Activation loads the latest extra in full, which supersedes any
+        // live snapshot published before it.
+        let live_seen = shared.live.seq.load(Ordering::Acquire) & !1;
         let extra = shared.extra_bytes();
         if !extra.is_empty() {
             kernel.load_extra(&extra);
         }
         shared.set_latency(K::latency_samples(audio_config.sample_rate as f32));
+        shared.active.store(true, Ordering::Release);
         Ok(Self {
             kernel,
             shared,
@@ -613,6 +704,8 @@ impl<'a, K: Kernel> PluginAudioProcessor<'a, SharedParams, BuiltinMainThread<'a,
             } else {
                 Vec::new().into_boxed_slice()
             },
+            live_seen,
+            live_buf: Box::new([0; LIVE_EXTRA_BYTES]),
         })
     }
 
@@ -622,6 +715,13 @@ impl<'a, K: Kernel> PluginAudioProcessor<'a, SharedParams, BuiltinMainThread<'a,
         mut audio: Audio,
         events: Events,
     ) -> Result<ProcessStatus, PluginError> {
+        if self
+            .shared
+            .live
+            .read_if_newer(&mut self.live_seen, &mut self.live_buf)
+        {
+            self.kernel.apply_live(&self.live_buf);
+        }
         for index in 0..K::INFO.params.len() {
             self.params[index] = self.shared.get(index) as f32;
         }
