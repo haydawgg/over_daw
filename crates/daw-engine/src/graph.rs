@@ -46,7 +46,11 @@ fn db_to_gain_sanitized(trim_db: f32) -> f32 {
 /// Maximum frames processed per internal DSP sub-block (pre-allocated scratch size).
 pub const MAX_BLOCK_FRAMES: usize = 8192;
 /// Render chunk while automation is active (about 5 ms at 48 kHz).
-const AUTOMATION_BLOCK_FRAMES: usize = 256;
+/// Fixed control rate: automation, modulators and Note FX advance once per
+/// `CONTROL_BLOCK_FRAMES` on a grid anchored to the engine's sample clock,
+/// independent of the host buffer size and of whether any lane exists, so
+/// live playback at any buffer size and offline renders tick identically.
+pub(crate) const CONTROL_BLOCK_FRAMES: usize = 128;
 
 const RING_CAPACITY: usize = 2048;
 const GARBAGE_OVERFLOW_SLOTS: usize = 16;
@@ -394,6 +398,9 @@ struct TrackMixer {
     pending_mods_count: usize,
     /// Hardware MIDI output queue (UI-owned consumer).
     midi_out_tx: Producer<MidiOutPacket>,
+    /// Frames left in the current control block (`0` = the next chunk
+    /// starts a new one). See [`CONTROL_BLOCK_FRAMES`].
+    control_frames_left: usize,
 }
 
 enum AudioClips {
@@ -462,6 +469,7 @@ impl TrackMixer {
             ); MAX_TRACKS * MAX_MODULATORS],
             pending_mods_count: 0,
             midi_out_tx,
+            control_frames_left: 0,
         }
     }
 
@@ -1531,7 +1539,25 @@ impl NoteSink for TrackMixer {
             slot.chunk_peak_l = 0.0;
             slot.chunk_peak_r = 0.0;
         }
-        self.advance_modulation(frames, audio_ctx);
+        // Modulators and Note FX tick once per control block, at its start,
+        // however callers split the block (host buffers, note events).
+        let mut ticks = 0;
+        let mut unaccounted = frames;
+        loop {
+            if self.control_frames_left == 0 {
+                self.control_frames_left = CONTROL_BLOCK_FRAMES;
+                ticks += 1;
+            }
+            let step = unaccounted.min(self.control_frames_left);
+            self.control_frames_left -= step;
+            unaccounted -= step;
+            if unaccounted == 0 {
+                break;
+            }
+        }
+        if ticks > 0 {
+            self.advance_modulation(ticks * CONTROL_BLOCK_FRAMES, audio_ctx);
+        }
 
         let any_solo = self.any_solo();
         let coeff = self.gain_smooth_coeff;
@@ -2481,28 +2507,32 @@ impl AudioEngine {
         let mut frame_offset = 0_usize;
         let mut remaining = total_frames;
 
-        // Automation is evaluated per chunk, so keep chunks short while any lane is active.
-        let chunk_limit = if self.sequencer.has_any_automation() {
-            AUTOMATION_BLOCK_FRAMES
-        } else {
-            MAX_BLOCK_FRAMES
-        };
         while remaining > 0 {
-            let chunk_frames = remaining.min(chunk_limit);
-            let sequencer = &self.sequencer;
-            self.mixer
-                .apply_automation(sequencer.automation(), |delay| {
-                    sequencer.tick_delayed_by(delay)
-                });
-            self.mixer
-                .apply_master_automation(sequencer.master_param_automation(), |delay| {
-                    sequencer.tick_delayed_by(delay)
-                });
-            self.auto_master_volume = daw_core::automation_value(
-                sequencer.master_volume_automation(),
-                sequencer.tick_delayed_by(self.output_latency_frames() as u64),
-            )
-            .map(sanitize_volume);
+            // Chunks never cross the control grid; automation is evaluated
+            // at each control block start (see CONTROL_BLOCK_FRAMES).
+            let block_start = self.mixer.control_frames_left == 0;
+            let grid_left = if block_start {
+                CONTROL_BLOCK_FRAMES
+            } else {
+                self.mixer.control_frames_left
+            };
+            let chunk_frames = remaining.min(grid_left);
+            if block_start {
+                let sequencer = &self.sequencer;
+                self.mixer
+                    .apply_automation(sequencer.automation(), |delay| {
+                        sequencer.tick_delayed_by(delay)
+                    });
+                self.mixer
+                    .apply_master_automation(sequencer.master_param_automation(), |delay| {
+                        sequencer.tick_delayed_by(delay)
+                    });
+                self.auto_master_volume = daw_core::automation_value(
+                    sequencer.master_volume_automation(),
+                    sequencer.tick_delayed_by(self.output_latency_frames() as u64),
+                )
+                .map(sanitize_volume);
+            }
             let target_master = self.auto_master_volume.unwrap_or(self.target_master_gain);
             self.scratch_left[..chunk_frames].fill(0.0);
             self.scratch_right[..chunk_frames].fill(0.0);
@@ -3796,6 +3826,48 @@ mod tests {
             }
         }
         assert!(found, "finished preview buffer must retire via garbage");
+    }
+
+    #[test]
+    fn control_rate_is_independent_of_buffer_size_and_automation() {
+        let render = |project: &Project, buffer: usize| -> Vec<f32> {
+            let (mut engine, mut channels) = AudioEngine::from_project(48_000, project);
+            channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+            let total = 48_000 * 2;
+            let mut out = Vec::with_capacity(total * 2);
+            let mut buf = vec![0.0_f32; buffer * 2];
+            while out.len() < total * 2 {
+                engine.render_interleaved_f32(&mut buf, 2);
+                out.extend_from_slice(&buf);
+            }
+            out.truncate(total * 2);
+            out
+        };
+        let mut project = Project::demo_4bar();
+        let track = &mut project.tracks[0];
+        track.note_fx.push(daw_core::NoteFxConfig::Arpeggiator {
+            enabled: true,
+            rate: daw_core::GridDivision::default(),
+            mode: daw_core::ArpMode::default(),
+            octaves: 2,
+            gate: 0.4,
+        });
+        let reference = render(&project, 512);
+        assert!(reference.iter().any(|s| s.abs() > 1e-3), "arp sounds");
+        for buffer in [128, 2_048] {
+            assert!(
+                render(&project, buffer) == reference,
+                "arp timing must not depend on the {buffer}-frame host buffer"
+            );
+        }
+        // Adding an automation lane on another track must not change this
+        // track's arpeggiator timing.
+        let other = project.add_track("Automated").unwrap();
+        let other = project.track_mut(other).unwrap();
+        other.volume_automation.enabled = true;
+        other.volume_automation.insert_point(0, 0.2);
+        other.volume_automation.insert_point(3_840, 0.8);
+        assert!(render(&project, 512) == reference);
     }
 
     #[test]
