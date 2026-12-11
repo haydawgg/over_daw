@@ -165,9 +165,31 @@ impl DawApp {
         }
         self.clap.inactive = remaining;
         if state_dirty {
-            self.snapshot_clap_states_into_project();
-            self.update_dirty_state();
+            let failures = self.snapshot_clap_states_into_project();
+            if !self.poll_snapshot_failed(&failures) {
+                self.update_dirty_state();
+            }
         }
+    }
+
+    /// Handles failures from the background (poll-driven) CLAP snapshot.
+    /// A plug-in whose `state.save` keeps failing stays dirty and retries
+    /// every frame; dropping the failures and recomputing dirty state
+    /// would compare the project's stale blob with the saved project and
+    /// wrongly clear the dirty flag (and recovery), losing the edits on
+    /// close/crash with no warning. Surface the error and keep the
+    /// project dirty instead. Returns whether the snapshot failed, in
+    /// which case the caller must skip the dirty recompute.
+    pub(crate) fn poll_snapshot_failed(&mut self, failures: &[ClapStateSaveFailure]) -> bool {
+        let Some(message) = snapshot_abort_message(failures) else {
+            return false;
+        };
+        if self.clap.error.as_deref() != Some(message.as_str()) {
+            self.clap.error = Some(message.clone());
+            self.set_status(message, true, self.last_ui_time);
+        }
+        self.is_dirty = true;
+        true
     }
 
     /// Removes one insert effect, remapping parameter-automation slots.
@@ -700,5 +722,31 @@ mod tests {
         );
         assert!(message.contains("exploded"), "carries the error: {message}");
         assert!(snapshot_abort_message(&[]).is_none());
+    }
+
+    #[test]
+    fn poll_snapshot_failure_keeps_project_dirty_and_surfaces_error() {
+        let mut app = DawApp::new();
+        let failures = vec![ClapStateSaveFailure {
+            plugin_id: "org.example.bad".to_owned(),
+            error: "state.save exploded".to_owned(),
+        }];
+        assert!(
+            app.poll_snapshot_failed(&failures),
+            "a failed poll snapshot must abort the dirty recompute"
+        );
+        assert!(app.is_dirty, "project stays dirty while a snapshot fails");
+        assert!(
+            app.clap
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("exploded")),
+            "failure is surfaced, not silently dropped: {:?}",
+            app.clap.error
+        );
+        // A clean snapshot pass does not abort and does not force dirty.
+        let mut clean = DawApp::new();
+        assert!(!clean.poll_snapshot_failed(&[]));
+        assert!(!clean.is_dirty);
     }
 }
