@@ -192,6 +192,15 @@ pub trait Kernel: Send + Sized + 'static {
     fn reset(&mut self);
     fn note_on(&mut self, _key: u8, _velocity: f32) {}
     fn note_off(&mut self, _key: u8) {}
+    /// Whether the kernel interprets sustain pedal (CC 64) itself, so the
+    /// framework must pass it through instead of latching note-offs. Used by
+    /// instruments whose engine (e.g. rustysynth) already tracks the pedal.
+    fn handles_sustain(&self) -> bool {
+        false
+    }
+    /// Raw MIDI controller change from the host (0..=127). Only delivered for
+    /// CC 64 on kernels that opt into [`Self::handles_sustain`].
+    fn control_change(&mut self, _cc: u8, _value: u8) {}
     /// Copies the current effective parameter values into kernel-local
     /// state. Called before the event loop and after every parameter
     /// event, so events handled at sample 0 (and freshly loaded presets)
@@ -967,7 +976,7 @@ fn dispatch_note_off<K: Kernel>(
     key: u8,
 ) {
     let key = key.min(127);
-    if *damper {
+    if *damper && !kernel.handles_sustain() {
         sustained[usize::from(key)] = true;
     } else {
         kernel.note_off(key);
@@ -1060,7 +1069,11 @@ fn handle_event<K: Kernel>(
                         kernel.pitch_bend(bend as f32 / 8192.0 * PITCH_BEND_RANGE);
                     }
                     0xB0 if data1 == 64 => {
-                        if data2 >= 64 {
+                        if kernel.handles_sustain() {
+                            // The kernel owns the pedal state; changing it
+                            // here as well would double-latch note-offs.
+                            kernel.control_change(64, data2 & 0x7F);
+                        } else if data2 >= 64 {
                             *damper = true;
                         } else {
                             *damper = false;

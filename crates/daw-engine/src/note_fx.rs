@@ -73,12 +73,18 @@ impl FxOut {
 
 #[derive(Clone, Copy)]
 struct HeldNote {
+    /// Pitch actually sounded after scale/chord expansion.
     pitch: u8,
-    /// Pitch before scale enforcement (what sequencer chase filters see).
-    input_pitch: u8,
+    /// Original input pitch of the physical note that produced this tone.
+    /// Note-offs match on it so releasing one key only lifts that key's
+    /// expansion, never a sibling chord or a compounded tone.
+    root_pitch: u8,
     velocity: u8,
     source: NoteSource,
+    /// Root note ID of the originating note (all expanded tones share it).
     note_id: Option<u64>,
+    /// Voice ID emitted for this exact tone (root ID, or its chord derivative).
+    tone_id: Option<u64>,
 }
 
 /// Deterministic per-interval voice identity for chord tones: the root
@@ -97,7 +103,12 @@ fn chord_note_id(base: Option<u64>, interval_index: usize) -> Option<u64> {
 struct ArpSounding {
     pitch: u8,
     source: NoteSource,
+    /// Voice ID emitted for this tone.
     note_id: Option<u64>,
+    /// Root note ID of the originating physical note (chase filtering).
+    root_note_id: Option<u64>,
+    /// Input pitch of the originating physical note before note FX.
+    input_pitch: u8,
 }
 
 /// Pre-allocated note-FX state for one track channel.
@@ -266,15 +277,16 @@ impl TrackNoteFxChain {
         if !self.apply_chance(pitch) {
             return;
         }
-        let input_pitch = pitch;
+        let root_pitch = pitch;
         let pitch = self.snap_scale(pitch);
         // Slot-ordered expansion: Chord configs before the Arpeggiator
         // feed their tones into the held set the arp pattern walks;
         // chords after it harmonize each arp step (in `arp_step`).
-        // (pitch, input_pitch, chord interval index; -1 = root). The
-        // interval index preserves `chord_note_id` voice identity so
-        // note-off releases exactly the voices note-on started.
-        let mut tones: [(u8, u8, i16); 16] = [(pitch, input_pitch, -1); 16];
+        // (pitch, chord interval index, emitted voice ID; -1 = root). The
+        // emitted ID preserves `chord_note_id` voice identity so note-off
+        // releases exactly the voices note-on started, even with several
+        // stacked Chord modules.
+        let mut tones: [(u8, i16, Option<u64>); 16] = [(pitch, -1, note_id); 16];
         let mut tone_count = 1_usize;
         let mut seen_arp = false;
         for cfg in self.configs.iter().flatten() {
@@ -291,7 +303,11 @@ impl TrackNoteFxChain {
                         {
                             let p = i16::from(tone_pitch) + i16::from(interval);
                             if (0..=127).contains(&p) && tone_count < tones.len() {
-                                tones[tone_count] = (p as u8, p as u8, interval_index as i16);
+                                tones[tone_count] = (
+                                    p as u8,
+                                    interval_index as i16,
+                                    chord_note_id(note_id, interval_index),
+                                );
                                 tone_count += 1;
                             }
                         }
@@ -304,27 +320,30 @@ impl TrackNoteFxChain {
             }
         }
         // Remember every expanded tone for arpeggiation / chord cleanup,
-        // deduplicated by origin so a mount/bypass re-chase never appends
+        // deduplicated by origin+tone so a mount/bypass re-chase never appends
         // a second held entry for the same note.
-        for &(tone_pitch, tone_input, _) in &tones[..tone_count] {
+        for &(tone_pitch, _, tone_id) in &tones[..tone_count] {
             if let Some(existing) = self.held.iter_mut().find(|h| {
                 h.is_some_and(|note| {
                     note.source == source
                         && note.note_id == note_id
-                        && note.input_pitch == tone_input
+                        && note.root_pitch == root_pitch
+                        && note.pitch == tone_pitch
                 })
             }) {
                 if let Some(note) = existing {
                     note.pitch = tone_pitch;
                     note.velocity = velocity;
+                    note.tone_id = tone_id;
                 }
             } else if let Some(slot) = self.held.iter_mut().find(|h| h.is_none()) {
                 *slot = Some(HeldNote {
                     pitch: tone_pitch,
-                    input_pitch: tone_input,
+                    root_pitch,
                     velocity,
                     source,
                     note_id,
+                    tone_id,
                 });
             }
         }
@@ -336,12 +355,7 @@ impl TrackNoteFxChain {
             }
             return;
         }
-        for &(tone_pitch, _, interval_index) in &tones[..tone_count] {
-            let tone_id = if interval_index < 0 {
-                note_id
-            } else {
-                chord_note_id(note_id, interval_index as usize)
-            };
+        for &(tone_pitch, _, tone_id) in &tones[..tone_count] {
             out.push(tone_pitch, velocity, true, source, tone_id);
         }
     }
@@ -354,61 +368,34 @@ impl TrackNoteFxChain {
         note_id: Option<u64>,
         out: &mut FxOut,
     ) {
-        let pitch = self.snap_scale(pitch);
-        // Prefer an exact (source, note_id) held entry, then source+pitch,
-        // then any pitch (sources mix freely through the arp).
-        let held_index = note_id
-            .and_then(|id| {
-                self.held.iter().position(|h| {
-                    h.is_some_and(|held| {
-                        held.source == source && held.note_id == Some(id) && held.pitch == pitch
-                    })
-                })
-            })
-            .or_else(|| {
-                self.held.iter().position(|h| {
-                    h.is_some_and(|held| held.pitch == pitch && held.source == source)
-                })
-            })
-            .or_else(|| {
-                self.held
-                    .iter()
-                    .position(|h| h.is_some_and(|held| held.pitch == pitch))
-            });
-        let (source, note_id) = match held_index {
-            Some(index) => {
-                let taken = self.held[index].take().expect("held entry present");
-                (taken.source, taken.note_id)
-            }
-            None => (source, note_id),
-        };
-        if self.arp_config().is_some() {
-            // Chord-expanded tones share this note's origin; releasing
-            // the root releases the whole expansion.
-            for held in self.held.iter_mut() {
-                if held.is_some_and(|note| note.source == source && note.note_id == note_id) {
-                    *held = None;
+        let root_pitch = pitch.min(127);
+        let arp = self.arp_config().is_some();
+        let mut released = 0_usize;
+        for slot in &mut self.held {
+            let Some(note) = *slot else {
+                continue;
+            };
+            // Match the exact physical note that created the expansion:
+            // (source, note_id, root_pitch). A live key has no note_id, so
+            // the root pitch keeps sibling chord/arp keys held.
+            if note.source == source && note.note_id == note_id && note.root_pitch == root_pitch {
+                *slot = None;
+                released += 1;
+                if !arp {
+                    out.push(note.pitch, 0, false, note.source, note.tone_id);
                 }
             }
+        }
+        if arp {
             if self.held.iter().all(Option::is_none) {
                 self.stop_arp(out);
             }
             return;
         }
-        out.push(pitch, 0, false, source, note_id);
-        for cfg in self.configs.iter().flatten() {
-            if let NoteFxConfig::Chord {
-                enabled: true,
-                intervals,
-            } = cfg
-            {
-                for (index, interval) in intervals.iter().enumerate().filter(|&(_, &i)| i != 0) {
-                    let p = i16::from(pitch) + i16::from(*interval);
-                    if (0..=127).contains(&p) {
-                        out.push(p as u8, 0, false, source, chord_note_id(note_id, index));
-                    }
-                }
-            }
+        if released == 0 {
+            // The chain never expanded this note (chance-dropped, or FX
+            // changed mid-note): emit a raw off so nothing hangs.
+            out.push(root_pitch, 0, false, source, note_id);
         }
     }
 
@@ -543,7 +530,7 @@ impl TrackNoteFxChain {
         for slot in &mut self.arp_sounding {
             let rejected = slot.is_some_and(|entry| {
                 entry.source == NoteSource::Sequencer
-                    && !keep(track_id, entry.note_id.unwrap_or(0), entry.pitch)
+                    && !keep(track_id, entry.root_note_id.unwrap_or(0), entry.input_pitch)
             });
             if rejected {
                 let entry = slot.take().expect("sounding entry present");
@@ -554,7 +541,7 @@ impl TrackNoteFxChain {
         for held in self.held.iter_mut() {
             let rejected = held.is_some_and(|note| {
                 note.source == NoteSource::Sequencer
-                    && !keep(track_id, note.note_id.unwrap_or(0), note.input_pitch)
+                    && !keep(track_id, note.note_id.unwrap_or(0), note.root_pitch)
             });
             if rejected {
                 let note = held.take().expect("held entry present");
@@ -566,33 +553,14 @@ impl TrackNoteFxChain {
         }
     }
 
-    /// Pushes note-offs (plus chord tones) for one held note.
+    /// Pushes the note-off for one held tone (each expanded tone has its own
+    /// held entry, so no re-expansion is needed).
     fn release_held(
-        configs: &[Option<NoteFxConfig>; MAX_NOTE_FX],
+        _configs: &[Option<NoteFxConfig>; MAX_NOTE_FX],
         note: HeldNote,
         out: &mut FxOut,
     ) {
-        out.push(note.pitch, 0, false, note.source, note.note_id);
-        for cfg in configs.iter().flatten() {
-            if let NoteFxConfig::Chord {
-                enabled: true,
-                intervals,
-            } = cfg
-            {
-                for (index, interval) in intervals.iter().enumerate().filter(|&(_, &i)| i != 0) {
-                    let p = i16::from(note.pitch) + i16::from(*interval);
-                    if (0..=127).contains(&p) {
-                        out.push(
-                            p as u8,
-                            0,
-                            false,
-                            note.source,
-                            chord_note_id(note.note_id, index),
-                        );
-                    }
-                }
-            }
-        }
+        out.push(note.pitch, 0, false, note.source, note.tone_id);
     }
 
     /// Releases every held and arpeggiated note.
@@ -669,7 +637,7 @@ impl TrackNoteFxChain {
         };
         let _ = self.arp_up;
         let pitch = pattern[idx.min(count - 1)];
-        let (velocity, source, note_id) = self
+        let (velocity, source, root_note_id, root_pitch) = self
             .held
             .iter()
             .flatten()
@@ -680,11 +648,11 @@ impl TrackNoteFxChain {
                         .iter()
                         .flatten()
                         .next()
-                        .map_or((100, NoteSource::Sequencer, None), |h| {
-                            (h.velocity, h.source, h.note_id)
+                        .map_or((100, NoteSource::Sequencer, None, pitch), |h| {
+                            (h.velocity, h.source, h.note_id, h.root_pitch)
                         })
                 },
-                |h| (h.velocity, h.source, h.note_id),
+                |h| (h.velocity, h.source, h.note_id, h.root_pitch),
             );
         // Chord configs after the Arpeggiator harmonize each arp step.
         let mut post_arp_chords: [[i8; 4]; 4] = [[0; 4]; 4];
@@ -706,13 +674,15 @@ impl TrackNoteFxChain {
                 }
             }
         }
-        out.push(pitch, velocity, true, source, note_id);
+        out.push(pitch, velocity, true, source, root_note_id);
         self.arp_sounding_count = 0;
         if self.arp_sounding_count < 16 {
             self.arp_sounding[self.arp_sounding_count] = Some(ArpSounding {
                 pitch,
                 source,
-                note_id,
+                note_id: root_note_id,
+                root_note_id,
+                input_pitch: root_pitch,
             });
             self.arp_sounding_count += 1;
         }
@@ -722,13 +692,15 @@ impl TrackNoteFxChain {
                 if !(0..=127).contains(&p) {
                     continue;
                 }
-                let tone_id = chord_note_id(note_id, index);
+                let tone_id = chord_note_id(root_note_id, index);
                 out.push(p as u8, velocity, true, source, tone_id);
                 if self.arp_sounding_count < 16 {
                     self.arp_sounding[self.arp_sounding_count] = Some(ArpSounding {
                         pitch: p as u8,
                         source,
                         note_id: tone_id,
+                        root_note_id,
+                        input_pitch: root_pitch,
                     });
                     self.arp_sounding_count += 1;
                 }
@@ -1057,6 +1029,115 @@ mod tests {
         assert!(
             chain.held.iter().any(|h| h.is_some_and(|h| h.pitch == 64)),
             "sequencer pitch still held"
+        );
+    }
+
+    #[test]
+    fn live_arp_keeps_sibling_keys_held_when_one_is_lifted() {
+        // Audit #4: lifting one live key must not remove the other chord
+        // tones from the arpeggiator's held set.
+        let mut chain = TrackNoteFxChain::new(48_000);
+        let mut out = FxOut::new();
+        chain.set_configs(
+            &[NoteFxConfig::Arpeggiator {
+                enabled: true,
+                rate: GridDivision::Eighth,
+                mode: ArpMode::Up,
+                octaves: 1,
+                gate: 0.9,
+            }],
+            &mut out,
+        );
+        let sig = TimeSignature::FOUR_FOUR;
+        chain.note_on(60, 100, 0, NoteSource::Live, None, &mut out);
+        chain.note_on(64, 100, 0, NoteSource::Live, None, &mut out);
+        chain.note_on(67, 100, 0, NoteSource::Live, None, &mut out);
+        let mut out = FxOut::new();
+        chain.note_off(60, NoteSource::Live, None, &mut out);
+        assert!(
+            chain.held.iter().flatten().all(|h| h.root_pitch != 60),
+            "only the lifted key's held entries are removed"
+        );
+        assert!(
+            chain.held.iter().flatten().any(|h| h.pitch == 64)
+                && chain.held.iter().flatten().any(|h| h.pitch == 67),
+            "E4/G4 stay held"
+        );
+        // The pattern keeps stepping through the surviving keys.
+        let mut out = FxOut::new();
+        chain.tick(12_000, 48_000, 120.0, sig, 480, &mut out);
+        assert!(
+            out.iter().any(|n| n.on),
+            "arp continues: {:?}",
+            out_notes(&out)
+        );
+    }
+
+    #[test]
+    fn stacked_chords_release_every_compounded_tone() {
+        // Audit #4: C + [4] then + [7] expands to C/E/G/Bb; release must
+        // emit exactly the voices that note-on started.
+        let mut chain = TrackNoteFxChain::new(48_000);
+        let mut out = FxOut::new();
+        chain.set_configs(
+            &[
+                NoteFxConfig::Chord {
+                    enabled: true,
+                    intervals: [4, 0, 0, 0],
+                },
+                NoteFxConfig::Chord {
+                    enabled: true,
+                    intervals: [7, 0, 0, 0],
+                },
+            ],
+            &mut out,
+        );
+        chain.note_on(60, 100, 0, NoteSource::Sequencer, Some(11), &mut out);
+        let mut ons: Vec<(u8, Option<u64>)> = out.iter().map(|n| (n.pitch, n.note_id)).collect();
+        assert_eq!(ons.len(), 4, "root plus both chord layers");
+        let mut out = FxOut::new();
+        chain.note_off(60, NoteSource::Sequencer, Some(11), &mut out);
+        let mut offs: Vec<(u8, Option<u64>)> = out.iter().map(|n| (n.pitch, n.note_id)).collect();
+        ons.sort_unstable();
+        offs.sort_unstable();
+        assert_eq!(offs, ons, "every compounded tone released exactly once");
+        assert!(chain.held.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn sequencer_chase_keeps_upper_octave_arp_voice() {
+        // Audit #4: the chase filter must see the input pitch, not the
+        // octave-shifted arp output.
+        let mut chain = TrackNoteFxChain::new(48_000);
+        let mut out = FxOut::new();
+        chain.set_configs(
+            &[NoteFxConfig::Arpeggiator {
+                enabled: true,
+                rate: GridDivision::Eighth,
+                mode: ArpMode::Up,
+                octaves: 2,
+                gate: 0.9,
+            }],
+            &mut out,
+        );
+        let sig = TimeSignature::FOUR_FOUR;
+        chain.note_on(60, 100, 0, NoteSource::Sequencer, Some(5), &mut out);
+        let mut out = FxOut::new();
+        chain.tick(12_000, 48_000, 120.0, sig, 480, &mut out);
+        assert!(
+            out.iter().any(|n| n.on && n.pitch == 72),
+            "second step is the upper octave: {:?}",
+            out_notes(&out)
+        );
+        let mut out = FxOut::new();
+        chain.release_sequencer_except(
+            1,
+            &mut |_: u64, note_id: u64, pitch: u8| note_id == 5 && pitch == 60,
+            &mut out,
+        );
+        assert_eq!(
+            out.len, 0,
+            "the sounding 72 came from input pitch 60 and must survive"
         );
     }
 

@@ -505,6 +505,17 @@ impl Kernel for GmPlayer {
         }
     }
 
+    fn handles_sustain(&self) -> bool {
+        true
+    }
+
+    fn control_change(&mut self, cc: u8, value: u8) {
+        let ch = self.channel();
+        if let Some(synth) = &mut self.synth {
+            synth.process_midi_message(ch, 0xB0, i32::from(cc.min(127)), i32::from(value.min(127)));
+        }
+    }
+
     fn choke(&mut self) {
         if let Some(synth) = &mut self.synth {
             synth.note_off_all(true);
