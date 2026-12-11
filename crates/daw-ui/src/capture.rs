@@ -35,6 +35,8 @@ pub(crate) enum Scenario {
     Stretch,
     /// The demo playing with a built-in EQ (and its spectrum) in Devices.
     Spectrum,
+    /// The demo playing with the inspector tuner on.
+    Tuner,
 }
 
 pub(crate) struct Capture {
@@ -58,6 +60,7 @@ impl Capture {
             Ok("tempo") => Scenario::Tempo,
             Ok("stretch") => Scenario::Stretch,
             Ok("spectrum") => Scenario::Spectrum,
+            Ok("tuner") => Scenario::Tuner,
             _ => Scenario::Demo,
         };
         Some(Self {
@@ -95,7 +98,7 @@ impl Capture {
             Scenario::Recording => 150,
             Scenario::Recorded => 190,
             Scenario::Stretch => 90,
-            Scenario::Spectrum => 120,
+            Scenario::Spectrum | Scenario::Tuner => 120,
             _ => 30,
         };
         if !self.requested && self.frames >= settle {
