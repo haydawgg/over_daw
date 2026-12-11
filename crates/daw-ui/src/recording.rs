@@ -257,8 +257,10 @@ pub(crate) struct RecordingState {
     /// Input devices were listed once (the list is fetched lazily; it can be slow).
     pub(crate) inputs_listed: bool,
     pub(crate) session: Option<RecordSession>,
-    /// A finished take that failed to save; parked until retried or discarded.
-    pub(crate) unsaved_take: Option<UnsavedTake>,
+    /// Finished takes that failed to save (one per track of a multi-track
+    /// recording); parked until retried or discarded. Every failed take
+    /// gets its own slot so a disk-full stop never drops sibling tracks.
+    pub(crate) unsaved_takes: Vec<UnsavedTake>,
     /// `(device, host, output rate)` of the last failed input open. While the
     /// key still matches, `update_live_input` does not retry every frame;
     /// toggling monitoring/testing or changing device/backend clears it.
@@ -289,7 +291,7 @@ impl RecordingState {
             available_inputs: Vec::new(),
             inputs_listed: false,
             session: None,
-            unsaved_take: None,
+            unsaved_takes: Vec::new(),
             input_failure: None,
             timing_lock: None,
         }
@@ -632,7 +634,7 @@ impl DawApp {
     pub(super) fn start_recording(&mut self, ui_time: f64) {
         // A parked take must be retried/saved/discarded first: recording over
         // it would silently overwrite it when the new take fails to land.
-        if self.recording.unsaved_take.is_some() {
+        if !self.recording.unsaved_takes.is_empty() {
             self.set_status("Save or discard the unsaved take first", true, ui_time);
             return;
         }
@@ -1486,18 +1488,10 @@ impl DawApp {
         }
         // The take failed to land: park it instead of dropping it on the
         // floor. The session is already gone, so transport is unlocked; the
-        // banner offers Retry / Save Take As… / Discard. Never overwrite a
-        // previously parked take — it is the only copy of that performance.
-        if self.recording.unsaved_take.is_some() {
-            self.set_status(
-                "Recording couldn't be saved and the earlier unsaved take was kept — \
-                 the new recording was not saved",
-                true,
-                ui_time,
-            );
-            return false;
-        }
-        self.recording.unsaved_take = Some(UnsavedTake {
+        // banner offers Retry / Save Take As… / Discard. Each failed take
+        // gets its own slot (a multi-track stop can fail on several tracks
+        // at once) — it is the only copy of that performance.
+        self.recording.unsaved_takes.push(UnsavedTake {
             track_id,
             start_tick,
             samples,
@@ -1687,9 +1681,60 @@ impl DawApp {
         forced_overwrite: bool,
         ui_time: f64,
     ) -> bool {
-        let Some(take) = self.recording.unsaved_take.take() else {
-            return false;
-        };
+        if forced_path.is_some() {
+            // Save Take As lands the first parked take at the chosen path;
+            // any others stay parked for Retry/Discard.
+            if self.recording.unsaved_takes.is_empty() {
+                return false;
+            }
+            let take = self.recording.unsaved_takes.remove(0);
+            return match self.try_commit_parked_take(take, forced_path, forced_overwrite, ui_time) {
+                Ok(()) => true,
+                Err(take) => {
+                    self.recording.unsaved_takes.insert(0, take);
+                    self.set_status(
+                        "Still couldn't save the recording — Retry, Save Take As…, or Discard",
+                        true,
+                        ui_time,
+                    );
+                    false
+                }
+            };
+        }
+        // Retry lands every parked take; failures stay parked (in order)
+        // for another Retry / Save Take As / Discard.
+        let parked = std::mem::take(&mut self.recording.unsaved_takes);
+        let mut remaining = Vec::new();
+        let mut all_ok = true;
+        for take in parked {
+            match self.try_commit_parked_take(take, None, false, ui_time) {
+                Ok(()) => {}
+                Err(take) => {
+                    remaining.push(take);
+                    all_ok = false;
+                }
+            }
+        }
+        self.recording.unsaved_takes = remaining;
+        if !all_ok {
+            self.set_status(
+                "Still couldn't save the recording — Retry, Save Take As…, or Discard",
+                true,
+                ui_time,
+            );
+        }
+        all_ok && self.recording.unsaved_takes.is_empty()
+    }
+
+    /// Commits one parked take (one undo step on success), returning it
+    /// for re-parking on failure.
+    fn try_commit_parked_take(
+        &mut self,
+        take: UnsavedTake,
+        forced_path: Option<&std::path::Path>,
+        forced_overwrite: bool,
+        ui_time: f64,
+    ) -> Result<(), UnsavedTake> {
         let before = self.project.clone();
         match self.commit_audio_take(
             take.track_id,
@@ -1705,26 +1750,20 @@ impl DawApp {
         ) {
             Ok(()) => {
                 self.commit_edit(&before, crate::edit::Sync::NONE);
-                true
+                Ok(())
             }
-            Err(()) => {
-                self.recording.unsaved_take = Some(take);
-                self.set_status(
-                    "Still couldn't save the recording — Retry, Save Take As…, or Discard",
-                    true,
-                    ui_time,
-                );
-                false
-            }
+            Err(()) => Err(take),
         }
     }
 
-    /// Banner for a parked failed take: retry the save, pick a destination,
-    /// or discard the take. Shown at the top of the central panel.
+    /// Banner for parked failed takes: retry the saves, pick a destination
+    /// for the first take, or discard them all. Shown at the top of the
+    /// central panel.
     pub(super) fn draw_unsaved_take_banner(&mut self, ui: &mut egui::Ui, ui_time: f64) {
-        if self.recording.unsaved_take.is_none() {
+        if self.recording.unsaved_takes.is_empty() {
             return;
         }
+        let parked_count = self.recording.unsaved_takes.len();
         egui::Frame::new()
             .fill(crate::theme::role::DANGER_CONTAINER)
             .corner_radius(8.0)
@@ -1733,8 +1772,12 @@ impl DawApp {
                 ui.horizontal_wrapped(|ui| {
                     use crate::theme::Button;
                     ui.label(
-                        egui::RichText::new("A recording couldn't be saved.")
-                            .color(crate::theme::role::ON_DANGER_CONTAINER),
+                        egui::RichText::new(if parked_count == 1 {
+                            "A recording couldn't be saved.".to_owned()
+                        } else {
+                            format!("{parked_count} recordings couldn't be saved.")
+                        })
+                        .color(crate::theme::role::ON_DANGER_CONTAINER),
                     );
                     if ui.add(Button::primary("Retry").small()).clicked() {
                         self.retry_unsaved_take(ui_time);
@@ -1743,8 +1786,16 @@ impl DawApp {
                         self.files.picker = Some(crate::project_files::FilePicker::SaveTakeAs);
                     }
                     if ui.add(Button::danger("Discard").small()).clicked() {
-                        self.recording.unsaved_take = None;
-                        self.set_status("Discarded the unsaved recording", false, ui_time);
+                        self.recording.unsaved_takes.clear();
+                        self.set_status(
+                            if parked_count == 1 {
+                                "Discarded the unsaved recording".to_owned()
+                            } else {
+                                format!("Discarded {parked_count} unsaved recordings")
+                            },
+                            false,
+                            ui_time,
+                        );
                     }
                 });
             });
@@ -2419,7 +2470,10 @@ mod tests {
 
         assert!(!app.finish_recording(0.0, true), "the save fails");
         assert!(app.recording.session.is_none(), "transport is unlocked");
-        assert!(app.recording.unsaved_take.is_some(), "the take is parked");
+        assert!(
+            !app.recording.unsaved_takes.is_empty(),
+            "the take is parked"
+        );
         assert!(app.project.track(track_id).unwrap().audio_clips.is_empty());
 
         // Point the project at a writable folder and retry: the same parked
@@ -2427,9 +2481,66 @@ mod tests {
         app.current_project_path = Some(dir.join("Song.overdaw.json"));
         let undo_before = app.history.undo_len();
         assert!(app.retry_unsaved_take(0.0));
-        assert!(app.recording.unsaved_take.is_none());
+        assert!(app.recording.unsaved_takes.is_empty());
         assert_eq!(app.project.track(track_id).unwrap().audio_clips.len(), 1);
         assert_eq!(app.history.undo_len(), undo_before + 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_track_failed_takes_are_all_parked_and_recoverable() {
+        let mut app = DawApp::new();
+        let track_id = app.project.tracks[0].id;
+        let extra_id = app.project.add_track("Extra").unwrap();
+        let dir =
+            std::env::temp_dir().join(format!("overdaw-multi-parked-take-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Blocked recordings dir (parent is a regular file): every take
+        // write fails, as in failed_take_is_parked_and_retry_commits_it.
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, b"x").unwrap();
+        app.current_project_path = Some(blocker.join("Song.overdaw.json"));
+        let take = |v: f32| AudioTake {
+            samples: vec![v; 48_000 * 2],
+            started: true,
+            sample_rate: 48_000,
+            dropped_at_start: 0,
+            dropped_seen: 0,
+            errors_at_start: 0,
+        };
+        app.recording.session = Some(RecordSession {
+            track_id,
+            phase: RecordPhase::Recording {
+                start_tick: 0,
+                active_notes: HashMap::new(),
+                notes: Vec::new(),
+                control_events: Vec::new(),
+                loop_len_ticks: 0,
+                wrap_count: 0,
+                last_raw_tick: 0,
+                prev_playhead_tick: 0,
+                audio_pass_frames: Vec::new(),
+            },
+            audio: Some(take(0.25)),
+        });
+        app.recording.extra_audio = vec![(extra_id, take(0.5))];
+
+        assert!(!app.finish_recording(0.0, true), "both saves fail");
+        assert_eq!(
+            app.recording.unsaved_takes.len(),
+            2,
+            "primary and extra failed takes are both parked, not dropped"
+        );
+        assert_eq!(app.recording.unsaved_takes[0].track_id, track_id);
+        assert_eq!(app.recording.unsaved_takes[1].track_id, extra_id);
+
+        // Retry into a writable folder: both parked takes land as clips.
+        app.current_project_path = Some(dir.join("Song.overdaw.json"));
+        assert!(app.retry_unsaved_take(0.0), "both parked takes recover");
+        assert!(app.recording.unsaved_takes.is_empty());
+        assert_eq!(app.project.track(track_id).unwrap().audio_clips.len(), 1);
+        assert_eq!(app.project.track(extra_id).unwrap().audio_clips.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2654,7 +2765,7 @@ mod tests {
         assert!(!app.is_dirty);
         app.project.name = "Keep Me".to_owned();
         let track_id = app.project.tracks[0].id;
-        app.recording.unsaved_take = Some(UnsavedTake {
+        app.recording.unsaved_takes = vec![UnsavedTake {
             track_id,
             start_tick: 0,
             samples: vec![0.0, 0.0],
@@ -2662,7 +2773,7 @@ mod tests {
             dropped: 0,
             take_offsets: Vec::new(),
             loop_span: None,
-        });
+        }];
 
         app.request_project_action(crate::project_files::ProjectAction::New, 0.0);
         assert_eq!(app.project.name, "Keep Me", "project must not be replaced");
@@ -2670,7 +2781,7 @@ mod tests {
             app.files.pending_action,
             Some(crate::project_files::ProjectAction::New)
         ));
-        assert!(app.recording.unsaved_take.is_some(), "take must survive");
+        assert!(!app.recording.unsaved_takes.is_empty(), "take must survive");
 
         app.files.pending_action = None;
         app.request_project_action(crate::project_files::ProjectAction::Close, 0.1);
@@ -2763,7 +2874,7 @@ mod tests {
         let mut app = DawApp::new();
         app.project.name = "Keep Me".to_owned();
         let track_id = app.project.tracks[0].id;
-        app.recording.unsaved_take = Some(UnsavedTake {
+        app.recording.unsaved_takes = vec![UnsavedTake {
             track_id,
             start_tick: 0,
             samples: vec![0.0, 0.0],
@@ -2771,14 +2882,14 @@ mod tests {
             dropped: 0,
             take_offsets: Vec::new(),
             loop_span: None,
-        });
+        }];
         app.recording.session = Some(midi_recording_session(track_id));
         app.files.pending_action = Some(crate::project_files::ProjectAction::New);
 
         app.apply_project_guard_choice("Discard Take Only", 0.0);
 
         assert!(
-            app.recording.unsaved_take.is_none(),
+            app.recording.unsaved_takes.is_empty(),
             "parked take discarded"
         );
         assert!(
@@ -2796,7 +2907,7 @@ mod tests {
     fn start_recording_refuses_while_a_take_is_parked() {
         let mut app = DawApp::new();
         let track_id = app.project.tracks[0].id;
-        app.recording.unsaved_take = Some(UnsavedTake {
+        app.recording.unsaved_takes = vec![UnsavedTake {
             track_id,
             start_tick: 0,
             samples: vec![0.0, 0.0],
@@ -2804,13 +2915,13 @@ mod tests {
             dropped: 0,
             take_offsets: Vec::new(),
             loop_span: None,
-        });
+        }];
 
         app.start_recording(0.0);
 
         assert!(app.recording.session.is_none(), "recording must not start");
         assert!(
-            app.recording.unsaved_take.is_some(),
+            !app.recording.unsaved_takes.is_empty(),
             "parked take survives the refused start"
         );
     }
@@ -2842,7 +2953,7 @@ mod tests {
         app.project.name = "Keep Me".to_owned();
         app.current_project_path = Some(std::path::PathBuf::from("song.json"));
         let track_id = app.project.tracks[0].id;
-        app.recording.unsaved_take = Some(UnsavedTake {
+        app.recording.unsaved_takes = vec![UnsavedTake {
             track_id,
             start_tick: 0,
             samples: vec![0.0, 0.0],
@@ -2850,7 +2961,7 @@ mod tests {
             dropped: 0,
             take_offsets: Vec::new(),
             loop_span: None,
-        });
+        }];
         app.files.pending_action = Some(crate::project_files::ProjectAction::New);
 
         app.apply_project_guard_choice("Save", 0.0);
@@ -2863,7 +2974,7 @@ mod tests {
             "parked take must be saved explicitly before replacing"
         );
         assert_eq!(app.project.name, "Keep Me", "project not replaced yet");
-        assert!(app.recording.unsaved_take.is_some(), "take not dropped");
+        assert!(!app.recording.unsaved_takes.is_empty(), "take not dropped");
         assert!(matches!(
             app.files.pending_action,
             Some(crate::project_files::ProjectAction::New)
@@ -2908,7 +3019,7 @@ mod tests {
             ];
             clip.active_take = 0;
         }
-        app.recording.unsaved_take = Some(UnsavedTake {
+        app.recording.unsaved_takes = vec![UnsavedTake {
             track_id,
             start_tick: 0,
             samples: vec![0.25; 4_800 * 2],
@@ -2916,7 +3027,7 @@ mod tests {
             dropped: 0,
             take_offsets: Vec::new(),
             loop_span: None,
-        });
+        }];
 
         assert!(!app.commit_unsaved_take_to(&sentinel, true, 0.0));
         assert_eq!(
@@ -2925,13 +3036,13 @@ mod tests {
             "referenced media must survive"
         );
         assert!(
-            app.recording.unsaved_take.is_some(),
+            !app.recording.unsaved_takes.is_empty(),
             "take stays parked and retryable"
         );
 
         let safe = dir.join("parked.wav");
         assert!(app.commit_unsaved_take_to(&safe, false, 0.0));
-        assert!(app.recording.unsaved_take.is_none());
+        assert!(app.recording.unsaved_takes.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
