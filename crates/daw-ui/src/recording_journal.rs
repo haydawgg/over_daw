@@ -96,6 +96,57 @@ impl FinishedJournal {
     }
 }
 
+/// Durable transaction record for one finalized take, written next to its
+/// journal *before* the completion reaches the UI and deleted only after
+/// the project (or a recovery snapshot) referencing the published WAV is
+/// persisted. A crash in between leaves the manifest behind so startup
+/// recovery can move the published file — with its placement metadata —
+/// to Recovered Takes instead of stranding it unreferenced.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct RecordingManifest {
+    /// The published take WAV in the project Recordings folder.
+    pub published_path: PathBuf,
+    pub track_id: u64,
+    pub start_tick: u64,
+    pub sample_rate: u32,
+    pub loop_span: Option<(u64, u64)>,
+    pub take_offsets: Vec<f64>,
+    /// Project file the take was recorded into, when it has one.
+    pub project_path: Option<PathBuf>,
+}
+
+/// `<journal>.manifest.json` next to the journal it belongs to.
+pub(crate) fn manifest_path_for(journal_path: &Path) -> PathBuf {
+    journal_path.with_extension("manifest.json")
+}
+
+/// The journal WAV a manifest path belongs to (`*.manifest.json` → `*.wav`).
+fn journal_path_for_manifest(manifest_path: &Path) -> PathBuf {
+    manifest_path.with_extension("wav")
+}
+
+/// Whether `path` is named like a manifest written by [`write_manifest`].
+fn is_manifest_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.ends_with(".manifest.json"))
+}
+
+/// Atomically writes `manifest` beside `journal_path`.
+pub(crate) fn write_manifest(
+    journal_path: &Path,
+    manifest: &RecordingManifest,
+) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec(manifest).map_err(std::io::Error::other)?;
+    daw_core::file_io::write_atomically(&manifest_path_for(journal_path), &bytes, true)
+}
+
+/// Reads a manifest file written by [`write_manifest`].
+pub(crate) fn read_manifest(manifest_path: &Path) -> Option<RecordingManifest> {
+    let bytes = std::fs::read(manifest_path).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
 /// One take's journal. Dropping it deletes the file, except while
 /// unwinding from a panic (a crash keeps the journal for recovery).
 /// Dropping never blocks: the writer thread finishes (and deletes) on its
@@ -694,33 +745,77 @@ pub(crate) fn recover_orphans(journal: &Path, recovered: &Path) -> Vec<PathBuf> 
     let Ok(entries) = std::fs::read_dir(journal) else {
         return Vec::new();
     };
+    let entries: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
     let mut moved = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
+    // Transaction manifests first: a published take whose placement never
+    // reached a persisted project still sits in the project Recordings
+    // folder, outside this directory. Move it (with its manifest as a
+    // placement sidecar) into Recovered Takes.
+    for manifest_path in entries.iter().filter(|path| is_manifest_path(path)) {
+        let Some(manifest) = read_manifest(manifest_path) else {
+            continue;
+        };
+        if !manifest.published_path.exists() {
+            // Nothing left to recover; the journal (if any) is handled by
+            // the loop below.
+            let _ = std::fs::remove_file(manifest_path);
+            continue;
+        }
+        let journal_path = journal_path_for_manifest(manifest_path);
+        if journal_path.exists() && journal_lock(&journal_path).is_none() {
+            continue; // a live session owns this take
+        }
+        let Some(name) = manifest
+            .published_path
+            .file_name()
+            .and_then(|name| name.to_str())
+        else {
+            continue;
+        };
+        if let Ok(target) =
+            daw_core::file_io::move_file_unique(&manifest.published_path, recovered, name)
+        {
+            if let Ok(bytes) = std::fs::read(manifest_path) {
+                let _ = daw_core::file_io::write_atomically(
+                    &target.path.with_extension("manifest.json"),
+                    &bytes,
+                    true,
+                );
+            }
+            let _ = std::fs::remove_file(manifest_path);
+            if journal_path.exists() {
+                let _ = std::fs::remove_file(&journal_path);
+                let _ = std::fs::remove_file(journal_path.with_extension("lock"));
+            }
+            moved.push(target.path);
+        }
+    }
+    for path in &entries {
         if path.extension().is_none_or(|ext| ext != "wav") {
             continue;
         }
+        let path = path.as_path();
         // Liveness by OS lock (see `journal_lock`): a sidecar we cannot
         // lock belongs to a running OverDAW — or to another OverDAW that is
         // recovering this very journal right now. The lock is always taken
         // (created if a crash left none), so two recovering instances can
         // never both publish the same take. It is held until this journal
         // is fully handled.
-        let Some(_probe_lock) = journal_lock(&path) else {
+        let Some(_probe_lock) = journal_lock(path) else {
             continue;
         };
         if !path.exists() {
             // Another instance finished it while we waited for the lock.
             continue;
         }
-        let frames = match repair_wav_header_from_file_len(&path) {
+        let frames = match repair_wav_header_from_file_len(path) {
             Ok(frames) => frames,
             // Unreadable or damaged beyond repair: never delete what might
             // be someone's take; leave it for a manual look.
             Err(_) => continue,
         };
         if frames == 0 {
-            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(path);
             continue;
         }
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
@@ -729,7 +824,7 @@ pub(crate) fn recover_orphans(journal: &Path, recovered: &Path) -> Vec<PathBuf> 
         // Atomic no-clobber publication (never replaces an earlier
         // recovered take, even against a concurrent writer); the journal
         // is removed only once the recovered copy is in place.
-        if let Ok(target) = daw_core::file_io::move_file_unique(&path, recovered, name) {
+        if let Ok(target) = daw_core::file_io::move_file_unique(path, recovered, name) {
             moved.push(target.path);
         }
     }
@@ -910,6 +1005,58 @@ mod tests {
         );
         assert_eq!(repair_wav_header_from_file_len(&path).unwrap(), 2400);
         assert_eq!(hound::WavReader::open(&path).unwrap().duration(), 2400);
+    }
+
+    #[test]
+    fn manifest_reconciles_a_published_take_into_recovered_takes() {
+        // Crash window: the WAV was published into the project Recordings
+        // folder but placement never reached a persisted project. The
+        // manifest (still in the journal dir) must rescue the published
+        // file, with its placement metadata, into Recovered Takes.
+        let dir = tempfile::tempdir().unwrap();
+        let journal_dir = dir.path().join("journal");
+        let recovered = dir.path().join("recovered");
+        let recordings = dir.path().join("Recordings");
+        std::fs::create_dir_all(&journal_dir).unwrap();
+        std::fs::create_dir_all(&recordings).unwrap();
+        let published = recordings.join("Vox 123.wav");
+        {
+            let spec = hound::WavSpec {
+                channels: 2,
+                sample_rate: 8_000,
+                bits_per_sample: 32,
+                sample_format: hound::SampleFormat::Float,
+            };
+            let mut writer = hound::WavWriter::create(&published, spec).unwrap();
+            for sample in [0.5_f32, 0.5, 0.25, 0.25] {
+                writer.write_sample(sample).unwrap();
+            }
+            writer.finalize().unwrap();
+        }
+        let journal_path = journal_dir.join("Vox 999-1-0.wav");
+        let manifest = RecordingManifest {
+            published_path: published.clone(),
+            track_id: 42,
+            start_tick: 1920,
+            sample_rate: 8_000,
+            loop_span: Some((0, 3840)),
+            take_offsets: vec![0.0],
+            project_path: None,
+        };
+        write_manifest(&journal_path, &manifest).unwrap();
+
+        let moved = recover_orphans(&journal_dir, &recovered);
+        assert_eq!(moved.len(), 1);
+        assert_eq!(read(&moved[0]), vec![0.5, 0.5, 0.25, 0.25]);
+        assert!(!published.exists(), "published file moved, not copied");
+        assert!(
+            !manifest_path_for(&journal_path).exists(),
+            "consumed manifest removed from the journal dir"
+        );
+        let sidecar = moved[0].with_extension("manifest.json");
+        let recovered_manifest = read_manifest(&sidecar).expect("placement sidecar survives");
+        assert_eq!(recovered_manifest.track_id, 42);
+        assert_eq!(recovered_manifest.start_tick, 1920);
     }
 
     #[test]

@@ -822,6 +822,25 @@ impl DawApp {
         }
     }
 
+    /// Forces a recovery snapshot of the current project now (bypassing
+    /// the 10 s poll gate) and waits for it. Used after a recording lands
+    /// so its journal/manifest can be released with placement durable.
+    /// Whether a recovery snapshot file currently exists.
+    pub(crate) fn recovery_snapshot_exists(&self) -> bool {
+        self.files
+            .recovery
+            .as_ref()
+            .is_some_and(|recovery| recovery.path.exists())
+    }
+
+    pub(crate) fn write_recovery_now(&mut self, ui_time: f64) {
+        self.reap_recovery_writer(true, ui_time);
+        if let Some(recovery) = self.files.recovery.as_mut() {
+            recovery.next_save = 0.0;
+        }
+        self.write_recovery(ui_time, true);
+    }
+
     /// Collects a finished recovery write (or waits for it when `block`), reporting errors.
     fn reap_recovery_writer(&mut self, block: bool, ui_time: f64) {
         let Some(handle) = self
