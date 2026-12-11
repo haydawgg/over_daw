@@ -142,6 +142,9 @@ struct AudioTake {
     dropped_seen: u64,
     /// The input stream's backend error count when the take began.
     errors_at_start: u64,
+    /// Loop-pass start frames within `samples`, stamped per take so extra
+    /// tracks keep the same pass structure as the primary take.
+    pass_frames: Vec<usize>,
 }
 
 /// Longest gap (in seconds) one drain pads with silence; anything longer
@@ -168,6 +171,33 @@ impl AudioTake {
             let len = self.samples.len() + gap as usize * 2;
             self.samples.resize(len, 0.0);
         }
+    }
+}
+
+/// Applies one raw input drain to a take at finish time: demuxes by the
+/// take's channel map, appending + silence-padding a started take, or
+/// keeping only the elapsed tail of a not-yet-started one (mirrors the
+/// capture poll's apply step). Used to distribute the residual ring
+/// buffer (frames since the last poll) into the primary and every extra
+/// take before any of them is finished.
+fn apply_drained_raw(
+    take: &mut AudioTake,
+    raw: &[f32],
+    raw_channels: usize,
+    map: daw_engine::InputChannelMap,
+    dropped: u64,
+    elapsed_frames: usize,
+) {
+    let mut fresh = Vec::new();
+    daw_engine::demux_interleaved(raw, raw_channels, map, &mut fresh);
+    if take.started {
+        take.samples.extend_from_slice(&fresh);
+        take.pad_dropped(dropped);
+    } else {
+        let keep = (elapsed_frames * 2).min(fresh.len());
+        take.samples.extend_from_slice(&fresh[fresh.len() - keep..]);
+        take.dropped_seen = dropped;
+        take.started = true;
     }
 }
 
@@ -535,6 +565,11 @@ impl DawApp {
                 let frames = audio.as_ref().map_or(0, |take| take.samples.len() / 2);
                 audio_pass_frames.push(frames);
             }
+            // Extra takes stamp their own pass frames so loop-pass takes
+            // stay aligned across every recorded track, not just the primary.
+            for (_, extra) in &mut self.recording.extra_audio {
+                extra.pass_frames.push(extra.samples.len() / 2);
+            }
         }
         *last_raw_tick = playhead;
         *prev_playhead_tick = playhead;
@@ -711,6 +746,7 @@ impl DawApp {
                 dropped_at_start: input.dropped_frames(),
                 dropped_seen: input.dropped_frames(),
                 errors_at_start: input.error_count(),
+                pass_frames: Vec::new(),
             })
         } else {
             None
@@ -740,6 +776,7 @@ impl DawApp {
                             dropped_at_start,
                             dropped_seen: dropped_at_start,
                             errors_at_start,
+                            pass_frames: Vec::new(),
                         },
                     )
                 })
@@ -883,7 +920,12 @@ impl DawApp {
             self.set_status("Recording cancelled", false, ui_time);
             return false;
         }
-        if let Some(take) = audio {
+        if let Some(mut take) = audio {
+            let mut extras = std::mem::take(&mut self.recording.extra_audio);
+            // Drain the residual ring (captured since the last poll) once,
+            // demuxing it into the primary and every extra take by their
+            // own channel maps, so extra tracks keep the final tail.
+            self.drain_finish_residual(&mut take, &mut extras, track_id, start_tick);
             let result = self.finish_audio_take(
                 track_id,
                 start_tick,
@@ -892,18 +934,14 @@ impl DawApp {
                 &audio_pass_frames,
                 ui_time,
             );
-            let extras = std::mem::take(&mut self.recording.extra_audio);
-            for (extra_track, mut extra) in extras {
-                // Residual input was already drained into the primary take;
-                // finish_audio_take must not append it again through the
-                // primary channel map.
-                extra.started = false;
+            for (extra_track, extra) in extras {
+                let pass_frames = extra.pass_frames.clone();
                 self.finish_audio_take(
                     extra_track,
                     start_tick,
                     extra,
                     loop_len_ticks,
-                    &[],
+                    &pass_frames,
                     ui_time,
                 );
             }
@@ -1394,6 +1432,53 @@ impl DawApp {
     }
 
     /// Writes the take to a WAV file and places it as an audio clip at `start_tick`.
+    /// Drains the residual input ring buffer (frames arrived since the
+    /// last capture poll) exactly once, demuxing it into the primary take
+    /// and every extra take by their own channel maps. Runs before any
+    /// take is finished, so `finish_audio_take`'s own drain finds the
+    /// ring empty and extra tracks never lose the final tail.
+    fn drain_finish_residual(
+        &mut self,
+        primary: &mut AudioTake,
+        extras: &mut [(u64, AudioTake)],
+        primary_track_id: u64,
+        start_tick: u64,
+    ) {
+        let primary_map = self.input_map_for_track(primary_track_id);
+        let extra_maps: Vec<(usize, daw_engine::InputChannelMap)> = extras
+            .iter()
+            .enumerate()
+            .map(|(index, (track_id, _))| (index, self.input_map_for_track(*track_id)))
+            .collect();
+        let now_tick = self.tick_at_ns(monotonic_ns());
+        let tempo = self.project.tempo_map();
+        let elapsed_frames = |sample_rate: u32| {
+            tempo
+                .tick_to_sample(now_tick, sample_rate)
+                .saturating_sub(tempo.tick_to_sample(start_tick, sample_rate)) as usize
+        };
+        let Some(input) = &mut self.recording.live_input else {
+            return;
+        };
+        let dropped = input.dropped_frames();
+        let mut raw = Vec::new();
+        let raw_channels = input.drain_raw_into(&mut raw);
+        let primary_elapsed = elapsed_frames(primary.sample_rate);
+        apply_drained_raw(
+            primary,
+            &raw,
+            raw_channels,
+            primary_map,
+            dropped,
+            primary_elapsed,
+        );
+        for (index, map) in extra_maps {
+            let extra = &mut extras[index].1;
+            let elapsed = elapsed_frames(extra.sample_rate);
+            apply_drained_raw(extra, &raw, raw_channels, map, dropped, elapsed);
+        }
+    }
+
     fn finish_audio_take(
         &mut self,
         track_id: u64,
@@ -2465,6 +2550,7 @@ mod tests {
                 dropped_at_start: 0,
                 dropped_seen: 0,
                 errors_at_start: 0,
+                pass_frames: Vec::new(),
             }),
         });
 
@@ -2508,6 +2594,7 @@ mod tests {
             dropped_at_start: 0,
             dropped_seen: 0,
             errors_at_start: 0,
+            pass_frames: Vec::new(),
         };
         app.recording.session = Some(RecordSession {
             track_id,
@@ -3174,6 +3261,7 @@ mod tests {
                 dropped_at_start: 0,
                 dropped_seen: 0,
                 errors_at_start: 0,
+                pass_frames: Vec::new(),
             }),
         });
 
@@ -3397,6 +3485,7 @@ mod tests {
                 dropped_at_start: 0,
                 dropped_seen: 0,
                 errors_at_start: 0,
+                pass_frames: Vec::new(),
             }),
         });
 
@@ -3451,6 +3540,7 @@ mod tests {
             dropped_at_start: 10,
             dropped_seen: 10,
             errors_at_start: 0,
+            pass_frames: Vec::new(),
         };
         take.pad_dropped(10);
         assert_eq!(take.samples.len(), 8, "no drop, no padding");
@@ -3507,5 +3597,109 @@ mod tests {
         app.project.transport.bpm = 90.0;
         app.enforce_timing_lock(3.0);
         assert_eq!(app.project.transport.bpm, 90.0);
+    }
+
+    #[test]
+    fn finish_drain_demuxes_residual_into_primary_and_extras() {
+        // 3 frames of 4-channel input; primary takes pair (0,1), the
+        // extra takes pair (2,3). Both must receive the residual tail.
+        let raw: Vec<f32> = vec![
+            0.0, 10.0, 20.0, 30.0, //
+            1.0, 11.0, 21.0, 31.0, //
+            2.0, 12.0, 22.0, 32.0,
+        ];
+        let take = |v: f32| AudioTake {
+            samples: vec![v, v],
+            started: true,
+            sample_rate: 48_000,
+            dropped_at_start: 0,
+            dropped_seen: 0,
+            errors_at_start: 0,
+            pass_frames: Vec::new(),
+        };
+        let mut primary = take(99.0);
+        let mut extra = take(88.0);
+        apply_drained_raw(
+            &mut primary,
+            &raw,
+            4,
+            daw_engine::InputChannelMap::StereoPair(0),
+            0,
+            0,
+        );
+        apply_drained_raw(
+            &mut extra,
+            &raw,
+            4,
+            daw_engine::InputChannelMap::StereoPair(2),
+            0,
+            0,
+        );
+        assert_eq!(
+            primary.samples,
+            vec![99.0, 99.0, 0.0, 10.0, 1.0, 11.0, 2.0, 12.0],
+            "primary receives its channel pair of the residual"
+        );
+        assert_eq!(
+            extra.samples,
+            vec![88.0, 88.0, 20.0, 30.0, 21.0, 31.0, 22.0, 32.0],
+            "extra receives its channel pair of the residual (no lost tail)"
+        );
+    }
+
+    #[test]
+    fn poll_loop_wraps_stamps_extra_pass_frames() {
+        let mut app = DawApp::new();
+        let track_id = app.project.tracks[0].id;
+        let extra_id = app.project.add_track("Extra").unwrap();
+        app.transport.playhead_tick = 0;
+        let take = |frames: usize| AudioTake {
+            samples: vec![0.0; frames * 2],
+            started: true,
+            sample_rate: 48_000,
+            dropped_at_start: 0,
+            dropped_seen: 0,
+            errors_at_start: 0,
+            pass_frames: Vec::new(),
+        };
+        app.recording.session = Some(RecordSession {
+            track_id,
+            phase: RecordPhase::Recording {
+                start_tick: 0,
+                active_notes: HashMap::new(),
+                notes: Vec::new(),
+                control_events: Vec::new(),
+                loop_len_ticks: 1_920,
+                wrap_count: 0,
+                last_raw_tick: 3_840,
+                prev_playhead_tick: 3_840,
+                audio_pass_frames: Vec::new(),
+            },
+            audio: Some(take(4_800)),
+        });
+        app.recording.extra_audio = vec![(extra_id, take(2_400))];
+
+        app.poll_loop_wraps();
+
+        assert_eq!(
+            app.recording.extra_audio[0].1.pass_frames,
+            vec![2_400],
+            "extra take stamps its own loop-pass frame"
+        );
+        match &app.recording.session {
+            Some(RecordSession {
+                phase:
+                    RecordPhase::Recording {
+                        audio_pass_frames,
+                        wrap_count,
+                        ..
+                    },
+                ..
+            }) => {
+                assert_eq!(*wrap_count, 1);
+                assert_eq!(*audio_pass_frames, vec![4_800], "primary pass stamped");
+            }
+            _ => panic!("recording session with phase list expected"),
+        }
     }
 }
