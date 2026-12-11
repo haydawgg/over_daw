@@ -59,12 +59,16 @@ jobs:
           /c/Windows/System32/tar.exe -xf "$(cygpath -w "$tmp/asio_sdk.zip")" -C "$(cygpath -w "$tmp/asio_extract")"
           sdk=$(find "$tmp/asio_extract" -mindepth 1 -maxdepth 1 -type d -iname 'asio*' | head -1)
           test -f "$sdk/common/asio.h"
-          echo "CPAL_ASIO_DIR=$(cygpath -w "$sdk")" >> "$GITHUB_ENV"
+          # Forward slashes: bindgen shell-splits BINDGEN_EXTRA_CLANG_ARGS,
+          # which would eat backslashes as escapes.
+          echo "CPAL_ASIO_DIR=$(cygpath -m "$sdk")" >> "$GITHUB_ENV"
       - name: Check Windows ASIO backend
         if: runner.os == 'Windows'
         # Current SDK headers include `host/pc/asiolist.h` relative to the
         # SDK root, which asio-sys 0.4 does not put on either include path.
+        # bindgen only parses headers, so let the runner's libclang read an
+        # MSVC STL that expects a newer Clang.
         env:
           CXXFLAGS: /I${{ env.CPAL_ASIO_DIR }}
-          BINDGEN_EXTRA_CLANG_ARGS: -I${{ env.CPAL_ASIO_DIR }}
+          BINDGEN_EXTRA_CLANG_ARGS: -I${{ env.CPAL_ASIO_DIR }} -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH
         run: cargo check -p daw-ui --features asio
