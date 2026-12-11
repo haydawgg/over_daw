@@ -38,6 +38,7 @@ mod theme;
 mod timeline;
 mod track_inspector;
 mod track_render;
+mod track_templates;
 mod transport;
 mod tuner;
 
@@ -168,6 +169,7 @@ fn main() -> eframe::Result {
             } else {
                 app.files.recovery = Recovery::discover();
                 app.restore_layout(&cc.egui_ctx);
+                app.refresh_track_templates();
             }
             Ok(Box::new(app))
         }),
@@ -966,6 +968,82 @@ impl DawApp {
     fn sync_sequence_to_engine(&mut self) {
         let seq = daw_core::PreparedSequence::new(self.project.compile_sequence());
         self.send_command(Command::SwapPreparedSequence(Box::new(seq)));
+    }
+
+    /// Re-reads the track-templates folder into the timeline's menu.
+    fn refresh_track_templates(&mut self) {
+        self.timeline.track_templates = track_templates::templates_dir()
+            .map(|dir| track_templates::list_templates(&dir))
+            .unwrap_or_default();
+    }
+
+    /// Saves `id`'s sound (instrument, effects with current plug-in state,
+    /// mix settings) as a track template file.
+    fn save_track_template(&mut self, id: u64, ui_time: f64) {
+        self.snapshot_all_clap_states_into_project();
+        let Some(template) = self.project.track_template(id) else {
+            return;
+        };
+        let result = track_templates::templates_dir()
+            .ok_or_else(|| "no user data folder is available".to_owned())
+            .and_then(|dir| {
+                track_templates::save_template(&dir, &template).map_err(|err| err.to_string())
+            });
+        match result {
+            Ok(path) => {
+                self.refresh_track_templates();
+                let name = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .and_then(|name| name.strip_suffix(track_templates::TEMPLATE_SUFFIX))
+                    .unwrap_or(&template.track.name)
+                    .to_owned();
+                self.set_status(
+                    format!("Saved track template “{name}” (Arrangement › From Template)"),
+                    false,
+                    ui_time,
+                );
+            }
+            Err(err) => {
+                self.set_status(
+                    format!("Couldn't save the track template: {err}"),
+                    true,
+                    ui_time,
+                );
+            }
+        }
+    }
+
+    /// Adds the template at `path` as a new track below the selected one.
+    /// Returns whether the project changed.
+    fn add_track_from_template(&mut self, path: &std::path::Path, ui_time: f64) -> bool {
+        let added = track_templates::load_template(path).and_then(|template| {
+            self.project
+                .add_track_from_template(&template, self.selected_track_id)
+                .map_err(|err| err.to_string())
+        });
+        match added {
+            Ok(id) => {
+                self.sync_project_to_engine(false, Some(ui_time));
+                self.selected_track_id = Some(id);
+                self.selected_clip = None;
+                let name = self
+                    .project
+                    .track(id)
+                    .map(|track| track.name.clone())
+                    .unwrap_or_default();
+                self.set_status(format!("Added “{name}” from a template"), false, ui_time);
+                true
+            }
+            Err(err) => {
+                self.set_status(
+                    format!("Couldn't add the track template: {err}"),
+                    true,
+                    ui_time,
+                );
+                false
+            }
+        }
     }
 
     /// Copies a track (clips, notes, plug-ins) below itself and selects the copy.
@@ -2632,6 +2710,8 @@ impl eframe::App for DawApp {
             let mut timeline_cmds = Vec::new();
             let mut deleted_track_id = None;
             let mut duplicated_track_id = None;
+            let mut save_template_track_id = None;
+            let mut add_template = None;
             let mut track_render_action = None;
             let mut clip_process_request = None;
             let mut timeline_status = None;
@@ -2678,6 +2758,11 @@ impl eframe::App for DawApp {
                     timeline_cmds = t_out.commands;
                     deleted_track_id = t_out.deleted_track_id;
                     duplicated_track_id = t_out.duplicate_track_id;
+                    save_template_track_id = t_out.save_template_track_id;
+                    add_template = t_out.add_template.take();
+                    if t_out.refresh_templates {
+                        self.refresh_track_templates();
+                    }
                     track_render_action = t_out.track_render_action;
                     clip_process_request = t_out.clip_process.take();
                     if t_out.open_clip_editor {
@@ -2757,6 +2842,12 @@ impl eframe::App for DawApp {
             if let Some(id) = duplicated_track_id {
                 self.duplicate_track(id, ui_time);
                 frame_discrete_edited = true;
+            }
+            if let Some(id) = save_template_track_id {
+                self.save_track_template(id, ui_time);
+            }
+            if let Some(path) = add_template {
+                frame_discrete_edited |= self.add_track_from_template(&path, ui_time);
             }
             if let Some(del_tid) = deleted_track_id
                 && self.recording.session.as_ref().is_some_and(|session| session.track_id == del_tid)
