@@ -761,7 +761,7 @@ fn sanitize_offset_secs(offset_secs: f64) -> f64 {
 }
 
 /// How a non-destructive pitch shift is rendered when the clip is stretched.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum StretchMode {
     /// Phase-vocoder spectral stretch: keeps duration and shifts pitch independently.
     #[default]
@@ -1536,17 +1536,57 @@ fn shift_take_controls(
 
 /// `clip`'s warp markers whose song tick lies strictly inside `(from, to)`,
 /// re-expressed relative to a piece starting at `from`.
+///
+/// A looped clip stores its markers once, relative to the first cycle, and
+/// every repetition replays them (each cycle restarts the same source
+/// window, so `source_secs` is identical per cycle). The occurrences in
+/// every cycle that intersects `(from, to)` are therefore projected, not
+/// only cycle zero's — otherwise slicing, splitting, trimming or comping
+/// inside a later repetition silently drops its warp. A range crossing a
+/// cycle boundary would replay the source backwards, which one unlooped
+/// piece cannot express; the result keeps markers strictly increasing in
+/// both axes (the first occurrence wins).
 fn rebase_warp_markers(clip: &AudioClip, from: u64, to: u64) -> Vec<WarpMarker> {
-    clip.warp_markers
-        .iter()
-        .filter_map(|marker| {
-            let tick = clip.start_tick.saturating_add(marker.offset_ticks);
-            (tick > from && tick < to).then(|| WarpMarker {
-                offset_ticks: tick - from,
-                ..*marker
-            })
+    let project = |tick: u64, marker: &WarpMarker| {
+        (tick > from && tick < to).then(|| WarpMarker {
+            offset_ticks: tick - from,
+            ..*marker
         })
-        .collect()
+    };
+    if !clip.looped {
+        return clip
+            .warp_markers
+            .iter()
+            .filter_map(|marker| {
+                project(clip.start_tick.saturating_add(marker.offset_ticks), marker)
+            })
+            .collect();
+    }
+    let cycle = clip.loop_cycle_ticks().max(1);
+    let first_cycle = from.saturating_sub(clip.start_tick) / cycle;
+    let last_cycle = to
+        .saturating_sub(clip.start_tick)
+        .div_ceil(cycle)
+        .min(clip.length_ticks.div_ceil(cycle));
+    let mut out: Vec<WarpMarker> = Vec::new();
+    for k in first_cycle..last_cycle.max(first_cycle) {
+        let cycle_start = clip.start_tick.saturating_add(k.saturating_mul(cycle));
+        for marker in clip.warp_markers.iter().filter(|m| m.offset_ticks < cycle) {
+            let tick = cycle_start.saturating_add(marker.offset_ticks);
+            if tick >= clip.end_tick() {
+                continue;
+            }
+            if let Some(projected) = project(tick, marker)
+                && out.last().is_none_or(|prev| {
+                    projected.offset_ticks > prev.offset_ticks
+                        && projected.source_secs > prev.source_secs
+                })
+            {
+                out.push(projected);
+            }
+        }
+    }
+    out
 }
 
 /// Warp markers for a clip slipped by `delta_secs` of source, computed from
@@ -2280,6 +2320,14 @@ impl Project {
             for audio_clip in track.media_clips() {
                 max_id = max_id.max(audio_clip.id);
             }
+            // Plug-in uids come from the same counter: a fresh id must
+            // never collide with an existing plug-in's identity.
+            for cfg in track.clap_instrument.iter().chain(&track.clap_effects) {
+                max_id = max_id.max(cfg.uid);
+            }
+        }
+        for cfg in &self.master_effects {
+            max_id = max_id.max(cfg.uid);
         }
         for marker in &self.markers {
             max_id = max_id.max(marker.id);
@@ -2375,9 +2423,20 @@ impl Project {
             ));
         }
         self.tracks.truncate(MAX_TRACKS);
-        // A project must always contain a non-return track: replace an empty
-        // or all-Return track list with a fresh instrument track.
-        if self.tracks.is_empty() || self.tracks.iter().all(|track| track.is_return()) {
+        // A project must always contain an instrument track (buses have no
+        // clips, so a Group/Return-only project cannot hold any content).
+        // Returns and groups past their caps are demoted to instruments
+        // further down, so those count as instruments here.
+        let will_have_instrument = self
+            .tracks
+            .iter()
+            .any(|track| track.kind == TrackKind::Instrument)
+            || self.tracks.iter().filter(|t| t.is_return()).count() > MAX_RETURNS
+            || self.tracks.iter().filter(|t| t.is_group()).count() > MAX_GROUPS;
+        if !will_have_instrument {
+            // Unreachable at MAX_TRACKS (capped buses would be demoted), but
+            // never push past the limit.
+            self.tracks.truncate(MAX_TRACKS - 1);
             let fresh_id = self
                 .tracks
                 .iter()
@@ -2422,7 +2481,7 @@ impl Project {
                 input_source: TrackInputSource::Midi,
             }));
             notes.push(
-                "replaced empty or all-return track list with a fresh instrument track".to_owned(),
+                "replaced empty or bus-only track list with a fresh instrument track".to_owned(),
             );
         }
         // Older projects have no stored colors: hand out palette slots in track order.
@@ -2441,8 +2500,19 @@ impl Project {
         normalize_tempo_points(&mut self.tempo_points);
         let tempo = self.tempo_map();
         self.transport.time_signature.numerator = self.transport.time_signature.numerator.max(1);
-        self.transport.time_signature.denominator =
-            self.transport.time_signature.denominator.max(1);
+        // Meter denominators are note values: only powers of two up to 32
+        // are meaningful (MIDI export stores the exponent, the grid divides
+        // a whole note by it). Anything else falls back to quarter notes.
+        if !matches!(
+            self.transport.time_signature.denominator,
+            1 | 2 | 4 | 8 | 16 | 32
+        ) {
+            notes.push(format!(
+                "replaced unsupported time-signature denominator {} with 4",
+                self.transport.time_signature.denominator
+            ));
+            self.transport.time_signature.denominator = 4;
+        }
         if self.transport.loop_region.end_tick <= self.transport.loop_region.start_tick {
             // Repair downward when the end would saturate at u64::MAX, so the
             // region stays valid instead of collapsing to zero length.
@@ -2494,7 +2564,11 @@ impl Project {
                 && p.max.is_finite()
                 && p.max >= p.min
                 && !seen_master_params.contains(&key);
-            seen_master_params.push(key);
+            // Only kept lanes claim their key: a discarded (invalid)
+            // duplicate must not shadow a later valid lane.
+            if keep {
+                seen_master_params.push(key);
+            }
             keep
         });
         self.master_param_automation.truncate(MAX_PARAM_LANES);
@@ -2717,7 +2791,17 @@ impl Project {
                 }
                 clip.control_events
                     .sort_by_key(|point| (point.tick, point.kind.order_key()));
-                for take in &mut clip.takes {
+                // The active take is a mirror of the clip's own notes and
+                // controls and shares their IDs by design; it is
+                // overwritten from the clip below, so it must not go
+                // through duplicate-ID repair (that would report every
+                // valid take clip as corrupt and dirty it on each open).
+                clip.active_take = clip.active_take.min(clip.takes.len().saturating_sub(1));
+                let active = clip.active_take;
+                for (take_idx, take) in clip.takes.iter_mut().enumerate() {
+                    if take_idx == active {
+                        continue;
+                    }
                     for note in &mut take.notes {
                         if repair_unique_id(&mut note.id, &mut seen_ids, &mut next_fresh) {
                             id_repairs += 1;
@@ -2744,8 +2828,6 @@ impl Project {
                     // path mutates them, not the takes): write them back into
                     // the active take so edits survive a save/reload instead
                     // of being overwritten by the stale take snapshot.
-                    clip.active_take = clip.active_take.min(clip.takes.len() - 1);
-                    let active = clip.active_take;
                     clip.takes[active].notes = clip.notes.clone();
                     clip.takes[active].control_events = clip.control_events.clone();
                 }
@@ -2870,7 +2952,9 @@ impl Project {
                     && p.max.is_finite()
                     && p.max >= p.min
                     && !seen.contains(&key);
-                seen.push(key);
+                if keep {
+                    seen.push(key);
+                }
                 keep
             });
             track.param_automation.truncate(MAX_PARAM_LANES);
@@ -3458,6 +3542,21 @@ impl Project {
             }
         }
         Ok(())
+    }
+
+    /// Budget check for an edit that turned `before` into `self`: `Err`
+    /// when this edit pushed a project that was saveable past the
+    /// playback/save budgets ([`Self::validate_loop_budgets`]). An edit
+    /// on a project that was already over budget is not blamed (so the
+    /// user can still delete material to get back under it). Editors
+    /// reject such an edit as a whole instead of committing a project
+    /// that can no longer be saved.
+    pub fn edit_budget_error(&self, before: &Self) -> Result<(), String> {
+        match self.validate_loop_budgets() {
+            Ok(()) => Ok(()),
+            Err(err) if before.validate_loop_budgets().is_ok() => Err(err),
+            Err(_) => Ok(()),
+        }
     }
 
     /// Longest looped length for one MIDI clip that keeps the project-wide
@@ -5816,6 +5915,11 @@ impl Project {
     /// that overrun it are shortened. The earliest clip keeps its ID and name.
     /// Returns the joined clip's ID, or `None` if fewer than two of `clip_ids` are found.
     pub fn join_clips(&mut self, track_id: u64, clip_ids: &[u64]) -> Option<u64> {
+        // A frozen track plays its render; editing the hidden source clips
+        // would silently desync it (same guard as every other clip edit).
+        if self.track(track_id).is_some_and(|t| t.is_frozen()) {
+            return None;
+        }
         let mut nid = self.next_id.max(1);
         let track = self.track_mut(track_id)?;
         let mut picked: Vec<Clip> = track
@@ -6360,11 +6464,23 @@ impl Project {
             let back = start - next_start;
             if back.is_multiple_of(cycle) {
                 // Whole-cycle extension: phase and offset are unchanged.
+                // Clamp to whole cycles within the loop budget *before*
+                // moving the start, so the clip's end stays put (letting
+                // `set_length_ticks` clamp afterwards would pull the end
+                // left instead).
+                let allowed = loop_max_length(cycle)
+                    .min(self.audio_loop_length_cap(track_id, clip_id, cycle))
+                    .saturating_sub(clip.length_ticks);
+                let back = back.min(allowed - allowed % cycle);
+                if back == 0 {
+                    return None;
+                }
                 let track = self.track_mut(track_id)?;
                 let pos = track.audio_clips.iter().position(|c| c.id == clip_id)?;
                 let extended = track.audio_clips[pos].length_ticks.saturating_add(back);
-                track.audio_clips[pos].start_tick = next_start;
+                track.audio_clips[pos].start_tick = end.saturating_sub(extended);
                 track.audio_clips[pos].set_length_ticks(extended);
+                debug_assert_eq!(track.audio_clips[pos].end_tick(), end);
                 return Some(clip_id);
             }
             // Partial extension: back into the source before the loop
@@ -6387,6 +6503,10 @@ impl Project {
             prepend.looped = false;
             prepend.loop_length_ticks = None;
             prepend.set_length_ticks(back);
+            // The prepended piece plays straight into the loop: the clip's
+            // fade-out belongs to the clip's end, not to this seam.
+            prepend.fade_out_ticks = 0;
+            prepend.clamp_fades();
             prepend.offset_secs = candidate;
             if clip.follow_tempo || !clip.warp_markers.is_empty() {
                 prepend.source_window_secs = Some(back_secs);
@@ -7115,6 +7235,20 @@ impl Project {
             self.markers.push(marker);
         }
         self.markers.sort_by_key(|m| m.tick);
+        // The copy must start at the tempo the section started at. Without
+        // a point at the copy's start the copy would inherit the tempo the
+        // section *ended* on, so its fixed-tempo audio (seconds-based
+        // length) and its MIDI would drift against the original — the
+        // same timing `delete_time` preserves by retiming. A point the
+        // section has at its own start is copied to the same tick below
+        // and wins (later points replace earlier ones at one tick).
+        let start_bpm = tempo.bpm_at_tick(start_tick);
+        if (start_bpm - tempo.bpm_at_tick(end_tick - 1)).abs() > f64::EPSILON {
+            self.tempo_points.push(TempoPoint {
+                tick: end_tick,
+                bpm: start_bpm,
+            });
+        }
         self.tempo_points.extend(tempo_copies);
         normalize_tempo_points(&mut self.tempo_points);
     }
@@ -11605,5 +11739,402 @@ mod tests {
                 .any(|p| p.tick == 960 && p.value == 0.0),
             "duplicated point lands one section later"
         );
+    }
+
+    #[test]
+    fn group_only_project_gains_an_instrument_track() {
+        let mut project = Project::demo_4bar();
+        let group = project.add_group_track("Bus").unwrap();
+        let ret = project.add_return_track("Verb").unwrap();
+        project.tracks.retain(|t| t.id == group || t.id == ret);
+        assert!(project.tracks.iter().all(|t| t.is_group() || t.is_return()));
+        let (clean, notes) = project.sanitized_with_report();
+        assert!(
+            clean.tracks.iter().any(|t| t.kind == TrackKind::Instrument),
+            "a bus-only project must get an instrument track"
+        );
+        assert!(notes.iter().any(|n| n.contains("bus-only")), "{notes:?}");
+        assert!(clean.tracks.len() <= MAX_TRACKS);
+    }
+
+    #[test]
+    fn excess_buses_are_demoted_without_adding_a_track() {
+        // MAX_RETURNS + 1 returns and nothing else: the extra return is
+        // demoted to an instrument, so no fresh track is needed.
+        let mut project = Project::demo_4bar();
+        let first = project.tracks[0].id;
+        let mut ids = Vec::new();
+        for i in 0..MAX_RETURNS {
+            ids.push(project.add_return_track(format!("R{i}")).unwrap());
+        }
+        let extra: Track = (*project.tracks[0]).clone();
+        project.tracks.retain(|t| t.id != first);
+        let mut demoted = extra;
+        demoted.kind = TrackKind::Return;
+        demoted.id = 999_999;
+        project.tracks.push(Shared::new(demoted));
+        let count = project.tracks.len();
+        let clean = project.sanitized();
+        assert_eq!(clean.tracks.len(), count, "no extra track pushed");
+        assert_eq!(clean.return_count(), MAX_RETURNS);
+        assert_eq!(
+            clean
+                .tracks
+                .iter()
+                .filter(|t| t.kind == TrackKind::Instrument)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn unsupported_time_signature_denominator_falls_back_to_quarters() {
+        for (bad, expect) in [(3_u8, 4_u8), (0, 4), (6, 4), (64, 4), (8, 8), (32, 32)] {
+            let mut project = Project::demo_4bar();
+            project.transport.time_signature.denominator = bad;
+            let clean = project.sanitized();
+            assert_eq!(clean.transport.time_signature.denominator, expect, "{bad}");
+        }
+    }
+
+    #[test]
+    fn invalid_duplicate_param_lane_does_not_shadow_a_valid_one() {
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let lane = |min: f64, max: f64| ParamLane {
+            slot: 1,
+            plugin_uid: 0,
+            param_id: 7,
+            name: "Cutoff".into(),
+            min,
+            max,
+            stepped: false,
+            lane: AutomationLane::default(),
+        };
+        {
+            let t = project.track_mut(track).unwrap();
+            t.clap_effects.push(ClapPluginConfig {
+                plugin_id: "fx".into(),
+                bundle_path: "fx.clap".into(),
+                ..Default::default()
+            });
+            // First lane is invalid (max < min) and dropped; the valid one
+            // with the same key must survive.
+            t.param_automation = vec![lane(1.0, 0.0), lane(0.0, 1.0)];
+        }
+        project.master_effects.push(ClapPluginConfig {
+            plugin_id: "mfx".into(),
+            bundle_path: "fx.clap".into(),
+            ..Default::default()
+        });
+        project.master_param_automation = vec![lane(1.0, 0.0), lane(0.0, 1.0)];
+        let clean = project.sanitized();
+        let t = clean.track(track).unwrap();
+        assert_eq!(t.param_automation.len(), 1);
+        assert_eq!(t.param_automation[0].max, 1.0);
+        assert_eq!(clean.master_param_automation.len(), 1);
+        assert_eq!(clean.master_param_automation[0].max, 1.0);
+    }
+
+    #[test]
+    fn next_id_never_reuses_an_existing_plugin_uid() {
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let high = project.next_id + 1_000;
+        project.track_mut(track).unwrap().clap_effects = vec![ClapPluginConfig {
+            plugin_id: "fx".into(),
+            uid: high,
+            ..Default::default()
+        }];
+        project.master_effects = vec![ClapPluginConfig {
+            plugin_id: "mfx".into(),
+            uid: high + 5,
+            ..Default::default()
+        }];
+        project.ensure_valid_next_id();
+        assert!(project.next_id > high + 5);
+        // A second effect with uid 0 gets a fresh uid that cannot collide.
+        project
+            .track_mut(track)
+            .unwrap()
+            .clap_effects
+            .push(ClapPluginConfig {
+                plugin_id: "fx2".into(),
+                ..Default::default()
+            });
+        project.normalize_plugin_refs();
+        let effects = &project.track(track).unwrap().clap_effects;
+        assert_eq!(effects[0].uid, high, "existing identity kept");
+        assert_ne!(effects[1].uid, high);
+        assert_ne!(effects[1].uid, 0);
+    }
+
+    /// Looped (4 cycles of 1,920 ticks) warped clip: one pin at 960 ticks
+    /// into each cycle maps to 0.75 s of a 1 s source window.
+    fn looped_warped_clip(length: u64) -> (Project, u64, u64) {
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let id = project
+            .add_audio_clip(track, "Loop", "loop.wav", 0, 1_920)
+            .unwrap();
+        {
+            let clip = project.audio_clip_mut(track, id).unwrap();
+            clip.source_window_secs = Some(1.0);
+            clip.looped = true;
+            clip.loop_length_ticks = Some(1_920);
+            clip.set_length_ticks(length);
+            clip.warp_markers = vec![WarpMarker {
+                source_secs: 0.75,
+                offset_ticks: 960,
+            }];
+        }
+        (project, track, id)
+    }
+
+    #[test]
+    fn splitting_a_looped_warped_clip_keeps_pins_in_every_cycle() {
+        // (cut tick, expected piece-relative pin offset): cycle zero, cycle
+        // one, and the last cycle.
+        for cut in [480_u64, 1_920 + 480, 3 * 1_920 + 480] {
+            let (mut project, track, id) = looped_warped_clip(4 * 1_920);
+            let ids = project.split_audio_clip(track, id, cut).unwrap();
+            let right = project.audio_clip(track, ids[1]).unwrap();
+            assert!(!right.looped, "partial cycle becomes an unlooped slice");
+            assert_eq!(
+                right.warp_markers,
+                vec![WarpMarker {
+                    source_secs: 0.75,
+                    offset_ticks: 480
+                }],
+                "pin of the cycle containing tick {cut} survives"
+            );
+            assert!(
+                (right.offset_secs - 0.375).abs() < 1e-9,
+                "slice starts mid-segment on the warp curve, got {}",
+                right.offset_secs
+            );
+        }
+    }
+
+    #[test]
+    fn looped_rebase_handles_boundaries_and_partial_last_cycle() {
+        let (project, track, id) = looped_warped_clip(3 * 1_920 + 1_240);
+        let clip = project.audio_clip(track, id).unwrap().clone();
+        // Partial last cycle: pin at 5,760 + 960 still lies inside the clip.
+        assert_eq!(
+            rebase_warp_markers(&clip, 6_000, clip.end_tick()),
+            vec![WarpMarker {
+                source_secs: 0.75,
+                offset_ticks: 720
+            }]
+        );
+        // A range crossing a cycle boundary keeps markers strictly
+        // increasing in both axes (the repeat would run source backwards).
+        let crossing = rebase_warp_markers(&clip, 2_400, 5_000);
+        assert_eq!(
+            crossing,
+            vec![WarpMarker {
+                source_secs: 0.75,
+                offset_ticks: 480
+            }]
+        );
+        // Exactly on a pin is excluded (the piece starts there).
+        assert!(rebase_warp_markers(&clip, 2_880, 3_840).is_empty());
+        // Non-looped clips are unchanged by the cycle logic.
+        let mut flat = clip.clone();
+        flat.looped = false;
+        flat.loop_length_ticks = None;
+        assert_eq!(rebase_warp_markers(&flat, 2_400, 5_000), Vec::new());
+        assert_eq!(rebase_warp_markers(&flat, 480, 1_920).len(), 1);
+    }
+
+    #[test]
+    fn comping_a_later_cycle_of_a_looped_warped_clip_keeps_its_pin() {
+        let (mut project, track, id) = looped_warped_clip(4 * 1_920);
+        {
+            let clip = project.audio_clip_mut(track, id).unwrap();
+            clip.takes = vec![
+                AudioTake {
+                    name: "1".into(),
+                    file_path: "loop.wav".into(),
+                    offset_secs: 0.0,
+                },
+                // A second loop pass of the same recording (same file and
+                // window): its pins still apply after the comp.
+                AudioTake {
+                    name: "2".into(),
+                    file_path: "loop.wav".into(),
+                    offset_secs: 0.0,
+                },
+            ];
+        }
+        assert!(project.comp_audio_take_range(track, id, 1, 2_400, 3_000));
+        let with_pin = project
+            .track(track)
+            .unwrap()
+            .audio_clips
+            .iter()
+            .filter(|c| c.start_tick >= 1_920 && c.start_tick < 3_840 && !c.looped)
+            .all(|c| {
+                let pin = 1_920 + 960;
+                !(c.start_tick < pin && c.end_tick() > pin)
+                    || c.warp_markers
+                        .iter()
+                        .any(|m| c.start_tick + m.offset_ticks == pin)
+            });
+        assert!(with_pin, "every unlooped piece spanning the pin keeps it");
+        let middle = project
+            .track(track)
+            .unwrap()
+            .audio_clips
+            .iter()
+            .find(|c| c.start_tick == 2_400)
+            .unwrap()
+            .clone();
+        assert_eq!(middle.active_take, 1);
+        assert_eq!(middle.warp_markers.len(), 1, "cycle-one pin kept");
+    }
+
+    #[test]
+    fn whole_cycle_left_extension_clamped_by_loop_budget_keeps_the_end() {
+        let cycle = 1_920_u64;
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let id = project
+            .add_audio_clip(track, "Loop", "loop.wav", 10 * cycle, cycle)
+            .unwrap();
+        {
+            let clip = project.audio_clip_mut(track, id).unwrap();
+            clip.source_window_secs = Some(1.0);
+            clip.looped = true;
+            clip.loop_length_ticks = Some(cycle);
+            clip.set_length_ticks((MAX_LOOP_ITERATIONS_PER_CLIP - 1) * cycle);
+        }
+        let end = project.audio_clip(track, id).unwrap().end_tick();
+        // Ask for two more cycles; only one fits the per-clip budget.
+        assert_eq!(
+            project.trim_audio_clip_start(track, id, 8 * cycle),
+            Some(id)
+        );
+        let clip = project.audio_clip(track, id).unwrap();
+        assert_eq!(clip.end_tick(), end, "end stays put");
+        assert_eq!(clip.start_tick, 9 * cycle);
+        // Already at the budget: no change at all.
+        assert_eq!(project.trim_audio_clip_start(track, id, 7 * cycle), None);
+    }
+
+    #[test]
+    fn partial_left_extension_of_a_looped_clip_has_no_seam_fade_out() {
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let id = project
+            .add_audio_clip(track, "Loop", "loop.wav", 1_920, 1_920)
+            .unwrap();
+        {
+            let clip = project.audio_clip_mut(track, id).unwrap();
+            clip.source_window_secs = Some(1.0);
+            clip.offset_secs = 0.5;
+            clip.looped = true;
+            clip.loop_length_ticks = Some(1_920);
+            clip.set_length_ticks(3_840);
+            clip.fade_out_ticks = 200;
+        }
+        assert_eq!(project.trim_audio_clip_start(track, id, 1_440), Some(id));
+        let clips = &project.track(track).unwrap().audio_clips;
+        let prepend = clips.iter().find(|c| c.start_tick == 1_440).unwrap();
+        assert_eq!(prepend.fade_out_ticks, 0, "no fade-out at the splice seam");
+        let remainder = clips.iter().find(|c| c.id == id).unwrap();
+        assert_eq!(remainder.fade_out_ticks, 200, "clip end keeps its fade");
+        assert_eq!(prepend.end_tick(), remainder.start_tick);
+    }
+
+    #[test]
+    fn duplicating_a_tempo_changing_section_keeps_fixed_tempo_audio_timing() {
+        let mut project = Project::demo_4bar();
+        project.transport.bpm = 120.0;
+        project.tempo_points = vec![TempoPoint {
+            tick: 1_920,
+            bpm: 60.0,
+        }];
+        let track = project.tracks[0].id;
+        // One second of fixed-tempo audio at 120 BPM (1,920 ticks).
+        let id = project
+            .add_audio_clip(track, "Vox", "vox.wav", 0, 1_920)
+            .unwrap();
+        project.audio_clip_mut(track, id).unwrap().follow_tempo = false;
+        let original_secs = {
+            let tempo = project.tempo_map();
+            project
+                .audio_clip(track, id)
+                .unwrap()
+                .source_duration_secs(&tempo)
+        };
+        project.duplicate_time(0, 3_840);
+        let tempo = project.tempo_map();
+        assert_eq!(
+            tempo.bpm_at_tick(3_840),
+            120.0,
+            "copy starts at the section's tempo"
+        );
+        assert_eq!(
+            tempo.bpm_at_tick(5_760),
+            60.0,
+            "and changes where the original did"
+        );
+        assert_eq!(
+            tempo.bpm_at_tick(7_680),
+            60.0,
+            "material after resumes as before"
+        );
+        let copy = project
+            .track(track)
+            .unwrap()
+            .audio_clips
+            .iter()
+            .find(|c| c.start_tick == 3_840)
+            .unwrap()
+            .clone();
+        let copy_secs = tempo.tick_to_seconds(copy.end_tick()) - tempo.tick_to_seconds(3_840);
+        assert!(
+            (copy_secs - original_secs).abs() < 1e-9,
+            "copy plays {copy_secs} s, original {original_secs} s"
+        );
+        // A section that already starts with a tempo point needs no extra one.
+        let mut project = Project::demo_4bar();
+        project.tempo_points = vec![
+            TempoPoint {
+                tick: 960,
+                bpm: 90.0,
+            },
+            TempoPoint {
+                tick: 1_920,
+                bpm: 60.0,
+            },
+        ];
+        project.duplicate_time(960, 1_920);
+        let ticks: Vec<u64> = project.tempo_points.iter().map(|p| p.tick).collect();
+        assert_eq!(ticks, vec![960, 1_920, 2_880]);
+    }
+
+    #[test]
+    fn join_clips_refuses_frozen_tracks() {
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let a = project.tracks[0].clips[0].id;
+        let b = project.add_clip(track, "B", 15_360, 960).unwrap();
+        let frozen_id = project.allocate_id();
+        let mut frozen = project
+            .add_audio_clip(track, "F", "frozen.wav", 0, 960)
+            .and_then(|id| project.audio_clip(track, id).cloned())
+            .unwrap();
+        frozen.id = frozen_id;
+        {
+            let t = project.track_mut(track).unwrap();
+            t.audio_clips.clear();
+            t.frozen = Some(frozen);
+        }
+        let before = project.clone();
+        assert_eq!(project.join_clips(track, &[a, b]), None);
+        assert_eq!(project, before, "frozen sources untouched");
     }
 }

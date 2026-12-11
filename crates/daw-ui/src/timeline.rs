@@ -651,6 +651,10 @@ pub struct TimelineView {
     pub(crate) auto_follow: bool,
     /// Live automation writing mode for fader/pan/plug-in drags while playing.
     pub auto_write_mode: AutoWriteMode,
+    /// Touch release: how long the value glides back to the lane's
+    /// underlying (or the control's pre-gesture) value, in milliseconds.
+    /// `0` jumps back immediately.
+    pub touch_return_ms: f32,
     pending_scroll_tick: Option<u64>,
     /// Lanes + ruler viewport, its left edge, and horizontal scroll from the previous
     /// frame, used to keep the tick under the mouse fixed while Ctrl+wheel zooming.
@@ -707,6 +711,7 @@ impl Default for TimelineView {
             follow_playhead: false,
             auto_follow: true,
             auto_write_mode: AutoWriteMode::Read,
+            touch_return_ms: 0.0,
             pending_scroll_tick: None,
             zoom_anchor: None,
             #[cfg(test)]
@@ -1065,6 +1070,18 @@ impl TimelineView {
                 ],
                 theme::Size::Small,
             );
+            if self.auto_write_mode == AutoWriteMode::Touch {
+                ui.add(
+                    egui::DragValue::new(&mut self.touch_return_ms)
+                        .range(0.0..=2_000.0)
+                        .speed(5.0)
+                        .suffix(" ms"),
+                )
+                .on_hover_text(
+                    "Touch return time: how long a released control glides back to the \
+                     automation underneath (or to where it was before you touched it)",
+                );
+            }
             if ui
                 .add(
                     Button::new(format!("Rows {}", ["S", "M", "L"][self.row_height_index]))

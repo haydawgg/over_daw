@@ -72,6 +72,58 @@ pub struct DecodedNote {
     pub end_secs: f64,
 }
 
+/// MuScriptor output: one track per detected instrument, plus the chunks
+/// whose generation hit the token budget before end-of-sequence.
+#[derive(Debug, Default)]
+pub struct MultiInstrumentOutput {
+    pub tracks: Vec<StemTranscription>,
+    /// `(start_secs, end_secs)` of every chunk cut off by the token budget
+    /// (song time, lead-in removed). Notes there are incomplete.
+    pub truncated_chunks: Vec<(f64, f64)>,
+}
+
+/// Greedy autoregressive generation: feeds `first` to `next_token`, then
+/// each produced token, until end-of-sequence or `max_tokens` body tokens.
+/// Returns the body tokens and whether EOS was actually reached — `false`
+/// means the budget ran out mid-sequence (a dense passage) and the chunk's
+/// transcription is incomplete, which the caller must report rather than
+/// pass off as a full result.
+#[cfg_attr(not(feature = "onnx"), allow(dead_code))]
+pub(crate) fn generate_until_eos(
+    first: Vec<i64>,
+    max_tokens: usize,
+    mut next_token: impl FnMut(&[i64]) -> Result<i64>,
+) -> Result<(Vec<i64>, bool)> {
+    let mut body = Vec::new();
+    let mut step = first;
+    for _ in 0..max_tokens {
+        let token = next_token(&step)?;
+        if token == TOK_EOS {
+            return Ok((body, true));
+        }
+        body.push(token);
+        step = vec![token];
+    }
+    Ok((body, false))
+}
+
+/// User-facing warning for chunks cut off by the token budget, or `None`.
+#[must_use]
+pub fn token_budget_warning(truncated: &[(f64, f64)]) -> Option<String> {
+    let (first, last) = (truncated.first()?, truncated.last()?);
+    let fmt = |secs: f64| {
+        let secs = secs.max(0.0);
+        format!("{}:{:04.1}", (secs / 60.0).floor() as u64, secs % 60.0)
+    };
+    Some(format!(
+        "MuScriptor hit its note budget in {} dense section(s) between {} and {}; notes \
+         there may be missing. Try the 6-stem engine for very dense arrangements.",
+        truncated.len(),
+        fmt(first.0),
+        fmt(last.1)
+    ))
+}
+
 /// Maps a General MIDI program (0..=127) + drum flag to OverDAW's `StemKind` and best `InstrumentRole`.
 #[must_use]
 pub fn classify_gm_program(program: u8, is_drum: bool) -> (StemKind, InstrumentRole, String) {
@@ -265,7 +317,7 @@ pub fn transcribe_multi_instrument(
     audio: &AudioBuffer,
     cancel: &AtomicBool,
     progress: &dyn Fn(f32),
-) -> Result<Vec<StemTranscription>> {
+) -> Result<MultiInstrumentOutput> {
     #[cfg(not(feature = "onnx"))]
     {
         let _ = (audio, cancel, progress);
@@ -285,7 +337,7 @@ fn transcribe_muscriptor_onnx(
     audio: &AudioBuffer,
     cancel: &AtomicBool,
     progress: &dyn Fn(f32),
-) -> Result<Vec<StemTranscription>> {
+) -> Result<MultiInstrumentOutput> {
     check_cancelled(cancel)?;
     let cond_path = ensure_model(
         MUSCRIPTOR_COND_FILE,
@@ -316,6 +368,7 @@ fn transcribe_muscriptor_onnx(
     let total_chunks = signal.len().div_ceil(CHUNK_SAMPLES).max(1);
     let mut active: BTreeMap<(u8, u8), f64> = BTreeMap::new();
     let mut decoded: Vec<DecodedNote> = Vec::new();
+    let mut truncated_chunks: Vec<(f64, f64)> = Vec::new();
 
     for chunk_idx in 0..total_chunks {
         check_cancelled(cancel)?;
@@ -382,72 +435,80 @@ fn transcribe_muscriptor_onnx(
         let mut past_k: Vec<f32> = Vec::new();
         let mut past_v: Vec<f32> = Vec::new();
 
-        let mut body_tokens: Vec<i64> = Vec::new();
         // The reference generator always seeds position 0 with BOS (1393).
-        let mut step_tokens: Vec<i64> = std::iter::once(1393).chain(prologue).collect();
+        let first_tokens: Vec<i64> = std::iter::once(1393).chain(prologue).collect();
         let mut first_step = true;
 
-        for _ in 0..MAX_TOKENS_PER_CHUNK {
-            check_cancelled(cancel)?;
-            let tok_t = ort::value::TensorRef::from_array_view((
-                vec![1_i64, step_tokens.len() as i64],
-                step_tokens.as_slice(),
-            ))
-            .map_err(|e| msg(format!("MuScriptor token tensor failed: {e}")))?;
+        let (body_tokens, reached_eos) =
+            generate_until_eos(first_tokens, MAX_TOKENS_PER_CHUNK, |step_tokens| {
+                check_cancelled(cancel)?;
+                let tok_t = ort::value::TensorRef::from_array_view((
+                    vec![1_i64, step_tokens.len() as i64],
+                    step_tokens,
+                ))
+                .map_err(|e| msg(format!("MuScriptor token tensor failed: {e}")))?;
 
-            let empty_prefix: [f32; 0] = [];
-            let (p_shape, p_slice): (Vec<i64>, &[f32]) = if first_step {
-                (prefix_dims.clone(), prefix_vec.as_slice())
-            } else {
-                (vec![1, 0, 768], &empty_prefix)
-            };
-            let prefix_t = ort::value::TensorRef::from_array_view((p_shape, p_slice))
-                .map_err(|e| msg(format!("MuScriptor prefix tensor failed: {e}")))?;
-            let pk_t =
-                ort::value::TensorRef::from_array_view((past_k_dims.clone(), past_k.as_slice()))
-                    .map_err(|e| msg(format!("MuScriptor past_k tensor failed: {e}")))?;
-            let pv_t =
-                ort::value::TensorRef::from_array_view((past_v_dims.clone(), past_v.as_slice()))
-                    .map_err(|e| msg(format!("MuScriptor past_v tensor failed: {e}")))?;
+                let empty_prefix: [f32; 0] = [];
+                let (p_shape, p_slice): (Vec<i64>, &[f32]) = if first_step {
+                    (prefix_dims.clone(), prefix_vec.as_slice())
+                } else {
+                    (vec![1, 0, 768], &empty_prefix)
+                };
+                let prefix_t = ort::value::TensorRef::from_array_view((p_shape, p_slice))
+                    .map_err(|e| msg(format!("MuScriptor prefix tensor failed: {e}")))?;
+                let pk_t = ort::value::TensorRef::from_array_view((
+                    past_k_dims.clone(),
+                    past_k.as_slice(),
+                ))
+                .map_err(|e| msg(format!("MuScriptor past_k tensor failed: {e}")))?;
+                let pv_t = ort::value::TensorRef::from_array_view((
+                    past_v_dims.clone(),
+                    past_v.as_slice(),
+                ))
+                .map_err(|e| msg(format!("MuScriptor past_v tensor failed: {e}")))?;
 
-            let lm_out = lm_session
-                .run(ort::inputs![
-                    "tokens" => tok_t,
-                    "prefix" => prefix_t,
-                    "past_k" => pk_t,
-                    "past_v" => pv_t,
-                ])
-                .map_err(|e| msg(format!("MuScriptor LM step failed: {e}")))?;
+                let lm_out = lm_session
+                    .run(ort::inputs![
+                        "tokens" => tok_t,
+                        "prefix" => prefix_t,
+                        "past_k" => pk_t,
+                        "past_v" => pv_t,
+                    ])
+                    .map_err(|e| msg(format!("MuScriptor LM step failed: {e}")))?;
 
-            let (_, logits) = lm_out[0]
-                .try_extract_tensor::<f32>()
-                .map_err(|e| msg(format!("MuScriptor logits extract failed: {e}")))?;
-            // Take the last row of logits (handles both [1, 1393] and [1, S, 1393]).
-            let tail_start = logits.len().saturating_sub(VOCAB_SIZE);
-            let next_tok = logits[tail_start..]
-                .iter()
-                .enumerate()
-                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
-                .map_or(TOK_EOS, |(idx, _)| idx as i64);
+                let (_, logits) = lm_out[0]
+                    .try_extract_tensor::<f32>()
+                    .map_err(|e| msg(format!("MuScriptor logits extract failed: {e}")))?;
+                // Take the last row of logits (handles both [1, 1393] and [1, S, 1393]).
+                let tail_start = logits.len().saturating_sub(VOCAB_SIZE);
+                let next_tok = logits[tail_start..]
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+                    .map_or(TOK_EOS, |(idx, _)| idx as i64);
+                if next_tok == TOK_EOS {
+                    return Ok(next_tok);
+                }
 
-            if next_tok == TOK_EOS {
-                break;
-            }
-            body_tokens.push(next_tok);
-
-            let (nk_shape, nk_data) = lm_out[1]
-                .try_extract_tensor::<f32>()
-                .map_err(|e| msg(format!("MuScriptor present_k failed: {e}")))?;
-            let (nv_shape, nv_data) = lm_out[2]
-                .try_extract_tensor::<f32>()
-                .map_err(|e| msg(format!("MuScriptor present_v failed: {e}")))?;
-            past_k_dims = nk_shape.iter().copied().collect();
-            past_v_dims = nv_shape.iter().copied().collect();
-            past_k = nk_data.to_vec();
-            past_v = nv_data.to_vec();
-
-            step_tokens = vec![next_tok];
-            first_step = false;
+                let (nk_shape, nk_data) = lm_out[1]
+                    .try_extract_tensor::<f32>()
+                    .map_err(|e| msg(format!("MuScriptor present_k failed: {e}")))?;
+                let (nv_shape, nv_data) = lm_out[2]
+                    .try_extract_tensor::<f32>()
+                    .map_err(|e| msg(format!("MuScriptor present_v failed: {e}")))?;
+                past_k_dims = nk_shape.iter().copied().collect();
+                past_v_dims = nv_shape.iter().copied().collect();
+                past_k = nk_data.to_vec();
+                past_v = nv_data.to_vec();
+                first_step = false;
+                Ok(next_tok)
+            })?;
+        if !reached_eos {
+            let end_secs = end_sample as f64 / f64::from(MUSCRIPTOR_SAMPLE_RATE);
+            truncated_chunks.push((
+                (chunk_start_secs - LEAD_IN_SECS).max(0.0),
+                (end_secs - LEAD_IN_SECS).max(0.0),
+            ));
         }
 
         decode_chunk_body(&body_tokens, chunk_start_secs, &mut active, &mut decoded);
@@ -521,7 +582,10 @@ fn transcribe_muscriptor_onnx(
             extracted_drum_kit: None,
         });
     }
-    Ok(tracks)
+    Ok(MultiInstrumentOutput {
+        tracks,
+        truncated_chunks,
+    })
 }
 
 #[cfg(test)]
@@ -612,5 +676,42 @@ mod tests {
         assert_eq!(finished.len(), 1);
         assert!(finished[0].track.is_drum);
         assert_eq!(finished[0].track.program, 0);
+    }
+
+    #[test]
+    fn generation_reports_whether_eos_was_reached() {
+        // Model emits 3 body tokens then EOS: complete.
+        let mut script = vec![10_i64, 11, 12, TOK_EOS].into_iter();
+        let (body, eos) =
+            generate_until_eos(vec![1393], 100, |_| Ok(script.next().unwrap())).unwrap();
+        assert_eq!(body, vec![10, 11, 12]);
+        assert!(eos);
+        // A dense chunk that never emits EOS exhausts the budget: flagged.
+        let mut fed = Vec::new();
+        let (body, eos) = generate_until_eos(vec![1393, 7], 5, |step| {
+            fed.push(step.to_vec());
+            Ok(42)
+        })
+        .unwrap();
+        assert_eq!(body.len(), 5);
+        assert!(
+            !eos,
+            "budget exhaustion must not look like a finished chunk"
+        );
+        assert_eq!(fed[0], vec![1393, 7], "prologue fed first");
+        assert_eq!(fed[1], vec![42], "then one token at a time");
+        // Errors (e.g. cancellation) propagate.
+        assert!(generate_until_eos(vec![1], 5, |_| Err(msg("stop"))).is_err());
+    }
+
+    #[test]
+    fn budget_warning_names_the_affected_span() {
+        assert_eq!(token_budget_warning(&[]), None);
+        let warning = token_budget_warning(&[(64.8, 69.8), (125.0, 130.0)]).unwrap();
+        assert!(warning.contains("2 dense section(s)"), "{warning}");
+        assert!(
+            warning.contains("1:04.8") && warning.contains("2:10.0"),
+            "{warning}"
+        );
     }
 }

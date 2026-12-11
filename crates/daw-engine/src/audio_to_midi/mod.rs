@@ -9,7 +9,7 @@ pub mod transcribe;
 pub mod worker;
 
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use daw_core::{ClapPluginConfig, LoopRegion, MidiControlKind, Project, clamp_bpm};
@@ -243,7 +243,13 @@ pub enum InstrumentChoice {
 
 #[derive(Debug, Clone)]
 pub struct ImportOptions {
+    /// Uniform 1/16 quantize strength (`0` = off), unless
+    /// `quantize_per_instrument` is set.
     pub quantize_strength: f32,
+    /// Quantize by instrument instead of uniformly: drums 100%, bass/
+    /// piano/guitar 50%, vocals/other 25% (one global strength is wrong in
+    /// both directions for a full band). Overrides `quantize_strength`.
+    pub quantize_per_instrument: bool,
     pub align_to_beat: bool,
     pub adopt_bpm: bool,
     pub replace_existing_tracks: bool,
@@ -261,6 +267,7 @@ impl Default for ImportOptions {
     fn default() -> Self {
         Self {
             quantize_strength: 0.0,
+            quantize_per_instrument: false,
             align_to_beat: true,
             adopt_bpm: true,
             replace_existing_tracks: false,
@@ -570,10 +577,7 @@ pub fn apply_import_result_with_options(
             }
             _ => &stem.notes,
         };
-        // "Gentle" (0.5) maps per kind: drums strict, pitched stems gentle,
-        // vocals/other light — one global strength is wrong in both
-        // directions. Off (0) and Strict (1) apply uniformly as chosen.
-        let eff_quantize = if (options.quantize_strength - 0.5).abs() < 1e-6 {
+        let eff_quantize = if options.quantize_per_instrument {
             match stem.kind {
                 StemKind::Drums => 1.0,
                 StemKind::Bass | StemKind::Piano | StemKind::Guitar => 0.5,
@@ -679,6 +683,165 @@ pub fn apply_import_result_with_options(
     }
     project.normalize_plugin_refs();
     created
+}
+
+/// Which staged media one stem needs for the chosen import.
+fn stem_needs(choice: &InstrumentChoice, include_muted_audio_stems: bool) -> (bool, bool) {
+    let audio = match choice {
+        InstrumentChoice::AudioStem => true,
+        InstrumentChoice::Skip => false,
+        _ => include_muted_audio_stems,
+    };
+    let kit = matches!(choice, InstrumentChoice::SampledDrumKit);
+    (audio, kit)
+}
+
+fn file_name_of(path: &Path, fallback: &str) -> String {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .map_or_else(|| fallback.to_owned(), str::to_owned)
+}
+
+/// Copies the staged media the chosen import actually uses into the
+/// project-owned `media_dir` and returns a copy of `result` that references
+/// only those copies.
+///
+/// Analysis stages derived audio (stem WAVs, sampled drum-kit one-shots) in
+/// scratch space. Projects must never reference that space directly: OS
+/// cache/temp cleanup would silently destroy the media, and it does not
+/// travel with the project. Only stems kept as audio (or added as muted A/B
+/// stems) and the kits of stems imported as a sampled Drum Rack are copied
+/// (staged, synced, never overwriting an existing file); every other
+/// staged path is dropped from the returned result. On any failure the
+/// files copied so far are removed again and the error is returned, so the
+/// import is either fully portable or not performed. Deleting the staging
+/// space afterwards is the caller's job.
+pub fn adopt_import_media(
+    result: &ImportResult,
+    choices: &[InstrumentChoice],
+    include_muted_audio_stems: bool,
+    media_dir: &Path,
+) -> std::io::Result<ImportResult> {
+    let mut adopted = result.clone();
+    let mut copied: Vec<PathBuf> = Vec::new();
+    let outcome = (|| -> std::io::Result<()> {
+        for (idx, stem) in adopted.stems.iter_mut().enumerate() {
+            let choice = choices
+                .get(idx)
+                .cloned()
+                .unwrap_or(InstrumentChoice::BuiltIn(stem.role));
+            let (needs_audio, needs_kit) = stem_needs(&choice, include_muted_audio_stems);
+            stem.audio_stem_path = match stem.audio_stem_path.take() {
+                Some(staged) if needs_audio => {
+                    let name = file_name_of(&staged, "stem.wav");
+                    let copy = daw_core::file_io::copy_file_unique(&staged, media_dir, &name)?;
+                    copied.push(copy.clone());
+                    Some(copy)
+                }
+                _ => None,
+            };
+            if !needs_kit {
+                stem.extracted_drum_kit = None;
+                continue;
+            }
+            let Some(kit) = stem.extracted_drum_kit.as_mut() else {
+                continue;
+            };
+            let blob = &kit.plugin_config.state_blob;
+            let id = kit.plugin_config.plugin_id.clone();
+            let mut mapping: Vec<(String, String)> = Vec::new();
+            for staged in crate::sample_refs::sample_ref_paths(&id, blob) {
+                if mapping.iter().any(|(from, _)| *from == staged) {
+                    continue;
+                }
+                let staged_path = Path::new(&staged);
+                // One folder per kit keeps "01-Kick.wav" names readable
+                // and unique per import.
+                let kit_folder = staged_path
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("Sampled Kit");
+                let dir = media_dir.join(kit_folder);
+                let copy = daw_core::file_io::copy_file_unique(
+                    staged_path,
+                    &dir,
+                    &file_name_of(staged_path, "pad.wav"),
+                )?;
+                copied.push(copy.clone());
+                mapping.push((staged, copy.to_string_lossy().into_owned()));
+            }
+            if !mapping.is_empty()
+                && let Some(remapped) =
+                    crate::sample_refs::remap_sample_ref_paths(&id, blob, |path| {
+                        mapping
+                            .iter()
+                            .find(|(from, _)| from == path)
+                            .map(|(_, to)| to.clone())
+                    })
+            {
+                kit.plugin_config.state_blob = remapped.into();
+            }
+        }
+        Ok(())
+    })();
+    match outcome {
+        Ok(()) => Ok(adopted),
+        Err(err) => {
+            for path in copied {
+                let _ = std::fs::remove_file(path);
+            }
+            Err(err)
+        }
+    }
+}
+
+/// Whether committing `choices` needs any staged media (so the caller can
+/// skip creating a media folder for MIDI/GM-only imports).
+#[must_use]
+pub fn import_needs_media(
+    result: &ImportResult,
+    choices: &[InstrumentChoice],
+    include_muted_audio_stems: bool,
+) -> bool {
+    result.stems.iter().enumerate().any(|(idx, stem)| {
+        let choice = choices
+            .get(idx)
+            .cloned()
+            .unwrap_or(InstrumentChoice::BuiltIn(stem.role));
+        let (audio, kit) = stem_needs(&choice, include_muted_audio_stems);
+        (audio && stem.audio_stem_path.is_some()) || (kit && stem.extracted_drum_kit.is_some())
+    })
+}
+
+/// Tracks [`apply_import_result_with_options`] will create for `options`:
+/// one per non-skipped stem, plus a muted A/B audio track per non-audio
+/// stem that has staged audio when `include_muted_audio_stems` is on.
+/// Callers compare it with the free track slots *before* applying, so an
+/// import is never silently cut short by [`daw_core::MAX_TRACKS`].
+#[must_use]
+pub fn import_track_count(result: &ImportResult, options: &ImportOptions) -> usize {
+    result
+        .stems
+        .iter()
+        .enumerate()
+        .map(|(idx, stem)| {
+            let choice = options
+                .track_choices
+                .get(idx)
+                .cloned()
+                .unwrap_or(InstrumentChoice::BuiltIn(stem.role));
+            match choice {
+                InstrumentChoice::Skip => 0,
+                InstrumentChoice::AudioStem => 1,
+                _ => {
+                    1 + usize::from(
+                        options.include_muted_audio_stems && stem.audio_stem_path.is_some(),
+                    )
+                }
+            }
+        })
+        .sum()
 }
 
 #[must_use]
@@ -988,6 +1151,165 @@ mod tests {
             Some(daw_plugins::DRUM_RACK_ID)
         );
         assert_eq!(track.clips[0].notes[0].pitch, daw_plugins::RACK_BASE_KEY);
+    }
+
+    /// Stages fake stem WAVs and a one-pad sampled kit the way the worker
+    /// does, in `staging`.
+    fn staged_result(staging: &Path) -> ImportResult {
+        let mut result = result_with_all_stems(None);
+        std::fs::create_dir_all(staging.join("stems")).unwrap();
+        for (idx, stem) in result.stems.iter_mut().enumerate() {
+            let path = staging.join("stems").join(format!("song-{idx}.wav"));
+            std::fs::write(&path, format!("stem {idx}")).unwrap();
+            stem.audio_stem_path = Some(path);
+        }
+        let kit_dir = staging.join("kits").join("Song-1");
+        std::fs::create_dir_all(&kit_dir).unwrap();
+        let pad = kit_dir.join("01-Kick.wav");
+        std::fs::write(&pad, b"kick").unwrap();
+        let blob = daw_plugins::preset_state(daw_plugins::DRUM_RACK_ID, &[]).unwrap();
+        let blob = crate::sample_refs::set_pad_sample_ref(
+            &blob,
+            0,
+            &daw_plugins::DrumPadMeta::default(),
+            crate::sample_refs::SampleRef::whole(pad.to_string_lossy()),
+        );
+        result.stems[0].extracted_drum_kit = Some(ExtractedDrumKit {
+            plugin_config: daw_core::ClapPluginConfig {
+                bundle_path: crate::clap_host::BUILTIN_BUNDLE_PATH.to_owned(),
+                plugin_id: daw_plugins::DRUM_RACK_ID.to_owned(),
+                plugin_name: "Sampled Kit (1 pads)".to_owned(),
+                state_blob: blob.into(),
+                ..Default::default()
+            },
+            remapped_notes: vec![note(daw_plugins::RACK_BASE_KEY, 0.0, 0.2)],
+            pad_count: 1,
+        });
+        result
+    }
+
+    #[test]
+    fn import_media_is_adopted_into_the_project_and_survives_cache_loss() {
+        let root = tempfile::tempdir().unwrap();
+        let staging = root.path().join("staging");
+        let media = root.path().join("Project Recordings");
+        let result = staged_result(&staging);
+        let choices = vec![
+            InstrumentChoice::SampledDrumKit,
+            InstrumentChoice::AudioStem,
+            InstrumentChoice::GmSoundFont {
+                program: 0,
+                drum_mode: false,
+            },
+            InstrumentChoice::Skip,
+            InstrumentChoice::Skip,
+            InstrumentChoice::Skip,
+        ];
+        assert!(import_needs_media(&result, &choices, false));
+        let adopted = adopt_import_media(&result, &choices, false, &media).unwrap();
+        // Only the stem kept as audio is copied; MIDI/GM and skipped stems
+        // reference nothing.
+        let audio: Vec<_> = adopted
+            .stems
+            .iter()
+            .map(|s| s.audio_stem_path.clone())
+            .collect();
+        assert!(audio[0].is_none() && audio[2..].iter().all(Option::is_none));
+        let kept = audio[1].clone().unwrap();
+        assert!(kept.starts_with(&media));
+        // The kit's samples are project media too.
+        let kit = adopted.stems[0].extracted_drum_kit.as_ref().unwrap();
+        let pads = crate::sample_refs::sample_ref_paths(
+            daw_plugins::DRUM_RACK_ID,
+            &kit.plugin_config.state_blob,
+        );
+        assert_eq!(pads.len(), 1);
+        assert!(Path::new(&pads[0]).starts_with(&media), "{pads:?}");
+        // Simulate the OS clearing the cache/staging space.
+        std::fs::remove_dir_all(&staging).unwrap();
+        assert_eq!(std::fs::read(&kept).unwrap(), b"stem 1");
+        assert_eq!(std::fs::read(&pads[0]).unwrap(), b"kick");
+        // The project built from the adopted result points only at media.
+        let mut project = empty_project();
+        let created = apply_import_result_with_options(
+            &mut project,
+            &adopted,
+            &ImportOptions {
+                track_choices: choices,
+                ..ImportOptions::default()
+            },
+        );
+        assert_eq!(created.len(), 3);
+        for track in &project.tracks {
+            for path in track.all_media_paths() {
+                assert!(Path::new(path).starts_with(&media), "{path}");
+            }
+        }
+    }
+
+    #[test]
+    fn midi_only_import_needs_no_media_and_failed_adoption_leaves_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let staging = root.path().join("staging");
+        let media = root.path().join("media");
+        let result = staged_result(&staging);
+        let midi_only = vec![InstrumentChoice::BuiltIn(InstrumentRole::AcousticKit); 6];
+        assert!(!import_needs_media(&result, &midi_only, false));
+        let adopted = adopt_import_media(&result, &midi_only, false, &media).unwrap();
+        assert!(adopted.stems.iter().all(|s| s.audio_stem_path.is_none()));
+        assert!(!media.exists(), "no media folder for a MIDI-only import");
+        // A/B stems requested: every non-skipped stem's audio is needed.
+        assert!(import_needs_media(&result, &midi_only, true));
+        // One staged stem vanished: the import fails as a whole and the
+        // copies made before the failure are removed.
+        std::fs::remove_file(staging.join("stems").join("song-3.wav")).unwrap();
+        let err = adopt_import_media(&result, &midi_only, true, &media);
+        assert!(err.is_err());
+        let leftovers = std::fs::read_dir(&media)
+            .map(|dir| dir.count())
+            .unwrap_or(0);
+        assert_eq!(leftovers, 0);
+    }
+
+    #[test]
+    fn per_instrument_quantize_is_an_explicit_option_not_a_magic_strength() {
+        let mut result = result_with_all_stems(Some(120.0));
+        for stem in &mut result.stems {
+            // 0.06 s at 120 BPM = 115 ticks: off the 1/16 (240-tick) grid.
+            stem.notes = vec![note(60, 0.06, 0.5)];
+        }
+        let starts = |options: ImportOptions| {
+            let mut project = empty_project();
+            let created = apply_import_result_with_options(
+                &mut project,
+                &result,
+                &ImportOptions {
+                    align_to_beat: false,
+                    ..options
+                },
+            );
+            created
+                .iter()
+                .map(|id| {
+                    let track = project.track(*id).unwrap();
+                    (track.name.clone(), track.clips[0].notes[0].start_tick)
+                })
+                .collect::<Vec<_>>()
+        };
+        // 0.5 is a plain uniform 50%: every stem moves the same.
+        let uniform = starts(ImportOptions {
+            quantize_strength: 0.5,
+            ..ImportOptions::default()
+        });
+        assert!(uniform.windows(2).all(|w| w[0].1 == w[1].1), "{uniform:?}");
+        // Per-instrument: drums land on the grid, vocals stay loosest.
+        let per = starts(ImportOptions {
+            quantize_per_instrument: true,
+            ..ImportOptions::default()
+        });
+        let tick = |name: &str| per.iter().find(|(n, _)| n.contains(name)).unwrap().1;
+        assert_eq!(tick("Drum"), 0, "{per:?}");
+        assert!(tick("Vocal") > tick("Bass"), "{per:?}");
     }
 
     #[test]

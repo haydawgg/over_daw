@@ -270,6 +270,9 @@ struct DawApp {
     auto_last_sync: f64,
     /// Live-write request queued by a slider drag (applied by the app shell).
     auto_write_request: Option<(u64, auto_write::AutoLaneKind, f32)>,
+    /// Pre-gesture normalized value of a control whose live write is about
+    /// to start (plug-in parameters), consumed by the session it matches.
+    pending_auto_origin: Option<(u64, auto_write::AutoLaneKind, f32)>,
     mixer: MixerView,
     files: FileWorkflow,
     media_loader: MediaLoader,
@@ -418,6 +421,7 @@ impl DawApp {
             auto_session: None,
             auto_last_sync: 0.0,
             auto_write_request: None,
+            pending_auto_origin: None,
             mixer: MixerView::default(),
             files: FileWorkflow::default(),
             media_loader: MediaLoader::new(),
@@ -3348,10 +3352,17 @@ impl eframe::App for DawApp {
         self.sync_selection_bounds();
 
         let frame_before = self.frame_before.take();
-        if frame_before.is_some() {
+        if let Some(before) = &frame_before {
             // Widget edits (device chain, mixer inserts) may have changed a
             // chain or created references this frame.
             self.project.normalize_derived_state();
+            // A widget edit (pencil, paste, drag-duplicate) that would make
+            // the project unsaveable is rolled back as a whole.
+            if projects_differ_ignoring_runtime(before, &self.project)
+                && self.reject_over_budget_edit(before)
+            {
+                self.queue_sync(crate::edit::Sync::TRACKS);
+            }
         }
         let ended_gesture = commit_frame_undo(
             &mut self.history,

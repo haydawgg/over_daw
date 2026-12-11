@@ -116,10 +116,18 @@ fn parse_duration_probe(output: &str) -> Option<f64> {
         .filter(|d| *d >= 0.0)
 }
 
+/// Wall-clock bound for the metadata probe. yt-dlp's `--socket-timeout`
+/// only bounds single socket operations; retries, redirects and extractor
+/// work can still run far longer, and the probe must never stall an
+/// import indefinitely.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Fetches a URL's duration from yt-dlp metadata without downloading any
-/// media. Best-effort: any failure (unknown duration, tool error) returns
-/// `None` and the caller proceeds, bounded by the ffmpeg `-t` backstop.
-fn probe_youtube_duration(yt_dlp: &Path, url: &str) -> Option<f64> {
+/// media. Best-effort: an unknown duration, a tool error or the
+/// [`PROBE_TIMEOUT`] returns `Ok(None)` and the caller proceeds, bounded by
+/// the ffmpeg `-t` backstop. Cancellation kills the probe at once and is
+/// reported as `Err(Cancelled)`.
+fn probe_youtube_duration(yt_dlp: &Path, url: &str, cancel: &AtomicBool) -> Result<Option<f64>> {
     let mut cmd = Command::new(yt_dlp);
     cmd.args([
         "--skip-download",
@@ -132,15 +140,63 @@ fn probe_youtube_duration(yt_dlp: &Path, url: &str) -> Option<f64> {
         "%(duration)s",
     ])
     .arg(url);
-    configure_child(&mut cmd);
+    Ok(
+        run_probe(&mut cmd, cancel, PROBE_TIMEOUT)?
+            .and_then(|stdout| parse_duration_probe(&stdout)),
+    )
+}
+
+/// Runs a short metadata command, polling for cancellation and a wall-clock
+/// `timeout`. Returns its standard output on success, `Ok(None)` when it
+/// failed, could not start, or timed out (killed), and `Err(Cancelled)`
+/// when `cancel` was raised (killed too). Output goes to a temporary file
+/// rather than a pipe, so a chatty tool can never block on a full pipe
+/// while being polled.
+fn run_probe(cmd: &mut Command, cancel: &AtomicBool, timeout: Duration) -> Result<Option<String>> {
+    let Ok(mut stdout) = tempfile::tempfile() else {
+        return Ok(None);
+    };
+    let Ok(handle) = stdout.try_clone() else {
+        return Ok(None);
+    };
+    configure_child(cmd);
     cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
+        .stdout(Stdio::from(handle))
         .stderr(Stdio::null());
-    let output = cmd.output().ok()?;
-    if !output.status.success() {
-        return None;
+    let Ok(mut child) = cmd.spawn() else {
+        return Ok(None);
+    };
+    let started = std::time::Instant::now();
+    loop {
+        if check_cancelled(cancel).is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(AudioToMidiError::Cancelled);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return Ok(None);
+                }
+                use std::io::Seek;
+                let mut text = String::new();
+                let _ = stdout.seek(std::io::SeekFrom::Start(0));
+                let _ = stdout.read_to_string(&mut text);
+                return Ok(Some(text));
+            }
+            Ok(None) if started.elapsed() >= timeout => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Ok(None);
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Ok(None);
+            }
+        }
     }
-    parse_duration_probe(&String::from_utf8_lossy(&output.stdout))
 }
 
 /// Loads and decodes the source into normalized stereo `f32` PCM at its
@@ -388,7 +444,7 @@ pub fn download_youtube(
     // Reject overlong videos from yt-dlp metadata before downloading any
     // media (a multi-hour video would otherwise write gigabytes to the
     // temp directory before the post-decode duration check could fire).
-    let probed_duration = probe_youtube_duration(&yt_dlp, url);
+    let probed_duration = probe_youtube_duration(&yt_dlp, url, cancel)?;
     if let Some(duration_secs) = probed_duration
         && duration_secs > MAX_PIPELINE_DURATION_SECS
     {
@@ -1057,5 +1113,72 @@ mod tests {
             assert!(err.contains("yt-dlp not found"), "{err}");
             assert!(err.contains("install"), "{err}");
         }
+    }
+
+    /// A command that runs for ~20 s on every platform.
+    fn long_running() -> Command {
+        #[cfg(windows)]
+        {
+            let mut cmd = Command::new("ping");
+            cmd.args(["-n", "21", "127.0.0.1"]);
+            cmd
+        }
+        #[cfg(not(windows))]
+        {
+            let mut cmd = Command::new("sleep");
+            cmd.arg("20");
+            cmd
+        }
+    }
+
+    #[test]
+    fn metadata_probe_is_bounded_by_a_wall_clock_timeout() {
+        let cancel = AtomicBool::new(false);
+        let started = std::time::Instant::now();
+        let out = run_probe(&mut long_running(), &cancel, Duration::from_millis(300)).unwrap();
+        assert_eq!(out, None, "timed-out probe is treated as unknown");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "killed, not waited out"
+        );
+    }
+
+    #[test]
+    fn metadata_probe_stops_immediately_when_cancelled() {
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&cancel);
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        let started = std::time::Instant::now();
+        let out = run_probe(&mut long_running(), &cancel, Duration::from_secs(60));
+        canceller.join().unwrap();
+        assert!(matches!(out, Err(AudioToMidiError::Cancelled)));
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn metadata_probe_returns_stdout_and_ignores_missing_tools() {
+        let cancel = AtomicBool::new(false);
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut cmd = Command::new("cmd");
+            cmd.args(["/C", "echo 212.5"]);
+            cmd
+        };
+        #[cfg(not(windows))]
+        let mut cmd = {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", "echo 212.5"]);
+            cmd
+        };
+        let out = run_probe(&mut cmd, &cancel, Duration::from_secs(10)).unwrap();
+        assert_eq!(out.as_deref().and_then(parse_duration_probe), Some(212.5));
+        let mut missing = Command::new("definitely-not-a-real-tool-overdaw");
+        assert_eq!(
+            run_probe(&mut missing, &cancel, Duration::from_secs(1)).unwrap(),
+            None
+        );
     }
 }

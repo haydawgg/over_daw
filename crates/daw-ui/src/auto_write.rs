@@ -35,6 +35,10 @@ pub(crate) struct AutoWriteSession {
     pub(crate) last_call: f64,
     /// Project as it was before the gesture, for one undo step on finish.
     pub(crate) before: Project,
+    /// Normalized value the control had before the gesture, when the
+    /// caller knows it (plug-in parameters have no project field to read
+    /// it back from). Touch returns here when no lane existed.
+    pub(crate) origin: Option<f32>,
 }
 
 impl DawApp {
@@ -76,6 +80,13 @@ impl DawApp {
             .is_some_and(|session| session.track_id == track_id && session.kind == kind);
         if restart {
             self.finish_auto_write(ui_time);
+            let origin = self
+                .pending_auto_origin
+                .take()
+                .filter(|(origin_track, origin_kind, _)| {
+                    *origin_track == track_id && *origin_kind == kind
+                })
+                .map(|(_, _, value)| value);
             self.auto_session = Some(AutoWriteSession {
                 track_id,
                 kind: kind.clone(),
@@ -84,6 +95,7 @@ impl DawApp {
                 last_value: value,
                 last_call: ui_time,
                 before: before_snapshot.unwrap_or_else(|| self.project.clone()),
+                origin,
             });
         }
         let (from, to) = {
@@ -104,6 +116,8 @@ impl DawApp {
             session.last_value = value;
             session.last_call = ui_time;
         }
+        // An origin is only meaningful for the write it was queued with.
+        self.pending_auto_origin = None;
         if ui_time - self.auto_last_sync >= 0.05 {
             self.auto_last_sync = ui_time;
             self.sync_sequence_to_engine();
@@ -173,13 +187,28 @@ impl DawApp {
         let Some(session) = self.auto_session.take() else {
             return;
         };
+        // Where the Touch return lands: `touch_return_ms` after the last
+        // written point (at least one tick).
+        let return_tick = if touch_release {
+            let tempo = self.project.tempo_map();
+            let from = tempo.tick_to_seconds(session.last_write_tick);
+            let to = from + f64::from(self.timeline.touch_return_ms.max(0.0)) / 1_000.0;
+            tempo
+                .seconds_to_tick(to)
+                .max(session.last_write_tick.saturating_add(1))
+        } else {
+            session.last_write_tick
+        };
+        let before_lane_points =
+            Self::auto_lane_ref(&session.before, session.track_id, &session.kind)
+                .map(|lane| lane.points.clone())
+                .unwrap_or_default();
         if touch_release {
-            // Underlying value: what the pre-gesture lane sounded at the
-            // last written tick (evaluated on the session's `before`
-            // snapshot, so written points never pollute the ramp target),
-            // or the fader/knob default when the lane was empty.
-            let underlying = Self::auto_lane_ref(&session.before, session.track_id, &session.kind)
-                .and_then(|lane| daw_core::automation_value(&lane.points, session.last_write_tick))
+            // Underlying value: what the pre-gesture lane sounded where the
+            // return lands (evaluated on the session's `before` snapshot,
+            // so written points never pollute the ramp target), or the
+            // control's pre-gesture value when there was no automation.
+            let underlying = daw_core::automation_value(&before_lane_points, return_tick)
                 .unwrap_or_else(|| match &session.kind {
                     AutoLaneKind::Volume if session.track_id == daw_core::MASTER_BUS_ID => {
                         session.before.master_volume
@@ -196,12 +225,24 @@ impl DawApp {
                         .before
                         .track(session.track_id)
                         .map_or(0.0, |t| t.send_level(*return_id)),
-                    AutoLaneKind::Param { .. } => session.last_value,
+                    // Plug-in parameters: back to where the knob was before
+                    // it was touched. Only when that is unknown does Touch
+                    // fall back to holding the last value.
+                    AutoLaneKind::Param { .. } => session.origin.unwrap_or(session.last_value),
                 });
             if let Some(lane) =
                 Self::auto_lane_mut(&mut self.project, session.track_id, &session.kind)
             {
-                lane.insert_point(session.last_write_tick.saturating_add(1), underlying);
+                // The glide replaces whatever the lane held in between.
+                lane.points
+                    .retain(|p| p.tick <= session.last_write_tick || p.tick > return_tick);
+                lane.insert_point(return_tick, underlying);
+                // A lane that did not exist before the touch must also keep
+                // the untouched value *before* the gesture: otherwise the
+                // first written value would play from the song start.
+                if before_lane_points.is_empty() && session.start_tick > 0 {
+                    lane.insert_point(session.start_tick - 1, underlying);
+                }
             }
         }
         let Some(lane) = Self::auto_lane_mut(&mut self.project, session.track_id, &session.kind)
@@ -210,9 +251,10 @@ impl DawApp {
         };
         // Thin the written segment in place.
         let seg_lo = session.start_tick;
-        let seg_hi = session
-            .last_write_tick
-            .saturating_add(if touch_release { 1 } else { 0 });
+        // Thin only what was written: the last held value is the
+        // segment's endpoint, so the Touch return (outside it) can never
+        // thin it away and turn the hold into an early ramp.
+        let seg_hi = session.last_write_tick;
         let mut segment: Vec<daw_core::AutomationPoint> = lane
             .points
             .iter()
@@ -556,5 +598,78 @@ mod tests {
             "return ramp written on release: {:?}",
             lane.points
         );
+    }
+
+    fn param_kind() -> AutoLaneKind {
+        AutoLaneKind::Param {
+            slot: 1,
+            param_id: 7,
+            min: 0.0,
+            max: 1.0,
+            stepped: false,
+            name: "Cutoff".to_owned(),
+        }
+    }
+
+    #[test]
+    fn touch_on_a_static_plugin_parameter_returns_to_its_original_value() {
+        let (mut app, track) = playing_app(AutoWriteMode::Touch);
+        app.project.track_mut(track).unwrap().clap_effects = vec![daw_core::ClapPluginConfig {
+            bundle_path: "fx.clap".into(),
+            plugin_id: "fx".into(),
+            ..Default::default()
+        }];
+        // The knob sat at 0.3 (no automation) and is dragged to 0.9.
+        app.pending_auto_origin = Some((track, param_kind(), 0.3));
+        app.transport.playhead_tick = 960;
+        app.note_auto_write(track, param_kind(), 0.6, 0.0);
+        assert!(app.pending_auto_origin.is_none(), "origin consumed");
+        app.transport.playhead_tick = 1_440;
+        app.note_auto_write(track, param_kind(), 0.9, 0.01);
+        app.poll_auto_write(0.2, false);
+        let lane = &app.project.track(track).unwrap().param_automation[0].lane;
+        let points: Vec<(u64, f32)> = lane.points.iter().map(|p| (p.tick, p.value)).collect();
+        // Before the touch: untouched value; during: written; after: back.
+        assert_eq!(
+            daw_core::automation_value(&lane.points, 0),
+            Some(0.3),
+            "{points:?}"
+        );
+        assert_eq!(daw_core::automation_value(&lane.points, 1_440), Some(0.9));
+        assert_eq!(
+            daw_core::automation_value(&lane.points, 5_000),
+            Some(0.3),
+            "Touch is not Latch: {points:?}"
+        );
+    }
+
+    #[test]
+    fn touch_return_time_glides_back_over_the_configured_span() {
+        let (mut app, track) = playing_app(AutoWriteMode::Touch);
+        app.project.transport.bpm = 120.0;
+        app.project.tempo_points.clear();
+        app.timeline.touch_return_ms = 500.0; // one beat at 120 BPM
+        let original = app.project.track(track).unwrap().volume;
+        app.transport.playhead_tick = 0;
+        app.note_auto_write(track, AutoLaneKind::Volume, 0.2, 0.0);
+        app.transport.playhead_tick = 960;
+        app.note_auto_write(track, AutoLaneKind::Volume, 0.2, 0.01);
+        app.poll_auto_write(0.2, false);
+        let lane = &app.project.track(track).unwrap().volume_automation;
+        let ret = lane.points.last().unwrap();
+        assert_eq!(ret.tick, 960 + 960, "return lands one beat later");
+        assert_eq!(ret.value, original);
+        let mid = daw_core::automation_value(&lane.points, 1_440).unwrap();
+        assert!(mid > 0.2 && mid < original, "glides, not jumps: {mid}");
+    }
+
+    #[test]
+    fn stale_origin_is_not_applied_to_a_different_write() {
+        let (mut app, track) = playing_app(AutoWriteMode::Touch);
+        app.pending_auto_origin = Some((track, param_kind(), 0.3));
+        app.transport.playhead_tick = 0;
+        app.note_auto_write(track, AutoLaneKind::Pan, 0.5, 0.0);
+        assert!(app.pending_auto_origin.is_none());
+        assert_eq!(app.auto_session.as_ref().unwrap().origin, None);
     }
 }

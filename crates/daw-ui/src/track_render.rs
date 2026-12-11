@@ -117,18 +117,11 @@ impl DawApp {
         let project = self.project.clone();
         let source = project.track(track_id).expect("checked track").clone();
         let origin = self.current_project_path.clone();
-        let config = ExportConfig {
-            sample_rate: self
-                .audio_host
+        let config = track_render_config(
+            self.audio_host
                 .as_ref()
                 .map_or(48_000, |host| host.sample_rate),
-            format: WavFormat::Float32,
-            // Freeze/bounce must include plug-in tails (a delay at high
-            // feedback reports many seconds); the engine already extends
-            // to the longer of configured and reported tails.
-            auto_plugin_tail: true,
-            ..ExportConfig::default()
-        };
+        );
         let dependencies = render_dependencies(&project, track_id);
         let (send, result) = mpsc::channel();
         self.track_render = Some(TrackRenderJob {
@@ -335,6 +328,21 @@ fn render_track(
     Ok(RenderedTrack { file, audio })
 }
 
+/// Offline render settings for Freeze and Bounce in Place. Plug-in tails
+/// are included automatically (a delay at high feedback or a long reverb
+/// reports many seconds; the engine extends to the longer of the configured
+/// 1.5 s and the reported tails, capped at `MAX_AUTO_TAIL_SECS`), the same
+/// rule the export dialog offers, so a frozen track never stops ringing
+/// earlier than the live one.
+fn track_render_config(sample_rate: u32) -> ExportConfig {
+    ExportConfig {
+        sample_rate,
+        format: WavFormat::Float32,
+        auto_plugin_tail: true,
+        ..ExportConfig::default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -388,6 +396,62 @@ mod tests {
         assert!(
             app.project.track(tapped_id).unwrap().frozen.is_none(),
             "stale freeze (sidechain source changed) must be discarded"
+        );
+    }
+
+    /// Rendered-audio check: a delay tail longer than the fixed 1.5 s
+    /// export tail survives a freeze render.
+    #[test]
+    fn freeze_render_keeps_plugin_tails_past_the_fixed_tail() {
+        const SR: u32 = 8_000;
+        let mut project = Project::demo_4bar();
+        let track_id = project.tracks[0].id;
+        // A long feedback delay rings for several seconds.
+        project.tracks[0].clap_effects = vec![daw_core::ClapPluginConfig {
+            bundle_path: daw_engine::clap_host::BUILTIN_BUNDLE_PATH.to_owned(),
+            plugin_id: "org.overdaw.delay".to_owned(),
+            plugin_name: "OverDAW Delay".to_owned(),
+            ..Default::default()
+        }];
+        let dir = tempfile::tempdir().unwrap();
+        let render = |config: ExportConfig, name: &str| {
+            let path = dir.path().join(name);
+            let summary = daw_engine::export_tracks_to_wav(
+                &project,
+                &path,
+                config,
+                daw_engine::ExportOptions {
+                    overwrite: true,
+                    ..Default::default()
+                },
+                &[track_id],
+            )
+            .unwrap();
+            let samples: Vec<f32> = hound::WavReader::open(&path)
+                .unwrap()
+                .samples::<f32>()
+                .map(Result::unwrap)
+                .collect();
+            (summary, samples)
+        };
+        let fixed = ExportConfig {
+            auto_plugin_tail: false,
+            ..track_render_config(SR)
+        };
+        let (fixed_summary, _) = render(fixed, "fixed.wav");
+        let (frozen_summary, samples) = render(track_render_config(SR), "frozen.wav");
+        assert!(
+            frozen_summary.frames_written > fixed_summary.frames_written,
+            "freeze extends past the fixed 1.5 s tail"
+        );
+        // Audible echoes after the point the old fixed tail cut off.
+        let cut = fixed_summary.frames_written as usize * 2;
+        let after_cut = samples[cut..]
+            .iter()
+            .fold(0.0_f32, |peak, s| peak.max(s.abs()));
+        assert!(
+            after_cut > 1e-4,
+            "tail beyond 1.5 s was rendered ({after_cut})"
         );
     }
 

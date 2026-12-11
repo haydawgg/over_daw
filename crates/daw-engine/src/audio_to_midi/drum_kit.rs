@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use daw_core::ClapPluginConfig;
 use daw_plugins::{DrumPadMeta, RACK_BASE_KEY};
@@ -8,7 +8,7 @@ use crate::audio_input::write_recording_wav;
 use crate::clap_host::BUILTIN_BUNDLE_PATH;
 use crate::sample_refs::{SampleRef, set_pad_sample_ref};
 
-use super::{AudioBuffer, TranscribedNote, model_cache_dir};
+use super::{AudioBuffer, TranscribedNote};
 
 #[derive(Debug, Clone)]
 pub struct ExtractedDrumKit {
@@ -119,10 +119,12 @@ const PAD_SPECS: &[PadSpec] = &[
     },
 ];
 
-/// Samples the cleanest isolated hits from `drum_audio` into WAV one-shots and builds an
-/// `OverDAW Drum Rack` configuration + pad-remapped MIDI notes.
+/// Samples the cleanest isolated hits from `drum_audio` into WAV one-shots
+/// (in a new folder under `kit_root`, normally import staging space) and
+/// builds an `OverDAW Drum Rack` configuration + pad-remapped MIDI notes.
 #[must_use]
 pub fn extract_song_drum_kit(
+    kit_root: &Path,
     title: &str,
     drum_audio: &AudioBuffer,
     drum_notes: &[TranscribedNote],
@@ -147,9 +149,7 @@ pub fn extract_song_drum_kit(
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let kit_dir: PathBuf = model_cache_dir()
-        .join("extracted-kits")
-        .join(format!("{}-{stamp}", safe.trim_matches('_')));
+    let kit_dir: PathBuf = kit_root.join(format!("{}-{stamp}", safe.trim_matches('_')));
     std::fs::create_dir_all(&kit_dir).ok()?;
 
     let left = &drum_audio.channels[0];

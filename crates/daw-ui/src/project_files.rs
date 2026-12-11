@@ -805,6 +805,11 @@ impl DawApp {
                 }
             }
             Err(err) => {
+                // Nothing was written: forget the state so the next tick
+                // retries it instead of believing it is protected.
+                if let Some(recovery) = self.files.recovery.as_mut() {
+                    recovery.last_written = None;
+                }
                 self.set_status(format!("Recovery snapshot failed: {err}"), true, ui_time);
             }
         }
@@ -1389,7 +1394,10 @@ impl DawApp {
                 let before = self.project.clone();
                 let tracks = self.project.import_midi(imported);
                 if let Some(&first) = tracks.first() {
-                    self.commit_edit(&before, crate::edit::Sync::NONE);
+                    if !self.commit_edit(&before, crate::edit::Sync::NONE) {
+                        // Rejected (too large to save); the reason is shown.
+                        return;
+                    }
                     self.selected_track_id = Some(first);
                     self.selected_clip = first_selected_clip(&self.project, Some(first));
                     self.sync_project_to_engine(false, Some(ui_time));
@@ -2616,6 +2624,7 @@ mod tests {
             last_value: 0.5,
             last_call: 0.0,
             before: app.project.clone(),
+            origin: None,
         });
         app.auto_write_request = Some((track_id, crate::auto_write::AutoLaneKind::Volume, 0.5));
         app.project.name = "Guarded song".to_owned();

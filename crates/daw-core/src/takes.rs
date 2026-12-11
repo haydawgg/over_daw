@@ -192,4 +192,109 @@ mod tests {
             "active take mirrors the clip"
         );
     }
+
+    /// Builds a clip with `take_count` takes whose active take mirrors the
+    /// clip (shared IDs, the normal state after recording), with a
+    /// controller point so both collections are exercised.
+    fn project_with_takes(take_count: usize, active: usize) -> (Project, u64, u64) {
+        use crate::model::MidiControlKind;
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let clip_id = project.tracks[0].clips[0].id;
+        project
+            .add_control_point(track, clip_id, MidiControlKind::ControlChange(1), 0, 64)
+            .unwrap();
+        let mut next = project.next_id;
+        let clip = project.clip_mut(track, clip_id).unwrap();
+        let mut takes = Vec::new();
+        for index in 0..take_count {
+            let (notes, control_events) = if index == active {
+                (clip.notes.clone(), clip.control_events.clone())
+            } else {
+                // Inactive takes own distinct IDs.
+                let mut notes = clip.notes.clone();
+                for note in &mut notes {
+                    note.id = next;
+                    next += 1;
+                }
+                let mut controls = clip.control_events.clone();
+                for point in &mut controls {
+                    point.id = next;
+                    next += 1;
+                }
+                (notes, controls)
+            };
+            takes.push(MidiTake {
+                name: format!("Take {}", index + 1),
+                notes,
+                control_events,
+            });
+        }
+        clip.takes = takes;
+        clip.active_take = active;
+        project.next_id = next;
+        (project, track, clip_id)
+    }
+
+    #[test]
+    fn valid_midi_takes_load_without_repair_notes() {
+        for (count, active) in [(1, 0), (2, 0), (2, 1), (4, 2)] {
+            let (project, track, clip_id) = project_with_takes(count, active);
+            let original_clip = project.clip(track, clip_id).unwrap().clone();
+            let (clean, notes) = project.sanitized_with_report();
+            assert!(
+                notes.is_empty(),
+                "{count} takes / active {active}: spurious repair notes {notes:?}"
+            );
+            let clip = clean.clip(track, clip_id).unwrap();
+            assert_eq!(clip.notes, original_clip.notes, "note IDs preserved");
+            assert_eq!(clip.control_events, original_clip.control_events);
+            assert_eq!(clip.takes, original_clip.takes, "takes untouched");
+            assert_eq!(
+                clip.takes[active].notes, clip.notes,
+                "shared-ID mirror kept"
+            );
+        }
+    }
+
+    #[test]
+    fn json_round_trip_of_take_clip_reports_nothing() {
+        let (project, _, _) = project_with_takes(3, 1);
+        let json = project.to_json_pretty().unwrap();
+        let loaded: Project = serde_json::from_str(&json).unwrap();
+        let (_, notes) = loaded.sanitized_with_report();
+        assert!(notes.is_empty(), "{notes:?}");
+    }
+
+    #[test]
+    fn out_of_range_active_take_is_clamped_before_repair() {
+        // Active index past the end: the last take is the mirror and must
+        // be treated as active (no repair), not as a duplicate.
+        let (mut project, track, clip_id) = project_with_takes(3, 2);
+        project.clip_mut(track, clip_id).unwrap().active_take = 99;
+        let (clean, notes) = project.sanitized_with_report();
+        assert!(notes.is_empty(), "{notes:?}");
+        let clip = clean.clip(track, clip_id).unwrap();
+        assert_eq!(clip.active_take, 2);
+        assert_eq!(clip.takes[2].notes, clip.notes);
+    }
+
+    #[test]
+    fn genuinely_duplicated_inactive_take_ids_are_still_repaired() {
+        let (mut project, track, clip_id) = project_with_takes(2, 0);
+        {
+            let clip = project.clip_mut(track, clip_id).unwrap();
+            // Corrupt: inactive take reuses the clip's IDs.
+            clip.takes[1].notes = clip.notes.clone();
+        }
+        let (clean, notes) = project.sanitized_with_report();
+        assert!(
+            notes.iter().any(|n| n.contains("zero/duplicate")),
+            "{notes:?}"
+        );
+        let clip = clean.clip(track, clip_id).unwrap();
+        for note in &clip.takes[1].notes {
+            assert!(clip.notes.iter().all(|n| n.id != note.id));
+        }
+    }
 }

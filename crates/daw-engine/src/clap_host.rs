@@ -1763,12 +1763,23 @@ impl ClapAudioNode {
         self.tail_frames
     }
 
+    /// Latency the mixer must compensate for. A bypassed node and a node
+    /// whose `start_processing` failed pass audio through undelayed, so
+    /// they report none — otherwise every other track would keep being
+    /// delayed for a plug-in that no longer processes.
     fn latency(&self) -> usize {
-        if self.bypassed {
+        if self.bypassed || self.start_failed {
             0
         } else {
             self.latency_samples
         }
+    }
+
+    /// The plug-in refused `start_processing` and is passing audio through
+    /// (effects) or silent (instruments) instead of processing.
+    #[must_use]
+    pub const fn processing_failed(&self) -> bool {
+        self.start_failed
     }
 
     /// Room for an ordinary event (note-on, parameter, modulation, CC),
@@ -4157,6 +4168,30 @@ pub(crate) mod tests {
             );
             loaded.deactivate_node(node);
         }
+    }
+
+    #[test]
+    fn failed_start_processing_drops_the_nodes_latency() {
+        let entry = load_latency_entry();
+        let (mut loaded, mut node) = LoadedClapPlugin::load_from_entry(
+            &entry,
+            "/virtual/latency.clap",
+            "org.overdaw.test.latency",
+            "Test Delay",
+            ClapPluginRole::Effect(0),
+            48_000,
+            256,
+            None,
+        )
+        .unwrap();
+        assert_eq!(node.latency(), 37);
+        assert!(!node.processing_failed());
+        // What `process_block` latches when the plug-in refuses to start.
+        node.start_failed = true;
+        assert!(node.processing_failed());
+        assert_eq!(node.latency(), 0, "no compensation for a dead plug-in");
+        node.start_failed = false;
+        loaded.deactivate_node(node);
     }
 
     #[test]

@@ -1141,25 +1141,33 @@ impl DawApp {
                                             val = f64::from(val_f);
                                         }
                                         if resp.dragged() || primary_held {
-                                            let norm = if p.max_value > p.min_value {
-                                                ((val - p.min_value)
-                                                    / (p.max_value - p.min_value))
-                                                    .clamp(0.0, 1.0) as f32
-                                            } else {
-                                                0.0
+                                            let normalize = |value: f64| {
+                                                if p.max_value > p.min_value {
+                                                    ((value - p.min_value)
+                                                        / (p.max_value - p.min_value))
+                                                        .clamp(0.0, 1.0)
+                                                        as f32
+                                                } else {
+                                                    0.0
+                                                }
                                             };
-                                            self.auto_write_request = Some((
+                                            let kind = crate::auto_write::AutoLaneKind::Param {
+                                                slot: automation_slot,
+                                                param_id: p.id,
+                                                min: p.min_value,
+                                                max: p.max_value,
+                                                stepped: p.is_stepped,
+                                                name: p.name.clone(),
+                                            };
+                                            // `p.value` is still the pre-edit
+                                            // value: Touch's return target.
+                                            self.pending_auto_origin = Some((
                                                 track_id,
-                                                crate::auto_write::AutoLaneKind::Param {
-                                                    slot: automation_slot,
-                                                    param_id: p.id,
-                                                    min: p.min_value,
-                                                    max: p.max_value,
-                                                    stepped: p.is_stepped,
-                                                    name: p.name.clone(),
-                                                },
-                                                norm,
+                                                kind.clone(),
+                                                normalize(p.value),
                                             ));
+                                            self.auto_write_request =
+                                                Some((track_id, kind, normalize(val)));
                                         }
                                         resp.changed()
                                     };
