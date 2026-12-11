@@ -1,7 +1,9 @@
 //! Recording, count-in, and live input for the desktop app.
 
 use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
+use std::sync::mpsc;
 use std::time::Duration;
 
 use daw_core::{
@@ -11,7 +13,7 @@ use daw_core::{
 use daw_engine::clap_host::ClapTrackCommand;
 use eframe::egui;
 
-use crate::recording_journal::TakeJournal;
+use crate::recording_journal::{FinishedJournal, TakeJournal};
 use crate::{DawApp, SelectedClip, app_settings};
 
 /// One recently played MIDI event kept for retrospective capture.
@@ -252,9 +254,16 @@ impl UnsavedTake {
     /// Removes any parked WAV. Only call after the user chose Discard or the
     /// take was successfully adopted; a normal drop leaves the file for
     /// manual recovery after a crash.
-    fn discard(self) {
-        if let ParkedSamples::File { path, .. } = self.source {
+    fn discard(mut self) {
+        self.remove_recovery();
+    }
+
+    fn remove_recovery(&mut self) {
+        if let ParkedSamples::File { path, .. } = &self.source {
             let _ = std::fs::remove_file(path);
+        }
+        if let Some(journal) = self.recovery.take() {
+            journal.remove();
         }
     }
 }
@@ -286,11 +295,51 @@ pub(super) struct UnsavedTake {
     start_tick: u64,
     /// Interleaved stereo audio and its location (memory or finished WAV).
     source: ParkedSamples,
+    /// Keeps the journal locked whenever the take is still referenced by
+    /// this session. May cover only a prefix of an in-memory take.
+    recovery: Option<FinishedJournal>,
     sample_rate: u32,
     dropped: u64,
     /// Loop-pass source offsets (seconds) captured before the save failed.
     take_offsets: Vec<f64>,
     loop_span: Option<(u64, u64)>,
+}
+
+struct StoppedTake {
+    track_id: u64,
+    audio: AudioTake,
+    pass_frames: Vec<usize>,
+    destination: Option<RecordingDestination>,
+}
+
+struct RecordingDestination {
+    dir: PathBuf,
+    name: String,
+}
+
+#[derive(Clone, Copy)]
+struct FinalizeSettings {
+    start_tick: u64,
+    offset_ms: f32,
+    loop_span: Option<(u64, u64)>,
+    input_counters: Option<(u64, u64)>,
+}
+
+struct PublishedTake {
+    path: PathBuf,
+    decoded: std::sync::Arc<daw_core::DecodedAudio>,
+    frames: usize,
+}
+
+struct FinalizedTake {
+    take: UnsavedTake,
+    media: Option<PublishedTake>,
+    warning: Option<String>,
+}
+
+struct RecordingFinalization {
+    generation: u64,
+    finished: mpsc::Receiver<Vec<FinalizedTake>>,
 }
 
 /// Loop and tempo captured when a take starts. The take's loop passes and
@@ -364,6 +413,8 @@ pub(crate) struct RecordingState {
     /// Input devices were listed once (the list is fetched lazily; it can be slow).
     pub(crate) inputs_listed: bool,
     pub(crate) session: Option<RecordSession>,
+    finalization: Option<RecordingFinalization>,
+    pub(crate) save_after_finalization: Option<bool>,
     /// Finished takes that failed to save (one per track of a multi-track
     /// recording); parked until retried or discarded. Every failed take
     /// gets its own slot so a disk-full stop never drops sibling tracks.
@@ -377,6 +428,10 @@ pub(crate) struct RecordingState {
 }
 
 impl RecordingState {
+    pub(crate) fn is_finalizing(&self) -> bool {
+        self.finalization.is_some()
+    }
+
     /// Starts with the record settings saved in `settings`.
     pub(crate) fn new(settings: &app_settings::AppSettings) -> Self {
         Self {
@@ -398,6 +453,8 @@ impl RecordingState {
             available_inputs: Vec::new(),
             inputs_listed: false,
             session: None,
+            finalization: None,
+            save_after_finalization: None,
             unsaved_takes: Vec::new(),
             input_failure: None,
             timing_lock: None,
@@ -769,6 +826,10 @@ impl DawApp {
     }
 
     pub(super) fn start_recording(&mut self, ui_time: f64) {
+        if self.recording.is_finalizing() {
+            self.set_status("Finalizing recording…", false, ui_time);
+            return;
+        }
         // A parked take must be retried/saved/discarded first: recording over
         // it would silently overwrite it when the new take fails to land.
         if !self.recording.unsaved_takes.is_empty() {
@@ -1003,7 +1064,6 @@ impl DawApp {
         };
         self.recording.punch_out_tick = None;
         self.recording.pending_punch = None;
-        self.recording.timing_lock = None;
         let cmd_tx = self.channels.as_mut().map(|c| &mut c.cmd_tx);
         self.transport
             .set_playing(&mut self.project.transport, false, cmd_tx);
@@ -1025,11 +1085,14 @@ impl DawApp {
             ..
         } = phase
         else {
+            self.recording.timing_lock = None;
             self.send_command(Command::CancelCountIn);
             self.set_status("Cancelled count-in", false, ui_time);
             return false;
         };
         if !commit {
+            self.recording.timing_lock = None;
+            self.recording.extra_audio.clear();
             self.set_status("Recording cancelled", false, ui_time);
             return false;
         }
@@ -1040,29 +1103,40 @@ impl DawApp {
             // own channel maps, so extra tracks keep the final tail.
             let input_counters =
                 self.drain_finish_residual(&mut take, &mut extras, track_id, start_tick);
-            let result = self.finish_audio_take(
-                track_id,
+            let stopped = std::iter::once((track_id, take, audio_pass_frames))
+                .chain(extras.into_iter().map(|(track, mut take)| {
+                    let frames = std::mem::take(&mut take.pass_frames);
+                    (track, take, frames)
+                }))
+                .map(|(track_id, audio, pass_frames)| StoppedTake {
+                    track_id,
+                    audio,
+                    pass_frames,
+                    destination: self.recording_destination(track_id),
+                })
+                .collect();
+            let region = self.project.transport.loop_region;
+            let settings = FinalizeSettings {
                 start_tick,
-                take,
-                loop_len_ticks,
-                &audio_pass_frames,
+                offset_ms: self.recording.offset_ms,
+                loop_span: (loop_len_ticks > 0
+                    && region.enabled
+                    && region.is_valid()
+                    && region.start_tick == start_tick
+                    && region.length_ticks() == loop_len_ticks)
+                    .then_some((region.start_tick, loop_len_ticks)),
                 input_counters,
-                ui_time,
-            );
-            for (extra_track, extra) in extras {
-                let pass_frames = extra.pass_frames.clone();
-                self.finish_audio_take(
-                    extra_track,
-                    start_tick,
-                    extra,
-                    loop_len_ticks,
-                    &pass_frames,
-                    input_counters,
-                    ui_time,
-                );
+            };
+            self.start_recording_finalization(stopped, settings, ui_time);
+            if !self.recording.is_finalizing() {
+                // The worker could not start and the take was parked; no
+                // later completion will release a timing lock.
+                self.recording.timing_lock = None;
             }
-            return result;
+            // Audio lands asynchronously with its own undo entry.
+            return false;
         }
+        self.recording.timing_lock = None;
         self.recording.extra_audio.clear();
 
         let rel_end = cum_rel_end;
@@ -1581,12 +1655,11 @@ impl DawApp {
             })
     }
 
-    /// Writes the take to a WAV file and places it as an audio clip at `start_tick`.
     /// Drains the residual input ring buffer (frames arrived since the
     /// last capture poll) exactly once, demuxing it into the primary take
     /// and every extra take by their own channel maps. Runs before any
     /// take is finished, and returns the input's dropped/error counters
-    /// at drain time: `finish_audio_take` must not drain the live ring
+    /// at drain time. The finalization worker must not drain the live ring
     /// again, because the still-running stream keeps capturing post-stop
     /// audio while earlier takes are written, and a second drain would
     /// demux that tail through the single live channel map (the
@@ -1636,201 +1709,232 @@ impl DawApp {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn finish_audio_take(
+    fn start_recording_finalization(
         &mut self,
-        track_id: u64,
-        start_tick: u64,
-        take: AudioTake,
-        loop_len_ticks: u64,
-        pass_frames: &[usize],
-        input_counters: Option<(u64, u64)>,
+        stopped: Vec<StoppedTake>,
+        settings: FinalizeSettings,
         ui_time: f64,
-    ) -> bool {
-        // The residual drain already distributed the final ring contents
-        // into every take by its own channel map. Never drain the live
-        // ring here: the stream is still running while takes are written
-        // in sequence, so a per-take drain would append post-stop audio
-        // captured during predecessors' WAV writes, demuxed through the
-        // primary's live channel map. Counters are the drain-time
-        // snapshot taken by `drain_finish_residual`.
-        let (dropped, stream_errors) = input_counters.map_or((0, 0), |(dropped, errors)| {
-            (
-                dropped.saturating_sub(take.dropped_at_start),
-                errors.saturating_sub(take.errors_at_start),
-            )
-        });
-        let AudioTake {
-            mut samples,
-            sample_rate,
-            journal,
-            journal_error,
-            ..
-        } = take;
-        let offset_ms = self.recording.offset_ms;
-        // Finish the journal first, while `samples` is still the full,
-        // unadjusted take: the writer owns the file, so hand it every sample
-        // it has not queued yet, then wait for the final header patch. A
-        // complete journal can later be adopted by moving it instead of
-        // re-encoding the take; a failed one is dropped because the
-        // in-memory copy here is complete.
-        let (journal_path, mut journal_warning) = match journal {
-            Some(journal) => {
-                let finished = journal.finish_keep(&samples);
-                if finished.complete {
-                    (Some(finished.path), finished.error)
-                } else {
-                    let _ = std::fs::remove_file(&finished.path);
-                    (
-                        None,
-                        finished
-                            .error
-                            .or_else(|| journal_error.clone())
-                            .or_else(|| Some("recording journal is incomplete".to_owned())),
-                    )
+    ) {
+        let (start, batches) = mpsc::sync_channel::<Vec<StoppedTake>>(1);
+        let (complete, finished) = mpsc::channel();
+        let worker = std::thread::Builder::new()
+            .name("recording-finalization".to_owned())
+            .spawn(move || {
+                if let Ok(stopped) = batches.recv() {
+                    let results = stopped
+                        .into_iter()
+                        .filter_map(|take| finalize_take(take, &settings, true))
+                        .collect();
+                    let _ = complete.send(results);
+                }
+            });
+        if let Err(err) = worker {
+            // Leave the in-memory take and its queued recovery audio intact.
+            for take in stopped {
+                if let Some(result) = finalize_take(take, &settings, false) {
+                    self.recording.unsaved_takes.push(result.take);
                 }
             }
-            None => (None, journal_error),
-        };
-        apply_record_offset(&mut samples, offset_ms, sample_rate);
-        let frames = samples.len() / 2;
-        // Pass frames were stamped against the unadjusted buffer; shift
-        // them by the same latency trim/pad just applied to the samples.
-        let offset_frames = (f64::from(self.recording.offset_ms) * f64::from(sample_rate.max(1))
-            / 1000.0)
-            .round() as i64;
-        let pass_frames: Vec<usize> = pass_frames
-            .iter()
-            .map(|&frame| (frame as i64 - offset_frames).max(0) as usize)
-            .collect();
-        let pass_frames: &[usize] = &pass_frames;
-        if frames < sample_rate as usize / 20 {
-            if let Some(path) = &journal_path {
-                let _ = std::fs::remove_file(path);
-            }
-            self.set_status("Recording stopped (no audio captured)", false, ui_time);
-            return false;
-        }
-        // Loop passes become takes over the one continuous WAV.
-        let region = self.project.transport.loop_region;
-        let loop_span = (loop_len_ticks > 0
-            && region.enabled
-            && region.is_valid()
-            && region.start_tick == start_tick
-            && region.length_ticks() == loop_len_ticks)
-            .then_some((region.start_tick, loop_len_ticks));
-        let take_offsets: Vec<f64> = if loop_span.is_some() {
-            let rate = f64::from(sample_rate.max(1));
-            let total = frames as f64 / rate;
-            let mut offsets = vec![0.0];
-            for &frame in pass_frames {
-                let secs = frame as f64 / rate;
-                if secs > 0.0 && secs < total && offsets.last().is_some_and(|&last| secs > last) {
-                    offsets.push(secs);
-                }
-            }
-            offsets
-        } else {
-            Vec::new()
-        };
-        let move_journal = if offset_ms == 0.0 && journal_warning.is_none() {
-            journal_path.as_deref()
-        } else {
-            None
-        };
-        match self.commit_audio_take(
-            track_id,
-            start_tick,
-            &samples,
-            sample_rate,
-            dropped,
-            None,
-            false,
-            &take_offsets,
-            loop_span,
-            move_journal,
-            ui_time,
-        ) {
-            Ok(()) => {
-                if let Some(warning) = journal_warning.take() {
-                    self.set_status(warning, true, ui_time);
-                } else if stream_errors > 0 {
-                    // A dead or glitching input stream stops delivering audio
-                    // without failing the take: say so instead of reporting a
-                    // normal recording.
-                    self.set_status(
-                        format!(
-                            "The audio input reported {stream_errors} error(s) during the take; \
-                             the recording may be incomplete"
-                        ),
-                        true,
-                        ui_time,
-                    );
-                }
-                return true;
-            }
-            Err(TakeCommitError::Orphan(path)) => {
-                // The WAV was produced but the clip could not be placed.
-                // Park the file (offset already applied) instead of its
-                // in-memory twin so a failed placement does not pin the take.
-                if let Some(journal) = &journal_path
-                    && journal != &path
-                {
-                    let _ = std::fs::remove_file(journal);
-                }
-                self.recording.unsaved_takes.push(UnsavedTake {
-                    track_id,
-                    start_tick,
-                    source: ParkedSamples::File {
-                        path,
-                        offset_ms: 0.0,
-                    },
-                    sample_rate,
-                    dropped,
-                    take_offsets,
-                    loop_span,
-                });
-            }
-            Err(TakeCommitError::Nothing) => {
-                // The take failed to land: park it instead of dropping it on
-                // the floor. The session is already gone, so transport is
-                // unlocked; the banner offers Retry / Save Take As… /
-                // Discard. Each failed take gets its own slot (a multi-track
-                // stop can fail on several tracks at once) — it is the only
-                // copy of that performance.
-                let source = match journal_path {
-                    Some(path) if journal_warning.is_none() => {
-                        ParkedSamples::File { path, offset_ms }
-                    }
-                    Some(path) => {
-                        // The journal's last header patch failed; the
-                        // in-memory copy is complete, so park that and drop
-                        // the partial file instead of trusting it.
-                        let _ = std::fs::remove_file(path);
-                        ParkedSamples::Memory(samples)
-                    }
-                    None => ParkedSamples::Memory(samples),
-                };
-                self.recording.unsaved_takes.push(UnsavedTake {
-                    track_id,
-                    start_tick,
-                    source,
-                    sample_rate,
-                    dropped,
-                    take_offsets,
-                    loop_span,
-                });
-            }
-        }
-        if let Some(warning) = journal_warning {
-            self.set_status(warning, true, ui_time);
-        } else {
             self.set_status(
-                "Recording couldn't be saved — Retry, Save Take As…, or Discard in the banner above",
+                format!("Could not start recording finalization: {err}"),
+                true,
+                ui_time,
+            );
+            return;
+        }
+        // The worker's first action is to receive this batch. Capacity one
+        // lets the UI hand it off whether the worker has been scheduled or not.
+        if let Err(err) = start.try_send(stopped) {
+            // A worker that exited before receiving (or an impossible full
+            // queue) must not turn into a panic on the UI thread. Keep the
+            // take sources intact and let the user retry from the banner.
+            let stopped = match err {
+                mpsc::TrySendError::Full(stopped) | mpsc::TrySendError::Disconnected(stopped) => {
+                    stopped
+                }
+            };
+            for take in stopped {
+                if let Some(result) = finalize_take(take, &settings, false) {
+                    self.recording.unsaved_takes.push(result.take);
+                }
+            }
+            self.set_status(
+                "Recording finalization stopped unexpectedly; the take was parked",
+                true,
+                ui_time,
+            );
+            return;
+        }
+        self.recording.finalization = Some(RecordingFinalization {
+            generation: self.project_generation,
+            finished,
+        });
+        self.set_status("Finalizing recording...", false, ui_time);
+    }
+
+    pub(crate) fn poll_recording_finalization(&mut self, ui_time: f64) {
+        let Some(job) = &self.recording.finalization else {
+            return;
+        };
+        let result = match job.finished.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => return,
+            result => result,
+        };
+        let generation = job.generation;
+        self.complete_recording_finalization(generation, result.ok(), ui_time);
+    }
+
+    fn complete_recording_finalization(
+        &mut self,
+        generation: u64,
+        result: Option<Vec<FinalizedTake>>,
+        ui_time: f64,
+    ) {
+        self.recording.finalization = None;
+        let save = self.recording.save_after_finalization.take();
+        match result {
+            Some(results) if generation == self.project_generation => {
+                self.land_finalized_recordings(results, ui_time);
+                if let Some(before_action) = save {
+                    if self.recording.unsaved_takes.is_empty() {
+                        self.finish_auto_write(ui_time);
+                        self.save_project_or_pick(before_action, ui_time);
+                    } else {
+                        self.files.pending_action = None;
+                    }
+                }
+            }
+            Some(results) => {
+                // The project was replaced while the worker was publishing.
+                // The clips belong to the old project, but the audio is still
+                // the only copy of the performance: park every take in the
+                // banner instead of dropping the in-memory buffer or leaving
+                // an unreferenced file behind.
+                self.park_finalized_recordings(results, ui_time);
+            }
+            None => {
+                self.files.pending_action = None;
+                self.set_status("Recording finalization exited unexpectedly; check Recovered Takes after restarting", true, ui_time);
+            }
+        }
+        // The take's start tick and loop span were measured against the
+        // record-start tempo/loop; only now may editors move them again.
+        self.recording.timing_lock = None;
+    }
+
+    /// Keeps every finished take recoverable when the project it was recorded
+    /// into is no longer current. Published media becomes a parked file; a
+    /// take that only exists in the journal or in memory keeps that source.
+    fn park_finalized_recordings(&mut self, results: Vec<FinalizedTake>, ui_time: f64) {
+        let count = results.len();
+        for FinalizedTake {
+            mut take,
+            media,
+            warning: _,
+        } in results
+        {
+            if let Some(PublishedTake { path, .. }) = media {
+                take.remove_recovery();
+                take.source = ParkedSamples::File {
+                    path,
+                    offset_ms: 0.0,
+                };
+            }
+            self.recording.unsaved_takes.push(take);
+        }
+        if count > 0 {
+            self.set_status(
+                "The project changed while finalizing; recorded audio is parked in the banner above",
                 true,
                 ui_time,
             );
         }
-        false
+    }
+
+    fn land_finalized_recordings(&mut self, results: Vec<FinalizedTake>, ui_time: f64) {
+        if results.is_empty() {
+            self.set_status("Recording stopped (no audio captured)", false, ui_time);
+            return;
+        }
+        let before = self.project.clone();
+        let mut warning = None;
+        let mut landed = false;
+        for FinalizedTake {
+            mut take,
+            media,
+            warning: take_warning,
+        } in results
+        {
+            if let Some(message) = take_warning {
+                warning = Some(message);
+            }
+            if let Some(media) = media {
+                match self.place_audio_take(
+                    take.track_id,
+                    take.start_tick,
+                    take.sample_rate,
+                    take.dropped,
+                    &take.take_offsets,
+                    take.loop_span,
+                    media,
+                    ui_time,
+                ) {
+                    Ok(()) => {
+                        take.discard();
+                        landed = true;
+                        continue;
+                    }
+                    Err(TakeCommitError::Orphan(path)) => {
+                        take.remove_recovery();
+                        take.source = ParkedSamples::File {
+                            path,
+                            offset_ms: 0.0,
+                        };
+                    }
+                    Err(TakeCommitError::Nothing) => unreachable!("placement has published media"),
+                }
+            }
+            self.recording.unsaved_takes.push(take);
+        }
+        if landed {
+            self.sync_audio_clips_to_engine();
+            self.commit_recorded_edit(&before, crate::edit::Sync::NONE);
+        }
+        if !self.recording.unsaved_takes.is_empty() {
+            warning.get_or_insert_with(|| {
+                "Recording could not be placed or saved. Use Retry, Save Take As, or Discard."
+                    .to_owned()
+            });
+        }
+        if let Some(message) = warning {
+            self.set_status(message, true, ui_time);
+        }
+    }
+
+    fn recording_destination(&self, track_id: u64) -> Option<RecordingDestination> {
+        let track = self
+            .project
+            .track(track_id)
+            .filter(|track| track.accepts_clips())?;
+        let name: String = track
+            .name
+            .chars()
+            .take(80)
+            .map(|c| {
+                if c.is_alphanumeric() || c == ' ' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_secs());
+        Some(RecordingDestination {
+            dir: recordings_dir(self.current_project_path.as_deref()),
+            name: format!("{} {stamp}.wav", name.trim()),
+        })
     }
 
     /// Writes `samples` to a WAV file and places them as an audio clip at
@@ -1873,95 +1977,63 @@ impl DawApp {
             );
             return Err(TakeCommitError::Nothing);
         }
-        let frames = samples.len() / 2;
-        let track_name = self
+        let destination = self
+            .recording_destination(track_id)
+            .expect("validated track");
+        let (media, warning) = publish_take(
+            &destination,
+            forced_path,
+            forced_overwrite,
+            journal_path,
+            sample_rate,
+            samples,
+        )
+        .map_err(|message| {
+            self.set_status(message, true, ui_time);
+            TakeCommitError::Nothing
+        })?;
+        self.place_audio_take(
+            track_id,
+            start_tick,
+            sample_rate,
+            dropped,
+            take_offsets,
+            loop_span,
+            media,
+            ui_time,
+        )?;
+        self.sync_audio_clips_to_engine();
+        if let Some(message) = warning {
+            self.set_status(message, true, ui_time);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn place_audio_take(
+        &mut self,
+        track_id: u64,
+        start_tick: u64,
+        sample_rate: u32,
+        dropped: u64,
+        take_offsets: &[f64],
+        loop_span: Option<(u64, u64)>,
+        media: PublishedTake,
+        ui_time: f64,
+    ) -> Result<(), TakeCommitError> {
+        let PublishedTake {
+            path,
+            decoded,
+            frames,
+        } = media;
+        let Some(track) = self
             .project
             .track(track_id)
-            .map_or_else(|| "Track".to_owned(), |t| t.name.clone());
-        let safe: String = track_name
-            .chars()
-            .map(|c| {
-                if c.is_alphanumeric() || c == ' ' || c == '-' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        let dir = recordings_dir(self.current_project_path.as_deref());
-        let file_name = format!("{} {stamp}.wav", safe.trim());
-        // The path is only a unique-name guess; the atomic write enforces
-        // no-clobber at commit time, so an earlier take can never be lost.
-        let (path, overwrite, adopted) = match forced_path {
-            Some(path) => (path.to_path_buf(), forced_overwrite, false),
-            None => match journal_path {
-                // Adopt the finished journal: a same-volume rename (or the
-                // hard-link/copy fallback) never re-encodes the take and
-                // never clobbers an earlier file.
-                Some(journal) => {
-                    match daw_core::file_io::move_file_unique(journal, &dir, &file_name) {
-                        Ok(path) => (path, false, true),
-                        Err(_) => {
-                            let path = (0..)
-                                .map(|n| {
-                                    let suffix = if n == 0 {
-                                        String::new()
-                                    } else {
-                                        format!("-{n}")
-                                    };
-                                    dir.join(format!("{safe} {stamp}{suffix}.wav"))
-                                })
-                                .find(|path| {
-                                    !path.exists() && self.audio_cache.get_cached(path).is_none()
-                                })
-                                .unwrap_or_else(|| dir.join(format!("{safe} {stamp}.wav")));
-                            (path, false, false)
-                        }
-                    }
-                }
-                None => {
-                    let path = (0..)
-                        .map(|n| {
-                            let suffix = if n == 0 {
-                                String::new()
-                            } else {
-                                format!("-{n}")
-                            };
-                            dir.join(format!("{} {stamp}{suffix}.wav", safe.trim()))
-                        })
-                        .find(|path| !path.exists() && self.audio_cache.get_cached(path).is_none())
-                        .unwrap_or_else(|| dir.join(format!("{} {stamp}.wav", safe.trim())));
-                    (path, false, false)
-                }
-            },
+            .filter(|track| track.accepts_clips())
+        else {
+            return Err(TakeCommitError::Orphan(path));
         };
-        // Move adopted the journal; otherwise encode the take. When a
-        // journal was supplied but not moved (forced path or move failure),
-        // it is removed only after the new file is safely written.
-        if !adopted
-            && let Err(err) = daw_engine::write_recording_wav_with_overwrite(
-                &path,
-                sample_rate,
-                samples,
-                overwrite,
-            )
-        {
-            self.set_status(
-                format!("Could not save the recording to {}: {err}", path.display()),
-                true,
-                ui_time,
-            );
-            return Err(TakeCommitError::Nothing);
-        }
-        if let Some(journal) = journal_path
-            && !adopted
-        {
-            let _ = std::fs::remove_file(journal);
-        }
-        let decoded = daw_engine::recording_to_decoded(sample_rate, samples);
+        let track_name = track.name.clone();
         let tempo = self.project.tempo_map();
         let (clip_start_tick, length_ticks, window_secs) = match loop_span {
             Some((span_start, span_len)) => (
@@ -2017,7 +2089,6 @@ impl DawApp {
             }
         }
         self.audio_cache.insert(path, decoded);
-        self.sync_audio_clips_to_engine();
         self.selected_track_id = Some(track_id);
         self.selected_clip = Some(SelectedClip::Audio(clip_id));
         let secs = frames as f64 / f64::from(sample_rate);
@@ -2091,7 +2162,7 @@ impl DawApp {
             return match self.try_commit_parked_take(take, forced_path, forced_overwrite, ui_time) {
                 Ok(()) => true,
                 Err(take) => {
-                    self.recording.unsaved_takes.insert(0, take);
+                    self.recording.unsaved_takes.insert(0, *take);
                     self.set_status(
                         "Still couldn't save the recording — Retry, Save Take As…, or Discard",
                         true,
@@ -2110,7 +2181,7 @@ impl DawApp {
             match self.try_commit_parked_take(take, None, false, ui_time) {
                 Ok(()) => {}
                 Err(take) => {
-                    remaining.push(take);
+                    remaining.push(*take);
                     all_ok = false;
                 }
             }
@@ -2136,34 +2207,34 @@ impl DawApp {
         forced_path: Option<&std::path::Path>,
         forced_overwrite: bool,
         ui_time: f64,
-    ) -> Result<(), UnsavedTake> {
+    ) -> Result<(), Box<UnsavedTake>> {
         let before = self.project.clone();
-        let (samples, journal_path, file_offset) =
-            match std::mem::replace(&mut take.source, ParkedSamples::Memory(Vec::new())) {
-                ParkedSamples::Memory(samples) => (samples, None, 0.0),
-                ParkedSamples::File { path, offset_ms } => match read_parked_take(&path) {
-                    Ok(mut samples) => {
-                        if offset_ms != 0.0 {
-                            apply_record_offset(&mut samples, offset_ms, take.sample_rate);
-                        }
-                        // Only an unadjusted journal can be adopted by move.
-                        let journal = (offset_ms == 0.0).then_some(path);
-                        (samples, journal, offset_ms)
+        let (samples, journal_path) = match &take.source {
+            ParkedSamples::Memory(samples) => {
+                (std::borrow::Cow::Borrowed(samples.as_slice()), None)
+            }
+            ParkedSamples::File { path, offset_ms } => match read_parked_take(path) {
+                Ok(mut samples) => {
+                    if *offset_ms != 0.0 {
+                        apply_record_offset(&mut samples, *offset_ms, take.sample_rate);
                     }
-                    Err(err) => {
-                        self.set_status(
-                            format!(
-                                "Couldn't read the parked recording at {}: {err}",
-                                path.display()
-                            ),
-                            true,
-                            ui_time,
-                        );
-                        take.source = ParkedSamples::File { path, offset_ms };
-                        return Err(take);
-                    }
-                },
-            };
+                    // Only an unadjusted journal can be adopted by move.
+                    let journal = (*offset_ms == 0.0).then_some(path.as_path());
+                    (std::borrow::Cow::Owned(samples), journal)
+                }
+                Err(err) => {
+                    self.set_status(
+                        format!(
+                            "Couldn't read the parked recording at {}: {err}",
+                            path.display()
+                        ),
+                        true,
+                        ui_time,
+                    );
+                    return Err(Box::new(take));
+                }
+            },
+        };
         let result = self.commit_audio_take(
             take.track_id,
             take.start_tick,
@@ -2172,13 +2243,14 @@ impl DawApp {
             take.dropped,
             forced_path,
             forced_overwrite,
-            &take.take_offsets.clone(),
+            &take.take_offsets,
             take.loop_span,
-            journal_path.as_deref(),
+            journal_path,
             ui_time,
         );
         match result {
             Ok(()) => {
+                take.discard();
                 self.commit_recorded_edit(&before, crate::edit::Sync::NONE);
                 Ok(())
             }
@@ -2186,22 +2258,14 @@ impl DawApp {
                 // The take is now a file; park that file (not a duplicate
                 // in-memory copy) so a second placement failure loses
                 // nothing and pins no audio in RAM.
+                take.remove_recovery();
                 take.source = ParkedSamples::File {
                     path,
                     offset_ms: 0.0,
                 };
-                Err(take)
+                Err(Box::new(take))
             }
-            Err(TakeCommitError::Nothing) => {
-                take.source = match journal_path {
-                    Some(path) => ParkedSamples::File {
-                        path,
-                        offset_ms: file_offset,
-                    },
-                    None => ParkedSamples::Memory(samples),
-                };
-                Err(take)
-            }
+            Err(TakeCommitError::Nothing) => Err(Box::new(take)),
         }
     }
 
@@ -2252,12 +2316,13 @@ impl DawApp {
     }
 
     /// Keeps loop and tempo at their record-start values while a take is in
-    /// progress. Engine commands are already pinned in `send_command`; this
-    /// restores the model if any editor (ruler drag, Ctrl+L, tempo lane, …)
-    /// changed it, so the take is never measured against a moved loop or a
-    /// different tempo, and the UI shows what the engine plays.
+    /// progress or its asynchronous finalization is still placing the file.
+    /// Engine commands are already pinned in `send_command`; this restores
+    /// the model if any editor (ruler drag, Ctrl+L, tempo lane, …) changed
+    /// it, so the take is never measured against a moved loop or a different
+    /// tempo, and the UI shows what the engine plays.
     pub(super) fn enforce_timing_lock(&mut self, ui_time: f64) {
-        if self.recording.session.is_none() {
+        if self.recording.session.is_none() && !self.recording.is_finalizing() {
             self.recording.timing_lock = None;
             return;
         }
@@ -2738,6 +2803,184 @@ pub(crate) fn normalize_armed_tracks(project: &mut Project) {
     }
 }
 
+fn finalize_take(
+    stopped: StoppedTake,
+    settings: &FinalizeSettings,
+    publish: bool,
+) -> Option<FinalizedTake> {
+    let StoppedTake {
+        track_id,
+        audio,
+        pass_frames,
+        destination,
+    } = stopped;
+    let (dropped, stream_errors) = settings.input_counters.map_or((0, 0), |(dropped, errors)| {
+        (
+            dropped.saturating_sub(audio.dropped_at_start),
+            errors.saturating_sub(audio.errors_at_start),
+        )
+    });
+    let AudioTake {
+        mut samples,
+        sample_rate,
+        journal,
+        journal_error,
+        ..
+    } = audio;
+    if samples.is_empty() {
+        return None;
+    }
+    let recovery = journal.map(|journal| {
+        if publish {
+            journal.finish_keep(&samples)
+        } else {
+            journal.keep_queued()
+        }
+    });
+    let complete = recovery.as_ref().filter(|journal| journal.complete);
+    let mut warning = recovery
+        .as_ref()
+        .and_then(|journal| journal.error.clone())
+        .or(journal_error)
+        .or_else(|| {
+            (recovery.is_some() && complete.is_none())
+                .then(|| "Recording journal is incomplete".to_owned())
+        });
+    let mut offset_ms = settings.offset_ms;
+    let mut offset_frames = (f64::from(offset_ms) * f64::from(sample_rate) / 1000.0).round() as i64;
+    if offset_frames >= (samples.len() / 2) as i64 {
+        offset_ms = 0.0;
+        offset_frames = 0;
+        warning.get_or_insert_with(|| {
+            "The record offset exceeded the take length. The original audio was kept.".to_owned()
+        });
+    }
+    apply_record_offset(&mut samples, offset_ms, sample_rate);
+    let frames = samples.len() / 2;
+    let mut take_offsets = Vec::new();
+    if settings.loop_span.is_some() {
+        let rate = f64::from(sample_rate.max(1));
+        take_offsets.push(0.0);
+        for frame in pass_frames {
+            let frame = (frame as i64 - offset_frames).max(0) as usize;
+            let seconds = frame as f64 / rate;
+            if frame < frames
+                && take_offsets
+                    .last()
+                    .is_some_and(|previous| seconds > *previous)
+            {
+                take_offsets.push(seconds);
+            }
+        }
+    }
+    let mut media = None;
+    if let Some(destination) = destination.filter(|_| publish) {
+        let journal_path = complete
+            .filter(|_| offset_ms == 0.0)
+            .map(|journal| journal.path.as_path());
+        match publish_take(
+            &destination,
+            None,
+            false,
+            journal_path,
+            sample_rate,
+            &samples,
+        ) {
+            Ok((published, cleanup_warning)) => {
+                media = Some(published);
+                warning = warning.or(cleanup_warning);
+            }
+            Err(err) => {
+                warning = Some(match warning {
+                    Some(warning) => format!("{err}. {warning}"),
+                    None => err,
+                })
+            }
+        }
+    }
+    if stream_errors > 0 {
+        warning.get_or_insert_with(|| format!("The audio input reported {stream_errors} error(s) during the take. The recording may be incomplete."));
+    }
+    let source = if media.is_some() {
+        ParkedSamples::Memory(Vec::new())
+    } else if let Some(journal) = complete {
+        ParkedSamples::File {
+            path: journal.path.clone(),
+            offset_ms,
+        }
+    } else {
+        ParkedSamples::Memory(samples)
+    };
+    Some(FinalizedTake {
+        take: UnsavedTake {
+            track_id,
+            start_tick: settings.start_tick,
+            source,
+            recovery,
+            sample_rate,
+            dropped,
+            take_offsets,
+            loop_span: settings.loop_span,
+        },
+        media,
+        warning,
+    })
+}
+
+fn publish_take(
+    destination: &RecordingDestination,
+    forced_path: Option<&Path>,
+    forced_overwrite: bool,
+    journal: Option<&Path>,
+    sample_rate: u32,
+    samples: &[f32],
+) -> Result<(PublishedTake, Option<String>), String> {
+    let make_media = |path| PublishedTake {
+        path,
+        decoded: daw_engine::recording_to_decoded(sample_rate, samples),
+        frames: samples.len() / 2,
+    };
+    if let Some(journal) = journal
+        && forced_path.is_none()
+        && let Ok(published) =
+            daw_core::file_io::move_file_unique(journal, &destination.dir, &destination.name)
+    {
+        let warning = published.source_cleanup_error.map(|err| {
+            format!(
+                "Recording saved. Its recovery copy at {} could not be removed: {err}",
+                journal.display()
+            )
+        });
+        return Ok((make_media(published.path), warning));
+    }
+    for _ in 0..16 {
+        let path = forced_path.map_or_else(
+            || daw_core::file_io::unique_destination(&destination.dir, &destination.name),
+            Path::to_owned,
+        );
+        match daw_engine::write_recording_wav_with_overwrite(
+            &path,
+            sample_rate,
+            samples,
+            forced_overwrite,
+        ) {
+            Ok(()) => return Ok((make_media(path), None)),
+            Err(hound::Error::IoError(ref err))
+                if forced_path.is_none() && err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => {
+                return Err(format!(
+                    "Could not save the recording to {}: {err}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "Could not reserve a recording filename in {}",
+        destination.dir.display()
+    ))
+}
+
 /// Reads a take parked as a 32-bit float stereo WAV back into interleaved
 /// samples. Parked journals are written by [`TakeJournal`] with exactly that
 /// layout; anything else is reported instead of guessed at.
@@ -2838,6 +3081,19 @@ fn heard_tick(t: &TelemetrySnapshot, at_ns: u64, tempo: &TempoMap) -> Option<u64
 mod tests {
     use super::*;
     use daw_core::SharedTelemetry;
+
+    fn wait_for_recording(app: &mut DawApp) {
+        let job = app
+            .recording
+            .finalization
+            .take()
+            .expect("async recording job");
+        let results = job
+            .finished
+            .recv_timeout(Duration::from_secs(15))
+            .expect("recording job finished");
+        app.complete_recording_finalization(job.generation, Some(results), 0.0);
+    }
 
     #[test]
     fn retro_phrase_extracts_latest_continuous_phrase() {
@@ -2953,7 +3209,14 @@ mod tests {
             }),
         });
 
-        assert!(!app.finish_recording(0.0, true), "the save fails");
+        assert!(!app.finish_recording(0.0, true), "stop queues finalization");
+        assert!(app.recording.is_finalizing());
+        app.start_recording(0.0);
+        assert!(
+            app.recording.session.is_none(),
+            "start is held until finalization"
+        );
+        wait_for_recording(&mut app);
         assert!(app.recording.session.is_none(), "transport is unlocked");
         assert!(
             !app.recording.unsaved_takes.is_empty(),
@@ -2970,6 +3233,110 @@ mod tests {
         assert_eq!(app.project.track(track_id).unwrap().audio_clips.len(), 1);
         assert_eq!(app.history.undo_len(), undo_before + 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn project_switch_during_finalization_parks_the_finished_take() {
+        let mut app = DawApp::new();
+        let track_id = app.project.tracks[0].id;
+        let dir = tempfile::tempdir().unwrap();
+        app.current_project_path = Some(dir.path().join("Old.overdaw.json"));
+        app.recording.session = Some(RecordSession {
+            track_id,
+            phase: RecordPhase::Recording {
+                start_tick: 0,
+                active_notes: HashMap::new(),
+                notes: Vec::new(),
+                control_events: Vec::new(),
+                loop_len_ticks: 0,
+                wrap_count: 0,
+                last_raw_tick: 0,
+                prev_playhead_tick: 0,
+                audio_pass_frames: Vec::new(),
+            },
+            audio: Some(AudioTake {
+                journal: None,
+                journal_error: None,
+                samples: vec![0.25; 48_000 * 2],
+                started: true,
+                sample_rate: 48_000,
+                dropped_at_start: 0,
+                dropped_seen: 0,
+                errors_at_start: 0,
+                pass_frames: Vec::new(),
+            }),
+        });
+
+        assert!(!app.finish_recording(0.0, true));
+        // Simulate loading another project while the worker is publishing.
+        app.project_generation = app.project_generation.wrapping_add(1);
+        wait_for_recording(&mut app);
+
+        assert!(app.project.track(track_id).unwrap().audio_clips.is_empty());
+        assert_eq!(app.recording.unsaved_takes.len(), 1);
+        let parked = &app.recording.unsaved_takes[0];
+        let ParkedSamples::File { path, .. } = &parked.source else {
+            panic!("published media must be parked as a file");
+        };
+        let path = path.clone();
+        assert!(path.exists(), "the finished take stays recoverable");
+        assert!(!read_parked_take(&path).unwrap().is_empty());
+        app.discard_unsaved_takes();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn tempo_stays_locked_until_async_finalization_completes() {
+        let mut app = DawApp::new();
+        let track_id = app.project.tracks[0].id;
+        let dir = tempfile::tempdir().unwrap();
+        app.current_project_path = Some(dir.path().join("Song.overdaw.json"));
+        app.recording.timing_lock = Some(TimingLock::of(&app.project));
+        let locked_bpm = app.project.transport.bpm;
+        app.recording.session = Some(RecordSession {
+            track_id,
+            phase: RecordPhase::Recording {
+                start_tick: 0,
+                active_notes: HashMap::new(),
+                notes: Vec::new(),
+                control_events: Vec::new(),
+                loop_len_ticks: 0,
+                wrap_count: 0,
+                last_raw_tick: 0,
+                prev_playhead_tick: 0,
+                audio_pass_frames: Vec::new(),
+            },
+            audio: Some(AudioTake {
+                journal: None,
+                journal_error: None,
+                samples: vec![0.1; 4_800 * 2],
+                started: true,
+                sample_rate: 48_000,
+                dropped_at_start: 0,
+                dropped_seen: 0,
+                errors_at_start: 0,
+                pass_frames: Vec::new(),
+            }),
+        });
+
+        assert!(!app.finish_recording(0.0, true));
+        assert!(app.recording.is_finalizing());
+        app.project.transport.bpm = locked_bpm * 2.0;
+        app.enforce_timing_lock(0.0);
+        assert_eq!(
+            app.project.transport.bpm, locked_bpm,
+            "the finalizing take still defines the timeline"
+        );
+
+        wait_for_recording(&mut app);
+        assert!(app.recording.timing_lock.is_none());
+        app.project.transport.bpm = locked_bpm / 2.0;
+        app.enforce_timing_lock(1.0);
+        assert_eq!(
+            app.project.transport.bpm,
+            locked_bpm / 2.0,
+            "the lock is released after finalization"
+        );
     }
 
     #[test]
@@ -3014,7 +3381,8 @@ mod tests {
         });
         app.recording.extra_audio = vec![(extra_id, take(0.5))];
 
-        assert!(!app.finish_recording(0.0, true), "both saves fail");
+        assert!(!app.finish_recording(0.0, true), "stop queues both tracks");
+        wait_for_recording(&mut app);
         assert_eq!(
             app.recording.unsaved_takes.len(),
             2,
@@ -3116,6 +3484,7 @@ mod tests {
                 path: path.clone(),
                 offset_ms: 0.0,
             },
+            recovery: None,
             sample_rate: 48_000,
             dropped: 0,
             take_offsets: Vec::new(),
@@ -3151,6 +3520,7 @@ mod tests {
                 path,
                 offset_ms: 10.0,
             },
+            recovery: None,
             sample_rate: 48_000,
             dropped: 0,
             take_offsets: Vec::new(),
@@ -3190,7 +3560,22 @@ mod tests {
         };
         // A track id that no longer exists makes placement fail before any
         // new WAV is written.
-        assert!(!app.finish_audio_take(999_999, 0, take, 0, &[], None, 0.0));
+        app.start_recording_finalization(
+            vec![StoppedTake {
+                track_id: 999_999,
+                audio: take,
+                pass_frames: Vec::new(),
+                destination: None,
+            }],
+            FinalizeSettings {
+                start_tick: 0,
+                offset_ms: 0.0,
+                loop_span: None,
+                input_counters: None,
+            },
+            0.0,
+        );
+        wait_for_recording(&mut app);
         assert_eq!(app.recording.unsaved_takes.len(), 1);
         let parked = &app.recording.unsaved_takes[0];
         assert_eq!(
@@ -3285,6 +3670,7 @@ mod tests {
 
         let ctx = egui::Context::default();
         app.poll_recording(&ctx, 0.0);
+        wait_for_recording(&mut app);
 
         assert!(
             app.recording.session.is_none(),
@@ -3528,6 +3914,7 @@ mod tests {
             track_id,
             start_tick: 0,
             source: ParkedSamples::Memory(vec![0.0, 0.0]),
+            recovery: None,
             sample_rate: 48_000,
             dropped: 0,
             take_offsets: Vec::new(),
@@ -3637,6 +4024,7 @@ mod tests {
             track_id,
             start_tick: 0,
             source: ParkedSamples::Memory(vec![0.0, 0.0]),
+            recovery: None,
             sample_rate: 48_000,
             dropped: 0,
             take_offsets: Vec::new(),
@@ -3670,6 +4058,7 @@ mod tests {
             track_id,
             start_tick: 0,
             source: ParkedSamples::Memory(vec![0.0, 0.0]),
+            recovery: None,
             sample_rate: 48_000,
             dropped: 0,
             take_offsets: Vec::new(),
@@ -3716,6 +4105,7 @@ mod tests {
             track_id,
             start_tick: 0,
             source: ParkedSamples::Memory(vec![0.0, 0.0]),
+            recovery: None,
             sample_rate: 48_000,
             dropped: 0,
             take_offsets: Vec::new(),
@@ -3782,6 +4172,7 @@ mod tests {
             track_id,
             start_tick: 0,
             source: ParkedSamples::Memory(vec![0.25; 4_800 * 2]),
+            recovery: None,
             sample_rate: 48_000,
             dropped: 0,
             take_offsets: Vec::new(),
@@ -3939,7 +4330,8 @@ mod tests {
             }),
         });
 
-        assert!(app.finish_recording(0.0, true));
+        assert!(!app.finish_recording(0.0, true));
+        wait_for_recording(&mut app);
         let clip = &app.project.track(track_id).unwrap().audio_clips[0];
         let offsets: Vec<f64> = clip.takes.iter().map(|take| take.offset_secs).collect();
         assert_eq!(offsets.len(), 2);
@@ -4165,7 +4557,8 @@ mod tests {
             }),
         });
 
-        assert!(app.finish_recording(0.0, true));
+        assert!(!app.finish_recording(0.0, true));
+        wait_for_recording(&mut app);
         let clip = &app.project.track(track_id).unwrap().audio_clips[0];
         let offsets: Vec<f64> = clip.takes.iter().map(|take| take.offset_secs).collect();
         assert_eq!(offsets.len(), 2);

@@ -2,8 +2,8 @@
 //!
 //! While an audio take records, its samples are mirrored to a WAV file in
 //! `<data dir>/Recording Journal` by a writer thread that patches the WAV
-//! header on every append, so a crash or power loss leaves a playable
-//! file with everything written so far. The journal holds an OS file lock
+//! header on every append and synchronizes it periodically on the writer.
+//! The journal holds an OS file lock
 //! on a `<name>.lock` sidecar (the same pattern as project recovery
 //! snapshots in `project_files.rs`): a locked journal belongs to a live
 //! OverDAW, an unlocked one is crash debris. A take that is committed or
@@ -14,8 +14,9 @@
 
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
-use std::time::SystemTime;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant, SystemTime};
 
 /// `<data dir>/Recording Journal`.
 pub(crate) fn journal_dir() -> Option<PathBuf> {
@@ -40,11 +41,26 @@ const CHUNK_SAMPLES: usize = 32 * 1024;
 
 /// Append messages that may wait for the writer at once.
 const QUEUE_DEPTH: usize = 32;
+const SYNC_INTERVAL: Duration = Duration::from_secs(1);
+static JOURNAL_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// How the journal should end (set by the owner, read by the writer;
 /// 0 = still open).
 const CLOSE_KEEP: u8 = 1;
 const CLOSE_DELETE: u8 = 2;
+
+fn sync_journal_file(file: &std::fs::File, path: &Path, shared: &Shared) -> std::io::Result<()> {
+    let patched = shared.patched.load(Ordering::Relaxed);
+    let durable = shared.durable.load(Ordering::Relaxed);
+    if patched != durable {
+        file.sync_all()?;
+        if durable == 0 {
+            daw_core::file_io::sync_parent_dir(path);
+        }
+        shared.durable.store(patched, Ordering::Release);
+    }
+    Ok(())
+}
 
 /// State shared between a journal and its writer thread.
 #[derive(Default)]
@@ -53,9 +69,10 @@ struct Shared {
     in_flight: std::sync::atomic::AtomicUsize,
     /// Interleaved samples written to the file.
     written: std::sync::atomic::AtomicU64,
-    /// Interleaved samples covered by a flushed (patched) WAV header: what
-    /// a crash right now would recover.
-    durable: std::sync::atomic::AtomicU64,
+    /// Interleaved samples covered by a flushed (patched) WAV header.
+    patched: AtomicU64,
+    /// Interleaved samples covered by a successful file sync.
+    durable: AtomicU64,
     /// 0 (open), `CLOSE_KEEP` or `CLOSE_DELETE`.
     close: std::sync::atomic::AtomicU8,
 }
@@ -65,11 +82,18 @@ struct Shared {
 /// holds whatever was made durable and is still the caller's to keep.
 pub(crate) struct FinishedJournal {
     pub(crate) path: PathBuf,
-    /// Every sample handed to the writer reached the file (the header may
-    /// still be the last thing that failed; the recovery walk can rebuild
-    /// it from the file length).
+    /// Every captured sample is covered by a flushed header and file sync.
     pub(crate) complete: bool,
     pub(crate) error: Option<String>,
+    _lease: Option<Arc<JournalLease>>,
+}
+
+impl FinishedJournal {
+    /// Only after permanent publication or explicit discard. If removal
+    /// fails, the journal stays available to recovery.
+    pub(crate) fn remove(self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
 }
 
 /// One take's journal. Dropping it deletes the file, except while
@@ -83,17 +107,37 @@ pub(crate) struct TakeJournal {
     writer: Option<std::thread::JoinHandle<()>>,
     shared: std::sync::Arc<Shared>,
     path: PathBuf,
+    lease: Option<Arc<JournalLease>>,
     /// Interleaved samples accepted by the queue (only advanced by a
     /// successful send, so backpressure never skips audio).
     sent: usize,
+    captured: usize,
     /// The writer thread is gone (I/O failure or panic): stop sending.
     dead: bool,
+}
+
+struct JournalLease {
+    file: Option<std::fs::File>,
+    path: PathBuf,
+}
+
+impl Drop for JournalLease {
+    fn drop(&mut self) {
+        // The same pathname is never reused for another recording. A
+        // sidecar protecting existing audio must stay linked: removing a
+        // locked inode would let another Unix process lock a new inode.
+        let removed = matches!(self.path.try_exists(), Ok(false));
+        drop(self.file.take());
+        if removed {
+            let _ = std::fs::remove_file(self.path.with_extension("lock"));
+        }
+    }
 }
 
 /// Takes the OS lock on `path`'s `.lock` sidecar, mirroring
 /// `recovery_lock` in `project_files.rs`. `None` when another live
 /// process (or this process) already holds it.
-fn journal_lock(path: &Path) -> Option<std::fs::File> {
+fn journal_lock(path: &Path) -> Option<JournalLease> {
     let file = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -102,7 +146,10 @@ fn journal_lock(path: &Path) -> Option<std::fs::File> {
         .open(path.with_extension("lock"))
         .ok()?;
     file.try_lock().ok()?;
-    Some(file)
+    Some(JournalLease {
+        file: Some(file),
+        path: path.to_owned(),
+    })
 }
 
 impl std::fmt::Debug for TakeJournal {
@@ -134,34 +181,40 @@ impl TakeJournal {
             })
             .collect();
         let path = dir.join(format!(
-            "{} {stamp}-{}.wav",
+            "{} {stamp}-{}-{}.wav",
             safe.trim(),
-            std::process::id()
+            std::process::id(),
+            JOURNAL_SEQUENCE.fetch_add(1, Ordering::Relaxed),
         ));
         // Take the liveness lock *before* the WAV exists: recovery in
         // another OverDAW treats a journal without a held lock as crash
         // debris, so the file must never be visible unlocked.
-        let lock = journal_lock(&path).ok_or_else(|| {
+        let lease = Arc::new(journal_lock(&path).ok_or_else(|| {
             std::io::Error::other(format!(
                 "recording journal {} is locked by another session",
                 path.display()
             ))
-        })?;
+        })?);
         let spec = hound::WavSpec {
             channels: 2,
             sample_rate: sample_rate.max(1),
             bits_per_sample: 32,
             sample_format: hound::SampleFormat::Float,
         };
-        let created = hound::WavWriter::create(&path, spec)
-            .map_err(std::io::Error::other)
-            .and_then(|mut wav| wav.flush().map_err(std::io::Error::other).map(|()| wav));
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        let created = file.try_clone().and_then(|output| {
+            let mut wav = hound::WavWriter::new(std::io::BufWriter::new(output), spec)
+                .map_err(std::io::Error::other)?;
+            wav.flush().map_err(std::io::Error::other)?;
+            Ok(wav)
+        });
         let wav = match created {
             Ok(wav) => wav,
             Err(err) => {
                 let _ = std::fs::remove_file(&path);
-                drop(lock);
-                let _ = std::fs::remove_file(path.with_extension("lock"));
                 return Err(err);
             }
         };
@@ -170,18 +223,40 @@ impl TakeJournal {
         let shared = std::sync::Arc::new(Shared::default());
         let writer_shared = std::sync::Arc::clone(&shared);
         let writer_path = path.clone();
+        let writer_lease = Arc::clone(&lease);
         let writer = std::thread::Builder::new()
             .name("take-journal".to_owned())
             .spawn(move || {
-                use std::sync::atomic::Ordering;
-                // The liveness lock lives exactly as long as the writer: a
-                // journal still being written or deleted is never "debris".
-                let _lock = lock;
+                let _lease = writer_lease;
                 let shared = writer_shared;
                 let mut wav = Some(wav);
+                let mut next_sync = Instant::now() + SYNC_INTERVAL;
                 // Ends when the owner drops the sender (close) after every
                 // queued append has been delivered.
-                while let Ok(Message::Append(samples)) = rx.recv() {
+                loop {
+                    let wait = if wav.is_some()
+                        && shared.patched.load(Ordering::Relaxed)
+                            != shared.durable.load(Ordering::Relaxed)
+                    {
+                        next_sync.saturating_duration_since(Instant::now())
+                    } else {
+                        SYNC_INTERVAL
+                    };
+                    let samples = match rx.recv_timeout(wait) {
+                        Ok(Message::Append(samples)) => samples,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            if wav.is_some()
+                                && let Err(err) = sync_journal_file(&file, &writer_path, &shared)
+                            {
+                                let _ =
+                                    err_tx.send(format!("recording journal sync failed: {err}"));
+                                wav = None;
+                            }
+                            next_sync = Instant::now() + SYNC_INTERVAL;
+                            continue;
+                        }
+                    };
                     if shared.close.load(Ordering::Acquire) == CLOSE_DELETE {
                         // Being thrown away: skip the disk work.
                         shared.in_flight.fetch_sub(1, Ordering::AcqRel);
@@ -189,25 +264,31 @@ impl TakeJournal {
                     }
                     if let Some(writer) = &mut wav {
                         let mut failure: Option<String> = None;
+                        let mut written = 0;
                         for sample in &samples {
                             if let Err(err) = writer.write_sample(*sample) {
                                 failure = Some(err.to_string());
                                 break;
                             }
+                            written += 1;
                         }
+                        shared.written.fetch_add(written, Ordering::Release);
                         if failure.is_none() {
-                            shared
-                                .written
-                                .fetch_add(samples.len() as u64, Ordering::AcqRel);
                             // Patch the header on every append: it bounds
                             // crash loss to the append in flight.
                             match writer.flush() {
-                                Ok(()) => shared.durable.store(
+                                Ok(()) => shared.patched.store(
                                     shared.written.load(Ordering::Acquire),
                                     Ordering::Release,
                                 ),
                                 Err(err) => failure = Some(err.to_string()),
                             }
+                        }
+                        if failure.is_none() && Instant::now() >= next_sync {
+                            if let Err(err) = sync_journal_file(&file, &writer_path, &shared) {
+                                failure = Some(err.to_string());
+                            }
+                            next_sync = Instant::now() + SYNC_INTERVAL;
                         }
                         if let Some(message) = failure {
                             // Disk full / I/O error: stop journaling but
@@ -218,16 +299,30 @@ impl TakeJournal {
                     }
                     shared.in_flight.fetch_sub(1, Ordering::AcqRel);
                 }
-                if let Some(writer) = wav.take()
-                    && let Err(err) = writer.finalize()
-                {
-                    let _ = err_tx.send(format!("recording journal finalize failed: {err}"));
+                if let Some(writer) = wav.take() {
+                    match writer.finalize() {
+                        Ok(()) => {
+                            shared
+                                .patched
+                                .store(shared.written.load(Ordering::Relaxed), Ordering::Release);
+                            if shared.close.load(Ordering::Acquire) != CLOSE_DELETE
+                                && let Err(err) = sync_journal_file(&file, &writer_path, &shared)
+                            {
+                                let _ =
+                                    err_tx.send(format!("recording journal sync failed: {err}"));
+                            }
+                        }
+                        Err(err) => {
+                            let _ =
+                                err_tx.send(format!("recording journal finalize failed: {err}"));
+                        }
+                    }
                 }
+                drop(file);
                 // A panic-unwinding owner leaves `CLOSE_KEEP`: keep
                 // the file (and its unlocked sidecar) for recovery.
                 if shared.close.load(Ordering::Acquire) == CLOSE_DELETE {
                     let _ = std::fs::remove_file(&writer_path);
-                    let _ = std::fs::remove_file(writer_path.with_extension("lock"));
                 }
             })?;
         Ok(Self {
@@ -236,7 +331,9 @@ impl TakeJournal {
             writer: Some(writer),
             shared,
             path,
+            lease: Some(lease),
             sent: 0,
+            captured: 0,
             dead: false,
         })
     }
@@ -249,6 +346,7 @@ impl TakeJournal {
     /// stop claiming the take is protected.
     pub(crate) fn sync(&mut self, samples: &[f32]) -> Option<String> {
         use std::sync::atomic::Ordering;
+        self.captured = samples.len();
         if self.dead {
             return None;
         }
@@ -280,13 +378,13 @@ impl TakeJournal {
         self.sent
     }
 
-    /// Interleaved samples the writer has written / made crash-durable
-    /// (header patched). `accepted >= written >= durable` at all times.
     #[cfg(test)]
-    pub(crate) fn progress(&self) -> (u64, u64) {
-        use std::sync::atomic::Ordering;
+    fn progress(&self) -> (usize, usize, u64, u64, u64) {
         (
+            self.captured,
+            self.sent,
             self.shared.written.load(Ordering::Acquire),
+            self.shared.patched.load(Ordering::Acquire),
             self.shared.durable.load(Ordering::Acquire),
         )
     }
@@ -305,9 +403,8 @@ impl TakeJournal {
 
     /// Hands every sample the writer has not accepted yet to it (blocking on
     /// a full queue), then closes the journal and waits for the writer to
-    /// finalize the header. The finished WAV is left on disk without its
-    /// liveness lock, ready to be adopted into project media or parked as
-    /// the only copy of a take that could not be placed.
+    /// finalize the header. The returned handle retains the liveness lock
+    /// throughout adoption, re-encoding, or in-session parking.
     ///
     /// Blocks, so only call it where a take stops or is parked — never from
     /// the audio callback. If the writer already failed (disk full, thread
@@ -315,6 +412,7 @@ impl TakeJournal {
     /// partial take and must not be deleted by the caller.
     pub(crate) fn finish_keep(mut self, samples: &[f32]) -> FinishedJournal {
         use std::sync::atomic::Ordering;
+        self.captured = self.captured.max(samples.len());
         let mut error = self.err_rx.try_recv().ok();
         if self.dead {
             error.get_or_insert_with(|| {
@@ -340,23 +438,38 @@ impl TakeJournal {
         }
         self.shared.close.store(CLOSE_KEEP, Ordering::Release);
         self.tx = None;
-        if let Some(writer) = self.writer.take() {
-            let _ = writer.join();
+        if let Some(writer) = self.writer.take()
+            && writer.join().is_err()
+        {
+            error.get_or_insert_with(|| "recording journal writer panicked".to_owned());
         }
         // The writer reports the first I/O failure it hit (if any).
         if let Ok(message) = self.err_rx.try_recv() {
             error.get_or_insert(message);
         }
-        // Released last, after the header is final: another OverDAW may
-        // recover the file as soon as the lock is gone.
-        let _ = std::fs::remove_file(self.path.with_extension("lock"));
-        let complete = self.shared.written.load(Ordering::Acquire) == samples.len() as u64
-            && self.sent == samples.len()
-            && !self.dead;
+        let complete = self.shared.durable.load(Ordering::Acquire) == self.captured as u64
+            && self.sent == self.captured
+            && !self.dead
+            && error.is_none();
         FinishedJournal {
             path: self.path.clone(),
             complete,
             error,
+            _lease: self.lease.take(),
+        }
+    }
+
+    /// Keeps the queue's recoverable prefix without waiting on the writer.
+    /// The caller retains the complete in-memory samples and the lease.
+    pub(crate) fn keep_queued(mut self) -> FinishedJournal {
+        self.shared.close.store(CLOSE_KEEP, Ordering::Release);
+        self.tx = None;
+        self.writer.take();
+        FinishedJournal {
+            path: self.path.clone(),
+            complete: false,
+            error: self.err_rx.try_recv().ok(),
+            _lease: self.lease.take(),
         }
     }
 
@@ -370,7 +483,9 @@ impl TakeJournal {
 impl Drop for TakeJournal {
     fn drop(&mut self) {
         // A panic is a crash: keep the journal for the next launch.
-        let mode = if std::thread::panicking() {
+        let mode = if self.tx.is_none() {
+            return;
+        } else if std::thread::panicking() {
             CLOSE_KEEP
         } else {
             CLOSE_DELETE
@@ -487,7 +602,6 @@ pub(crate) fn recover_orphans(journal: &Path, recovered: &Path) -> Vec<PathBuf> 
         if path.extension().is_none_or(|ext| ext != "wav") {
             continue;
         }
-        let lock_path = path.with_extension("lock");
         // Liveness by OS lock (see `journal_lock`): a sidecar we cannot
         // lock belongs to a running OverDAW — or to another OverDAW that is
         // recovering this very journal right now. The lock is always taken
@@ -499,7 +613,6 @@ pub(crate) fn recover_orphans(journal: &Path, recovered: &Path) -> Vec<PathBuf> 
         };
         if !path.exists() {
             // Another instance finished it while we waited for the lock.
-            let _ = std::fs::remove_file(&lock_path);
             continue;
         }
         let frames = match repair_wav_header_from_file_len(&path) {
@@ -510,7 +623,6 @@ pub(crate) fn recover_orphans(journal: &Path, recovered: &Path) -> Vec<PathBuf> 
         };
         if frames == 0 {
             let _ = std::fs::remove_file(&path);
-            let _ = std::fs::remove_file(&lock_path);
             continue;
         }
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
@@ -520,8 +632,7 @@ pub(crate) fn recover_orphans(journal: &Path, recovered: &Path) -> Vec<PathBuf> 
         // recovered take, even against a concurrent writer); the journal
         // is removed only once the recovered copy is in place.
         if let Ok(target) = daw_core::file_io::move_file_unique(&path, recovered, name) {
-            let _ = std::fs::remove_file(&lock_path);
-            moved.push(target);
+            moved.push(target.path);
         }
     }
     moved.sort();
@@ -541,7 +652,7 @@ mod tests {
     }
 
     #[test]
-    fn finish_keep_flushes_the_unsent_tail_and_releases_the_lock() {
+    fn finished_journal_excludes_recovery_until_its_owner_releases_it() {
         let dir = tempfile::tempdir().unwrap();
         let mut journal = TakeJournal::start(dir.path(), "Parked", 8_000).unwrap();
         let path = journal.path().to_path_buf();
@@ -549,16 +660,28 @@ mod tests {
             .map(|i| i as f32 * 0.001)
             .collect();
         // Only part of the take is queued; finish_keep must hand over the
-        // rest and wait for the final header before releasing the file.
+        // rest and wait for the final header before handing back ownership.
         assert!(journal.sync(&take[..CHUNK_SAMPLES]).is_none());
         let finished = journal.finish_keep(&take);
         assert!(finished.error.is_none(), "{:?}", finished.error);
         assert!(finished.complete, "every sample reached the file");
         assert_eq!(read(&finished.path), take);
-        assert!(
-            !path.with_extension("lock").exists(),
-            "a finished journal is no longer live"
-        );
+        let recovered = dir.path().join("recovered");
+        std::thread::scope(|scope| {
+            assert!(
+                scope
+                    .spawn(|| recover_orphans(dir.path(), &recovered))
+                    .join()
+                    .unwrap()
+                    .is_empty()
+            );
+        });
+        assert!(path.exists());
+        drop(finished);
+        let files = recover_orphans(dir.path(), &recovered);
+        assert_eq!(files.len(), 1);
+        assert_eq!(read(&files[0]), take);
+        assert!(!path.with_extension("lock").exists());
     }
 
     #[test]
@@ -840,7 +963,9 @@ mod tests {
             writer: None,
             shared: std::sync::Arc::new(Shared::default()),
             path: dir.join("q.wav"),
+            lease: None,
             sent: 0,
+            captured: 0,
             dead: false,
         };
         (journal, rx)
@@ -900,16 +1025,19 @@ mod tests {
         let take = vec![0.25_f32; 3 * CHUNK_SAMPLES + 10];
         assert!(journal.sync(&take).is_none());
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while journal.progress().1 < take.len() as u64 {
+        while journal.progress().4 < take.len() as u64 {
             assert!(
                 std::time::Instant::now() < deadline,
                 "writer never caught up"
             );
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        let (written, durable) = journal.progress();
+        let (captured, queued, written, patched, durable) = journal.progress();
+        assert_eq!(captured, take.len());
+        assert_eq!(queued, captured);
         assert_eq!(written, take.len() as u64);
-        assert_eq!(durable, written, "every written sample is header-covered");
+        assert_eq!(patched, written, "every written sample is header-covered");
+        assert_eq!(durable, patched, "the idle writer synchronized the take");
         let path = journal.close_keep();
         assert_eq!(read(&path).len(), take.len());
     }

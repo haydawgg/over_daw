@@ -288,6 +288,7 @@ impl DawApp {
         if self.is_dirty
             || self.gesture_in_progress
             || self.recording.session.is_some()
+            || self.recording.is_finalizing()
             || !self.recording.unsaved_takes.is_empty()
             || self.auto_session.is_some()
         {
@@ -501,6 +502,11 @@ impl DawApp {
     }
 
     pub(crate) fn save_project_or_pick(&mut self, before_action: bool, ui_time: f64) {
+        if self.recording.is_finalizing() {
+            self.recording.save_after_finalization = Some(before_action);
+            self.set_status("Finalizing recording before saving…", false, ui_time);
+            return;
+        }
         self.flush_midi_learn_gesture();
         if let Some(path) = self.current_project_path.clone() {
             self.finish_save(path, true, before_action, ui_time);
@@ -658,6 +664,7 @@ impl DawApp {
                 || self.files.pending_action.is_some()
                 || self.auto_session.is_some()
                 || self.recording.session.is_some()
+                || self.recording.is_finalizing()
                 || !self.recording.unsaved_takes.is_empty())
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -908,6 +915,20 @@ impl DawApp {
         if self.files.pending_action.is_none() {
             return;
         }
+        if self.recording.is_finalizing() {
+            egui::Modal::new(egui::Id::unique("finalizing_before_project_action")).show(
+                ctx,
+                |ui| {
+                    ui.label("Finalizing recording…");
+                    ui.spinner();
+                    if ui.button("Cancel project action").clicked() {
+                        self.files.pending_action = None;
+                        self.recording.save_after_finalization = None;
+                    }
+                },
+            );
+            return;
+        }
         let mut choice = None;
         let modal = egui::Modal::new(egui::Id::unique("save_project_first")).show(ctx, |ui| {
             ui.set_width(360.0);
@@ -951,6 +972,9 @@ impl DawApp {
     /// take into the project before saving (and cancels the action if the
     /// take can only be parked), Don't Save ends it without writing audio.
     pub(crate) fn apply_project_guard_choice(&mut self, choice: &str, ui_time: f64) {
+        if self.recording.is_finalizing() {
+            return;
+        }
         match choice {
             "Save" => {
                 if self.recording.session.is_some() {
@@ -960,6 +984,10 @@ impl DawApp {
                         // other: one undo step + dirty tracking, so a
                         // cancelled/failed save cannot lose it silently.
                         self.commit_edit(&before, crate::edit::Sync::NONE);
+                    }
+                    if self.recording.is_finalizing() {
+                        self.recording.save_after_finalization = Some(true);
+                        return;
                     }
                     if !self.recording.unsaved_takes.is_empty() {
                         // The take could not land and is parked in the

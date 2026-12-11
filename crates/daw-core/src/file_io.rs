@@ -123,34 +123,63 @@ pub fn unique_destination(dir: &Path, file_name: &str) -> PathBuf {
         .expect("an unused numbered name exists")
 }
 
+/// A successful publication, including the outcome of removing the source.
+#[derive(Debug)]
+pub struct PublishedMove {
+    pub path: PathBuf,
+    /// If present, the destination was published and the original might
+    /// still exist. The caller can retry cleanup without republishing.
+    pub source_cleanup_error: Option<io::Error>,
+}
+
 /// Moves `source` into `dir` under `file_name` (numbered on collision)
 /// without ever replacing an existing file, even against a concurrent
 /// writer: the new name is created with a hard link, which fails atomically
 /// with `AlreadyExists` when the name is taken (unlike `rename`, which
 /// silently replaces on POSIX). On filesystems without hard links it falls
 /// back to [`copy_file_unique`]. `source` is removed only after the
-/// destination is published and its directory synced. Returns the new path.
-pub fn move_file_unique(source: &Path, dir: &Path, file_name: &str) -> io::Result<PathBuf> {
+/// destination is published and its directory sync attempted. A cleanup
+/// failure is returned with the published path so callers use that copy.
+pub fn move_file_unique(source: &Path, dir: &Path, file_name: &str) -> io::Result<PublishedMove> {
+    move_file_unique_with(
+        source,
+        dir,
+        file_name,
+        |from, to| std::fs::hard_link(from, to),
+        |path| std::fs::remove_file(path),
+    )
+}
+
+fn move_file_unique_with(
+    source: &Path,
+    dir: &Path,
+    file_name: &str,
+    link: impl Fn(&Path, &Path) -> io::Result<()>,
+    remove: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<PublishedMove> {
     std::fs::create_dir_all(dir)?;
     for _ in 0..64 {
         let destination = unique_destination(dir, file_name);
-        match std::fs::hard_link(source, &destination) {
+        let published = match link(source, &destination) {
             Ok(()) => {
                 sync_parent_dir(&destination);
-                std::fs::remove_file(source)?;
-                sync_parent_dir(source);
-                return Ok(destination);
+                destination
             }
             // Someone took the name between the check and the link.
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Err(err),
-            Err(_) => {
-                let destination = copy_file_unique(source, dir, file_name)?;
-                std::fs::remove_file(source)?;
-                sync_parent_dir(source);
-                return Ok(destination);
-            }
+            Err(_) => copy_file_unique(source, dir, file_name)?,
+        };
+        let source_cleanup_error = remove(source)
+            .err()
+            .filter(|err| err.kind() != io::ErrorKind::NotFound);
+        if source_cleanup_error.is_none() {
+            sync_parent_dir(source);
         }
+        return Ok(PublishedMove {
+            path: published,
+            source_cleanup_error,
+        });
     }
     Err(io::Error::new(
         io::ErrorKind::AlreadyExists,
@@ -289,6 +318,8 @@ mod tests {
         let source = temp.path().join("Take.wav");
         std::fs::write(&source, b"new").unwrap();
         let moved = move_file_unique(&source, &dir, "Take.wav").unwrap();
+        assert!(moved.source_cleanup_error.is_none());
+        let moved = moved.path;
         assert_eq!(moved, dir.join("Take (2).wav"));
         assert_eq!(std::fs::read(&moved).unwrap(), b"new");
         assert_eq!(std::fs::read(dir.join("Take.wav")).unwrap(), b"earlier");
@@ -312,10 +343,31 @@ mod tests {
             .collect();
         let mut contents: Vec<String> = handles
             .into_iter()
-            .map(|h| std::fs::read_to_string(h.join().unwrap()).unwrap())
+            .map(|h| std::fs::read_to_string(h.join().unwrap().path).unwrap())
             .collect();
         contents.sort_by_key(|c| c.parse::<u32>().unwrap());
         assert_eq!(contents, (0..16).map(|i| i.to_string()).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn move_reports_publication_even_when_source_removal_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source.wav");
+        std::fs::write(&source, b"recording").unwrap();
+        let result = move_file_unique_with(
+            &source,
+            &temp.path().join("other"),
+            "Take.wav",
+            |_, _| Err(io::ErrorKind::CrossesDevices.into()),
+            |_| Err(io::ErrorKind::PermissionDenied.into()),
+        )
+        .unwrap();
+        assert_eq!(
+            result.source_cleanup_error.unwrap().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(std::fs::read(&result.path).unwrap(), b"recording");
+        assert_eq!(std::fs::read(&source).unwrap(), b"recording");
     }
 
     #[test]

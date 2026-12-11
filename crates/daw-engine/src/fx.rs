@@ -96,6 +96,7 @@ impl CompensationDelay {
     pub(crate) fn reset(&mut self) {
         self.cursor = 0;
         self.filled = 0;
+        self.frames = 0;
         self.fade_remaining = 0;
     }
 
@@ -103,6 +104,12 @@ impl CompensationDelay {
     #[cfg(test)]
     pub(crate) fn capacity(&self) -> usize {
         self.buffer.capacity()
+    }
+
+    /// Current delay in frames (test introspection only).
+    #[cfg(test)]
+    pub(crate) fn delay_frames(&self) -> usize {
+        self.frames
     }
 
     /// Sample `delay` frames ago (the current input when `delay == 0`,
