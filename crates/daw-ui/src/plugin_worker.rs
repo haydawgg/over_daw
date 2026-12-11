@@ -438,23 +438,10 @@ pub fn run_requested() -> Option<io::Result<()>> {
                         }
                     }
                 }
-                // Commit staged stems together, or clean them all up.
+                // Commit staged stems together (two-phase, with rollback),
+                // or clean them all up.
                 if failure.is_none() {
-                    for (staged, (_, destination)) in staged_paths.iter().zip(&stems) {
-                        if destination.try_exists().unwrap_or(false)
-                            && fs::remove_file(destination).is_err()
-                        {
-                            failure = Some(ExportError::Io(std::io::Error::new(
-                                std::io::ErrorKind::PermissionDenied,
-                                format!("could not replace {}", destination.display()),
-                            )));
-                            break;
-                        }
-                        if let Err(err) = fs::rename(staged, destination) {
-                            failure = Some(ExportError::Io(err));
-                            break;
-                        }
-                    }
+                    failure = commit_staged_stems(&staged_paths, &stems).err();
                 }
                 if failure.is_some() {
                     cleanup_staged(&staged_paths);
@@ -549,6 +536,102 @@ pub fn render_track(
         None,
         None,
     )
+}
+
+/// Two-phase commit of staged stem files (Windows-safe: rename-over an
+/// existing destination is not atomic there, so it is never assumed).
+///
+/// Phase 1 moves every existing destination aside to a `.bak` sibling in
+/// the same directory; phase 2 renames each staged file into place. On
+/// any failure, newly placed destinations are removed, every `.bak` is
+/// restored to its original destination, and staged leftovers are
+/// cleaned up — the destination set is left exactly as it was. `.bak`
+/// files are deleted only after every stem succeeds.
+fn commit_staged_stems(
+    staged_paths: &[PathBuf],
+    stems: &[(u64, PathBuf)],
+) -> Result<(), ExportError> {
+    // Phase 1: move existing destinations aside.
+    let mut backups: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for (index, (_, destination)) in stems.iter().enumerate() {
+        if !destination.try_exists().unwrap_or(false) {
+            continue;
+        }
+        if destination.is_dir() {
+            rollback_stem_commit(&backups, &[]);
+            cleanup_staged_files(staged_paths);
+            return Err(ExportError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("stem destination is a directory: {}", destination.display()),
+            )));
+        }
+        let bak = unique_backup_path(destination, index);
+        match fs::rename(destination, &bak) {
+            Ok(()) => backups.push((destination.clone(), bak)),
+            Err(err) => {
+                rollback_stem_commit(&backups, &[]);
+                cleanup_staged_files(staged_paths);
+                return Err(ExportError::Io(err));
+            }
+        }
+    }
+    // Phase 2: rename staged files into place.
+    let mut placed: Vec<PathBuf> = Vec::new();
+    for (staged, (_, destination)) in staged_paths.iter().zip(stems) {
+        match fs::rename(staged, destination) {
+            Ok(()) => placed.push(destination.clone()),
+            Err(err) => {
+                rollback_stem_commit(&backups, &placed);
+                cleanup_staged_files(staged_paths);
+                return Err(ExportError::Io(err));
+            }
+        }
+    }
+    for (_, bak) in &backups {
+        let _ = fs::remove_file(bak);
+    }
+    Ok(())
+}
+
+/// Removes newly placed destinations and restores every `.bak` backup.
+fn rollback_stem_commit(backups: &[(PathBuf, PathBuf)], placed: &[PathBuf]) {
+    for destination in placed {
+        let _ = fs::remove_file(destination);
+    }
+    for (destination, bak) in backups {
+        let _ = fs::rename(bak, destination);
+    }
+}
+
+fn cleanup_staged_files(paths: &[PathBuf]) {
+    for path in paths {
+        let _ = fs::remove_file(path);
+    }
+}
+
+/// A `.<name>.stembak-<pid>-<index>.tmp` sibling path that does not exist.
+fn unique_backup_path(destination: &Path, index: usize) -> PathBuf {
+    let file_name = destination
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "stem".to_owned());
+    let mut n = 0_u32;
+    loop {
+        let suffix = if n == 0 {
+            String::new()
+        } else {
+            format!("-{n}")
+        };
+        let mut bak = destination.to_path_buf();
+        bak.set_file_name(format!(
+            ".{file_name}.stembak-{}-{index}{suffix}.tmp",
+            std::process::id()
+        ));
+        if !bak.try_exists().unwrap_or(false) {
+            return bak;
+        }
+        n += 1;
+    }
 }
 
 /// Renders each `(track_id, destination)` stem to its own WAV in a worker.
@@ -713,5 +796,97 @@ mod tests {
         assert_eq!(parse_progress(""), None);
         assert_eq!(parse_progress("512"), None);
         assert_eq!(parse_progress("a/b"), None);
+    }
+
+    #[test]
+    fn stem_commit_rolls_back_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest_a = dir.path().join("stemA.wav");
+        std::fs::write(&dest_a, b"OLD1").unwrap();
+        // Stem B's destination sits in a missing directory: its phase-2
+        // rename fails after stem A was moved aside and placed.
+        let dest_b = dir.path().join("missing").join("stemB.wav");
+        let staged_a = dir.path().join("stagedA.tmp");
+        let staged_b = dir.path().join("stagedB.tmp");
+        std::fs::write(&staged_a, b"NEW-A").unwrap();
+        std::fs::write(&staged_b, b"NEW-B").unwrap();
+        let stems = vec![(1, dest_a.clone()), (2, dest_b.clone())];
+        let staged = vec![staged_a.clone(), staged_b.clone()];
+
+        assert!(
+            commit_staged_stems(&staged, &stems).is_err(),
+            "stem B cannot be placed"
+        );
+        assert_eq!(
+            std::fs::read(&dest_a).unwrap(),
+            b"OLD1",
+            "stem A restored from its .bak, untouched by the failed batch"
+        );
+        assert!(!dest_b.exists());
+        assert!(
+            !staged_a.exists() && !staged_b.exists(),
+            "staged cleaned up"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains("stembak") || name.contains("staged"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "no .bak/staged leftovers: {leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn stem_commit_rejects_directory_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest_a = dir.path().join("stemA.wav");
+        std::fs::write(&dest_a, b"OLD1").unwrap();
+        let dest_b = dir.path().join("stemB.wav");
+        std::fs::create_dir(&dest_b).unwrap();
+        let staged_a = dir.path().join("stagedA.tmp");
+        let staged_b = dir.path().join("stagedB.tmp");
+        std::fs::write(&staged_a, b"NEW-A").unwrap();
+        std::fs::write(&staged_b, b"NEW-B").unwrap();
+        let stems = vec![(1, dest_a.clone()), (2, dest_b.clone())];
+        let staged = vec![staged_a.clone(), staged_b.clone()];
+
+        assert!(commit_staged_stems(&staged, &stems).is_err());
+        assert_eq!(std::fs::read(&dest_a).unwrap(), b"OLD1");
+        assert!(dest_b.is_dir(), "directory destination untouched");
+        assert!(!staged_a.exists() && !staged_b.exists());
+    }
+
+    #[test]
+    fn stem_commit_success_replaces_all_and_cleans_backups() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest_a = dir.path().join("stemA.wav");
+        let dest_b = dir.path().join("stemB.wav");
+        std::fs::write(&dest_a, b"OLD1").unwrap();
+        std::fs::write(&dest_b, b"OLD2").unwrap();
+        let staged_a = dir.path().join("stagedA.tmp");
+        let staged_b = dir.path().join("stagedB.tmp");
+        std::fs::write(&staged_a, b"NEW-A").unwrap();
+        std::fs::write(&staged_b, b"NEW-B").unwrap();
+        let stems = vec![(1, dest_a.clone()), (2, dest_b.clone())];
+        let staged = vec![staged_a.clone(), staged_b.clone()];
+
+        commit_staged_stems(&staged, &stems).expect("both stems commit");
+        assert_eq!(std::fs::read(&dest_a).unwrap(), b"NEW-A");
+        assert_eq!(std::fs::read(&dest_b).unwrap(), b"NEW-B");
+        assert!(!staged_a.exists() && !staged_b.exists());
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names
+                .iter()
+                .all(|name| name == "stemA.wav" || name == "stemB.wav"),
+            ".bak files deleted after success, dir holds {names:?}"
+        );
     }
 }
