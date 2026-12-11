@@ -11,8 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::intervals::Intervals;
 use crate::model::{
-    AdsrParams, AutomationPoint, FilterParams, MAX_TRACKS, MasterDelayParams, MasterReverbParams,
-    MidiControlKind, SynthPatch, Waveform,
+    AdsrParams, AutomationPoint, FilterParams, MAX_TRACKS, MidiControlKind, SynthPatch, Waveform,
 };
 use crate::time::{DEFAULT_BPM, TimeSignature};
 
@@ -490,13 +489,6 @@ pub enum Command {
     },
     /// Set master output linear volume (`0.0..=1.5`).
     SetMasterVolume(f32),
-    /// Update master bus stereo delay parameters.
-    SetMasterDelay(MasterDelayParams),
-    /// Update master bus reverb parameters.
-    SetMasterReverb(MasterReverbParams),
-    /// Clear master delay/reverb tails immediately (sent when switching
-    /// projects so the previous song's echoes never ring into the new one).
-    ResetMasterEffects,
     /// Create or synchronize a track DSP channel strip inside the engine mixer.
     UpsertTrack {
         frozen: bool,

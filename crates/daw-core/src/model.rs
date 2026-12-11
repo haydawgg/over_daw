@@ -2132,7 +2132,7 @@ impl Default for TransportState {
 /// Current on-disk project schema version. Legacy files without
 /// `format_version` deserialize as 0 and upgrade silently; files from a
 /// newer version are rejected so they cannot be silently downgraded.
-pub const CURRENT_FORMAT_VERSION: u32 = 2;
+pub const CURRENT_FORMAT_VERSION: u32 = 3;
 
 /// Top-level DAW project document.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2151,12 +2151,15 @@ pub struct Project {
     pub next_id: u64,
     #[serde(default = "default_master_volume")]
     pub master_volume: f32,
-    #[serde(default)]
+    /// Legacy (format < 3) master delay switch: read for migration only,
+    /// never written; loading moves an enabled one onto the master rack
+    /// (see `master_fx_migration`).
+    #[serde(default, skip_serializing)]
     pub master_delay: MasterDelayParams,
-    #[serde(default)]
+    /// Legacy (format < 3) master reverb switch; see `master_delay`.
+    #[serde(default, skip_serializing)]
     pub master_reverb: MasterReverbParams,
-    /// Plug-ins inserted on the master bus, after the built-in master delay
-    /// and reverb and before the master fader.
+    /// Plug-ins inserted on the master bus, before the master fader.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub master_effects: Vec<ClapPluginConfig>,
     /// Named positions on the timeline, kept sorted by tick.
@@ -3046,7 +3049,18 @@ impl Project {
                 )
             })
             .collect();
+        let master_effect_count = self.master_effects.len();
         self.midi_mappings.retain(|mapping| {
+            // Master-rack parameters: slot n = master insert n - 1 (the
+            // master bus is not a track, so it has no entry below).
+            if let MidiLearnTarget::ClapParam {
+                track_id: MASTER_BUS_ID,
+                slot,
+                ..
+            } = mapping.target
+            {
+                return (1..=master_effect_count).contains(&usize::from(slot));
+            }
             let Some(track_id) = midi_target_track_id(&mapping.target) else {
                 return true;
             };
@@ -3138,6 +3152,13 @@ impl Project {
         // Older files have no plug-in uids: assign them and bind every lane,
         // modulator target and MIDI mapping to the plug-in at its slot.
         self.normalize_derived_state();
+        // Format 3: legacy master Delay/Reverb switches become rack plug-ins.
+        // Inserted after references are bound (so existing inserts keep
+        // their automation), then normalized for uids and slots.
+        if let Some(note) = self.migrate_master_builtin_fx() {
+            notes.push(note);
+            self.normalize_plugin_refs();
+        }
         (self, notes)
     }
 
@@ -8291,19 +8312,53 @@ mod tests {
     }
 
     #[test]
+    fn master_rack_midi_mappings_survive_save_and_load() {
+        let mut project = Project::demo_4bar();
+        project.master_effects = vec![ClapPluginConfig {
+            bundle_path: "builtin:overdaw".to_owned(),
+            plugin_id: "org.overdaw.compressor".to_owned(),
+            ..Default::default()
+        }];
+        let target = |slot| MidiLearnTarget::ClapParam {
+            track_id: MASTER_BUS_ID,
+            slot,
+            param_id: 5,
+            plugin_uid: 0,
+        };
+        let mapping = |cc, slot| MidiMapping {
+            source: MidiControlSource {
+                channel: 0,
+                kind: MidiLearnSourceKind::Cc(cc),
+            },
+            target: target(slot),
+            min: 0.0,
+            max: 1.0,
+            invert: false,
+        };
+        // Slot 1 is the compressor; slot 2 points past the rack.
+        project.midi_mappings = vec![mapping(20, 1), mapping(21, 2)];
+        let loaded = Project::from_json(&project.to_json_pretty().unwrap()).unwrap();
+        assert_eq!(loaded.midi_mappings.len(), 1, "{:?}", loaded.midi_mappings);
+        assert!(matches!(
+            loaded.midi_mappings[0].target,
+            MidiLearnTarget::ClapParam {
+                track_id: MASTER_BUS_ID,
+                slot: 1,
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn projects_saved_before_master_reverb_load_with_it_off() {
-        let mut value: serde_json::Value =
-            serde_json::from_str(&Project::demo_4bar().to_json_pretty().unwrap()).unwrap();
+        let json = Project::demo_4bar().to_json_pretty().unwrap();
         assert!(
-            value
-                .as_object_mut()
-                .unwrap()
-                .remove("master_reverb")
-                .is_some()
+            !json.contains("master_reverb"),
+            "the legacy switch is never written"
         );
-        let project = Project::from_json(&value.to_string()).unwrap();
+        let (project, notes) = Project::from_json_with_report(&json).unwrap();
         assert_eq!(project.master_reverb, MasterReverbParams::default());
-        assert!(!project.master_reverb.enabled);
+        assert!(project.master_effects.is_empty() && notes.is_empty());
 
         let wild = MasterReverbParams {
             enabled: true,

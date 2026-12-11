@@ -396,9 +396,6 @@ impl DawApp {
         };
         self.relink_plugins_to_local_installs(ui_time);
         self.sync_project_to_engine(true, Some(ui_time));
-        // The new project's master params were just synced; clear any
-        // delay/reverb tail ringing from the previous project.
-        self.send_command(daw_core::Command::ResetMasterEffects);
     }
 
     /// Re-points plug-ins saved on another machine at locally scanned

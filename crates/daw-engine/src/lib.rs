@@ -52,7 +52,7 @@ pub use export::{
     export_project_to_wav_with_options, export_tracks_to_audio, export_tracks_to_wav,
 };
 pub use ext_tools::ffmpeg_available;
-pub use fx::{StereoDelay, StereoReverb, StereoSvfFilter};
+pub use fx::StereoSvfFilter;
 pub use graph::{AudioEngine, DelayGrowRequest, EngineChannels, MAX_BLOCK_FRAMES, grow_delay_line};
 pub use host::{
     AudioHost, AudioHostError, AudioHostInfo, AudioOutputOptions, DeviceCapabilities, HostId,

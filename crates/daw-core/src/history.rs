@@ -186,10 +186,6 @@ pub fn describe_change(before: &Project, after: &Project) -> String {
         Some("Change Punch Region")
     } else if before.master_volume != after.master_volume {
         Some("Master Volume")
-    } else if before.master_delay != after.master_delay {
-        Some("Master Delay")
-    } else if before.master_reverb != after.master_reverb {
-        Some("Master Reverb")
     } else if before.master_effects != after.master_effects {
         Some("Master Plug-in")
     } else if before.midi_mappings != after.midi_mappings {

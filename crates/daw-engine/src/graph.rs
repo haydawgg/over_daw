@@ -19,7 +19,7 @@ use crate::clap_host::{
     ClapPluginGarbage, ClapPluginRack, ClapPluginRole, ClapTrackCommand, MAX_PLUGIN_LATENCY,
     transport_event,
 };
-use crate::fx::{CompensationDelay, StereoDelay, StereoReverb, StereoSvfFilter};
+use crate::fx::{CompensationDelay, StereoSvfFilter};
 use crate::metronome::Metronome;
 use crate::note_fx::{FxNote, FxOut, TrackNoteFxChain};
 use crate::sequencer::{AudioRenderContext, NoteSink, Sequencer};
@@ -2425,8 +2425,6 @@ impl NoteSink for TrackMixer {
 pub struct AudioEngine {
     sequencer: Sequencer,
     mixer: TrackMixer,
-    master_delay: StereoDelay,
-    master_reverb: StereoReverb,
     sample_rate: u32,
     sample_position: u64,
     current_master_gain: f32,
@@ -2544,12 +2542,6 @@ impl AudioEngine {
         let mv = sanitize_volume(project.master_volume);
         engine.current_master_gain = mv;
         engine.target_master_gain = mv;
-        engine
-            .master_delay
-            .set_params_immediate(project.master_delay);
-        engine
-            .master_reverb
-            .set_params_immediate(project.master_reverb);
         engine.mixer.audio_clips =
             AudioClips::Prepared(Box::new(PreparedAudioClips::new(audio_schedule)));
 
@@ -2646,8 +2638,6 @@ impl AudioEngine {
         let engine = Self {
             sequencer,
             mixer: TrackMixer::new(sample_rate, midi_out_tx, growable, Arc::clone(&telemetry)),
-            master_delay: StereoDelay::new(sample_rate),
-            master_reverb: StereoReverb::new(sample_rate),
             sample_rate,
             sample_position: 0,
             current_master_gain: 0.8,
@@ -2901,18 +2891,7 @@ impl AudioEngine {
             self.mixer.publish_scope_chunk();
 
             if !self.mixer.stem_taps_active() {
-                self.master_delay.process_block(
-                    &mut self.scratch_left,
-                    &mut self.scratch_right,
-                    chunk_frames,
-                );
-                self.master_reverb.process_block(
-                    &mut self.scratch_left,
-                    &mut self.scratch_right,
-                    chunk_frames,
-                );
-                // Master-bus inserts run after the built-in delay/reverb and
-                // before the master gain, so the click (mixed in below, delayed
+                // Master-bus inserts run before the master gain, so the click (mixed in below, delayed
                 // by the full output latency) is never colored by them.
                 // Master inserts get the same sidechain tap treatment as
                 // track inserts: their source track's pre-compensation tap is
@@ -3451,16 +3430,6 @@ impl AudioEngine {
                     if vol.is_finite() {
                         self.target_master_gain = vol.clamp(0.0, 1.5);
                     }
-                }
-                Command::SetMasterDelay(delay) => {
-                    self.master_delay.set_params(delay);
-                }
-                Command::SetMasterReverb(reverb) => {
-                    self.master_reverb.set_params(reverb);
-                }
-                Command::ResetMasterEffects => {
-                    self.master_delay.reset();
-                    self.master_reverb.reset();
                 }
                 Command::UpsertTrack {
                     track_id,
@@ -4222,7 +4191,7 @@ mod tests {
         assert!(hermite_at(&ramp, 4, 0.5).is_finite());
     }
     use assert_no_alloc::{AllocDisabler, assert_no_alloc, permit_alloc};
-    use daw_core::{MasterDelayParams, TempoMap, TempoPoint, TimeSignature, tick_to_sample};
+    use daw_core::{TempoMap, TempoPoint, TimeSignature, tick_to_sample};
 
     #[cfg(debug_assertions)]
     #[global_allocator]
@@ -4615,14 +4584,7 @@ mod tests {
                                 resonance: 0.3,
                             },
                         });
-                        let _ = channels
-                            .cmd_tx
-                            .push(Command::SetMasterDelay(MasterDelayParams {
-                                enabled: true,
-                                time_ms: 250.0,
-                                feedback: 0.3,
-                                mix: 0.2,
-                            }));
+                        let _ = channels.cmd_tx.push(Command::SetMasterVolume(0.9));
                     }
                     120 => {
                         let _ = channels.cmd_tx.push(Command::SetTrackMute {
@@ -5488,36 +5450,6 @@ mod tests {
         assert_eq!(snap.track_peaks[1].track_id, t2);
         assert!(snap.track_peaks[1].peak_left > 0.01);
         assert!(snap.track_peak(t2).0 > 0.01);
-    }
-
-    #[test]
-    fn master_reverb_command_extends_the_tail_after_notes_end() {
-        let tail_peak = |reverb_on: bool| {
-            let mut project = Project::demo_4bar();
-            let track = project.tracks[0].id;
-            project.tracks[0].clips.clear();
-            let clip = project.add_clip(track, "Hit", 0, 15_360).unwrap();
-            project.add_note(track, clip, 60, 120, 0, 120).unwrap();
-            let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
-            let _ = channels
-                .cmd_tx
-                .push(Command::SetMasterReverb(daw_core::MasterReverbParams {
-                    enabled: reverb_on,
-                    size: 0.9,
-                    ..Default::default()
-                }));
-            let _ = channels.cmd_tx.push(Command::SetPlaying(true));
-            let mut buf = vec![0.0_f32; 512 * 2];
-            // ~0.85 s: the 1/32 note and its 180 ms release are long over.
-            assert_no_alloc(|| {
-                for _ in 0..80 {
-                    engine.render_interleaved_f32(&mut buf, 2);
-                }
-            });
-            buf.iter().fold(0.0_f32, |p, s| p.max(s.abs()))
-        };
-        assert!(tail_peak(false) < 1e-6);
-        assert!(tail_peak(true) > 1e-4);
     }
 
     #[test]
@@ -7729,8 +7661,6 @@ mod tests {
     #[test]
     fn stem_tap_of_the_only_track_matches_the_master_mix() {
         let mut project = Project::demo_4bar();
-        project.master_delay.enabled = false;
-        project.master_reverb.enabled = false;
         project.master_volume = 1.0;
         project.tracks[0].pan_automation.enabled = true;
         project.tracks[0].pan_automation.insert_point(0, -0.6);
