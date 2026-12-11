@@ -62,6 +62,62 @@ fn sync_journal_file(file: &std::fs::File, path: &Path, shared: &Shared) -> std:
     Ok(())
 }
 
+/// Per-part frame cap before the writer rolls to a new WAV part
+/// (500M stereo float frames ≈ 4.0 GB, safely under the RIFF limit).
+pub(crate) const JOURNAL_PART_MAX_FRAMES: u64 = 500_000_000;
+
+/// `first` for part 1, `<stem>.part<N>.wav` afterwards.
+pub(crate) fn journal_part_path(first: &Path, index: usize) -> PathBuf {
+    if index <= 1 {
+        return first.to_path_buf();
+    }
+    let stem = first
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("take");
+    match first.parent() {
+        Some(dir) => dir.join(format!("{stem}.part{index}.wav")),
+        None => PathBuf::from(format!("{stem}.part{index}.wav")),
+    }
+}
+
+/// All parts of a journal starting at `first`, in order (discovered by
+/// scanning for `<stem>.part<N>.wav` siblings).
+pub(crate) fn journal_parts_for(first: &Path) -> Vec<PathBuf> {
+    let mut parts = vec![first.to_path_buf()];
+    let stem = first
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or_default()
+        .to_owned();
+    if let Some(dir) = first.parent()
+        && let Ok(entries) = std::fs::read_dir(dir)
+    {
+        let mut numbered: Vec<(usize, PathBuf)> = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let Some(rest) = name
+                .strip_prefix(&stem)
+                .and_then(|rest| rest.strip_prefix(".part"))
+            else {
+                continue;
+            };
+            let Some((num, _)) = rest.split_once(".wav") else {
+                continue;
+            };
+            if let Ok(index) = num.parse::<usize>() {
+                numbered.push((index, path));
+            }
+        }
+        numbered.sort_by_key(|(index, _)| *index);
+        parts.extend(numbered.into_iter().map(|(_, path)| path));
+    }
+    parts
+}
+
 /// State shared between a journal and its writer thread.
 #[derive(Default)]
 struct Shared {
@@ -75,6 +131,8 @@ struct Shared {
     durable: AtomicU64,
     /// 0 (open), `CLOSE_KEEP` or `CLOSE_DELETE`.
     close: std::sync::atomic::AtomicU8,
+    /// Journal WAV parts in order (part 1 first), as rolled by the writer.
+    parts: std::sync::Mutex<Vec<PathBuf>>,
 }
 
 /// The on-disk WAV left by [`TakeJournal::finish_keep`]. `error` is set when
@@ -82,6 +140,11 @@ struct Shared {
 /// holds whatever was made durable and is still the caller's to keep.
 pub(crate) struct FinishedJournal {
     pub(crate) path: PathBuf,
+    /// Every part of the journal in order (`path` is part 1).
+    pub(crate) parts: Vec<PathBuf>,
+    /// Interleaved samples covered by a successful file sync.
+    #[allow(dead_code)] // consumed by streamed playback (later phase)
+    pub(crate) durable_samples: u64,
     /// Every captured sample is covered by a flushed header and file sync.
     pub(crate) complete: bool,
     pub(crate) error: Option<String>,
@@ -113,6 +176,9 @@ pub(crate) struct RecordingManifest {
     pub take_offsets: Vec<f64>,
     /// Project file the take was recorded into, when it has one.
     pub project_path: Option<PathBuf>,
+    /// Journal parts the published file came from, in order.
+    #[serde(default)]
+    pub parts: Vec<PathBuf>,
 }
 
 /// `<journal>.manifest.json` next to the journal it belongs to.
@@ -165,6 +231,11 @@ pub(crate) struct TakeJournal {
     captured: usize,
     /// The writer thread is gone (I/O failure or panic): stop sending.
     dead: bool,
+    /// Test-shim state for the whole-take `sync` API (see its docs).
+    #[cfg(test)]
+    test_pending: Vec<f32>,
+    #[cfg(test)]
+    test_cursor: usize,
 }
 
 struct JournalLease {
@@ -256,6 +327,7 @@ impl TakeJournal {
             .write(true)
             .create_new(true)
             .open(&path)?;
+        let roll_spec = spec;
         let created = file.try_clone().and_then(|output| {
             let mut wav = hound::WavWriter::new(std::io::BufWriter::new(output), spec)
                 .map_err(std::io::Error::other)?;
@@ -272,6 +344,11 @@ impl TakeJournal {
         let (tx, rx) = mpsc::sync_channel::<Message>(QUEUE_DEPTH);
         let (err_tx, err_rx) = mpsc::channel::<String>();
         let shared = std::sync::Arc::new(Shared::default());
+        shared
+            .parts
+            .lock()
+            .expect("journal parts lock")
+            .push(path.clone());
         let writer_shared = std::sync::Arc::clone(&shared);
         let writer_path = path.clone();
         let writer_lease = Arc::clone(&lease);
@@ -280,6 +357,11 @@ impl TakeJournal {
             .spawn(move || {
                 let _lease = writer_lease;
                 let shared = writer_shared;
+                let mut file = file;
+                let initial_path = writer_path.clone();
+                let mut writer_path = writer_path;
+                let mut part_index = 1_usize;
+                let mut part_samples = 0_u64;
                 let mut wav = Some(wav);
                 let mut next_sync = Instant::now() + SYNC_INTERVAL;
                 // Ends when the owner drops the sender (close) after every
@@ -324,6 +406,7 @@ impl TakeJournal {
                             written += 1;
                         }
                         shared.written.fetch_add(written, Ordering::Release);
+                        part_samples += written;
                         if failure.is_none() {
                             // Patch the header on every append: it bounds
                             // crash loss to the append in flight.
@@ -346,6 +429,53 @@ impl TakeJournal {
                             // keep what was written; surface it.
                             let _ = err_tx.send(format!("recording journal stopped: {message}"));
                             wav = None;
+                        }
+                    }
+                    // Roll to a new part before this one approaches the
+                    // RIFF size limit; the take continues seamlessly.
+                    if wav.is_some() && part_samples / 2 >= JOURNAL_PART_MAX_FRAMES {
+                        if let Err(err) = sync_journal_file(&file, &writer_path, &shared) {
+                            let _ = err_tx.send(format!("recording journal sync failed: {err}"));
+                            wav = None;
+                        } else if let Some(finished) = wav.take() {
+                            if let Err(err) = finished.finalize() {
+                                let _ = err_tx
+                                    .send(format!("recording journal finalize failed: {err}"));
+                            }
+                            part_index += 1;
+                            let next_path = journal_part_path(&initial_path, part_index);
+                            let opened = std::fs::OpenOptions::new()
+                                .write(true)
+                                .create_new(true)
+                                .open(&next_path)
+                                .and_then(|new_file| {
+                                    let sync_file = new_file.try_clone()?;
+                                    let mut new_wav = hound::WavWriter::new(
+                                        std::io::BufWriter::new(new_file),
+                                        roll_spec,
+                                    )
+                                    .map_err(std::io::Error::other)?;
+                                    new_wav.flush().map_err(std::io::Error::other)?;
+                                    Ok((new_wav, sync_file))
+                                });
+                            match opened {
+                                Ok((new_wav, new_file)) => {
+                                    wav = Some(new_wav);
+                                    file = new_file;
+                                    part_samples = 0;
+                                    shared
+                                        .parts
+                                        .lock()
+                                        .expect("journal parts lock")
+                                        .push(next_path.clone());
+                                    writer_path = next_path;
+                                }
+                                Err(err) => {
+                                    let _ =
+                                        err_tx.send(format!("recording journal stopped: {err}"));
+                                    wav = None;
+                                }
+                            }
                         }
                     }
                     shared.in_flight.fetch_sub(1, Ordering::AcqRel);
@@ -373,6 +503,14 @@ impl TakeJournal {
                 // A panic-unwinding owner leaves `CLOSE_KEEP`: keep
                 // the file (and its unlocked sidecar) for recovery.
                 if shared.close.load(Ordering::Acquire) == CLOSE_DELETE {
+                    let parts = shared
+                        .parts
+                        .lock()
+                        .map(|parts| parts.clone())
+                        .unwrap_or_default();
+                    for part in parts {
+                        let _ = std::fs::remove_file(part);
+                    }
                     let _ = std::fs::remove_file(&writer_path);
                 }
             })?;
@@ -386,46 +524,71 @@ impl TakeJournal {
             sent: 0,
             captured: 0,
             dead: false,
+            #[cfg(test)]
+            test_pending: Vec::new(),
+            #[cfg(test)]
+            test_cursor: 0,
         })
     }
 
-    /// Mirrors `samples[already sent..]` (the take only ever grows) in
-    /// [`CHUNK_SAMPLES`] pieces, while fewer than [`QUEUE_DEPTH`] are
-    /// waiting. Never blocks and never copies more than it can hand over:
-    /// under backpressure the unsent tail simply waits in the take. Returns
-    /// an error once if the writer thread has gone away, so the caller can
-    /// stop claiming the take is protected.
-    pub(crate) fn sync(&mut self, samples: &[f32]) -> Option<String> {
+    /// Hands the caller's not-yet-journaled tail (`pending`, drained in
+    /// place) to the writer in [`CHUNK_SAMPLES`] pieces, while fewer than
+    /// [`QUEUE_DEPTH`] are waiting. Never blocks and never copies more
+    /// than it can hand over: under backpressure the unsent tail stays in
+    /// `pending`. Returns an error once if the writer thread has gone
+    /// away, so the caller can stop claiming the take is protected.
+    pub(crate) fn append_pending(&mut self, pending: &mut Vec<f32>) -> Option<String> {
         use std::sync::atomic::Ordering;
-        self.captured = samples.len();
         if self.dead {
             return None;
         }
         let tx = self.tx.as_ref()?;
-        while self.sent < samples.len()
-            && self.shared.in_flight.load(Ordering::Acquire) < QUEUE_DEPTH
-        {
-            let end = (self.sent + CHUNK_SAMPLES).min(samples.len());
+        while !pending.is_empty() && self.shared.in_flight.load(Ordering::Acquire) < QUEUE_DEPTH {
+            let n = CHUNK_SAMPLES.min(pending.len());
+            let chunk: Vec<f32> = pending.drain(..n).collect();
             self.shared.in_flight.fetch_add(1, Ordering::AcqRel);
-            match tx.try_send(Message::Append(samples[self.sent..end].to_vec())) {
-                Ok(()) => self.sent = end,
-                Err(mpsc::TrySendError::Full(_)) => {
+            match tx.try_send(Message::Append(chunk)) {
+                Ok(()) => self.sent += n,
+                Err(mpsc::TrySendError::Full(Message::Append(chunk))) => {
                     self.shared.in_flight.fetch_sub(1, Ordering::AcqRel);
+                    pending.splice(0..0, chunk);
                     break;
                 }
-                Err(mpsc::TrySendError::Disconnected(_)) => {
+                Err(mpsc::TrySendError::Disconnected(Message::Append(chunk))) => {
                     self.shared.in_flight.fetch_sub(1, Ordering::AcqRel);
+                    pending.splice(0..0, chunk);
                     self.dead = true;
+                    self.captured = self.sent + pending.len();
                     return Some("recording journal stopped: the journal writer exited".to_owned());
                 }
             }
         }
+        self.captured = self.sent + pending.len();
         None
+    }
+
+    /// Test shim keeping the old whole-take `sync(&samples)` semantics:
+    /// feeds the not-yet-seen tail of `samples` through
+    /// [`Self::append_pending`], retaining any backpressured remainder.
+    #[cfg(test)]
+    pub(crate) fn sync(&mut self, samples: &[f32]) -> Option<String> {
+        let from = self.test_cursor.min(samples.len());
+        self.test_pending.extend_from_slice(&samples[from..]);
+        self.test_cursor = samples.len();
+        let mut pending = std::mem::take(&mut self.test_pending);
+        let result = self.append_pending(&mut pending);
+        self.test_pending = pending;
+        result
     }
 
     /// Interleaved samples the queue has accepted so far.
     #[cfg(test)]
     pub(crate) fn sent(&self) -> usize {
+        self.sent
+    }
+
+    /// Interleaved samples the queue has accepted so far.
+    pub(crate) fn accepted_samples(&self) -> usize {
         self.sent
     }
 
@@ -463,8 +626,11 @@ impl TakeJournal {
     /// gone) the path is still returned with the error: the file may hold a
     /// partial take and must not be deleted by the caller.
     #[cfg(test)]
-    pub(crate) fn finish_keep(self, samples: &[f32]) -> FinishedJournal {
-        self.finish_keep_inner(samples, None)
+    pub(crate) fn finish_keep(mut self, samples: &[f32]) -> FinishedJournal {
+        let from = self.test_cursor.min(samples.len());
+        let mut pending = std::mem::take(&mut self.test_pending);
+        pending.extend_from_slice(&samples[from..]);
+        self.finish_keep_inner(&mut pending, None)
     }
 
     /// Like [`Self::finish_keep`], but gives up after `timeout`: the
@@ -473,13 +639,29 @@ impl TakeJournal {
     /// reported incomplete with an explanatory error, and the caller
     /// keeps its in-memory samples / parks the take. A stalled storage
     /// device therefore cannot wedge finalization forever.
-    pub(crate) fn finish_keep_timeout(self, samples: &[f32], timeout: Duration) -> FinishedJournal {
-        self.finish_keep_inner(samples, Some(Instant::now() + timeout))
+    pub(crate) fn finish_keep_timeout(
+        self,
+        pending: &mut Vec<f32>,
+        timeout: Duration,
+    ) -> FinishedJournal {
+        self.finish_keep_inner(pending, Some(Instant::now() + timeout))
     }
 
-    fn finish_keep_inner(mut self, samples: &[f32], deadline: Option<Instant>) -> FinishedJournal {
+    fn parts_snapshot(&self) -> Vec<PathBuf> {
+        self.shared
+            .parts
+            .lock()
+            .map(|parts| parts.clone())
+            .unwrap_or_default()
+    }
+
+    fn finish_keep_inner(
+        mut self,
+        pending: &mut Vec<f32>,
+        deadline: Option<Instant>,
+    ) -> FinishedJournal {
         use std::sync::atomic::Ordering;
-        self.captured = self.captured.max(samples.len());
+        self.captured = self.captured.max(self.sent + pending.len());
         let mut error = self.err_rx.try_recv().ok();
         if self.dead {
             error.get_or_insert_with(|| {
@@ -487,7 +669,7 @@ impl TakeJournal {
             });
         }
         let mut timed_out = false;
-        while self.sent < samples.len() && !self.dead {
+        while !pending.is_empty() && !self.dead {
             let Some(tx) = self.tx.as_ref() else {
                 break;
             };
@@ -495,7 +677,7 @@ impl TakeJournal {
                 && self.shared.in_flight.load(Ordering::Acquire) >= QUEUE_DEPTH
             {
                 // Queue full and a deadline applies: poll instead of the
-                // (unstable) send_timeout, mirroring `sync`'s backpressure.
+                // (unstable) send_timeout, mirroring `append_pending`.
                 if Instant::now() >= deadline {
                     timed_out = true;
                     break;
@@ -503,14 +685,16 @@ impl TakeJournal {
                 std::thread::sleep(Duration::from_millis(1));
                 continue;
             }
-            let end = (self.sent + CHUNK_SAMPLES).min(samples.len());
+            let n = CHUNK_SAMPLES.min(pending.len());
+            let chunk: Vec<f32> = pending.drain(..n).collect();
             self.shared.in_flight.fetch_add(1, Ordering::AcqRel);
-            match tx.try_send(Message::Append(samples[self.sent..end].to_vec())) {
-                Ok(()) => self.sent = end,
-                Err(mpsc::TrySendError::Full(_)) => {
+            match tx.try_send(Message::Append(chunk)) {
+                Ok(()) => self.sent += n,
+                Err(mpsc::TrySendError::Full(Message::Append(chunk))) => {
                     self.shared.in_flight.fetch_sub(1, Ordering::AcqRel);
                     match deadline {
                         Some(deadline) => {
+                            pending.splice(0..0, chunk);
                             if Instant::now() >= deadline {
                                 timed_out = true;
                                 break;
@@ -518,12 +702,11 @@ impl TakeJournal {
                             std::thread::sleep(Duration::from_millis(1));
                         }
                         None => {
-                            // Unbounded finish: block on the queue like
-                            // the original `send` did.
-                            match tx.send(Message::Append(samples[self.sent..end].to_vec())) {
+                            // Unbounded finish: block on the queue.
+                            match tx.send(Message::Append(chunk)) {
                                 Ok(()) => {
                                     self.shared.in_flight.fetch_add(1, Ordering::AcqRel);
-                                    self.sent = end;
+                                    self.sent += n;
                                 }
                                 Err(_) => {
                                     self.dead = true;
@@ -537,8 +720,9 @@ impl TakeJournal {
                         }
                     }
                 }
-                Err(mpsc::TrySendError::Disconnected(_)) => {
+                Err(mpsc::TrySendError::Disconnected(Message::Append(chunk))) => {
                     self.shared.in_flight.fetch_sub(1, Ordering::AcqRel);
+                    pending.splice(0..0, chunk);
                     self.dead = true;
                     error.get_or_insert_with(|| {
                         "recording journal stopped: the journal writer exited".to_owned()
@@ -559,6 +743,8 @@ impl TakeJournal {
             drop(self.writer.take());
             return FinishedJournal {
                 path: self.path.clone(),
+                parts: self.parts_snapshot(),
+                durable_samples: self.shared.durable.load(Ordering::Acquire),
                 complete: false,
                 error,
                 _lease: self.lease.take(),
@@ -583,6 +769,8 @@ impl TakeJournal {
                 drop(writer);
                 return FinishedJournal {
                     path: self.path.clone(),
+                    parts: self.parts_snapshot(),
+                    durable_samples: self.shared.durable.load(Ordering::Acquire),
                     complete: false,
                     error,
                     _lease: self.lease.take(),
@@ -602,6 +790,8 @@ impl TakeJournal {
             && error.is_none();
         FinishedJournal {
             path: self.path.clone(),
+            parts: self.parts_snapshot(),
+            durable_samples: self.shared.durable.load(Ordering::Acquire),
             complete,
             error,
             _lease: self.lease.take(),
@@ -616,6 +806,8 @@ impl TakeJournal {
         self.writer.take();
         FinishedJournal {
             path: self.path.clone(),
+            parts: self.parts_snapshot(),
+            durable_samples: self.shared.durable.load(Ordering::Acquire),
             complete: false,
             error: self.err_rx.try_recv().ok(),
             _lease: self.lease.take(),
@@ -624,8 +816,9 @@ impl TakeJournal {
 
     /// Finishes the journal, keeping the file (tests and recovery checks).
     #[cfg(test)]
-    fn close_keep(self) -> PathBuf {
-        self.finish_keep(&[]).path
+    fn close_keep(mut self) -> PathBuf {
+        let mut pending = std::mem::take(&mut self.test_pending);
+        self.finish_keep_inner(&mut pending, None).path
     }
 }
 
@@ -904,7 +1097,8 @@ mod tests {
             .map(|i| i as f32)
             .collect();
         assert!(journal.sync(&take).is_none());
-        let finished = journal.finish_keep_timeout(&take, Duration::from_millis(50));
+        let mut pending = std::mem::take(&mut journal.test_pending);
+        let finished = journal.finish_keep_timeout(&mut pending, Duration::from_millis(50));
         assert!(!finished.complete);
         assert!(
             finished
@@ -1042,6 +1236,7 @@ mod tests {
             loop_span: Some((0, 3840)),
             take_offsets: vec![0.0],
             project_path: None,
+            parts: Vec::new(),
         };
         write_manifest(&journal_path, &manifest).unwrap();
 
@@ -1234,6 +1429,8 @@ mod tests {
             sent: 0,
             captured: 0,
             dead: false,
+            test_pending: Vec::new(),
+            test_cursor: 0,
         };
         (journal, rx)
     }
