@@ -279,15 +279,26 @@ impl TempoClipRender {
             ),
             StretchMode::Repitch => {
                 // The schedule plays renders at rate 1.0, so the transpose
-                // must be folded into the render target: repitching up by
-                // `pitch_factor` consumes the source that much faster,
-                // matching the direct-playback `playback_rate` semantics.
+                // must be folded into the render. For a plain single span
+                // the output shortens (pure varispeed). A warped or
+                // tempo-split render must keep every span's output length so
+                // its timeline position (and therefore every warp pin) stays
+                // exact; there the source consumed is scaled by the pitch
+                // factor instead.
                 let pitch_factor = 2.0_f64.powf(f64::from(self.pitch_semitones) / 12.0);
                 if !pitch_factor.is_finite() || pitch_factor <= 0.0 {
                     return Err(AudioEditError::InvalidPitch);
                 }
-                let adjusted = ((target as f64 / pitch_factor).round() as usize).max(1);
-                process_audio_window_repitch(&self.source, start, source, adjusted)
+                if self.spans.len() > 1 {
+                    let available = self.source.frame_count().saturating_sub(start).max(1);
+                    let scaled_source = ((source as f64 * pitch_factor).round() as usize)
+                        .max(1)
+                        .min(available);
+                    process_audio_window_repitch(&self.source, start, scaled_source, target)
+                } else {
+                    let adjusted = ((target as f64 / pitch_factor).round() as usize).max(1);
+                    process_audio_window_repitch(&self.source, start, source, adjusted)
+                }
             }
             StretchMode::Beats => process_audio_window_beats(
                 &self.source,
@@ -628,8 +639,12 @@ mod tests {
         assert_eq!(render.pitch_semitones, 12.0);
         assert_eq!(
             render.render().unwrap().left_slice().len(),
-            1_000,
-            "+12 st repitch renders at double speed (half the frames)"
+            2_000,
+            "warped repitch keeps the timeline length so pins stay aligned"
         );
+        // Span boundaries stay on their ticks: a warp render cannot shorten
+        // the timeline just because the pitch factor changes the sample rate.
+        let span_total: usize = render.spans.iter().map(|&(_, target)| target).sum();
+        assert_eq!(render.render().unwrap().left_slice().len(), span_total);
     }
 }

@@ -143,6 +143,7 @@ impl Project {
         // or cross-track references that mean nothing in this project.
         let mut track = template.track.clone();
         strip_for_template(&mut track);
+        let original_tracks = self.tracks.clone();
         let mut candidate = self.clone();
         track.id = candidate.allocate_id();
         let id = track.id;
@@ -155,8 +156,20 @@ impl Project {
         // Sanitization stops transport for a freshly loaded file; inserting
         // a template into a playing project must not stop playback.
         candidate.transport.playing = was_playing;
+        // Sanitizing a whole project would deep-clone every track. Untouched
+        // tracks still equal their original value, so put the shared Arc
+        // back: undo snapshots and the caller's project keep sharing them.
+        for original in &original_tracks {
+            if let Some(pos) = candidate.tracks.iter().position(|t| t.id == original.id)
+                && *candidate.tracks[pos] == **original
+            {
+                candidate.tracks[pos] = original.clone();
+            }
+        }
+        // Only this edit's growth may fail: an already over-budget project
+        // (e.g. an over-budget recovery snapshot) must still accept a track.
         candidate
-            .validate_loop_budgets()
+            .edit_budget_error(self)
             .map_err(TrackTemplateError::Invalid)?;
         if candidate.track(id).is_none() {
             return Err(TrackTemplateError::Invalid(
@@ -288,6 +301,54 @@ mod tests {
         assert!(added.clips.is_empty());
         assert_eq!(added.output_bus, None);
         assert!(added.volume.is_finite());
+    }
+
+    #[test]
+    fn adding_a_template_keeps_untouched_tracks_shared() {
+        // Audit #29a: sanitizing the whole candidate deep-cloned every track,
+        // breaking undo-snapshot sharing for unrelated edits.
+        let (project, source, _) = project_with_rich_track();
+        let template = project.track_template(source).unwrap();
+        let mut target = Project::demo_4bar();
+        let before: Vec<crate::Shared<Track>> = target.tracks.clone();
+        target
+            .add_track_from_template(&template, Some(target.tracks[0].id))
+            .unwrap();
+        for original in &before {
+            let now = target
+                .tracks
+                .iter()
+                .find(|t| t.id == original.id)
+                .expect("original track survives");
+            assert!(
+                crate::Shared::ptr_eq(original, now),
+                "track {} was deep-cloned",
+                original.id
+            );
+        }
+    }
+
+    #[test]
+    fn template_insertion_into_an_over_budget_project_succeeds() {
+        // Audit #29a: the insertion checked the whole project budget instead
+        // of only the edit's growth, so an over-budget recovery project
+        // could never accept a template.
+        let (project, source, _) = project_with_rich_track();
+        let template = project.track_template(source).unwrap();
+        let mut target = Project::demo_4bar();
+        let track = target.tracks[0].id;
+        let extreme = target.add_clip(track, "Extreme", 0, u64::MAX).unwrap();
+        target.add_note(track, extreme, 60, 100, 0, 1).unwrap();
+        {
+            let clip = target.clip_mut(track, extreme).unwrap();
+            clip.looped = true;
+            clip.loop_length_ticks = Some(1);
+        }
+        assert!(target.validate_loop_budgets().is_err());
+        let id = target
+            .add_track_from_template(&template, Some(track))
+            .expect("template edits only grow from an already over-budget base");
+        assert!(target.track(id).is_some());
     }
 
     #[test]
