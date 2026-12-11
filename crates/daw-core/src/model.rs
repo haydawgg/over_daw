@@ -37,6 +37,11 @@ pub const MAX_COMPILED_NOTE_EVENTS: usize = 250_000;
 pub const MAX_COMPILED_CONTROL_EVENTS: usize = 250_000;
 /// Maximum scheduled audio-clip entries per project schedule.
 pub const MAX_SCHEDULED_AUDIO_CLIPS: usize = 65_536;
+
+/// Longest looped-clip length (ticks) for a given cycle at the iteration cap.
+fn loop_max_length(cycle: u64) -> u64 {
+    cycle.max(1).saturating_mul(MAX_LOOP_ITERATIONS_PER_CLIP)
+}
 /// Pseudo track id for the master bus plug-in rack (never a real track).
 pub const MASTER_BUS_ID: u64 = u64::MAX;
 
@@ -979,6 +984,11 @@ impl AudioClip {
         // is unchanged. (Callers that materialize a looped clip into an
         // unlooped slice clear `looped` first, so their duration still
         // scales to the sliced window.)
+        let length = if self.looped {
+            length.max(1).min(loop_max_length(self.loop_cycle_ticks()))
+        } else {
+            length.max(1)
+        };
         self.source_window_secs = if self.looped {
             self.source_window_secs
         } else if self.follow_tempo {
@@ -987,7 +997,7 @@ impl AudioClip {
         } else {
             None
         };
-        self.length_ticks = length.max(1);
+        self.length_ticks = length;
         self.clamp_fades();
     }
 
@@ -1030,7 +1040,10 @@ impl AudioClip {
             let scaled = (u128::from(old_length) * u128::from(new_cycle)
                 + u128::from(old_cycle) / 2)
                 / u128::from(old_cycle);
-            let new_length = u64::try_from(scaled).unwrap_or(u64::MAX).max(1);
+            let new_length = u64::try_from(scaled)
+                .unwrap_or(u64::MAX)
+                .max(1)
+                .min(loop_max_length(new_cycle));
             if !self.warp_markers.is_empty() {
                 let old_cycle128 = u128::from(old_cycle.max(1));
                 let new_cycle128 = u128::from(new_cycle);
@@ -3425,6 +3438,9 @@ impl Project {
 
     /// Publishes a complete project file, optionally requiring a new destination.
     pub fn save_to_file_with_overwrite(&self, path: &Path, overwrite: bool) -> std::io::Result<()> {
+        // Never write a project the loader would reject.
+        self.validate_loop_budgets()
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
         let json = self
             .to_json_pretty()
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
@@ -4548,9 +4564,15 @@ impl Project {
 
     /// Resizes a clip's length in ticks (clamped `>= 1`). Returns `true` if changed.
     pub fn resize_clip(&mut self, track_id: u64, clip_id: u64, length_ticks: u64) -> bool {
-        let clamped = length_ticks.max(1);
         let Some(clip) = self.clip_mut(track_id, clip_id) else {
             return false;
+        };
+        let clamped = if clip.looped {
+            length_ticks
+                .max(1)
+                .min(loop_max_length(clip.loop_cycle_ticks()))
+        } else {
+            length_ticks.max(1)
         };
         if clip.length_ticks == clamped {
             return false;
@@ -4644,9 +4666,15 @@ impl Project {
 
     /// Resizes an audio clip's timeline duration in ticks (clamped `>= 1`). Returns `true` if changed.
     pub fn resize_audio_clip(&mut self, track_id: u64, clip_id: u64, length_ticks: u64) -> bool {
-        let clamped = length_ticks.max(1);
         let Some(clip) = self.audio_clip_mut(track_id, clip_id) else {
             return false;
+        };
+        let clamped = if clip.looped {
+            length_ticks
+                .max(1)
+                .min(loop_max_length(clip.loop_cycle_ticks()))
+        } else {
+            length_ticks.max(1)
         };
         if clip.length_ticks == clamped {
             return false;
@@ -4681,6 +4709,12 @@ impl Project {
         if looped && clip.loop_length_ticks.is_none() {
             clip.loop_length_ticks = Some(clip.length_ticks.max(1));
         }
+        if looped {
+            let max_len = loop_max_length(clip.loop_cycle_ticks());
+            if clip.length_ticks > max_len {
+                clip.length_ticks = max_len;
+            }
+        }
         true
     }
 
@@ -4696,6 +4730,12 @@ impl Project {
         clip.looped = looped;
         if looped && clip.loop_length_ticks.is_none() {
             clip.loop_length_ticks = Some(clip.length_ticks.max(1));
+        }
+        if looped {
+            let max_len = loop_max_length(clip.loop_cycle_ticks());
+            if clip.length_ticks > max_len {
+                clip.set_length_ticks(max_len);
+            }
         }
         if looped && clip.source_window_secs.is_none() {
             // Canonical invariant: a looped clip's `duration_secs` is the
@@ -5214,7 +5254,10 @@ impl Project {
                 + u128::from(old_cycle) / 2)
                 / u128::from(old_cycle);
             clip.loop_length_ticks = Some(new_cycle);
-            clip.length_ticks = u64::try_from(scaled_len).unwrap_or(u64::MAX).max(1);
+            clip.length_ticks = u64::try_from(scaled_len)
+                .unwrap_or(u64::MAX)
+                .max(1)
+                .min(loop_max_length(new_cycle));
         }
         // Lengthen the clip to the next bar line when scaling pushed a note
         // past its end, so the scaled notes stay inside/playable. Looped
@@ -5224,7 +5267,10 @@ impl Project {
         {
             clip.length_ticks = if clip.looped {
                 let cycle = clip.loop_cycle_ticks();
-                max_end.div_ceil(cycle).saturating_mul(cycle)
+                max_end
+                    .div_ceil(cycle)
+                    .saturating_mul(cycle)
+                    .min(loop_max_length(cycle))
             } else {
                 max_end.div_ceil(bar_ticks) * bar_ticks
             };
@@ -9984,6 +10030,125 @@ mod tests {
                 .events
                 .iter()
                 .any(|event| event.track_id == track && event.pitch == 60)
+        );
+    }
+
+    #[test]
+    fn resizing_looped_clips_clamps_iterations_and_round_trips() {
+        // MIDI: cycle 3840, resize far past 4096 iterations.
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let clip = project.add_clip(track, "Loop", 0, 3_840).unwrap();
+        project.add_note(track, clip, 60, 100, 0, 480).unwrap();
+        assert!(project.set_clip_looped(track, clip, true));
+        assert!(project.resize_clip(track, clip, 3_840 * 5_000));
+        let clip_ref = project.clip(track, clip).unwrap();
+        assert_eq!(
+            clip_ref.length_ticks,
+            3_840 * MAX_LOOP_ITERATIONS_PER_CLIP,
+            "looped MIDI resize clamps to the iteration cap"
+        );
+        assert!(project.validate_loop_budgets().is_ok());
+        let json = project.to_json_pretty().unwrap();
+        assert!(
+            Project::from_json(&json).is_ok(),
+            "clamped project must round-trip"
+        );
+
+        // Audio: same through resize_audio_clip.
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let clip = project
+            .add_audio_clip(track, "Loop", "loop.wav", 0, 3_840)
+            .unwrap();
+        assert!(project.set_audio_clip_looped(track, clip, true));
+        assert!(project.resize_audio_clip(track, clip, 3_840 * 5_000));
+        let clip_ref = project.audio_clip(track, clip).unwrap();
+        assert_eq!(
+            clip_ref.length_ticks,
+            3_840 * MAX_LOOP_ITERATIONS_PER_CLIP,
+            "looped audio resize clamps to the iteration cap"
+        );
+        assert!(project.validate_loop_budgets().is_ok());
+        let json = project.to_json_pretty().unwrap();
+        assert!(
+            Project::from_json(&json).is_ok(),
+            "clamped audio project must round-trip"
+        );
+    }
+
+    #[test]
+    fn resizing_then_enabling_loop_clamps_and_round_trips() {
+        // MIDI: resize huge while unlooped, then enable over a small cycle.
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let clip = project.add_clip(track, "Big", 0, 960).unwrap();
+        project.add_note(track, clip, 60, 100, 0, 480).unwrap();
+        assert!(project.resize_clip(track, clip, 960 * 5_000));
+        assert_eq!(
+            project.clip(track, clip).unwrap().length_ticks,
+            960 * 5_000,
+            "unlooped resize is not iteration-capped"
+        );
+        project.clip_mut(track, clip).unwrap().loop_length_ticks = Some(960);
+        assert!(project.set_clip_looped(track, clip, true));
+        assert_eq!(
+            project.clip(track, clip).unwrap().length_ticks,
+            960 * MAX_LOOP_ITERATIONS_PER_CLIP,
+            "enabling loop clamps length to the iteration cap"
+        );
+        assert!(project.validate_loop_budgets().is_ok());
+        let json = project.to_json_pretty().unwrap();
+        assert!(Project::from_json(&json).is_ok());
+
+        // Audio: same through set_audio_clip_looped.
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let clip = project
+            .add_audio_clip(track, "Big", "big.wav", 0, 960)
+            .unwrap();
+        assert!(project.resize_audio_clip(track, clip, 960 * 5_000));
+        project
+            .audio_clip_mut(track, clip)
+            .unwrap()
+            .loop_length_ticks = Some(960);
+        assert!(project.set_audio_clip_looped(track, clip, true));
+        assert_eq!(
+            project.audio_clip(track, clip).unwrap().length_ticks,
+            960 * MAX_LOOP_ITERATIONS_PER_CLIP,
+            "enabling audio loop clamps length to the iteration cap"
+        );
+        assert!(project.validate_loop_budgets().is_ok());
+        let json = project.to_json_pretty().unwrap();
+        assert!(Project::from_json(&json).is_ok());
+    }
+
+    #[test]
+    fn save_path_rejects_project_the_loader_would_reject() {
+        // Bypass the mutators (direct fields, as a crafted/hand-edited file
+        // would arrive): the loader rejection stays, and the save path now
+        // refuses instead of silently writing an unloadable file.
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let extreme = project.add_clip(track, "Extreme", 0, u64::MAX).unwrap();
+        project.add_note(track, extreme, 60, 100, 0, 1).unwrap();
+        {
+            let clip = project.clip_mut(track, extreme).unwrap();
+            clip.looped = true;
+            clip.loop_length_ticks = Some(1);
+        }
+        assert!(project.validate_loop_budgets().is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("extreme.overdaw.json");
+        assert!(
+            project.save_to_file_with_overwrite(&path, true).is_err(),
+            "save path must refuse a project its loader rejects"
+        );
+        assert!(!path.exists(), "nothing written on validation failure");
+        let crafted = serde_json::to_string_pretty(&project).unwrap();
+        assert!(
+            Project::from_json(&crafted).is_err(),
+            "loader still rejects the crafted expansion"
         );
     }
 
