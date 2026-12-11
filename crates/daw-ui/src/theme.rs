@@ -907,7 +907,10 @@ pub fn card_with_margin<R>(
         .stroke(Stroke::NONE)
         .corner_radius(CornerRadius::same(radius::MD))
         .inner_margin(margin)
-        .show(ui, add)
+        // A Frame lays out with its parent's layout; cards are vertical
+        // stacks even inside a horizontal row (the Devices chain), or
+        // their contents squeeze into one overlapping line.
+        .show(ui, |ui| ui.vertical(add).inner)
 }
 
 /// Subtle vertical divider line inside horizontal toolbars and LCD clusters.
