@@ -123,6 +123,41 @@ pub fn unique_destination(dir: &Path, file_name: &str) -> PathBuf {
         .expect("an unused numbered name exists")
 }
 
+/// Moves `source` into `dir` under `file_name` (numbered on collision)
+/// without ever replacing an existing file, even against a concurrent
+/// writer: the new name is created with a hard link, which fails atomically
+/// with `AlreadyExists` when the name is taken (unlike `rename`, which
+/// silently replaces on POSIX). On filesystems without hard links it falls
+/// back to [`copy_file_unique`]. `source` is removed only after the
+/// destination is published and its directory synced. Returns the new path.
+pub fn move_file_unique(source: &Path, dir: &Path, file_name: &str) -> io::Result<PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    for _ in 0..64 {
+        let destination = unique_destination(dir, file_name);
+        match std::fs::hard_link(source, &destination) {
+            Ok(()) => {
+                sync_parent_dir(&destination);
+                std::fs::remove_file(source)?;
+                sync_parent_dir(source);
+                return Ok(destination);
+            }
+            // Someone took the name between the check and the link.
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Err(err),
+            Err(_) => {
+                let destination = copy_file_unique(source, dir, file_name)?;
+                std::fs::remove_file(source)?;
+                sync_parent_dir(source);
+                return Ok(destination);
+            }
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!("no free file name for {file_name} in {}", dir.display()),
+    ))
+}
+
 /// Copies `source` into `dir` under `file_name` (numbered on collision),
 /// staged and synced beside the destination and published without ever
 /// replacing an existing file. Returns the published path. A failure
@@ -243,6 +278,44 @@ mod tests {
             "not-yet-existing destination is not the same file"
         );
         assert!(paths_refer_to_same_file(&existing, &existing).unwrap());
+    }
+
+    #[test]
+    fn move_file_unique_never_overwrites_and_removes_the_source_last() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("out");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Take.wav"), b"earlier").unwrap();
+        let source = temp.path().join("Take.wav");
+        std::fs::write(&source, b"new").unwrap();
+        let moved = move_file_unique(&source, &dir, "Take.wav").unwrap();
+        assert_eq!(moved, dir.join("Take (2).wav"));
+        assert_eq!(std::fs::read(&moved).unwrap(), b"new");
+        assert_eq!(std::fs::read(dir.join("Take.wav")).unwrap(), b"earlier");
+        assert!(!source.exists());
+        // A vanished source is an error, never an empty publication.
+        assert!(move_file_unique(&source, &dir, "Take.wav").is_err());
+        // Many movers racing for one name: every file lands, none lost.
+        let sources: Vec<PathBuf> = (0..16)
+            .map(|i| {
+                let path = temp.path().join(format!("src{i}.wav"));
+                std::fs::write(&path, format!("{i}")).unwrap();
+                path
+            })
+            .collect();
+        let handles: Vec<_> = sources
+            .into_iter()
+            .map(|src| {
+                let dir = dir.clone();
+                std::thread::spawn(move || move_file_unique(&src, &dir, "Race.wav").unwrap())
+            })
+            .collect();
+        let mut contents: Vec<String> = handles
+            .into_iter()
+            .map(|h| std::fs::read_to_string(h.join().unwrap()).unwrap())
+            .collect();
+        contents.sort_by_key(|c| c.parse::<u32>().unwrap());
+        assert_eq!(contents, (0..16).map(|i| i.to_string()).collect::<Vec<_>>());
     }
 
     #[test]

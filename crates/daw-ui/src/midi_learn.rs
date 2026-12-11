@@ -618,6 +618,44 @@ impl DawApp {
                 if stepped {
                     param_value = param_value.round();
                 }
+                let kind = crate::auto_write::AutoLaneKind::Param {
+                    slot: *slot,
+                    param_id: *param_id,
+                    min,
+                    max,
+                    stepped,
+                    name,
+                };
+                // First CC of a hardware Touch gesture: remember where the
+                // parameter sat *before* this message moves it, so release
+                // returns there instead of holding the last value (Latch).
+                // Read once per gesture only (`list_params` crosses into the
+                // plug-in), never on later CCs of the same session.
+                let starting = self.timeline.auto_write_mode
+                    == crate::timeline::AutoWriteMode::Touch
+                    && self.project.transport.playing
+                    && !self.auto_session.as_ref().is_some_and(|session| {
+                        session.track_id == *track_id && session.kind == kind
+                    });
+                if starting {
+                    let current = self
+                        .clap
+                        .mounted
+                        .get(&(*track_id, role))
+                        .and_then(|rec| self.clap.instances.get_mut(&rec.instance_id))
+                        .and_then(|loaded| {
+                            loaded.list_params().into_iter().find(|p| p.id == *param_id)
+                        })
+                        .map(|p| p.value);
+                    if let Some(current) = current {
+                        let norm = if max > min {
+                            ((current - min) / (max - min)).clamp(0.0, 1.0) as f32
+                        } else {
+                            0.0
+                        };
+                        self.pending_auto_origin = Some((*track_id, kind.clone(), norm));
+                    }
+                }
                 if let Some(channels) = &mut self.channels {
                     channels.clap_cmd_tx.send(ClapTrackCommand::SetParam {
                         track_id: *track_id,
@@ -626,19 +664,7 @@ impl DawApp {
                         value: param_value,
                     });
                 }
-                self.note_auto_write(
-                    *track_id,
-                    crate::auto_write::AutoLaneKind::Param {
-                        slot: *slot,
-                        param_id: *param_id,
-                        min,
-                        max,
-                        stepped,
-                        name,
-                    },
-                    value,
-                    ui_time,
-                );
+                self.note_auto_write(*track_id, kind, value, ui_time);
                 true
             }
         }
@@ -707,5 +733,147 @@ mod tests {
             (undone.track(track).unwrap().volume - original).abs() < 1e-4,
             "undo returns to the pre-sweep volume"
         );
+    }
+
+    /// Mounts the built-in EQ as insert 1 of `track` (UI-side instance only,
+    /// as the device chain would) and maps CC 20 to its parameter `param_id`.
+    fn app_with_learned_eq_param(param_id: u32) -> (DawApp, u64, f64) {
+        use daw_engine::clap_host::{ClapPluginRole, LoadedClapPlugin};
+        let mut app = DawApp::new();
+        let track = app.project.tracks[0].id;
+        let cfg = daw_core::ClapPluginConfig {
+            bundle_path: daw_engine::clap_host::BUILTIN_BUNDLE_PATH.to_owned(),
+            plugin_id: "org.overdaw.eq".to_owned(),
+            plugin_name: "OverDAW EQ".to_owned(),
+            ..Default::default()
+        };
+        app.project.track_mut(track).unwrap().clap_effects = vec![cfg.clone()];
+        app.project.normalize_plugin_refs();
+        let (mut loaded, node) = LoadedClapPlugin::load_from_path(
+            std::path::Path::new(daw_engine::clap_host::BUILTIN_BUNDLE_PATH),
+            "org.overdaw.eq",
+            "OverDAW EQ",
+            ClapPluginRole::Effect(0),
+            48_000,
+            256,
+            None,
+        )
+        .unwrap();
+        loaded.deactivate_node(node);
+        let info = loaded
+            .list_params()
+            .into_iter()
+            .find(|p| p.id == param_id)
+            .unwrap();
+        let origin = (info.value - info.min_value) / (info.max_value - info.min_value);
+        let instance_id = loaded.instance_id();
+        app.clap.instances.insert(instance_id, loaded);
+        app.clap.mounted.insert(
+            (track, ClapPluginRole::Effect(0)),
+            crate::MountedClapRecord {
+                instance_id,
+                config: cfg,
+                initial_state: None,
+            },
+        );
+        app.project.midi_mappings.push(MidiMapping {
+            source: daw_core::MidiControlSource {
+                channel: 0,
+                kind: daw_core::MidiLearnSourceKind::Cc(20),
+            },
+            target: MidiLearnTarget::ClapParam {
+                track_id: track,
+                slot: 1,
+                param_id,
+                plugin_uid: 0,
+            },
+            min: 0.0,
+            max: 1.0,
+            invert: false,
+        });
+        app.project.normalize_plugin_refs();
+        app.timeline.auto_write_mode = crate::timeline::AutoWriteMode::Touch;
+        app.project.transport.playing = true;
+        (app, track, origin)
+    }
+
+    fn cc(app: &mut DawApp, value: u8, tick: u64, time: f64) {
+        app.transport.playhead_tick = tick;
+        app.apply_midi_mappings(
+            &TaggedMidiEvent {
+                port_index: 0,
+                channel: 0,
+                event: daw_core::LiveMidiEvent::ControlChange { cc: 20, value },
+            },
+            time,
+        );
+        // The frame's auto-write heartbeat (mouse up; controller decides).
+        let held = app.auto_write_control_held(false);
+        app.poll_auto_write(time, held);
+    }
+
+    #[test]
+    fn controller_touch_returns_to_the_static_value_when_the_sweep_ends() {
+        let param_id = 1; // first band's gain-type parameter on the EQ
+        let (mut app, track, origin) = app_with_learned_eq_param(param_id);
+        for (step, value) in [10_u8, 60, 120, 127].into_iter().enumerate() {
+            cc(
+                &mut app,
+                value,
+                960 + step as u64 * 240,
+                0.1 + step as f64 * 0.05,
+            );
+            assert!(
+                app.auto_session.is_some(),
+                "one session for the whole sweep"
+            );
+        }
+        // Controller idle past the gesture window: Touch releases.
+        app.poll_midi_learn_gesture(1.0);
+        let held = app.auto_write_control_held(false);
+        app.poll_auto_write(1.0, held);
+        assert!(app.auto_session.is_none());
+        let lane = &app.project.track(track).unwrap().param_automation[0].lane;
+        let before = daw_core::automation_value(&lane.points, 0).unwrap();
+        let during = daw_core::automation_value(&lane.points, 960 + 3 * 240).unwrap();
+        let after = daw_core::automation_value(&lane.points, 20_000).unwrap();
+        assert!(
+            (f64::from(before) - origin).abs() < 1e-3,
+            "{before} vs {origin}"
+        );
+        assert!((during - 1.0).abs() < 1e-3);
+        assert!(
+            (f64::from(after) - origin).abs() < 1e-3,
+            "returns to the pre-sweep value, not Latch: {after}"
+        );
+    }
+
+    #[test]
+    fn controller_touch_over_an_existing_lane_returns_to_the_lane() {
+        let param_id = 1;
+        let (mut app, track, _) = app_with_learned_eq_param(param_id);
+        // An existing lane holding 0.25 everywhere.
+        cc(&mut app, 32, 0, 0.0);
+        app.poll_midi_learn_gesture(1.0);
+        app.poll_auto_write(1.0, false);
+        let steps = app.history.undo_len();
+        {
+            let lane = &mut app.project.track_mut(track).unwrap().param_automation[0].lane;
+            lane.points.clear();
+            lane.insert_point(0, 0.25);
+        }
+        for (step, value) in [100_u8, 127].into_iter().enumerate() {
+            cc(
+                &mut app,
+                value,
+                4_000 + step as u64 * 240,
+                2.0 + step as f64 * 0.05,
+            );
+        }
+        app.poll_midi_learn_gesture(3.0);
+        app.poll_auto_write(3.0, app.auto_write_control_held(false));
+        let lane = &app.project.track(track).unwrap().param_automation[0].lane;
+        assert_eq!(daw_core::automation_value(&lane.points, 30_000), Some(0.25));
+        assert!(app.history.undo_len() > steps);
     }
 }

@@ -9,6 +9,10 @@ publish = false
 [lib]
 crate-type = ["cdylib"]
 
+[features]
+# Build a bundle containing crash / hang / slow isolation test plug-ins.
+test-plugins = ["daw-plugins/test-plugins"]
+
 [dependencies]
 daw-plugins.workspace = true
 clack-plugin.workspace = true

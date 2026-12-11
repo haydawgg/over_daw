@@ -3,6 +3,19 @@
 Status: proposed (2026-12-10). Each part ships on its own; 7.1 has the most
 user impact (a crash mid-take currently loses the whole take).
 
+**Update 2026-12-11 (pass 3):** a finished take's journal is now adopted
+into project media by moving the WAV instead of re-encoding it
+(`TakeJournal::finish_keep` flushes the unsent tail, finalizes the header,
+releases the liveness lock and returns the path; `commit_audio_take` moves
+it with `file_io::move_file_unique`). Takes that fail to land are parked as
+that file — `UnsavedTake` holds a path, not `Vec<f32>` — and Retry reads the
+file back and applies the record offset. The take buffer still exists in
+RAM while recording, and playback still decodes whole clips, so step 2 is
+only half done: next is asynchronous finalization, then streaming playback
+(see `REMEDIATION-2026-12-11-pass3.md`).
+
+**Update 2026-12-11 (pass 2):** the journal queue is byte-bounded (32 Ki-sample chunks × 32 in flight ≤ 4 MiB per take), copies only what it can queue, tracks written vs. header-durable samples, and its `Drop` never blocks (the writer finalizes/deletes and releases the lock itself). The take buffer itself is still in RAM; see `REMEDIATION-2026-12-11-pass2.md` C2 for the remaining order of work.
+
 **Update 2026-12-11:** 7.1 step 1 (the take journal) is hardened: header
 patched on every append, OS-lock liveness (lock taken before the file
 exists), header repair by RIFF chunk walk that trims torn frames and never

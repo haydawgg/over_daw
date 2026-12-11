@@ -53,6 +53,18 @@ impl CompensationDelay {
         Self::new(0)
     }
 
+    /// Offline engines only (allocates): grows the line in place so a
+    /// delay of `frames` fits, up to `max_frames`. Live engines must use
+    /// [`Self::growth_request`] / [`Self::install_buffer`] instead.
+    pub(crate) fn grow_inline(&mut self, frames: usize, max_frames: usize) {
+        let want = frames.min(max_frames);
+        if want <= self.buffer.len() {
+            return;
+        }
+        let mut bigger = vec![[0.0_f32; 2]; want.next_power_of_two().min(max_frames).max(want)];
+        self.install_buffer(&mut bigger);
+    }
+
     /// Capacity (frames) to allocate for this line, if it needs more than it
     /// has and that size was not already requested. Marks it requested.
     pub(crate) fn growth_request(&mut self, max_frames: usize) -> Option<usize> {

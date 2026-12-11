@@ -781,6 +781,12 @@ pub struct SharedTelemetry {
     /// retry instead of pairing one track's id with another's history.
     analyzer_switch_seq: AtomicU32,
     analyzer_samples: [AtomicU32; ANALYZER_SAMPLES],
+    /// Per mixer slot: `(track id, bitmask of plug-ins whose
+    /// start_processing failed)`, bit 0 = instrument, bit n = insert n-1.
+    /// Republished every block; read by the device chain.
+    plugin_failures: [(AtomicU64, AtomicU32); MAX_TRACKS],
+    /// Master-rack inserts whose start_processing failed (bit n = insert n).
+    master_plugin_failures: AtomicU32,
 }
 
 impl Default for SharedTelemetry {
@@ -828,6 +834,8 @@ impl SharedTelemetry {
             analyzer_claimed: AtomicU64::new(0),
             analyzer_start: AtomicU64::new(0),
             analyzer_switch_seq: AtomicU32::new(0),
+            plugin_failures: std::array::from_fn(|_| (AtomicU64::new(0), AtomicU32::new(0))),
+            master_plugin_failures: AtomicU32::new(0),
             analyzer_samples: std::array::from_fn(|_| AtomicU32::new(0)),
         }
     }
@@ -1029,6 +1037,38 @@ impl SharedTelemetry {
     /// track, a track switch raced the read, or the writer overwrote part
     /// of the copied window while it was being read (a consistent window
     /// is simply read again on the next UI frame).
+    /// Publishes which plug-ins failed to start on mixer slot `slot`
+    /// (audio thread; lock-free). `track_id` 0 clears the slot.
+    pub fn publish_plugin_failures(&self, slot: usize, track_id: u64, mask: u32) {
+        if let Some((id, bits)) = self.plugin_failures.get(slot) {
+            id.store(track_id, Ordering::Relaxed);
+            bits.store(mask, Ordering::Relaxed);
+        }
+    }
+
+    /// Publishes the master rack's failed-start mask (audio thread).
+    pub fn publish_master_plugin_failures(&self, mask: u32) {
+        self.master_plugin_failures.store(mask, Ordering::Relaxed);
+    }
+
+    /// Whether plug-in `role_bit` (0 = instrument, n = insert n-1) on
+    /// `track_id` (or [`crate::MASTER_BUS_ID`], where bit n = insert n)
+    /// refused to start processing and is passing audio through.
+    #[must_use]
+    pub fn plugin_failed(&self, track_id: u64, role_bit: u32) -> bool {
+        if role_bit >= 32 {
+            return false;
+        }
+        if track_id == crate::MASTER_BUS_ID {
+            return self.master_plugin_failures.load(Ordering::Relaxed) & (1 << role_bit) != 0;
+        }
+        self.plugin_failures.iter().any(|(id, bits)| {
+            track_id != 0
+                && id.load(Ordering::Relaxed) == track_id
+                && bits.load(Ordering::Relaxed) & (1 << role_bit) != 0
+        })
+    }
+
     pub fn read_analyzer(&self, out: &mut [f32]) -> Option<(u64, u64)> {
         let len = out.len().min(ANALYZER_SAMPLES) as u64;
         let seq = self.analyzer_switch_seq.load(Ordering::Acquire);
@@ -1527,5 +1567,24 @@ mod size_tests {
         }
         writer.join().unwrap();
         let _ = good;
+    }
+
+    #[test]
+    fn plugin_failure_flags_are_per_track_and_role() {
+        let telemetry = crate::command::SharedTelemetry::default();
+        telemetry.publish_plugin_failures(3, 42, 0b101);
+        assert!(telemetry.plugin_failed(42, 0), "instrument");
+        assert!(!telemetry.plugin_failed(42, 1));
+        assert!(telemetry.plugin_failed(42, 2), "insert 2");
+        assert!(!telemetry.plugin_failed(7, 0), "other tracks unaffected");
+        telemetry.publish_plugin_failures(3, 0, 0);
+        assert!(
+            !telemetry.plugin_failed(42, 0),
+            "cleared when the slot empties"
+        );
+        telemetry.publish_master_plugin_failures(0b10);
+        assert!(telemetry.plugin_failed(crate::MASTER_BUS_ID, 1));
+        assert!(!telemetry.plugin_failed(crate::MASTER_BUS_ID, 0));
+        assert!(!telemetry.plugin_failed(42, 40), "out-of-range bit");
     }
 }

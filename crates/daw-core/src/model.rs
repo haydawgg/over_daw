@@ -3544,6 +3544,62 @@ impl Project {
         Ok(())
     }
 
+    /// Compiled note events (on + off) one note of `clip` costs: two per
+    /// loop repetition, the same accounting as
+    /// [`Self::validate_loop_budgets`]. `0` for clips that compile to nothing
+    /// (muted or empty).
+    fn note_event_multiplier(clip: &Clip) -> u128 {
+        if clip.length_ticks == 0 || clip.muted {
+            return 0;
+        }
+        let iterations = if clip.looped {
+            u128::from(clip.length_ticks.div_ceil(clip.loop_cycle_ticks()).max(1))
+        } else {
+            1
+        };
+        iterations * 2
+    }
+
+    /// Compiled note events of one track (frozen tracks compile nothing).
+    fn track_note_events(track: &Track) -> u128 {
+        if track.is_frozen() {
+            return 0;
+        }
+        track
+            .clips
+            .iter()
+            .map(|clip| {
+                let cycle = if clip.looped {
+                    clip.loop_cycle_ticks()
+                } else {
+                    clip.length_ticks.max(1)
+                };
+                let (notes, _) = clip.cycle_event_counts(cycle);
+                u128::from(notes).saturating_mul(Self::note_event_multiplier(clip))
+            })
+            .fold(0, u128::saturating_add)
+    }
+
+    /// Compiled note events the whole project produces today.
+    #[must_use]
+    pub fn compiled_note_events(&self) -> u128 {
+        self.tracks
+            .iter()
+            .map(|t| Self::track_note_events(t))
+            .fold(0, u128::saturating_add)
+    }
+
+    /// Whether adding `extra` compiled note events keeps the project within
+    /// [`MAX_COMPILED_NOTE_EVENTS`]. Growth operations check this *before*
+    /// allocating anything, so an oversized request never builds (or
+    /// half-applies) its result. A project already over budget cannot grow
+    /// further but stays editable otherwise.
+    #[must_use]
+    pub fn note_events_fit(&self, extra: u128) -> bool {
+        extra == 0
+            || self.compiled_note_events().saturating_add(extra) <= MAX_COMPILED_NOTE_EVENTS as u128
+    }
+
     /// Budget check for an edit that turned `before` into `self`: `Err`
     /// when this edit pushed a project that was saveable past the
     /// playback/save budgets ([`Self::validate_loop_budgets`]). An edit
@@ -4638,6 +4694,10 @@ impl Project {
         if self.tracks[pos].is_group() && self.group_count() >= MAX_GROUPS {
             return None;
         }
+        // Budget preflight before cloning and re-identifying every note.
+        if !self.note_events_fit(Self::track_note_events(&self.tracks[pos])) {
+            return None;
+        }
         let mut copy = Track::clone(&self.tracks[pos]);
         copy.id = self.allocate_id();
         copy.name = format!("{} copy", copy.name);
@@ -4748,6 +4808,16 @@ impl Project {
     ///
     /// Returns the IDs of the newly created tracks.
     pub fn import_midi(&mut self, imported: ImportedMidi) -> Vec<u64> {
+        // Budget preflight: an import that could not be saved changes
+        // nothing (no tempo/meter adoption, no partial tracks).
+        let imported_notes: u128 = imported
+            .tracks
+            .iter()
+            .map(|track| track.notes.len() as u128)
+            .fold(0, u128::saturating_add);
+        if !self.note_events_fit(imported_notes.saturating_mul(2)) {
+            return Vec::new();
+        }
         // Existing audio is musical content too: adopting the imported tempo
         // would retime its clips and fades even when there are no MIDI notes.
         let has_musical_content = self.tracks.iter().any(|t| {
@@ -5439,20 +5509,34 @@ impl Project {
         step_ticks: u64,
     ) -> usize {
         let step = step_ticks.max(1);
-        // Pre-count + pre-allocate fresh slice IDs before borrowing the clip.
-        let fresh_needed = {
+        // Pre-count (overflow-safe) before allocating any id or note: a
+        // long note chopped at a tiny step can ask for billions of slices.
+        let (fresh_needed, multiplier) = {
             let Some(clip) = self.clip(track_id, clip_id) else {
                 return 0;
             };
+            if self.track(track_id).is_some_and(Track::is_frozen) {
+                return 0;
+            }
             let targeted: HashSet<usize> =
                 Self::targeted_indices(clip, note_ids).into_iter().collect();
-            clip.notes
+            let needed: u128 = clip
+                .notes
                 .iter()
                 .enumerate()
                 .filter(|(idx, note)| targeted.contains(idx) && note.duration_ticks > step)
-                .map(|(_, note)| (note.duration_ticks.div_ceil(step) as usize).saturating_sub(1))
-                .sum::<usize>()
+                .map(|(_, note)| u128::from(note.duration_ticks.div_ceil(step)) - 1)
+                .fold(0, u128::saturating_add);
+            (needed, Self::note_event_multiplier(clip))
         };
+        // Refuse (project unchanged) when the slices could never be saved,
+        // even in a muted clip that does not count toward playback today.
+        if fresh_needed > MAX_COMPILED_NOTE_EVENTS as u128
+            || !self.note_events_fit(fresh_needed.saturating_mul(multiplier))
+        {
+            return 0;
+        }
+        let fresh_needed = fresh_needed as usize;
         let mut fresh: Vec<u64> = (0..fresh_needed).map(|_| self.allocate_id()).collect();
         let Some(clip) = self.clip_mut(track_id, clip_id) else {
             return 0;
@@ -12136,5 +12220,69 @@ mod tests {
         let before = project.clone();
         assert_eq!(project.join_clips(track, &[a, b]), None);
         assert_eq!(project, before, "frozen sources untouched");
+    }
+
+    #[test]
+    fn oversized_chop_is_refused_before_allocating() {
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let clip = project.tracks[0].clips[0].id;
+        let note = project.tracks[0].clips[0].notes[0].id;
+        // A note lasting ~u64::MAX/2 ticks chopped at 1 tick would need
+        // ~9e18 slices: refused instantly, nothing allocated or changed.
+        project.clip_mut(track, clip).unwrap().notes[0].duration_ticks = u64::MAX / 2;
+        let before = project.clone();
+        assert_eq!(project.chop_notes(track, clip, &[note], 1), 0);
+        assert_eq!(project, before);
+        // Just past the budget (counting loop repeats) is refused too.
+        let mut project = Project::demo_4bar();
+        let half = MAX_COMPILED_NOTE_EVENTS as u64 / 2;
+        project.clip_mut(track, clip).unwrap().notes[0].duration_ticks = half;
+        let before = project.clone();
+        assert_eq!(project.chop_notes(track, clip, &[note], 1), 0);
+        assert_eq!(project, before);
+        assert!(project.validate_loop_budgets().is_ok());
+        // An ordinary chop still works.
+        let mut project = Project::demo_4bar();
+        assert_eq!(project.chop_notes(track, clip, &[note], 60), 1);
+    }
+
+    #[test]
+    fn duplicate_track_and_midi_import_preflight_the_note_budget() {
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let clip = project.tracks[0].clips[0].id;
+        let template = project.tracks[0].clips[0].notes[0];
+        let notes: Vec<MidiNote> = (0..70_000_u64)
+            .map(|i| MidiNote {
+                id: 1_000_000 + i,
+                start_tick: i % 3_840,
+                ..template
+            })
+            .collect();
+        {
+            let c = project.clip_mut(track, clip).unwrap();
+            c.looped = false;
+            c.notes = notes.clone();
+        }
+        project.ensure_valid_next_id();
+        assert!(project.validate_loop_budgets().is_ok());
+        let before = project.clone();
+        assert_eq!(project.duplicate_track(track), None, "copy would not fit");
+        assert_eq!(project, before);
+
+        let imported = crate::ImportedMidi {
+            tracks: vec![crate::midi::ImportedMidiTrack {
+                name: "Dense".into(),
+                notes,
+                control_events: Vec::new(),
+                length_ticks: 3_840,
+            }],
+            bpm: Some(90.0),
+            tempo_points: Vec::new(),
+            time_signature: None,
+        };
+        assert!(project.import_midi(imported).is_empty());
+        assert_eq!(project, before, "nothing adopted, no partial tracks");
     }
 }

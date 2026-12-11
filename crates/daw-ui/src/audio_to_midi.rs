@@ -159,7 +159,7 @@ impl AudioToMidiPanel {
 
     pub(crate) fn abandon(&mut self) {
         if let Some(job) = self.job.take() {
-            job.cancel.store(true, Ordering::Relaxed);
+            retire_job(job);
         }
         if let Some(cancel) = &self.sf_download_cancel {
             cancel.store(true, Ordering::Relaxed);
@@ -232,6 +232,34 @@ fn remove_adopted_media(result: &ImportResult) {
                 let _ = std::fs::remove_file(path);
             }
         }
+    }
+}
+
+/// Cancels a job that is being abandoned (panel closed, project switched)
+/// without deleting its staging folder under the still-running worker:
+/// the worker may be mid-write, and deleting first would let it recreate
+/// the folder and orphan the files. A small reaper thread drains the
+/// progress channel until the worker exits (the channel disconnects when
+/// its thread ends) and only then drops — deletes — the staging folder.
+fn retire_job(job: AudioToMidiJob) {
+    job.cancel.store(true, Ordering::Relaxed);
+    let Some(staging) = job.staging else {
+        return;
+    };
+    // Detach the folder from `TempDir` first: if the thread cannot start,
+    // the dropped closure must not delete it under the worker.
+    let folder = staging.keep();
+    let progress = job.progress;
+    let spawned = std::thread::Builder::new()
+        .name("overdaw-a2m-reaper".to_owned())
+        .spawn(move || {
+            while progress.recv().is_ok() {}
+            let _ = std::fs::remove_dir_all(&folder);
+        });
+    if let Err(err) = spawned {
+        // Could not wait for the worker: keep the folder (leaving temp
+        // files behind is safer than deleting under a live writer).
+        eprintln!("audio-to-MIDI: could not start cleanup thread ({err}); staging kept");
     }
 }
 
@@ -1797,5 +1825,92 @@ mod tests {
             .expect("panel shows the failure");
         assert!(error.contains("yt-dlp"), "{error}");
         assert!(error.contains("install"), "{error}");
+    }
+
+    #[test]
+    fn rejected_audio_to_midi_import_keeps_project_engine_and_review() {
+        use crate::edit::tests::{attach_engine, dense_app, engine_ids, project_ids};
+        let mut app = dense_app(70_000);
+        let mut engine = attach_engine(&mut app);
+        let before = app.project.clone();
+        let mut result = empty_result();
+        result.bpm = Some(120.0);
+        result.duration_secs = 8.0;
+        let notes: Vec<daw_engine::audio_to_midi::TranscribedNote> = (0..70_000)
+            .map(|i| daw_engine::audio_to_midi::TranscribedNote {
+                pitch: 21 + (i % 88) as u8,
+                velocity: 90,
+                start_secs: f64::from(i) * 0.0001,
+                end_secs: f64::from(i) * 0.0001 + 0.05,
+                pitch_bend: None,
+            })
+            .collect();
+        result.stems = vec![daw_engine::audio_to_midi::StemTranscription {
+            kind: MidiStemKind::Piano,
+            name: "Piano".to_owned(),
+            role: InstrumentRole::classify(MidiStemKind::Piano, &Default::default()),
+            gm_program: 0,
+            is_drum: false,
+            profile: Default::default(),
+            notes,
+            control_events: Vec::new(),
+            audio_stem_path: None,
+            extracted_drum_kit: None,
+        }];
+        app.audio_to_midi.replace_existing = false;
+        app.audio_to_midi.review = Some(PendingReview {
+            choices: vec![InstrumentChoice::BuiltIn(result.stems[0].role)],
+            enabled: vec![true],
+            result,
+            _staging: None,
+        });
+        app.commit_reviewed_import(0.0);
+        assert!(app.last_edit_rejected);
+        assert!(!crate::projects_differ_ignoring_runtime(
+            &before,
+            &app.project
+        ));
+        assert_eq!(engine_ids(&mut engine), project_ids(&app));
+        assert!(app.audio_to_midi.review.is_some(), "review kept to adjust");
+        assert_eq!(app.history.undo_len(), 0);
+    }
+
+    #[test]
+    fn abandoning_a_running_job_keeps_staging_until_the_worker_exits() {
+        let mut app = DawApp::new();
+        let (tx, rx) = std::sync::mpsc::channel::<PipelineProgress>();
+        let staging = tempfile::tempdir().unwrap();
+        let root = staging.path().to_path_buf();
+        let cancel = Arc::new(AtomicBool::new(false));
+        app.audio_to_midi.job = Some(AudioToMidiJob {
+            progress: rx,
+            cancel: Arc::clone(&cancel),
+            cancel_requested: false,
+            project_generation: app.project_generation,
+            staging: Some(staging),
+        });
+        // A "worker" still writing stems when the panel is abandoned.
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let stems = root.join("stems");
+        let worker = std::thread::spawn(move || {
+            go_rx.recv().unwrap();
+            std::fs::create_dir_all(&stems).unwrap();
+            std::fs::write(stems.join("drums.wav"), b"late write").unwrap();
+            let _ = tx.send(PipelineProgress::Cancelled);
+            // `tx` drops here: the worker thread is done.
+        });
+        app.audio_to_midi.abandon();
+        assert!(cancel.load(Ordering::Relaxed), "cancellation requested");
+        assert!(root.exists(), "not deleted under the running worker");
+        go_tx.send(()).unwrap();
+        worker.join().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while root.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            !root.exists(),
+            "removed once the worker exited, late files included"
+        );
     }
 }

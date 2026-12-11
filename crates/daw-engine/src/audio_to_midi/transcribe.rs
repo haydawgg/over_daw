@@ -92,6 +92,10 @@ pub struct DecodeOptions {
     pub end_scale: f32,
     /// Per-stem minimum note length override (seconds).
     pub min_note_secs: Option<f64>,
+    /// The onset curve was derived from activation rises (no onset model):
+    /// a rise only re-articulates a held note after a real decay, or a
+    /// slow attack ramp is cut into many short notes.
+    pub onsets_from_rise: bool,
 }
 
 impl Default for DecodeOptions {
@@ -109,6 +113,7 @@ impl Default for DecodeOptions {
             frame_scale: 1.0,
             end_scale: 1.0,
             min_note_secs: None,
+            onsets_from_rise: false,
         }
     }
 }
@@ -130,6 +135,7 @@ impl DecodeOptions {
                 frame_scale: 0.75,
                 end_scale: 1.0,
                 min_note_secs: Some(0.05),
+                onsets_from_rise: false,
             },
             StemKind::Vocals => Self {
                 min_pitch: 36,
@@ -144,6 +150,7 @@ impl DecodeOptions {
                 frame_scale: 0.8,
                 end_scale: 0.85,
                 min_note_secs: Some(0.045),
+                onsets_from_rise: false,
             },
             StemKind::Guitar => Self {
                 min_pitch: 33,
@@ -158,6 +165,7 @@ impl DecodeOptions {
                 frame_scale: 0.85,
                 end_scale: 1.0,
                 min_note_secs: Some(0.045),
+                onsets_from_rise: false,
             },
             StemKind::Piano => Self {
                 min_pitch: 21,
@@ -172,6 +180,7 @@ impl DecodeOptions {
                 frame_scale: 0.9,
                 end_scale: 1.0,
                 min_note_secs: Some(0.04),
+                onsets_from_rise: false,
             },
             StemKind::Other => Self {
                 min_pitch: 21,
@@ -186,6 +195,7 @@ impl DecodeOptions {
                 frame_scale: 0.9,
                 end_scale: 1.0,
                 min_note_secs: Some(0.05),
+                onsets_from_rise: false,
             },
             StemKind::Drums => Self {
                 min_pitch: 33,
@@ -200,6 +210,7 @@ impl DecodeOptions {
                 frame_scale: 1.0,
                 end_scale: 1.0,
                 min_note_secs: None,
+                onsets_from_rise: false,
             },
         }
     }
@@ -721,7 +732,17 @@ fn activations_to_notes_impl(
         below: usize,
         first_below: usize,
         restart_at: Option<usize>,
+        /// Highest activation since the note (re)started, and the lowest
+        /// since that peak: without an onset head a "fresh onset" must
+        /// follow a real decay, not just another frame of the attack ramp.
+        peak: f32,
+        trough: f32,
     }
+    // Rise-only onsets (no onset head, e.g. the DSP transcriber) fire on
+    // every frame of a slow attack; require a dip below this share of the
+    // note's peak before a rise counts as a re-articulation.
+    let needs_dip = onset_frames.is_empty() || opts.onsets_from_rise;
+    const REARTICULATE_DIP: f32 = 0.7;
 
     let mut notes: Vec<TranscribedNote> = Vec::new();
     for pitch_index in 0..pitches_per_frame {
@@ -744,11 +765,21 @@ fn activations_to_notes_impl(
                         below: 0,
                         first_below: frame,
                         restart_at: None,
+                        peak: note_act,
+                        trough: note_act,
                     });
                 }
                 continue;
             };
+            if note_act > a.peak {
+                a.peak = note_act;
+                a.trough = note_act;
+            } else {
+                a.trough = a.trough.min(note_act);
+            }
+            let decayed = !needs_dip || a.trough < a.peak * REARTICULATE_DIP;
             if onset_peak
+                && decayed
                 && frame.saturating_sub(a.start) >= min_reart_frames
                 && note_act >= end_thr
             {
@@ -770,6 +801,8 @@ fn activations_to_notes_impl(
                     below: 0,
                     first_below: frame,
                     restart_at: None,
+                    peak: note_act,
+                    trough: note_act,
                 });
             } else if note_act < end_thr {
                 if a.below == 0 {
@@ -796,6 +829,8 @@ fn activations_to_notes_impl(
                         below: 0,
                         first_below: rf,
                         restart_at: None,
+                        peak: note_act,
+                        trough: note_act,
                     });
                 } else {
                     active = Some(a);
@@ -1251,6 +1286,21 @@ impl SpectralMelodicTranscriber {
             for value in activation.iter_mut() {
                 *value = (*value * scale).clamp(0.0, 1.0);
             }
+            // Low band: adjacent semitones sit only ~3 bins apart in the
+            // long window while its Hann main lobe spans ~4, so a bass note
+            // leaks into both neighbours. Keep a low pitch only where it is
+            // a spectral peak among its neighbours; attenuate the shoulders.
+            {
+                let snapshot = activation.clone();
+                let low_count = usize::from(LOW_HIGH_SPLIT_MIDI - LOWEST_PITCH) + 1;
+                for index in 0..low_count.min(PITCH_COUNT) {
+                    let below = index.checked_sub(1).map_or(0.0, |i| snapshot[i]);
+                    let above = snapshot.get(index + 1).copied().unwrap_or(0.0);
+                    if snapshot[index] < below.max(above) {
+                        activation[index] *= 0.3;
+                    }
+                }
+            }
             // Cancel harmonic overtones from a snapshot (single application,
             // total subtraction capped per bin), gated on the stem options.
             if opts.suppress_harmonics {
@@ -1287,20 +1337,71 @@ impl SpectralMelodicTranscriber {
         }
 
         progress(1.0);
+        let opts = DecodeOptions {
+            onsets_from_rise: true,
+            ..*opts
+        };
+        let mut notes = activations_to_notes_with_options(
+            &note_frames,
+            &onset_frames,
+            n_frames,
+            PITCH_COUNT,
+            frame_secs,
+            LOWEST_PITCH,
+            config,
+            &opts,
+        );
+        refine_low_onsets(&mut notes, &mono, audio.sample_rate);
         Ok(MelodicOutput {
-            notes: activations_to_notes_with_options(
-                &note_frames,
-                &onset_frames,
-                n_frames,
-                PITCH_COUNT,
-                frame_secs,
-                LOWEST_PITCH,
-                config,
-                opts,
-            ),
+            notes,
             control_events: Vec::new(),
             warning: None,
         })
+    }
+}
+
+/// Low notes are pitched from a 16,384-sample window (~0.74 s at
+/// 22.05 kHz), centred on each frame, so their activation starts rising up
+/// to half a window *before* the note sounds: unrefined, bass onsets land
+/// 100-370 ms early. Pitch stays from the long window; timing comes from a
+/// short (1,024-sample, ~46 ms) energy envelope: the strongest energy rise
+/// between the detected start and half a long window later becomes the
+/// onset. Notes without a clear rise (>= +3 dB) are left alone.
+fn refine_low_onsets(notes: &mut [TranscribedNote], mono: &[f32], sample_rate: u32) {
+    const ENV_HOP: usize = 256;
+    const ENV_WIN: usize = 1_024;
+    const MIN_RISE: f32 = 2.0; // energy ratio, +3 dB
+    if sample_rate == 0 || mono.len() < ENV_WIN || notes.is_empty() {
+        return;
+    }
+    let frames = mono.len() / ENV_HOP;
+    let energy: Vec<f32> = (0..frames)
+        .map(|f| {
+            let start = (f * ENV_HOP).saturating_sub(ENV_WIN / 2);
+            let end = (start + ENV_WIN).min(mono.len());
+            mono[start..end].iter().map(|s| s * s).sum::<f32>() + 1e-9
+        })
+        .collect();
+    let secs_per_frame = ENV_HOP as f64 / f64::from(sample_rate);
+    // The long window's half span, scaled to this sample rate.
+    let search = (FFT_SIZE_LOW / 2).div_ceil(ENV_HOP);
+    for note in notes.iter_mut().filter(|n| n.pitch <= LOW_HIGH_SPLIT_MIDI) {
+        let from = ((note.start_secs / secs_per_frame).round() as usize).max(1);
+        let to = (from + search).min(frames);
+        let latest = ((note.end_secs / secs_per_frame) as usize).min(to);
+        let best = (from..latest)
+            .map(|f| (f, energy[f] / energy[f - 1]))
+            .max_by(|a, b| a.1.total_cmp(&b.1));
+        if let Some((frame, rise)) = best
+            && rise >= MIN_RISE
+        {
+            // The envelope window is centred: its rise peaks about a
+            // quarter window before the sound's own onset.
+            let onset = (frame as f64 + (ENV_WIN / 4) as f64 / ENV_HOP as f64) * secs_per_frame;
+            if onset > note.start_secs && onset < note.end_secs - 0.02 {
+                note.start_secs = onset;
+            }
+        }
     }
 }
 

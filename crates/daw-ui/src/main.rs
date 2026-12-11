@@ -188,6 +188,8 @@ struct DawApp {
     audio_cache: AudioBufferCache,
     history: UndoHistory,
     gesture_in_progress: bool,
+    /// The last committed edit was rolled back by the budget guard.
+    last_edit_rejected: bool,
     /// This frame's pre-edit project for widget edits made while drawing
     /// (`None` on frames that cannot edit). See `edit.rs`.
     frame_before: Option<Project>,
@@ -362,6 +364,7 @@ impl DawApp {
             audio_cache: AudioBufferCache::default(),
             history: UndoHistory::default(),
             gesture_in_progress: false,
+            last_edit_rejected: false,
             frame_before: None,
             param_gesture: None,
             midi_learn_gesture_last: None,
@@ -698,6 +701,20 @@ impl DawApp {
             .first_mut()
             .filter(|track| !track.is_frozen())
             .map(|track| &mut **track)
+    }
+
+    /// End-of-frame check for widget edits made in place (timeline pencil,
+    /// paste, drag-duplicate, piano-roll draws): re-derive plug-in refs, and
+    /// roll the whole frame back (engine resync included) when it would make
+    /// the project unsaveable.
+    fn guard_frame_edits(&mut self, before: &Project) {
+        // Widget edits (device chain, mixer inserts) may have changed a
+        // chain or created references this frame.
+        self.project.normalize_derived_state();
+        self.last_edit_rejected = false;
+        if projects_differ_ignoring_runtime(before, &self.project) {
+            self.reject_over_budget_edit(before);
+        }
     }
 
     fn sync_selection_bounds(&mut self) {
@@ -1085,6 +1102,8 @@ impl DawApp {
                         "the project already has {} return tracks",
                         daw_core::MAX_RETURNS
                     )
+                } else if self.project.tracks.len() < daw_core::MAX_TRACKS {
+                    "the copy would make the project too large to save".to_owned()
                 } else {
                     format!("the project already has {} tracks", daw_core::MAX_TRACKS)
                 };
@@ -1860,7 +1879,8 @@ impl eframe::App for DawApp {
         }
         self.poll_clap_scan(ctx, ui_time);
         self.poll_recording(ctx, ui_time);
-        let control_held = ctx.input(|i| i.pointer.any_down());
+        let pointer_down = ctx.input(|i| i.pointer.any_down());
+        let control_held = self.auto_write_control_held(pointer_down);
         self.poll_auto_write(ui_time, control_held);
 
         if self.midi.poll_activity(ui_time) {
@@ -3353,16 +3373,7 @@ impl eframe::App for DawApp {
 
         let frame_before = self.frame_before.take();
         if let Some(before) = &frame_before {
-            // Widget edits (device chain, mixer inserts) may have changed a
-            // chain or created references this frame.
-            self.project.normalize_derived_state();
-            // A widget edit (pencil, paste, drag-duplicate) that would make
-            // the project unsaveable is rolled back as a whole.
-            if projects_differ_ignoring_runtime(before, &self.project)
-                && self.reject_over_budget_edit(before)
-            {
-                self.queue_sync(crate::edit::Sync::TRACKS);
-            }
+            self.guard_frame_edits(before);
         }
         let ended_gesture = commit_frame_undo(
             &mut self.history,

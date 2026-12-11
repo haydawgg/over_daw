@@ -293,8 +293,11 @@ impl DawApp {
                 self.set_status(format!("Bounced “{name}” to audio"), false, ui_time);
             }
         }
-        self.audio_cache.insert(path, render.audio);
-        self.commit_edit(&before, crate::edit::Sync::TRACKS);
+        self.audio_cache.insert(path.clone(), render.audio);
+        if !self.commit_edit(&before, crate::edit::Sync::TRACKS) && self.last_edit_rejected {
+            // Rejected: nothing references the render; do not leave it behind.
+            let _ = std::fs::remove_file(&path);
+        }
     }
 }
 

@@ -1,7 +1,12 @@
 # Design — Compiled Routing Plan (Plan 5.1)
 
-Status: proposed; prerequisite for fully correct nested-bus latency and for
-deleting the per-block topological sort landed in 5.4 (`30722f4`).
+Status: **latency model live (2026-12-11, pass 2).** The mixer computes the
+path model below every block (`graph.rs::path_latencies`) and applies
+per-node output-edge and per-send-edge compensation; the stage maxima are
+gone. `routing_plan.rs` remains the off-thread compiler and is
+cross-checked against the live table in tests. Still open from this design:
+walking a precompiled flat plan instead of the per-block bitmask sort, and
+post-compensation master sidechain taps.
 
 ## Goal
 

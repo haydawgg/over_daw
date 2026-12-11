@@ -72,8 +72,26 @@ impl DawApp {
     pub(crate) fn edit<R>(&mut self, sync: Sync, f: impl FnOnce(&mut Self) -> R) -> R {
         self.snapshot_clap_states_into_project();
         let before = self.project.clone();
+        let selection = (
+            self.selected_track_id,
+            self.selected_clip,
+            self.timeline.selection.clone(),
+        );
         let result = f(self);
         self.commit_edit(&before, sync);
+        if self.last_edit_rejected {
+            // The edit may have selected entities it created; go back to
+            // what the user had selected before it.
+            (
+                self.selected_track_id,
+                self.selected_clip,
+                self.timeline.selection,
+            ) = selection;
+            self.timeline
+                .selection
+                .retain(|(track, clip)| clip.bounds(&self.project, *track).is_some());
+            self.sync_selection_bounds();
+        }
         result
     }
 
@@ -112,6 +130,14 @@ impl DawApp {
             return false;
         };
         self.project = before.clone();
+        self.last_edit_rejected = true;
+        // Parts of the edit may already have reached the engine (helpers
+        // such as track duplication publish immediately): a full resync
+        // removes rejected tracks, unmounts their plug-ins, and rebuilds
+        // routing, sequence and audio schedule from the restored project.
+        // It also drops selections that point at rejected entities.
+        self.apply_sync(Sync::TRACKS);
+        self.update_dirty_state();
         self.set_status(
             format!("Edit cancelled: the project would become too large to save ({err})."),
             true,
@@ -135,6 +161,7 @@ impl DawApp {
         flush_frame_before: bool,
         enforce_budget: bool,
     ) -> bool {
+        self.last_edit_rejected = false;
         // Chain edits only mutate chains: references re-derive their slots
         // from stable plug-in uids here (and drop when their plug-in left).
         self.project.normalize_derived_state();
@@ -144,9 +171,6 @@ impl DawApp {
             return false;
         }
         if enforce_budget && self.reject_over_budget_edit(before) {
-            // The engine may already have been told about parts of the
-            // edit; resync it to the restored project.
-            self.apply_sync(sync);
             return false;
         }
         if !self.gesture_in_progress {
@@ -266,7 +290,7 @@ pub(crate) enum ParamGestureKey {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::DawApp;
 
@@ -561,5 +585,198 @@ mod tests {
             &app.project
         ));
         assert!(app.project.validate_loop_budgets().is_ok());
+    }
+
+    /// Attaches a real (headless) engine to `app`, like `start_audio` does
+    /// for a device. Commands are applied when the test renders a block.
+    pub(crate) fn attach_engine(app: &mut DawApp) -> daw_engine::AudioEngine {
+        let (engine, ch) = daw_engine::AudioEngine::from_project(48_000, &app.project);
+        app.engine_track_ids = app.project.tracks.iter().map(|t| t.id).collect();
+        app.channels = Some(crate::ActiveEngine {
+            cmd_tx: crate::engine_commands::EngineCommands::new(ch.cmd_tx),
+            armed_track_id: ch.armed_track_id,
+            telemetry: ch.telemetry,
+            garbage_rx: ch.garbage_rx,
+            clap_cmd_tx: crate::engine_commands::ClapCommands::new(ch.clap_cmd_tx),
+            clap_garbage_rx: ch.clap_garbage_rx,
+            monitor_garbage_rx: ch.monitor_garbage_rx,
+            delay_grow_rx: ch.delay_grow_rx,
+        });
+        engine
+    }
+
+    pub(crate) fn engine_ids(engine: &mut daw_engine::AudioEngine) -> Vec<u64> {
+        let mut buf = vec![0.0_f32; 256];
+        engine.render_interleaved_f32(&mut buf, 2);
+        engine.mixer_track_ids()
+    }
+
+    pub(crate) fn project_ids(app: &DawApp) -> Vec<u64> {
+        let mut ids: Vec<u64> = app.project.tracks.iter().map(|t| t.id).collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// A project whose first clip holds `notes` notes (~55% of the
+    /// compiled-note budget at 70,000): saveable alone, not when doubled.
+    pub(crate) fn dense_app(notes: usize) -> DawApp {
+        let mut app = DawApp::new();
+        app.project = Project::demo_4bar();
+        let track = app.project.tracks[0].id;
+        let clip = app.project.tracks[0].clips[0].id;
+        let template = app.project.tracks[0].clips[0].notes[0];
+        let mut next = app.project.next_id;
+        let c = app.project.clip_mut(track, clip).unwrap();
+        c.looped = false;
+        c.notes.clear();
+        for i in 0..notes {
+            let mut note = template;
+            note.id = next;
+            next += 1;
+            note.start_tick = (i as u64) % c.length_ticks;
+            c.notes.push(note);
+        }
+        app.project.next_id = next;
+        app.selected_track_id = Some(track);
+        app.selected_clip = Some(crate::SelectedClip::Midi(clip));
+        // Whatever the saved baseline says; rejection must not change it.
+        app.update_dirty_state();
+        app
+    }
+
+    /// Everything a rejected edit must leave as it was.
+    fn assert_rolled_back(app: &DawApp, engine: &mut daw_engine::AudioEngine, before: &Project) {
+        assert!(!crate::projects_differ_ignoring_runtime(
+            before,
+            &app.project
+        ));
+        assert_eq!(app.history.undo_len(), 0, "no undo step");
+        assert_eq!(
+            engine_ids(engine),
+            project_ids(app),
+            "engine matches the model"
+        );
+        let track = app.selected_track_id.expect("selection kept");
+        assert!(app.project.track(track).is_some());
+        assert!(
+            app.selected_clip
+                .is_none_or(|clip| clip.bounds(&app.project, track).is_some())
+        );
+    }
+
+    #[test]
+    fn rejected_track_duplication_leaves_engine_selection_and_history_intact() {
+        let mut app = dense_app(70_000);
+        let mut engine = attach_engine(&mut app);
+        let before = app.project.clone();
+        let dirty = app.is_dirty;
+        let selected = (app.selected_track_id, app.selected_clip);
+        let track = app.project.tracks[0].id;
+        // The keyboard shortcut path: `duplicate_track` publishes the copy
+        // to the engine and selects it before the funnel validates.
+        // The core preflight refuses the copy before anything is built or
+        // published, and the user is told why.
+        app.edit(Sync::NONE, |app| app.duplicate_track(track, 0.0));
+        assert_rolled_back(&app, &mut engine, &before);
+        assert!(
+            app.status_messages_for_test()
+                .iter()
+                .any(|m| m.contains("too large to save")),
+            "{:?}",
+            app.status_messages_for_test()
+        );
+        assert_eq!(app.is_dirty, dirty, "dirty flag unchanged");
+        assert_eq!((app.selected_track_id, app.selected_clip), selected);
+        // The same edit on a light project still commits normally.
+        let mut light = dense_app(10);
+        let mut engine = attach_engine(&mut light);
+        let track = light.project.tracks[0].id;
+        light.edit(Sync::NONE, |app| app.duplicate_track(track, 0.0));
+        assert!(!light.last_edit_rejected);
+        assert_eq!(light.history.undo_len(), 1);
+        assert_eq!(engine_ids(&mut engine), project_ids(&light));
+    }
+
+    #[test]
+    fn rejected_note_insertion_and_clip_duplication_roll_back() {
+        // Notes: one more note per clip is fine; a burst of 60k is not.
+        let mut app = dense_app(124_000);
+        let mut engine = attach_engine(&mut app);
+        let before = app.project.clone();
+        let dirty = app.is_dirty;
+        let (track, clip) = (app.project.tracks[0].id, app.project.tracks[0].clips[0].id);
+        app.edit(Sync::SEQUENCE, |app| {
+            for i in 0..2_000 {
+                app.project.add_note(track, clip, 60, 100, i, 10);
+            }
+        });
+        assert!(app.last_edit_rejected);
+        assert_rolled_back(&app, &mut engine, &before);
+        assert_eq!(app.is_dirty, dirty, "dirty flag unchanged");
+
+        let mut app = dense_app(70_000);
+        let mut engine = attach_engine(&mut app);
+        let before = app.project.clone();
+        let dirty = app.is_dirty;
+        let (track, clip) = (app.project.tracks[0].id, app.project.tracks[0].clips[0].id);
+        app.edit(Sync::SEQUENCE, |app| {
+            let dup = crate::clipboard::duplicate_clips(
+                &mut app.project,
+                &[(track, crate::SelectedClip::Midi(clip))],
+                false,
+            );
+            app.selected_clip = dup.first().map(|(_, c)| *c);
+        });
+        assert_rolled_back(&app, &mut engine, &before);
+        assert_eq!(app.is_dirty, dirty, "dirty flag unchanged");
+        assert_eq!(app.selected_clip, Some(crate::SelectedClip::Midi(clip)));
+    }
+
+    #[test]
+    fn rejected_widget_frame_edit_resyncs_the_engine() {
+        // Timeline / piano-roll edits mutate in place during the frame and
+        // are guarded at frame end.
+        let mut app = dense_app(70_000);
+        let mut engine = attach_engine(&mut app);
+        let before = app.project.clone();
+        let dirty = app.is_dirty;
+        let track = app.project.tracks[0].id;
+        // A widget adds a dense copy of the track and publishes it (built
+        // by hand: the core duplicate would refuse it up front).
+        let mut dense = daw_core::Track::clone(&app.project.tracks[0]);
+        dense.id = app.project.allocate_id();
+        let copy = dense.id;
+        app.project.tracks.push(dense.into());
+        let _ = track;
+        app.sync_project_to_engine(false, None);
+        app.selected_track_id = Some(copy);
+        assert!(engine_ids(&mut engine).contains(&copy));
+        app.guard_frame_edits(&before);
+        assert!(app.last_edit_rejected);
+        assert!(
+            !engine_ids(&mut engine).contains(&copy),
+            "rejected track removed"
+        );
+        assert_eq!(engine_ids(&mut engine), project_ids(&app));
+        assert!(app.project.track(app.selected_track_id.unwrap()).is_some());
+        assert_eq!(app.is_dirty, dirty, "dirty flag unchanged");
+        assert_eq!(app.history.undo_len(), 0);
+    }
+
+    #[test]
+    fn rejected_dense_midi_import_adds_nothing() {
+        // A MIDI file that alone fits, imported into a project already near
+        // the budget: refused whole, engine untouched.
+        let source = dense_app(70_000);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dense.mid");
+        daw_core::export_project_to_midi_file(&source.project, &path).unwrap();
+        let mut app = dense_app(70_000);
+        let mut engine = attach_engine(&mut app);
+        let before = app.project.clone();
+        let dirty = app.is_dirty;
+        app.import_midi(&path, 0.0);
+        assert_rolled_back(&app, &mut engine, &before);
+        assert_eq!(app.is_dirty, dirty, "dirty flag unchanged");
     }
 }

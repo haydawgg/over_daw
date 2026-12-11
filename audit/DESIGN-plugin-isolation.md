@@ -162,11 +162,20 @@ thread with timeouts, exactly where the in-process equivalents run today.
 
 ### Migration milestones
 
-1. **Test plug-ins**: crashing / hanging / slow CLAP built in the workspace
-   (feature-gated) + golden fixture using them in-process (expect crash).
-2. **Client ring + fake host thread** in-process (same shared-memory code,
-   no child): golden corpus null-diff with every built-in routed through it
-   and one block of reported latency. No child process yet.
+1. **Test plug-ins** — **landed (2026-12-11, pass 3)**: `daw-plugins/src/
+   test_plugins.rs` exports `org.overdaw.test.crash`, `.hang` and `.slow`
+   behind the `test-plugins` feature; `overdaw-clap` forwards the feature
+   (`cargo build -p overdaw-clap --features test-plugins`). Never enabled by
+   the DAW build. A factory test checks the ids.
+2. **Client ring + fake host thread** — **landed (transport level)**:
+   `daw-engine/src/plugin_isolation.rs` implements the two-slot pipelined
+   exchange (fixed audio planes + fixed event area + state/sequence
+   atomics), an in-process host thread, one-block latency reporting,
+   overrun/stall counters, and event overflow accounting. Tests cover a
+   bit-identical Chorus render through the ring, exact one-block delay,
+   event round trip/overflow, a slow host (client never waits) and a
+   panicking host (silence + stalled, caller survives). Not yet wired into
+   `graph.rs`; that is the first half of milestone 3.
 3. **`overdaw-plugin-host` child** using the same ring over real shared
    memory; JSON-lines control plane; opt-in per plug-in toggle.
 4. Crash/hang handling + Reload UI; probe failures default to isolated.

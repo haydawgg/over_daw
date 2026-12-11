@@ -5,6 +5,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Deliberately crashing / hanging / slow plug-ins used only by isolation
+# tests. Never enabled by the DAW build.
+test-plugins = []
+
 [dependencies]
 clack-plugin.workspace = true
 rustysynth.workspace = true

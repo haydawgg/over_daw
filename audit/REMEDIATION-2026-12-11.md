@@ -1,5 +1,8 @@
 # Remediation pass — 2026-12-11
 
+> Pass 2 (`REMEDIATION-2026-12-11-pass2.md`) fixed B1 (PDC), A6's queue bounds, the
+> MIDI-Learn Touch gap and the budget-rejection engine sync; read it for current status.
+
 - **Base:** `main` @ `49ff410` (fast-forwarded from `7746d1c`; the review
   brief was written against `e584c53`). Working tree was clean.
 - **Gate after the pass:** `cargo fmt --all -- --check` ✔,

@@ -261,6 +261,7 @@ impl DawApp {
         }
         let before = self.project.clone();
         let (mut applied, mut stale, mut errors) = (0, 0, Vec::new());
+        let mut kept: Vec<std::path::PathBuf> = Vec::new();
         for output in outputs {
             let output = match output {
                 Ok(output) => output,
@@ -286,7 +287,10 @@ impl DawApp {
                 continue;
             }
             let path = match output.file.keep() {
-                Ok(path) => path,
+                Ok(path) => {
+                    kept.push(path.clone());
+                    path
+                }
                 Err(error) => {
                     errors.push(error.to_string());
                     continue;
@@ -339,8 +343,15 @@ impl DawApp {
             self.audio_cache.insert(path, output.audio);
             applied += 1;
         }
-        if applied > 0 {
-            self.commit_edit(&before, crate::edit::Sync::AUDIO);
+        if applied > 0
+            && !self.commit_edit(&before, crate::edit::Sync::AUDIO)
+            && self.last_edit_rejected
+        {
+            // Rejected (too large to save): the processed files are orphans.
+            for path in &kept {
+                let _ = std::fs::remove_file(path);
+            }
+            return;
         }
         let message = if let Some(error) = errors.first() {
             format!("Audio edit failed: {error}")
