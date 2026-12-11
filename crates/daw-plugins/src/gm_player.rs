@@ -200,6 +200,121 @@ pub fn pack_gm_state(
     out
 }
 
+pub const DEFAULT_SOUNDFONT_FILE: &str = "MuseScore_General.sf2";
+
+/// Cache directory shared with the audio-to-MIDI downloader in
+/// `daw-engine`, whose `model_cache_dir` resolves through the `directories`
+/// crate to the same path on every supported platform. Kept here because
+/// `daw-plugins` cannot depend on `daw-engine`.
+fn soundfont_cache_dir() -> PathBuf {
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
+        .unwrap_or_else(std::env::temp_dir);
+    // `directories` uses the lowercase application name on Linux and the
+    // capitalized one elsewhere; discovery checks both spellings below.
+    base.join("overdaw")
+        .join("audio-to-midi")
+        .join("soundfonts")
+}
+
+/// Checks the env override, the OverDAW download cache, and common OS
+/// SoundFont locations without touching the network. This is the one
+/// discovery helper for both manual GM Player inserts (here, in
+/// `daw-plugins`) and the audio-to-MIDI import (which delegates to it).
+#[must_use]
+pub fn find_available_soundfont() -> Option<PathBuf> {
+    if let Ok(path) = std::env::var("OVERDAW_SOUNDFONT_PATH") {
+        let candidate = PathBuf::from(path.trim());
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    let mut cache_dirs = vec![soundfont_cache_dir()];
+    if let Some(capitalized) = soundfont_cache_dir()
+        .parent()
+        .and_then(|dir| dir.parent())
+        .map(|dir| dir.join("OverDAW").join("audio-to-midi").join("soundfonts"))
+    {
+        cache_dirs.push(capitalized);
+    }
+    for dir in &cache_dirs {
+        let cached = dir.join(DEFAULT_SOUNDFONT_FILE);
+        if cached.is_file() && std::fs::metadata(&cached).map_or(0, |m| m.len()) > 1024 {
+            return Some(cached);
+        }
+    }
+    let system_candidates = [
+        "/usr/share/sounds/sf2/MuseScore_General.sf2",
+        "/usr/share/soundfonts/MuseScore_General.sf2",
+        "/usr/share/sounds/sf2/FluidR3_GM.sf2",
+        "/usr/share/soundfonts/FluidR3_GM.sf2",
+        "/usr/share/sounds/sf2/GeneralUser_GS.sf2",
+        "/usr/share/soundfonts/GeneralUser_GS.sf2",
+        "/usr/share/sounds/sf2/default-GM.sf2",
+    ];
+    system_candidates
+        .iter()
+        .map(Path::new)
+        .find(|candidate| candidate.is_file())
+        .map(Path::to_path_buf)
+}
+
+/// The SoundFont path stored in a GM Player state blob, if any. Parses
+/// the framework `ODP1` + `ODX1(ODSF)` layout without decoding audio.
+#[must_use]
+pub fn gm_soundfont_path(state: &[u8]) -> Option<String> {
+    if state.len() < 8 || &state[..4] != crate::framework::STATE_MAGIC.as_slice() {
+        return None;
+    }
+    let count = u32::from_le_bytes(state[4..8].try_into().ok()?) as usize;
+    let rest = state.get(8usize.checked_add(count.checked_mul(12)?)?..)?;
+    let (len_bytes, payload) = rest.split_first_chunk::<8>()?;
+    if &len_bytes[..4] != b"ODX1" {
+        return None;
+    }
+    let len = u32::from_le_bytes(len_bytes[4..8].try_into().ok()?) as usize;
+    parse_soundfont_path(payload.get(..len)?)
+}
+
+/// Current `(program, drum_mode, bank, reverb, chorus, level_db)` from a
+/// GM Player state blob, falling back to parameter defaults per missing
+/// entry. Lets a SoundFont swap preserve every other setting.
+#[must_use]
+pub fn gm_state_params(state: &[u8]) -> (u8, bool, u8, f64, f64, f64) {
+    let mut values = [0.0_f64; 6];
+    for (index, spec) in PARAMS.iter().enumerate() {
+        values[index] = spec.default;
+    }
+    if state.len() >= 8 && &state[..4] == crate::framework::STATE_MAGIC.as_slice() {
+        let count = u32::from_le_bytes(state[4..8].try_into().unwrap_or_default()) as usize;
+        let mut pos = 8;
+        for _ in 0..count {
+            let Some(id_bytes) = state.get(pos..pos + 4) else {
+                break;
+            };
+            let id = u32::from_le_bytes(id_bytes.try_into().unwrap_or_default());
+            let Some(value_bytes) = state.get(pos + 4..pos + 12) else {
+                break;
+            };
+            let value = f64::from_le_bytes(value_bytes.try_into().unwrap_or_default());
+            if let Some(index) = PARAMS.iter().position(|spec| spec.id == id) {
+                values[index] = value;
+            }
+            pos += 12;
+        }
+    }
+    (
+        values[PROGRAM].round().clamp(0.0, 127.0) as u8,
+        values[DRUM_MODE] >= 0.5,
+        values[BANK].round().clamp(0.0, 127.0) as u8,
+        values[REVERB],
+        values[CHORUS],
+        values[LEVEL],
+    )
+}
+
 #[must_use]
 pub fn parse_soundfont_path(extra: &[u8]) -> Option<String> {
     let rest = extra.strip_prefix(SOUNDFONT_MAGIC.as_slice())?;
@@ -335,11 +450,27 @@ impl Kernel for GmPlayer {
     }
 
     fn load_extra(&mut self, data: &[u8]) {
-        let Some(path_str) = parse_soundfont_path(data) else {
-            self.synth = None;
-            return;
-        };
-        let path = Path::new(&path_str);
+        // A manually inserted GM Player (or a project whose stored path
+        // moved) must not stay silent: fall back to any discovered
+        // SoundFont before giving up.
+        let owned_path;
+        let path: &Path =
+            match parse_soundfont_path(data).filter(|stored| Path::new(stored).is_file()) {
+                Some(stored) => {
+                    owned_path = PathBuf::from(stored);
+                    &owned_path
+                }
+                None => match find_available_soundfont() {
+                    Some(discovered) => {
+                        owned_path = discovered;
+                        &owned_path
+                    }
+                    None => {
+                        self.synth = None;
+                        return;
+                    }
+                },
+            };
         let Some(sf) = load_soundfont_cached(path) else {
             self.synth = None;
             return;
@@ -425,6 +556,21 @@ impl Kernel for GmPlayer {
 mod tests {
     use super::*;
     use assert_no_alloc::assert_no_alloc;
+
+    #[test]
+    fn gm_state_roundtrips_path_and_params() {
+        let blob = pack_gm_state("/sounds/grand.sf2", 42, true, 3, 0.4, 0.2, -3.0);
+        assert_eq!(
+            gm_soundfont_path(&blob).as_deref(),
+            Some("/sounds/grand.sf2")
+        );
+        let (program, drum_mode, bank, reverb, chorus, level) = gm_state_params(&blob);
+        assert_eq!((program, drum_mode, bank), (42, true, 3));
+        assert!((reverb - 0.4).abs() < 1e-9 && (chorus - 0.2).abs() < 1e-9);
+        assert!((level + 3.0).abs() < 1e-9);
+        assert_eq!(gm_soundfont_path(&[]), None);
+        assert_eq!(gm_soundfont_path(&blob[..8]), None);
+    }
 
     #[test]
     fn gm_player_renders_allocation_free_without_soundfont() {

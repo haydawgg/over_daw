@@ -31,7 +31,7 @@ const PARAMS: &[ParamSpec] = &[
     ParamSpec::new(9, "Level", -24.0, 6.0, -4.0, Unit::Decibels),
 ];
 
-const VOICES: usize = 8;
+const VOICES: usize = 32;
 const MAX_INDEX: f32 = 6.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]

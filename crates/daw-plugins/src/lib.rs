@@ -39,7 +39,10 @@ pub use eq::Eq;
 pub use framework::{
     BuiltinPlugin, Kernel, MAX_PARAMS, METER_PARAM_ID, ParamSpec, PluginInfo, Unit,
 };
-pub use gm_player::{GM_PLAYER_ID, GM_PROGRAM_NAMES, GmPlayer, pack_gm_state};
+pub use gm_player::{
+    GM_PLAYER_ID, GM_PROGRAM_NAMES, GmPlayer, find_available_soundfont, gm_soundfont_path,
+    gm_state_params, pack_gm_state, parse_soundfont_path,
+};
 pub use keys::FmKeys;
 pub use limiter::Limiter;
 pub use reverb::Reverb;
@@ -107,6 +110,47 @@ pub fn preset_state(plugin_id: &str, overrides: &[(u32, f64)]) -> Option<Vec<u8>
         state.extend(0_u32.to_le_bytes());
     }
     Some(state)
+}
+
+/// Merges a preset state into an existing one, preserving the existing
+/// `ODX1` extra payload (loaded sample PCM / references / slice table)
+/// when the preset carries an empty or missing extra. Factory presets
+/// are parameter-only by design (`preset_state`), so applying one must
+/// not silently wipe a user's loaded sample; fresh inserts still start
+/// empty because they have no existing extra to preserve.
+#[must_use]
+pub fn merge_preset_state(existing: &[u8], preset: &[u8]) -> Vec<u8> {
+    fn split(blob: &[u8]) -> Option<(&[u8], Option<&[u8]>)> {
+        if blob.len() < 8 || &blob[..4] != framework::STATE_MAGIC.as_slice() {
+            return None;
+        }
+        let count = u32::from_le_bytes(blob[4..8].try_into().ok()?) as usize;
+        let params_end = 8usize.checked_add(count.checked_mul(12)?)?;
+        let params = blob.get(..params_end)?;
+        let rest = blob.get(params_end..)?;
+        if rest.len() < 8 || &rest[..4] != b"ODX1" {
+            return Some((params, None));
+        }
+        let len = u32::from_le_bytes(rest[4..8].try_into().ok()?) as usize;
+        Some((params, rest.get(..8usize.checked_add(len)?)))
+    }
+    let Some((preset_params, preset_extra)) = split(preset) else {
+        return preset.to_vec();
+    };
+    let preset_has_extra = preset_extra.is_some_and(|extra| extra.len() > 8);
+    if preset_has_extra {
+        return preset.to_vec();
+    }
+    let Some((_, Some(existing_extra))) = split(existing) else {
+        return preset.to_vec();
+    };
+    if existing_extra.len() <= 8 {
+        return preset.to_vec();
+    }
+    let mut merged = Vec::with_capacity(preset_params.len() + existing_extra.len());
+    merged.extend_from_slice(preset_params);
+    merged.extend_from_slice(existing_extra);
+    merged
 }
 
 /// A built-in reverb or delay set to 100 % wet, as a return-track effect should be.
@@ -427,6 +471,31 @@ mod tests {
             "other params keep their defaults"
         );
         assert!(fully_wet_state("org.overdaw.drums").is_none());
+    }
+
+    #[test]
+    fn merge_preset_state_preserves_loaded_sample_extra() {
+        fn with_extra(mut state: Vec<u8>, payload: &[u8]) -> Vec<u8> {
+            state.truncate(state.len() - 8); // drop empty ODX1 header
+            state.extend_from_slice(b"ODX1");
+            state.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            state.extend_from_slice(payload);
+            state
+        }
+        // Existing state: preset params + a non-empty ODX1 payload.
+        let existing = with_extra(preset_state(SAMPLER_ID, &[]).unwrap(), b"ODPCM_FACTORY");
+        let merged = merge_preset_state(&existing, &preset_state(SAMPLER_ID, &[(0, 0.5)]).unwrap());
+        assert!(merged.ends_with(b"ODPCM_FACTORY"), "sample payload kept");
+        // A preset with its own extra wins outright.
+        let preset_with_extra = with_extra(preset_state(SAMPLER_ID, &[]).unwrap(), b"ODPRESET");
+        let merged = merge_preset_state(&existing, &preset_with_extra);
+        assert!(merged.ends_with(b"ODPRESET"));
+        // No existing extra: preset passes through unchanged.
+        let merged = merge_preset_state(
+            &preset_state(SAMPLER_ID, &[]).unwrap(),
+            &preset_state(SAMPLER_ID, &[]).unwrap(),
+        );
+        assert!(merged.ends_with(b"ODX1\0\0\0\0"));
     }
 
     #[test]
