@@ -5,7 +5,7 @@
 //! OverDAW windows) and to an in-app slot so menu "Paste" works without reading the
 //! OS clipboard (egui only delivers clipboard text through a Ctrl+V `Paste` event).
 
-use daw_core::{AudioClip, Clip, MidiNote, Project};
+use daw_core::{AudioClip, Clip, MAX_LOOP_ITERATIONS_PER_CLIP, MidiNote, Project};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 
@@ -53,9 +53,29 @@ impl ClipboardItem {
         let body = text.strip_prefix(HEADER)?;
         let mut item: Self = serde_json::from_str(body).ok()?;
         // Foreign clipboard JSON (or a NaN that serialized as 1e999) must
-        // not smuggle non-finite floats into pasted audio clips.
+        // not smuggle non-finite floats into pasted audio clips, and a
+        // looped clip's length must respect the playback iteration cap
+        // (an uncapped length/cycle would freeze the timeline painters).
         if let Self::Clips(clips) = &mut item {
             for copied in clips {
+                match &mut copied.data {
+                    CopiedClipData::Midi(clip) => {
+                        if clip.looped {
+                            let cap = clip
+                                .loop_cycle_ticks()
+                                .saturating_mul(MAX_LOOP_ITERATIONS_PER_CLIP);
+                            clip.length_ticks = clip.length_ticks.min(cap);
+                        }
+                    }
+                    CopiedClipData::Audio(clip) => {
+                        if clip.looped {
+                            let cap = clip
+                                .loop_cycle_ticks()
+                                .saturating_mul(MAX_LOOP_ITERATIONS_PER_CLIP);
+                            clip.length_ticks = clip.length_ticks.min(cap);
+                        }
+                    }
+                }
                 if let CopiedClipData::Audio(clip) = &mut copied.data {
                     if !clip.offset_secs.is_finite() {
                         clip.offset_secs = 0.0;
@@ -526,6 +546,58 @@ mod tests {
             copied.source_window_secs,
             Some(expected),
             "looped copy must store one cycle, not the four-cycle span"
+        );
+    }
+
+    #[test]
+    fn decode_clamps_looped_clip_lengths_to_the_iteration_cap() {
+        // Foreign clipboard JSON can carry a looped clip whose length is
+        // astronomically past the playback iteration cap; pasting it must
+        // not hand the timeline painters an effectively unbounded loop.
+        let mut project = crate::empty_project();
+        let track = project.tracks[0].id;
+        let audio_id = project
+            .add_audio_clip(track, "Loop", "loop.wav", 0, 960)
+            .unwrap();
+        {
+            let clip = project.audio_clip_mut(track, audio_id).unwrap();
+            clip.looped = true;
+            clip.loop_length_ticks = Some(960);
+            clip.length_ticks = u64::MAX;
+        }
+        let midi_id = project.add_clip(track, "Loop", 0, 960).unwrap();
+        {
+            let clip = project.clip_mut(track, midi_id).unwrap();
+            clip.looped = true;
+            clip.loop_length_ticks = Some(480);
+            clip.length_ticks = u64::MAX;
+        }
+        let item = ClipboardItem::from_clips(
+            &project,
+            &[
+                (track, SelectedClip::Audio(audio_id)),
+                (track, SelectedClip::Midi(midi_id)),
+            ],
+        )
+        .expect("clips copy");
+        let decoded = ClipboardItem::decode(&item.encode()).expect("decodes");
+        let ClipboardItem::Clips(entries) = decoded else {
+            panic!("expected clips");
+        };
+        let mut lengths = Vec::new();
+        for entry in &entries {
+            match &entry.data {
+                CopiedClipData::Audio(clip) => lengths.push(clip.length_ticks),
+                CopiedClipData::Midi(clip) => lengths.push(clip.length_ticks),
+            }
+        }
+        assert_eq!(
+            lengths,
+            vec![
+                960 * daw_core::MAX_LOOP_ITERATIONS_PER_CLIP,
+                480 * daw_core::MAX_LOOP_ITERATIONS_PER_CLIP
+            ],
+            "looped lengths clamp to cycle * iteration cap on decode"
         );
     }
 

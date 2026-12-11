@@ -2782,7 +2782,11 @@ Double-click or press F2 to rename · right-click for track options"
                                                     continue;
                                                 }
                                                 let mut iter_start = 0_u64;
-                                                while iter_start < clip.length_ticks {
+                                                let mut painted = 0_u64;
+                                                while iter_start < clip.length_ticks
+                                                    && painted
+                                                        < daw_core::MAX_LOOP_ITERATIONS_PER_CLIP
+                                                {
                                                     let s = iter_start + n.start_tick;
                                                     let e = (s + n.duration_ticks)
                                                         .min(iter_start + cycle)
@@ -2790,7 +2794,8 @@ Double-click or press F2 to rename · right-click for track options"
                                                     if e > s {
                                                         draw_note(s, e, n.pitch);
                                                     }
-                                                    iter_start += cycle;
+                                                    iter_start = iter_start.saturating_add(cycle);
+                                                    painted += 1;
                                                 }
                                             }
                                         } else {
@@ -5558,7 +5563,8 @@ fn draw_arranged_waveform(
         let len = clip.length_ticks.max(1);
         let window = clip.source_duration_secs(tempo);
         let mut seg_start = 0_u64;
-        while seg_start < len {
+        let mut painted = 0_u64;
+        while seg_start < len && painted < daw_core::MAX_LOOP_ITERATIONS_PER_CLIP {
             let seg_end = (seg_start + cycle).min(len);
             let x0 = rect.left() + rect.width() * (seg_start as f32 / len as f32);
             let x1 = rect.left() + rect.width() * (seg_end as f32 / len as f32);
@@ -5581,6 +5587,7 @@ fn draw_arranged_waveform(
                 color,
             );
             seg_start = seg_end;
+            painted += 1;
         }
         return;
     }
@@ -6419,7 +6426,10 @@ fn paint_loop_dividers(
     }
     let stroke = egui::Stroke::new(1.0, egui::Color32::from_white_alpha(80));
     let mut boundary = cycle_ticks;
-    while boundary < length_ticks {
+    // Cap at the playback iteration budget: a crafted/huge length must
+    // never turn painting into an unbounded loop.
+    let mut painted = 0_u64;
+    while boundary < length_ticks && painted < daw_core::MAX_LOOP_ITERATIONS_PER_CLIP {
         let x = cr.left() + cr.width() * (boundary as f32 / length_ticks as f32);
         let mut y = cr.top() + 2.0;
         while y < cr.bottom() - 2.0 {
@@ -6427,7 +6437,8 @@ fn paint_loop_dividers(
             painter.line_segment([egui::pos2(x, y), egui::pos2(x, seg_end)], stroke);
             y += 7.0;
         }
-        boundary += cycle_ticks;
+        boundary = boundary.saturating_add(cycle_ticks);
+        painted += 1;
     }
 }
 
