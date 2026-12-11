@@ -23,6 +23,7 @@ mod limiter;
 pub mod presets;
 mod reverb;
 pub mod sampler;
+mod saturator;
 
 pub use chorus::Chorus;
 pub use compressor::{Compressor, gain_reduction};
@@ -41,6 +42,7 @@ pub use keys::FmKeys;
 pub use limiter::Limiter;
 pub use reverb::Reverb;
 pub use sampler::Sampler;
+pub use saturator::Saturator;
 
 pub const VENDOR: &str = "OverDAW";
 pub const URL: &str = "https://github.com/overdaw";
@@ -61,6 +63,8 @@ pub const DRUMS_ID: &str = "org.overdaw.drums";
 pub const SAMPLER_ID: &str = "org.overdaw.sampler";
 /// Built-in 16-pad multi-sample drum rack's plug-in id.
 pub const DRUM_RACK_ID: &str = "org.overdaw.drum-rack";
+/// Built-in saturator's plug-in id.
+pub const SATURATOR_ID: &str = "org.overdaw.saturator";
 
 /// Saved-state bytes for a built-in plug-in with some parameters changed from their
 /// defaults, e.g. a 100 %-wet reverb for a return track. `None` for unknown plug-ins.
@@ -77,6 +81,7 @@ pub fn preset_state(plugin_id: &str, overrides: &[(u32, f64)]) -> Option<Vec<u8>
         Limiter::INFO,
         Sampler::INFO,
         DrumRack::INFO,
+        Saturator::INFO,
     ]
     .into_iter()
     .find(|info| info.id == plugin_id)?
@@ -137,6 +142,7 @@ impl OverDawFactory {
                 Self::entry::<Limiter>(),
                 Self::entry::<Sampler>(),
                 Self::entry::<DrumRack>(),
+                Self::entry::<Saturator>(),
             ],
         }
     }
@@ -234,6 +240,7 @@ mod tests {
             &Eq::INFO,
             &Limiter::INFO,
             &Sampler::INFO,
+            &Saturator::INFO,
         ] {
             assert!(
                 info.params.len() <= MAX_PARAMS,
@@ -741,6 +748,10 @@ mod tests {
         assert_eq!(Eq::new(SR, 512).tail_frames(&defaults::<Eq>()), 0);
         assert_eq!(
             Compressor::new(SR, 512).tail_frames(&defaults::<Compressor>()),
+            0
+        );
+        assert_eq!(
+            Saturator::new(SR, 512).tail_frames(&defaults::<Saturator>()),
             0
         );
     }

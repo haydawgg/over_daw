@@ -18,6 +18,7 @@ const LIMITER: &str = "org.overdaw.limiter";
 const REVERB: &str = "org.overdaw.reverb";
 const DELAY: &str = "org.overdaw.delay";
 const SAMPLER: &str = "org.overdaw.sampler";
+const SATURATOR: &str = "org.overdaw.saturator";
 
 /// Every factory preset, grouped by plug-in in display order.
 pub const FACTORY_PRESETS: &[FactoryPreset] = &[
@@ -226,6 +227,22 @@ pub const FACTORY_PRESETS: &[FactoryPreset] = &[
         name: "Dark Pluck",
         params: &[(6, 0.01), (8, 0.0), (9, 0.4), (10, 1800.0), (11, 0.4)],
     },
+    // Saturator: Drive 0, Mix 1, Tone 2, Output 3.
+    FactoryPreset {
+        plugin_id: SATURATOR,
+        name: "Warm Tape",
+        params: &[(0, 8.0), (1, 0.85), (2, 0.75), (3, -3.0)],
+    },
+    FactoryPreset {
+        plugin_id: SATURATOR,
+        name: "Gentle Glue",
+        params: &[(0, 3.0), (1, 0.5), (2, 0.9)],
+    },
+    FactoryPreset {
+        plugin_id: SATURATOR,
+        name: "Heavy Filth",
+        params: &[(0, 24.0), (2, 0.35), (3, -6.0)],
+    },
 ];
 
 /// Factory presets available for one plug-in, in display order.
@@ -241,7 +258,9 @@ pub fn factory_presets_for(plugin_id: &str) -> Vec<&'static FactoryPreset> {
 mod tests {
     use super::*;
     use crate::framework::Kernel;
-    use crate::{Chorus, Compressor, Delay, Drums, Eq, FmKeys, Limiter, Reverb, Sampler};
+    use crate::{
+        Chorus, Compressor, Delay, Drums, Eq, FmKeys, Limiter, Reverb, Sampler, Saturator,
+    };
 
     #[test]
     fn factory_presets_match_real_plugins_and_in_range_params() {
@@ -255,6 +274,7 @@ mod tests {
             Eq::INFO,
             Limiter::INFO,
             Sampler::INFO,
+            Saturator::INFO,
         ];
         for preset in FACTORY_PRESETS {
             let info = infos
