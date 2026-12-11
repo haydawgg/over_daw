@@ -616,49 +616,95 @@ mod onnx_impl {
         .map_err(|err| msg(format!("ONNX Runtime init failed: {err}")))
     }
 
-    /// Builds a CPU session (plus CUDA first when the `cuda` feature is on).
+    /// Builds a session on the best available execution provider.
+    ///
+    /// Provider probing happens ONCE per process (the winner — and failures
+    /// before it — are cached), so a machine without the preferred EP does
+    /// not pay a failed `commit_from_file` per model per stem.
+    /// `OVERDAW_ONNX_PROVIDER=cpu|cuda|directml|coreml|rocm|migraphx`
+    /// overrides the choice at runtime.
+    #[allow(
+        clippy::vec_init_then_push,
+        reason = "provider trials are cfg-gated per platform/EP"
+    )]
     pub fn load_onnx_session(path: &Path) -> Result<ort::session::Session> {
         use ort::ep::CPU;
         let env = ort_environment()?;
-        let cpu = || CPU::default().build();
-        let build = |providers: Vec<_>| -> Result<ort::session::Session> {
-            let builder = ort::session::Session::builder(env)
-                .map_err(|err| msg(format!("ONNX session builder failed: {err}")))?;
-            let mut builder = builder
-                .with_execution_providers(providers)
-                .map_err(|err| msg(format!("ONNX session options failed: {err}")))?;
-            builder.commit_from_file(path).map_err(|err| {
-                msg(format!(
-                    "could not load ONNX model {}: {err}",
-                    path.display()
-                ))
-            })
-        };
+        let cpu = || CPU::default().with_arena_allocator(true).build();
+        let build =
+            |providers: Vec<ort::ep::ExecutionProviderDispatch>| -> Result<ort::session::Session> {
+                let builder = ort::session::Session::builder(env)
+                    .map_err(|err| msg(format!("ONNX session builder failed: {err}")))?;
+                let mut builder = builder
+                    .with_execution_providers(providers)
+                    .map_err(|err| msg(format!("ONNX session options failed: {err}")))?;
+                builder = builder
+                    .with_intra_op_spinning(false)
+                    .map_err(|err| msg(format!("ONNX session options failed: {err}")))?;
+                builder.commit_from_file(path).map_err(|err| {
+                    msg(format!(
+                        "could not load ONNX model {}: {err}",
+                        path.display()
+                    ))
+                })
+            };
+
+        #[allow(clippy::type_complexity)]
+        let mut trials: Vec<(&str, Box<dyn Fn() -> ort::ep::ExecutionProviderDispatch>)> =
+            Vec::new();
         #[cfg(feature = "cuda")]
-        {
-            let providers = vec![ort::ep::CUDA::default().build(), cpu()];
-            match build(providers) {
-                Ok(session) => return Ok(session),
-                Err(err) => {
-                    // GPU unavailable at runtime: retry on CPU rather than fail.
-                    eprintln!("overdaw: CUDA EP unavailable ({err}); using CPU");
-                }
-            }
-        }
+        trials.push(("cuda", Box::new(|| ort::ep::CUDA::default().build())));
         #[cfg(all(feature = "directml", target_os = "windows"))]
-        {
-            let providers = vec![ort::ep::DirectML::default().build(), cpu()];
-            match build(providers) {
-                Ok(session) => return Ok(session),
-                Err(err) => eprintln!("overdaw: DirectML EP unavailable ({err}); using CPU"),
-            }
-        }
+        trials.push((
+            "directml",
+            Box::new(|| ort::ep::DirectML::default().build()),
+        ));
         #[cfg(all(feature = "coreml", target_os = "macos"))]
-        {
-            let providers = vec![ort::ep::CoreML::default().build(), cpu()];
-            match build(providers) {
-                Ok(session) => return Ok(session),
-                Err(err) => eprintln!("overdaw: CoreML EP unavailable ({err}); using CPU"),
+        trials.push(("coreml", Box::new(|| ort::ep::CoreML::default().build())));
+        #[cfg(all(feature = "rocm", target_os = "linux"))]
+        trials.push(("rocm", Box::new(|| ort::ep::ROCm::default().build())));
+        #[cfg(all(feature = "migraphx", target_os = "linux"))]
+        trials.push((
+            "migraphx",
+            Box::new(|| ort::ep::MIGraphX::default().build()),
+        ));
+
+        let override_name = std::env::var("OVERDAW_ONNX_PROVIDER")
+            .ok()
+            .map(|v| v.trim().to_ascii_lowercase())
+            .filter(|v| !v.is_empty());
+        if override_name.as_deref() == Some("cpu") {
+            return build(vec![cpu()]);
+        }
+
+        static PROVIDER_CACHE: OnceLock<std::sync::Mutex<Option<usize>>> = OnceLock::new();
+        let cache = PROVIDER_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+        // An explicit override always scans from the first trial (the
+        // cached winner may sit later in the list than the wanted EP).
+        let start_idx = if override_name.is_some() {
+            0
+        } else {
+            cache
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .unwrap_or(0)
+                .min(trials.len().saturating_sub(1))
+        };
+
+        for (idx, (name, make)) in trials.iter().enumerate().skip(start_idx) {
+            if let Some(want) = &override_name
+                && want != name
+            {
+                continue;
+            }
+            match build(vec![make(), cpu()]) {
+                Ok(session) => {
+                    *cache.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(idx);
+                    return Ok(session);
+                }
+                Err(err) => {
+                    eprintln!("overdaw: {name} EP unavailable ({err}); trying next provider");
+                }
             }
         }
         build(vec![cpu()])

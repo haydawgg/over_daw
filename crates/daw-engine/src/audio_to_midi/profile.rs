@@ -87,7 +87,24 @@ impl StemProfile {
         };
 
         let mono = audio.mono();
-        let (brightness_hz, noisiness, low_energy_ratio) = spectral_features(&mono, sample_rate);
+        // Per-channel spectra averaged (power-domain features must never be
+        // computed on a waveform mono sum, which cancels stereo content).
+        let (brightness_hz, noisiness, low_energy_ratio) = {
+            let mut acc = (0.0_f32, 0.0_f32, 0.0_f32);
+            let mut n = 0.0_f32;
+            for channel in &audio.channels {
+                let (b, nz, lo) = spectral_features(channel, sample_rate);
+                acc.0 += b;
+                acc.1 += nz;
+                acc.2 += lo;
+                n += 1.0;
+            }
+            if n > 0.0 {
+                (acc.0 / n, acc.1 / n, acc.2 / n)
+            } else {
+                spectral_features(&mono, sample_rate)
+            }
+        };
         let attack_sharpness = envelope_attack_sharpness(&mono, sample_rate);
         let (sustain_ratio, polyphony, median_pitch) = note_features(notes);
 
@@ -107,6 +124,23 @@ impl StemProfile {
     }
 }
 
+impl StemProfile {
+    /// Neutral audio features with real note-derived features — for
+    /// multi-instrument tracks, where analyzing the full mix per track
+    /// would assign every track the mix's loudness/brightness.
+    #[cfg(feature = "onnx")]
+    #[must_use]
+    pub(crate) fn from_notes(notes: &[TranscribedNote]) -> Self {
+        let (sustain_ratio, polyphony, median_pitch) = note_features(notes);
+        Self {
+            sustain_ratio,
+            polyphony,
+            median_pitch,
+            ..Self::default()
+        }
+    }
+}
+
 fn spectral_features(mono: &[f32], sample_rate: u32) -> (f32, f32, f32) {
     const FFT_N: usize = 2_048;
     if mono.len() < FFT_N {
@@ -118,7 +152,7 @@ fn spectral_features(mono: &[f32], sample_rate: u32) -> (f32, f32, f32) {
             0.5 - 0.5 * phase.cos()
         })
         .collect();
-    let stride = (mono.len() / 24).max(FFT_N);
+    let stride = (mono.len() / 4000).max(FFT_N);
     let bin_hz = sample_rate as f32 / FFT_N as f32;
     let mut buf = vec![0.0_f32; FFT_N];
     let mut mags = vec![0.0_f32; FFT_N / 2];
@@ -141,6 +175,7 @@ fn spectral_features(mono: &[f32], sample_rate: u32) -> (f32, f32, f32) {
             fft_magnitudes(&buf, &mut mags);
             let mut mag_sum = 0.0_f64;
             let mut freq_sum = 0.0_f64;
+            let mut band_mag_sum = 0.0_f64;
             let mut log_sum = 0.0_f64;
             let mut flat_bins = 0_usize;
             for (bin, &mag) in mags.iter().enumerate().skip(1) {
@@ -154,13 +189,14 @@ fn spectral_features(mono: &[f32], sample_rate: u32) -> (f32, f32, f32) {
                     low_power += p;
                 }
                 if (200.0..=8_000.0).contains(&freq) {
+                    band_mag_sum += m;
                     log_sum += (m.max(1e-9)).ln();
                     flat_bins += 1;
                 }
             }
             if mag_sum > 1e-9 && flat_bins > 0 {
                 let centroid = freq_sum / mag_sum;
-                let arith = mag_sum / (mags.len() - 1) as f64;
+                let arith = band_mag_sum / flat_bins as f64;
                 let geom = (log_sum / flat_bins as f64).exp();
                 let flatness = (geom / arith.max(1e-9)).clamp(0.0, 1.0);
                 weighted_centroid += centroid * energy;
@@ -226,18 +262,16 @@ fn note_features(notes: &[TranscribedNote]) -> (f32, f32, u8) {
     let median_dur = durs[durs.len() / 2];
     let sustain_ratio = (median_dur / 0.8).clamp(0.0, 1.0) as f32;
 
+    let mut starts: Vec<f64> = notes.iter().map(|n| n.start_secs).collect();
+    let mut ends: Vec<f64> = notes.iter().map(|n| n.end_secs).collect();
+    starts.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    ends.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let mut overlap_sum = 0_usize;
-    for (idx, note) in notes.iter().enumerate() {
+    for note in notes {
         let mid = 0.5 * (note.start_secs + note.end_secs);
-        let mut active = 0_usize;
-        let lo = idx.saturating_sub(24);
-        let hi = (idx + 24).min(notes.len());
-        for other in &notes[lo..hi] {
-            if other.start_secs <= mid && other.end_secs >= mid {
-                active += 1;
-            }
-        }
-        overlap_sum += active.max(1);
+        let started = starts.partition_point(|&t| t <= mid);
+        let ended = ends.partition_point(|&t| t < mid);
+        overlap_sum += started.saturating_sub(ended).max(1);
     }
     let polyphony = overlap_sum as f32 / notes.len() as f32;
     (sustain_ratio, polyphony, median_pitch)
@@ -343,6 +377,9 @@ impl InstrumentRole {
     pub const fn gm_program(self) -> u8 {
         match self {
             Self::AcousticKit | Self::LoFiKit => 0,
+            // Matches the review UI's "GM Drum Kit (808 / Electronic)"
+            // choice (bank 128, program 25); melodic program 25 is a
+            // different bank, so there is no collision.
             Self::Electronic808Kit | Self::CrispDanceKit => 25,
             Self::Sub808Bass => 38,
             Self::WarmElectricBass => 33,
@@ -385,7 +422,10 @@ impl InstrumentRole {
                 }
             }
             StemKind::Bass => {
-                if p.brightness_hz < 280.0 || p.low_energy_ratio > 0.55 {
+                // Sub-808 requires ALL of: low register, sub-heavy spectrum,
+                // and sustained notes. Low-energy alone fires for nearly
+                // every real bass (fundamentals sit under 95 Hz).
+                if p.low_energy_ratio > 0.55 && p.median_pitch <= 40 && p.sustain_ratio >= 0.45 {
                     Self::Sub808Bass
                 } else if p.brightness_hz > 650.0 || p.noisiness > 0.18 {
                     Self::SynthBass
@@ -553,7 +593,7 @@ pub fn configure_track_for_role(
         }
         InstrumentRole::WarmElectricBass => {
             track.patch = SynthPatch {
-                waveform: Waveform::Saw,
+                waveform: Waveform::Sine,
                 adsr: AdsrParams {
                     attack_secs: 0.006,
                     decay_secs: 0.24,
@@ -564,7 +604,7 @@ pub fn configure_track_for_role(
             };
             track.filter = FilterParams {
                 enabled: true,
-                cutoff_hz: cutoff_hint.clamp(350.0, 1_100.0),
+                cutoff_hz: cutoff_hint.clamp(700.0, 1_100.0),
                 resonance: 0.18,
             };
             track
@@ -605,7 +645,7 @@ pub fn configure_track_for_role(
                 (2, 0.28),
                 (3, 2.0),
                 (4, 0.95),
-                (5, 0.08),
+                (5, 0.30),
                 (6, 220.0),
                 (7, 0.8),
                 (8, 3.0),
@@ -625,7 +665,7 @@ pub fn configure_track_for_role(
                 (2, 0.45),
                 (3, 3.0),
                 (4, 1.3),
-                (5, 0.22),
+                (5, 0.40),
                 (6, 260.0),
                 (7, 0.75),
                 (8, 4.0),
@@ -676,7 +716,7 @@ pub fn configure_track_for_role(
                 (2, 0.65),
                 (3, 2.0),
                 (4, 2.1),
-                (5, 0.15),
+                (5, 0.45),
                 (6, 360.0),
                 (7, 0.85),
                 (8, 4.0),
@@ -776,7 +816,7 @@ pub fn configure_track_for_role(
         }
         InstrumentRole::SynthPluck => {
             track.patch = SynthPatch {
-                waveform: Waveform::Saw,
+                waveform: Waveform::Square,
                 adsr: AdsrParams {
                     attack_secs: 0.003,
                     decay_secs: 0.18,
@@ -827,7 +867,7 @@ pub fn configure_track_for_role(
             };
             track.filter = FilterParams {
                 enabled: true,
-                cutoff_hz: cutoff_hint.clamp(1_100.0, 3_600.0),
+                cutoff_hz: cutoff_hint.clamp(1_100.0, 6_000.0),
                 resonance: 0.16,
             };
             track
@@ -839,7 +879,7 @@ pub fn configure_track_for_role(
         }
         InstrumentRole::VocalHarmony => {
             track.patch = SynthPatch {
-                waveform: Waveform::Saw,
+                waveform: Waveform::Sine,
                 adsr: AdsrParams {
                     attack_secs: 0.16,
                     decay_secs: 0.35,
@@ -850,7 +890,7 @@ pub fn configure_track_for_role(
             };
             track.filter = FilterParams {
                 enabled: true,
-                cutoff_hz: cutoff_hint.clamp(1_000.0, 2_800.0),
+                cutoff_hz: cutoff_hint.clamp(1_000.0, 5_000.0),
                 resonance: 0.12,
             };
             track
@@ -868,8 +908,8 @@ pub fn configure_track_for_role(
         } else {
             0.0
         };
-        let gain = 0.78 * 10.0_f32.powf(rel_db / 20.0);
-        track.volume = gain.clamp(0.25, 1.15);
+        let gain = 1.0 * 10.0_f32.powf(rel_db / 20.0);
+        track.volume = gain.clamp(0.1, 1.5);
         // Keep kick/bass centered; preserve stereo placement on melodic stems.
         let pan_scale = match role {
             InstrumentRole::AcousticKit

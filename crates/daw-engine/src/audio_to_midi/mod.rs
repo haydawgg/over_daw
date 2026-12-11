@@ -202,6 +202,8 @@ pub struct ImportResult {
     pub detected_key: Option<KeyEstimate>,
     /// Variable tempo drift points (Batch 3); empty for steady-tempo songs.
     pub tempo_points: Vec<daw_core::TempoPoint>,
+    /// Non-fatal provenance warnings (backend fallbacks), shown in review.
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -312,6 +314,15 @@ pub fn apply_import_result_with_options(
     }
 
     if options.replace_existing_tracks {
+        let old_ids: Vec<u64> = project.tracks.iter().map(|t| t.id).collect();
+        project.midi_mappings.retain(|mapping| {
+            daw_core::midi_target_track_id(&mapping.target).is_none_or(|id| !old_ids.contains(&id))
+                && !matches!(
+                    &mapping.target,
+                    daw_core::MidiLearnTarget::TrackSend { return_id, .. }
+                        if old_ids.contains(return_id)
+                )
+        });
         project.tracks.clear();
         project.tempo_points.clear();
         project.markers.clear();
@@ -329,13 +340,41 @@ pub fn apply_import_result_with_options(
     });
     // Batch 3: a detected variable tempo map replaces the single-BPM adoption
     // when the user opted in to following tempo drift.
+    // One global beat-phase shift for notes, bends, audio, and tempo
+    // points alike; computed here so tempo adoption uses the same value.
+    let phase_shift = if options.align_to_beat && result.beat_phase_secs.is_finite() {
+        result
+            .beat_phase_secs
+            .clamp(0.0, result.duration_secs.max(0.0))
+    } else {
+        0.0
+    };
     let follow_drift =
         options.adopt_bpm && options.follow_tempo_drift && !result.tempo_points.is_empty();
     if follow_drift {
+        let before = project.tempo_map();
         if let Some(bpm) = result.bpm {
             project.transport.bpm = clamp_bpm(bpm);
         }
-        project.tempo_points = result.tempo_points.clone();
+        project.tempo_points = if phase_shift > 0.0 {
+            let detected_bpm = result.bpm.unwrap_or(project.transport.bpm);
+            let detected = daw_core::TempoMap::new(detected_bpm, &result.tempo_points);
+            result
+                .tempo_points
+                .iter()
+                .map(|point| daw_core::TempoPoint {
+                    tick: detected.seconds_to_tick(
+                        (detected.tick_to_seconds(point.tick) - phase_shift).max(0.0),
+                    ),
+                    bpm: point.bpm,
+                })
+                .collect()
+        } else {
+            result.tempo_points.clone()
+        };
+        // Existing fixed-tempo clips keep their played seconds under the
+        // new map, exactly as the single-BPM adoption below does.
+        project.retime_audio_for_tempo(&before);
     } else if options.adopt_bpm
         && !has_musical_content
         && project.tempo_points.is_empty()
@@ -359,11 +398,6 @@ pub fn apply_import_result_with_options(
 
     let tempo = project.tempo_map();
     let bar_ticks = project.transport.time_signature.ticks_per_bar().max(1);
-    let phase_shift = if options.align_to_beat {
-        result.beat_phase_secs
-    } else {
-        0.0
-    };
 
     let mut created = Vec::new();
     let mut max_end_bars: u32 = 4;
@@ -403,6 +437,11 @@ pub fn apply_import_result_with_options(
         let Some(track_id) = project.add_track(track_label) else {
             break;
         };
+        // A sampled kit is only used when it actually covers the stem's
+        // notes; otherwise the chosen pitches would silently vanish.
+        let sampled_ok = stem.extracted_drum_kit.as_ref().is_some_and(|kit| {
+            !kit.remapped_notes.is_empty() && kit.remapped_notes.len() * 2 >= stem.notes.len()
+        });
         if let Some(track) = project.track_mut(track_id) {
             match choice {
                 InstrumentChoice::BuiltIn(role) => {
@@ -415,7 +454,7 @@ pub fn apply_import_result_with_options(
                     );
                 }
                 InstrumentChoice::GmSoundFont { program, drum_mode } => {
-                    if let Some(sf2) = &options.soundfont_path {
+                    if let Some(sf2) = options.soundfont_path.as_ref().filter(|p| p.is_file()) {
                         configure_track_for_gm(
                             track,
                             sf2,
@@ -444,7 +483,7 @@ pub fn apply_import_result_with_options(
                         reference_lufs,
                         options.match_mix_levels,
                     );
-                    if let Some(kit) = &stem.extracted_drum_kit {
+                    if sampled_ok && let Some(kit) = &stem.extracted_drum_kit {
                         track.clap_instrument = Some(kit.plugin_config.clone());
                     }
                 }
@@ -522,23 +561,41 @@ pub fn apply_import_result_with_options(
         }
 
         let chosen_notes: &[TranscribedNote] = match choice {
-            InstrumentChoice::SampledDrumKit => stem
-                .extracted_drum_kit
-                .as_ref()
-                .map_or(&stem.notes, |kit| &kit.remapped_notes),
+            InstrumentChoice::SampledDrumKit if sampled_ok => {
+                &stem
+                    .extracted_drum_kit
+                    .as_ref()
+                    .expect("coverage checked above")
+                    .remapped_notes
+            }
             _ => &stem.notes,
         };
-        let midi_notes = notes_to_midi_notes_aligned(
-            chosen_notes,
-            &tempo,
-            phase_shift,
-            options.quantize_strength,
-        );
+        // "Gentle" (0.5) maps per kind: drums strict, pitched stems gentle,
+        // vocals/other light — one global strength is wrong in both
+        // directions. Off (0) and Strict (1) apply uniformly as chosen.
+        let eff_quantize = if (options.quantize_strength - 0.5).abs() < 1e-6 {
+            match stem.kind {
+                StemKind::Drums => 1.0,
+                StemKind::Bass | StemKind::Piano | StemKind::Guitar => 0.5,
+                StemKind::Vocals | StemKind::Other => 0.25,
+            }
+        } else {
+            options.quantize_strength
+        };
+        let midi_notes =
+            notes_to_midi_notes_aligned(chosen_notes, &tempo, phase_shift, eff_quantize);
+        let last_bend_tick = stem
+            .control_events
+            .iter()
+            .map(|&(secs, _, _)| tempo.seconds_to_tick((secs - phase_shift).max(0.0)))
+            .max()
+            .map_or(0, |t| t + 1);
         let last_tick = midi_notes
             .iter()
             .map(|&(_, _, start, dur)| start.saturating_add(dur))
             .max()
-            .unwrap_or(0);
+            .unwrap_or(0)
+            .max(last_bend_tick);
         let bars = last_tick.div_ceil(bar_ticks).max(1);
         max_end_bars = max_end_bars.max(u32::try_from(bars).unwrap_or(u32::MAX));
         let clip_len = bars.saturating_mul(bar_ticks).max(1);
@@ -677,6 +734,7 @@ mod tests {
             transcriber_label: "stub".to_owned(),
             detected_key: None,
             tempo_points: Vec::new(),
+            warnings: Vec::new(),
         }
     }
 
@@ -790,6 +848,7 @@ mod tests {
             transcriber_label: "stub".to_owned(),
             detected_key: None,
             tempo_points: Vec::new(),
+            warnings: Vec::new(),
         };
         let created = apply_import_result(&mut project, &result, false, false);
         assert_eq!(created.len(), 1);
@@ -862,11 +921,16 @@ mod tests {
         result.stems[3].gm_program = 0;
         result.stems[3].is_drum = false;
         let mut project = empty_project();
+        // The GM choice requires an existing .sf2 file (stale paths fall
+        // back to the built-in instead of rendering silent tracks).
+        let sf2_dir = tempfile::tempdir().unwrap();
+        let sf2_path = sf2_dir.path().join("MuseScore_General.sf2");
+        std::fs::write(&sf2_path, b"RIFFfake").unwrap();
         let created = apply_import_result_with_options(
             &mut project,
             &result,
             &ImportOptions {
-                soundfont_path: Some(PathBuf::from("/tmp/MuseScore_General.sf2")),
+                soundfont_path: Some(sf2_path),
                 track_choices: vec![
                     InstrumentChoice::Skip,
                     InstrumentChoice::Skip,

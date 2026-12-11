@@ -56,6 +56,8 @@ impl PipelineConfig {
 
 #[derive(Debug, Clone)]
 pub enum PipelineProgress {
+    /// Non-fatal backend fallback notice (shown immediately, kept in the result).
+    Warning(String),
     Downloading(f32),
     SeparatingStems(f32),
     TranscribingStem(StemKind, f32),
@@ -152,11 +154,29 @@ fn rhythm_mix(stems: &[super::Stem]) -> Option<AudioBuffer> {
     if frames == 0 {
         return None;
     }
+    // RMS-normalize each stem before summing (drums weighted higher), so a
+    // loud sustained bass cannot mask kick transients in the flux.
     let mut mono = vec![0.0_f32; frames];
     for buf in rhythm {
         let m = buf.mono();
+        let rms = (m[..frames.min(m.len())]
+            .iter()
+            .map(|&s| f64::from(s * s))
+            .sum::<f64>()
+            / frames.max(1) as f64)
+            .sqrt();
+        let weight = if buf.sample_rate > 0
+            && stems
+                .iter()
+                .any(|s| s.kind == StemKind::Drums && std::ptr::eq(&s.audio, buf))
+        {
+            1.5
+        } else {
+            1.0
+        };
+        let scale = if rms > 1e-6 { weight / rms as f32 } else { 0.0 };
         for (dst, &src) in mono.iter_mut().zip(m.iter().take(frames)) {
-            *dst += src;
+            *dst += src * scale;
         }
     }
     Some(AudioBuffer::new(first.sample_rate, vec![mono]))
@@ -173,7 +193,9 @@ pub fn run_pipeline(
         let _ = progress.send(event);
     };
     check_cancelled(cancel)?;
-    if let SeparatorBackend::Api { endpoint } = &config.backend {
+    if config.mode == TranscriptionMode::SixStemHybrid
+        && let SeparatorBackend::Api { endpoint } = &config.backend
+    {
         if endpoint.trim().is_empty() {
             return Err(msg("remote API selected but no endpoint configured: \
                  enter the stem-separation service URL in the import panel"));
@@ -247,6 +269,7 @@ pub fn run_pipeline(
             transcriber_label: "MuScriptor Small ONNX".to_owned(),
             detected_key,
             tempo_points,
+            warnings: Vec::new(),
         });
     }
 
@@ -257,6 +280,14 @@ pub fn run_pipeline(
     check_cancelled(cancel)?;
     if stems.is_empty() {
         return Err(msg("stem separation produced no stems"));
+    }
+    let mut warnings: Vec<String> = Vec::new();
+    let separator_label = separator.effective_label();
+    if separator_label.contains("unavailable") {
+        warnings.push(format!("Stem separation: {separator_label}"));
+        send(PipelineProgress::Warning(format!(
+            "Stem separation fell back: {separator_label}"
+        )));
     }
 
     // Estimate BPM + beat phase from Drums+Bass audio (falling back to full mix).
@@ -284,7 +315,7 @@ pub fn run_pipeline(
             prepared_owned = prepare_for_transcription_with_cancel(&stem.audio, cancel)?;
             &prepared_owned
         };
-        let output = transcribe_stem_detailed(
+        let mut output = transcribe_stem_detailed(
             stem.kind,
             prepared,
             melodic,
@@ -294,6 +325,17 @@ pub fn run_pipeline(
                 send(PipelineProgress::TranscribingStem(stem.kind, frac));
             },
         )?;
+        if let Some(warning) = &output.warning
+            && !warnings.contains(warning)
+        {
+            warnings.push(warning.clone());
+            send(PipelineProgress::Warning(warning.clone()));
+        }
+        // Pre-cleanup (overlap trim + guitar cap, no key pruning) so the
+        // profile/split below are measured on cleaned notes, not ghosts.
+        if stem.kind.is_melodic() {
+            super::cleanup_melodic_notes(stem.kind, &mut output.notes, None, false);
+        }
         for note in &output.notes {
             all_onsets.push(note.start_secs);
             if stem.kind == StemKind::Drums {
@@ -315,25 +357,52 @@ pub fn run_pipeline(
         if stem.kind == StemKind::Other
             && let Some((pad_notes, lead_notes)) = split_other_layers(&output.notes)
         {
-            let pad_profile = StemProfile::analyze(&stem.audio, &pad_notes);
-            let lead_profile = StemProfile::analyze(&stem.audio, &lead_notes);
-            let lead_role = if lead_profile.sustain_ratio < 0.32 {
-                InstrumentRole::SynthPluck
-            } else {
-                InstrumentRole::SynthLead
+            let mut pad_profile = StemProfile::analyze(&stem.audio, &pad_notes);
+            let mut lead_profile = StemProfile::analyze(&stem.audio, &lead_notes);
+            // Both layers were analyzed on the SAME unsplit audio: scale
+            // loudness by each layer's note-energy share so the pair sums
+            // to the stem level instead of double-counting it.
+            let energy_share = |ns: &[super::TranscribedNote]| -> f64 {
+                ns.iter()
+                    .map(|n| n.duration_secs() * (f64::from(n.velocity) / 127.0).powi(2))
+                    .sum()
+            };
+            let total_energy = energy_share(&pad_notes) + energy_share(&lead_notes);
+            if total_energy > 0.0 {
+                for (profile, layer_notes) in [
+                    (&mut pad_profile, &pad_notes),
+                    (&mut lead_profile, &lead_notes),
+                ] {
+                    let share = (energy_share(layer_notes) / total_energy).clamp(0.01, 1.0);
+                    let adj = (10.0 * share.log10()) as f32;
+                    profile.integrated_lufs += adj;
+                    profile.rms_db += adj;
+                }
+            }
+            let pad_role = InstrumentRole::classify(StemKind::Other, &pad_profile);
+            let lead_role = match InstrumentRole::classify(StemKind::Other, &lead_profile) {
+                InstrumentRole::StringsPad => {
+                    if lead_profile.sustain_ratio < 0.32 {
+                        InstrumentRole::SynthPluck
+                    } else {
+                        InstrumentRole::SynthLead
+                    }
+                }
+                role => role,
             };
             transcriptions.push(StemTranscription {
                 kind: StemKind::Other,
-                name: InstrumentRole::StringsPad.track_name().to_owned(),
-                role: InstrumentRole::StringsPad,
-                gm_program: InstrumentRole::StringsPad.gm_program(),
+                name: pad_role.track_name().to_owned(),
+                role: pad_role,
+                gm_program: pad_role.gm_program(),
                 is_drum: false,
                 profile: pad_profile,
                 notes: pad_notes,
                 control_events: Vec::new(),
-                // The saved stem WAV is the unsplit "Other" audio; attach it
-                // to the pad layer only so A/B tracks stay unique.
-                audio_stem_path: audio_stem_path.clone(),
+                // The saved WAV is the UNSPLIT stem audio: offering it as
+                // either layer's "original audio" would render the other
+                // layer twice. Offer it on neither split layer.
+                audio_stem_path: None,
                 extracted_drum_kit: None,
             });
             transcriptions.push(StemTranscription {
@@ -348,6 +417,25 @@ pub fn run_pipeline(
                 audio_stem_path: None,
                 extracted_drum_kit: None,
             });
+            // The saved WAV is the unsplit stem: keep it as its own
+            // review row so A/B comparison stays available and the file
+            // is not orphaned. Choosing it plays the original stem;
+            // the split layers above carry no audio path, so the other
+            // layer can never be rendered twice through it.
+            if audio_stem_path.is_some() {
+                transcriptions.push(StemTranscription {
+                    kind: StemKind::Other,
+                    name: format!("{} (Original Audio)", role.track_name()),
+                    role,
+                    gm_program: role.gm_program(),
+                    is_drum: false,
+                    profile,
+                    notes: Vec::new(),
+                    control_events: Vec::new(),
+                    audio_stem_path,
+                    extracted_drum_kit: None,
+                });
+            }
             continue;
         }
 
@@ -397,10 +485,11 @@ pub fn run_pipeline(
         beat_phase_secs,
         duration_secs,
         stems: transcriptions,
-        separator_label: separator.effective_label(),
+        separator_label,
         transcriber_label: melodic.effective_label(),
         detected_key,
         tempo_points,
+        warnings,
     })
 }
 

@@ -29,7 +29,7 @@ pub const MUSCRIPTOR_LM_FILE: &str = "muscriptor-small-lm.onnx";
 //   1004..=1131: PITCH (0..=127)
 //   1132: VELOCITY 0 (note-off), 1133: VELOCITY 1 (note-on)
 //   1134: TIE (end of tie prologue)
-//   1135..=1264: PROGRAM (0..=129; program 96 = drums)
+//   1135..=1264: PROGRAM (0..=129; encoded key 128 = drums, 96 is a real melodic program)
 //   1265..=1392: DRUM (0..=127, instantaneous GM percussion hit)
 const TOK_EOS: i64 = 1;
 const TOK_SHIFT_START: i64 = 3;
@@ -56,7 +56,7 @@ const LEAD_IN_SECS: f64 = 0.2;
 #[cfg(feature = "onnx")]
 const LEAD_IN_SAMPLES: usize = 3_200;
 #[cfg(feature = "onnx")]
-const MAX_TOKENS_PER_CHUNK: usize = 640;
+const MAX_TOKENS_PER_CHUNK: usize = 2000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TrackKey {
@@ -75,7 +75,7 @@ pub struct DecodedNote {
 /// Maps a General MIDI program (0..=127) + drum flag to OverDAW's `StemKind` and best `InstrumentRole`.
 #[must_use]
 pub fn classify_gm_program(program: u8, is_drum: bool) -> (StemKind, InstrumentRole, String) {
-    if is_drum || program == 96 {
+    if is_drum {
         return (
             StemKind::Drums,
             InstrumentRole::AcousticKit,
@@ -98,7 +98,10 @@ pub fn classify_gm_program(program: u8, is_drum: bool) -> (StemKind, InstrumentR
         32..=37 => (StemKind::Bass, InstrumentRole::WarmElectricBass),
         38 => (StemKind::Bass, InstrumentRole::Sub808Bass),
         39 => (StemKind::Bass, InstrumentRole::SynthBass),
-        40..=51 => (StemKind::Other, InstrumentRole::StringsPad),
+        // MT3 group representatives (violin/viola/cello/harp/ensemble...)
+        40..=43 | 46..=50 => (StemKind::Other, InstrumentRole::StringsPad),
+        44..=45 => (StemKind::Other, InstrumentRole::StringsPad),
+        51 => (StemKind::Other, InstrumentRole::StringsPad),
         52..=54 => (StemKind::Vocals, InstrumentRole::LeadVocal),
         55..=79 => (StemKind::Other, InstrumentRole::OrganBrass),
         80..=87 => (StemKind::Other, InstrumentRole::SynthLead),
@@ -132,8 +135,10 @@ pub fn decode_chunk_body(
     finished: &mut Vec<DecodedNote>,
 ) {
     let mut local_secs = 0.0_f64;
-    let mut program = 0_u8;
-    let mut vel_on = true;
+    // Reference OpenNoteTracker semantics: registers start unset per chunk
+    // and pitches are ignored unless both program and velocity are set.
+    let mut program: Option<u8> = None;
+    let mut vel_on: Option<bool> = None;
 
     for &tok in body_tokens {
         if tok == TOK_EOS {
@@ -141,33 +146,62 @@ pub fn decode_chunk_body(
         }
         match tok {
             TOK_SHIFT_START..=TOK_SHIFT_END => {
-                local_secs = ((tok - TOK_SHIFT_START) as f64 * 0.01).min(CHUNK_SECS);
+                let t = (tok - TOK_SHIFT_START) as f64 * 0.01;
+                if t > 0.0 {
+                    local_secs = t;
+                }
             }
             TOK_PROG_START..=TOK_PROG_END => {
-                program = (tok - TOK_PROG_START).min(127) as u8;
+                let raw = (tok - TOK_PROG_START) as u32;
+                // Keep the upstream encoding as the active key: 128 is
+                // the DRUM_PROGRAM sentinel and must round-trip through
+                // the tie prologue unchanged, while a real GM program 96
+                // ("FX 1 (rain)") stays melodic. 129 clamps into 127 only
+                // via the range cap below (masked upstream ideally).
+                program = Some(if raw == 128 { 128 } else { raw.min(127) as u8 });
             }
-            TOK_VEL_OFF => vel_on = false,
-            TOK_VEL_ON => vel_on = true,
+            TOK_VEL_OFF => vel_on = Some(false),
+            TOK_VEL_ON => vel_on = Some(true),
+            TOK_TIE => {
+                program = None;
+                vel_on = None;
+            }
             TOK_PITCH_START..=TOK_PITCH_END => {
+                // Events at/after the chunk window belong to the next chunk
+                // (reference drops t >= next_seek_time; clamping duplicated
+                // them at the seam).
+                if local_secs >= CHUNK_SECS {
+                    continue;
+                }
+                let (Some(prog), Some(on)) = (program, vel_on) else {
+                    continue;
+                };
                 let pitch = (tok - TOK_PITCH_START) as u8;
                 let now = chunk_start_secs + local_secs;
-                let is_drum = program == 96;
-                if vel_on {
-                    if let Some(prev_start) = active.insert((program, pitch), now)
+                let is_drum = prog == 128;
+                let track_program = if is_drum { 0 } else { prog };
+                if on {
+                    if let Some(prev_start) = active.insert((prog, pitch), now)
                         && now > prev_start + 0.01
                     {
                         finished.push(DecodedNote {
-                            track: TrackKey { is_drum, program },
+                            track: TrackKey {
+                                is_drum,
+                                program: track_program,
+                            },
                             pitch,
                             start_secs: prev_start,
                             end_secs: now,
                         });
                     }
-                } else if let Some(start) = active.remove(&(program, pitch))
+                } else if let Some(start) = active.remove(&(prog, pitch))
                     && now > start + 0.01
                 {
                     finished.push(DecodedNote {
-                        track: TrackKey { is_drum, program },
+                        track: TrackKey {
+                            is_drum,
+                            program: track_program,
+                        },
                         pitch,
                         start_secs: start,
                         end_secs: now,
@@ -175,6 +209,9 @@ pub fn decode_chunk_body(
                 }
             }
             TOK_DRUM_START..=TOK_DRUM_END => {
+                if local_secs >= CHUNK_SECS {
+                    continue;
+                }
                 let pitch = (tok - TOK_DRUM_START) as u8;
                 let now = chunk_start_secs + local_secs;
                 finished.push(DecodedNote {
@@ -195,24 +232,28 @@ pub fn decode_chunk_body(
 /// Estimates natural MIDI velocity (45..=118) for each decoded note from the full-mix RMS
 /// energy in a 40 ms window around the note's onset (since MuScriptor outputs binary velocity).
 #[cfg(feature = "onnx")]
-fn estimate_note_velocities(audio: &AudioBuffer, notes: &mut [TranscribedNote]) {
-    let mono = audio.mono();
-    let sr = f64::from(audio.sample_rate.max(1));
+fn note_window_rms(mono: &[f32], sr: f64, note: &TranscribedNote) -> f32 {
+    if mono.is_empty() {
+        return 0.0;
+    }
+    let win = (0.04 * sr).round() as usize;
+    let start = ((note.start_secs * sr).round() as usize).min(mono.len() - 1);
+    let end = (start + win).min(mono.len());
+    let slice = &mono[start..end];
+    (slice.iter().map(|s| s * s).sum::<f32>() / slice.len().max(1) as f32).sqrt()
+}
+
+/// Scales velocities against a GLOBAL peak (computed across all tracks),
+/// so cross-track dynamics survive — per-track peaks made every
+/// instrument's loudest note 118 regardless of its real level.
+#[cfg(feature = "onnx")]
+fn estimate_note_velocities(mono: &[f32], sr: f64, notes: &mut [TranscribedNote], peak_rms: f32) {
     if mono.is_empty() || notes.is_empty() {
         return;
     }
-    let win = (0.04 * sr).round() as usize;
-    let mut rms_vals = Vec::with_capacity(notes.len());
-    let mut peak_rms = 1e-6_f32;
-    for note in notes.iter() {
-        let start = ((note.start_secs * sr).round() as usize).min(mono.len() - 1);
-        let end = (start + win).min(mono.len());
-        let slice = &mono[start..end];
-        let rms = (slice.iter().map(|s| s * s).sum::<f32>() / slice.len().max(1) as f32).sqrt();
-        peak_rms = peak_rms.max(rms);
-        rms_vals.push(rms);
-    }
-    for (note, rms) in notes.iter_mut().zip(rms_vals) {
+    let peak_rms = peak_rms.max(1e-6);
+    for note in notes.iter_mut() {
+        let rms = note_window_rms(mono, sr, note);
         let norm = (rms / peak_rms).sqrt().clamp(0.0, 1.0);
         note.velocity = (48.0 + 70.0 * norm).round().clamp(1.0, 127.0) as u8;
     }
@@ -287,14 +328,16 @@ fn transcribe_muscriptor_onnx(
         chunk_audio[..copy_len].copy_from_slice(&signal[start_sample..end_sample]);
 
         // Skip silent chunks cleanly (closing any lingering tied notes).
-        let rms = (chunk_audio.iter().map(|s| s * s).sum::<f32>() / CHUNK_SAMPLES as f32).sqrt();
+        let rms = (chunk_audio[..copy_len].iter().map(|s| s * s).sum::<f32>()
+            / copy_len.max(1) as f32)
+            .sqrt();
         if rms < 1e-3 {
             for ((program, pitch), start) in std::mem::take(&mut active) {
                 if chunk_start_secs > start + 0.01 {
                     decoded.push(DecodedNote {
                         track: TrackKey {
-                            is_drum: program == 96,
-                            program,
+                            is_drum: program == 128,
+                            program: if program == 128 { 0 } else { program },
                         },
                         pitch,
                         start_secs: start,
@@ -340,7 +383,8 @@ fn transcribe_muscriptor_onnx(
         let mut past_v: Vec<f32> = Vec::new();
 
         let mut body_tokens: Vec<i64> = Vec::new();
-        let mut step_tokens = prologue;
+        // The reference generator always seeds position 0 with BOS (1393).
+        let mut step_tokens: Vec<i64> = std::iter::once(1393).chain(prologue).collect();
         let mut first_step = true;
 
         for _ in 0..MAX_TOKENS_PER_CHUNK {
@@ -416,8 +460,8 @@ fn transcribe_muscriptor_onnx(
         if end_secs > start + 0.01 {
             decoded.push(DecodedNote {
                 track: TrackKey {
-                    is_drum: program == 96,
-                    program,
+                    is_drum: program == 128,
+                    program: if program == 128 { 0 } else { program },
                 },
                 pitch,
                 start_secs: start,
@@ -443,6 +487,13 @@ fn transcribe_muscriptor_onnx(
             });
     }
 
+    let mono = audio.mono();
+    let sr = f64::from(audio.sample_rate.max(1));
+    let global_peak_rms = by_track
+        .values()
+        .flat_map(|ns| ns.iter())
+        .map(|n| note_window_rms(&mono, sr, n))
+        .fold(0.0_f32, f32::max);
     let mut keys: Vec<TrackKey> = by_track.keys().copied().collect();
     keys.sort_by_key(|k| (!k.is_drum, k.program));
 
@@ -454,10 +505,9 @@ fn transcribe_muscriptor_onnx(
         if notes.is_empty() {
             continue;
         }
-        estimate_note_velocities(audio, &mut notes);
+        estimate_note_velocities(&mono, sr, &mut notes, global_peak_rms);
         let (kind, role, name) = classify_gm_program(key.program, key.is_drum);
-        let mut profile = StemProfile::analyze(audio, &notes);
-        profile.pan = 0.0;
+        let profile = StemProfile::from_notes(&notes);
         tracks.push(StemTranscription {
             kind,
             name,
@@ -533,5 +583,34 @@ mod tests {
         let (kind, _, name) = classify_gm_program(96, true);
         assert_eq!(kind, StemKind::Drums);
         assert_eq!(name, "Drums");
+        // Program 96 without the drum flag is GM "FX 1 (rain)", melodic.
+        let (kind, _, _) = classify_gm_program(96, false);
+        assert_ne!(kind, StemKind::Drums);
+    }
+
+    #[test]
+    fn drum_program_token_decodes_as_drums_and_ties_as_128() {
+        // Encoded drum key 128 must round-trip through the tie prologue
+        // as token 1263, and decode to a drum track at program 0.
+        let mut active = BTreeMap::new();
+        active.insert((128_u8, 36_u8), 0.0);
+        let prologue = build_tie_prologue(&active);
+        assert_eq!(prologue[0], TOK_PROG_START + 128);
+        assert_eq!(prologue[0], 1263);
+
+        let mut active = BTreeMap::new();
+        let mut finished = Vec::new();
+        let body = [
+            TOK_PROG_START + 128,
+            TOK_VEL_ON,
+            TOK_PITCH_START + 36,
+            TOK_SHIFT_START + 50,
+            TOK_VEL_OFF,
+            TOK_PITCH_START + 36,
+        ];
+        decode_chunk_body(&body, 0.0, &mut active, &mut finished);
+        assert_eq!(finished.len(), 1);
+        assert!(finished[0].track.is_drum);
+        assert_eq!(finished[0].track.program, 0);
     }
 }

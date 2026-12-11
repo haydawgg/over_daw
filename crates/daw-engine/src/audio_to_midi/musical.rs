@@ -21,6 +21,10 @@ pub struct KeyEstimate {
     pub root: u8,
     pub minor: bool,
     pub confidence: f32,
+    /// Absolute K-S correlation of the winning key (prune gate uses this).
+    pub correlation: f32,
+    /// Margin over the runner-up key (prune gate uses this; ties refuse).
+    pub margin: f32,
 }
 
 impl KeyEstimate {
@@ -116,6 +120,8 @@ pub fn detect_key(stems: &[StemTranscription]) -> Option<KeyEstimate> {
         root: best.0,
         minor: best.1,
         confidence,
+        correlation: best.2 as f32,
+        margin: margin as f32,
     })
 }
 
@@ -137,6 +143,13 @@ pub fn cleanup_melodic_notes(
             .then(a.pitch.cmp(&b.pitch))
     });
 
+    // Durations before step 1 truncation (prune judges these, so a
+    // truncated fragment of a long note is not mistaken for a glitch).
+    let orig_durs: Vec<(f64, u8, f64)> = notes
+        .iter()
+        .map(|n| (n.start_secs, n.pitch, n.duration_secs()))
+        .collect();
+
     // 1. Clean tiny same-pitch overlaps (<25 ms).
     for i in 0..notes.len() {
         let pitch = notes[i].pitch;
@@ -157,23 +170,35 @@ pub fn cleanup_melodic_notes(
         enforce_max_polyphony(notes, 6);
     }
 
-    // 3. Soft out-of-key bleed pruning (only when key confidence is solid).
-    if prune_out_of_key_bleed && let Some(key) = key.filter(|k| k.confidence >= 0.45) {
+    // 3. Soft out-of-key bleed pruning — only on an absolute fit with a
+    // clear margin over the runner-up (a tied/ambiguous key must not prune).
+    let prune_key = key.filter(|k| k.correlation >= 0.6 && k.margin >= 0.08);
+    if prune_out_of_key_bleed && let Some(key) = prune_key {
         let snapshot = notes.clone();
         let mut keep = vec![true; notes.len()];
         for (i, n) in snapshot.iter().enumerate() {
             if key.contains_pitch(n.pitch) {
                 continue;
             }
-            // Only prune short/quiet notes that clash by a semitone with a louder active in-key note.
-            let short_and_quiet = n.duration_secs() < 0.085 && n.velocity < 56;
+            // Only prune short/quiet notes that truly overlap (>=20 ms,
+            // onset-coincident within 30 ms — the bleed-ghost signature) a
+            // louder in-key semitone neighbour. Abutting chromatic passing
+            // tones are sequential music, not bleed.
+            let orig_dur = orig_durs
+                .iter()
+                .find(|(st, p, _)| *st == n.start_secs && *p == n.pitch)
+                .map_or_else(|| n.duration_secs(), |x| x.2);
+            let short_and_quiet = orig_dur < 0.085 && n.velocity < 56;
             let clashes = snapshot.iter().enumerate().any(|(j, other)| {
-                i != j
-                    && other.start_secs <= n.end_secs
-                    && other.end_secs >= n.start_secs
-                    && key.contains_pitch(other.pitch)
-                    && other.pitch.abs_diff(n.pitch) == 1
-                    && other.velocity > n.velocity.saturating_add(12)
+                if i == j
+                    || !key.contains_pitch(other.pitch)
+                    || other.pitch.abs_diff(n.pitch) != 1
+                    || other.velocity <= n.velocity.saturating_add(12)
+                {
+                    return false;
+                }
+                let overlap = other.end_secs.min(n.end_secs) - other.start_secs.max(n.start_secs);
+                overlap >= 0.02 && (other.start_secs - n.start_secs).abs() <= 0.03
             });
             if short_and_quiet && clashes {
                 keep[i] = false;
@@ -198,15 +223,21 @@ fn enforce_max_polyphony(notes: &mut Vec<TranscribedNote>, max_voices: usize) {
             continue;
         }
         let t = notes[i].start_secs + 0.005;
-        let mut active: Vec<(usize, u8)> = Vec::new();
+        let mut active: Vec<(usize, u8, u8, f32)> = Vec::new();
         for (j, n) in notes.iter().enumerate() {
             if keep[j] && n.start_secs <= t && n.end_secs > t {
-                active.push((j, n.velocity));
+                let score = f32::from(n.velocity) * (n.duration_secs() as f32).sqrt();
+                active.push((j, n.velocity, n.pitch, score));
             }
         }
         if active.len() > max_voices {
-            active.sort_by_key(|&(_, vel)| vel);
-            for &(drop_idx, _) in active.iter().take(active.len() - max_voices) {
+            // Keep highest scores; on ties keep the lowest pitch (root).
+            active.sort_by(|a, b| {
+                b.3.partial_cmp(&a.3)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(a.2.cmp(&b.2))
+            });
+            for &(drop_idx, _, _, _) in active.iter().skip(max_voices) {
                 keep[drop_idx] = false;
             }
         }
@@ -252,51 +283,117 @@ pub fn extract_tempo_points(
 
     let bpb = f64::from(beats_per_bar.max(1));
     let bar_ticks = u64::from(daw_core::PPQ) * u64::from(beats_per_bar.max(1));
-    let base_lag = 60.0 * ENV_HZ as f64 / base_bpm;
-    let min_lag = ((base_lag * 0.85).floor() as usize).max(20);
-    let max_lag = ((base_lag * 1.15).ceil() as usize).min(150);
+    let frame_secs = hop as f64 / f64::from(sr);
     let window_secs = 4.0 * bpb * 60.0 / base_bpm;
-    let win_frames = (window_secs * ENV_HZ as f64).round() as usize;
-    if win_frames < max_lag * 2 || n_frames < win_frames * 2 {
+    let win_frames = (window_secs / frame_secs).round() as usize;
+    let min_lag_abs = ((60.0 / (240.0 * frame_secs)).ceil() as usize).max(1);
+    let max_lag_abs = (60.0 / (20.0 * frame_secs)).floor() as usize;
+    if win_frames < min_lag_abs * 2 || n_frames < win_frames * 2 {
         return Vec::new();
+    }
+
+    // Mean-centered flux for normalized correlation; the rectified copy
+    // retains the absolute-energy gate for silent segments.
+    let rectified = flux.clone();
+    let mean_flux = flux.iter().sum::<f64>() / flux.len().max(1) as f64;
+    for v in &mut flux {
+        *v -= mean_flux;
     }
 
     let mut points: Vec<TempoPoint> = Vec::new();
     let mut active_bpm = base_bpm;
     let mut cursor_secs = beat_phase_secs.max(0.0) + window_secs;
     let mut bar_index = 4_u64;
+    // A drift candidate must be confirmed by the next window before it is
+    // emitted (kills single-window lag-quantization zigzag).
+    let mut pending: Option<(f64, u64)> = None;
 
-    while ((cursor_secs + window_secs) * ENV_HZ as f64) as usize <= n_frames {
-        let start = (cursor_secs * ENV_HZ as f64) as usize;
+    while ((cursor_secs + window_secs) / frame_secs) as usize <= n_frames {
+        let bpm_before = active_bpm;
+        let start = (cursor_secs / frame_secs) as usize;
         let end = (start + win_frames).min(n_frames);
         let seg = &flux[start..end];
-        let seg_energy: f64 = seg.iter().sum();
-        if seg_energy > 1.0 {
-            let mut best_lag = base_lag.round() as usize;
-            let mut best_score = 0.0_f64;
-            for lag in min_lag..=max_lag {
-                if lag >= seg.len() {
-                    break;
+        let seg_energy: f64 = rectified[start..end].iter().sum();
+        if seg_energy > 1.0 && seg.len() > min_lag_abs * 2 {
+            // Search ±15% around the ACTIVE tempo's lag.
+            let center_lag = 60.0 / (active_bpm * frame_secs);
+            let min_lag = ((center_lag * 0.85).floor() as usize)
+                .clamp(min_lag_abs, max_lag_abs)
+                .min(seg.len() - 1);
+            let max_lag = ((center_lag * 1.15).ceil() as usize)
+                .clamp(min_lag, max_lag_abs)
+                .min(seg.len() - 1);
+            if min_lag < max_lag {
+                let mut prefix_sq = vec![0.0_f64; seg.len() + 1];
+                for (i, &v) in seg.iter().enumerate() {
+                    prefix_sq[i + 1] = prefix_sq[i] + v * v;
                 }
-                let score: f64 = (lag..seg.len()).map(|i| seg[i] * seg[i - lag]).sum();
-                if score > best_score {
-                    best_score = score;
-                    best_lag = lag;
+                let norm_corr = |lag: usize| -> f64 {
+                    if lag == 0 || lag >= seg.len() {
+                        return 0.0;
+                    }
+                    let num: f64 = (lag..seg.len()).map(|i| seg[i] * seg[i - lag]).sum();
+                    let den_a = prefix_sq[seg.len()] - prefix_sq[lag];
+                    let den_b = prefix_sq[seg.len() - lag];
+                    let den = (den_a * den_b).sqrt();
+                    if den <= 1e-12 { 0.0 } else { num / den }
+                };
+                let base_lag = (center_lag.round() as usize).clamp(min_lag, max_lag);
+                let base_score = norm_corr(base_lag);
+                let mut scores: Vec<f64> = Vec::with_capacity(max_lag - min_lag + 1);
+                let mut best_idx = 0_usize;
+                let mut best_score = f64::NEG_INFINITY;
+                for lag in min_lag..=max_lag {
+                    let sc = norm_corr(lag);
+                    if sc > best_score {
+                        best_score = sc;
+                        best_idx = lag - min_lag;
+                    }
+                    scores.push(sc);
                 }
-            }
-            if best_score > 0.0 {
-                let local_bpm =
-                    clamp_bpm(((60.0 * ENV_HZ as f64 / best_lag as f64) * 2.0).round() * 0.5);
-                if (local_bpm - active_bpm).abs() >= 1.5 {
-                    points.push(TempoPoint {
-                        tick: bar_index.saturating_mul(bar_ticks),
-                        bpm: local_bpm,
-                    });
-                    active_bpm = local_bpm;
+                let prominent = best_score >= 0.25 && best_score >= 1.15 * base_score;
+                if prominent {
+                    let best_lag = min_lag + best_idx;
+                    let refined_lag = if best_idx > 0 && best_idx + 1 < scores.len() {
+                        let (a, b, c) =
+                            (scores[best_idx - 1], scores[best_idx], scores[best_idx + 1]);
+                        let denom = a - 2.0 * b + c;
+                        let offset = if denom.abs() > 1e-9 {
+                            (0.5 * (a - c) / denom).clamp(-0.5, 0.5)
+                        } else {
+                            0.0
+                        };
+                        best_lag as f64 + offset
+                    } else {
+                        best_lag as f64
+                    };
+                    let local_bpm =
+                        clamp_bpm((60.0 / (refined_lag * frame_secs) * 10.0).round() / 10.0);
+                    if (local_bpm - active_bpm).abs() >= 1.5 {
+                        match pending {
+                            Some((pending_bpm, pending_bar))
+                                if (local_bpm - pending_bpm).abs() < 1.5 =>
+                            {
+                                points.push(TempoPoint {
+                                    tick: pending_bar.saturating_mul(bar_ticks),
+                                    bpm: local_bpm,
+                                });
+                                active_bpm = local_bpm;
+                                pending = None;
+                            }
+                            _ => pending = Some((local_bpm, bar_index)),
+                        }
+                    } else {
+                        pending = None;
+                    }
+                } else {
+                    pending = None;
                 }
             }
         }
-        cursor_secs += 4.0 * bpb * 60.0 / active_bpm;
+        // Advance by the tempo in force during this window (pre-update),
+        // so a newly emitted point cannot compress its own follow-up.
+        cursor_secs += 4.0 * bpb * 60.0 / bpm_before;
         bar_index = bar_index.saturating_add(4);
     }
 
@@ -359,10 +456,13 @@ mod tests {
             root: 0,
             minor: false,
             confidence: 0.9,
+            correlation: 0.9,
+            margin: 0.3,
         };
         let mut notes = vec![
             note(60, 110, 0.0, 0.5),
-            note(61, 30, 0.1, 0.18), // short, quiet, semitone clash with C
+            // Onset-coincident bleed ghost: starts with C, overlaps it.
+            note(61, 30, 0.01, 0.09),
             note(62, 30, 0.2, 0.28), // short and quiet but a whole tone away (D is in-key)
         ];
         cleanup_melodic_notes(StemKind::Piano, &mut notes, Some(key), true);

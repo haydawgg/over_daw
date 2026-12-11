@@ -19,6 +19,8 @@ onnx = ["dep:ort"]
 cuda = ["onnx", "ort/cuda"]
 directml = ["onnx", "ort/directml"]
 coreml = ["onnx", "ort/coreml"]
+rocm = ["onnx", "ort/rocm"]
+migraphx = ["onnx", "ort/migraphx"]
 
 [dependencies]
 audio-stretch = { version = "0.1.0", default-features = false }
