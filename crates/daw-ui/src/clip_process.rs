@@ -149,9 +149,9 @@ fn process_clip(
     let file = reserve_render_path(origin, &input.clip.name, &process.file_tag())
         .map_err(|error| error.to_string())?;
     let interleaved: Vec<f32> = audio
-        .left
+        .left_slice()
         .iter()
-        .zip(&audio.right)
+        .zip(audio.right_slice())
         .flat_map(|(&l, &r)| [l, r])
         .collect();
     write_recording_wav(&file, audio.sample_rate, &interleaved)
@@ -374,12 +374,7 @@ mod tests {
             .map(|i| i as f32 / frames as f32 * 0.5)
             .collect();
         let right = left.iter().map(|s| -s).collect();
-        Arc::new(DecodedAudio {
-            sample_rate: 1_000,
-            left,
-            right,
-            peaks: Vec::new(),
-        })
+        Arc::new(DecodedAudio::from_channels(1_000, left, right, Vec::new()))
     }
 
     fn clip(offset_secs: f64, duration_secs: f64) -> AudioClip {
@@ -414,20 +409,20 @@ mod tests {
         };
         let reversed =
             process_clip(input(&clip), ClipProcess::Reverse, Some(&project_path)).unwrap();
-        assert_eq!(reversed.audio.left.len(), 1_000);
-        assert_eq!(reversed.audio.left[0], source.left[1_499]);
-        assert_eq!(reversed.audio.right[999], source.right[500]);
+        assert_eq!(reversed.audio.left_slice().len(), 1_000);
+        assert_eq!(reversed.audio.left_slice()[0], source.left_slice()[1_499]);
+        assert_eq!(reversed.audio.right_slice()[999], source.right_slice()[500]);
         let decoded = daw_engine::decode_audio_file(&reversed.file).unwrap();
-        assert_eq!(decoded.left.len(), 1_000);
-        assert_eq!(decoded.left[0], source.left[1_499]);
+        assert_eq!(decoded.left_slice().len(), 1_000);
+        assert_eq!(decoded.left_slice()[0], source.left_slice()[1_499]);
 
         let normalized =
             process_clip(input(&clip), ClipProcess::Normalize, Some(&project_path)).unwrap();
         let peak = normalized
             .audio
-            .left
+            .left_slice()
             .iter()
-            .chain(&normalized.audio.right)
+            .chain(normalized.audio.right_slice())
             .fold(0.0_f32, |peak, s| peak.max(s.abs()));
         assert!((peak - 1.0).abs() < 1e-6, "peak {peak}");
     }
@@ -462,18 +457,22 @@ mod tests {
 
         let stretched =
             process_clip(input(1_500), ClipProcess::Stretch(150), Some(&project_path)).unwrap();
-        assert_eq!(stretched.audio.left.len(), 1_500);
+        assert_eq!(stretched.audio.left_slice().len(), 1_500);
         assert_eq!(stretched.audio.sample_rate, 1_000);
         assert_eq!(stretched.audio.duration_secs(), 1.5);
         let decoded = daw_engine::decode_audio_file(&stretched.file).unwrap();
-        assert_eq!(decoded.left.len(), 1_500, "WAV holds the stretched length");
+        assert_eq!(
+            decoded.left_slice().len(),
+            1_500,
+            "WAV holds the stretched length"
+        );
 
         let shrunk =
             process_clip(input(500), ClipProcess::Stretch(50), Some(&project_path)).unwrap();
-        assert_eq!(shrunk.audio.left.len(), 500);
+        assert_eq!(shrunk.audio.left_slice().len(), 500);
         assert_eq!(shrunk.audio.duration_secs(), 0.5);
         let decoded = daw_engine::decode_audio_file(&shrunk.file).unwrap();
-        assert_eq!(decoded.left.len(), 500);
+        assert_eq!(decoded.left_slice().len(), 500);
     }
 
     #[test]

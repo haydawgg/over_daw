@@ -1210,9 +1210,9 @@ impl crate::DawApp {
         // Slice the buffer to the clip window first: packed audio and
         // slice frames are rebased to the window (last slice capped at
         // the window length instead of running to the file end).
-        let window_start_frame = ((window_start * sr).round() as usize).min(buf.left.len());
+        let window_start_frame = ((window_start * sr).round() as usize).min(buf.left_slice().len());
         let window_end_frame = ((window_end * sr).round() as usize)
-            .min(buf.left.len())
+            .min(buf.left_slice().len())
             .max(window_start_frame);
         let win_len = window_end_frame - window_start_frame;
         if win_len > daw_plugins::sampler::MAX_SAMPLE_FRAMES {
@@ -1569,12 +1569,12 @@ mod tests {
         let mut harness = Harness::new();
         harness.cache.insert(
             std::path::PathBuf::from("take.wav"),
-            std::sync::Arc::new(daw_core::DecodedAudio {
-                sample_rate: 48_000,
-                left: vec![0.0; 144_000],
-                right: vec![0.0; 144_000],
-                peaks: vec![(0.0, 0.5); 200],
-            }),
+            std::sync::Arc::new(daw_core::DecodedAudio::from_channels(
+                48_000,
+                vec![0.0; 144_000],
+                vec![0.0; 144_000],
+                vec![(0.0, 0.5); 200],
+            )),
         );
         let ac = harness
             .project

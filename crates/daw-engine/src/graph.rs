@@ -3360,8 +3360,10 @@ impl AudioEngine {
                 break;
             }
             let frac = (self.preview_pos - index as f64) as f32;
-            let l = buffer.left[index] * (1.0 - frac) + buffer.left[index + 1] * frac;
-            let r = buffer.right[index] * (1.0 - frac) + buffer.right[index + 1] * frac;
+            let l =
+                buffer.left_slice()[index] * (1.0 - frac) + buffer.left_slice()[index + 1] * frac;
+            let r =
+                buffer.right_slice()[index] * (1.0 - frac) + buffer.right_slice()[index + 1] * frac;
             self.scratch_left[i] += l * self.preview_gain;
             self.scratch_right[i] += r * self.preview_gain;
             self.preview_pos += step;
@@ -4190,11 +4192,16 @@ fn render_track_audio_clips(
             // path, folding ultrasonic energy into the audible band;
             // use a windowed sinc there (Hermite stays for step <= 1).
             let (interp_l, interp_r) = if ratio > 1.0 {
-                sinc_at_stereo(&clip.buffer.left, &clip.buffer.right, src_pos, ratio)
+                sinc_at_stereo(
+                    clip.buffer.left_slice(),
+                    clip.buffer.right_slice(),
+                    src_pos,
+                    ratio,
+                )
             } else {
                 (
-                    hermite_at(&clip.buffer.left, idx0, frac),
-                    hermite_at(&clip.buffer.right, idx0, frac),
+                    hermite_at(clip.buffer.left_slice(), idx0, frac),
+                    hermite_at(clip.buffer.right_slice(), idx0, frac),
                 )
             };
 
@@ -4612,12 +4619,12 @@ mod tests {
         let tone: Vec<f32> = (0..frames)
             .map(|i| (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 22_050.0).sin() * 0.5)
             .collect();
-        let decoded = Arc::new(DecodedAudio {
-            sample_rate: 22_050,
-            left: tone.clone(),
-            right: tone,
-            peaks: Vec::new(),
-        });
+        let decoded = Arc::new(DecodedAudio::from_channels(
+            22_050,
+            tone.clone(),
+            tone,
+            Vec::new(),
+        ));
         channels
             .cmd_tx
             .push(Command::PreviewAudio(Some(Arc::clone(&decoded))))
@@ -5093,16 +5100,16 @@ mod tests {
         use daw_core::StretchMode;
 
         let rate = 48_000_u32;
-        let source = Arc::new(daw_core::DecodedAudio {
-            sample_rate: rate,
-            left: (0..rate)
+        let source = Arc::new(daw_core::DecodedAudio::from_channels(
+            rate,
+            (0..rate)
                 .map(|i| (std::f32::consts::TAU * 220.0 * i as f32 / rate as f32).sin() * 0.4)
                 .collect(),
-            right: (0..rate)
+            (0..rate)
                 .map(|i| (std::f32::consts::TAU * 220.0 * i as f32 / rate as f32).sin() * 0.4)
                 .collect(),
-            peaks: Vec::new(),
-        });
+            Vec::new(),
+        ));
         let mut project = Project::default();
         project.tracks[0].clips.clear();
         let track = project.tracks[0].id;
@@ -6218,12 +6225,12 @@ mod tests {
                 .clone();
             t.frozen = Some(frozen);
         }
-        let buffer = Arc::new(DecodedAudio {
-            sample_rate: 48_000,
-            left: vec![0.2; 48_000],
-            right: vec![0.2; 48_000],
-            peaks: Vec::new(),
-        });
+        let buffer = Arc::new(DecodedAudio::from_channels(
+            48_000,
+            vec![0.2; 48_000],
+            vec![0.2; 48_000],
+            Vec::new(),
+        ));
         let schedule = AudioClipSchedule {
             clips: vec![ScheduledAudioClip {
                 track_id: track,
@@ -6261,12 +6268,12 @@ mod tests {
     fn audio_clip_fades_ramp_from_silence_with_an_equal_power_curve() {
         use daw_core::{DecodedAudio, ScheduledAudioClip};
         // Constant 0.5 DC source, 1 s at 48 kHz; clip is 1 s long @ 120 BPM (1_920 ticks).
-        let decoded = Arc::new(DecodedAudio {
-            sample_rate: 48_000,
-            left: vec![0.5; 48_000],
-            right: vec![0.5; 48_000],
-            peaks: vec![(0.0, 0.5); 8],
-        });
+        let decoded = Arc::new(DecodedAudio::from_channels(
+            48_000,
+            vec![0.5; 48_000],
+            vec![0.5; 48_000],
+            vec![(0.0, 0.5); 8],
+        ));
         let schedule = AudioClips::Legacy(Box::new(AudioClipSchedule {
             clips: vec![ScheduledAudioClip {
                 track_id: 7,
@@ -6330,12 +6337,12 @@ mod tests {
                 fade_in_curve: daw_core::FadeCurve::EqualPower,
                 fade_out_curve: daw_core::FadeCurve::EqualPower,
                 playback_rate: 1.0,
-                buffer: Arc::new(DecodedAudio {
-                    sample_rate: rate,
-                    left: source.clone(),
-                    right: source,
-                    peaks: vec![],
-                }),
+                buffer: Arc::new(DecodedAudio::from_channels(
+                    rate,
+                    source.clone(),
+                    source,
+                    vec![],
+                )),
             }],
         })));
         let map = TempoMap::new(
@@ -6430,12 +6437,12 @@ mod tests {
             left.push(s);
             right.push(s);
         }
-        let decoded = Arc::new(DecodedAudio {
-            sample_rate: src_sr,
+        let decoded = Arc::new(DecodedAudio::from_channels(
+            src_sr,
             left,
             right,
-            peaks: vec![(-0.6, 0.6); 64],
-        });
+            vec![(-0.6, 0.6); 64],
+        ));
 
         let mut project = Project::demo_4bar();
         project.tracks[0].clips.clear();
@@ -6745,12 +6752,12 @@ mod tests {
 
         let mut samples = vec![0.0; 512];
         samples[256] = 0.5;
-        let buffer = Arc::new(DecodedAudio {
-            sample_rate: 48_000,
-            left: samples.clone(),
-            right: samples,
-            peaks: Vec::new(),
-        });
+        let buffer = Arc::new(DecodedAudio::from_channels(
+            48_000,
+            samples.clone(),
+            samples,
+            Vec::new(),
+        ));
         let schedule = AudioClipSchedule {
             clips: vec![ScheduledAudioClip {
                 track_id: dry,
@@ -6987,12 +6994,12 @@ mod tests {
                 fade_in_curve: daw_core::FadeCurve::EqualPower,
                 fade_out_curve: daw_core::FadeCurve::EqualPower,
                 playback_rate: 1.0,
-                buffer: Arc::new(daw_core::DecodedAudio {
-                    sample_rate: 48_000,
-                    left: samples.clone(),
-                    right: samples,
-                    peaks: Vec::new(),
-                }),
+                buffer: Arc::new(daw_core::DecodedAudio::from_channels(
+                    48_000,
+                    samples.clone(),
+                    samples,
+                    Vec::new(),
+                )),
             }
         };
         let schedule = daw_core::AudioClipSchedule {
@@ -7484,12 +7491,12 @@ mod tests {
 
         let mut samples = vec![0.0; 512];
         samples[350] = 0.9;
-        let buffer = Arc::new(DecodedAudio {
-            sample_rate: 48_000,
-            left: samples.clone(),
-            right: samples,
-            peaks: Vec::new(),
-        });
+        let buffer = Arc::new(DecodedAudio::from_channels(
+            48_000,
+            samples.clone(),
+            samples,
+            Vec::new(),
+        ));
         let schedule = AudioClipSchedule {
             clips: vec![ScheduledAudioClip {
                 track_id: source,
@@ -8094,12 +8101,12 @@ mod tests {
 
         let mut samples = vec![0.0; 512];
         samples[256] = 0.5;
-        let buffer = Arc::new(DecodedAudio {
-            sample_rate: 48_000,
-            left: samples.clone(),
-            right: samples,
-            peaks: Vec::new(),
-        });
+        let buffer = Arc::new(DecodedAudio::from_channels(
+            48_000,
+            samples.clone(),
+            samples,
+            Vec::new(),
+        ));
         let schedule = AudioClipSchedule {
             clips: [left, right]
                 .into_iter()
@@ -8183,12 +8190,12 @@ mod tests {
 
         let mut samples = vec![0.0; 512];
         samples[256] = 0.5;
-        let buffer = Arc::new(DecodedAudio {
-            sample_rate: 48_000,
-            left: samples.clone(),
-            right: samples,
-            peaks: Vec::new(),
-        });
+        let buffer = Arc::new(DecodedAudio::from_channels(
+            48_000,
+            samples.clone(),
+            samples,
+            Vec::new(),
+        ));
         let schedule = AudioClipSchedule {
             clips: sources
                 .iter()
@@ -8522,12 +8529,12 @@ mod tests {
 
         let mut samples = vec![0.0; 512];
         samples[256] = 0.5;
-        let buffer = Arc::new(DecodedAudio {
-            sample_rate: 48_000,
-            left: samples.clone(),
-            right: samples,
-            peaks: Vec::new(),
-        });
+        let buffer = Arc::new(DecodedAudio::from_channels(
+            48_000,
+            samples.clone(),
+            samples,
+            Vec::new(),
+        ));
         let schedule = AudioClipSchedule {
             clips: vec![ScheduledAudioClip {
                 track_id: source,
@@ -8619,12 +8626,12 @@ mod tests {
 
         let mut samples = vec![0.0; 512];
         samples[256] = 0.5;
-        let buffer = Arc::new(DecodedAudio {
-            sample_rate: 48_000,
-            left: samples.clone(),
-            right: samples,
-            peaks: Vec::new(),
-        });
+        let buffer = Arc::new(DecodedAudio::from_channels(
+            48_000,
+            samples.clone(),
+            samples,
+            Vec::new(),
+        ));
         let schedule = AudioClipSchedule {
             clips: vec![ScheduledAudioClip {
                 track_id: dry,
@@ -9215,12 +9222,12 @@ mod tests {
                     (2.0 * core::f32::consts::PI * freq_hz * i as f32 / source_rate as f32).sin()
                 })
                 .collect();
-            let buffer = Arc::new(DecodedAudio {
-                sample_rate: source_rate,
-                right: left.clone(),
+            let buffer = Arc::new(DecodedAudio::from_channels(
+                source_rate,
+                left.clone(),
                 left,
-                peaks: Vec::new(),
-            });
+                Vec::new(),
+            ));
             let mut project = Project::demo_4bar();
             let track_id = project.tracks[0].id;
             project.tracks[0].clips.clear();

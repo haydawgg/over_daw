@@ -3782,7 +3782,7 @@ mod tests {
             .audio_cache
             .get_cached(std::path::Path::new(&clips[0].file_path))
             .expect("the adopted take is playable");
-        assert_eq!(cached.left.len(), 9_600);
+        assert_eq!(cached.left_slice().len(), 9_600);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -3815,9 +3815,10 @@ mod tests {
             .audio_cache
             .get_cached(std::path::Path::new(&clip.file_path))
             .expect("the adopted take is playable");
-        assert_eq!(cached.left.len(), 24_000 - 480);
+        assert_eq!(cached.left_slice().len(), 24_000 - 480);
         assert_eq!(
-            cached.left[0], 960.0,
+            cached.left_slice()[0],
+            960.0,
             "the first 480 stereo frames are gone"
         );
         let _ = std::fs::remove_dir_all(dir);
@@ -3937,8 +3938,12 @@ mod tests {
             .audio_cache
             .get_cached(std::path::Path::new(&clip.file_path))
             .expect("the spliced take is playable");
-        assert_eq!(cached.left.len(), 24_000 - 480);
-        assert_eq!(cached.left[0], 960.0, "10 ms offset spliced off the front");
+        assert_eq!(cached.left_slice().len(), 24_000 - 480);
+        assert_eq!(
+            cached.left_slice()[0],
+            960.0,
+            "10 ms offset spliced off the front"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

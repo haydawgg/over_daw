@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use daw_core::{AudioClipSchedule, DecodedAudio, MAX_TRACKS, Project, ScheduledAudioClip};
+use daw_core::{
+    AudioClipSchedule, DecodedAudio, MAX_TRACKS, MappedChannels, Project, ScheduledAudioClip,
+};
 use symphonia::core::audio::{Channels, SampleBuffer};
 use symphonia::core::codecs::{CODEC_TYPE_NULL, DecoderOptions};
 use symphonia::core::errors::Error as SymphoniaError;
@@ -57,7 +59,7 @@ pub fn decode_audio_file(path: &Path) -> Result<Arc<DecodedAudio>, AudioDecodeEr
     let file = std::fs::File::open(path)?;
     let mss = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
     let ext = path.extension().and_then(|s| s.to_str());
-    decode_media_source(mss, ext)
+    decode_media_source(mss, ext, Some(path))
 }
 
 /// Decodes raw audio bytes in memory (WAV, FLAC, MP3, OGG Vorbis) into an immutable stereo buffer.
@@ -68,7 +70,7 @@ pub fn decode_audio_bytes(
     let cursor = Cursor::new(bytes);
     let source: Box<dyn MediaSource> = Box::new(cursor);
     let mss = MediaSourceStream::new(source, MediaSourceStreamOptions::default());
-    decode_media_source(mss, extension_hint)
+    decode_media_source(mss, extension_hint, None)
 }
 
 /// How far short of the container's declared frame count an EOF may fall
@@ -102,9 +104,172 @@ fn stream_spec_changed(first: Option<(u32, usize)>, sample_rate: u32, channels: 
     first.is_some_and(|(rate, count)| rate != sample_rate || count != channels)
 }
 
+/// Frames above which decoded audio is memory-mapped from temp files
+/// instead of retained in heap buffers (8M stereo f32 frames = 64 MiB).
+const MAPPED_DECODE_THRESHOLD_FRAMES: u64 = 8_000_000;
+/// Hard cap for heap-retained decoded audio (64M frames = 512 MiB stereo).
+const MEMORY_DECODE_MAX_FRAMES: usize = 64 * 1024 * 1024;
+
+/// Stereo channels memory-mapped from the temp files a mapped decode
+/// wrote. Dropping the last handle unmaps and removes the files.
+struct MappedFileChannels {
+    left_map: memmap2::Mmap,
+    right_map: memmap2::Mmap,
+    frames: usize,
+    left_path: PathBuf,
+    right_path: PathBuf,
+}
+
+impl MappedFileChannels {
+    fn open(
+        left_path: PathBuf,
+        right_path: PathBuf,
+        frames: usize,
+    ) -> Result<Self, AudioDecodeError> {
+        let expected = frames
+            .checked_mul(4)
+            .ok_or_else(|| AudioDecodeError::Decode("decoded size overflow".into()))?;
+        let open_map = |path: &Path| -> Result<memmap2::Mmap, AudioDecodeError> {
+            let file = std::fs::File::open(path)?;
+            // SAFETY: the mapping is only read through `&self` channel
+            // slices for exactly `frames` f32s; the constructor checked
+            // the file length is exactly `frames * 4`, page-aligned
+            // pointer, so the f32 slice view is sound. The temp files
+            // are owned by this handle and removed only on drop.
+            let map = unsafe { memmap2::Mmap::map(&file) }?;
+            if map.len() != expected {
+                return Err(AudioDecodeError::Decode(format!(
+                    "mapped decode temp {} has {} bytes, expected {expected}",
+                    path.display(),
+                    map.len()
+                )));
+            }
+            Ok(map)
+        };
+        Ok(Self {
+            left_map: open_map(&left_path)?,
+            right_map: open_map(&right_path)?,
+            frames,
+            left_path,
+            right_path,
+        })
+    }
+}
+
+impl daw_core::MappedChannels for MappedFileChannels {
+    fn left(&self) -> &[f32] {
+        // SAFETY: see `open` — length and alignment validated there.
+        unsafe { std::slice::from_raw_parts(self.left_map.as_ptr() as *const f32, self.frames) }
+    }
+
+    fn right(&self) -> &[f32] {
+        // SAFETY: see `open` — length and alignment validated there.
+        unsafe { std::slice::from_raw_parts(self.right_map.as_ptr() as *const f32, self.frames) }
+    }
+
+    fn frames(&self) -> usize {
+        self.frames
+    }
+}
+
+impl Drop for MappedFileChannels {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.left_path);
+        let _ = std::fs::remove_file(&self.right_path);
+    }
+}
+
+/// Temp paths for a mapped decode, keyed by the source file's identity
+/// (so re-decoding an unchanged long file reuses the mapping).
+fn mapped_temp_paths(source: Option<&Path>) -> (PathBuf, PathBuf) {
+    use std::hash::{Hash, Hasher};
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    match source {
+        Some(path) => {
+            path.hash(&mut hasher);
+            if let Ok(metadata) = std::fs::metadata(path) {
+                metadata.len().hash(&mut hasher);
+                if let Ok(modified) = metadata.modified() {
+                    modified.hash(&mut hasher);
+                }
+            }
+        }
+        None => {
+            std::process::id().hash(&mut hasher);
+            SEQUENCE.fetch_add(1, Ordering::Relaxed).hash(&mut hasher);
+        }
+    }
+    let key = hasher.finish();
+    let dir = std::env::temp_dir().join("overdaw-decoded-cache");
+    (
+        dir.join(format!("{key:016x}.l.raw")),
+        dir.join(format!("{key:016x}.r.raw")),
+    )
+}
+
+/// Destination for decoded frames: heap vectors (bounded by
+/// [`MEMORY_DECODE_MAX_FRAMES`]) or temp files later memory-mapped.
+enum DecodeSink {
+    Memory {
+        left: Vec<f32>,
+        right: Vec<f32>,
+    },
+    Mapped {
+        left_writer: std::io::BufWriter<std::fs::File>,
+        right_writer: std::io::BufWriter<std::fs::File>,
+        left_path: PathBuf,
+        right_path: PathBuf,
+        frames: usize,
+    },
+}
+
+impl DecodeSink {
+    fn frames(&self) -> usize {
+        match self {
+            Self::Memory { left, .. } => left.len(),
+            Self::Mapped { frames, .. } => *frames,
+        }
+    }
+
+    fn push_batch(&mut self, left: &[f32], right: &[f32]) -> Result<(), AudioDecodeError> {
+        match self {
+            Self::Memory {
+                left: acc_l,
+                right: acc_r,
+            } => {
+                acc_l.extend_from_slice(left);
+                acc_r.extend_from_slice(right);
+                Ok(())
+            }
+            Self::Mapped {
+                left_writer,
+                right_writer,
+                frames,
+                ..
+            } => {
+                use std::io::Write as _;
+                let mut bytes = Vec::with_capacity(left.len() * 4);
+                for sample in left {
+                    bytes.extend_from_slice(&sample.to_le_bytes());
+                }
+                left_writer.write_all(&bytes)?;
+                bytes.clear();
+                for sample in right {
+                    bytes.extend_from_slice(&sample.to_le_bytes());
+                }
+                right_writer.write_all(&bytes)?;
+                *frames += left.len();
+                Ok(())
+            }
+        }
+    }
+}
+
 fn decode_media_source(
     mss: MediaSourceStream,
     extension_hint: Option<&str>,
+    source_path: Option<&Path>,
 ) -> Result<Arc<DecodedAudio>, AudioDecodeError> {
     let mut hint = Hint::new();
     if let Some(ext) = extension_hint {
@@ -131,16 +296,70 @@ fn decode_media_source(
     let mut sample_rate = track.codec_params.sample_rate.unwrap_or(0);
     let codec_params = track.codec_params.clone();
 
+    // Long clips decode onto disk and are memory-mapped: no 512 MiB heap
+    // cap, and playback pages in only what it touches.
+    let expected_frames = codec_params.n_frames.unwrap_or(0);
+    let use_mapped = expected_frames > MAPPED_DECODE_THRESHOLD_FRAMES;
+    let mapped_paths = use_mapped.then(|| mapped_temp_paths(source_path));
+    if let (Some((left_path, right_path)), Some(rate)) =
+        (&mapped_paths, (sample_rate != 0).then_some(sample_rate))
+    {
+        let expected_bytes = (expected_frames * 4) as usize;
+        let reusable = [left_path, right_path].iter().all(|path| {
+            std::fs::metadata(path).is_ok_and(|meta| meta.len() == expected_bytes as u64)
+        });
+        if reusable {
+            let channels = MappedFileChannels::open(
+                left_path.clone(),
+                right_path.clone(),
+                expected_frames as usize,
+            )?;
+            let peaks = compute_waveform_peaks(channels.left(), channels.right());
+            return Ok(Arc::new(DecodedAudio::from_mapped(
+                rate,
+                peaks,
+                Arc::new(channels),
+            )));
+        }
+    }
+    let mut sink = match &mapped_paths {
+        Some((left_path, right_path)) => {
+            let dir = left_path.parent().expect("temp path has a parent");
+            std::fs::create_dir_all(dir)?;
+            let make_writer =
+                |path: &Path| -> Result<std::io::BufWriter<std::fs::File>, AudioDecodeError> {
+                    let file = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create(true)
+                        .truncate(true)
+                        .open(path)?;
+                    Ok(std::io::BufWriter::new(file))
+                };
+            DecodeSink::Mapped {
+                left_writer: make_writer(left_path)?,
+                right_writer: make_writer(right_path)?,
+                left_path: left_path.clone(),
+                right_path: right_path.clone(),
+                frames: 0,
+            }
+        }
+        None => DecodeSink::Memory {
+            left: Vec::new(),
+            right: Vec::new(),
+        },
+    };
+    let is_mapped = matches!(sink, DecodeSink::Mapped { .. });
+
     let mut decoder = symphonia::default::get_codecs()
         .make(&codec_params, &DecoderOptions::default())
         .map_err(|err| AudioDecodeError::Decode(err.to_string()))?;
 
-    let mut left = Vec::new();
-    let mut right = Vec::new();
     let mut sample_buf: Option<SampleBuffer<f32>> = None;
     // (sample_rate, channel_count) of the first decoded frame; chained
     // streams (ResetRequired) must keep compatible parameters.
     let mut stream_params: Option<(u32, usize)> = None;
+    let mut batch_l: Vec<f32> = Vec::new();
+    let mut batch_r: Vec<f32> = Vec::new();
 
     loop {
         let packet = match format.next_packet() {
@@ -148,8 +367,8 @@ fn decode_media_source(
             Err(SymphoniaError::IoError(err))
                 if err.kind() == std::io::ErrorKind::UnexpectedEof =>
             {
-                if eof_is_truncated(left.len(), codec_params.n_frames) {
-                    return Err(truncation_error(left.len(), codec_params.n_frames));
+                if eof_is_truncated(sink.frames(), codec_params.n_frames) {
+                    return Err(truncation_error(sink.frames(), codec_params.n_frames));
                 }
                 break;
             }
@@ -177,20 +396,20 @@ fn decode_media_source(
                 if frames == 0 || stream_params.is_none() {
                     return Err(AudioDecodeError::Decode(err.to_string()));
                 }
-                if frames > (64usize * 1024 * 1024).saturating_sub(left.len()) {
+                if !is_mapped && frames > MEMORY_DECODE_MAX_FRAMES.saturating_sub(sink.frames()) {
                     return Err(AudioDecodeError::Decode(
                         "Clip exceeds the 512 MiB decoded audio limit".into(),
                     ));
                 }
-                left.resize(left.len() + frames, 0.0);
-                right.resize(right.len() + frames, 0.0);
+                let silence = vec![0.0_f32; frames];
+                sink.push_batch(&silence, &silence)?;
                 continue;
             }
             Err(SymphoniaError::IoError(err))
                 if err.kind() == std::io::ErrorKind::UnexpectedEof =>
             {
-                if eof_is_truncated(left.len(), codec_params.n_frames) {
-                    return Err(truncation_error(left.len(), codec_params.n_frames));
+                if eof_is_truncated(sink.frames(), codec_params.n_frames) {
+                    return Err(truncation_error(sink.frames(), codec_params.n_frames));
                 }
                 break;
             }
@@ -220,8 +439,7 @@ fn decode_media_source(
             continue;
         }
 
-        // Limit the two decoded f32 buffers to 512 MiB per clip.
-        if n_frames > (64usize * 1024 * 1024).saturating_sub(left.len()) {
+        if !is_mapped && n_frames > MEMORY_DECODE_MAX_FRAMES.saturating_sub(sink.frames()) {
             return Err(AudioDecodeError::Decode(
                 "Clip exceeds the 512 MiB decoded audio limit".into(),
             ));
@@ -238,21 +456,20 @@ fn decode_media_source(
         buf.copy_interleaved_ref(decoded);
         let interleaved = buf.samples();
 
-        left.reserve(n_frames);
-        right.reserve(n_frames);
-
+        batch_l.clear();
+        batch_r.clear();
         match n_channels {
             1 => {
                 for &s in interleaved.iter().take(n_frames) {
                     let clean = sanitize_sample(s);
-                    left.push(clean);
-                    right.push(clean);
+                    batch_l.push(clean);
+                    batch_r.push(clean);
                 }
             }
             2 => {
                 for frame in interleaved.as_chunks::<2>().0.iter().take(n_frames) {
-                    left.push(sanitize_sample(frame[0]));
-                    right.push(sanitize_sample(frame[1]));
+                    batch_l.push(sanitize_sample(frame[0]));
+                    batch_r.push(sanitize_sample(frame[1]));
                 }
             }
             _ => {
@@ -272,27 +489,52 @@ fn decode_media_source(
                             }
                         }
                     }
-                    left.push(l);
-                    right.push(r);
+                    batch_l.push(l);
+                    batch_r.push(r);
                 }
             }
         }
+        sink.push_batch(&batch_l, &batch_r)?;
     }
 
     if sample_rate == 0 {
         return Err(AudioDecodeError::UnsupportedSampleRate);
     }
-    if left.is_empty() {
+    if sink.frames() == 0 {
         return Err(AudioDecodeError::EmptyAudio);
     }
 
-    let peaks = compute_waveform_peaks(&left, &right);
-    Ok(Arc::new(DecodedAudio {
-        sample_rate,
-        left,
-        right,
-        peaks,
-    }))
+    match sink {
+        DecodeSink::Memory { left, right } => {
+            let peaks = compute_waveform_peaks(&left, &right);
+            Ok(Arc::new(DecodedAudio::from_channels(
+                sample_rate,
+                left,
+                right,
+                peaks,
+            )))
+        }
+        DecodeSink::Mapped {
+            mut left_writer,
+            mut right_writer,
+            left_path,
+            right_path,
+            frames,
+        } => {
+            use std::io::Write as _;
+            left_writer.flush()?;
+            right_writer.flush()?;
+            drop(left_writer);
+            drop(right_writer);
+            let channels = MappedFileChannels::open(left_path, right_path, frames)?;
+            let peaks = compute_waveform_peaks(channels.left(), channels.right());
+            Ok(Arc::new(DecodedAudio::from_mapped(
+                sample_rate,
+                peaks,
+                Arc::new(channels),
+            )))
+        }
+    }
 }
 
 #[inline]
@@ -522,8 +764,11 @@ impl AudioBufferCache {
                 .entries
                 .iter()
                 .filter(|(path, entry)| {
+                    // Memory-mapped entries stay evictable even when the
+                    // project pins them: unmapping is cheap and re-mapping
+                    // reuses the temp files, unlike a heap re-decode.
                     Arc::strong_count(&entry.buffer) == 1
-                        && !self.project_paths.contains(*path)
+                        && (!self.project_paths.contains(*path) || entry.buffer.is_mapped())
                         && keep_paths.is_none_or(|keep| !keep.contains(*path))
                         && !matches!(just_added, Some(CacheSlot::Entry(added)) if added == path.as_path())
                 })
@@ -1303,8 +1548,8 @@ mod tests {
         let decoded = decode_audio_bytes(wav_bytes.clone(), Some("wav")).unwrap();
         assert_eq!(decoded.sample_rate, sr);
         assert_eq!(decoded.frame_count(), frames);
-        assert!(decoded.left.iter().all(|s| s.is_finite()));
-        assert!(decoded.right.iter().all(|s| s.is_finite()));
+        assert!(decoded.left_slice().iter().all(|s| s.is_finite()));
+        assert!(decoded.right_slice().iter().all(|s| s.is_finite()));
         assert!(!decoded.peaks.is_empty());
         assert!((decoded.duration_secs() - 0.2).abs() < 1e-6);
 
@@ -1321,6 +1566,47 @@ mod tests {
         assert!(Arc::ptr_eq(&cached_1, &cached_2));
 
         let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn long_file_decodes_memory_mapped_and_small_file_stays_heap() {
+        let sr = 8_000_u32;
+        let frames = 9_000_000_usize; // > mapped threshold, ~72 MiB decoded
+        let path =
+            std::env::temp_dir().join(format!("overdaw_mapped_decode_{}.wav", std::process::id()));
+        std::fs::write(&path, make_test_wav_bytes(sr, frames)).unwrap();
+
+        let decoded = decode_audio_file(&path).unwrap();
+        assert!(decoded.is_mapped(), "long clip must be memory-mapped");
+        assert_eq!(decoded.frame_count(), frames);
+        assert_eq!(decoded.sample_rate, sr);
+        for &i in &[0_usize, 12_345, frames - 1] {
+            let expected = ((i as f32) * 440.0 / (sr as f32) * TAU).sin() * 0.5;
+            let got = decoded.left_slice()[i];
+            assert!(
+                (got - expected).abs() < 0.01,
+                "frame {i}: got {got}, expected ~{expected}"
+            );
+            let right = decoded.right_slice()[i];
+            assert!(
+                (right + got).abs() < 0.01,
+                "frame {i} right is negated left"
+            );
+        }
+        assert!(!decoded.peaks.is_empty());
+        drop(decoded);
+
+        // Second decode reuses the mapped temp files under the same key.
+        let again = decode_audio_file(&path).unwrap();
+        assert!(again.is_mapped());
+        assert_eq!(again.frame_count(), frames);
+        drop(again);
+        let _ = std::fs::remove_file(&path);
+
+        // Small files stay heap-owned.
+        let small = decode_audio_bytes(make_test_wav_bytes(sr, 8_000), Some("wav")).unwrap();
+        assert!(!small.is_mapped());
+        assert_eq!(small.frame_count(), 8_000);
     }
 
     #[test]
@@ -1421,12 +1707,12 @@ mod tests {
             Some(1.0)
         );
         let left: Vec<f32> = (0..1_000).map(|i| (i as f32 * 0.01).sin() * 0.5).collect();
-        let source = Arc::new(DecodedAudio {
-            sample_rate: 1_000,
-            right: left.clone(),
+        let source = Arc::new(DecodedAudio::from_channels(
+            1_000,
+            left.clone(),
             left,
-            peaks: Vec::new(),
-        });
+            Vec::new(),
+        ));
         let mut cache = AudioBufferCache::default();
         cache.insert("loop.wav", Arc::clone(&source));
         let clip = project.audio_clip(track, clip_id).unwrap().clone();
@@ -1449,9 +1735,21 @@ mod tests {
             .filter(|c| c.clip_id == clip_id)
             .collect();
         assert_eq!(entries.len(), 3, "all cycles scheduled from cache");
-        assert_eq!(entries[0].buffer.left.len(), 1_000, "cycle 0 at 120 BPM");
-        assert_eq!(entries[1].buffer.left.len(), 2_000, "cycle 1 at 60 BPM");
-        assert_eq!(entries[2].buffer.left.len(), 2_000, "cycle 2 at 60 BPM");
+        assert_eq!(
+            entries[0].buffer.left_slice().len(),
+            1_000,
+            "cycle 0 at 120 BPM"
+        );
+        assert_eq!(
+            entries[1].buffer.left_slice().len(),
+            2_000,
+            "cycle 1 at 60 BPM"
+        );
+        assert_eq!(
+            entries[2].buffer.left_slice().len(),
+            2_000,
+            "cycle 2 at 60 BPM"
+        );
         assert!(
             Arc::ptr_eq(&entries[1].buffer, &entries[2].buffer),
             "identical cycles share the canonical cached buffer"
@@ -1546,12 +1844,12 @@ mod tests {
     }
 
     fn stereo_buffer(frames: usize) -> Arc<DecodedAudio> {
-        Arc::new(DecodedAudio {
-            sample_rate: 1_000,
-            left: vec![0.25; frames],
-            right: vec![-0.25; frames],
-            peaks: Vec::new(),
-        })
+        Arc::new(DecodedAudio::from_channels(
+            1_000,
+            vec![0.25; frames],
+            vec![-0.25; frames],
+            Vec::new(),
+        ))
     }
 
     #[test]

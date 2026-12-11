@@ -2366,7 +2366,7 @@ mod tests {
                 audio.peaks.iter().any(|(l, r)| *l > 0.01 || *r > 0.01),
                 "stem {index} silent"
             );
-            decoded.push(audio.left.clone());
+            decoded.push(audio.left_slice().to_vec());
             let _ = std::fs::remove_file(&path);
         }
         assert_ne!(decoded[0], decoded[1], "stems carry independent content");
@@ -2865,7 +2865,7 @@ mod tests {
         assert!(summary.peak_amplitude > 0.05);
         let audio = crate::decode_audio_file(&path).unwrap();
         let first = audio
-            .left
+            .left_slice()
             .iter()
             .position(|sample| sample.abs() > 0.05)
             .expect("impulse missing from stem");
@@ -2912,15 +2912,15 @@ mod tests {
         .unwrap();
         let audio = crate::decode_audio_file(&path).unwrap();
         assert!(
-            audio.left[80].abs() > 0.05,
+            audio.left_slice()[80].abs() > 0.05,
             "left channel is missing: {}",
-            audio.left[80]
+            audio.left_slice()[80]
         );
         assert!(
-            audio.right[80].abs() < 0.01,
+            audio.right_slice()[80].abs() < 0.01,
             "master mono folded the first stem block: L {} R {}",
-            audio.left[80],
-            audio.right[80]
+            audio.left_slice()[80],
+            audio.right_slice()[80]
         );
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&source_path);
@@ -2958,7 +2958,7 @@ mod tests {
         export_tracks_to_wav(&project, &out_path, config, options, &[track]).unwrap();
         let audio = crate::decode_audio_file(&out_path).unwrap();
         let (mut l_peak, mut r_peak) = (0.0_f32, 0.0_f32);
-        for (l, r) in audio.left.iter().zip(&audio.right) {
+        for (l, r) in audio.left_slice().iter().zip(audio.right_slice()) {
             l_peak = l_peak.max(l.abs());
             r_peak = r_peak.max(r.abs());
         }
@@ -2987,7 +2987,7 @@ mod tests {
         assert!(summary.peak_amplitude <= 10.0_f32.powf(-0.3 / 20.0) + 1e-4);
         let audio = crate::decode_audio_file(&path).unwrap();
         let mut meter = crate::loudness::LoudnessMeter::new(audio.sample_rate);
-        for (l, r) in audio.left.iter().zip(&audio.right) {
+        for (l, r) in audio.left_slice().iter().zip(audio.right_slice()) {
             meter.push_frame(*l, *r);
         }
         let integrated = meter.integrated_lufs();
@@ -3170,7 +3170,7 @@ mod tests {
         let ducked = render(&build(true), "duck_sc");
         let plain = render(&build(false), "plain_sc");
         let rms = |audio: &daw_core::DecodedAudio| {
-            let region = &audio.left[6_000..18_000];
+            let region = &audio.left_slice()[6_000..18_000];
             (region.iter().map(|s| f64::from(*s * *s)).sum::<f64>() / region.len() as f64).sqrt()
         };
         assert!(
@@ -3242,11 +3242,12 @@ mod tests {
         );
         assert_eq!(wet.frames_written, iso.frames_written);
         assert_eq!(
-            grouped_audio.left, isolated_audio.left,
+            grouped_audio.left_slice(),
+            isolated_audio.left_slice(),
             "group dry mix leaked into the return stem (grouped peak {})",
             wet.peak_amplitude
         );
-        assert_eq!(grouped_audio.right, isolated_audio.right);
+        assert_eq!(grouped_audio.right_slice(), isolated_audio.right_slice());
         for path in [source_path, grouped_path, isolated_path] {
             let _ = std::fs::remove_file(&path);
         }
@@ -3307,7 +3308,7 @@ mod tests {
         let (plain_project, pad) = build(false);
         let plain = render(&plain_project, pad, "stem_sc_plain");
         let rms = |audio: &daw_core::DecodedAudio| {
-            let region = &audio.left[6_000..18_000];
+            let region = &audio.left_slice()[6_000..18_000];
             (region.iter().map(|s| f64::from(*s * *s)).sum::<f64>() / region.len() as f64).sqrt()
         };
         assert!(
@@ -3320,9 +3321,9 @@ mod tests {
         // peak stays in the pad's range rather than the kick's.
         let peak = |audio: &daw_core::DecodedAudio| {
             audio
-                .left
+                .left_slice()
                 .iter()
-                .chain(&audio.right)
+                .chain(audio.right_slice())
                 .fold(0.0_f32, |peak, &s| peak.max(s.abs()))
         };
         assert!(
@@ -3382,11 +3383,11 @@ mod tests {
             assert!(summary.peak_amplitude > 0.01);
             let decoded = crate::decode_audio_file(&path).unwrap();
             assert_eq!(decoded.sample_rate, 48_000);
-            assert_eq!(decoded.left.len() as u64, summary.frames_written);
+            assert_eq!(decoded.left_slice().len() as u64, summary.frames_written);
             let peak = decoded
-                .left
+                .left_slice()
                 .iter()
-                .chain(&decoded.right)
+                .chain(decoded.right_slice())
                 .fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
             assert!(peak > 0.01, "FLAC {bits}-bit audio is audible");
         }
@@ -3456,7 +3457,7 @@ mod tests {
             );
             let decoded = crate::decode_audio_file(&path).unwrap();
             assert_eq!(decoded.sample_rate, 48_000);
-            assert_eq!(decoded.left.len() as u64, summary.frames_written);
+            assert_eq!(decoded.left_slice().len() as u64, summary.frames_written);
         }
     }
 
@@ -3672,7 +3673,7 @@ mod tests {
         // 0.5-1.5 s: after the 1/8 note (0.125 s at 120 BPM) and its
         // 0.18 s release, so only effect tail remains.
         let tail = |audio: &daw_core::DecodedAudio| {
-            audio.left[8_000..24_000]
+            audio.left_slice()[8_000..24_000]
                 .iter()
                 .map(|s| s.abs())
                 .fold(0.0_f32, f32::max)

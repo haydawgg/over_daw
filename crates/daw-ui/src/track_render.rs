@@ -370,12 +370,12 @@ mod tests {
         let file = tempfile::NamedTempFile::new_in(dir.path())
             .unwrap()
             .into_temp_path();
-        let audio = Arc::new(DecodedAudio {
-            sample_rate: 8_000,
-            left: vec![0.0; 16],
-            right: vec![0.0; 16],
-            peaks: Vec::new(),
-        });
+        let audio = Arc::new(DecodedAudio::from_channels(
+            8_000,
+            vec![0.0; 16],
+            vec![0.0; 16],
+            Vec::new(),
+        ));
         let dependencies = render_dependencies(&app.project, tapped_id);
         assert!(
             dependencies.iter().any(|track| track.id == sidechain_id),

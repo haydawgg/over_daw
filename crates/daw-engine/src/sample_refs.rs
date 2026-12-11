@@ -96,8 +96,8 @@ impl SampleRef {
         };
         (
             audio.sample_rate,
-            &audio.left[start..end],
-            &audio.right[start..end],
+            &audio.left_slice()[start..end],
+            &audio.right_slice()[start..end],
         )
     }
 }
@@ -765,12 +765,12 @@ mod tests {
 
     fn audio(frames: usize) -> Arc<DecodedAudio> {
         let left: Vec<f32> = (0..frames).map(|i| i as f32 / frames as f32).collect();
-        Arc::new(DecodedAudio {
-            sample_rate: 44_100,
-            right: left.iter().map(|s| -s).collect(),
-            left,
-            peaks: Vec::new(),
-        })
+        Arc::new(DecodedAudio::from_channels(
+            44_100,
+            left.clone(),
+            left.iter().map(|s| -s).collect(),
+            Vec::new(),
+        ))
     }
 
     #[test]
@@ -829,8 +829,8 @@ mod tests {
         let inline = daw_plugins::sampler::pack_sliced_sampler_state(
             &[],
             44_100,
-            &source.left[100..600],
-            &source.right[100..600],
+            &source.left_slice()[100..600],
+            &source.right_slice()[100..600],
             36,
             &slices,
         );

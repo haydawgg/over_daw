@@ -22,11 +22,11 @@ pub mod voice;
 
 pub use command::{
     ANALYZER_SAMPLES, AudioClipSchedule, CHASE_CHECKPOINT_EVENTS, Command, ControlChaseIndex,
-    ControlEvent, DecodedAudio, Garbage, LiveMidiEvent, MidiOutPacket, NoteEvent, NoteEventKind,
-    ParamAutomation, PreparedAudioClips, PreparedSequence, SCOPE_SAMPLES, ScheduledAudioClip,
-    SendAutomation, SequenceData, SequenceNoteIndex, SharedTelemetry, TaggedMidiEvent,
-    TelemetryBlockExtras, TelemetrySnapshot, TrackAutomation, TrackModulatorSet, TrackPeakSnapshot,
-    TrackSendTable, monotonic_ns,
+    ControlEvent, DecodedAudio, Garbage, LiveMidiEvent, MappedChannels, MidiOutPacket, NoteEvent,
+    NoteEventKind, ParamAutomation, PreparedAudioClips, PreparedSequence, SCOPE_SAMPLES,
+    ScheduledAudioClip, SendAutomation, SequenceData, SequenceNoteIndex, SharedTelemetry,
+    TaggedMidiEvent, TelemetryBlockExtras, TelemetrySnapshot, TrackAutomation, TrackModulatorSet,
+    TrackPeakSnapshot, TrackSendTable, monotonic_ns,
 };
 pub use history::{UndoHistory, describe_change};
 pub(crate) mod base64;

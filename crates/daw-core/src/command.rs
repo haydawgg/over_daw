@@ -309,21 +309,114 @@ impl SequenceNoteIndex {
     }
 }
 
+/// Memory-mapped stereo channels backing a [`DecodedAudio`] whose PCM
+/// lives in temp files instead of heap buffers (streamed long clips).
+/// Implemented engine-side (the mapping itself stays out of daw-core);
+/// dropping the last handle unmaps and removes the backing files.
+pub trait MappedChannels: Send + Sync {
+    fn left(&self) -> &[f32];
+    fn right(&self) -> &[f32];
+    fn frames(&self) -> usize;
+}
+
 /// Immutable decoded stereo PCM buffer and downsampled peak envelope shared via `Arc`.
-#[derive(Debug, Clone, PartialEq)]
+///
+/// PCM is either owned in heap vectors or memory-mapped from temp files
+/// (see [`MappedChannels`]); use [`DecodedAudio::left_slice`] /
+/// [`DecodedAudio::right_slice`] rather than dereferencing fields.
+#[derive(Clone)]
 pub struct DecodedAudio {
     pub sample_rate: u32,
-    pub left: Vec<f32>,
-    pub right: Vec<f32>,
+    left: Vec<f32>,
+    right: Vec<f32>,
     /// Precomputed min/max waveform peak bins across the clip (`-1.0..=1.0`).
     pub peaks: Vec<(f32, f32)>,
+    mapped: Option<std::sync::Arc<dyn MappedChannels>>,
+}
+
+impl std::fmt::Debug for DecodedAudio {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DecodedAudio")
+            .field("sample_rate", &self.sample_rate)
+            .field("frames", &self.frame_count())
+            .field("peaks", &self.peaks.len())
+            .field("mapped", &self.mapped.is_some())
+            .finish()
+    }
+}
+
+impl PartialEq for DecodedAudio {
+    fn eq(&self, other: &Self) -> bool {
+        self.sample_rate == other.sample_rate
+            && self.peaks == other.peaks
+            && self.left_slice() == other.left_slice()
+            && self.right_slice() == other.right_slice()
+    }
 }
 
 impl DecodedAudio {
+    /// Builds an owned (heap) decoded buffer.
+    pub fn from_channels(
+        sample_rate: u32,
+        left: Vec<f32>,
+        right: Vec<f32>,
+        peaks: Vec<(f32, f32)>,
+    ) -> Self {
+        Self {
+            sample_rate,
+            left,
+            right,
+            peaks,
+            mapped: None,
+        }
+    }
+
+    /// Builds a buffer backed by memory-mapped temp-file channels.
+    pub fn from_mapped(
+        sample_rate: u32,
+        peaks: Vec<(f32, f32)>,
+        channels: std::sync::Arc<dyn MappedChannels>,
+    ) -> Self {
+        Self {
+            sample_rate,
+            left: Vec::new(),
+            right: Vec::new(),
+            peaks,
+            mapped: Some(channels),
+        }
+    }
+
+    /// Whether the PCM is memory-mapped rather than heap-owned.
+    #[must_use]
+    pub fn is_mapped(&self) -> bool {
+        self.mapped.is_some()
+    }
+
+    /// Left channel samples (mapped or owned).
+    #[must_use]
+    pub fn left_slice(&self) -> &[f32] {
+        match &self.mapped {
+            Some(mapped) => mapped.left(),
+            None => &self.left,
+        }
+    }
+
+    /// Right channel samples (mapped or owned).
+    #[must_use]
+    pub fn right_slice(&self) -> &[f32] {
+        match &self.mapped {
+            Some(mapped) => mapped.right(),
+            None => &self.right,
+        }
+    }
+
     /// Total number of stereo sample frames stored in this buffer.
     #[must_use]
     pub fn frame_count(&self) -> usize {
-        self.left.len().min(self.right.len())
+        match &self.mapped {
+            Some(mapped) => mapped.frames(),
+            None => self.left.len().min(self.right.len()),
+        }
     }
 
     /// Total duration of this decoded buffer in seconds.
@@ -332,13 +425,20 @@ impl DecodedAudio {
         (self.frame_count() as f64) / f64::from(self.sample_rate.max(1))
     }
 
-    /// Approximate heap footprint in bytes: the reserved capacity of every
-    /// owned buffer (PCM channels and waveform peaks).
+    /// Approximate footprint in bytes for cache budgeting: reserved
+    /// capacity of owned buffers; for mapped audio the logical PCM size
+    /// (evicting the entry unmaps it, so this is the pressure it would
+    /// exert if resident).
     #[must_use]
     pub fn approx_bytes(&self) -> usize {
-        self.left.capacity() * std::mem::size_of::<f32>()
-            + self.right.capacity() * std::mem::size_of::<f32>()
-            + self.peaks.capacity() * std::mem::size_of::<(f32, f32)>()
+        let pcm = match &self.mapped {
+            Some(mapped) => mapped.frames() * 2 * std::mem::size_of::<f32>(),
+            None => {
+                self.left.capacity() * std::mem::size_of::<f32>()
+                    + self.right.capacity() * std::mem::size_of::<f32>()
+            }
+        };
+        pcm + self.peaks.capacity() * std::mem::size_of::<(f32, f32)>()
     }
 }
 

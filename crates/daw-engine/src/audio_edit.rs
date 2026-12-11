@@ -85,7 +85,10 @@ pub fn process_audio_window(
     let available = source.frame_count();
     let range = source_start_frame.min(available)..source_end_frame.min(available);
     let input = StereoWindow {
-        channels: [&source.left[range.clone()], &source.right[range]],
+        channels: [
+            &source.left_slice()[range.clone()],
+            &source.right_slice()[range],
+        ],
         frames: source_frames,
         reverse: edit.reverse,
         leading_padding: 0,
@@ -125,12 +128,12 @@ pub fn process_audio_window(
         *minimum = minimum.clamp(f32::MIN, f32::MAX);
         *maximum = maximum.clamp(f32::MIN, f32::MAX);
     }
-    Ok(Arc::new(DecodedAudio {
-        sample_rate: source.sample_rate,
+    Ok(Arc::new(DecodedAudio::from_channels(
+        source.sample_rate,
         left,
         right,
         peaks,
-    }))
+    )))
 }
 
 /// Repitch render: resamples `[source_start, start + frames)` onto
@@ -162,11 +165,11 @@ pub fn process_audio_window_repitch(
         let index = position.floor() as usize;
         let frac = (position - index as f64) as f32;
         let (left, right) = if step > 1.0 {
-            sinc_at_stereo(&source.left, &source.right, position, step)
+            sinc_at_stereo(source.left_slice(), source.right_slice(), position, step)
         } else {
             (
-                hermite_at(&source.left, index, frac),
-                hermite_at(&source.right, index, frac),
+                hermite_at(source.left_slice(), index, frac),
+                hermite_at(source.right_slice(), index, frac),
             )
         };
         output.set_sample(0, frame, f64::from(left));
@@ -174,12 +177,12 @@ pub fn process_audio_window_repitch(
     }
     let [left, right] = output.channels;
     let peaks = compute_waveform_peaks(&left, &right);
-    Ok(Arc::new(DecodedAudio {
-        sample_rate: source.sample_rate,
+    Ok(Arc::new(DecodedAudio::from_channels(
+        source.sample_rate,
         left,
         right,
         peaks,
-    }))
+    )))
 }
 
 /// Transient-sliced stretch: detects onsets in the source window, maps each
@@ -208,12 +211,12 @@ pub fn process_audio_window_beats(
         .checked_add(source_frames)
         .ok_or(AudioEditError::TooManyFrames)?
         .min(available);
-    let window = DecodedAudio {
-        sample_rate: source.sample_rate,
-        left: source.left[start..end].to_vec(),
-        right: source.right[start..end].to_vec(),
-        peaks: Vec::new(),
-    };
+    let window = DecodedAudio::from_channels(
+        source.sample_rate,
+        source.left_slice()[start..end].to_vec(),
+        source.right_slice()[start..end].to_vec(),
+        Vec::new(),
+    );
     let mut onsets = detect_transients(&window, 0.6);
     onsets.retain(|&onset| onset < source_frames);
     onsets.sort_unstable();
@@ -268,8 +271,8 @@ pub fn process_audio_window_beats(
             let position = grain_start as f64 + offset as f64 * step;
             let index = position.floor() as usize;
             let frac = (position - index as f64) as f32;
-            let sample_l = hermite_at(&window.left, index, frac);
-            let sample_r = hermite_at(&window.right, index, frac);
+            let sample_l = hermite_at(window.left_slice(), index, frac);
+            let sample_r = hermite_at(window.right_slice(), index, frac);
             let fade_in = if offset < fade {
                 equal_power_fade(offset as f32 / fade as f32)
             } else {
@@ -287,12 +290,12 @@ pub fn process_audio_window_beats(
     }
     let [left, right] = output.channels;
     let peaks = compute_waveform_peaks(&left, &right);
-    Ok(Arc::new(DecodedAudio {
-        sample_rate: source.sample_rate,
+    Ok(Arc::new(DecodedAudio::from_channels(
+        source.sample_rate,
         left,
         right,
         peaks,
-    }))
+    )))
 }
 
 /// Equal-power fade weight for a position `0..=1`.
@@ -440,16 +443,16 @@ impl StereoOutput {
 /// `sensitivity` is `0.0..=1.0` (higher = more sensitive).
 #[must_use]
 pub fn detect_transients(audio: &DecodedAudio, sensitivity: f32) -> Vec<usize> {
-    let frames = audio.left.len().min(audio.right.len());
+    let frames = audio.left_slice().len().min(audio.right_slice().len());
     let sr = audio.sample_rate.max(1) as usize;
     if frames == 0 || sr == 0 {
         return Vec::new();
     }
     // Silence (or DC at/below the noise floor) has no transients; without
     // this guard the flux threshold collapses to 0 and every block matches.
-    let peak_sample = audio.left[..frames]
+    let peak_sample = audio.left_slice()[..frames]
         .iter()
-        .chain(audio.right[..frames].iter())
+        .chain(audio.right_slice()[..frames].iter())
         .fold(0.0_f32, |acc, &s| acc.max(s.abs()));
     if peak_sample <= 1e-6 {
         return Vec::new();
@@ -461,13 +464,13 @@ pub fn detect_transients(audio: &DecodedAudio, sensitivity: f32) -> Vec<usize> {
     let mut prev_energy = 0.0_f32;
     // Seed with the first sample so constant DC reads as zero flux rather
     // than an onset edge at frame 0.
-    let mut prev_sample = 0.5 * (audio.left[0] + audio.right[0]);
+    let mut prev_sample = 0.5 * (audio.left_slice()[0] + audio.right_slice()[0]);
     for block in 0..n_blocks {
         let start = block * hop;
         let end = ((block + 1) * hop).min(frames);
         let mut energy = 0.0_f32;
         for i in start..end {
-            let mono = 0.5 * (audio.left[i] + audio.right[i]);
+            let mono = 0.5 * (audio.left_slice()[i] + audio.right_slice()[i]);
             let hf = mono - prev_sample;
             prev_sample = mono;
             energy += hf * hf;
@@ -514,12 +517,7 @@ mod tests {
         let left: Vec<f32> = (0..rate * seconds)
             .map(|i| (std::f32::consts::TAU * freq * i as f32 / rate as f32).sin() * 0.4)
             .collect();
-        DecodedAudio {
-            sample_rate: rate as u32,
-            right: left.clone(),
-            left,
-            peaks: Vec::new(),
-        }
+        DecodedAudio::from_channels(rate as u32, left.clone(), left, Vec::new())
     }
 
     fn zero_crossings_hz(samples: &[f32], rate: u32) -> f32 {
@@ -534,8 +532,8 @@ mod tests {
     fn repitch_doubles_frequency_at_plus_twelve_semitones() {
         let source = sine_source(220.0, 1);
         let output = process_audio_window_repitch(&source, 0, 48_000, 24_000).unwrap();
-        assert_eq!(output.left.len(), 24_000);
-        let hz = zero_crossings_hz(&output.left[2_000..22_000], 48_000);
+        assert_eq!(output.left_slice().len(), 24_000);
+        let hz = zero_crossings_hz(&output.left_slice()[2_000..22_000], 48_000);
         assert!(
             (hz - 440.0).abs() < 20.0,
             "expected ~440 Hz after +12 st repitch, got {hz}"
@@ -556,8 +554,8 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(output.left.len(), 48_000);
-        let hz = zero_crossings_hz(&output.left[4_000..44_000], 48_000);
+        assert_eq!(output.left_slice().len(), 48_000);
+        let hz = zero_crossings_hz(&output.left_slice()[4_000..44_000], 48_000);
         assert!(
             (hz - 440.0).abs() < 40.0,
             "expected ~440 Hz after +12 st spectral shift, got {hz}"
@@ -576,16 +574,12 @@ mod tests {
                 right[start + offset] = value;
             }
         }
-        let source = DecodedAudio {
-            sample_rate: rate as u32,
-            left,
-            right,
-            peaks: Vec::new(),
-        };
+        let source = DecodedAudio::from_channels(rate as u32, left, right, Vec::new());
         let output = process_audio_window_beats(&source, 0, rate, rate * 2, 0.0).unwrap();
-        assert_eq!(output.left.len(), rate * 2);
+        assert_eq!(output.left_slice().len(), rate * 2);
         let peak_near = |center: usize| {
-            output.left[center.saturating_sub(1_000)..(center + 1_000).min(output.left.len())]
+            output.left_slice()
+                [center.saturating_sub(1_000)..(center + 1_000).min(output.left_slice().len())]
                 .iter()
                 .fold(0.0_f32, |a, &v| a.max(v.abs()))
         };
@@ -599,19 +593,11 @@ mod tests {
 
     #[test]
     fn detect_transients_returns_empty_on_silence_and_dc() {
-        let silent = DecodedAudio {
-            sample_rate: 48_000,
-            left: vec![0.0; 48_000],
-            right: vec![0.0; 48_000],
-            peaks: Vec::new(),
-        };
+        let silent =
+            DecodedAudio::from_channels(48_000, vec![0.0; 48_000], vec![0.0; 48_000], Vec::new());
         assert!(detect_transients(&silent, 1.0).is_empty());
-        let dc = DecodedAudio {
-            sample_rate: 48_000,
-            left: vec![0.5; 48_000],
-            right: vec![0.5; 48_000],
-            peaks: Vec::new(),
-        };
+        let dc =
+            DecodedAudio::from_channels(48_000, vec![0.5; 48_000], vec![0.5; 48_000], Vec::new());
         assert!(
             detect_transients(&dc, 1.0).is_empty(),
             "constant DC has no transients"
@@ -630,12 +616,7 @@ mod tests {
                 right[at + i] = env * ((i as f32) * 0.7).sin();
             }
         }
-        let audio = DecodedAudio {
-            sample_rate: sr as u32,
-            left,
-            right,
-            peaks: Vec::new(),
-        };
+        let audio = DecodedAudio::from_channels(sr as u32, left, right, Vec::new());
         let hits = detect_transients(&audio, 0.5);
         assert_eq!(hits.len(), 4, "expected 4 transients, got {hits:?}");
         for (hit, expect) in
@@ -657,12 +638,12 @@ mod tests {
         let left: Vec<_> = (0..frames)
             .map(|i| 0.5 * (TAU * hz * i as f32 / SAMPLE_RATE as f32).sin())
             .collect();
-        DecodedAudio {
-            sample_rate: SAMPLE_RATE,
-            right: left.iter().map(|sample| -0.4 * sample).collect(),
-            left,
-            peaks: Vec::new(),
-        }
+        DecodedAudio::from_channels(
+            SAMPLE_RATE,
+            left.clone(),
+            left.iter().map(|sample| -0.4 * sample).collect(),
+            Vec::new(),
+        )
     }
 
     fn frequency(samples: &[f32]) -> f32 {
@@ -692,7 +673,7 @@ mod tests {
             .unwrap();
 
             assert_eq!(output.sample_rate, SAMPLE_RATE);
-            for channel in [&output.left, &output.right] {
+            for channel in [output.left_slice(), output.right_slice()] {
                 assert_eq!(channel.len(), target);
                 assert!(channel.iter().all(|sample| sample.is_finite()));
                 let hz = frequency(channel);
@@ -703,9 +684,9 @@ mod tests {
             }
             assert!(
                 output
-                    .left
+                    .left_slice()
                     .iter()
-                    .zip(&output.right)
+                    .zip(output.right_slice())
                     .all(|(l, r)| (0.4 * l + r).abs() < 0.01)
             );
             assert!(!output.peaks.is_empty());
@@ -728,7 +709,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(output.sample_rate, SAMPLE_RATE);
-            for channel in [&output.left, &output.right] {
+            for channel in [output.left_slice(), output.right_slice()] {
                 assert_eq!(channel.len(), target, "exact output frame count");
                 assert!(channel.iter().all(|sample| sample.is_finite()));
                 let hz = frequency(channel);
@@ -739,22 +720,22 @@ mod tests {
             }
         }
 
-        let silence = DecodedAudio {
-            sample_rate: SAMPLE_RATE,
-            left: vec![0.0; 48_000],
-            right: vec![0.0; 48_000],
-            peaks: Vec::new(),
-        };
+        let silence = DecodedAudio::from_channels(
+            SAMPLE_RATE,
+            vec![0.0; 48_000],
+            vec![0.0; 48_000],
+            Vec::new(),
+        );
         for target in [24_000, 72_000] {
             let output =
                 process_audio_window(&silence, 0, 48_000, target, AudioEdit::default()).unwrap();
-            assert_eq!(output.left.len(), target);
-            assert_eq!(output.right.len(), target);
+            assert_eq!(output.left_slice().len(), target);
+            assert_eq!(output.right_slice().len(), target);
             assert!(
                 output
-                    .left
+                    .left_slice()
                     .iter()
-                    .chain(&output.right)
+                    .chain(output.right_slice())
                     .all(|sample| sample.abs() < 1e-6),
                 "silence must stay silence at target {target}"
             );
@@ -763,12 +744,12 @@ mod tests {
 
     #[test]
     fn reverses_the_padded_window_and_normalizes_both_channels_together() {
-        let source = DecodedAudio {
-            sample_rate: SAMPLE_RATE,
-            left: vec![0.9, 0.25, -0.5, f32::NAN, 0.99],
-            right: vec![0.7, 0.375, -0.125, f32::INFINITY],
-            peaks: vec![(-1.0, 1.0)],
-        };
+        let source = DecodedAudio::from_channels(
+            SAMPLE_RATE,
+            vec![0.9, 0.25, -0.5, f32::NAN, 0.99],
+            vec![0.7, 0.375, -0.125, f32::INFINITY],
+            vec![(-1.0, 1.0)],
+        );
         let output = process_audio_window(
             &source,
             1,
@@ -782,8 +763,8 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(output.left, [0.0, 0.0, 0.0, -1.0, 0.5]);
-        assert_eq!(output.right, [0.0, 0.0, 0.0, -0.25, 0.75]);
+        assert_eq!(output.left_slice(), [0.0, 0.0, 0.0, -1.0, 0.5]);
+        assert_eq!(output.right_slice(), [0.0, 0.0, 0.0, -0.25, 0.75]);
         assert_eq!(
             output.peaks,
             [
@@ -803,31 +784,35 @@ mod tests {
             process_audio_window(&source, 4_096, 16_384, 24_576, AudioEdit::default()).unwrap();
 
         assert_eq!(output.frame_count(), 24_576);
-        assert!(output.left[..4_096].iter().any(|sample| sample.abs() > 0.1));
-        for channel in [&output.left, &output.right] {
+        assert!(
+            output.left_slice()[..4_096]
+                .iter()
+                .any(|sample| sample.abs() > 0.1)
+        );
+        for channel in [output.left_slice(), output.right_slice()] {
             assert!(channel[20_000..].iter().all(|sample| sample.abs() < 1e-5));
         }
     }
 
     #[test]
     fn normalization_preserves_balance_for_hot_samples() {
-        let source = DecodedAudio {
-            sample_rate: SAMPLE_RATE,
-            left: vec![f32::MAX],
-            right: vec![f32::MAX / 2.0],
-            peaks: Vec::new(),
-        };
+        let source = DecodedAudio::from_channels(
+            SAMPLE_RATE,
+            vec![f32::MAX],
+            vec![f32::MAX / 2.0],
+            Vec::new(),
+        );
         let edit = AudioEdit {
             normalize: true,
             ..AudioEdit::default()
         };
         let output = process_audio_window(&source, 0, 1, 1, edit).unwrap();
-        assert_eq!(output.left, [1.0]);
-        assert_eq!(output.right, [0.5]);
+        assert_eq!(output.left_slice(), [1.0]);
+        assert_eq!(output.right_slice(), [0.5]);
 
         let output = process_audio_window(&source, 0, 1, 1, AudioEdit::default()).unwrap();
-        assert_eq!(output.left, source.left);
-        assert_eq!(output.right, source.right);
+        assert_eq!(output.left_slice(), source.left_slice());
+        assert_eq!(output.right_slice(), source.right_slice());
         assert_eq!(output.peaks, [(f32::MAX, f32::MAX)]);
     }
 
@@ -852,7 +837,7 @@ mod tests {
             )
             .unwrap();
 
-            for channel in [&output.left, &output.right] {
+            for channel in [output.left_slice(), output.right_slice()] {
                 assert_eq!(channel.len(), target);
                 assert!(channel.iter().all(|sample| sample.is_finite()));
                 assert!(channel.iter().any(|sample| sample.abs() > 0.01));

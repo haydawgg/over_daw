@@ -604,12 +604,7 @@ pub fn recording_to_decoded(sample_rate: u32, interleaved: &[f32]) -> Arc<Decode
         .map(|&[l, r]| (l, r))
         .unzip();
     let peaks = crate::audio_file::compute_waveform_peaks(&left, &right);
-    Arc::new(DecodedAudio {
-        sample_rate,
-        left,
-        right,
-        peaks,
-    })
+    Arc::new(DecodedAudio::from_channels(sample_rate, left, right, peaks))
 }
 
 /// Writes a take as a 32-bit float stereo WAV, replacing any existing file.
@@ -640,9 +635,9 @@ pub fn write_audio_buffer_wav(
     audio: &daw_core::DecodedAudio,
 ) -> Result<(), hound::Error> {
     let samples = audio
-        .left
+        .left_slice()
         .iter()
-        .zip(&audio.right)
+        .zip(audio.right_slice())
         .flat_map(|(&left, &right)| [left, right]);
     write_stereo_wav(path, audio.sample_rate, samples)
 }
@@ -704,12 +699,12 @@ mod tests {
         assert_eq!(decoded.sample_rate, rate);
         assert_eq!(decoded.frame_count(), rate as usize);
         assert!(
-            (decoded.left[100] + decoded.right[100]).abs() < 1e-6,
+            (decoded.left_slice()[100] + decoded.right_slice()[100]).abs() < 1e-6,
             "channels stay separate"
         );
 
         let direct = recording_to_decoded(rate, &take);
-        assert_eq!(direct.left, decoded.left);
+        assert_eq!(direct.left_slice(), decoded.left_slice());
         assert!(!direct.peaks.is_empty());
     }
 
@@ -726,7 +721,7 @@ mod tests {
         // With overwrite allowed, the staged write replaces it atomically.
         write_recording_wav_with_overwrite(&path, 44_100, &[0.9, -0.9], true).unwrap();
         let decoded = crate::decode_audio_file(&path).unwrap();
-        assert!((decoded.left[0] - 0.9).abs() < 1e-6);
+        assert!((decoded.left_slice()[0] - 0.9).abs() < 1e-6);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

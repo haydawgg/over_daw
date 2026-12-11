@@ -454,12 +454,12 @@ impl DawApp {
         decoded: &daw_core::DecodedAudio,
         ui_time: f64,
     ) {
-        if decoded.left.len() > daw_plugins::sampler::MAX_SAMPLE_FRAMES {
+        if decoded.left_slice().len() > daw_plugins::sampler::MAX_SAMPLE_FRAMES {
             self.set_status(
                 format!(
                     "Sample {} is too long for the sampler ({} frames, max {})",
                     media_name(path),
-                    decoded.left.len(),
+                    decoded.left_slice().len(),
                     daw_plugins::sampler::MAX_SAMPLE_FRAMES
                 ),
                 true,
@@ -2868,12 +2868,8 @@ mod tests {
     fn sample_drop_does_not_overwrite_a_replaced_plug_in_slot() {
         let mut app = DawApp::new();
         let track = app.project.tracks[0].id;
-        let decoder = daw_core::DecodedAudio {
-            sample_rate: 8_000,
-            left: vec![0.1; 16],
-            right: vec![0.1; 16],
-            peaks: Vec::new(),
-        };
+        let decoder =
+            daw_core::DecodedAudio::from_channels(8_000, vec![0.1; 16], vec![0.1; 16], Vec::new());
 
         // The user swapped the Sampler for a Drum Rack while the decode ran.
         app.project.track_mut(track).unwrap().clap_instrument = Some(daw_core::ClapPluginConfig {
