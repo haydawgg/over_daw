@@ -511,7 +511,14 @@ impl DawApp {
     }
 
     fn finish_save(&mut self, path: PathBuf, overwrite: bool, before_action: bool, ui_time: f64) {
-        self.snapshot_all_clap_states_into_project();
+        let failures = self.snapshot_all_clap_states_into_project();
+        if let Some(message) = crate::clap_sync::snapshot_abort_message(&failures) {
+            // A plug-in refused to save its state: abort before writing so
+            // the project keeps its previous blob, stays dirty, and keeps
+            // its recovery snapshot (never silently lose the edits).
+            self.set_status(message, true, ui_time);
+            return;
+        }
         let mut saved = self.project.clone();
         if let Some(folder) = path.parent().and_then(|dir| std::path::absolute(dir).ok()) {
             relativize_saved_project_paths(&mut saved, &folder);
@@ -2085,7 +2092,12 @@ impl DawApp {
         let Some(path) = self.files.export.destination.clone() else {
             return;
         };
-        self.snapshot_all_clap_states_into_project();
+        let failures = self.snapshot_all_clap_states_into_project();
+        if let Some(message) = crate::clap_sync::snapshot_abort_message(&failures) {
+            let ui_time = ctx.input(|i| i.time);
+            self.set_status(message, true, ui_time);
+            return;
+        }
         let project = self.project.clone();
         let origin = self.current_project_path.clone();
         let config = self.files.export.config;
