@@ -703,9 +703,11 @@ impl<'a, K: Kernel> PluginAudioProcessor<'a, SharedParams, BuiltinMainThread<'a,
         // live snapshot published before it.
         let live_seen = shared.live.seq.load(Ordering::Acquire) & !1;
         let extra = shared.extra_bytes();
-        if !extra.is_empty() {
-            kernel.load_extra(&extra);
-        }
+        // Always deliver the extra, even when empty: kernels that need a
+        // fallback for a manually inserted instance (GM Player with no
+        // SoundFont stored yet) depend on seeing the empty case. Every
+        // built-in kernel treats empty data as its fresh-insert state.
+        kernel.load_extra(&extra);
         shared.set_latency(K::latency_samples(audio_config.sample_rate as f32));
         shared.active.store(true, Ordering::Release);
         let host_tail = host.get_extension::<HostTail>();
