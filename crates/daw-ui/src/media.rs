@@ -122,7 +122,10 @@ impl DawApp {
         if self.playback_blocked_over_budget() {
             return;
         }
-        self.audio_cache.retain_project_media(&self.project);
+        self.audio_cache.retain_project_media_in(
+            &self.project,
+            self.current_project_path.as_deref().and_then(Path::parent),
+        );
         for clip in self.project.tracks.iter().flat_map(|t| t.media_clips()) {
             let path = Path::new(&clip.file_path);
             if self.audio_cache.get_cached(path).is_none()

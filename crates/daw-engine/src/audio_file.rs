@@ -993,16 +993,31 @@ impl AudioBufferCache {
 
     /// Retains only media referenced by the current project.
     pub fn retain_project_media(&mut self, project: &Project) {
+        self.retain_project_media_in(project, None);
+    }
+
+    /// [`Self::retain_project_media`] with the project directory, so a
+    /// project-relative sample reference (`"Media/kick.wav"`) keeps the
+    /// absolute cache entry the loader actually decoded.
+    pub fn retain_project_media_in(&mut self, project: &Project, base: Option<&Path>) {
         // Sampler/drum rack sample files stay cached too: the mount
         // expands them and the device chain draws their waveforms.
         let sample_paths = crate::sample_refs::project_sample_paths(project);
-        let paths: std::collections::HashSet<&Path> = project
+        let mut paths: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+        for path in project
             .tracks
             .iter()
             .flat_map(|t| t.all_media_paths())
             .chain(sample_paths.iter().map(String::as_str))
-            .map(Path::new)
-            .collect();
+        {
+            let path = Path::new(path);
+            paths.insert(path.to_path_buf());
+            if path.is_relative()
+                && let Some(base) = base
+            {
+                paths.insert(base.join(path));
+            }
+        }
         self.entries
             .retain(|path, _| paths.contains(path.as_path()));
         self.failed.retain(|path, _| paths.contains(path.as_path()));
@@ -1020,7 +1035,7 @@ impl AudioBufferCache {
         self.tempo_audio.retain(|(id, _), _| follows.contains(id));
         // Everything this project references is protected from budget
         // eviction: the UI would immediately re-decode/re-render it.
-        self.project_paths = paths.into_iter().map(Path::to_path_buf).collect();
+        self.project_paths = paths;
         self.project_tempo_clips = follows;
     }
 
@@ -1953,6 +1968,37 @@ mod tests {
         cache.evict_to_budget();
         assert!(cache.get_cached(Path::new("A")).is_some());
         assert!(cache.resident_bytes() > cache.max_bytes());
+    }
+
+    #[test]
+    fn relative_sample_refs_survive_project_media_retention() {
+        // Audit #27: the cache holds the resolved absolute path, while the
+        // project stores a relative reference; retention dropped it.
+        let dir = tempfile::tempdir().unwrap();
+        let absolute = dir.path().join("Media").join("kick.wav");
+        std::fs::create_dir_all(absolute.parent().unwrap()).unwrap();
+        std::fs::write(&absolute, make_test_wav_bytes(8_000, 100)).unwrap();
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let state = crate::sample_refs::pack_sampler_ref_state(
+            &[],
+            &crate::sample_refs::SampleRef::whole("Media/kick.wav"),
+            None,
+        );
+        project.track_mut(track).unwrap().clap_instrument = Some(daw_core::ClapPluginConfig {
+            bundle_path: "builtin.clap".to_owned(),
+            plugin_id: daw_plugins::SAMPLER_ID.to_owned(),
+            plugin_name: "Sampler".to_owned(),
+            state_blob: state.into(),
+            ..Default::default()
+        });
+        let mut cache = AudioBufferCache::default();
+        cache.insert(&absolute, stereo_buffer(100));
+        cache.retain_project_media_in(&project, Some(dir.path()));
+        assert!(
+            cache.get_cached(&absolute).is_some(),
+            "resolved sampler sample is retained"
+        );
     }
 
     #[test]

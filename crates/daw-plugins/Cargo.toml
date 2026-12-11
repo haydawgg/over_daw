@@ -14,6 +14,7 @@ test-plugins = []
 clack-plugin.workspace = true
 rustysynth.workspace = true
 clack-extensions = { workspace = true, features = ["clack-plugin"] }
+directories.workspace = true
 
 [dev-dependencies]
 assert_no_alloc.workspace = true
