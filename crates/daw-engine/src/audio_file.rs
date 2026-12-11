@@ -571,7 +571,13 @@ impl AudioBufferCache {
         };
         self.touch(&source.last_used);
         let source = &source.buffer;
-        let cycle = clip.loop_cycle_ticks().max(1);
+        // An unlooped clip may still carry a stale loop cycle from when it
+        // was looped; its one scheduled window is the full length.
+        let cycle = if clip.looped {
+            clip.loop_cycle_ticks().max(1)
+        } else {
+            clip.length_ticks.max(1)
+        };
         let iterations = if clip.looped {
             clip.length_ticks
                 .div_ceil(cycle)
@@ -848,7 +854,14 @@ impl AudioBufferCache {
                         // that cycle's length). Cycles whose stretch spans
                         // match the first cycle reuse its cached render.
                         // Edge fades only apply on first/last iteration.
-                        let cycle = clip.loop_cycle_ticks().max(1);
+                        // An unlooped clip may still carry a stale loop
+                        // cycle from when it was looped; its one scheduled
+                        // window is the full length, not that cycle.
+                        let cycle = if clip.looped {
+                            clip.loop_cycle_ticks().max(1)
+                        } else {
+                            clip.length_ticks.max(1)
+                        };
                         let iterations = if clip.looped {
                             clip.length_ticks
                                 .div_ceil(cycle)
@@ -1406,6 +1419,39 @@ mod tests {
             "identical cycles share the canonical cached buffer"
         );
     }
+    #[test]
+    fn unlooped_clip_with_stale_loop_cycle_schedules_full_length() {
+        // A clip that was looped (cycle 1,920), extended, then unlooped
+        // still carries loop_length_ticks=Some(1_920) with length 3,840.
+        // Scheduling must cover the full arranged length, not one cycle.
+        let mut project = Project::demo_4bar();
+        project.transport.bpm = 120.0;
+        let track = project.tracks[0].id;
+        let clip_id = project
+            .add_audio_clip(track, "Unlooped", "unlooped.wav", 0, 3_840)
+            .unwrap();
+        {
+            let clip = project.audio_clip_mut(track, clip_id).unwrap();
+            clip.looped = false;
+            clip.loop_length_ticks = Some(1_920);
+        }
+        let mut cache = AudioBufferCache::default();
+        cache.insert("unlooped.wav", stereo_buffer(2_000));
+        let (schedule, warnings) = cache.build_cached_schedule(&project);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let entries: Vec<_> = schedule
+            .clips
+            .iter()
+            .filter(|c| c.clip_id == clip_id)
+            .collect();
+        assert_eq!(entries.len(), 1, "unlooped clip schedules once");
+        assert_eq!(entries[0].start_tick, 0);
+        assert_eq!(
+            entries[0].end_tick, 3_840,
+            "unlooped clip must schedule to its full length, not the stale cycle"
+        );
+    }
+
     #[test]
     fn truncated_wav_is_rejected_and_complete_wav_decodes_exactly() {
         let path = std::env::temp_dir().join(format!("overdaw_trunc_{}.wav", std::process::id()));
