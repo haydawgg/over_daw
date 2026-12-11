@@ -44,6 +44,22 @@ jobs:
         run: |
           cargo build --release -p overdaw-clap
           nm -D target/release/liboverdaw_clap.so | grep clap_entry
+      # asio-sys's build script extracts the SDK with PowerShell's
+      # Expand-Archive, which fails on the runner's PowerShell 7
+      # ("Cannot find an overload for ExtractToDirectory"). Fetch and
+      # unpack it ourselves and hand the build script CPAL_ASIO_DIR.
+      - name: Fetch ASIO SDK (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          tmp=$(cygpath -u "$RUNNER_TEMP")
+          curl -fsSL --retry 3 -o "$tmp/asio_sdk.zip" https://www.steinberg.net/asiosdk
+          mkdir -p "$tmp/asio_extract"
+          # Windows' bsdtar reads zip; Git Bash's GNU tar does not.
+          /c/Windows/System32/tar.exe -xf "$(cygpath -w "$tmp/asio_sdk.zip")" -C "$(cygpath -w "$tmp/asio_extract")"
+          sdk=$(find "$tmp/asio_extract" -mindepth 1 -maxdepth 1 -type d -iname 'asio*' | head -1)
+          test -f "$sdk/common/asio.h"
+          echo "CPAL_ASIO_DIR=$(cygpath -w "$sdk")" >> "$GITHUB_ENV"
       - name: Check Windows ASIO backend
         if: runner.os == 'Windows'
         run: cargo check -p daw-ui --features asio
