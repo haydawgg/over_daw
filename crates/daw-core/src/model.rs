@@ -1149,6 +1149,10 @@ pub struct ClapPluginConfig {
     /// Bypass flag for this mounted plugin.
     #[serde(default)]
     pub bypassed: bool,
+    /// Run this plug-in's audio in a separate host process (crash/hang
+    /// isolation). Experimental; defaults off (in-process).
+    #[serde(default)]
+    pub isolated: bool,
     /// Opaque CLAP `state` extension binary preset blob. Serializes as a
     /// base64 string; legacy integer-array JSON still deserializes.
     #[serde(default, with = "state_blob_serde")]
@@ -9689,6 +9693,7 @@ mod tests {
             plugin_id: "org.example.synth".to_owned(),
             plugin_name: "Example Synth".to_owned(),
             bypassed: false,
+            isolated: false,
             state_blob: vec![1, 2, 3, 4].into(),
             sidechain_track_id: None,
         });
@@ -9698,6 +9703,7 @@ mod tests {
             plugin_id: "invalid".to_owned(),
             plugin_name: "Invalid".to_owned(),
             bypassed: true,
+            isolated: false,
             state_blob: Default::default(),
             sidechain_track_id: None,
         }];

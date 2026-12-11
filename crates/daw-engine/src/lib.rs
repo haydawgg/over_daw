@@ -6,6 +6,7 @@ pub mod audio_edit;
 pub mod audio_file;
 pub mod audio_input;
 pub mod audio_to_midi;
+pub mod child_host;
 pub mod clap_host;
 pub mod export;
 pub mod ext_tools;
