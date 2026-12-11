@@ -39,6 +39,7 @@ mod timeline;
 mod track_inspector;
 mod track_render;
 mod transport;
+mod tuner;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -249,6 +250,7 @@ struct DawApp {
 
     transport: TransportBar,
     timeline: TimelineView,
+    tuner: tuner::Tuner,
     piano_roll: PianoRollView,
     audio_editor: audio_clip_editor::AudioClipEditor,
     /// In-progress Touch/Latch live automation write, if any.
@@ -398,6 +400,7 @@ impl DawApp {
             midi_learn_target: None,
             transport: TransportBar::default(),
             timeline: TimelineView::default(),
+            tuner: tuner::Tuner::default(),
             piano_roll: PianoRollView::default(),
             audio_editor: audio_clip_editor::AudioClipEditor::default(),
             auto_session: None,
@@ -584,6 +587,11 @@ impl DawApp {
                 }
                 self.bottom_tab = BottomTab::Devices;
                 self.sync_project_to_engine(false, None);
+                self.toggle_play_or_finish_recording(0.0);
+            }
+            Scenario::Tuner => {
+                self.selected_track_id = self.project.tracks.first().map(|t| t.id);
+                self.tuner.enabled = true;
                 self.toggle_play_or_finish_recording(0.0);
             }
             Scenario::Tempo => {
