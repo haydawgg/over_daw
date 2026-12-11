@@ -19,8 +19,8 @@ const COMMANDS: &[(&str, &str)] = &[
     ("Record MIDI", ""),
     ("Capture Recent MIDI", ""),
     ("Toggle metronome", ""),
-    ("Toggle master reverb", ""),
-    ("Toggle master delay", ""),
+    ("Add master reverb", ""),
+    ("Add master delay", ""),
     ("Release all notes", "Esc"),
     ("Add track", "Ctrl+T"),
     ("Duplicate track", "Ctrl+Shift+D"),
@@ -165,18 +165,26 @@ impl DawApp {
                     self.metronome_enabled = !self.metronome_enabled;
                     self.send_metronome_params();
                 }
-                "Toggle master reverb" | "Toggle master delay" => {
-                    let before = self.project.clone();
-                    if action == "Toggle master reverb" {
-                        let reverb = &mut self.project.master_reverb;
-                        reverb.enabled = !reverb.enabled;
-                        self.send_command(Command::SetMasterReverb(self.project.master_reverb));
+                "Add master reverb" | "Add master delay" => {
+                    let reverb = action == "Add master reverb";
+                    let (plugin_id, name) = if reverb {
+                        (daw_core::BUILTIN_REVERB_ID, "OverDAW Reverb")
                     } else {
-                        let delay = &mut self.project.master_delay;
-                        delay.enabled = !delay.enabled;
-                        self.send_command(Command::SetMasterDelay(self.project.master_delay));
+                        (daw_core::BUILTIN_DELAY_ID, "OverDAW Delay")
+                    };
+                    if self.project.master_effects.len() < daw_core::MAX_TRACK_EFFECTS {
+                        self.edit(crate::edit::Sync::PLUGINS, |app| {
+                            app.project.master_effects.push(daw_core::ClapPluginConfig {
+                                bundle_path: daw_core::BUILTIN_CLAP_BUNDLE.to_owned(),
+                                plugin_id: plugin_id.to_owned(),
+                                plugin_name: name.to_owned(),
+                                ..Default::default()
+                            });
+                        });
+                        self.set_status(format!("Added {name} to the master bus"), false, time);
+                    } else {
+                        self.set_status("The master rack is full", true, time);
                     }
-                    self.commit_edit(&before, crate::edit::Sync::NONE);
                 }
                 "Add reverb return" | "Add delay return" => {
                     let before = self.project.clone();

@@ -74,8 +74,6 @@ fn coalesces(previous: &Command, next: &Command) -> bool {
         | (SwapTempoMap(_), SwapTempoMap(_))
         | (SetLoopRange { .. }, SetLoopRange { .. })
         | (SetMasterVolume(_), SetMasterVolume(_))
-        | (SetMasterDelay(_), SetMasterDelay(_))
-        | (SetMasterReverb(_), SetMasterReverb(_))
         | (SetMasterMono(_), SetMasterMono(_))
         | (SetMetronome { .. }, SetMetronome { .. })
         | (SwapPreparedSequence(_), SwapPreparedSequence(_))

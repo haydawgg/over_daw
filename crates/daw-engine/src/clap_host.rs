@@ -276,7 +276,7 @@ fn is_inside_search_paths(path: &Path, roots: &[PathBuf]) -> bool {
 }
 
 /// Pseudo bundle path under which OverDAW's built-in plugins are saved in projects.
-pub const BUILTIN_BUNDLE_PATH: &str = "builtin:overdaw";
+pub const BUILTIN_BUNDLE_PATH: &str = daw_core::BUILTIN_CLAP_BUNDLE;
 
 /// Whether `path` names OverDAW's in-process built-in plugin bundle rather than a file.
 #[must_use]

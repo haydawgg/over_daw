@@ -1790,8 +1790,6 @@ mod tests {
             ..Default::default()
         });
         project.master_volume = 0.0;
-        project.master_delay.enabled = true;
-        project.master_reverb.enabled = true;
 
         let config = ExportConfig {
             sample_rate,
@@ -1822,8 +1820,6 @@ mod tests {
         project.track_mut(other_id).unwrap().solo = false;
         project.track_mut(return_id).unwrap().muted = true;
         project.master_volume = 1.0;
-        project.master_delay.enabled = false;
-        project.master_reverb.enabled = false;
         project.transport.loop_region.end_tick = end_tick;
         let dry = export_project_to_wav(
             &project,
@@ -3568,5 +3564,93 @@ mod tests {
                 assert!(!path.exists(), "no partial file is left behind");
             }
         }
+    }
+
+    /// Format-3 migration: a legacy project with the master Delay switch on
+    /// loads with the rack Delay (byte-identical to the plug-in's own preset
+    /// state) and still echoes after the dry note ends.
+    #[test]
+    fn migrated_master_delay_switch_still_echoes() {
+        // Legacy switches (format < 3) prepended to an otherwise current
+        // project file; the migration runs on any file that carries them.
+        let json = Project::demo_4bar().to_json_pretty().unwrap().replacen(
+            '{',
+            r#"{"master_delay": {"enabled": true, "time_ms": 300.0, "feedback": 0.4, "mix": 0.5},
+                "master_reverb": {"enabled": true, "size": 0.6, "damping": 0.45, "mix": 0.2},"#,
+            1,
+        );
+        let migrated = Project::from_json(&json).unwrap();
+        assert_eq!(migrated.master_effects.len(), 2, "both switches migrated");
+        let blob_params = |blob: &[u8]| -> Vec<(u32, f64)> {
+            blob[8..]
+                .chunks(12)
+                .map(|c| {
+                    (
+                        u32::from_le_bytes(c[..4].try_into().unwrap()),
+                        f64::from_le_bytes(c[4..].try_into().unwrap()),
+                    )
+                })
+                .collect()
+        };
+        for cfg in &migrated.master_effects {
+            let params = blob_params(&cfg.state_blob);
+            assert_eq!(
+                Some(cfg.state_blob.to_vec()),
+                daw_plugins::preset_state(&cfg.plugin_id, &params),
+                "{} blob matches the plug-in's own state format",
+                cfg.plugin_id
+            );
+        }
+
+        let render = |project: &Project, name: &str| {
+            let path = std::env::temp_dir().join(format!(
+                "overdaw_migrated_delay_{name}_{}.wav",
+                std::process::id()
+            ));
+            let mut project = project.clone();
+            // One short note, then silence: anything after it is effect tail.
+            let track = project.tracks[0].id;
+            let clip = project.tracks[0].clips[0].id;
+            project.clip_mut(track, clip).unwrap().notes.clear();
+            project.add_note(track, clip, 60, 110, 0, 240).unwrap();
+            let config = ExportConfig {
+                sample_rate: 16_000,
+                format: WavFormat::Float32,
+                range: ExportRange::FullSong,
+                tail_secs: 0.0,
+                ..ExportConfig::default()
+            };
+            export_project_to_wav_with_options(
+                &project,
+                &path,
+                config,
+                ExportOptions {
+                    overwrite: true,
+                    ..ExportOptions::default()
+                },
+            )
+            .unwrap();
+            let audio = crate::decode_audio_file(&path).unwrap();
+            let _ = std::fs::remove_file(&path);
+            audio
+        };
+        let mut dry_project = migrated.clone();
+        dry_project.master_effects.clear();
+        let wet = render(&migrated, "wet");
+        let dry = render(&dry_project, "dry");
+        // 0.5-1.5 s: after the 1/8 note (0.125 s at 120 BPM) and its
+        // 0.18 s release, so only effect tail remains.
+        let tail = |audio: &daw_core::DecodedAudio| {
+            audio.left[8_000..24_000]
+                .iter()
+                .map(|s| s.abs())
+                .fold(0.0_f32, f32::max)
+        };
+        assert!(tail(&dry) < 1e-3, "dry render is silent after the note");
+        assert!(
+            tail(&wet) > 0.01,
+            "migrated delay/reverb tail: {}",
+            tail(&wet)
+        );
     }
 }
