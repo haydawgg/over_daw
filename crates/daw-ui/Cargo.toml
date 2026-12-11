@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+hound.workspace = true
 daw-core.workspace = true
 daw-engine.workspace = true
 daw-plugins.workspace = true

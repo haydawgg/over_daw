@@ -30,6 +30,7 @@ mod piano_roll;
 mod plugin_worker;
 mod project_files;
 mod recording;
+mod recording_journal;
 mod sample_browser;
 mod status_bar;
 mod tempo_lane;
@@ -165,6 +166,7 @@ fn main() -> eframe::Result {
                 app.capture = Some(capture);
             } else {
                 app.files.recovery = Recovery::discover();
+                app.recover_journaled_takes();
                 app.restore_layout(&cc.egui_ctx);
             }
             Ok(Box::new(app))
