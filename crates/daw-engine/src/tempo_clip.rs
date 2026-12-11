@@ -225,7 +225,13 @@ impl TempoClipRender {
                 spans.push((src, dst));
             }
         }
-        if spans.is_empty() || spans.iter().all(|&(input, output)| input == output) {
+        // 1:1 spans need no stretch, but a pitch shift still needs the
+        // offline render (the caller fills in pitch/mode), mirroring the
+        // `!clip.has_pitch_shift()` guard on the non-warp path.
+        if spans.is_empty()
+            || (spans.iter().all(|&(input, output)| input == output)
+                && !clip.has_pitch_shift())
+        {
             return None;
         }
         Some(Self {
@@ -401,6 +407,27 @@ mod tests {
         assert_eq!(render.spans, vec![(1_000, 500), (1_000, 1_500)]);
         let audio = render.render().unwrap();
         assert_eq!(audio.left.len(), 2_000);
+    }
+
+    #[test]
+    fn warp_pitch_shift_still_renders_at_natural_spans() {
+        // A warp marker at its natural position makes every span 1:1, but
+        // a pitch shift still needs the offline render; without it the
+        // editor's pitch/detune controls silently do nothing.
+        let tempo = TempoMap::constant(120.0);
+        let mut clip = following_clip(&tempo);
+        clip.warp_markers = vec![daw_core::WarpMarker {
+            source_secs: 1.0,
+            offset_ticks: 2 * u64::from(PPQ),
+        }];
+        clip.pitch_semitones = 12;
+        let render = TempoClipRender::new(&clip, &tempo, &source(2))
+            .expect("pitch-shifted warped clip needs a render even at 1:1 spans");
+        assert_eq!(render.spans, vec![(1_000, 1_000), (1_000, 1_000)]);
+        assert_eq!(render.pitch_semitones, 12.0);
+        // Without a pitch shift the same clip plays unstretched.
+        clip.pitch_semitones = 0;
+        assert!(TempoClipRender::new(&clip, &tempo, &source(2)).is_none());
     }
 
     #[test]
