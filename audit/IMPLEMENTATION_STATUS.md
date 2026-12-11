@@ -59,10 +59,11 @@ Review diff for the whole series:
   golden re-bless.
 - **6.4 `DawApp` decomposition:** `ModalStack`/`FocusManager`, split
   `timeline.rs` and `piano_roll.rs`.
-- **6.5 Plug-in loading off the frame:** preload/discover off-UI, spread
-  instantiate/activate across frames. Drum Rack pad-mix edits still rebuild
-  inline PCM on the UI thread for the state compare; a direct live-meta
-  command belongs here.
+- **6.5 Plug-in loading off the frame (partly done 2026-12-10):** mounts are
+  spread across frames under a 12 ms budget with a "Loading…" placeholder
+  (CLAP needs instantiate/activate on the main thread, so they stay there).
+  Still open: Drum Rack pad-mix edits rebuild inline PCM on the UI thread for
+  the state compare; a direct live-meta command belongs here.
 - **7.1–7.4:** streaming recording/export, JSON-lines worker IPC and
   staged stem-directory swap, and plug-in crash probing/isolation. Design
   notes: `DESIGN-streaming-io.md` (7.1–7.3) and `DESIGN-plugin-isolation.md`
