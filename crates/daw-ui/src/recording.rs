@@ -152,17 +152,6 @@ struct AudioTake {
 const MAX_DROP_PAD_SECS: u64 = 600;
 
 impl AudioTake {
-    /// Appends captured input to the take. Frames the input dropped because
-    /// the ring was full (a UI stall over its 4 s capacity) are replaced by
-    /// silence so the rest of the take stays aligned to the timeline instead
-    /// of being spliced early. A full ring holds the frames from before the
-    /// stall, so the drained audio comes first and the gap follows it.
-    fn drain_from(&mut self, input: &mut daw_engine::AudioInput) {
-        let dropped = input.dropped_frames();
-        input.drain_into(&mut self.samples);
-        self.pad_dropped(dropped);
-    }
-
     /// Appends silence for frames dropped since the last drain.
     fn pad_dropped(&mut self, dropped: u64) {
         let gap = dropped.saturating_sub(self.dropped_seen);
@@ -925,13 +914,15 @@ impl DawApp {
             // Drain the residual ring (captured since the last poll) once,
             // demuxing it into the primary and every extra take by their
             // own channel maps, so extra tracks keep the final tail.
-            self.drain_finish_residual(&mut take, &mut extras, track_id, start_tick);
+            let input_counters =
+                self.drain_finish_residual(&mut take, &mut extras, track_id, start_tick);
             let result = self.finish_audio_take(
                 track_id,
                 start_tick,
                 take,
                 loop_len_ticks,
                 &audio_pass_frames,
+                input_counters,
                 ui_time,
             );
             for (extra_track, extra) in extras {
@@ -942,6 +933,7 @@ impl DawApp {
                     extra,
                     loop_len_ticks,
                     &pass_frames,
+                    input_counters,
                     ui_time,
                 );
             }
@@ -1382,8 +1374,8 @@ impl DawApp {
                     if take.started {
                         take.samples.extend_from_slice(&fresh);
                         // Silence-pad frames dropped since the last drain so
-                        // the take stays timeline-aligned (origin drain_from
-                        // order: drained audio first, gap after it).
+                        // the take stays timeline-aligned (drained audio
+                        // first, gap after it).
                         take.pad_dropped(dropped);
                     } else {
                         let elapsed = tempo
@@ -1435,15 +1427,19 @@ impl DawApp {
     /// Drains the residual input ring buffer (frames arrived since the
     /// last capture poll) exactly once, demuxing it into the primary take
     /// and every extra take by their own channel maps. Runs before any
-    /// take is finished, so `finish_audio_take`'s own drain finds the
-    /// ring empty and extra tracks never lose the final tail.
+    /// take is finished, and returns the input's dropped/error counters
+    /// at drain time: `finish_audio_take` must not drain the live ring
+    /// again, because the still-running stream keeps capturing post-stop
+    /// audio while earlier takes are written, and a second drain would
+    /// demux that tail through the single live channel map (the
+    /// primary's) instead of each take's own.
     fn drain_finish_residual(
         &mut self,
         primary: &mut AudioTake,
         extras: &mut [(u64, AudioTake)],
         primary_track_id: u64,
         start_tick: u64,
-    ) {
+    ) -> Option<(u64, u64)> {
         let primary_map = self.input_map_for_track(primary_track_id);
         let extra_maps: Vec<(usize, daw_engine::InputChannelMap)> = extras
             .iter()
@@ -1458,9 +1454,10 @@ impl DawApp {
                 .saturating_sub(tempo.tick_to_sample(start_tick, sample_rate)) as usize
         };
         let Some(input) = &mut self.recording.live_input else {
-            return;
+            return None;
         };
         let dropped = input.dropped_frames();
+        let errors = input.error_count();
         let mut raw = Vec::new();
         let raw_channels = input.drain_raw_into(&mut raw);
         let primary_elapsed = elapsed_frames(primary.sample_rate);
@@ -1477,8 +1474,10 @@ impl DawApp {
             let elapsed = elapsed_frames(extra.sample_rate);
             apply_drained_raw(extra, &raw, raw_channels, map, dropped, elapsed);
         }
+        Some((dropped, errors))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finish_audio_take(
         &mut self,
         track_id: u64,
@@ -1486,18 +1485,22 @@ impl DawApp {
         take: AudioTake,
         loop_len_ticks: u64,
         pass_frames: &[usize],
+        input_counters: Option<(u64, u64)>,
         ui_time: f64,
     ) -> bool {
-        let mut take = take;
-        let mut dropped = 0;
-        let mut stream_errors = 0;
-        if let Some(input) = &mut self.recording.live_input {
-            if take.started {
-                take.drain_from(input);
-            }
-            dropped = input.dropped_frames().saturating_sub(take.dropped_at_start);
-            stream_errors = input.error_count().saturating_sub(take.errors_at_start);
-        }
+        // The residual drain already distributed the final ring contents
+        // into every take by its own channel map. Never drain the live
+        // ring here: the stream is still running while takes are written
+        // in sequence, so a per-take drain would append post-stop audio
+        // captured during predecessors' WAV writes, demuxed through the
+        // primary's live channel map. Counters are the drain-time
+        // snapshot taken by `drain_finish_residual`.
+        let (dropped, stream_errors) = input_counters.map_or((0, 0), |(dropped, errors)| {
+            (
+                dropped.saturating_sub(take.dropped_at_start),
+                errors.saturating_sub(take.errors_at_start),
+            )
+        });
         let AudioTake {
             mut samples,
             sample_rate,
