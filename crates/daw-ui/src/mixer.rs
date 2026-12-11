@@ -1561,129 +1561,47 @@ impl MixerView {
                                 if show_fx {
                                     ui.separator();
 
-                                    // Master Stereo Delay.
-                                    let mut delay_changed = false;
-                                    if ui
-                                        .add(
-                                            Button::new("Delay")
-                                                .small()
-                                                .min_width(master_strip_w - 30.0)
-                                                .toggled(project.master_delay.enabled, role::ACCENT, OnStyle::Tint)
-                                                .tooltip("Stereo delay on the master bus"),
-                                        )
-                                        .clicked()
-                                    {
-                                        project.master_delay.enabled = !project.master_delay.enabled;
-                                        delay_changed = true;
-                                        out.discrete_edited = true;
-                                    }
-                                    // Collapsed to the toggle pill when bypassed.
-                                    if project.master_delay.enabled {
-                                        let time_resp = slider_2row(
-                                            ui,
-                                            "Time",
-                                            &mut project.master_delay.time_ms,
-                                            10.0..=1_500.0,
-                                            false,
-                                            Some(375.0),
-                                            |v, _| theme::format_unit(v / 1000.0, theme::Unit::Seconds),
-                                            |t| theme::parse_unit(t, theme::Unit::Seconds).map(|s| s * 1000.0),
-                                        )
-                                        .on_hover_text("Delay time");
-                                        delay_changed |= time_resp.changed();
-                                        track_continuous_undo(
-                                            &time_resp,
-                                            &mut out.gesture_active,
-                                            &mut out.discrete_edited,
-                                        );
-                                        let fb_resp = percent_slider_2row(
-                                            ui,
-                                            "Feedback",
-                                            &mut project.master_delay.feedback,
-                                            0.9,
-                                            Some(0.35),
-                                        )
-                                        .on_hover_text("Delay feedback");
-                                        delay_changed |= fb_resp.changed();
-                                        track_continuous_undo(
-                                            &fb_resp,
-                                            &mut out.gesture_active,
-                                            &mut out.discrete_edited,
-                                        );
-                                        let mix_resp = percent_slider_2row(
-                                            ui,
-                                            "Mix",
-                                            &mut project.master_delay.mix,
-                                            1.0,
-                                            Some(0.25),
-                                        )
-                                        .on_hover_text("Delay mix");
-                                        delay_changed |= mix_resp.changed();
-                                        track_continuous_undo(
-                                            &mix_resp,
-                                            &mut out.gesture_active,
-                                            &mut out.discrete_edited,
-                                        );
-                                    }
-                                    if delay_changed {
-                                        out.commands
-                                            .push(Command::SetMasterDelay(project.master_delay));
-                                    }
-
-                                    // Master Reverb.
-                                    ui.add_space(4.0);
-                                    let mut reverb_changed = false;
-                                    if ui
-                                        .add(
-                                            Button::new("Reverb")
-                                                .small()
-                                                .min_width(master_strip_w - 30.0)
-                                                .toggled(project.master_reverb.enabled, role::ACCENT, OnStyle::Tint)
-                                                .tooltip("Room reverb on the master bus"),
-                                        )
-                                        .clicked()
-                                    {
-                                        project.master_reverb.enabled = !project.master_reverb.enabled;
-                                        reverb_changed = true;
-                                        out.discrete_edited = true;
-                                    }
-                                    // Collapsed to the toggle pill when bypassed.
-                                    if project.master_reverb.enabled {
-                                        let reverb = &mut project.master_reverb;
-                                        for (value, label, tip, reset) in [
+                                    // One-click master Delay / Reverb: adds the
+                                    // built-in plug-in to the master rack (they
+                                    // replaced the old fixed switches).
+                                    let rack_has_room =
+                                        project.master_effects.len() < daw_core::MAX_TRACK_EFFECTS;
+                                    ui.horizontal(|ui| {
+                                        for (label, plugin_id, name, tip) in [
                                             (
-                                                &mut reverb.size,
-                                                "Size",
-                                                "Room size: small room to large hall",
-                                                0.6,
+                                                "Delay",
+                                                daw_core::BUILTIN_DELAY_ID,
+                                                "OverDAW Delay",
+                                                "Add a stereo delay to the master bus",
                                             ),
                                             (
-                                                &mut reverb.damping,
-                                                "Damping",
-                                                "Darkens the tail by absorbing high frequencies",
-                                                0.45,
-                                            ),
-                                            (
-                                                &mut reverb.mix,
-                                                "Mix",
-                                                "Reverb level added to the dry signal",
-                                                0.2,
+                                                "Reverb",
+                                                daw_core::BUILTIN_REVERB_ID,
+                                                "OverDAW Reverb",
+                                                "Add a room reverb to the master bus",
                                             ),
                                         ] {
-                                            let resp = percent_slider_2row(ui, label, value, 1.0, Some(reset))
-                                                .on_hover_text(tip);
-                                            reverb_changed |= resp.changed();
-                                            track_continuous_undo(
-                                                &resp,
-                                                &mut out.gesture_active,
-                                                &mut out.discrete_edited,
-                                            );
+                                            if ui
+                                                .add_enabled(
+                                                    rack_has_room,
+                                                    Button::new(label)
+                                                        .with_icon(theme::Icon::Plus)
+                                                        .small()
+                                                        .tooltip(tip),
+                                                )
+                                                .clicked()
+                                            {
+                                                out.master_fx_add_request =
+                                                    Some(daw_core::ClapPluginConfig {
+                                                        bundle_path: daw_core::BUILTIN_CLAP_BUNDLE
+                                                            .to_owned(),
+                                                        plugin_id: plugin_id.to_owned(),
+                                                        plugin_name: name.to_owned(),
+                                                        ..Default::default()
+                                                    });
+                                            }
                                         }
-                                    }
-                                    if reverb_changed {
-                                        out.commands
-                                            .push(Command::SetMasterReverb(project.master_reverb));
-                                    }
+                                    });
 
                                     // Master-bus CLAP inserts: same add/bypass/
                                     // parameters/remove pattern as track inserts.

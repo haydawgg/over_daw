@@ -1261,8 +1261,6 @@ impl DawApp {
         });
         self.send_command(Command::SetMasterVolume(self.project.master_volume));
         self.send_command(Command::SetMasterMono(self.project.master_mono));
-        self.send_command(Command::SetMasterDelay(self.project.master_delay));
-        self.send_command(Command::SetMasterReverb(self.project.master_reverb));
         self.sync_sequence_to_engine();
         self.sync_audio_clips_to_engine();
         self.sync_clap_plugins_to_engine(ui_time);
@@ -3599,8 +3597,9 @@ pub(crate) fn projects_differ_ignoring_runtime(a: &Project, b: &Project) -> bool
         tracks,
         next_id,
         master_volume,
-        master_delay,
-        master_reverb,
+        // Legacy switches: always migrated off on load, never edited.
+        master_delay: _,
+        master_reverb: _,
         master_effects,
         markers,
         master_mono,
@@ -3620,8 +3619,6 @@ pub(crate) fn projects_differ_ignoring_runtime(a: &Project, b: &Project) -> bool
         || *tracks != b.tracks
         || *next_id != b.next_id
         || *master_volume != b.master_volume
-        || *master_delay != b.master_delay
-        || *master_reverb != b.master_reverb
         || *master_effects != b.master_effects
         || *master_mono != b.master_mono
         || *master_volume_automation != b.master_volume_automation
@@ -3804,20 +3801,6 @@ mod tests {
             run(vec![egui::Event::Text("a".to_owned())], false),
             "typing"
         );
-    }
-
-    #[test]
-    fn master_reverb_edits_count_as_project_changes() {
-        let a = Project::demo_4bar();
-        let mut b = a.clone();
-        b.transport.playing = !b.transport.playing;
-        b.transport.playhead_tick += 480;
-        assert!(
-            !projects_differ_ignoring_runtime(&a, &b),
-            "runtime-only fields"
-        );
-        b.master_reverb.enabled = !b.master_reverb.enabled;
-        assert!(projects_differ_ignoring_runtime(&a, &b));
     }
 
     #[test]

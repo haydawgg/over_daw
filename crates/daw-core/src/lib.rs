@@ -9,6 +9,7 @@ pub mod command;
 pub mod file_io;
 pub mod history;
 mod intervals;
+pub mod master_fx_migration;
 pub mod midi;
 pub mod model;
 mod plugin_refs;
@@ -30,6 +31,9 @@ pub use command::{
 pub use history::{UndoHistory, describe_change};
 pub(crate) mod base64;
 
+pub use master_fx_migration::{
+    BUILTIN_CLAP_BUNDLE, BUILTIN_DELAY_ID, BUILTIN_REVERB_ID, builtin_param_state,
+};
 pub use midi::{
     ImportedMidi, ImportedMidiTrack, MidiFileError, export_project_to_midi_bytes,
     export_project_to_midi_file, import_midi_bytes, import_midi_file,

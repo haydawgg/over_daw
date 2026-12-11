@@ -47,6 +47,13 @@ Review diff for the whole series:
 | Batch 3 (live feedback + synth card) | `b236e1d` | `pitch_flash` lights the piano-roll keys, bottom keyboard, and drum pads; auto-center on mean pitch; glissando already existed in the gutter and was kept; scale dots on the existing scale bars; flat spellings for minor scales in the note editor; DrumKit Draw horizontal paint/erase as one gesture plus Shift+click velocity cycle 61→104→125 with preview; `host_api::filter::response_db` / `envelope::adsr_curve_points`; Built-in Synth device card (waveform/ADSR, live ADSR + filter graphs, telemetry scope, 6 preset pills = 1 undo step) and a scope on the Sampler card. |
 | Batch 4 (CLAP presets + choke) | `b1b7a8d` | `host_api::BuiltinPreset` + `builtin_presets_for` over the factory presets (new "Studio Kit" drums preset; existing 808/Crisp/Lo-Fi and compressor/EQ presets reused, no duplicated data); device-card preset pills apply via `preset_state` + `commit_edit(Sync::CLAP)` = 1 undo step and refresh the param cache. Closed hat now chokes a ringing open hat with an ~8 ms exponential fade instead of a hard cut (allocation-free); golden corpus stayed green with no re-bless and no golden file changed. |
 
+- **6.3 One DSP implementation (2026-12-10):** the master Delay/Reverb switches
+  are gone. Format 3 migrates enabled switches onto the front of the master rack
+  as OverDAW Delay/Reverb plug-ins (Mix chosen to keep the old wet:dry ratio;
+  the kernels differ, so migrated projects sound slightly different, and loading
+  says so). `fx.rs` keeps only `CompensationDelay` and the track filter. No
+  golden used the switches, so none needed a re-bless.
+
 ## Remaining
 
 - **5.1 RoutingPlan (XL):** compile node/edge order and per-node PDC off-RT,
@@ -54,9 +61,6 @@ Review diff for the whole series:
   prerequisite for fully correct latency through nested buses.
 - **6.2 Metering extension:** replace `METER_PARAM_ID` with
   `com.overdaw.meter/1`; keep reading the old parameter for one version.
-- **6.3 One DSP implementation:** move master Delay/Reverb onto the CLAP
-  master rack; delete duplicate `fx.rs` types. Requires a migration and
-  golden re-bless.
 - **6.4 `DawApp` decomposition:** `ModalStack`/`FocusManager`, split
   `timeline.rs` and `piano_roll.rs`.
 - **6.5 Plug-in loading off the frame (partly done 2026-12-10):** mounts are
