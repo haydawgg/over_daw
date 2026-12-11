@@ -64,8 +64,9 @@ Review diff for the whole series:
   inline PCM on the UI thread for the state compare; a direct live-meta
   command belongs here.
 - **7.1–7.4:** streaming recording/export, JSON-lines worker IPC and
-  staged stem-directory swap, and plug-in crash probing/isolation. Each is
-  an XL epic needing its own design note first, as the plan says.
+  staged stem-directory swap, and plug-in crash probing/isolation. Design
+  notes: `DESIGN-streaming-io.md` (7.1–7.3) and `DESIGN-plugin-isolation.md`
+  (7.4); 5.1 has `DESIGN-routing-plan.md`.
 
 ## Deviations / decisions
 
