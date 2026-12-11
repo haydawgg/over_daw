@@ -261,15 +261,23 @@ pub fn process_audio_window_beats(
             continue;
         }
         let natural_len = ((grain_end - grain_start) as f64 / step).ceil() as usize;
-        // Let the grain ring a few milliseconds into the next one so the
-        // equal-power fade overlaps instead of cutting a hole.
-        let copy_len = (natural_len + crossfade)
-            .min(dst_len.max(natural_len))
+        // A grain may ring only its natural length: reading past the next
+        // transient would pre-echo it, and reading less than the destination
+        // span leaves the intended silence instead of smearing grains together.
+        let copy_len = natural_len
+            .min(dst_len.saturating_add(crossfade))
             .min(target_frames - out_start);
-        let fade = crossfade.min(copy_len);
+        if copy_len == 0 {
+            continue;
+        }
+        let fade = crossfade.min(copy_len / 2).max(1).min(copy_len);
         for offset in 0..copy_len {
             let position = grain_start as f64 + offset as f64 * step;
+            // `natural_len` bounds the last read strictly before `grain_end`.
             let index = position.floor() as usize;
+            if index >= grain_end {
+                break;
+            }
             let frac = (position - index as f64) as f32;
             let sample_l = hermite_at(window.left_slice(), index, frac);
             let sample_r = hermite_at(window.right_slice(), index, frac);
@@ -588,6 +596,61 @@ mod tests {
         assert!(
             peak_near(50_000) < 0.1,
             "the stretched silence between grains stays silent"
+        );
+    }
+
+    #[test]
+    fn beats_speedup_does_not_smear_grain_tails_into_the_next_grain() {
+        // Audit #12: `copy_len` kept the full natural grain length on
+        // speedup, painting grain 0's tone over grain 1's (silent) span.
+        let rate = 48_000usize;
+        let mut left = vec![0.0_f32; rate];
+        let mut right = vec![0.0_f32; rate];
+        for (i, sample) in left.iter_mut().enumerate().skip(12_000).take(24_000) {
+            *sample = (TAU * 220.0 * i as f32 / rate as f32).sin() * 0.5;
+        }
+        // Crisp onsets at 12 000 and 36 000 make the detector pick Beats mode.
+        for start in [12_000usize, 36_000] {
+            for offset in 0..2_000 {
+                left[start + offset] += 0.9 * (1.0 - offset as f32 / 2_000.0);
+            }
+        }
+        right.copy_from_slice(&left);
+        let source = DecodedAudio::from_channels(rate as u32, left, right, Vec::new());
+        let output = process_audio_window_beats(&source, 0, rate, rate / 2, 0.0).unwrap();
+        let smear = output.left_slice()[21_000..23_000]
+            .iter()
+            .fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
+        assert!(
+            smear < 1e-3,
+            "grain 1 smeared past its 12 000-frame span: {smear}"
+        );
+    }
+
+    #[test]
+    fn beats_slowdown_does_not_pre_echo_the_next_transient() {
+        // Audit #12: extending every grain by the crossfade read 4 ms of the
+        // next (still silent) grain, so the following transient appeared early.
+        let rate = 48_000usize;
+        let mut left = vec![0.0_f32; rate];
+        let mut right = vec![0.0_f32; rate];
+        for (i, sample) in left.iter_mut().enumerate().skip(12_000).take(24_000) {
+            *sample = (TAU * 440.0 * i as f32 / rate as f32).sin() * 0.5;
+        }
+        for start in [12_000usize, 36_000] {
+            for offset in 0..2_000 {
+                left[start + offset] += 0.9 * (1.0 - offset as f32 / 2_000.0);
+            }
+        }
+        right.copy_from_slice(&left);
+        let source = DecodedAudio::from_channels(rate as u32, left, right, Vec::new());
+        let output = process_audio_window_beats(&source, 0, rate, rate * 2, 0.0).unwrap();
+        let pre_echo = output.left_slice()[12_050..23_900]
+            .iter()
+            .fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
+        assert!(
+            pre_echo < 1e-3,
+            "next transient echoed before its stretched position: {pre_echo}"
         );
     }
 

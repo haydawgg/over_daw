@@ -126,12 +126,10 @@ impl SelectedClip {
         let new_len = start.saturating_add(length).saturating_sub(next).max(1);
         match self {
             Self::Midi(id) => {
-                let was_looped = project.clip(track, id).is_some_and(|c| c.looped);
-                project.clip_mut(track, id).unwrap().trim_left(next);
-                if was_looped {
-                    // Materialised repeat IDs came from a clip-local counter;
-                    // resync the project allocator so they cannot be reused.
-                    project.ensure_valid_next_id();
+                // Materialised loop-repeat IDs come from the project counter,
+                // so they can never collide with IDs on other tracks.
+                if !project.trim_clip_left(track, id, next) {
+                    return false;
                 }
             }
             Self::Audio(id) => {
