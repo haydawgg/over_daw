@@ -731,6 +731,10 @@ impl AtomicTrackPeak {
 /// Number of mono samples in the selected-track oscilloscope snapshot.
 pub const SCOPE_SAMPLES: usize = 128;
 
+/// Capacity of the selected-track analyzer ring (the newest samples feed
+/// the UI spectrum analyzer).
+pub const ANALYZER_SAMPLES: usize = 4096;
+
 /// Lock-free atomic telemetry bridge between the audio thread and UI thread.
 ///
 /// The audio thread publishes the latest playhead/transport state and accumulates
@@ -767,6 +771,11 @@ pub struct SharedTelemetry {
     triggered_pitches_hi: AtomicU64,
     scope_seq: AtomicU32,
     scope_samples: [AtomicU32; SCOPE_SAMPLES],
+    /// Track whose signal fills `analyzer_samples` (`0` = none yet).
+    analyzer_track_id: AtomicU64,
+    /// Total samples ever written to the analyzer ring (write cursor).
+    analyzer_written: AtomicU64,
+    analyzer_samples: [AtomicU32; ANALYZER_SAMPLES],
 }
 
 impl Default for SharedTelemetry {
@@ -809,6 +818,9 @@ impl SharedTelemetry {
             triggered_pitches_hi: AtomicU64::new(0),
             scope_seq: AtomicU32::new(0),
             scope_samples: std::array::from_fn(|_| AtomicU32::new(0)),
+            analyzer_track_id: AtomicU64::new(0),
+            analyzer_written: AtomicU64::new(0),
+            analyzer_samples: std::array::from_fn(|_| AtomicU32::new(0)),
         }
     }
 
@@ -963,6 +975,47 @@ impl SharedTelemetry {
         }
         std::sync::atomic::fence(Ordering::Acquire);
         self.scope_seq.load(Ordering::Relaxed) == before
+    }
+
+    /// Appends the selected track's mono post-fader samples to the analyzer
+    /// ring (audio thread; lock- and allocation-free). Switching tracks
+    /// restarts the ring's history for the new track.
+    pub fn push_analyzer(&self, track_id: u64, samples: impl IntoIterator<Item = f32>) {
+        let mut written = self.analyzer_written.load(Ordering::Relaxed);
+        if self.analyzer_track_id.load(Ordering::Relaxed) != track_id {
+            // Readers check the track id before and after reading, so a
+            // switch can never mix two tracks' audio in one analysis.
+            self.analyzer_track_id.store(track_id, Ordering::Release);
+            written = 0;
+            self.analyzer_written.store(0, Ordering::Release);
+        }
+        for sample in samples {
+            let value = if sample.is_finite() { sample } else { 0.0 };
+            self.analyzer_samples[(written % ANALYZER_SAMPLES as u64) as usize]
+                .store(value.to_bits(), Ordering::Relaxed);
+            written = written.wrapping_add(1);
+        }
+        self.analyzer_written.store(written, Ordering::Release);
+    }
+
+    /// Copies the newest `out.len()` analyzer samples (oldest first) and
+    /// returns the track they belong to and the write cursor, or `None`
+    /// when fewer samples than requested exist for the current track.
+    /// Samples overwritten mid-read can tear; that only nudges one frame
+    /// of a visual analysis.
+    pub fn read_analyzer(&self, out: &mut [f32]) -> Option<(u64, u64)> {
+        let len = out.len().min(ANALYZER_SAMPLES) as u64;
+        let track = self.analyzer_track_id.load(Ordering::Acquire);
+        let written = self.analyzer_written.load(Ordering::Acquire);
+        if track == 0 || written < len {
+            return None;
+        }
+        let start = written - len;
+        for (index, slot) in out.iter_mut().take(len as usize).enumerate() {
+            let position = ((start + index as u64) % ANALYZER_SAMPLES as u64) as usize;
+            *slot = f32::from_bits(self.analyzer_samples[position].load(Ordering::Relaxed));
+        }
+        (self.analyzer_track_id.load(Ordering::Acquire) == track).then_some((track, written))
     }
 
     /// Reads the newest state snapshot and atomically resets master + track peak holds to `0.0`.
@@ -1352,5 +1405,31 @@ mod size_tests {
             "Command is {} bytes",
             std::mem::size_of::<super::Command>()
         );
+    }
+
+    #[test]
+    fn analyzer_ring_returns_newest_samples_for_the_current_track() {
+        let telemetry = crate::command::SharedTelemetry::default();
+        let mut out = [0.0_f32; 4];
+        assert_eq!(telemetry.read_analyzer(&mut out), None, "empty ring");
+        telemetry.push_analyzer(7, (0..3).map(|i| i as f32));
+        assert_eq!(telemetry.read_analyzer(&mut out), None, "not enough yet");
+        telemetry.push_analyzer(
+            7,
+            (3..(crate::command::ANALYZER_SAMPLES as i32 + 10)).map(|i| i as f32),
+        );
+        let total = crate::command::ANALYZER_SAMPLES as u64 + 10;
+        assert_eq!(telemetry.read_analyzer(&mut out), Some((7, total)));
+        let newest = total as f32;
+        assert_eq!(
+            out,
+            [newest - 4.0, newest - 3.0, newest - 2.0, newest - 1.0]
+        );
+        // Switching tracks discards the previous track's history.
+        telemetry.push_analyzer(9, [f32::NAN, 1.0]);
+        assert_eq!(telemetry.read_analyzer(&mut out), None);
+        let mut two = [5.0_f32; 2];
+        assert_eq!(telemetry.read_analyzer(&mut two), Some((9, 2)));
+        assert_eq!(two, [0.0, 1.0], "non-finite samples stored as silence");
     }
 }

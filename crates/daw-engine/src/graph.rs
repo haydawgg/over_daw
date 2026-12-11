@@ -2390,7 +2390,6 @@ impl NoteSink for TrackMixer {
             let offset = self.scope_offset;
             let copy = frames.min(SCOPE_SAMPLES.saturating_sub(offset));
             if selected != 0
-                && copy > 0
                 && let Some(slot) = self
                     .channels
                     .iter()
@@ -2401,6 +2400,14 @@ impl NoteSink for TrackMixer {
                         (slot.out_l[index] + slot.out_r[index]) * 0.5;
                 }
                 self.scope_offset = offset + copy;
+                // Spectrum analyzer: every frame of the sub-slice, in order.
+                self.telemetry.push_analyzer(
+                    selected,
+                    slot.out_l[..frames]
+                        .iter()
+                        .zip(&slot.out_r[..frames])
+                        .map(|(l, r)| (l + r) * 0.5),
+                );
             }
         }
         // Latch this chunk's peaks for next chunk's modulation (env
@@ -7328,6 +7335,37 @@ mod tests {
         assert!(
             peak_range(&leaked, 0, 48_000) < 0.01,
             "sidechain signal leaked into the master output"
+        );
+    }
+
+    #[test]
+    fn selected_track_feeds_the_analyzer_ring_without_allocating() {
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        project.tracks[0].clips[0].notes.clear();
+        project
+            .add_note(track, project.tracks[0].clips[0].id, 69, 127, 0, 7_680)
+            .unwrap();
+        let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+        channels.telemetry.set_selected_track_id(track);
+        channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+        let mut output = vec![0.0_f32; 4_800 * 2];
+        assert_no_alloc(|| {
+            for block in output.chunks_mut(512) {
+                engine.render_interleaved_f32(block, 2);
+            }
+        });
+        drop(engine);
+        let mut newest = vec![0.0_f32; 2_048];
+        let (analyzed, written) = channels
+            .telemetry
+            .read_analyzer(&mut newest)
+            .expect("analyzer has the selected track's audio");
+        assert_eq!(analyzed, track);
+        assert_eq!(written, 4_800, "every rendered frame, in order");
+        assert!(
+            newest.iter().any(|v| v.abs() > 0.001),
+            "signal reached the ring"
         );
     }
 
