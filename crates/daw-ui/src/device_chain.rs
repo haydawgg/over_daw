@@ -1292,16 +1292,47 @@ impl DawApp {
             });
 
             let Some(instance_id) = instance_id else {
-                let failed = self.clap.failed_mounts.contains_key(&(track_id, role_slot));
-                if self.clap.mount_backlog && !failed {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.weak("Loading…");
-                    });
-                } else if failed {
-                    ui.weak("Couldn't load this plug-in (see the status bar)");
-                } else {
-                    ui.weak("Not mounted (frozen track?)");
+                match self.clap.probe_held.get(&(track_id, role_slot)).cloned() {
+                    Some((_, None)) => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.weak("Safety check…");
+                        });
+                    }
+                    Some((probe_key, Some(message))) => {
+                        ui.label(
+                            egui::RichText::new(format!("This plug-in {message}."))
+                                .color(theme::palette::TEXT_MUTED),
+                        );
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add(Button::new("Mount anyway").small().tooltip(
+                                    "Load it despite the failed check (it could crash OverDAW)",
+                                ))
+                                .clicked()
+                            {
+                                self.clap.probes.allow(&probe_key);
+                                self.clap.sync_pending = true;
+                            }
+                            if ui.add(Button::new("Retry check").small()).clicked() {
+                                self.clap.probes.forget(&probe_key);
+                                self.clap.sync_pending = true;
+                            }
+                        });
+                    }
+                    None => {
+                        let failed = self.clap.failed_mounts.contains_key(&(track_id, role_slot));
+                        if self.clap.mount_backlog && !failed {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.weak("Loading…");
+                            });
+                        } else if failed {
+                            ui.weak("Couldn't load this plug-in (see the status bar)");
+                        } else {
+                            ui.weak("Not mounted (frozen track?)");
+                        }
+                    }
                 }
                 return;
             };
