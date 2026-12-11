@@ -31,6 +31,12 @@ pub struct TimelineOutput {
     pub deleted_track_id: Option<u64>,
     /// Track to copy below itself (main runs it so plug-ins and the engine follow).
     pub duplicate_track_id: Option<u64>,
+    /// Track whose sound to save as a track template.
+    pub save_template_track_id: Option<u64>,
+    /// Track template file to add as a new track.
+    pub add_template: Option<std::path::PathBuf>,
+    /// The template menu opened: re-read the templates folder.
+    pub refresh_templates: bool,
     pub track_render_action: Option<crate::track_render::TrackRenderAction>,
     pub gesture_active: bool,
     pub discrete_edited: bool,
@@ -621,6 +627,9 @@ pub struct TimelineView {
     clip_renaming: Option<(u64, SelectedClip, String, bool)>,
     /// Current peak level per track id (linear), drawn as a meter on each header.
     pub track_levels: HashMap<u64, f32>,
+    /// Saved track templates offered by the "From template" menu (kept
+    /// current by the app; see `track_templates`).
+    pub track_templates: Vec<crate::track_templates::TemplateEntry>,
     /// Index into [`ROW_HEIGHTS`].
     row_height_index: usize,
     /// Track whose header is being dragged to a new position.
@@ -686,6 +695,7 @@ impl Default for TimelineView {
             renaming: None,
             clip_renaming: None,
             track_levels: HashMap::new(),
+            track_templates: Vec::new(),
             row_height_index: 1,
             track_drag: None,
             marker_renaming: None,
@@ -868,6 +878,38 @@ impl TimelineView {
                     selected_clip,
                     editor_focus,
                 );
+            }
+
+            let (template_button, ()) = ui
+                .add_enabled_ui(can_add_track, |ui| {
+                    let (response, _) = theme::menu_button(
+                        ui,
+                        Button::new("From Template")
+                            .small()
+                            .tooltip("Add a track from a saved track template"),
+                        |ui| {
+                            if self.track_templates.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(
+                                        "No templates yet. Right-click a track header and \
+                                         choose “Save as Track Template”.",
+                                    )
+                                    .color(theme::palette::TEXT_MUTED),
+                                );
+                            }
+                            for template in &self.track_templates {
+                                if ui.button(&template.name).clicked() {
+                                    out.add_template = Some(template.path.clone());
+                                    ui.close();
+                                }
+                            }
+                        },
+                    );
+                    (response, ())
+                })
+                .inner;
+            if template_button.clicked() {
+                out.refresh_templates = true;
             }
 
             if ui
@@ -1354,6 +1396,17 @@ Shift+drag: draw a new loop · right-click: add a marker (or press M)",
                                     .clicked()
                                 {
                                     out.duplicate_track_id = Some(track_id);
+                                    ui.close();
+                                }
+                                if ui
+                                    .button("Save as Track Template")
+                                    .on_hover_text(
+                                        "Save this track's instrument, effects and mix settings \
+                                         (no clips or automation) to reuse in any project",
+                                    )
+                                    .clicked()
+                                {
+                                    out.save_template_track_id = Some(track_id);
                                     ui.close();
                                 }
                                 if ui.add_enabled(idx > 0, egui::Button::new("Move Up")).clicked() {
