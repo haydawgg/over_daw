@@ -167,7 +167,25 @@ fn decode_media_source(
 
         let decoded = match decoder.decode(&packet) {
             Ok(decoded) => decoded,
-            Err(SymphoniaError::DecodeError(_)) => continue,
+            Err(SymphoniaError::DecodeError(ref err)) => {
+                // Preserve the timeline: substitute silence for the lost
+                // packet instead of concatenating the survivors (which
+                // would shift all later audio earlier). Only possible once
+                // the stream parameters are known; before that the file's
+                // shape is unknown, so fail loudly.
+                let frames = packet.dur() as usize;
+                if frames == 0 || stream_params.is_none() {
+                    return Err(AudioDecodeError::Decode(err.to_string()));
+                }
+                if frames > (64usize * 1024 * 1024).saturating_sub(left.len()) {
+                    return Err(AudioDecodeError::Decode(
+                        "Clip exceeds the 512 MiB decoded audio limit".into(),
+                    ));
+                }
+                left.resize(left.len() + frames, 0.0);
+                right.resize(right.len() + frames, 0.0);
+                continue;
+            }
             Err(SymphoniaError::IoError(err))
                 if err.kind() == std::io::ErrorKind::UnexpectedEof =>
             {

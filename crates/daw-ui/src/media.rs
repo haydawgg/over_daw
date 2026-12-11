@@ -119,6 +119,9 @@ impl MediaLoader {
 
 impl DawApp {
     pub(crate) fn sync_audio_clips_to_engine(&mut self) {
+        if self.playback_blocked_over_budget() {
+            return;
+        }
         self.audio_cache.retain_project_media(&self.project);
         for clip in self.project.tracks.iter().flat_map(|t| t.media_clips()) {
             let path = Path::new(&clip.file_path);

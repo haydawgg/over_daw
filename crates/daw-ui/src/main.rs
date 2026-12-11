@@ -235,6 +235,10 @@ struct DawApp {
     last_window_title: String,
     status_bar: StatusBar,
     engine_track_ids: Vec<u64>,
+    /// `Some(reason)` while the project exceeds the playback budgets:
+    /// editing and saving work, but nothing is prepared for the engine
+    /// and playback requests are refused (safe mode).
+    playback_over_budget: Option<String>,
 
     selected_track_id: Option<u64>,
     selected_clip: Option<SelectedClip>,
@@ -388,6 +392,7 @@ impl DawApp {
             last_window_title: "OverDAW — Untitled".to_owned(),
             status_bar: StatusBar::default(),
             engine_track_ids,
+            playback_over_budget: None,
             selected_track_id,
             selected_clip,
             editor_focus: if has_selected_clip {
@@ -949,7 +954,7 @@ impl DawApp {
         let cmd_tx = self.channels.as_mut().map(|ch| &mut ch.cmd_tx);
         self.transport
             .issue_seek_tick(position, &mut self.project.transport, cmd_tx);
-        if was_playing {
+        if was_playing && !self.playback_blocked_over_budget() {
             let cmd_tx = self.channels.as_mut().map(|ch| &mut ch.cmd_tx);
             self.transport
                 .toggle_play(&mut self.project.transport, cmd_tx);
@@ -1001,6 +1006,9 @@ impl DawApp {
     }
 
     fn sync_sequence_to_engine(&mut self) {
+        if self.playback_blocked_over_budget() {
+            return;
+        }
         let seq = daw_core::PreparedSequence::new(self.project.compile_sequence());
         self.send_command(Command::SwapPreparedSequence(Box::new(seq)));
     }
@@ -1208,7 +1216,50 @@ impl DawApp {
         }
     }
 
+    /// Whether playback preparation is blocked by the loop budgets.
+    /// Sets/clears the safe-mode flag and announces transitions. Saving,
+    /// loading and editing stay available in safe mode; only engine
+    /// preparation (sequence/audio/plug-in syncs) is withheld.
+    pub(crate) fn playback_blocked_over_budget(&mut self) -> bool {
+        match self.project.validate_loop_budgets() {
+            Ok(()) => false,
+            Err(err) => {
+                if self.playback_over_budget.is_none() {
+                    self.set_status(
+                        format!(
+                            "Project too large for playback ({err}). Playback is disabled — \
+                             editing and saving still work; delete or shorten material to \
+                             re-enable playback."
+                        ),
+                        true,
+                        self.last_ui_time,
+                    );
+                }
+                self.playback_over_budget = Some(err);
+                true
+            }
+        }
+    }
+
     fn sync_project_to_engine(&mut self, stop_and_rewind: bool, ui_time: Option<f64>) {
+        if self.playback_blocked_over_budget() {
+            // Safe mode: empty the engine so nothing stale plays under a
+            // project that must not be prepared, and stop the transport.
+            let cmd_tx = self.channels.as_mut().map(|c| &mut c.cmd_tx);
+            self.transport
+                .stop_and_rewind(&mut self.project.transport, cmd_tx);
+            for old_id in std::mem::take(&mut self.engine_track_ids) {
+                self.send_command(Command::RemoveTrack { track_id: old_id });
+            }
+            return;
+        }
+        if self.playback_over_budget.take().is_some() {
+            self.set_status(
+                "Project is back within playback budgets; playback re-enabled.".to_owned(),
+                false,
+                ui_time.unwrap_or(self.last_ui_time),
+            );
+        }
         self.project.ensure_valid_next_id();
         self.sync_selection_bounds();
 
@@ -1842,7 +1893,20 @@ impl DawApp {
     pub(crate) fn toggle_play_or_finish_recording(&mut self, ui_time: f64) {
         if self.recording.session.is_some() {
             self.finish_recording_as_edit(ui_time);
+        } else if self.playback_blocked_over_budget() {
+            self.set_status(
+                "Playback disabled: project too large for playback. Delete or shorten \
+                 material to re-enable."
+                    .to_owned(),
+                true,
+                ui_time,
+            );
         } else {
+            if self.playback_over_budget.is_some() {
+                // Back under budget via editing: re-prepare the (emptied)
+                // engine before playing.
+                self.sync_project_to_engine(false, Some(ui_time));
+            }
             let cmd_tx = self.channels.as_mut().map(|c| &mut c.cmd_tx);
             self.transport
                 .toggle_play(&mut self.project.transport, cmd_tx);

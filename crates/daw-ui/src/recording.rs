@@ -2832,7 +2832,9 @@ fn finalize_take(
     }
     let recovery = journal.map(|journal| {
         if publish {
-            journal.finish_keep(&samples)
+            // Bounded: a stalled storage device parks the take instead of
+            // wedging finalization (and every guard waiting on it) forever.
+            journal.finish_keep_timeout(&samples, std::time::Duration::from_secs(30))
         } else {
             journal.keep_queued()
         }

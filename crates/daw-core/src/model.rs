@@ -3753,9 +3753,10 @@ impl Project {
             )));
         }
         let (sanitized, notes) = parsed.sanitized_with_report();
-        sanitized
-            .validate_loop_budgets()
-            .map_err(<serde_json::Error as serde::de::Error>::custom)?;
+        // Playback budgets are deliberately NOT enforced here: an
+        // over-budget project must load so it can be repaired (safe-mode
+        // editing). The UI refuses to prepare playback for it instead
+        // (see `validate_loop_budgets` callers in daw-ui).
         Ok((sanitized, notes))
     }
 
@@ -3766,9 +3767,10 @@ impl Project {
 
     /// Publishes a complete project file, optionally requiring a new destination.
     pub fn save_to_file_with_overwrite(&self, path: &Path, overwrite: bool) -> std::io::Result<()> {
-        // Never write a project the loader would reject.
-        self.validate_loop_budgets()
-            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+        // Playback budgets are not a serialization gate: an over-budget
+        // project (e.g. one kept after recording) must remain saveable so
+        // the work is never forced into deletion. Playback preparation is
+        // where the budgets are enforced.
         let json = self
             .to_json_pretty()
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
@@ -10602,7 +10604,7 @@ mod tests {
     }
 
     #[test]
-    fn extreme_loop_project_is_rejected_and_valid_loop_compiles() {
+    fn extreme_loop_project_is_flagged_and_valid_loop_compiles() {
         let mut project = Project::demo_4bar();
         let track = project.tracks[0].id;
         let extreme = project.add_clip(track, "Extreme", 0, u64::MAX).unwrap();
@@ -10614,9 +10616,11 @@ mod tests {
         }
         assert!(project.validate_loop_budgets().is_err());
         let json = project.to_json_pretty().unwrap();
+        // Load/save are lossless even over budget (safe-mode repair); the
+        // budget is a playback-preparation gate, not a serialization one.
         assert!(
-            Project::from_json(&json).is_err(),
-            "extreme loop expansion must be rejected on load"
+            Project::from_json(&json).is_ok(),
+            "over-budget project must load for safe-mode repair"
         );
 
         let mut project = Project::demo_4bar();
@@ -10792,10 +10796,11 @@ mod tests {
     }
 
     #[test]
-    fn save_path_rejects_project_the_loader_would_reject() {
+    fn over_budget_project_round_trips_losslessly_for_safe_mode() {
         // Bypass the mutators (direct fields, as a crafted/hand-edited file
-        // would arrive): the loader rejection stays, and the save path now
-        // refuses instead of silently writing an unloadable file.
+        // would arrive): serialization must stay lossless so the project
+        // can be opened for repair; playback preparation is gated in the
+        // UI, not here.
         let mut project = Project::demo_4bar();
         let track = project.tracks[0].id;
         let extreme = project.add_clip(track, "Extreme", 0, u64::MAX).unwrap();
@@ -10808,16 +10813,14 @@ mod tests {
         assert!(project.validate_loop_budgets().is_err());
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("extreme.overdaw.json");
+        project.save_to_file_with_overwrite(&path, true).unwrap();
+        assert!(path.exists(), "over-budget project must still save");
+        let loaded = Project::load_from_file(&path).unwrap();
         assert!(
-            project.save_to_file_with_overwrite(&path, true).is_err(),
-            "save path must refuse a project its loader rejects"
+            loaded.validate_loop_budgets().is_err(),
+            "round-tripped project is still (correctly) over budget"
         );
-        assert!(!path.exists(), "nothing written on validation failure");
-        let crafted = serde_json::to_string_pretty(&project).unwrap();
-        assert!(
-            Project::from_json(&crafted).is_err(),
-            "loader still rejects the crafted expansion"
-        );
+        assert_eq!(loaded.tracks.len(), project.tracks.len());
     }
 
     #[test]

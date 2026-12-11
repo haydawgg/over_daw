@@ -378,8 +378,9 @@ impl TakeJournal {
         self.sent
     }
 
+    /// `(captured, sent, written, patched, durable)` sample counters.
     #[cfg(test)]
-    fn progress(&self) -> (usize, usize, u64, u64, u64) {
+    pub(crate) fn progress(&self) -> (usize, usize, u64, u64, u64) {
         (
             self.captured,
             self.sent,
@@ -410,7 +411,22 @@ impl TakeJournal {
     /// the audio callback. If the writer already failed (disk full, thread
     /// gone) the path is still returned with the error: the file may hold a
     /// partial take and must not be deleted by the caller.
-    pub(crate) fn finish_keep(mut self, samples: &[f32]) -> FinishedJournal {
+    #[cfg(test)]
+    pub(crate) fn finish_keep(self, samples: &[f32]) -> FinishedJournal {
+        self.finish_keep_inner(samples, None)
+    }
+
+    /// Like [`Self::finish_keep`], but gives up after `timeout`: the
+    /// writer is detached (it still owns the journal file and finishes
+    /// the header in the background under `CLOSE_KEEP`), the take is
+    /// reported incomplete with an explanatory error, and the caller
+    /// keeps its in-memory samples / parks the take. A stalled storage
+    /// device therefore cannot wedge finalization forever.
+    pub(crate) fn finish_keep_timeout(self, samples: &[f32], timeout: Duration) -> FinishedJournal {
+        self.finish_keep_inner(samples, Some(Instant::now() + timeout))
+    }
+
+    fn finish_keep_inner(mut self, samples: &[f32], deadline: Option<Instant>) -> FinishedJournal {
         use std::sync::atomic::Ordering;
         self.captured = self.captured.max(samples.len());
         let mut error = self.err_rx.try_recv().ok();
@@ -419,15 +435,58 @@ impl TakeJournal {
                 "recording journal stopped: the journal writer exited".to_owned()
             });
         }
+        let mut timed_out = false;
         while self.sent < samples.len() && !self.dead {
             let Some(tx) = self.tx.as_ref() else {
                 break;
             };
+            if let Some(deadline) = deadline
+                && self.shared.in_flight.load(Ordering::Acquire) >= QUEUE_DEPTH
+            {
+                // Queue full and a deadline applies: poll instead of the
+                // (unstable) send_timeout, mirroring `sync`'s backpressure.
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
+            }
             let end = (self.sent + CHUNK_SAMPLES).min(samples.len());
             self.shared.in_flight.fetch_add(1, Ordering::AcqRel);
-            match tx.send(Message::Append(samples[self.sent..end].to_vec())) {
+            match tx.try_send(Message::Append(samples[self.sent..end].to_vec())) {
                 Ok(()) => self.sent = end,
-                Err(_) => {
+                Err(mpsc::TrySendError::Full(_)) => {
+                    self.shared.in_flight.fetch_sub(1, Ordering::AcqRel);
+                    match deadline {
+                        Some(deadline) => {
+                            if Instant::now() >= deadline {
+                                timed_out = true;
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        None => {
+                            // Unbounded finish: block on the queue like
+                            // the original `send` did.
+                            match tx.send(Message::Append(samples[self.sent..end].to_vec())) {
+                                Ok(()) => {
+                                    self.shared.in_flight.fetch_add(1, Ordering::AcqRel);
+                                    self.sent = end;
+                                }
+                                Err(_) => {
+                                    self.dead = true;
+                                    error.get_or_insert_with(|| {
+                                        "recording journal stopped: the journal writer exited"
+                                            .to_owned()
+                                    });
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => {
                     self.shared.in_flight.fetch_sub(1, Ordering::AcqRel);
                     self.dead = true;
                     error.get_or_insert_with(|| {
@@ -438,10 +497,49 @@ impl TakeJournal {
         }
         self.shared.close.store(CLOSE_KEEP, Ordering::Release);
         self.tx = None;
-        if let Some(writer) = self.writer.take()
-            && writer.join().is_err()
-        {
-            error.get_or_insert_with(|| "recording journal writer panicked".to_owned());
+        if timed_out {
+            error.get_or_insert_with(|| {
+                "recording journal writer stalled: finalization timed out; \
+                 the take was parked and the writer was detached"
+                    .to_owned()
+            });
+            // Detach: the writer keeps finishing the journal (CLOSE_KEEP)
+            // in the background; dropping the handle never blocks.
+            drop(self.writer.take());
+            return FinishedJournal {
+                path: self.path.clone(),
+                complete: false,
+                error,
+                _lease: self.lease.take(),
+            };
+        }
+        if let Some(writer) = self.writer.take() {
+            let stalled = match deadline {
+                Some(deadline) => {
+                    while !writer.is_finished() && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    !writer.is_finished()
+                }
+                None => false,
+            };
+            if stalled {
+                error.get_or_insert_with(|| {
+                    "recording journal writer stalled: finalization timed out; \
+                     the take was parked and the writer was detached"
+                        .to_owned()
+                });
+                drop(writer);
+                return FinishedJournal {
+                    path: self.path.clone(),
+                    complete: false,
+                    error,
+                    _lease: self.lease.take(),
+                };
+            }
+            if writer.join().is_err() {
+                error.get_or_insert_with(|| "recording journal writer panicked".to_owned());
+            }
         }
         // The writer reports the first I/O failure it hit (if any).
         if let Ok(message) = self.err_rx.try_recv() {
@@ -696,6 +794,28 @@ mod tests {
                 .error
                 .as_deref()
                 .is_some_and(|e| e.contains("journal")),
+            "{:?}",
+            finished.error
+        );
+    }
+
+    #[test]
+    fn finish_keep_timeout_detaches_instead_of_blocking_on_a_stalled_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut journal, _rx) = stalled_journal(dir.path());
+        // Fill the queue so the next send blocks, then finish with a
+        // short deadline: must give up, detach, and report incomplete.
+        let take: Vec<f32> = (0..(QUEUE_DEPTH + 2) * CHUNK_SAMPLES)
+            .map(|i| i as f32)
+            .collect();
+        assert!(journal.sync(&take).is_none());
+        let finished = journal.finish_keep_timeout(&take, Duration::from_millis(50));
+        assert!(!finished.complete);
+        assert!(
+            finished
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("timed out")),
             "{:?}",
             finished.error
         );

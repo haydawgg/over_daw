@@ -64,6 +64,7 @@ impl AtomicFile {
                 .persist_noclobber(destination)
                 .map_err(|err| E::from(err.error))?;
         }
+        sync_parent_dir(destination);
         Ok(())
     }
 

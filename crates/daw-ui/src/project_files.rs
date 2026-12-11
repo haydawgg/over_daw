@@ -1102,9 +1102,9 @@ impl DawApp {
             });
         });
         if let Some(restore) = restore {
-            if let Some(recovery) = &mut self.files.recovery {
-                recovery.previous = None;
-            }
+            // `recovery.previous` is cleared only once the restore has
+            // succeeded (or the user Discards): a failed read must keep
+            // the prompt (and the snapshot file) available for retry.
             if restore {
                 let result = std::fs::read(&path).and_then(|data| {
                     serde_json::from_slice::<RecoverySnapshot>(&data).map_err(std::io::Error::other)
@@ -1125,14 +1125,9 @@ impl DawApp {
                             return;
                         }
                         let (sanitized, repair_notes) = snapshot.project.sanitized_with_report();
-                        if let Err(err) = sanitized.validate_loop_budgets() {
-                            self.set_status(
-                                format!("Recovery snapshot is invalid: {err}"),
-                                true,
-                                ui_time,
-                            );
-                            return;
-                        }
+                        // Over-budget snapshots restore too: replace_project
+                        // lands them in safe mode (editing/saving work,
+                        // playback preparation is withheld).
                         let recovered_with_repairs = !repair_notes.is_empty();
                         self.replace_project(sanitized, snapshot.origin, true, ui_time);
                         // Written synchronously: the old file is only removed once this exists.
@@ -1158,6 +1153,9 @@ impl DawApp {
                     ),
                 }
             } else {
+                if let Some(recovery) = &mut self.files.recovery {
+                    recovery.previous = None;
+                }
                 let _ = std::fs::remove_file(path);
             }
         }
