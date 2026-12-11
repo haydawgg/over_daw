@@ -1164,6 +1164,7 @@ dependencies = [
  "daw-plugins",
  "eframe",
  "egui",
+ "hound",
  "rfd",
  "rtrb",
  "serde",

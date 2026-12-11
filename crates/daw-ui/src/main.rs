@@ -31,6 +31,7 @@ mod plugin_probe;
 mod plugin_worker;
 mod project_files;
 mod recording;
+mod recording_journal;
 mod sample_browser;
 mod spectrum;
 mod status_bar;
@@ -169,6 +170,7 @@ fn main() -> eframe::Result {
                 app.capture = Some(capture);
             } else {
                 app.files.recovery = Recovery::discover();
+                app.recover_journaled_takes();
                 app.restore_layout(&cc.egui_ctx);
                 app.refresh_track_templates();
             }
