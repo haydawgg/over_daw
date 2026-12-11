@@ -33,6 +33,8 @@ pub(crate) enum Scenario {
     Tempo,
     /// A generated audio clip that follows a tempo change and is then reversed.
     Stretch,
+    /// The demo playing with a built-in EQ (and its spectrum) in Devices.
+    Spectrum,
 }
 
 pub(crate) struct Capture {
@@ -55,6 +57,7 @@ impl Capture {
             Ok("recorded") => Scenario::Recorded,
             Ok("tempo") => Scenario::Tempo,
             Ok("stretch") => Scenario::Stretch,
+            Ok("spectrum") => Scenario::Spectrum,
             _ => Scenario::Demo,
         };
         Some(Self {
@@ -92,6 +95,7 @@ impl Capture {
             Scenario::Recording => 150,
             Scenario::Recorded => 190,
             Scenario::Stretch => 90,
+            Scenario::Spectrum => 120,
             _ => 30,
         };
         if !self.requested && self.frames >= settle {
