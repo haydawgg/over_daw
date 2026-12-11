@@ -9,6 +9,7 @@ pub mod audio_to_midi;
 pub mod clap_host;
 pub mod export;
 pub mod ext_tools;
+pub mod fft;
 pub mod fx;
 pub mod graph;
 pub mod host;
