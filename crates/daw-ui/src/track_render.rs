@@ -124,11 +124,7 @@ impl DawApp {
             format: WavFormat::Float32,
             ..ExportConfig::default()
         };
-        let dependencies: Vec<Track> =
-            daw_engine::export::audible_dependency_ids(&project, &[track_id])
-                .into_iter()
-                .filter_map(|id| project.track(id).cloned())
-                .collect();
+        let dependencies = render_dependencies(&project, track_id);
         let (send, result) = mpsc::channel();
         self.track_render = Some(TrackRenderJob {
             source,
@@ -292,6 +288,16 @@ impl DawApp {
     }
 }
 
+/// Snapshots every track in `track_id`'s audible closure (the track plus
+/// its transitive bus/send/sidechain dependencies) so a finished render
+/// can be discarded if any of them changed while it ran.
+fn render_dependencies(project: &Project, track_id: u64) -> Vec<Track> {
+    daw_engine::export::audible_dependency_ids(project, &[track_id])
+        .into_iter()
+        .filter_map(|id| project.track(id).cloned())
+        .collect()
+}
+
 fn render_track(
     project: Project,
     track_id: u64,
@@ -342,11 +348,7 @@ mod tests {
             right: vec![0.0; 16],
             peaks: Vec::new(),
         });
-        let dependencies: Vec<Track> =
-            daw_engine::export::audible_dependency_ids(&app.project, &[tapped_id])
-                .into_iter()
-                .filter_map(|id| app.project.track(id).cloned())
-                .collect();
+        let dependencies = render_dependencies(&app.project, tapped_id);
         assert!(
             dependencies.iter().any(|track| track.id == sidechain_id),
             "sidechain source is part of the tapped render's closure"
@@ -400,11 +402,7 @@ mod tests {
             )
             .unwrap();
             let audio = decode_audio_file(&file).unwrap();
-            let dependencies: Vec<Track> =
-                daw_engine::export::audible_dependency_ids(&app.project, &[source.id])
-                    .into_iter()
-                    .filter_map(|id| app.project.track(id).cloned())
-                    .collect();
+            let dependencies = render_dependencies(&app.project, source.id);
             let (sender, result) = mpsc::channel();
             sender.send(Ok(RenderedTrack { file, audio })).ok().unwrap();
             app.track_render = Some(TrackRenderJob {

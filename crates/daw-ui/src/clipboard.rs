@@ -58,23 +58,16 @@ impl ClipboardItem {
         // (an uncapped length/cycle would freeze the timeline painters).
         if let Self::Clips(clips) = &mut item {
             for copied in clips {
-                match &mut copied.data {
+                let (looped, cycle, length) = match &mut copied.data {
                     CopiedClipData::Midi(clip) => {
-                        if clip.looped {
-                            let cap = clip
-                                .loop_cycle_ticks()
-                                .saturating_mul(MAX_LOOP_ITERATIONS_PER_CLIP);
-                            clip.length_ticks = clip.length_ticks.min(cap);
-                        }
+                        (clip.looped, clip.loop_cycle_ticks(), &mut clip.length_ticks)
                     }
                     CopiedClipData::Audio(clip) => {
-                        if clip.looped {
-                            let cap = clip
-                                .loop_cycle_ticks()
-                                .saturating_mul(MAX_LOOP_ITERATIONS_PER_CLIP);
-                            clip.length_ticks = clip.length_ticks.min(cap);
-                        }
+                        (clip.looped, clip.loop_cycle_ticks(), &mut clip.length_ticks)
                     }
+                };
+                if looped {
+                    *length = (*length).min(cycle.saturating_mul(MAX_LOOP_ITERATIONS_PER_CLIP));
                 }
                 if let CopiedClipData::Audio(clip) = &mut copied.data {
                     if !clip.offset_secs.is_finite() {
