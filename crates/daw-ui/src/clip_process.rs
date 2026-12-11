@@ -634,7 +634,7 @@ mod tests {
         let track = app.project.tracks[0].id;
         let id = app
             .project
-            .add_audio_clip(track, "Take", "take.wav", 0, 960)
+            .add_audio_clip(track, "FrozenStale", "take.wav", 0, 960)
             .unwrap();
         app.audio_cache.insert("take.wav", source(2_000));
         let dir = crate::recording::recordings_dir(None);
@@ -643,7 +643,13 @@ mod tests {
             if let Ok(entries) = std::fs::read_dir(dir) {
                 for entry in entries.flatten() {
                     let path = entry.path();
-                    if path.extension().is_some_and(|ext| ext == "wav") {
+                    // The recordings dir is shared with concurrently
+                    // running tests; only this test's uniquely named render counts.
+                    let ours = path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.starts_with("FrozenStale Reverse "));
+                    if ours && path.extension().is_some_and(|ext| ext == "wav") {
                         names.insert(path);
                     }
                 }

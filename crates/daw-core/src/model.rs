@@ -390,6 +390,23 @@ impl Clip {
             .max(1)
     }
 
+    /// Note starts and persistable control events inside the first `cycle`
+    /// ticks: what one loop repetition contributes to the compiled-event
+    /// budgets (see [`Project::validate_loop_budgets`]).
+    fn cycle_event_counts(&self, cycle: u64) -> (u64, u64) {
+        let notes = self
+            .notes
+            .iter()
+            .filter(|note| note.start_tick < cycle)
+            .count() as u64;
+        let controls = self
+            .control_events
+            .iter()
+            .filter(|point| point.tick < cycle && point.kind.is_persistable())
+            .count() as u64;
+        (notes, controls)
+    }
+
     /// Bounded loop expansion shared by compilation and SMF export:
     /// `(note, local_start, local_end)` per repetition, each clamped at its
     /// cycle end and at the clip end (matching playback exactly).
@@ -3338,11 +3355,9 @@ impl Project {
                             track.id
                         ));
                     }
-                    let notes_in_cycle = clip
-                        .notes
-                        .iter()
-                        .filter(|note| note.start_tick < cycle)
-                        .count() as u128;
+                    let (notes_in_cycle, controls_in_cycle) = clip.cycle_event_counts(cycle);
+                    let (notes_in_cycle, controls_in_cycle) =
+                        (u128::from(notes_in_cycle), u128::from(controls_in_cycle));
                     note_events = note_events.saturating_add(
                         notes_in_cycle.saturating_mul(iterations).saturating_mul(2),
                     );
@@ -3351,11 +3366,6 @@ impl Project {
                             "project expands to more than {MAX_COMPILED_NOTE_EVENTS} compiled note events"
                         ));
                     }
-                    let controls_in_cycle = clip
-                        .control_events
-                        .iter()
-                        .filter(|point| point.tick < cycle && point.kind.is_persistable())
-                        .count() as u128;
                     control_events =
                         control_events.saturating_add(controls_in_cycle.saturating_mul(iterations));
                     if control_events > MAX_COMPILED_CONTROL_EVENTS as u128 {
@@ -3399,14 +3409,10 @@ impl Project {
     /// Minimizes the per-clip iteration cap and the remaining project
     /// budget over every other clip; at least one iteration is always
     /// allowed (a looped clip of length >= 1 expands to one cycle).
-    fn midi_loop_length_cap(
-        &self,
-        track_id: u64,
-        clip_id: u64,
-        cycle: u64,
-        notes_in_cycle: u64,
-        controls_in_cycle: u64,
-    ) -> u64 {
+    fn midi_loop_length_cap(&self, track_id: u64, clip: &Clip) -> u64 {
+        let clip_id = clip.id;
+        let cycle = clip.loop_cycle_ticks();
+        let (notes_in_cycle, controls_in_cycle) = clip.cycle_event_counts(cycle);
         let mut other_notes: u128 = 0;
         let mut other_controls: u128 = 0;
         for track in &self.tracks {
@@ -3430,21 +3436,9 @@ impl Project {
                 } else {
                     1
                 };
-                other_notes = other_notes.saturating_add(
-                    clip.notes
-                        .iter()
-                        .filter(|note| note.start_tick < other_cycle)
-                        .count() as u128
-                        * iterations
-                        * 2,
-                );
-                other_controls = other_controls.saturating_add(
-                    clip.control_events
-                        .iter()
-                        .filter(|point| point.tick < other_cycle && point.kind.is_persistable())
-                        .count() as u128
-                        * iterations,
-                );
+                let (notes, controls) = clip.cycle_event_counts(other_cycle);
+                other_notes = other_notes.saturating_add(u128::from(notes) * iterations * 2);
+                other_controls = other_controls.saturating_add(u128::from(controls) * iterations);
             }
         }
         let mut max_iterations = u128::from(MAX_LOOP_ITERATIONS_PER_CLIP);
@@ -4699,24 +4693,7 @@ impl Project {
             return false;
         };
         let cap = if clip.looped {
-            let cycle = clip.loop_cycle_ticks();
-            let notes_in_cycle = clip
-                .notes
-                .iter()
-                .filter(|note| note.start_tick < cycle)
-                .count() as u64;
-            let controls_in_cycle = clip
-                .control_events
-                .iter()
-                .filter(|point| point.tick < cycle && point.kind.is_persistable())
-                .count() as u64;
-            Some(self.midi_loop_length_cap(
-                track_id,
-                clip_id,
-                cycle,
-                notes_in_cycle,
-                controls_in_cycle,
-            ))
+            Some(self.midi_loop_length_cap(track_id, clip))
         } else {
             None
         };
@@ -4870,18 +4847,7 @@ impl Project {
             return false;
         }
         let cap = if looped {
-            let cycle = clip.loop_cycle_ticks();
-            let notes_in_cycle = clip
-                .notes
-                .iter()
-                .filter(|note| note.start_tick < cycle)
-                .count() as u64;
-            let controls_in_cycle = clip
-                .control_events
-                .iter()
-                .filter(|point| point.tick < cycle && point.kind.is_persistable())
-                .count() as u64;
-            self.midi_loop_length_cap(track_id, clip_id, cycle, notes_in_cycle, controls_in_cycle)
+            self.midi_loop_length_cap(track_id, clip)
         } else {
             0
         };
