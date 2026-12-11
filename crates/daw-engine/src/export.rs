@@ -321,6 +321,10 @@ pub enum ExportError {
     Wav(hound::Error),
     EncoderUnavailable(String),
     Encode(String),
+    /// Cooperative cancellation via `ExportOptions::cancel`, polled during
+    /// rendering, normalization, and FLAC encoding so the worker exits
+    /// through normal cleanup instead of being hard-killed.
+    Cancelled,
     Clap {
         track_id: u64,
         plugin_id: String,
@@ -350,6 +354,7 @@ impl fmt::Display for ExportError {
             Self::Wav(err) => write!(f, "WAV encoding failed: {err}"),
             Self::EncoderUnavailable(detail) => write!(f, "{detail}"),
             Self::Encode(detail) => write!(f, "audio encoding failed: {detail}"),
+            Self::Cancelled => write!(f, "export cancelled"),
             Self::Clap {
                 track_id,
                 plugin_id,
@@ -471,10 +476,19 @@ pub fn audible_dependency_ids(project: &Project, taps: &[u64]) -> Vec<u64> {
             let sidechain_source_of_audible = project.tracks.iter().any(|consumer| {
                 audible.contains(&consumer.id)
                     && !consumer.is_frozen()
-                    && consumer
+                    && (consumer
                         .clap_effects
                         .iter()
                         .any(|cfg| !cfg.bypassed && cfg.sidechain_track_id == Some(track.id))
+                        || consumer.modulators.iter().any(|modulator| {
+                            matches!(
+                                &modulator.source,
+                                daw_core::ModSource::EnvFollower {
+                                    source_track_id: Some(source),
+                                    ..
+                                } if *source == track.id
+                            )
+                        }))
             });
             if member_of_audible_bus || sends_to_audible_return || sidechain_source_of_audible {
                 audible.push(track.id);
@@ -713,7 +727,7 @@ fn render_encoded(
             } else {
                 24
             };
-            encode_flac_file(&temporary_path, bits, &mut output)?;
+            encode_flac_file(&temporary_path, bits, &mut output, options.cancel)?;
             output.commit(options.overwrite)?;
         }
         ExportFormat::Mp3 { .. } | ExportFormat::OggVorbis { .. } => {
@@ -736,6 +750,7 @@ fn encode_flac_file(
     wav_path: &Path,
     bits: usize,
     output: &mut AtomicFile,
+    cancel: Option<&AtomicBool>,
 ) -> Result<(), ExportError> {
     use std::io::Write;
 
@@ -786,6 +801,9 @@ fn encode_flac_file(
     stream
         .write(&mut sink)
         .map_err(|err| ExportError::Encode(format!("FLAC stream write failed: {err:?}")))?;
+    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        return Err(ExportError::Cancelled);
+    }
     let bytes = sink.as_slice();
     if bytes.is_empty() {
         return Err(ExportError::Encode(
@@ -1256,6 +1274,12 @@ fn render_to_wav_inner(
             }
             render_frames_to_wav(
                 |buffer| {
+                    if options
+                        .cancel
+                        .is_some_and(|flag| flag.load(Ordering::Relaxed))
+                    {
+                        return Err(ExportError::Cancelled);
+                    }
                     engine.render_interleaved_f32(buffer, 2);
                     poll_offline_plugins(
                         &mut engine,
@@ -1298,7 +1322,14 @@ fn render_to_wav_inner(
         let gain = normalization_gain(&collected, sample_rate, config);
         let mut peak = 0.0_f32;
         let mut w = hound::WavWriter::new(std::io::BufWriter::new(output.file_mut()), spec)?;
-        for &clean in &collected {
+        for (index, &clean) in collected.iter().enumerate() {
+            if index % 65_536 == 0
+                && options
+                    .cancel
+                    .is_some_and(|flag| flag.load(Ordering::Relaxed))
+            {
+                return Err(ExportError::Cancelled);
+            }
             let gained = clean * gain;
             peak = peak.max(gained.abs());
             match wav_format {

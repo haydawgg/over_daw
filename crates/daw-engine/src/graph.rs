@@ -182,6 +182,10 @@ struct TrackChannel {
     frozen: bool,
     current_gain_l: f32,
     current_gain_r: f32,
+    /// Smoothed mute/solo gate for pre-fader send taps. Independent of the
+    /// fader gain: volume 0 still feeds pre-fader sends (gate 1), while
+    /// mute/solo-gating ramps smoothly instead of clicking.
+    current_gate: f32,
     block_peak_l: f32,
     block_peak_r: f32,
     /// This chunk's peak, reset at the start of every `render_chunk` and
@@ -327,6 +331,7 @@ impl TrackChannel {
             frozen: false,
             current_gain_l: 0.0,
             current_gain_r: 0.0,
+            current_gate: 1.0,
             block_peak_l: 0.0,
             block_peak_r: 0.0,
             chunk_peak_l: 0.0,
@@ -415,17 +420,31 @@ impl TrackChannel {
         self.master_sc_r.fill(0.0);
     }
 
-    fn target_gains(&self, any_solo: bool, solo_audible: bool) -> (f32, f32) {
-        // Returns are solo-safe: soloing a track keeps its reverb / delay audible.
-        // Groups carrying a soloed member (and members of a soloed group) count
-        // as audible via `solo_audible`.
-        let gate = if !self.muted && (self.is_return || !any_solo || solo_audible) {
+    /// Mute/solo gate for pre-fader taps: returns are solo-safe, and
+    /// anything `solo_audible` (full routing walk) stays in.
+    fn target_gate(&self, any_solo: bool, solo_audible: bool) -> f32 {
+        if !self.muted && (self.is_return || !any_solo || solo_audible) {
             1.0
         } else {
             0.0
-        };
+        }
+    }
+
+    fn target_gains(&self, any_solo: bool, solo_audible: bool) -> (f32, f32) {
+        let gate = self.target_gate(any_solo, solo_audible);
         if self.frozen {
             return (gate, gate);
+        }
+        if self.is_group || self.is_return {
+            // Stereo buses pass audio through: unity at center pan and
+            // never above 1.0 per channel. Constant-power law here cost
+            // every group bus 3 dB at pan 0.
+            let pan = self.auto_pan.unwrap_or(self.pan).clamp(-1.0, 1.0);
+            let g = self.auto_volume.unwrap_or(self.volume) * gate;
+            return (
+                g * (1.0 - pan).clamp(0.0, 1.0),
+                g * (1.0 + pan).clamp(0.0, 1.0),
+            );
         }
         let pan_norm = (self.auto_pan.unwrap_or(self.pan) + 1.0) * 0.5;
         let angle = pan_norm * FRAC_PI_2;
@@ -691,23 +710,80 @@ impl TrackMixer {
             .any(|c| c.in_use && c.solo && !c.is_return)
     }
 
-    /// Whether `slot` stays audible under solo: itself soloed, a group carrying
-    /// a soloed member, or a member of a soloed group.
+    /// Whether `slot` stays audible under solo: itself soloed, any soloed
+    /// descendant member, any soloed ancestor bus, or a bus fed through a
+    /// return receiving from an audible track. Fixed-point walk over the
+    /// whole routing graph so nested groups stay audible. Allocation-free
+    /// (the cycle guard is a `u64` bitmask over channel slots, and
+    /// `MAX_TRACKS` is 64) because this runs on the audio thread's
+    /// control path twin in `daw-core`.
     fn solo_audible(&self, slot: &TrackChannel) -> bool {
         if slot.solo {
             return true;
         }
-        if slot.is_group {
-            return self
-                .channels
-                .iter()
-                .any(|c| c.in_use && c.solo && c.output_bus == slot.track_id);
+        let Some(own) = self
+            .channels
+            .iter()
+            .position(|c| std::ptr::eq(c, slot))
+            .or_else(|| {
+                self.channels
+                    .iter()
+                    .position(|c| c.in_use && c.track_id == slot.track_id)
+            })
+        else {
+            return false;
+        };
+        if own >= 64 {
+            return false;
         }
-        slot.output_bus != 0
-            && self
-                .channels
+        let slot_of = |track_id: u64| {
+            self.channels
                 .iter()
-                .any(|c| c.in_use && c.is_group && c.solo && c.track_id == slot.output_bus)
+                .position(|c| c.in_use && c.track_id == track_id)
+        };
+        let mut audible: u64 = 0;
+        for (index, channel) in self.channels.iter().enumerate().take(64) {
+            if channel.in_use && channel.solo && !channel.is_return {
+                audible |= 1_u64 << index;
+            }
+        }
+        if audible == 0 {
+            return false;
+        }
+        loop {
+            if (audible >> own) & 1 == 1 {
+                return true;
+            }
+            let before = audible;
+            for (index, channel) in self.channels.iter().enumerate().take(64) {
+                if !channel.in_use || (audible >> index) & 1 == 1 {
+                    continue;
+                }
+                let ancestor_audible = channel.output_bus != 0
+                    && slot_of(channel.output_bus)
+                        .is_some_and(|ancestor| (audible >> ancestor) & 1 == 1);
+                let descendant_audible = (channel.is_group || channel.is_return)
+                    && self.channels.iter().enumerate().take(64).any(|(i, other)| {
+                        other.in_use
+                            && (audible >> i) & 1 == 1
+                            && other.output_bus == channel.track_id
+                    });
+                let fed_by_audible = self.channels.iter().enumerate().take(64).any(|(i, other)| {
+                    other.in_use
+                        && (audible >> i) & 1 == 1
+                        && other.sends.iter().any(|&(return_id, level, _)| {
+                            return_id == channel.track_id && level > 0.0
+                        })
+                });
+                if ancestor_audible || descendant_audible || fed_by_audible {
+                    audible |= 1_u64 << index;
+                }
+            }
+            if audible == before || audible == u64::MAX {
+                break;
+            }
+        }
+        (audible >> own) & 1 == 1
     }
 
     fn set_utility(&mut self, track_id: u64, trim_db: f32, phase_invert: bool, stereo_width: f32) {
@@ -1377,9 +1453,11 @@ impl TrackMixer {
             if self.channels[index].in_use {
                 let audible = self.solo_audible(&self.channels[index]);
                 let (gl, gr) = self.channels[index].target_gains(any_solo, audible);
+                let gate = self.channels[index].target_gate(any_solo, audible);
                 let slot = &mut self.channels[index];
                 slot.current_gain_l = gl;
                 slot.current_gain_r = gr;
+                slot.current_gate = gate;
                 // Offline renders start from snapped send levels, not a
                 // slow ramp from whatever the live engine last smoothed to.
                 for i in 0..MAX_RETURNS {
@@ -1898,6 +1976,7 @@ impl NoteSink for TrackMixer {
                 let audible = self.solo_audible(&self.channels[slot_index]);
                 let (target_gl, target_gr) =
                     self.channels[slot_index].target_gains(any_solo, audible);
+                let target_gate = self.channels[slot_index].target_gate(any_solo, audible);
                 let track_id = self.channels[slot_index].track_id;
                 let return_index = if is_return {
                     self.returns
@@ -1935,17 +2014,19 @@ impl NoteSink for TrackMixer {
                         && slot.current_gain_r < 1e-6
                         && target_gl == 0.0
                         && target_gr == 0.0
-                        // A live pre-fader send (or a send still ringing
-                        // out) must not be skipped into silence.
-                        && !slot
-                            .sends
-                            .iter()
-                            .any(|&(id, level, pre)| id != 0 && pre && level > 0.0)
+                        // A live pre-fader send still passing the
+                        // mute/solo gate must not be skipped into silence.
+                        && !(slot.current_gate >= 1e-4
+                            && slot
+                                .sends
+                                .iter()
+                                .any(|&(id, level, pre)| id != 0 && pre && level > 0.0))
                         && !slot.send_current.iter().any(|&s| s >= 1e-6)
                         && !slot.auto_sends.iter().any(Option::is_some)
                     {
                         slot.current_gain_l = 0.0;
                         slot.current_gain_r = 0.0;
+                        slot.current_gate = target_gate;
                         slot.send_current = [0.0; MAX_RETURNS];
                         slot.track_compensation.reset();
                         slot.return_alignment.reset();
@@ -2176,8 +2257,10 @@ impl NoteSink for TrackMixer {
                     for i in 0..frames {
                         slot.current_gain_l += (target_gl - slot.current_gain_l) * coeff;
                         slot.current_gain_r += (target_gr - slot.current_gain_r) * coeff;
+                        slot.current_gate += (target_gate - slot.current_gate) * coeff;
 
                         let (pre_l, pre_r) = (self.scratch_l[i], self.scratch_r[i]);
+                        let (pre_l, pre_r) = (pre_l * slot.current_gate, pre_r * slot.current_gate);
                         let (l, r) = (pre_l * slot.current_gain_l, pre_r * slot.current_gain_r);
                         // Post-fader signal; the dry output is delayed below, after the sends.
                         self.scratch_l[i] = l;
@@ -2229,7 +2312,10 @@ impl NoteSink for TrackMixer {
                                 let current = &mut slot.send_current[send];
                                 *current += (level - *current) * coeff;
                                 let (sl, sr) = if pre_fader {
-                                    (slot.out_l[i], slot.out_r[i])
+                                    (
+                                        slot.out_l[i] * slot.current_gate,
+                                        slot.out_r[i] * slot.current_gate,
+                                    )
                                 } else {
                                     (slot.send_post_l[i], slot.send_post_r[i])
                                 };
@@ -2962,6 +3048,18 @@ impl AudioEngine {
             let out_slice =
                 &mut output[frame_offset * channels..(frame_offset + chunk_frames) * channels];
 
+            // Master-bus selection: feed the analyzer and scope from the
+            // final post-FX, post-gain master signal (the per-channel
+            // scope path only knows track channels, never the master).
+            let master_selected = self.telemetry.get_selected_track_id() == daw_core::MASTER_BUS_ID
+                && !self.mixer.stem_taps_active();
+            let mut master_analyzer_buf = [0.0_f32; 128];
+            let mut master_analyzer_len = 0_usize;
+            if master_selected {
+                let scope_len = self.mixer.scope_scratch.len();
+                self.mixer.scope_scratch[..chunk_frames.min(scope_len)].fill(0.0);
+            }
+
             for i in 0..chunk_frames {
                 self.current_master_gain +=
                     (target_master - self.current_master_gain) * self.gain_smooth_coeff;
@@ -2993,6 +3091,21 @@ impl AudioEngine {
                 } else {
                     (l, r)
                 };
+                if master_selected {
+                    let mono = 0.5 * (l + r);
+                    if i < self.mixer.scope_scratch.len() {
+                        self.mixer.scope_scratch[i] = mono;
+                    }
+                    master_analyzer_buf[master_analyzer_len] = mono;
+                    master_analyzer_len += 1;
+                    if master_analyzer_len == master_analyzer_buf.len() {
+                        self.telemetry.push_analyzer(
+                            daw_core::MASTER_BUS_ID,
+                            master_analyzer_buf.iter().copied(),
+                        );
+                        master_analyzer_len = 0;
+                    }
+                }
                 let base = i * channels;
                 if channels == 1 {
                     out_slice[base] = convert(0.5 * (l + r));
@@ -3003,6 +3116,18 @@ impl AudioEngine {
                         out_slice[base + extra] = convert(0.0);
                     }
                 }
+            }
+
+            if master_selected {
+                if master_analyzer_len > 0 {
+                    self.telemetry.push_analyzer(
+                        daw_core::MASTER_BUS_ID,
+                        master_analyzer_buf[..master_analyzer_len].iter().copied(),
+                    );
+                }
+                // Replace the (empty) per-channel scope publish with the
+                // master signal for this chunk.
+                self.mixer.publish_scope_chunk();
             }
 
             self.sample_position = self.sample_position.saturating_add(chunk_frames as u64);
@@ -7624,11 +7749,11 @@ mod tests {
             "nested groups must not swallow the signal: nested {nested_rms} flat {flat_rms}"
         );
         let ratio = nested_rms / flat_rms;
-        // Each group stage applies its 0.5 fader and the mixer's centre-pan
-        // law (1/sqrt(2)); the source track already has one centre-pan law in
-        // both renders.
+        // Each group stage applies its 0.5 fader only: stereo buses use
+        // unity-at-centre pan law (no per-stage 1/sqrt(2)); the source
+        // track's centre-pan law is present in both renders.
         assert!(
-            (ratio - 0.125).abs() < 0.01,
+            (ratio - 0.25).abs() < 0.01,
             "each group stage must apply its fader: ratio {ratio}"
         );
     }
@@ -7649,9 +7774,12 @@ mod tests {
         let nested_rms = rms_range(&nested, 6_000, 18_000);
         let flat_rms = rms_range(&flat, 6_000, 18_000);
         assert!(nested_rms > 0.01, "return chain silent: {nested_rms}");
+        // Unity-at-centre bus pan law: the extra stage neither attenuates
+        // nor boosts a unity signal.
+        let ratio = nested_rms / flat_rms;
         assert!(
-            nested_rms < flat_rms,
-            "the extra bus stage should attenuate, not boost: {nested_rms} vs {flat_rms}"
+            (ratio - 1.0).abs() < 0.02,
+            "extra bus stage should be transparent at unity: ratio {ratio}"
         );
 
         let mut project = Project::demo_4bar();

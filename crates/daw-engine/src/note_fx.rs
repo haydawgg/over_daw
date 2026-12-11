@@ -103,7 +103,7 @@ struct ArpSounding {
 /// Pre-allocated note-FX state for one track channel.
 pub struct TrackNoteFxChain {
     configs: [Option<NoteFxConfig>; MAX_NOTE_FX],
-    held: [Option<HeldNote>; 16],
+    held: [Option<HeldNote>; 64],
     /// Arpeggiator pattern: pitches currently sounding.
     arp_sounding: [Option<ArpSounding>; 16],
     arp_sounding_count: usize,
@@ -136,7 +136,7 @@ impl TrackNoteFxChain {
     pub fn new(sample_rate: u32) -> Self {
         Self {
             configs: [None; MAX_NOTE_FX],
-            held: [None; 16],
+            held: [None; 64],
             arp_sounding: [None; 16],
             arp_sounding_count: 0,
             arp_index: 0,
@@ -268,26 +268,65 @@ impl TrackNoteFxChain {
         }
         let input_pitch = pitch;
         let pitch = self.snap_scale(pitch);
-        // Remember the (snapped) held pitch for arpeggiation / chord cleanup,
-        // deduplicated by origin so a mount/bypass re-chase never appends a
-        // second held entry for the same note.
-        if let Some(existing) = self.held.iter_mut().find(|h| {
-            h.is_some_and(|note| {
-                note.source == source && note.note_id == note_id && note.input_pitch == input_pitch
-            })
-        }) {
-            if let Some(note) = existing {
-                note.pitch = pitch;
-                note.velocity = velocity;
+        // Slot-ordered expansion: Chord configs before the Arpeggiator
+        // feed their tones into the held set the arp pattern walks;
+        // chords after it harmonize each arp step (in `arp_step`).
+        // (pitch, input_pitch, chord interval index; -1 = root). The
+        // interval index preserves `chord_note_id` voice identity so
+        // note-off releases exactly the voices note-on started.
+        let mut tones: [(u8, u8, i16); 16] = [(pitch, input_pitch, -1); 16];
+        let mut tone_count = 1_usize;
+        let mut seen_arp = false;
+        for cfg in self.configs.iter().flatten() {
+            match cfg {
+                NoteFxConfig::Chord {
+                    enabled: true,
+                    intervals,
+                } if !seen_arp => {
+                    let base_count = tone_count;
+                    for index in 0..base_count {
+                        let (tone_pitch, _, _) = tones[index];
+                        for (interval_index, &interval) in
+                            intervals.iter().enumerate().filter(|&(_, &i)| i != 0)
+                        {
+                            let p = i16::from(tone_pitch) + i16::from(interval);
+                            if (0..=127).contains(&p) && tone_count < tones.len() {
+                                tones[tone_count] = (p as u8, p as u8, interval_index as i16);
+                                tone_count += 1;
+                            }
+                        }
+                    }
+                }
+                NoteFxConfig::Arpeggiator { enabled: true, .. } => {
+                    seen_arp = true;
+                }
+                _ => {}
             }
-        } else if let Some(slot) = self.held.iter_mut().find(|h| h.is_none()) {
-            *slot = Some(HeldNote {
-                pitch,
-                input_pitch,
-                velocity,
-                source,
-                note_id,
-            });
+        }
+        // Remember every expanded tone for arpeggiation / chord cleanup,
+        // deduplicated by origin so a mount/bypass re-chase never appends
+        // a second held entry for the same note.
+        for &(tone_pitch, tone_input, _) in &tones[..tone_count] {
+            if let Some(existing) = self.held.iter_mut().find(|h| {
+                h.is_some_and(|note| {
+                    note.source == source
+                        && note.note_id == note_id
+                        && note.input_pitch == tone_input
+                })
+            }) {
+                if let Some(note) = existing {
+                    note.pitch = tone_pitch;
+                    note.velocity = velocity;
+                }
+            } else if let Some(slot) = self.held.iter_mut().find(|h| h.is_none()) {
+                *slot = Some(HeldNote {
+                    pitch: tone_pitch,
+                    input_pitch: tone_input,
+                    velocity,
+                    source,
+                    note_id,
+                });
+            }
         }
         if self.arp_config().is_some() {
             // The arpeggiator owns output while notes are held; start the
@@ -297,15 +336,13 @@ impl TrackNoteFxChain {
             }
             return;
         }
-        out.push(pitch, velocity, true, source, note_id);
-        for cfg in self.configs.iter().flatten() {
-            if let NoteFxConfig::Chord {
-                enabled: true,
-                intervals,
-            } = cfg
-            {
-                chord_notes(pitch, velocity, intervals, source, note_id, out);
-            }
+        for &(tone_pitch, _, interval_index) in &tones[..tone_count] {
+            let tone_id = if interval_index < 0 {
+                note_id
+            } else {
+                chord_note_id(note_id, interval_index as usize)
+            };
+            out.push(tone_pitch, velocity, true, source, tone_id);
         }
     }
 
@@ -346,6 +383,13 @@ impl TrackNoteFxChain {
             None => (source, note_id),
         };
         if self.arp_config().is_some() {
+            // Chord-expanded tones share this note's origin; releasing
+            // the root releases the whole expansion.
+            for held in self.held.iter_mut() {
+                if held.is_some_and(|note| note.source == source && note.note_id == note_id) {
+                    *held = None;
+                }
+            }
             if self.held.iter().all(Option::is_none) {
                 self.stop_arp(out);
             }
@@ -578,11 +622,13 @@ impl TrackNoteFxChain {
         // Pattern pitches: held notes expanded over octaves, in mode order.
         let mut pattern: [u8; 64] = [0; 64];
         let mut count = 0_usize;
-        let mut held_pitches: [u8; 16] = [0; 16];
+        let mut held_pitches: [u8; 64] = [0; 64];
         let mut held_count = 0_usize;
         for held in self.held.iter().flatten() {
-            held_pitches[held_count] = held.pitch;
-            held_count += 1;
+            if held_count < held_pitches.len() {
+                held_pitches[held_count] = held.pitch;
+                held_count += 1;
+            }
         }
         held_pitches[..held_count].sort_unstable();
         for octave in 0..u32::from(octaves.min(4)) {
@@ -640,6 +686,26 @@ impl TrackNoteFxChain {
                 },
                 |h| (h.velocity, h.source, h.note_id),
             );
+        // Chord configs after the Arpeggiator harmonize each arp step.
+        let mut post_arp_chords: [[i8; 4]; 4] = [[0; 4]; 4];
+        let mut post_arp_count = 0_usize;
+        if let Some(arp_pos) = self
+            .configs
+            .iter()
+            .position(|cfg| matches!(cfg, Some(NoteFxConfig::Arpeggiator { enabled: true, .. })))
+        {
+            for cfg in self.configs[arp_pos + 1..].iter().flatten() {
+                if let NoteFxConfig::Chord {
+                    enabled: true,
+                    intervals,
+                } = cfg
+                    && post_arp_count < post_arp_chords.len()
+                {
+                    post_arp_chords[post_arp_count] = *intervals;
+                    post_arp_count += 1;
+                }
+            }
+        }
         out.push(pitch, velocity, true, source, note_id);
         self.arp_sounding_count = 0;
         if self.arp_sounding_count < 16 {
@@ -650,34 +716,30 @@ impl TrackNoteFxChain {
             });
             self.arp_sounding_count += 1;
         }
+        for intervals in &post_arp_chords[..post_arp_count] {
+            for (index, &interval) in intervals.iter().enumerate().filter(|&(_, &i)| i != 0) {
+                let p = i16::from(pitch) + i16::from(interval);
+                if !(0..=127).contains(&p) {
+                    continue;
+                }
+                let tone_id = chord_note_id(note_id, index);
+                out.push(p as u8, velocity, true, source, tone_id);
+                if self.arp_sounding_count < 16 {
+                    self.arp_sounding[self.arp_sounding_count] = Some(ArpSounding {
+                        pitch: p as u8,
+                        source,
+                        note_id: tone_id,
+                    });
+                    self.arp_sounding_count += 1;
+                }
+            }
+        }
         let step_samples = self.step_samples(rate);
         // Advance from the previous boundary (not from `arp_phase`) so the
         // grid never drifts; only the initial step (no boundary yet) and
         // backward seeks resync to `arp_phase + step`.
         self.next_step_phase = Some(self.next_step_phase.unwrap_or(self.arp_phase) + step_samples);
         self.gate_off_phase = Some(self.arp_phase + (step_samples * f64::from(gate)).max(1.0));
-    }
-}
-
-fn chord_notes(
-    pitch: u8,
-    velocity: u8,
-    intervals: &[i8; 4],
-    source: NoteSource,
-    note_id: Option<u64>,
-    out: &mut FxOut,
-) {
-    for (index, interval) in intervals.iter().enumerate().filter(|&(_, &i)| i != 0) {
-        let p = i16::from(pitch) + i16::from(*interval);
-        if (0..=127).contains(&p) {
-            out.push(
-                p as u8,
-                velocity,
-                true,
-                source,
-                chord_note_id(note_id, index),
-            );
-        }
     }
 }
 

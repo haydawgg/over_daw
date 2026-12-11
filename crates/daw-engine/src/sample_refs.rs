@@ -144,6 +144,10 @@ fn is_drum_rack(plugin_id: &str) -> bool {
     plugin_id == daw_plugins::DRUM_RACK_ID
 }
 
+fn is_gm_player(plugin_id: &str) -> bool {
+    plugin_id == daw_plugins::GM_PLAYER_ID
+}
+
 /// A sampler state referencing `sample` (parameters preserved from
 /// `existing_state`, like `pack_full_state`), with an optional slice table
 /// `(base_key, slices)`.
@@ -229,6 +233,12 @@ pub fn sample_ref_paths(plugin_id: &str, blob: &[u8]) -> Vec<String> {
     };
     if is_sampler(plugin_id) {
         parse_sampler_ref(extra).map_or_else(Vec::new, |(sample, _)| vec![sample.path])
+    } else if is_gm_player(plugin_id) {
+        // The `.sf2` is referenced by path string only; it is never routed
+        // through audio decoding (expansion is a no-op for GM Player).
+        daw_plugins::parse_soundfont_path(extra)
+            .into_iter()
+            .collect()
     } else if is_drum_rack(plugin_id) {
         parse_pad_refs(extra).map_or_else(Vec::new, |(_, refs)| {
             refs.into_iter().map(|(_, sample)| sample.path).collect()
@@ -295,6 +305,15 @@ fn remap_sample_ref_paths_with_frames(
             return None;
         }
         return Some(join_state(params, &pad_ref_extra(rack, &refs)));
+    }
+    if is_gm_player(plugin_id) {
+        let path = daw_plugins::parse_soundfont_path(extra)?;
+        let (new_path, _) = map(&path)?;
+        let mut new_extra = Vec::new();
+        new_extra.extend_from_slice(daw_plugins::gm_player::SOUNDFONT_MAGIC);
+        new_extra.extend_from_slice(&(new_path.len() as u32).to_le_bytes());
+        new_extra.extend_from_slice(new_path.as_bytes());
+        return Some(join_state(params, &new_extra));
     }
     None
 }
