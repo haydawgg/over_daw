@@ -14,8 +14,8 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use super::{AudioBuffer, AudioToMidiError, Result, check_cancelled, msg};
 use super::worker::MAX_PIPELINE_DURATION_SECS;
+use super::{AudioBuffer, AudioToMidiError, Result, check_cancelled, msg};
 
 /// Where the pipeline's audio comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,7 +110,10 @@ fn probe_local_duration_secs(path: &Path) -> Option<f64> {
 /// unknown) into a duration.
 fn parse_duration_probe(output: &str) -> Option<f64> {
     let duration: f64 = output.trim().parse().ok()?;
-    duration.is_finite().then_some(duration).filter(|d| *d >= 0.0)
+    duration
+        .is_finite()
+        .then_some(duration)
+        .filter(|d| *d >= 0.0)
 }
 
 /// Fetches a URL's duration from yt-dlp metadata without downloading any
@@ -118,8 +121,13 @@ fn parse_duration_probe(output: &str) -> Option<f64> {
 /// `None` and the caller proceeds, bounded by the ffmpeg `-t` backstop.
 fn probe_youtube_duration(yt_dlp: &Path, url: &str) -> Option<f64> {
     let mut cmd = Command::new(yt_dlp);
-    cmd.args(["--skip-download", "--no-warnings", "--print", "%(duration)s"])
-        .arg(url);
+    cmd.args([
+        "--skip-download",
+        "--no-warnings",
+        "--print",
+        "%(duration)s",
+    ])
+    .arg(url);
     configure_child(&mut cmd);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())

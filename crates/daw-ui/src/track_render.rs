@@ -124,13 +124,11 @@ impl DawApp {
             format: WavFormat::Float32,
             ..ExportConfig::default()
         };
-        let dependencies: Vec<Track> = daw_engine::export::audible_dependency_ids(
-            &project,
-            &[track_id],
-        )
-        .into_iter()
-        .filter_map(|id| project.track(id).cloned())
-        .collect();
+        let dependencies: Vec<Track> =
+            daw_engine::export::audible_dependency_ids(&project, &[track_id])
+                .into_iter()
+                .filter_map(|id| project.track(id).cloned())
+                .collect();
         let (send, result) = mpsc::channel();
         self.track_render = Some(TrackRenderJob {
             source,
@@ -328,11 +326,10 @@ mod tests {
         app.project = Project::demo_4bar();
         let tapped_id = app.project.tracks[0].id;
         let sidechain_id = app.project.add_track("Kick").unwrap();
-        app.project.track_mut(tapped_id).unwrap().clap_effects =
-            vec![daw_core::ClapPluginConfig {
-                sidechain_track_id: Some(sidechain_id),
-                ..Default::default()
-            }];
+        app.project.track_mut(tapped_id).unwrap().clap_effects = vec![daw_core::ClapPluginConfig {
+            sidechain_track_id: Some(sidechain_id),
+            ..Default::default()
+        }];
         let source = daw_core::Track::clone(app.project.track(tapped_id).unwrap());
 
         let dir = tempfile::tempdir().unwrap();
@@ -345,22 +342,17 @@ mod tests {
             right: vec![0.0; 16],
             peaks: Vec::new(),
         });
-        let dependencies: Vec<Track> = daw_engine::export::audible_dependency_ids(
-            &app.project,
-            &[tapped_id],
-        )
-        .into_iter()
-        .filter_map(|id| app.project.track(id).cloned())
-        .collect();
+        let dependencies: Vec<Track> =
+            daw_engine::export::audible_dependency_ids(&app.project, &[tapped_id])
+                .into_iter()
+                .filter_map(|id| app.project.track(id).cloned())
+                .collect();
         assert!(
             dependencies.iter().any(|track| track.id == sidechain_id),
             "sidechain source is part of the tapped render's closure"
         );
         let (sender, result) = mpsc::channel();
-        sender
-            .send(Ok(RenderedTrack { file, audio }))
-            .ok()
-            .unwrap();
+        sender.send(Ok(RenderedTrack { file, audio })).ok().unwrap();
         app.track_render = Some(TrackRenderJob {
             source,
             dependencies,
@@ -408,13 +400,11 @@ mod tests {
             )
             .unwrap();
             let audio = decode_audio_file(&file).unwrap();
-            let dependencies: Vec<Track> = daw_engine::export::audible_dependency_ids(
-                &app.project,
-                &[source.id],
-            )
-            .into_iter()
-            .filter_map(|id| app.project.track(id).cloned())
-            .collect();
+            let dependencies: Vec<Track> =
+                daw_engine::export::audible_dependency_ids(&app.project, &[source.id])
+                    .into_iter()
+                    .filter_map(|id| app.project.track(id).cloned())
+                    .collect();
             let (sender, result) = mpsc::channel();
             sender.send(Ok(RenderedTrack { file, audio })).ok().unwrap();
             app.track_render = Some(TrackRenderJob {
