@@ -15,6 +15,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use super::{AudioBuffer, AudioToMidiError, Result, check_cancelled, msg};
+use super::worker::MAX_PIPELINE_DURATION_SECS;
 
 /// Where the pipeline's audio comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,6 +57,80 @@ pub const TRANSCRIPTION_SAMPLE_RATE: u32 = 22_050;
 /// Hard frame cap, matching the decoder's 512 MiB stereo limit.
 const MAX_FRAMES: usize = 64 * 1024 * 1024;
 
+/// The error reported when a source exceeds the pipeline duration limit,
+/// whether caught by header/metadata probing or after decoding.
+fn duration_limit_error(duration_secs: f64) -> AudioToMidiError {
+    msg(format!(
+        "audio is {:.1} minutes long; the in-memory pipeline supports at most \
+         {:.0} minutes (split the file or choose a shorter source and import again)",
+        duration_secs / 60.0,
+        MAX_PIPELINE_DURATION_SECS / 60.0
+    ))
+}
+
+/// Reads a local file's duration from its container header (frame count /
+/// sample rate of the first audio track) without decoding any audio.
+/// Returns `None` when the container does not declare a frame count;
+/// callers then fall back to decoding and checking the decoded length.
+fn probe_local_duration_secs(path: &Path) -> Option<f64> {
+    use symphonia::core::codecs::CODEC_TYPE_NULL;
+    use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
+    use symphonia::core::probe::Hint;
+
+    let file = std::fs::File::open(path).ok()?;
+    let mss = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|ext| ext.to_str()) {
+        hint.with_extension(ext);
+    }
+    let probed = symphonia::default::get_probe()
+        .format(
+            &hint,
+            mss,
+            &symphonia::core::formats::FormatOptions::default(),
+            &symphonia::core::meta::MetadataOptions::default(),
+        )
+        .ok()?;
+    let track = probed
+        .format
+        .tracks()
+        .iter()
+        .find(|track| track.codec_params.codec != CODEC_TYPE_NULL)?;
+    let (frames, rate) = (
+        track.codec_params.n_frames?,
+        track.codec_params.sample_rate?,
+    );
+    if rate == 0 {
+        return None;
+    }
+    Some(frames as f64 / f64::from(rate))
+}
+
+/// Parses `yt-dlp --print "%(duration)s"` output (seconds, or `NA` when
+/// unknown) into a duration.
+fn parse_duration_probe(output: &str) -> Option<f64> {
+    let duration: f64 = output.trim().parse().ok()?;
+    duration.is_finite().then_some(duration).filter(|d| *d >= 0.0)
+}
+
+/// Fetches a URL's duration from yt-dlp metadata without downloading any
+/// media. Best-effort: any failure (unknown duration, tool error) returns
+/// `None` and the caller proceeds, bounded by the ffmpeg `-t` backstop.
+fn probe_youtube_duration(yt_dlp: &Path, url: &str) -> Option<f64> {
+    let mut cmd = Command::new(yt_dlp);
+    cmd.args(["--skip-download", "--no-warnings", "--print", "%(duration)s"])
+        .arg(url);
+    configure_child(&mut cmd);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let output = cmd.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_duration_probe(&String::from_utf8_lossy(&output.stdout))
+}
+
 /// Loads and decodes the source into normalized stereo `f32` PCM at its
 /// native sample rate. `progress` receives `0.0..=1.0` download progress for
 /// YouTube sources (local files report a single `1.0` when decoding starts).
@@ -67,6 +142,14 @@ pub fn load_audio(
     check_cancelled(cancel)?;
     match source {
         AudioSource::File(path) => {
+            // Reject overlong files from container metadata before
+            // decoding them in full (the pipeline duration check after
+            // decode remains as a backstop for unprobeable containers).
+            if let Some(duration_secs) = probe_local_duration_secs(path)
+                && duration_secs > MAX_PIPELINE_DURATION_SECS
+            {
+                return Err(duration_limit_error(duration_secs));
+            }
             progress(0.5);
             let buffer = decode_local_file(path)?;
             check_cancelled(cancel)?;
@@ -290,6 +373,16 @@ pub fn download_youtube(
     })?;
     check_cancelled(cancel)?;
 
+    // Reject overlong videos from yt-dlp metadata before downloading any
+    // media (a multi-hour video would otherwise write gigabytes to the
+    // temp directory before the post-decode duration check could fire).
+    if let Some(duration_secs) = probe_youtube_duration(&yt_dlp, url)
+        && duration_secs > MAX_PIPELINE_DURATION_SECS
+    {
+        return Err(duration_limit_error(duration_secs));
+    }
+    check_cancelled(cancel)?;
+
     let dir =
         tempfile::tempdir().map_err(|err| msg(format!("could not create temp dir: {err}")))?;
     let template = dir.path().join("source.%(ext)s");
@@ -332,8 +425,11 @@ pub fn download_youtube(
     let wav = dir.path().join("audio.wav");
     let ffmpeg_log = dir.path().join("ffmpeg.log");
     let mut cmd = Command::new(&ffmpeg);
+    // `-t` backstop: cap the extracted WAV at the pipeline duration limit
+    // even when metadata probing could not determine the duration.
     cmd.args(["-y", "-i"])
         .arg(&raw)
+        .args(["-t", format!("{MAX_PIPELINE_DURATION_SECS:.0}").as_str()])
         .args([
             "-vn",
             "-ac",
@@ -670,6 +766,54 @@ mod tests {
         assert!(!is_executable(&plain));
         std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(is_executable(&plain));
+    }
+
+    #[test]
+    fn overlong_local_file_is_rejected_by_duration_before_decode() {
+        // A WAV header claiming 20 minutes at 8 kHz (with almost no audio
+        // data behind it): the pipeline limit must reject it from the
+        // header alone, instead of fully decoding it first and only then
+        // reporting the duration (or a misleading decode error).
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("long.wav");
+        let sample_rate: u32 = 8_000;
+        let frames: u64 = 20 * 60 * u64::from(sample_rate);
+        let data_bytes = frames * 2; // mono 16-bit
+        let mut bytes: Vec<u8> = Vec::new();
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&((36 + data_bytes) as u32).to_le_bytes());
+        bytes.extend_from_slice(b"WAVE");
+        bytes.extend_from_slice(b"fmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        bytes.extend_from_slice(&1u16.to_le_bytes()); // mono
+        bytes.extend_from_slice(&sample_rate.to_le_bytes());
+        bytes.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(&16u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&(data_bytes as u32).to_le_bytes());
+        bytes.extend_from_slice(&[0u8; 64]); // header claims far more than this
+        std::fs::write(&path, &bytes).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let err = load_audio(&AudioSource::File(path), &cancel, &|_| {})
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("minutes long"),
+            "overlong file rejected by duration before decode, got: {err}"
+        );
+    }
+
+    #[test]
+    fn duration_probe_output_parses_numbers_only() {
+        assert_eq!(parse_duration_probe("754\n"), Some(754.0));
+        assert_eq!(parse_duration_probe(" 754.5 "), Some(754.5));
+        assert_eq!(parse_duration_probe("NA"), None);
+        assert_eq!(parse_duration_probe(""), None);
+        assert_eq!(parse_duration_probe("-3"), None);
+        assert_eq!(parse_duration_probe("1e999"), None);
     }
 
     #[test]
