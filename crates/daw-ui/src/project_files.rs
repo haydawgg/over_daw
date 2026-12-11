@@ -360,7 +360,7 @@ impl DawApp {
         self.audio_cache = AudioBufferCache::default();
         self.stop_sample_preview();
         self.recording.session = None;
-        self.recording.unsaved_takes.clear();
+        self.discard_unsaved_takes();
         self.clap.editor_slot = None;
         self.files.show_missing_media = false;
         if !self.files.export.is_running() {
@@ -998,7 +998,7 @@ impl DawApp {
                 }
             }
             "Discard Take Only" => {
-                self.recording.unsaved_takes.clear();
+                self.discard_unsaved_takes();
                 self.set_status("Discarded the unsaved recording", false, ui_time);
                 // Keep the pending action: with unsaved project edits the modal
                 // redraws next frame with the normal Save prompt; without any
@@ -1387,7 +1387,7 @@ impl DawApp {
         }
     }
 
-    fn import_midi(&mut self, path: &Path, ui_time: f64) {
+    pub(crate) fn import_midi(&mut self, path: &Path, ui_time: f64) {
         match import_midi_file(path) {
             Ok(imported) => {
                 let requested = imported.tracks.len();
@@ -1408,7 +1408,12 @@ impl DawApp {
                     );
                 } else {
                     self.project = before;
-                    self.set_status("No MIDI tracks imported. The file is empty or the track limit was reached.", true, ui_time);
+                    self.set_status(
+                        "No MIDI tracks imported: the file is empty, the track limit was \
+                         reached, or the notes would make the project too large to save.",
+                        true,
+                        ui_time,
+                    );
                 }
             }
             Err(err) => self.set_status(format!("MIDI import failed: {err}"), true, ui_time),

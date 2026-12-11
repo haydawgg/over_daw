@@ -2653,6 +2653,22 @@ impl ClapTrackSlot {
         self.instrument.is_none() && self.effects.iter().all(Option::is_none)
     }
 
+    /// Bitmask of nodes whose `start_processing` failed (bit 0 =
+    /// instrument, bit n = insert n-1).
+    fn failed_mask(&self) -> u32 {
+        let mut mask = u32::from(
+            self.instrument
+                .as_ref()
+                .is_some_and(|node| node.processing_failed()),
+        );
+        for (index, node) in self.effects.iter().enumerate() {
+            if node.as_ref().is_some_and(|node| node.processing_failed()) {
+                mask |= 1 << (index + 1);
+            }
+        }
+        mask
+    }
+
     fn effect_latency(&self) -> usize {
         self.effects
             .iter()
@@ -2733,6 +2749,17 @@ impl ClapPluginRack {
                 slot.effect_latency(),
             )
         })
+    }
+
+    /// Failed-start bitmask for `track_id` (see `ClapTrackSlot::failed_mask`).
+    pub(crate) fn failed_mask(&self, track_id: u64) -> u32 {
+        self.find_slot(track_id)
+            .map_or(0, ClapTrackSlot::failed_mask)
+    }
+
+    /// Failed-start bitmask of the master inserts (bit n = insert n).
+    pub(crate) fn master_failed_mask(&self) -> u32 {
+        self.master_slot.failed_mask() >> 1
     }
 
     /// Total latency of the master-bus insert chain, in samples.
@@ -4190,7 +4217,22 @@ pub(crate) mod tests {
         node.start_failed = true;
         assert!(node.processing_failed());
         assert_eq!(node.latency(), 0, "no compensation for a dead plug-in");
+        // The rack reports it per slot for the device card (bit n+1 =
+        // insert n), and only while it is failing.
+        node.start_failed = true;
+        let mut slot = ClapTrackSlot {
+            track_id: 7,
+            instrument: None,
+            effects: Default::default(),
+            sidechain_sources: [0; MAX_TRACK_EFFECTS],
+        };
+        slot.effects[1] = Some(node);
+        assert_eq!(slot.failed_mask(), 1 << 2);
+        let mut node = slot.effects[1].take().unwrap();
         node.start_failed = false;
+        slot.effects[1] = Some(node);
+        assert_eq!(slot.failed_mask(), 0);
+        let node = slot.effects[1].take().unwrap();
         loaded.deactivate_node(node);
     }
 

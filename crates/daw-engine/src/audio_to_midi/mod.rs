@@ -319,6 +319,17 @@ pub fn apply_import_result_with_options(
     if active_stems.is_empty() {
         return Vec::new();
     }
+    // All or nothing: an import that cannot fit the track limit changes
+    // nothing rather than landing a silent partial set of tracks (the UI
+    // explains the shortfall before calling this).
+    let existing = if options.replace_existing_tracks {
+        0
+    } else {
+        project.tracks.len()
+    };
+    if existing + import_track_count(result, options) > daw_core::MAX_TRACKS {
+        return Vec::new();
+    }
 
     if options.replace_existing_tracks {
         let old_ids: Vec<u64> = project.tracks.iter().map(|t| t.id).collect();
@@ -1310,6 +1321,22 @@ mod tests {
         let tick = |name: &str| per.iter().find(|(n, _)| n.contains(name)).unwrap().1;
         assert_eq!(tick("Drum"), 0, "{per:?}");
         assert!(tick("Vocal") > tick("Bass"), "{per:?}");
+    }
+
+    #[test]
+    fn engine_import_entry_point_is_all_or_nothing_at_the_track_limit() {
+        let result = result_with_all_stems(None);
+        let mut project = empty_project();
+        while project.add_track("Filler").is_some() {
+            if project.tracks.len() + 3 >= daw_core::MAX_TRACKS {
+                break;
+            }
+        }
+        let before = project.clone();
+        let created =
+            apply_import_result_with_options(&mut project, &result, &ImportOptions::default());
+        assert!(created.is_empty(), "6 stems do not fit in 3 free slots");
+        assert_eq!(project, before, "nothing partially added");
     }
 
     #[test]

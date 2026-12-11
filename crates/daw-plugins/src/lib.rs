@@ -25,6 +25,8 @@ pub mod presets;
 mod reverb;
 pub mod sampler;
 mod saturator;
+#[cfg(feature = "test-plugins")]
+pub mod test_plugins;
 
 pub use chorus::Chorus;
 pub use compressor::{Compressor, gain_reduction};
@@ -177,22 +179,29 @@ impl OverDawFactory {
     }
 
     pub fn new() -> Self {
-        Self {
-            plugins: vec![
-                Self::entry::<Drums>(),
-                Self::entry::<FmKeys>(),
-                Self::entry::<Chorus>(),
-                Self::entry::<Compressor>(),
-                Self::entry::<Reverb>(),
-                Self::entry::<Delay>(),
-                Self::entry::<Eq>(),
-                Self::entry::<Limiter>(),
-                Self::entry::<Sampler>(),
-                Self::entry::<DrumRack>(),
-                Self::entry::<Saturator>(),
-                Self::entry::<GmPlayer>(),
-            ],
-        }
+        let plugins = vec![
+            Self::entry::<Drums>(),
+            Self::entry::<FmKeys>(),
+            Self::entry::<Chorus>(),
+            Self::entry::<Compressor>(),
+            Self::entry::<Reverb>(),
+            Self::entry::<Delay>(),
+            Self::entry::<Eq>(),
+            Self::entry::<Limiter>(),
+            Self::entry::<Sampler>(),
+            Self::entry::<DrumRack>(),
+            Self::entry::<Saturator>(),
+            Self::entry::<GmPlayer>(),
+        ];
+        #[cfg(feature = "test-plugins")]
+        let plugins = {
+            let mut plugins = plugins;
+            plugins.push(Self::entry::<test_plugins::CrashPlugin>());
+            plugins.push(Self::entry::<test_plugins::HangPlugin>());
+            plugins.push(Self::entry::<test_plugins::SlowPlugin>());
+            plugins
+        };
+        Self { plugins }
     }
 }
 
@@ -265,6 +274,20 @@ mod tests {
         buffer
             .iter()
             .fold(0.0_f32, |peak, sample| peak.max(sample.abs()))
+    }
+
+    #[cfg(feature = "test-plugins")]
+    #[test]
+    fn isolation_test_plugins_are_exported() {
+        let factory = OverDawFactory::new();
+        let ids: Vec<_> = factory
+            .plugins
+            .iter()
+            .map(|(d, _)| d.id().unwrap().to_str().unwrap().to_owned())
+            .collect();
+        for id in ["org.overdaw.test.crash", "org.overdaw.test.hang"] {
+            assert!(ids.iter().any(|candidate| candidate == id), "{id}");
+        }
     }
 
     #[test]

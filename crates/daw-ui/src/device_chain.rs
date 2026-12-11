@@ -1575,6 +1575,28 @@ impl DawApp {
                 }
             });
 
+            // The engine reports a mounted plug-in that refused to start
+            // processing: it passes audio through (and reports no latency).
+            let role_bit = match role_slot {
+                ClapPluginRole::Instrument => 0,
+                ClapPluginRole::Effect(index) => {
+                    u32::from(index) + u32::from(track_id != daw_core::MASTER_BUS_ID)
+                }
+            };
+            if instance_id.is_some()
+                && self
+                    .channels
+                    .as_ref()
+                    .is_some_and(|ch| ch.telemetry.plugin_failed(track_id, role_bit))
+            {
+                ui.label(
+                    egui::RichText::new(
+                        "This plug-in failed to start processing and is bypassed. \
+                         Remove and re-add it, or restart the audio device.",
+                    )
+                    .color(theme::role::DANGER),
+                );
+            }
             let Some(instance_id) = instance_id else {
                 match self.clap.probe_held.get(&(track_id, role_slot)).cloned() {
                     Some((_, None)) => {

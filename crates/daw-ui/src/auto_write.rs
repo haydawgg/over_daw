@@ -107,6 +107,13 @@ impl DawApp {
             (session.last_write_tick.min(tick), tick)
         };
         if let Some(lane) = Self::auto_lane_mut(&mut self.project, track_id, &kind) {
+            if restart && !lane.enabled {
+                // A switched-off lane was not playing: the control's static
+                // value was. Writing into it starts fresh instead of
+                // silently re-enabling stale points around the new ones
+                // (undoable: the session's `before` keeps them).
+                lane.points.clear();
+            }
             lane.enabled = true;
             lane.points.retain(|p| p.tick <= from || p.tick > to);
             lane.insert_point(tick, value);
@@ -173,6 +180,15 @@ impl DawApp {
         }
     }
 
+    /// Whether the control driving a live write is still being touched: the
+    /// mouse is down, or a hardware controller is mid-sweep (a learned CC
+    /// arrived within the MIDI Learn gesture window, ~300 ms). Without the
+    /// second half every CC would end the Touch session immediately and the
+    /// next one would restart it from the already-moved value — Latch.
+    pub(crate) fn auto_write_control_held(&self, pointer_down: bool) -> bool {
+        pointer_down || self.midi_learn_gesture_last.is_some()
+    }
+
     /// Finalizes the session plainly (mode switch, track switch, stop).
     pub(crate) fn finish_auto_write(&mut self, _ui_time: f64) {
         self.finish_auto_write_inner(false);
@@ -199,8 +215,11 @@ impl DawApp {
         } else {
             session.last_write_tick
         };
+        // A disabled lane did not sound before the touch: return to the
+        // control's static value, as if there were no lane.
         let before_lane_points =
             Self::auto_lane_ref(&session.before, session.track_id, &session.kind)
+                .filter(|lane| lane.enabled)
                 .map(|lane| lane.points.clone())
                 .unwrap_or_default();
         if touch_release {
@@ -671,5 +690,38 @@ mod tests {
         app.note_auto_write(track, AutoLaneKind::Pan, 0.5, 0.0);
         assert!(app.pending_auto_origin.is_none());
         assert_eq!(app.auto_session.as_ref().unwrap().origin, None);
+    }
+
+    #[test]
+    fn touch_into_a_disabled_lane_returns_to_the_static_value() {
+        let (mut app, track) = playing_app(AutoWriteMode::Touch);
+        let static_volume = app.project.track(track).unwrap().volume;
+        {
+            let lane = &mut app.project.track_mut(track).unwrap().volume_automation;
+            lane.insert_point(0, 0.1);
+            lane.insert_point(10_000, 0.1);
+            lane.enabled = false;
+        }
+        app.transport.playhead_tick = 960;
+        app.note_auto_write(track, AutoLaneKind::Volume, 0.5, 0.0);
+        app.transport.playhead_tick = 1_440;
+        app.note_auto_write(track, AutoLaneKind::Volume, 0.6, 0.01);
+        app.poll_auto_write(0.2, false);
+        let lane = &app.project.track(track).unwrap().volume_automation;
+        assert!(lane.enabled);
+        assert_eq!(
+            daw_core::automation_value(&lane.points, 20_000),
+            Some(static_volume),
+            "stale disabled points are not resurrected: {:?}",
+            lane.points
+        );
+        assert_eq!(
+            daw_core::automation_value(&lane.points, 0),
+            Some(static_volume)
+        );
+        // Undo restores the disabled lane exactly.
+        let undone = app.history.undo(&app.project).unwrap();
+        let lane = &undone.track(track).unwrap().volume_automation;
+        assert!(!lane.enabled && lane.points.len() == 2);
     }
 }

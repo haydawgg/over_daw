@@ -304,8 +304,11 @@ impl DawApp {
                     if let Some(clip) = self.project.audio_clip_mut(track_id, id) {
                         clip.source_window_secs = Some(buffer.duration_secs());
                     }
-                    // Track + clip land as one atomic undo step.
-                    self.commit_edit(&before, crate::edit::Sync::NONE);
+                    // Track + clip land as one atomic undo step. A rejected
+                    // edit (too large to save) must not reach the engine.
+                    if !self.commit_edit(&before, crate::edit::Sync::NONE) {
+                        continue;
+                    }
                     self.send_command(cmd);
                     self.selected_track_id = Some(track_id);
                     self.selected_clip = Some(SelectedClip::Audio(id));
@@ -346,7 +349,9 @@ impl DawApp {
                     if let Some(clip) = self.project.audio_clip_mut(track_id, id) {
                         clip.source_window_secs = Some(buffer.duration_secs());
                     }
-                    self.commit_edit(&before, crate::edit::Sync::NONE);
+                    if !self.commit_edit(&before, crate::edit::Sync::NONE) {
+                        continue;
+                    }
                     self.selected_track_id = Some(track_id);
                     self.selected_clip = Some(SelectedClip::Audio(id));
                     self.bottom_tab = crate::BottomTab::PianoRoll;

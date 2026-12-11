@@ -145,18 +145,21 @@ struct TrackChannel {
     synth: Synth,
     filter: StereoSvfFilter,
     dry_compensation: CompensationDelay,
+    /// Output-edge compensation (path model, Plan 5.1): delays this node's
+    /// output so it reaches its bus (or the master) exactly when that
+    /// target's latest input does (see [`PathLatencies`]).
     track_compensation: CompensationDelay,
-    /// Delays an instrument track's dry output by the longest return chain, after its sends
-    /// are tapped, so the dry signal lines up with the wet returns.
+    /// Stem renders only: re-times a bus-bound node's tapped copy onto the
+    /// master timeline (`master arrival - own output time`).
     return_alignment: CompensationDelay,
-    /// Send taps for instrument tracks are delayed by the group latency
-    /// (when groups are in use) so sends arrive at returns aligned with the
-    /// dry path, which traverses group + return alignment. Pre/post-fader
-    /// copies live in `out_*` (pre, transiently) and `send_post_*`.
-    send_pre_delay: CompensationDelay,
-    send_post_delay: CompensationDelay,
-    send_post_l: Vec<f32>,
-    send_post_r: Vec<f32>,
+    /// One compensation line per send slot: each send edge is delayed so
+    /// it reaches its return when that return's latest input does. Sends
+    /// tap at the node's output time, *before* the output-edge delay.
+    send_delays: [CompensationDelay; MAX_RETURNS],
+    /// Offline engines grow a too-short line in place before using it
+    /// (allocation is fine off the audio callback); live engines request
+    /// growth from the host instead.
+    inline_growth: bool,
     volume: f32,
     pan: f32,
     /// Pre-fader utility targets: trim gain (linear), phase factor (±1),
@@ -256,15 +259,38 @@ struct TrackParams {
     filter: FilterParams,
 }
 
-/// Maximum capacity of each channel delay line: dry, track, return
-/// alignment, pre-fader send, post-fader send.
-const DELAY_LINE_MAX: [usize; 5] = [
-    MAX_PLUGIN_LATENCY,
-    MAX_CHAIN_LATENCY,
-    2 * MAX_CHAIN_LATENCY,
-    MAX_CHAIN_LATENCY,
-    MAX_CHAIN_LATENCY,
-];
+/// Longest end-to-end path latency the mixer compensates (nested buses add
+/// up along a path). Longer paths are clamped and reported as capped.
+pub(crate) const MAX_PATH_LATENCY: usize = 2 * MAX_CHAIN_LATENCY;
+
+/// Maximum capacity of each channel delay line: dry, output edge, stem
+/// alignment, then one per send slot.
+const DELAY_LINE_MAX: [usize; 3 + MAX_RETURNS] = {
+    let mut lines = [MAX_PATH_LATENCY; 3 + MAX_RETURNS];
+    lines[0] = MAX_PLUGIN_LATENCY;
+    lines
+};
+
+/// Per-node signal-path timing for one block (Plan 5.1), indexed by mixer
+/// slot. Computed from routing (output buses, sends) and current plug-in
+/// latencies, never from project track order. Every path reaches the
+/// master at `master`; every node's input is aligned at `arrival`.
+#[derive(Clone, Copy)]
+struct PathLatencies {
+    /// When the node's input is complete (latest feeder/sender output).
+    arrival: [u32; MAX_TRACKS],
+    /// When the node's processed output exists: `arrival + own latency`.
+    /// Fader, sends and sidechain taps all sit here.
+    out_time: [u32; MAX_TRACKS],
+    /// Delay applied on the node's output edge (to its bus or master).
+    out_delay: [u32; MAX_TRACKS],
+    /// Delay applied to each send edge (indexed like `TrackChannel::sends`).
+    send_delay: [[u32; MAX_RETURNS]; MAX_TRACKS],
+    /// Arrival of every path at the master bus (= reported mix latency).
+    master: u32,
+    /// Some chain or path was longer than the compensation buffers.
+    capped: bool,
+}
 
 impl TrackChannel {
     /// The channel's delay lines, indexed like [`DELAY_LINE_MAX`].
@@ -273,20 +299,31 @@ impl TrackChannel {
             0 => &mut self.dry_compensation,
             1 => &mut self.track_compensation,
             2 => &mut self.return_alignment,
-            3 => &mut self.send_pre_delay,
-            4 => &mut self.send_post_delay,
-            _ => return None,
+            n => self.send_delays.get_mut(usize::from(n) - 3)?,
         })
     }
 
-    /// Frames reserved by the five compensation lines (live engines start at 0).
+    /// Frames reserved by the compensation lines (live engines start at 0).
     #[cfg(test)]
     fn delay_capacity(&self) -> usize {
         self.dry_compensation.capacity()
             + self.track_compensation.capacity()
             + self.return_alignment.capacity()
-            + self.send_pre_delay.capacity()
-            + self.send_post_delay.capacity()
+            + self
+                .send_delays
+                .iter()
+                .map(CompensationDelay::capacity)
+                .sum::<usize>()
+    }
+
+    /// Clears every compensation line (no stale audio may replay).
+    fn reset_delays(&mut self) {
+        self.dry_compensation.reset();
+        self.track_compensation.reset();
+        self.return_alignment.reset();
+        for line in &mut self.send_delays {
+            line.reset();
+        }
     }
 
     fn new(sample_rate: u32, growable: bool) -> Self {
@@ -305,13 +342,11 @@ impl TrackChannel {
             filter: StereoSvfFilter::new(sample_rate),
             dry_compensation: line(DELAY_LINE_MAX[0]),
             track_compensation: line(DELAY_LINE_MAX[1]),
-            // Group + return alignment can each approach MAX_CHAIN_LATENCY,
-            // so the buffer must hold their sum.
             return_alignment: line(DELAY_LINE_MAX[2]),
-            send_pre_delay: line(DELAY_LINE_MAX[3]),
-            send_post_delay: line(DELAY_LINE_MAX[4]),
-            send_post_l: vec![0.0; MAX_BLOCK_FRAMES],
-            send_post_r: vec![0.0; MAX_BLOCK_FRAMES],
+            // Send edges are sparse: offline engines size them on first use
+            // instead of reserving 8 worst-case lines per channel.
+            send_delays: std::array::from_fn(|_| CompensationDelay::growable()),
+            inline_growth: !growable,
             volume: 0.8,
             pan: 0.0,
             util_trim_target: 1.0,
@@ -361,11 +396,7 @@ impl TrackChannel {
         self.in_use = true;
         self.track_id = params.track_id;
         self.synth.hard_reset();
-        self.dry_compensation.reset();
-        self.track_compensation.reset();
-        self.return_alignment.reset();
-        self.send_pre_delay.reset();
-        self.send_post_delay.reset();
+        self.reset_delays();
         if immediate {
             self.synth.apply_patch_immediate(params.patch);
             self.filter.set_params_immediate(params.filter);
@@ -470,6 +501,9 @@ struct TrackMixer {
     /// Sidechain scratch (source channel's rendered output, copied per effect).
     sc_scratch_l: Vec<f32>,
     sc_scratch_r: Vec<f32>,
+    /// One send edge's scaled, delayed signal (reused per send).
+    send_scratch_l: Vec<f32>,
+    send_scratch_r: Vec<f32>,
     /// Frames accumulated into the channels' `master_sc_*` buffers for the
     /// current outer chunk (see `begin_master_sidechain_chunk`).
     master_sc_frames: usize,
@@ -553,6 +587,8 @@ impl TrackMixer {
                 })
                 .collect(),
             sc_scratch_l: vec![0.0; MAX_BLOCK_FRAMES],
+            send_scratch_l: vec![0.0; MAX_BLOCK_FRAMES],
+            send_scratch_r: vec![0.0; MAX_BLOCK_FRAMES],
             sc_scratch_r: vec![0.0; MAX_BLOCK_FRAMES],
             master_sc_frames: 0,
             clap_rack: ClapPluginRack::new(MAX_BLOCK_FRAMES),
@@ -630,53 +666,146 @@ impl TrackMixer {
         self.master_sc_frames = 0;
     }
 
-    /// `(longest instrument chain, longest group chain, longest return chain)`
-    /// in samples. A grouped instrument's output is delayed by their sum.
-    fn latencies(&self) -> (usize, usize, usize) {
-        let (tracks, groups, returns) = self.uncapped_latencies();
-        // A chain longer than the compensation buffers is clamped: it plays slightly late
-        // instead of overrunning a buffer on the audio thread.
-        (
-            tracks.min(MAX_CHAIN_LATENCY),
-            groups.min(MAX_CHAIN_LATENCY),
-            returns.min(MAX_CHAIN_LATENCY),
-        )
-    }
-
-    /// Whether some plug-in chain is longer than the mixer can compensate for.
-    fn latency_capped(&self) -> bool {
-        let (tracks, groups, returns) = self.uncapped_latencies();
-        tracks > MAX_CHAIN_LATENCY
-            || groups > MAX_CHAIN_LATENCY
-            || returns > MAX_CHAIN_LATENCY
-            || groups + returns > 2 * MAX_CHAIN_LATENCY
-    }
-
-    fn uncapped_latencies(&self) -> (usize, usize, usize) {
-        let mut tracks = 0;
-        let mut groups = 0;
-        let mut returns = 0;
-        for slot in self
-            .channels
-            .iter()
-            .filter(|slot| slot.in_use && !slot.frozen)
-        {
-            let (instrument, effects) = self.clap_rack.track_latencies(slot.track_id);
-            if slot.is_return {
-                returns = returns.max(effects);
-            } else if slot.is_group {
-                groups = groups.max(effects);
-            } else {
-                tracks = tracks.max(instrument + effects);
+    /// Signal-path timing of every node this block (Plan 5.1 path model).
+    ///
+    /// `own` = instrument + insert latency (inserts only for buses; frozen
+    /// renders already contain theirs). Nodes are visited in routing order
+    /// (feeders before the bus they feed, senders before their returns):
+    /// `out_time = arrival + own`, and a target's `arrival` is the latest
+    /// `out_time` of anything feeding or sending into it. Every edge is
+    /// then delayed by `arrival(target) - out_time(source)`, so all paths
+    /// — nested groups, returns into groups, parallel tracks — line up
+    /// sample-exactly, and the master sees them at `master`. Fixed-size,
+    /// allocation-free; cycles (rejected upstream) are broken arbitrarily
+    /// and only lose alignment, never safety.
+    fn path_latencies(&self) -> PathLatencies {
+        let count = self.channels.len().min(MAX_TRACKS);
+        let mut paths = PathLatencies {
+            arrival: [0; MAX_TRACKS],
+            out_time: [0; MAX_TRACKS],
+            out_delay: [0; MAX_TRACKS],
+            send_delay: [[0; MAX_RETURNS]; MAX_TRACKS],
+            master: 0,
+            capped: false,
+        };
+        let mut own = [0_u32; MAX_TRACKS];
+        let mut target = [usize::MAX; MAX_TRACKS];
+        let mut sends = [[usize::MAX; MAX_RETURNS]; MAX_TRACKS];
+        let mut deps = [0_u64; MAX_TRACKS];
+        // Only buses can be edge targets: index them once (at most
+        // MAX_RETURNS + MAX_GROUPS, plus slack) instead of scanning every
+        // slot per edge.
+        let mut buses = [(0_u64, 0_usize, false); 2 * (MAX_RETURNS + daw_core::MAX_GROUPS)];
+        let mut bus_count = 0;
+        for (idx, slot) in self.channels.iter().enumerate().take(count) {
+            if slot.in_use && (slot.is_return || slot.is_group) && bus_count < buses.len() {
+                buses[bus_count] = (slot.track_id, idx, slot.is_return);
+                bus_count += 1;
             }
         }
-        (tracks, groups, returns)
+        let bus_slot = |id: u64, want_return: bool| {
+            if id == 0 {
+                return None;
+            }
+            buses[..bus_count]
+                .iter()
+                .find(|&&(bus_id, _, is_return)| bus_id == id && (is_return || !want_return))
+                .map(|&(_, idx, _)| idx)
+        };
+        for (idx, slot) in self.channels.iter().enumerate().take(count) {
+            if !slot.in_use {
+                continue;
+            }
+            if !slot.frozen {
+                let (instrument, effects) = self.clap_rack.track_latencies(slot.track_id);
+                let chain = if slot.is_return || slot.is_group {
+                    effects
+                } else {
+                    instrument + effects
+                };
+                paths.capped |= chain > MAX_CHAIN_LATENCY;
+                own[idx] = chain.min(MAX_CHAIN_LATENCY) as u32;
+            }
+            if let Some(bus) = bus_slot(slot.output_bus, false).filter(|&bus| bus != idx) {
+                target[idx] = bus;
+                deps[bus] |= 1 << idx;
+            }
+            if !slot.is_return {
+                for (send, &(id, _, _)) in slot.sends.iter().enumerate() {
+                    if let Some(ret) = bus_slot(id, true).filter(|&ret| ret != idx) {
+                        sends[idx][send] = ret;
+                        deps[ret] |= 1 << idx;
+                    }
+                }
+            }
+        }
+        // Kahn's order over bitmasks (cycle: take the first remaining node).
+        let mut visited = 0_u64;
+        let in_use = |idx: usize| self.channels[idx].in_use;
+        let total = (0..count).filter(|&idx| in_use(idx)).count();
+        for _ in 0..total {
+            let next = (0..count)
+                .find(|&idx| in_use(idx) && visited & (1 << idx) == 0 && deps[idx] & !visited == 0)
+                .or_else(|| (0..count).find(|&idx| in_use(idx) && visited & (1 << idx) == 0));
+            let Some(idx) = next else { break };
+            visited |= 1 << idx;
+            let out = paths.arrival[idx].saturating_add(own[idx]);
+            paths.out_time[idx] = out;
+            if target[idx] != usize::MAX {
+                let bus = target[idx];
+                paths.arrival[bus] = paths.arrival[bus].max(out);
+            } else {
+                paths.master = paths.master.max(out);
+            }
+            for &ret in &sends[idx] {
+                if ret != usize::MAX {
+                    paths.arrival[ret] = paths.arrival[ret].max(out);
+                }
+            }
+        }
+        if paths.master as usize > MAX_PATH_LATENCY {
+            paths.capped = true;
+        }
+        let clamp = |frames: u32, capped: &mut bool| {
+            if frames as usize > MAX_PATH_LATENCY {
+                *capped = true;
+                MAX_PATH_LATENCY as u32
+            } else {
+                frames
+            }
+        };
+        for idx in 0..count {
+            if !in_use(idx) {
+                continue;
+            }
+            let reach = if target[idx] == usize::MAX {
+                paths.master
+            } else {
+                paths.arrival[target[idx]]
+            };
+            let out = paths.out_time[idx];
+            paths.out_delay[idx] = clamp(reach.saturating_sub(out), &mut paths.capped);
+            for (send, &ret) in sends[idx].iter().enumerate() {
+                if ret != usize::MAX {
+                    paths.send_delay[idx][send] =
+                        clamp(paths.arrival[ret].saturating_sub(out), &mut paths.capped);
+                }
+            }
+        }
+        paths.master = paths.master.min(MAX_PATH_LATENCY as u32);
+        paths
     }
 
-    /// Total plug-in latency of the mix (see [`Self::latencies`]).
+    /// Whether some plug-in chain or path is longer than the mixer can
+    /// compensate for.
+    fn latency_capped(&self) -> bool {
+        self.path_latencies().capped
+    }
+
+    /// Plug-in latency of the mix up to the master bus (every path arrives
+    /// there at this offset).
     fn total_latency(&self) -> usize {
-        let (tracks, groups, returns) = self.latencies();
-        tracks + groups + returns
+        self.path_latencies().master as usize
     }
 
     /// Master-bus insert latency, clamped to the compensation limit.
@@ -1190,11 +1319,7 @@ impl TrackMixer {
 
     fn reset_compensation(&mut self) {
         for channel in &mut self.channels {
-            channel.dry_compensation.reset();
-            channel.track_compensation.reset();
-            channel.return_alignment.reset();
-            channel.send_pre_delay.reset();
-            channel.send_post_delay.reset();
+            channel.reset_delays();
         }
         self.metronome.clear_delay();
     }
@@ -1252,11 +1377,7 @@ impl TrackMixer {
             if slot.frozen != params.frozen {
                 slot.synth.hard_reset();
                 slot.filter.reset();
-                slot.dry_compensation.reset();
-                slot.track_compensation.reset();
-                slot.return_alignment.reset();
-                slot.send_pre_delay.reset();
-                slot.send_post_delay.reset();
+                slot.reset_delays();
                 slot.frozen = params.frozen;
             }
             if immediate {
@@ -1295,19 +1416,21 @@ impl TrackMixer {
             slot.auto_pan = None;
             slot.auto_sends = [None; MAX_RETURNS];
         }
-        let (track_latency, group_latency, return_latency) = self.latencies();
+        let paths = self.path_latencies();
         let mut sent_index = 0;
         for lane in lanes {
-            let (is_return, is_group) = self
-                .find_slot_mut(lane.track_id)
-                .map_or((false, false), |slot| (slot.is_return, slot.is_group));
-            let fader_delay = if is_return {
-                track_latency + group_latency + return_latency
-            } else if is_group {
-                track_latency + group_latency
-            } else {
-                track_latency
-            };
+            // The fader and both send taps act on the node's output at its
+            // `out_time`; its inserts are fed at `arrival` plus the chain in
+            // front of them (see `path_latencies`).
+            let slot_index = self
+                .channels
+                .iter()
+                .position(|slot| slot.in_use && slot.track_id == lane.track_id);
+            let (arrival, fader_delay) = slot_index
+                .filter(|&idx| idx < MAX_TRACKS)
+                .map_or((0, 0), |idx| {
+                    (paths.arrival[idx] as usize, paths.out_time[idx] as usize)
+                });
             if !lane.volume.is_empty() || !lane.pan.is_empty() {
                 let tick = tick_delayed_by(fader_delay as u64);
                 if let Some(slot) = self.find_slot_mut(lane.track_id) {
@@ -1336,15 +1459,9 @@ impl TrackMixer {
                     let Some(send_index) = send_index else {
                         continue;
                     };
-                    // Pre-fader taps happen before the fader but after the
-                    // track's compensation point; post-fader taps follow
-                    // the fader (and for returns/groups, their latency).
-                    let delay = if slot.sends[send_index].2 {
-                        track_latency
-                    } else {
-                        fader_delay
-                    };
-                    let tick = tick_delayed_by(delay as u64);
+                    // Pre- and post-fader sends both tap at the node's
+                    // output time (just either side of the fader).
+                    let tick = tick_delayed_by(fader_delay as u64);
                     slot.auto_sends[send_index] =
                         daw_core::automation_value(&send_auto.points, tick)
                             .map(|value| value.clamp(0.0, 1.0));
@@ -1358,17 +1475,7 @@ impl TrackMixer {
                 let stage_delay = match param.slot {
                     0 => 0,
                     n => {
-                        // Returns are fed after the tracks' compensation; a
-                        // group's inserts sit at the tracks' compensation
-                        // point (the group latency is compensated after them).
-                        let fed_at = if is_return {
-                            track_latency + group_latency
-                        } else if is_group {
-                            track_latency
-                        } else {
-                            0
-                        };
-                        fed_at
+                        arrival
                             + self
                                 .clap_rack
                                 .effect_input_latency(lane.track_id, usize::from(n - 1))
@@ -1818,8 +1925,8 @@ impl NoteSink for TrackMixer {
 
         let any_solo = self.any_solo();
         let coeff = self.gain_smooth_coeff;
-        let (instr_latency, group_latency, return_latency) = self.latencies();
-        let max_latency = instr_latency + group_latency + return_latency;
+        let paths = self.path_latencies();
+        let max_latency = paths.master as usize;
         let transport = audio_ctx.map(|ctx| transport_event(ctx, self.signature));
 
         // Bind each in-use return/group bus to an input buffer for this block.
@@ -2028,16 +2135,13 @@ impl NoteSink for TrackMixer {
                         slot.current_gain_r = 0.0;
                         slot.current_gate = target_gate;
                         slot.send_current = [0.0; MAX_RETURNS];
-                        slot.track_compensation.reset();
-                        slot.return_alignment.reset();
-                        slot.send_pre_delay.reset();
-                        slot.send_post_delay.reset();
+                        slot.reset_delays();
                         continue;
                     }
                 }
 
                 let frozen = self.channels[slot_index].frozen;
-                let (instrument_latency, effect_latency) = if frozen {
+                let (instrument_latency, _effect_latency) = if frozen {
                     (0, 0)
                 } else {
                     self.clap_rack.track_latencies(track_id)
@@ -2141,19 +2245,19 @@ impl NoteSink for TrackMixer {
                     slot.sc_tap_l[..frames].copy_from_slice(&self.scratch_l[..frames]);
                     slot.sc_tap_r[..frames].copy_from_slice(&self.scratch_r[..frames]);
                 }
-                // Align to this stage's compensation point (sends tap here).
-                let compensation = if is_return {
-                    return_latency.saturating_sub(effect_latency)
-                } else if is_group {
-                    group_latency.saturating_sub(effect_latency)
+                // Path model (Plan 5.1): the signal here is this node's
+                // output at `out_time`. The fader and every send tap it now;
+                // the output edge and each send edge are then delayed to
+                // their target's arrival, so no path is compensated twice.
+                let (out_time, out_delay, send_delay) = if slot_index < MAX_TRACKS {
+                    (
+                        paths.out_time[slot_index] as usize,
+                        paths.out_delay[slot_index] as usize,
+                        paths.send_delay[slot_index],
+                    )
                 } else {
-                    instr_latency.saturating_sub(instrument_latency + effect_latency)
+                    (0, 0, [0; MAX_RETURNS])
                 };
-                self.channels[slot_index].track_compensation.process(
-                    compensation,
-                    &mut self.scratch_l[..frames],
-                    &mut self.scratch_r[..frames],
-                );
 
                 // Where each send goes this block (index into `returns`), its
                 // target level, and whether it taps pre-fader.
@@ -2174,9 +2278,9 @@ impl NoteSink for TrackMixer {
                         }
                     }
                 }
-                let has_sends = send_targets
+                let has_pre_sends = send_targets
                     .iter()
-                    .any(|&(index, _, _)| index != usize::MAX);
+                    .any(|&(index, _, pre)| index != usize::MAX && pre);
                 let output_bus = self.channels[slot_index].output_bus;
                 let (group_target, return_target) = if output_bus != 0 {
                     (
@@ -2190,19 +2294,6 @@ impl NoteSink for TrackMixer {
                 } else {
                     (None, None)
                 };
-                // Instrument sends tap before the group/return alignment the
-                // dry path receives, so with groups in use they would arrive
-                // at returns group_latency early. Delay the taps by the
-                // group latency to re-align (group-track sends already sit
-                // past that point and are not delayed).
-                let align_sends = pass == 0 && group_latency > 0 && has_sends;
-                if !align_sends {
-                    // Stale aligned-send content must not replay when send
-                    // alignment turns back on (N -> 0 -> N latency).
-                    let slot = &mut self.channels[slot_index];
-                    slot.send_pre_delay.reset();
-                    slot.send_post_delay.reset();
-                }
                 if !frozen {
                     // Pre-fader utility (trim → phase → M/S width), smoothed
                     // per sample; runs before sends tap and the fader gain.
@@ -2249,132 +2340,117 @@ impl NoteSink for TrackMixer {
                 }
                 {
                     let slot = &mut self.channels[slot_index];
-                    if align_sends {
-                        // Transiently park the pre-fader signal in out_*.
-                        slot.out_l[..frames].copy_from_slice(&self.scratch_l[..frames]);
-                        slot.out_r[..frames].copy_from_slice(&self.scratch_r[..frames]);
-                    }
                     for i in 0..frames {
                         slot.current_gain_l += (target_gl - slot.current_gain_l) * coeff;
                         slot.current_gain_r += (target_gr - slot.current_gain_r) * coeff;
                         slot.current_gate += (target_gate - slot.current_gate) * coeff;
-
-                        let (pre_l, pre_r) = (self.scratch_l[i], self.scratch_r[i]);
-                        let (pre_l, pre_r) = (pre_l * slot.current_gate, pre_r * slot.current_gate);
-                        let (l, r) = (pre_l * slot.current_gain_l, pre_r * slot.current_gain_r);
-                        // Post-fader signal; the dry output is delayed below, after the sends.
-                        self.scratch_l[i] = l;
-                        self.scratch_r[i] = r;
+                        let (pre_l, pre_r) = (
+                            self.scratch_l[i] * slot.current_gate,
+                            self.scratch_r[i] * slot.current_gate,
+                        );
+                        if has_pre_sends {
+                            // Gated pre-fader copy for pre-fader sends.
+                            slot.out_l[i] = pre_l;
+                            slot.out_r[i] = pre_r;
+                        }
+                        self.scratch_l[i] = pre_l * slot.current_gain_l;
+                        self.scratch_r[i] = pre_r * slot.current_gain_r;
                         // The sidechain tap is the same post-fader signal
                         // before compensation (snapshotted above).
                         if sidechain_tapped {
                             slot.sc_tap_l[i] *= slot.current_gain_l;
                             slot.sc_tap_r[i] *= slot.current_gain_r;
                         }
-
-                        if has_sends && !align_sends {
-                            for (send, &(index, level, pre_fader)) in
-                                send_targets.iter().enumerate()
-                            {
-                                if index == usize::MAX {
-                                    continue;
-                                }
-                                let current = &mut slot.send_current[send];
-                                *current += (level - *current) * coeff;
-                                let (sl, sr) = if pre_fader { (pre_l, pre_r) } else { (l, r) };
-                                if let Some(input) = self.returns.get_mut(index) {
-                                    input.left[i] += sl * *current;
-                                    input.right[i] += sr * *current;
-                                }
+                    }
+                    // Sends: tap at `out_time`, scale, delay each edge to its
+                    // return's arrival, and sum into the return's input.
+                    for (send, &(index, level, pre_fader)) in send_targets.iter().enumerate() {
+                        let line = &mut slot.send_delays[send];
+                        if index == usize::MAX {
+                            // Stale content must not replay if the send returns.
+                            line.reset();
+                            continue;
+                        }
+                        let current = &mut slot.send_current[send];
+                        for i in 0..frames {
+                            *current += (level - *current) * coeff;
+                            let (sl, sr) = if pre_fader {
+                                (slot.out_l[i], slot.out_r[i])
+                            } else {
+                                (self.scratch_l[i], self.scratch_r[i])
+                            };
+                            self.send_scratch_l[i] = sl * *current;
+                            self.send_scratch_r[i] = sr * *current;
+                        }
+                        let delay = send_delay[send] as usize;
+                        if slot.inline_growth {
+                            line.grow_inline(delay, DELAY_LINE_MAX[3 + send]);
+                        }
+                        line.process(
+                            delay,
+                            &mut self.send_scratch_l[..frames],
+                            &mut self.send_scratch_r[..frames],
+                        );
+                        if let Some(input) = self.returns.get_mut(index) {
+                            for i in 0..frames {
+                                input.left[i] += self.send_scratch_l[i];
+                                input.right[i] += self.send_scratch_r[i];
                             }
                         }
                     }
-                    if align_sends {
-                        slot.send_post_l[..frames].copy_from_slice(&self.scratch_l[..frames]);
-                        slot.send_post_r[..frames].copy_from_slice(&self.scratch_r[..frames]);
-                        slot.send_pre_delay.process(
-                            group_latency,
+                }
+                let bus_bound =
+                    output_bus != 0 && (group_target.is_some() || return_target.is_some());
+                let tapped = self.stem_tap_count > 0
+                    && self.stem_taps[..self.stem_tap_count].contains(&track_id);
+                if bus_bound && tapped {
+                    // An exported bus-bound node must land on the master
+                    // timeline: re-time a copy from `out_time` to `master`.
+                    let slot = &mut self.channels[slot_index];
+                    let align = max_latency.saturating_sub(out_time);
+                    slot.out_l[..frames].copy_from_slice(&self.scratch_l[..frames]);
+                    slot.out_r[..frames].copy_from_slice(&self.scratch_r[..frames]);
+                    if align > 0 {
+                        if slot.inline_growth {
+                            slot.return_alignment.grow_inline(align, DELAY_LINE_MAX[2]);
+                        }
+                        slot.return_alignment.process(
+                            align,
                             &mut slot.out_l[..frames],
                             &mut slot.out_r[..frames],
                         );
-                        slot.send_post_delay.process(
-                            group_latency,
-                            &mut slot.send_post_l[..frames],
-                            &mut slot.send_post_r[..frames],
-                        );
-                        for i in 0..frames {
-                            for (send, &(index, level, pre_fader)) in
-                                send_targets.iter().enumerate()
-                            {
-                                if index == usize::MAX {
-                                    continue;
-                                }
-                                let current = &mut slot.send_current[send];
-                                *current += (level - *current) * coeff;
-                                let (sl, sr) = if pre_fader {
-                                    (
-                                        slot.out_l[i] * slot.current_gate,
-                                        slot.out_r[i] * slot.current_gate,
-                                    )
-                                } else {
-                                    (slot.send_post_l[i], slot.send_post_r[i])
-                                };
-                                if let Some(input) = self.returns.get_mut(index) {
-                                    input.left[i] += sl * *current;
-                                    input.right[i] += sr * *current;
-                                }
-                            }
-                        }
+                    } else {
+                        slot.return_alignment.reset();
                     }
+                    for i in 0..frames {
+                        self.tap_l[i] += slot.out_l[i];
+                        self.tap_r[i] += slot.out_r[i];
+                    }
+                } else {
+                    self.channels[slot_index].return_alignment.reset();
+                }
+                // Output edge: delay to the target's arrival (bus or master).
+                self.channels[slot_index].track_compensation.process(
+                    out_delay,
+                    &mut self.scratch_l[..frames],
+                    &mut self.scratch_r[..frames],
+                );
+                {
                     // Rendered output (post-fader, aligned) for metering.
+                    let slot = &mut self.channels[slot_index];
                     slot.out_l[..frames].copy_from_slice(&self.scratch_l[..frames]);
                     slot.out_r[..frames].copy_from_slice(&self.scratch_r[..frames]);
-                }
-                // Master-path alignment for this stage (see the master-bound
-                // branch below; bus-bound nodes use the same value for taps).
-                let align_delay = if is_return {
-                    0
-                } else if is_group {
-                    return_latency
-                } else {
-                    group_latency + return_latency
-                };
-
-                if output_bus != 0 && (group_target.is_some() || return_target.is_some()) {
-                    // Bus-bound stems tap here: the signal is aligned by the
-                    // target bus's stage, not by the master's. An exported
-                    // node must still land on the master timeline, so delay
-                    // the tapped copy by the same master alignment the bus
-                    // path adds later, leaving the summed copy unaligned.
-                    if self.stem_tap_count > 0
-                        && self.stem_taps[..self.stem_tap_count].contains(&track_id)
-                    {
-                        let slot = &mut self.channels[slot_index];
-                        if align_delay > 0 {
-                            slot.out_l[..frames].copy_from_slice(&self.scratch_l[..frames]);
-                            slot.out_r[..frames].copy_from_slice(&self.scratch_r[..frames]);
-                            slot.return_alignment.process(
-                                align_delay,
-                                &mut slot.out_l[..frames],
-                                &mut slot.out_r[..frames],
-                            );
-                            for i in 0..frames {
-                                self.tap_l[i] += slot.out_l[i];
-                                self.tap_r[i] += slot.out_r[i];
-                            }
-                        } else {
-                            slot.return_alignment.reset();
-                            for i in 0..frames {
-                                self.tap_l[i] += self.scratch_l[i];
-                                self.tap_r[i] += self.scratch_r[i];
-                            }
-                        }
-                    } else {
-                        self.channels[slot_index].return_alignment.reset();
+                    for i in 0..frames {
+                        let (l, r) = (self.scratch_l[i], self.scratch_r[i]);
+                        slot.block_peak_l = slot.block_peak_l.max(l.abs());
+                        slot.block_peak_r = slot.block_peak_r.max(r.abs());
+                        slot.chunk_peak_l = slot.chunk_peak_l.max(l.abs());
+                        slot.chunk_peak_r = slot.chunk_peak_r.max(r.abs());
                     }
-                    // Sum into the target bus (no master alignment yet); the
-                    // source still meters its own post-fader level. When the
-                    // bus is absent, fall through to Master.
+                }
+                if bus_bound {
+                    // Sum into the target bus; when the bus is absent the
+                    // node is master-bound (handled below).
                     if let Some(group_idx) = group_target {
                         let input = &mut self.groups[group_idx];
                         for i in 0..frames {
@@ -2388,48 +2464,19 @@ impl NoteSink for TrackMixer {
                             input.right[i] += self.scratch_r[i];
                         }
                     }
-                    let slot = &mut self.channels[slot_index];
-                    for i in 0..frames {
-                        slot.block_peak_l = slot.block_peak_l.max(self.scratch_l[i].abs());
-                        slot.block_peak_r = slot.block_peak_r.max(self.scratch_r[i].abs());
-                        slot.chunk_peak_l = slot.chunk_peak_l.max(self.scratch_l[i].abs());
-                        slot.chunk_peak_r = slot.chunk_peak_r.max(self.scratch_r[i].abs());
-                    }
                     continue;
                 }
-                if align_delay > 0 {
-                    self.channels[slot_index].return_alignment.process(
-                        align_delay,
-                        &mut self.scratch_l[..frames],
-                        &mut self.scratch_r[..frames],
-                    );
-                } else {
-                    // No alignment delay this chunk: drop stale content so
-                    // it cannot replay when the delay returns (N -> 0 -> N).
-                    self.channels[slot_index].return_alignment.reset();
-                }
-                // Aligned node output for stem taps (master-bound nodes).
-                if self.stem_tap_count > 0
-                    && self.stem_taps[..self.stem_tap_count].contains(&track_id)
-                {
+                // Master-bound: the output is already on the master timeline.
+                if tapped {
                     for i in 0..frames {
                         self.tap_l[i] += self.scratch_l[i];
                         self.tap_r[i] += self.scratch_r[i];
                     }
                 }
-                {
-                    let slot = &mut self.channels[slot_index];
-                    let dry_muted = slot.dry_muted;
+                if !self.channels[slot_index].dry_muted {
                     for i in 0..frames {
-                        let (l, r) = (self.scratch_l[i], self.scratch_r[i]);
-                        slot.block_peak_l = slot.block_peak_l.max(l.abs());
-                        slot.block_peak_r = slot.block_peak_r.max(r.abs());
-                        slot.chunk_peak_l = slot.chunk_peak_l.max(l.abs());
-                        slot.chunk_peak_r = slot.chunk_peak_r.max(r.abs());
-                        if !dry_muted {
-                            left[i] += l;
-                            right[i] += r;
-                        }
+                        left[i] += self.scratch_l[i];
+                        right[i] += self.scratch_r[i];
                     }
                 }
             }
@@ -2789,6 +2836,22 @@ impl AudioEngine {
     }
 
     /// Longest active plug-in chain in samples, including the compensation on other tracks.
+    /// Track ids the mixer currently holds (any slot order). Diagnostic and
+    /// test helper for UI/engine consistency checks; allocates, so never
+    /// call it from the audio callback.
+    #[must_use]
+    pub fn mixer_track_ids(&self) -> Vec<u64> {
+        let mut ids: Vec<u64> = self
+            .mixer
+            .channels
+            .iter()
+            .filter(|slot| slot.in_use)
+            .map(|slot| slot.track_id)
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
     pub fn output_latency_frames(&self) -> usize {
         self.mixer.total_latency() + self.mixer.master_latency()
     }
@@ -3178,6 +3241,19 @@ impl AudioEngine {
         );
         let mut track_peaks = [TrackPeakSnapshot::default(); MAX_TRACKS];
         self.mixer.collect_track_peaks(&mut track_peaks);
+        for (slot, channel) in self.mixer.channels.iter().enumerate().take(MAX_TRACKS) {
+            let (id, mask) = if channel.in_use {
+                (
+                    channel.track_id,
+                    self.mixer.clap_rack.failed_mask(channel.track_id),
+                )
+            } else {
+                (0, 0)
+            };
+            self.telemetry.publish_plugin_failures(slot, id, mask);
+        }
+        self.telemetry
+            .publish_master_plugin_failures(self.mixer.clap_rack.master_failed_mask());
         self.telemetry.publish(
             self.sample_position,
             self.sequencer.playhead_sample(),
@@ -4340,6 +4416,9 @@ mod tests {
         let mut project = Project::demo_4bar();
         let track = project.tracks[0].id;
         let ret = project.add_return_track("Return").unwrap();
+        // The return is fed by the track (path model: a return's timing
+        // follows what actually feeds it, not a global stage).
+        assert!(project.set_send_level(track, ret, 1.0));
         let entry = crate::clap_host::tests::load_latency_entry();
         let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
         let mut loaded = Vec::new();
@@ -7716,12 +7795,13 @@ mod tests {
         );
         drop(live);
 
-        // Offline renders keep full preallocation so compensation is exact
-        // from the first sample.
+        // Offline renders preallocate the dry, output-edge and stem lines
+        // so compensation is exact from the first sample; send lines are
+        // sized on first use (offline only, see `grow_inline`).
         let (offline, _channels) = AudioEngine::from_project(48_000, &project);
         assert!(
-            offline.mixer.channels[0].delay_capacity() >= 196_000,
-            "offline engines still preallocate every line"
+            offline.mixer.channels[0].delay_capacity() >= MAX_PLUGIN_LATENCY + 2 * MAX_PATH_LATENCY,
+            "offline engines preallocate the path lines"
         );
     }
 
@@ -7915,6 +7995,15 @@ mod tests {
     /// `latent`, and returns the output frames carrying signal plus the
     /// engine's reported output latency.
     fn impulse_arrivals(project: &Project, sources: &[u64], latent: &[u64]) -> (Vec<usize>, usize) {
+        impulse_arrivals_with(project, sources, latent, false)
+    }
+
+    fn impulse_arrivals_with(
+        project: &Project,
+        sources: &[u64],
+        latent: &[u64],
+        live: bool,
+    ) -> (Vec<usize>, usize) {
         use crate::clap_host::LoadedClapPlugin;
         use daw_core::{DecodedAudio, ScheduledAudioClip};
 
@@ -7947,7 +8036,7 @@ mod tests {
         };
         let entry = crate::clap_host::tests::load_latency_entry();
         let (mut engine, mut channels) =
-            AudioEngine::from_project_with_audio(48_000, project, schedule);
+            AudioEngine::build_from_project(48_000, project, schedule, live);
         let mut loaded = Vec::new();
         for &bus in latent {
             let (plugin, node) = LoadedClapPlugin::load_from_entry(
@@ -7970,6 +8059,18 @@ mod tests {
                 })
                 .unwrap();
             loaded.push(plugin);
+        }
+        if live {
+            // A live engine starts with empty delay lines and asks the host
+            // to grow them: answer like the UI does, then start playback.
+            let mut warmup = vec![0.0; 512];
+            for _ in 0..4 {
+                engine.render_interleaved_f32(&mut warmup, 2);
+                while let Ok(request) = channels.delay_grow_rx.pop() {
+                    channels.cmd_tx.push(grow_delay_line(request)).unwrap();
+                }
+            }
+            engine.render_interleaved_f32(&mut warmup, 2);
         }
         channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
         let mut output = vec![0.0; 1024];
@@ -8019,7 +8120,6 @@ mod tests {
     /// wet path and the dry track on the same frame; the stage model delays
     /// the send by the group latency *and* runs it through the group.
     #[test]
-    #[ignore = "known PDC defect: stage-based latency (Plan 5.1 phase 2 acceptance test)"]
     fn pdc_return_into_latent_group_aligns_with_the_dry_track() {
         let (mut project, dry) = unity_project();
         let group = project.add_group_track("Bus").unwrap();
@@ -8034,7 +8134,6 @@ mod tests {
     /// Reproduction: two nested 37-frame groups and a parallel dry track.
     /// The nested path is 74 frames late; every path must arrive at 74.
     #[test]
-    #[ignore = "known PDC defect: stage-based latency (Plan 5.1 phase 2 acceptance test)"]
     fn pdc_nested_latent_groups_align_with_a_parallel_track() {
         let (mut project, dry) = unity_project();
         let nested = project.add_track("Nested").unwrap();
@@ -8046,6 +8145,189 @@ mod tests {
         let (frames, latency) = impulse_arrivals(&project, &[dry, nested], &[inner, outer]);
         assert_eq!(latency, 74, "reported latency covers the whole path");
         assert_eq!(frames, vec![256 + 74], "both paths arrive together");
+    }
+
+    /// Two returns on different paths (one into a latent group, one latent
+    /// itself, pre- and post-fader sends): dry and both wet paths land on
+    /// one frame, and the reported latency is that frame's offset.
+    #[test]
+    fn pdc_multiple_returns_on_different_paths_align() {
+        let (mut project, dry) = unity_project();
+        let group = project.add_group_track("Bus").unwrap();
+        let r1 = project.add_return_track("Into bus").unwrap();
+        let r2 = project.add_return_track("Latent").unwrap();
+        assert!(project.set_send_level(dry, r1, 1.0));
+        assert!(project.set_send_level(dry, r2, 1.0));
+        assert!(project.set_send_pre_fader(dry, r2, true));
+        assert!(project.set_output_bus(r1, Some(group)));
+        let (frames, latency) = impulse_arrivals(&project, &[dry], &[group, r2]);
+        assert_eq!(latency, 37);
+        assert_eq!(frames, vec![256 + 37]);
+    }
+
+    /// Routing is resolved by track id, never slot order: buses created
+    /// before their feeders (lower mixer slots) align the same.
+    #[test]
+    fn pdc_is_independent_of_slot_order() {
+        let mut project = Project::demo_4bar();
+        project.transport.loop_region.enabled = false;
+        project.master_volume = 1.0;
+        let outer = project.add_group_track("Outer").unwrap();
+        let inner = project.add_group_track("Inner").unwrap();
+        // Remove the demo track so the buses occupy the first slots.
+        let demo = project.tracks[0].id;
+        project.tracks.retain(|t| t.id != demo);
+        let nested = project.add_track("Nested").unwrap();
+        let dry = project.add_track("Dry").unwrap();
+        for id in [nested, dry] {
+            project.track_mut(id).unwrap().volume = 1.0;
+        }
+        assert!(project.set_output_bus(nested, Some(inner)));
+        assert!(project.set_output_bus(inner, Some(outer)));
+        let (frames, latency) = impulse_arrivals(&project, &[dry, nested], &[outer, inner]);
+        assert_eq!(latency, 74);
+        assert_eq!(frames, vec![256 + 74]);
+    }
+
+    /// A live (growable) engine, once its lines have grown, renders the same
+    /// alignment as an offline engine.
+    #[test]
+    fn pdc_live_engine_matches_offline_rendering() {
+        let (mut project, dry) = unity_project();
+        let nested = project.add_track("Nested").unwrap();
+        project.track_mut(nested).unwrap().volume = 1.0;
+        let inner = project.add_group_track("Inner").unwrap();
+        let outer = project.add_group_track("Outer").unwrap();
+        let ret = project.add_return_track("Return").unwrap();
+        assert!(project.set_output_bus(nested, Some(inner)));
+        assert!(project.set_output_bus(inner, Some(outer)));
+        assert!(project.set_send_level(dry, ret, 1.0));
+        assert!(project.set_output_bus(ret, Some(outer)));
+        let offline = impulse_arrivals_with(&project, &[dry, nested], &[inner, outer], false);
+        let live = impulse_arrivals_with(&project, &[dry, nested], &[inner, outer], true);
+        assert_eq!(offline, (vec![256 + 74], 74));
+        assert_eq!(live, offline);
+    }
+
+    /// The live path model and the off-thread `routing_plan` compiler are
+    /// independent implementations of the same latency maths: they must
+    /// agree on every node's output time and on the master arrival.
+    #[test]
+    fn live_path_latencies_match_the_routing_plan_compiler() {
+        use crate::clap_host::LoadedClapPlugin;
+        let (mut project, dry) = unity_project();
+        let nested = project.add_track("Nested").unwrap();
+        let inner = project.add_group_track("Inner").unwrap();
+        let outer = project.add_group_track("Outer").unwrap();
+        let ret = project.add_return_track("Return").unwrap();
+        assert!(project.set_output_bus(nested, Some(inner)));
+        assert!(project.set_output_bus(inner, Some(outer)));
+        assert!(project.set_send_level(dry, ret, 1.0));
+        assert!(project.set_send_level(nested, ret, 0.5));
+        assert!(project.set_output_bus(ret, Some(outer)));
+        let entry = crate::clap_host::tests::load_latency_entry();
+        let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+        let mut loaded = Vec::new();
+        for bus in [inner, ret, nested] {
+            let (plugin, node) = LoadedClapPlugin::load_from_entry(
+                &entry,
+                "/virtual/latency.clap",
+                "org.overdaw.test.latency",
+                "Test Delay",
+                ClapPluginRole::Effect(0),
+                48_000,
+                MAX_BLOCK_FRAMES,
+                None,
+            )
+            .unwrap();
+            channels
+                .clap_cmd_tx
+                .push(ClapTrackCommand::SetNode {
+                    track_id: bus,
+                    role: ClapPluginRole::Effect(0),
+                    node: Some(node),
+                })
+                .unwrap();
+            loaded.push(plugin);
+        }
+        let mut buf = vec![0.0; 256];
+        engine.render_interleaved_f32(&mut buf, 2);
+        let paths = engine.mixer.path_latencies();
+        let slots: Vec<(u64, u16)> = engine
+            .mixer
+            .channels
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.in_use)
+            .map(|(idx, c)| (c.track_id, idx as u16))
+            .collect();
+        let latencies: Vec<(u64, u32)> = project
+            .tracks
+            .iter()
+            .map(|t| {
+                let (instrument, effects) = engine.mixer.clap_rack.track_latencies(t.id);
+                let own = if t.is_group() || t.is_return() {
+                    effects
+                } else {
+                    instrument + effects
+                };
+                (t.id, own as u32)
+            })
+            .collect();
+        let plan = crate::routing_plan::compile_routing_plan(
+            &crate::routing_plan::routing_inputs_from_project(&project, &slots, &latencies),
+        );
+        assert_eq!(plan.master_arrival_frames, paths.master);
+        assert_eq!(paths.master, 74);
+        for step in plan.steps.iter() {
+            let idx = usize::from(step.track_slot);
+            assert_eq!(
+                step.out_latency_frames, paths.out_time[idx],
+                "out time of track {}",
+                step.track_id
+            );
+        }
+        drop(engine);
+        drop(loaded);
+    }
+
+    /// Cost guard for the per-chunk path computation at the track limit
+    /// (64 nodes, every send used). Prints the measurement; asserts a loose
+    /// bound so a pathological regression fails in CI.
+    #[test]
+    fn path_latency_computation_is_cheap_at_the_track_limit() {
+        let mut project = Project::demo_4bar();
+        let mut returns = Vec::new();
+        for i in 0..daw_core::MAX_RETURNS {
+            returns.push(project.add_return_track(format!("R{i}")).unwrap());
+        }
+        let mut groups = Vec::new();
+        for i in 0..daw_core::MAX_GROUPS {
+            groups.push(project.add_group_track(format!("G{i}")).unwrap());
+        }
+        for pair in groups.windows(2) {
+            assert!(project.set_output_bus(pair[0], Some(pair[1])));
+        }
+        while let Some(id) = project.add_track("T") {
+            assert!(project.set_output_bus(id, Some(groups[0])));
+            for &ret in &returns {
+                assert!(project.set_send_level(id, ret, 0.5));
+            }
+        }
+        let (engine, _channels) = AudioEngine::from_project(48_000, &project);
+        let runs = 2_000_u32;
+        let started = std::time::Instant::now();
+        let mut master = 0;
+        for _ in 0..runs {
+            master += std::hint::black_box(engine.mixer.path_latencies()).master;
+        }
+        let per_call = started.elapsed() / runs;
+        println!("path_latencies at 64 nodes: {per_call:?} per call (master {master})");
+        // Debug build; a 128-frame block at 48 kHz is 2.67 ms.
+        assert!(
+            per_call < std::time::Duration::from_millis(1),
+            "{per_call:?}"
+        );
     }
 
     #[test]
