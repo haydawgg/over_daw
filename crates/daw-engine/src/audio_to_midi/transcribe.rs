@@ -29,6 +29,9 @@ impl TranscribedNote {
 pub struct MelodicOutput {
     pub notes: Vec<TranscribedNote>,
     pub control_events: Vec<(f64, MidiControlKind, i16)>,
+    /// Non-fatal provenance note (e.g. neural backend fell back to DSP),
+    /// surfaced in the import review as a warning.
+    pub warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -41,9 +44,9 @@ pub struct TranscriptionConfig {
 impl Default for TranscriptionConfig {
     fn default() -> Self {
         Self {
-            onset_threshold: 0.5,
-            frame_threshold: 0.3,
-            min_note_secs: 0.08,
+            onset_threshold: 0.38,
+            frame_threshold: 0.25,
+            min_note_secs: 0.05,
         }
     }
 }
@@ -79,6 +82,16 @@ pub struct DecodeOptions {
     pub suppress_harmonics: bool,
     pub extract_pitch_bend: bool,
     pub min_rearticulate_secs: f64,
+    /// Infer onsets from frame-activation jumps (Basic Pitch path only).
+    pub infer_onsets: bool,
+    /// Run the residual-energy recovery pass for notes with no onset peak.
+    pub residual_pass: bool,
+    /// Multipliers on the global TranscriptionConfig thresholds.
+    pub onset_scale: f32,
+    pub frame_scale: f32,
+    pub end_scale: f32,
+    /// Per-stem minimum note length override (seconds).
+    pub min_note_secs: Option<f64>,
 }
 
 impl Default for DecodeOptions {
@@ -90,6 +103,12 @@ impl Default for DecodeOptions {
             suppress_harmonics: true,
             extract_pitch_bend: false,
             min_rearticulate_secs: 0.055,
+            infer_onsets: false,
+            residual_pass: false,
+            onset_scale: 1.0,
+            frame_scale: 1.0,
+            end_scale: 1.0,
+            min_note_secs: None,
         }
     }
 }
@@ -99,28 +118,46 @@ impl DecodeOptions {
     pub const fn for_stem(kind: StemKind) -> Self {
         match kind {
             StemKind::Bass => Self {
-                min_pitch: 24,
-                max_pitch: 62,
+                min_pitch: 21,
+                max_pitch: 57,
                 monophonic: true,
                 suppress_harmonics: true,
                 extract_pitch_bend: true,
-                min_rearticulate_secs: 0.05,
+                min_rearticulate_secs: 0.04,
+                infer_onsets: false,
+                residual_pass: false,
+                onset_scale: 0.65,
+                frame_scale: 0.75,
+                end_scale: 1.0,
+                min_note_secs: Some(0.05),
             },
             StemKind::Vocals => Self {
-                min_pitch: 43,
-                max_pitch: 88,
-                monophonic: true,
-                suppress_harmonics: true,
-                extract_pitch_bend: true,
-                min_rearticulate_secs: 0.06,
-            },
-            StemKind::Guitar => Self {
-                min_pitch: 40,
-                max_pitch: 88,
+                min_pitch: 36,
+                max_pitch: 96,
                 monophonic: false,
                 suppress_harmonics: true,
                 extract_pitch_bend: true,
-                min_rearticulate_secs: 0.05,
+                min_rearticulate_secs: 0.04,
+                infer_onsets: false,
+                residual_pass: false,
+                onset_scale: 0.7,
+                frame_scale: 0.8,
+                end_scale: 0.85,
+                min_note_secs: Some(0.045),
+            },
+            StemKind::Guitar => Self {
+                min_pitch: 33,
+                max_pitch: 96,
+                monophonic: false,
+                suppress_harmonics: true,
+                extract_pitch_bend: true,
+                min_rearticulate_secs: 0.045,
+                infer_onsets: false,
+                residual_pass: false,
+                onset_scale: 0.8,
+                frame_scale: 0.85,
+                end_scale: 1.0,
+                min_note_secs: Some(0.045),
             },
             StemKind::Piano => Self {
                 min_pitch: 21,
@@ -128,15 +165,41 @@ impl DecodeOptions {
                 monophonic: false,
                 suppress_harmonics: true,
                 extract_pitch_bend: false,
-                min_rearticulate_secs: 0.045,
+                min_rearticulate_secs: 0.04,
+                infer_onsets: false,
+                residual_pass: false,
+                onset_scale: 0.85,
+                frame_scale: 0.9,
+                end_scale: 1.0,
+                min_note_secs: Some(0.04),
             },
-            StemKind::Other | StemKind::Drums => Self {
+            StemKind::Other => Self {
+                min_pitch: 21,
+                max_pitch: 108,
+                monophonic: false,
+                suppress_harmonics: true,
+                extract_pitch_bend: true,
+                min_rearticulate_secs: 0.05,
+                infer_onsets: false,
+                residual_pass: false,
+                onset_scale: 0.85,
+                frame_scale: 0.9,
+                end_scale: 1.0,
+                min_note_secs: Some(0.05),
+            },
+            StemKind::Drums => Self {
                 min_pitch: 33,
                 max_pitch: 103,
                 monophonic: false,
                 suppress_harmonics: true,
                 extract_pitch_bend: false,
                 min_rearticulate_secs: 0.055,
+                infer_onsets: false,
+                residual_pass: false,
+                onset_scale: 1.0,
+                frame_scale: 1.0,
+                end_scale: 1.0,
+                min_note_secs: None,
             },
         }
     }
@@ -187,13 +250,27 @@ pub fn notes_to_midi_notes_aligned(
     } else {
         0.0
     };
-    let mut out: Vec<(u8, u8, u64, u64)> = Vec::with_capacity(notes.len());
-    for note in notes {
+    // Filter degenerate notes instead of manufacturing phantom notes at 0.
+    let valid: Vec<&TranscribedNote> = notes
+        .iter()
+        .filter(|n| {
+            n.start_secs.is_finite()
+                && n.end_secs.is_finite()
+                && n.end_secs > n.start_secs
+                && n.start_secs >= 0.0
+        })
+        .collect();
+    // Shift by the full beat phase for every stem, and clamp pre-beat-1
+    // pickups at tick 0. Audio stems, pitch bends, and the tempo map all
+    // take the same `-shift`, so nothing may pad its own stem here or the
+    // stems import out of sync with each other.
+    let mut out: Vec<(u8, u8, u64, u64)> = Vec::with_capacity(valid.len());
+    for note in valid {
         let raw_start = (note.start_secs - shift).max(0.0);
         let raw_end = (note.end_secs - shift).max(raw_start);
         let orig_start = tempo.seconds_to_tick(raw_start);
         let orig_end = tempo.seconds_to_tick(raw_end);
-        let orig_dur = orig_end.saturating_sub(orig_start).max(60);
+        let orig_dur = orig_end.saturating_sub(orig_start);
 
         let start = if strength > 0.0 {
             let snapped = snap_tick(orig_start, QUANTIZE_STEP_TICKS);
@@ -203,20 +280,50 @@ pub fn notes_to_midi_notes_aligned(
         } else {
             orig_start
         };
-        let dur = if strength >= 0.99 {
-            snap_tick(orig_dur, QUANTIZE_STEP_TICKS / 2).max(120)
+        // Blend the END tick with the same strength (continuous at every
+        // strength; no magic >=0.99 duration snap).
+        let end_blended = if strength > 0.0 {
+            let snapped_end = snap_tick(orig_end, QUANTIZE_STEP_TICKS);
+            let blended =
+                orig_end as f64 + (snapped_end as f64 - orig_end as f64) * f64::from(strength);
+            (blended.round() as u64).max(start + 1)
         } else {
-            orig_dur
+            orig_end
         };
-        out.push((
-            note.pitch.min(127),
-            note.velocity.clamp(1, 127),
-            start,
-            dur.max(1),
-        ));
+        let mut dur = end_blended.saturating_sub(start).max(1);
+        if orig_dur >= 60 {
+            dur = dur.max(60);
+        }
+        out.push((note.pitch.min(127), note.velocity.clamp(1, 127), start, dur));
     }
     out.sort_by_key(|&(pitch, _, start, _)| (start, pitch));
-    out
+    // Resolve same-pitch collisions created by snapping (and pre-existing
+    // overlaps): merge duplicates at the same tick (keep louder), trim a
+    // note's end to the next same-pitch start.
+    // Track the last emitted index per pitch: in polyphonic material the
+    // previous entry in `merged` is another chord tone, which would hide
+    // an overlapping note of the same pitch from the trim pass.
+    let mut merged: Vec<(u8, u8, u64, u64)> = Vec::with_capacity(out.len());
+    let mut last_by_pitch: [Option<usize>; 128] = [None; 128];
+    for note in out {
+        let pitch_slot = note.0.min(127) as usize;
+        if let Some(prev_index) = last_by_pitch[pitch_slot]
+            && let Some(prev) = merged.get_mut(prev_index)
+            && prev.0 == note.0
+            && note.2 < prev.2 + prev.3
+        {
+            if note.2 == prev.2 {
+                if note.1 > prev.1 {
+                    *prev = note;
+                }
+                continue;
+            }
+            prev.3 = note.2 - prev.2;
+        }
+        last_by_pitch[pitch_slot] = Some(merged.len());
+        merged.push(note);
+    }
+    merged
 }
 
 /// Estimates BPM using pairwise onset-interval histogram voting (much more robust than
@@ -272,11 +379,45 @@ pub fn estimate_bpm(onsets_secs: &[f64]) -> Option<f64> {
     if best_score <= 0.0 {
         return None;
     }
-    Some(clamp_bpm((best_bin + 60) as f64))
+    let best_bpm = (best_bin + 60) as f64;
+    // Refine off the 1-BPM bin grid: median of interval BPMs folded into
+    // the winning octave neighborhood.
+    let mut folded: Vec<f64> = Vec::new();
+    for i in 0..onsets.len() {
+        for &later in onsets.iter().skip(i + 1).take(12) {
+            let dt = later - onsets[i];
+            if dt > 2.5 {
+                break;
+            }
+            if dt < 0.22 {
+                continue;
+            }
+            let mut bpm = 60.0 / dt;
+            while bpm > best_bpm * 1.5 {
+                bpm *= 0.5;
+            }
+            while bpm < best_bpm / 1.5 {
+                bpm *= 2.0;
+            }
+            if (bpm - best_bpm).abs() <= best_bpm * 0.06 {
+                folded.push(bpm);
+            }
+        }
+    }
+    if folded.len() >= 3 {
+        folded.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let median = folded[folded.len() / 2];
+        return Some(clamp_bpm((median * 100.0).round() / 100.0));
+    }
+    Some(clamp_bpm(best_bpm))
 }
 
 /// Estimates `(bpm, beat_phase_secs)` directly from a rhythmic audio buffer (e.g. Drums + Bass)
 /// using onset-strength autocorrelation + beat-grid phase correlation.
+/// Scoring uses mean-centered, normalized autocorrelation over an extended
+/// 40..240 BPM range with parabolic sub-frame refinement of both lag and
+/// phase, and a prominence gate so near-silent bleed cannot yield a
+/// spurious tempo.
 #[must_use]
 pub fn estimate_tempo_and_phase(audio: &AudioBuffer) -> Option<(f64, f64)> {
     let sr = audio.sample_rate;
@@ -284,10 +425,10 @@ pub fn estimate_tempo_and_phase(audio: &AudioBuffer) -> Option<(f64, f64)> {
     if sr == 0 || mono.len() < sr as usize * 2 {
         return None;
     }
-    const ENV_HZ: usize = 100;
-    let hop = (sr as usize / ENV_HZ).max(1);
+    let hop = ((f64::from(sr) / 100.0).round() as usize).max(1);
+    let frame_secs = hop as f64 / f64::from(sr);
     let n_frames = mono.len() / hop;
-    if n_frames < ENV_HZ * 2 {
+    if n_frames < 200 {
         return None;
     }
 
@@ -309,49 +450,56 @@ pub fn estimate_tempo_and_phase(audio: &AudioBuffer) -> Option<(f64, f64)> {
     if mean_flux <= 1e-6 {
         return None;
     }
+    // Mean-center for normalized correlation (negative values allowed).
     for v in &mut flux {
-        *v = (*v - mean_flux * 0.5).max(0.0);
+        *v -= mean_flux;
     }
+    let mut prefix_sq = vec![0.0_f64; n_frames + 1];
+    for (i, &v) in flux.iter().enumerate() {
+        prefix_sq[i + 1] = prefix_sq[i] + v * v;
+    }
+    let norm_corr = |lag: usize| -> f64 {
+        if lag == 0 || lag >= n_frames {
+            return 0.0;
+        }
+        let num: f64 = (lag..n_frames).map(|i| flux[i] * flux[i - lag]).sum();
+        let den_a = prefix_sq[n_frames] - prefix_sq[lag];
+        let den_b = prefix_sq[n_frames - lag];
+        let den = (den_a * den_b).sqrt();
+        if den <= 1e-12 { 0.0 } else { num / den }
+    };
+    let score = |lag: usize| -> f64 {
+        let mut sc = norm_corr(lag);
+        if lag * 2 < n_frames {
+            sc += 0.5 * norm_corr(lag * 2);
+        }
+        let bpm = 60.0 / (lag as f64 * frame_secs);
+        let prior = (-0.5 * ((bpm / 118.0).log2() / 0.90).powi(2)).exp();
+        sc * (0.85 + 0.15 * prior)
+    };
 
-    // Autocorrelate over lags covering 60..=180 BPM (33..=100 frames at 100 Hz).
-    let min_lag = (ENV_HZ * 60 / 180).max(1);
-    let max_lag = (ENV_HZ * 60 / 60).min(n_frames / 2);
+    // Lags covering 40..240 BPM.
+    let min_lag = ((60.0 / (240.0 * frame_secs)).ceil() as usize).max(1);
+    let max_lag = ((60.0 / (40.0 * frame_secs)).floor() as usize).min(n_frames / 2);
     if min_lag >= max_lag {
         return None;
     }
-
     let mut best_lag = min_lag;
-    let mut best_score = 0.0_f64;
+    let mut best_score = f64::NEG_INFINITY;
     for lag in min_lag..=max_lag {
-        let mut corr = 0.0_f64;
-        for i in lag..n_frames {
-            corr += flux[i] * flux[i - lag];
-        }
-        // Reinforce 2x (half-bar) and 4x (bar) periodicity.
-        let mut harmonic_corr = corr;
-        if lag * 2 < n_frames {
-            let mut c2 = 0.0_f64;
-            for i in (lag * 2)..n_frames {
-                c2 += flux[i] * flux[i - lag * 2];
-            }
-            harmonic_corr += 0.5 * c2;
-        }
-        let bpm = 60.0 * ENV_HZ as f64 / lag as f64;
-        let prior = (-0.5 * ((bpm / 118.0).log2() / 0.60).powi(2)).exp();
-        let score = harmonic_corr * prior;
-        if score > best_score {
-            best_score = score;
+        let sc = score(lag);
+        if sc > best_score {
+            best_score = sc;
             best_lag = lag;
         }
     }
-    if best_score <= 0.0 {
+    if !best_score.is_finite() || best_score <= 0.03 {
         return None;
     }
 
-    // Refine BPM to 0.5 BPM resolution via parabolic interpolation around `best_lag`.
+    // Parabolic sub-frame refinement of the lag on the scoring function.
     let refined_lag = if best_lag > min_lag && best_lag < max_lag {
-        let eval = |l: usize| -> f64 { (l..n_frames).map(|i| flux[i] * flux[i - l]).sum() };
-        let (a, b, c) = (eval(best_lag - 1), eval(best_lag), eval(best_lag + 1));
+        let (a, b, c) = (score(best_lag - 1), score(best_lag), score(best_lag + 1));
         let denom = a - 2.0 * b + c;
         let offset = if denom.abs() > 1e-9 {
             (0.5 * (a - c) / denom).clamp(-0.5, 0.5)
@@ -362,30 +510,56 @@ pub fn estimate_tempo_and_phase(audio: &AudioBuffer) -> Option<(f64, f64)> {
     } else {
         best_lag as f64
     };
-    let bpm = clamp_bpm(((60.0 * ENV_HZ as f64 / refined_lag) * 2.0).round() * 0.5);
-    let period_frames = 60.0 * ENV_HZ as f64 / bpm;
+    let bpm = clamp_bpm(60.0 / (refined_lag * frame_secs));
+    let period_frames = 60.0 / (bpm * frame_secs);
+    let period_secs = 60.0 / bpm;
 
-    // Find the beat-grid phase maximizing onset alignment.
+    // Beat-grid phase: normalized mean peak flux at beat positions, with
+    // parabolic sub-frame refinement (circular neighbors).
     let phase_steps = (period_frames.round() as usize).max(1);
-    let mut best_phase = 0_usize;
-    let mut best_phase_score = -1.0_f64;
-    for phase in 0..phase_steps {
-        let mut score = 0.0_f64;
+    let phase_score = |phase: usize| -> f64 {
+        let mut sum = 0.0_f64;
+        let mut count = 0.0_f64;
         let mut t = phase as f64;
         while (t.round() as usize) < n_frames {
             let idx = t.round() as usize;
             let lo = idx.saturating_sub(1);
             let hi = (idx + 1).min(n_frames - 1);
-            let peak = flux[lo..=hi].iter().copied().fold(0.0_f64, f64::max);
-            score += peak;
+            sum += flux[lo..=hi].iter().copied().fold(f64::MIN, f64::max);
+            count += 1.0;
             t += period_frames;
         }
-        if score > best_phase_score {
-            best_phase_score = score;
+        if count > 0.0 {
+            sum / count
+        } else {
+            f64::NEG_INFINITY
+        }
+    };
+    let mut best_phase = 0_usize;
+    let mut best_phase_score = f64::NEG_INFINITY;
+    let mut phase_scores = Vec::with_capacity(phase_steps);
+    for phase in 0..phase_steps {
+        let sc = phase_score(phase);
+        phase_scores.push(sc);
+        if sc > best_phase_score {
+            best_phase_score = sc;
             best_phase = phase;
         }
     }
-    let beat_phase_secs = (best_phase as f64 / ENV_HZ as f64).min(60.0 / bpm);
+    let phase_offset = if phase_steps >= 3 {
+        let prev = phase_scores[(best_phase + phase_steps - 1) % phase_steps];
+        let cur = phase_scores[best_phase];
+        let next = phase_scores[(best_phase + 1) % phase_steps];
+        let denom = prev - 2.0 * cur + next;
+        if denom.abs() > 1e-9 {
+            (0.5 * (prev - next) / denom).clamp(-0.5, 0.5)
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+    let beat_phase_secs = ((best_phase as f64 + phase_offset) * frame_secs).rem_euclid(period_secs);
     Some((bpm, beat_phase_secs))
 }
 
@@ -423,16 +597,85 @@ pub fn activations_to_notes_with_options(
     config: &TranscriptionConfig,
     opts: &DecodeOptions,
 ) -> Vec<TranscribedNote> {
+    activations_to_notes_impl(
+        note_frames,
+        onset_frames,
+        n_frames,
+        pitches_per_frame,
+        frame_secs,
+        midi_offset,
+        config,
+        opts,
+        None,
+    )
+}
+
+/// Decoder core. `frame_times`, when supplied (Basic Pitch stitching),
+/// gives the true sample-accurate time of each frame; otherwise frames are
+/// uniform at `frame_secs` spacing (spectral path).
+#[allow(clippy::too_many_arguments)]
+fn activations_to_notes_impl(
+    note_frames: &[f32],
+    onset_frames_in: &[f32],
+    n_frames: usize,
+    pitches_per_frame: usize,
+    frame_secs: f64,
+    midi_offset: u8,
+    config: &TranscriptionConfig,
+    opts: &DecodeOptions,
+    frame_times: Option<&[f64]>,
+) -> Vec<TranscribedNote> {
     let config = config.sanitized();
     if n_frames == 0 || pitches_per_frame == 0 || frame_secs <= 0.0 {
         return Vec::new();
     }
+    let onset_thr = config.onset_threshold * opts.onset_scale;
+    let frame_thr = config.frame_threshold * opts.frame_scale;
+    let end_thr = frame_thr * 0.8 * opts.end_scale;
+    let min_note = opts
+        .min_note_secs
+        .map_or(config.min_note_secs, |v| v.clamp(0.01, 1.0));
     let at = |frames: &[f32], frame: usize, pitch: usize| -> f32 {
         frames
             .get(frame * pitches_per_frame + pitch)
             .copied()
             .unwrap_or(0.0)
     };
+    let t_of = |frame: usize| -> f64 {
+        match frame_times {
+            Some(times) if frame < times.len() => times[frame],
+            _ => frame as f64 * frame_secs,
+        }
+    };
+
+    // Inferred onsets (upstream Basic Pitch trick): rescaled positive
+    // frame-activation diffs, max-combined with the model's onset head, so
+    // repeated/legato notes with weak onset heads still re-articulate.
+    let eff_holder: Option<Vec<f32>> = if opts.infer_onsets && !onset_frames_in.is_empty() {
+        let mut eff = onset_frames_in.to_vec();
+        let max_onset = eff.iter().copied().fold(0.0_f32, f32::max);
+        let mut diffs = vec![0.0_f32; n_frames * pitches_per_frame];
+        let mut max_diff = 0.0_f32;
+        for frame in 1..n_frames {
+            for pitch in 0..pitches_per_frame {
+                let d =
+                    (at(note_frames, frame, pitch) - at(note_frames, frame - 1, pitch)).max(0.0);
+                diffs[frame * pitches_per_frame + pitch] = d;
+                max_diff = max_diff.max(d);
+            }
+        }
+        if max_onset > 0.0 && max_diff > 0.0 {
+            let scale = max_onset / max_diff;
+            for (slot, diff) in eff.iter_mut().zip(&diffs) {
+                *slot = (*slot).max(*diff * scale);
+            }
+        }
+        Some(eff)
+    } else {
+        None
+    };
+    let onset_frames: &[f32] = eff_holder.as_deref().unwrap_or(onset_frames_in);
+
     let is_onset_peak = |frame: usize, pitch: usize| -> (bool, f32) {
         if onset_frames.is_empty() {
             let cur = at(note_frames, frame, pitch);
@@ -441,10 +684,10 @@ pub fn activations_to_notes_with_options(
             } else {
                 0.0
             };
-            return (cur >= config.onset_threshold && cur > prev + 0.08, cur);
+            return (cur >= onset_thr && cur > prev + 0.08, cur);
         }
         let cur = at(onset_frames, frame, pitch);
-        if cur < config.onset_threshold {
+        if cur < onset_thr {
             return (false, cur);
         }
         let prev = if frame > 0 {
@@ -457,50 +700,189 @@ pub fn activations_to_notes_with_options(
         } else {
             0.0
         };
-        (cur >= prev && cur > next, cur)
+        // First frame of a plateau counts (broad onsets), not the last.
+        (
+            cur >= prev && cur >= next && (frame == 0 || cur > prev),
+            cur,
+        )
     };
 
     let min_reart_frames = ((opts.min_rearticulate_secs / frame_secs).round() as usize).max(2);
-    let mut notes = Vec::new();
+    // Energy tolerance: consecutive below-end-threshold frames before a
+    // note actually ends (upstream: 11 frames ≈ 128 ms), backdated to the
+    // first below-threshold frame.
+    let tol_frames = ((0.128 / frame_secs).round() as usize).clamp(1, 16);
+
+    #[derive(Clone, Copy)]
+    struct Active {
+        start: usize,
+        sum: f64,
+        count: usize,
+        below: usize,
+        first_below: usize,
+        restart_at: Option<usize>,
+    }
+
+    let mut notes: Vec<TranscribedNote> = Vec::new();
     for pitch_index in 0..pitches_per_frame {
         let pitch = pitch_for(midi_offset, pitch_index);
         if pitch < opts.min_pitch || pitch > opts.max_pitch {
             continue;
         }
-        let mut active: Option<(usize, f32)> = None;
+        let mut active: Option<Active> = None;
         for frame in 0..n_frames {
             let note_act = at(note_frames, frame, pitch_index);
             let (onset_peak, onset_act) = is_onset_peak(frame, pitch_index);
-            match active {
-                None => {
-                    let strong_onset = onset_peak && note_act >= config.frame_threshold;
-                    let certain = note_act >= 0.92 && onset_act >= config.onset_threshold * 0.55;
-                    if strong_onset || certain {
-                        active = Some((frame, note_act.max(onset_act)));
-                    }
+            let Some(mut a) = active else {
+                let strong_onset = onset_peak && note_act >= frame_thr;
+                let certain = note_act >= 0.92 && onset_act >= onset_thr * 0.55;
+                if strong_onset || certain {
+                    active = Some(Active {
+                        start: frame,
+                        sum: f64::from(note_act.max(0.0)),
+                        count: 1,
+                        below: 0,
+                        first_below: frame,
+                        restart_at: None,
+                    });
                 }
-                Some((start, peak)) => {
-                    let peak = peak.max(note_act);
-                    if note_act < config.frame_threshold * 0.8 {
-                        push_note(&mut notes, pitch, start, frame, frame_secs, peak, &config);
-                        active = None;
-                        if onset_peak && note_act >= config.frame_threshold {
-                            active = Some((frame, note_act.max(onset_act)));
+                continue;
+            };
+            if onset_peak
+                && frame.saturating_sub(a.start) >= min_reart_frames
+                && note_act >= end_thr
+            {
+                // Fresh onset while active: re-articulate the repeated note.
+                // Fragments ended this way may be as short as the
+                // re-articulation window, not the full min-note length.
+                push_note(
+                    &mut notes,
+                    pitch,
+                    t_of(a.start),
+                    t_of(frame),
+                    a.sum / a.count.max(1) as f64,
+                    min_note.min(opts.min_rearticulate_secs),
+                );
+                active = Some(Active {
+                    start: frame,
+                    sum: f64::from(note_act.max(0.0)),
+                    count: 1,
+                    below: 0,
+                    first_below: frame,
+                    restart_at: None,
+                });
+            } else if note_act < end_thr {
+                if a.below == 0 {
+                    a.first_below = frame;
+                }
+                a.below += 1;
+                if onset_peak && frame.saturating_sub(a.start) >= min_reart_frames {
+                    a.restart_at = Some(frame);
+                }
+                if a.below >= tol_frames {
+                    let restart_at = a.restart_at;
+                    push_note(
+                        &mut notes,
+                        pitch,
+                        t_of(a.start),
+                        t_of(a.first_below),
+                        a.sum / a.count.max(1) as f64,
+                        min_note,
+                    );
+                    active = restart_at.filter(|&rf| rf > a.start).map(|rf| Active {
+                        start: rf,
+                        sum: f64::from(note_act.max(0.0)),
+                        count: 1,
+                        below: 0,
+                        first_below: rf,
+                        restart_at: None,
+                    });
+                } else {
+                    active = Some(a);
+                }
+            } else {
+                a.below = 0;
+                a.restart_at = None;
+                a.sum += f64::from(note_act.max(0.0));
+                a.count += 1;
+                active = Some(a);
+            }
+        }
+        if let Some(a) = active {
+            // Trailing below-threshold frames never extend the note.
+            let end_frame = if a.below > 0 { a.first_below } else { n_frames };
+            push_note(
+                &mut notes,
+                pitch,
+                t_of(a.start),
+                t_of(end_frame),
+                a.sum / a.count.max(1) as f64,
+                min_note,
+            );
+        }
+    }
+
+    // Residual-energy recovery (melodia-style): sustained regions with no
+    // onset peak still become notes; emitted spans (and their ±1-semitone
+    // neighbours) are marked covered so leakage does not re-emit.
+    if opts.residual_pass {
+        let frame_of_secs = |secs: f64| -> usize {
+            match frame_times {
+                Some(times) => times.partition_point(|&t| t < secs),
+                None => (secs / frame_secs).round() as usize,
+            }
+        };
+        let mut covered = vec![false; n_frames * pitches_per_frame];
+        for note in &notes {
+            let Some(pitch_idx) = note.pitch.checked_sub(midi_offset) else {
+                continue;
+            };
+            let pitch_idx = usize::from(pitch_idx);
+            if pitch_idx >= pitches_per_frame {
+                continue;
+            }
+            let s = frame_of_secs(note.start_secs).min(n_frames);
+            let e = frame_of_secs(note.end_secs).min(n_frames);
+            for f in s..e {
+                covered[f * pitches_per_frame + pitch_idx] = true;
+            }
+        }
+        for pitch_index in 0..pitches_per_frame {
+            let pitch = pitch_for(midi_offset, pitch_index);
+            if pitch < opts.min_pitch || pitch > opts.max_pitch {
+                continue;
+            }
+            let mut frame = 0_usize;
+            while frame < n_frames {
+                let idx = frame * pitches_per_frame + pitch_index;
+                if covered[idx] || at(note_frames, frame, pitch_index) < frame_thr {
+                    frame += 1;
+                    continue;
+                }
+                let seg_start = frame;
+                let mut sum = 0.0_f64;
+                let mut count = 0_usize;
+                while frame < n_frames
+                    && !covered[frame * pitches_per_frame + pitch_index]
+                    && at(note_frames, frame, pitch_index) >= frame_thr
+                {
+                    sum += f64::from(at(note_frames, frame, pitch_index).max(0.0));
+                    count += 1;
+                    frame += 1;
+                }
+                let seg_end = frame;
+                let (ss, es) = (t_of(seg_start), t_of(seg_end));
+                if es - ss >= min_note && count > 0 {
+                    push_note(&mut notes, pitch, ss, es, sum / count as f64, min_note);
+                    for pf in
+                        pitch_index.saturating_sub(1)..=(pitch_index + 1).min(pitches_per_frame - 1)
+                    {
+                        for ff in seg_start..seg_end {
+                            covered[ff * pitches_per_frame + pf] = true;
                         }
-                    } else if onset_peak && frame.saturating_sub(start) >= min_reart_frames {
-                        // Fresh onset peak while pitch is still active: re-articulate repeated note.
-                        push_note(&mut notes, pitch, start, frame, frame_secs, peak, &config);
-                        active = Some((frame, note_act.max(onset_act)));
-                    } else {
-                        active = Some((start, peak));
                     }
                 }
             }
-        }
-        if let Some((start, peak)) = active {
-            push_note(
-                &mut notes, pitch, start, n_frames, frame_secs, peak, &config,
-            );
         }
     }
 
@@ -515,7 +897,7 @@ pub fn activations_to_notes_with_options(
         notes = prune_harmonic_ghosts(notes);
     }
     if opts.monophonic {
-        notes = enforce_monophonic(notes, config.min_note_secs);
+        notes = enforce_monophonic(notes, min_note);
     }
     notes
 }
@@ -552,7 +934,9 @@ fn enforce_monophonic(mut notes: Vec<TranscribedNote>, min_note_secs: f64) -> Ve
     if notes.len() <= 1 {
         return notes;
     }
-    // Prefer louder note when multiple pitches trigger at nearly the same instant.
+    fn score(note: &TranscribedNote) -> f32 {
+        f32::from(note.velocity) * (note.duration_secs().min(2.0) as f32).sqrt()
+    }
     notes.sort_by(|a, b| {
         a.start_secs
             .partial_cmp(&b.start_secs)
@@ -561,23 +945,33 @@ fn enforce_monophonic(mut notes: Vec<TranscribedNote>, min_note_secs: f64) -> Ve
     });
     let mut out: Vec<TranscribedNote> = Vec::with_capacity(notes.len());
     for note in notes {
+        // A predecessor truncated below half the minimum length by this
+        // note's start is dropped outright (never a veto, never a stub).
+        let stub = out.last().is_some_and(|prev| {
+            (note.start_secs - prev.start_secs) >= 0.03
+                && prev.end_secs > note.start_secs
+                && (note.start_secs - prev.start_secs) < min_note_secs * 0.5
+        });
+        if stub {
+            out.pop();
+            out.push(note);
+            continue;
+        }
         if let Some(prev) = out.last_mut() {
             if (note.start_secs - prev.start_secs).abs() < 0.03 {
-                // Simultaneous note: keep the stronger one (already sorted first).
+                // Simultaneous cluster: keep the stronger note.
+                if score(&note) > score(prev) {
+                    *prev = note;
+                }
                 continue;
             }
             if prev.end_secs > note.start_secs {
                 prev.end_secs = note.start_secs;
-                if prev.duration_secs() < min_note_secs * 0.5 {
-                    if note.velocity >= prev.velocity {
-                        *prev = note;
-                    }
-                    continue;
-                }
             }
         }
         out.push(note);
     }
+    out.retain(|n| n.duration_secs() >= min_note_secs * 0.5);
     out
 }
 
@@ -607,7 +1001,30 @@ pub fn split_other_layers(
             pads.push(note);
         }
     }
-    if pads.len() >= 6 && lead.len() >= 6 {
+    if pads.len() < 6 || lead.len() < 6 {
+        return None;
+    }
+    // Evidence gate: only split on positive two-layer evidence. A single
+    // wide-range instrument (solo lead, arp, pad voicings) must stay merged
+    // — a wrong split audibly fragments one melody across two patches.
+    let median_of = |ns: &[TranscribedNote]| -> f64 {
+        let mut v: Vec<f64> = ns.iter().map(|n| n.duration_secs()).collect();
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        v[v.len() / 2]
+    };
+    let median_pitch_of = |ns: &[TranscribedNote]| -> i32 {
+        let mut v: Vec<i32> = ns.iter().map(|n| i32::from(n.pitch)).collect();
+        v.sort_unstable();
+        v[v.len() / 2]
+    };
+    // Count shares (not duration-weighted: short lead notes against long
+    // chord pads would never reach a duration share threshold).
+    let pad_share = pads.len() as f64 / notes.len().max(1) as f64;
+    let lead_share = lead.len() as f64 / notes.len().max(1) as f64;
+    let pitch_gap = (median_pitch_of(&lead) - median_pitch_of(&pads)).abs();
+    let (pad_med_dur, lead_med_dur) = (median_of(&pads), median_of(&lead));
+    let dur_ratio_ok = lead_med_dur > 0.0 && pad_med_dur / lead_med_dur >= 1.8;
+    if pad_share >= 0.20 && lead_share >= 0.20 && pitch_gap >= 7 && dur_ratio_ok {
         Some((pads, lead))
     } else {
         None
@@ -622,23 +1039,20 @@ fn pitch_for(midi_offset: u8, pitch_index: usize) -> u8 {
 fn push_note(
     notes: &mut Vec<TranscribedNote>,
     pitch: u8,
-    start_frame: usize,
-    end_frame: usize,
-    frame_secs: f64,
-    peak: f32,
-    config: &TranscriptionConfig,
+    start_secs: f64,
+    end_secs: f64,
+    mean_act: f64,
+    min_secs: f64,
 ) {
-    let start_secs = start_frame as f64 * frame_secs;
-    let end_secs = end_frame as f64 * frame_secs;
-    if end_secs - start_secs < config.min_note_secs {
+    if !start_secs.is_finite() || !end_secs.is_finite() || end_secs - start_secs < min_secs {
         return;
     }
-    let peak = if peak.is_finite() {
-        peak.clamp(0.0, 1.0)
+    let mean = if mean_act.is_finite() {
+        mean_act.clamp(0.0, 1.0)
     } else {
         0.0
     };
-    let velocity = (1.0 + 126.0 * peak).round().clamp(1.0, 127.0) as u8;
+    let velocity = (1.0 + 126.0 * mean).round().clamp(1.0, 127.0) as u8;
     notes.push(TranscribedNote {
         pitch: pitch.min(127),
         velocity,
@@ -674,6 +1088,7 @@ pub trait MelodicTranscriber: Send + Sync {
         Ok(MelodicOutput {
             notes,
             control_events: Vec::new(),
+            warning: None,
         })
     }
 }
@@ -698,10 +1113,14 @@ pub fn transcribe_stem_detailed(
     progress: &dyn Fn(f32),
 ) -> Result<MelodicOutput> {
     match kind {
-        StemKind::Drums => Ok(MelodicOutput {
-            notes: transcribe_drums_auto(audio, config, cancel, progress)?,
-            control_events: Vec::new(),
-        }),
+        StemKind::Drums => {
+            let (notes, warning) = transcribe_drums_auto(audio, config, cancel, progress)?;
+            Ok(MelodicOutput {
+                notes,
+                control_events: Vec::new(),
+                warning,
+            })
+        }
         _ => melodic.transcribe_stem_melodic(kind, audio, config, cancel, progress),
     }
 }
@@ -793,8 +1212,8 @@ impl SpectralMelodicTranscriber {
                         (&spec_high, FFT_SIZE_HIGH, 1.0_f32)
                     };
                     let bin = freq * fft_size as f32 / sr;
-                    let lo = (bin * 0.985).floor() as usize;
                     let hi = ((bin * 1.015).ceil() as usize).min(fft_size / 2 - 1);
+                    let lo = ((bin * 0.985).floor() as usize).min(hi);
                     let magnitude = (lo..=hi).fold(0.0_f32, |acc, b| acc.max(spec[b])) * scale_norm;
                     *slot = magnitude;
                     local_peak = local_peak.max(magnitude);
@@ -832,24 +1251,37 @@ impl SpectralMelodicTranscriber {
             for value in activation.iter_mut() {
                 *value = (*value * scale).clamp(0.0, 1.0);
             }
-            // Cancel harmonic overtones from low to high fundamentals.
-            for base in 0..PITCH_COUNT {
-                let fund = activation[base];
-                if fund < 0.18 {
-                    continue;
-                }
-                for &(interval, atten) in
-                    &[(12_usize, 0.55_f32), (19, 0.35), (24, 0.30), (28, 0.22)]
-                {
-                    if let Some(harm) = activation.get_mut(base + interval) {
-                        *harm = (*harm - fund * atten).max(0.0);
+            // Cancel harmonic overtones from a snapshot (single application,
+            // total subtraction capped per bin), gated on the stem options.
+            if opts.suppress_harmonics {
+                let snapshot = activation.clone();
+                for base in 0..PITCH_COUNT {
+                    let fund = snapshot[base];
+                    if fund < 0.18 {
+                        continue;
+                    }
+                    for &(interval, atten) in
+                        &[(12_usize, 0.55_f32), (19, 0.35), (24, 0.30), (28, 0.22)]
+                    {
+                        if let Some(harm) = activation.get_mut(base + interval) {
+                            let sub = (fund * atten).min(snapshot[base + interval] * 0.9);
+                            *harm = (*harm - sub).max(0.0);
+                        }
                     }
                 }
             }
             for (pitch_index, &value) in activation.iter().enumerate() {
                 note_frames[frame * PITCH_COUNT + pitch_index] = value;
                 let rise = (value - prev_activation[pitch_index]).max(0.0);
-                onset_frames[frame * PITCH_COUNT + pitch_index] = (rise * 2.8).clamp(0.0, 1.0);
+                // Low-band spectra refresh every 2nd hop, so per-frame rises
+                // are half-rate: scale them up to the high band's cadence.
+                let onset_scale = if LOWEST_PITCH + pitch_index as u8 <= LOW_HIGH_SPLIT_MIDI {
+                    2.0
+                } else {
+                    1.0
+                };
+                onset_frames[frame * PITCH_COUNT + pitch_index] =
+                    (rise * 2.8 * onset_scale).clamp(0.0, 1.0);
                 prev_activation[pitch_index] = value;
             }
         }
@@ -867,6 +1299,7 @@ impl SpectralMelodicTranscriber {
                 opts,
             ),
             control_events: Vec::new(),
+            warning: None,
         })
     }
 }
@@ -995,10 +1428,22 @@ pub fn transcribe_drums(
     for m in &mut means {
         *m /= n_blocks.max(1) as f32;
     }
+    // Per-band LOCAL peaks (+/-4 s sliding max): a whole-track global peak
+    // (one loud crash) must not silence quiet verses in that band.
+    let win_blocks = ((4.0 * sample_rate as f64) / HOP as f64).round() as usize;
+    let mut local_peaks = vec![[0.0_f32; BANDS]; n_blocks];
+    for band in 0..BANDS {
+        let col: Vec<f32> = flux.iter().map(|e| e[band]).collect();
+        let smax = sliding_window_max(&col, win_blocks);
+        for block in 0..n_blocks {
+            local_peaks[block][band] = smax[block];
+        }
+    }
 
     let thresh = 0.14 + 0.34 * config.onset_threshold;
-    let min_gap_secs = config.min_note_secs.max(0.045);
-    let base_refract = (((min_gap_secs * f64::from(sample_rate)) as usize) / HOP).max(1);
+    // Fixed ~45 ms refractory, independent of the melodic min-note setting
+    // (which otherwise silently destroys hats/16ths at high slider values).
+    let base_refract = (((0.045 * f64::from(sample_rate)) as usize) / HOP).max(1);
     let refract = [
         base_refract,
         base_refract.max(4),
@@ -1017,23 +1462,19 @@ pub fn transcribe_drums(
             progress(block as f32 / n_blocks.max(1) as f32);
         }
         let start_secs = block as f64 * HOP as f64 / f64::from(sample_rate);
-        let mut kick_here = false;
-        let mut snare_here = false;
-
         // 1. Kick (36)
         if is_band_peak(
             &flux,
             block,
             0,
-            peaks[0],
+            local_peaks[block][0],
             means[0],
             thresh,
             last_hit[0],
             refract[0],
         ) {
-            kick_here = true;
             last_hit[0] = Some(block);
-            let ratio = (flux[block][0] / peaks[0]).sqrt();
+            let ratio = (flux[block][0] / local_peaks[block][0]).sqrt();
             notes.push(drum_hit(36, ratio, start_secs, 0.14));
         }
 
@@ -1042,7 +1483,7 @@ pub fn transcribe_drums(
             &flux,
             block,
             2,
-            peaks[2],
+            local_peaks[block][2],
             means[2],
             thresh * 1.05,
             last_hit[2],
@@ -1050,29 +1491,28 @@ pub fn transcribe_drums(
         ) && snare_snap[block] > 1e-7
             && snare_body[block] > snare_snap[block] * 0.08
         {
-            snare_here = true;
             last_hit[2] = Some(block);
-            let ratio = (flux[block][2] / peaks[2]).sqrt();
+            let ratio = (flux[block][2] / local_peaks[block][2]).sqrt();
             notes.push(drum_hit(38, ratio, start_secs, 0.14));
         }
 
-        // 3. Tom (41/45) — only when not already masked by a simultaneous kick or snare.
-        if !kick_here
-            && !snare_here
-            && is_band_peak(
-                &flux,
-                block,
-                1,
-                peaks[1],
-                means[1],
-                thresh * 1.25,
-                last_hit[1],
-                refract[1],
-            )
-            && snare_snap[block] < energies[block][1] * 0.5
+        // 3. Tom (41/45) — evaluated concurrently with kick/snare, but the
+        // tom band must dominate both the kick sub-band (leakage proxy) and
+        // the snare snap, or kick/snare hits read as toms.
+        if is_band_peak(
+            &flux,
+            block,
+            1,
+            local_peaks[block][1],
+            means[1],
+            thresh * 1.25,
+            last_hit[1],
+            refract[1],
+        ) && snare_snap[block] < energies[block][1] * 0.5
+            && flux[block][1] > flux[block][0] * 0.5
         {
             last_hit[1] = Some(block);
-            let ratio = (flux[block][1] / peaks[1]).sqrt();
+            let ratio = (flux[block][1] / local_peaks[block][1]).sqrt();
             let pitch = if energies[block][0] > energies[block][1] * 0.45 {
                 41 // Low Tom
             } else {
@@ -1082,12 +1522,11 @@ pub fn transcribe_drums(
         }
 
         // 4. Crash (49) — strong high-mid burst with sustained wash.
-        let mut crash_here = false;
         if is_band_peak(
             &flux,
             block,
             3,
-            peaks[3],
+            local_peaks[block][3],
             means[3],
             (thresh * 1.35).min(0.85),
             last_hit[3],
@@ -1096,30 +1535,42 @@ pub fn transcribe_drums(
             let tail_idx = (block + crash_window).min(n_blocks - 1);
             let sustains = energies[tail_idx][3] > energies[block][3] * 0.18;
             if sustains {
-                crash_here = true;
                 last_hit[3] = Some(block);
-                let ratio = (flux[block][3] / peaks[3]).sqrt();
+                let ratio = (flux[block][3] / local_peaks[block][3]).sqrt();
                 notes.push(drum_hit(49, ratio, start_secs, 0.35));
             }
         }
 
         // 5. Hi-Hat (42 Closed / 46 Open) — fires concurrently with kick or snare!
-        if !crash_here
-            && is_band_peak(
-                &flux,
-                block,
-                4,
-                peaks[4],
-                means[4],
-                thresh * 0.95,
-                last_hit[4],
-                refract[4],
-            )
-        {
+        if is_band_peak(
+            &flux,
+            block,
+            4,
+            local_peaks[block][4],
+            means[4],
+            thresh * 0.95,
+            last_hit[4],
+            refract[4],
+        ) {
             last_hit[4] = Some(block);
-            let ratio = (flux[block][4] / peaks[4]).sqrt();
-            let tail_idx = (block + open_hat_window).min(n_blocks - 1);
-            let open = energies[tail_idx][4] > energies[block][4] * 0.22;
+            let ratio = (flux[block][4] / local_peaks[block][4]).sqrt();
+            // Open vs closed from the MEDIAN hat-band energy over
+            // +60..140 ms (a single tail block is noise-dominated and
+            // lands on the next 16th hat in dense patterns).
+            let open_start =
+                block + ((0.06 * f64::from(sample_rate)) / HOP as f64).round() as usize;
+            let open_end = (block + open_hat_window).min(n_blocks - 1);
+            let open = if open_start < open_end {
+                let mut tail: Vec<f32> = energies[open_start..=open_end]
+                    .iter()
+                    .map(|e| e[4])
+                    .collect();
+                tail.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                let median = tail[tail.len() / 2];
+                median > energies[block][4] * 0.22
+            } else {
+                false
+            };
             let (pitch, dur) = if open { (46, 0.25) } else { (42, 0.08) };
             notes.push(drum_hit(pitch, ratio, start_secs, dur));
         }
@@ -1133,6 +1584,30 @@ pub fn transcribe_drums(
     });
     progress(1.0);
     Ok(notes)
+}
+
+/// Sliding-window maximum over `values` with the given radius (in samples),
+/// via a monotonic deque — O(n).
+fn sliding_window_max(values: &[f32], radius: usize) -> Vec<f32> {
+    use std::collections::VecDeque;
+    let mut out = vec![0.0_f32; values.len()];
+    let mut dq: VecDeque<usize> = VecDeque::new();
+    let mut right = 0_usize;
+    for i in 0..values.len() {
+        let target_right = (i + radius + 1).min(values.len());
+        while right < target_right {
+            while dq.back().is_some_and(|&b| values[b] <= values[right]) {
+                dq.pop_back();
+            }
+            dq.push_back(right);
+            right += 1;
+        }
+        while dq.front().is_some_and(|&b| b + radius < i) {
+            dq.pop_front();
+        }
+        out[i] = values[dq.front().copied().unwrap_or(i)];
+    }
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1163,7 +1638,10 @@ fn is_band_peak<const N: usize>(
 }
 
 fn drum_hit(pitch: u8, ratio: f32, start_secs: f64, dur_secs: f64) -> TranscribedNote {
-    let velocity = (42.0 + 85.0 * ratio.clamp(0.0, 1.0)).clamp(1.0, 127.0) as u8;
+    // Ratio is threshold-relative (hits only exist above ~0.3), so rescale
+    // above the floor: soft ghost hits can now be quiet.
+    let scaled = ((ratio - 0.25) / 0.75).clamp(0.0, 1.0).powf(0.7);
+    let velocity = (15.0 + 112.0 * scaled).round().clamp(1.0, 127.0) as u8;
     TranscribedNote {
         pitch,
         velocity,
@@ -1198,6 +1676,7 @@ fn extract_contour_pitch_bends(
     n_frames: usize,
     frame_secs: f64,
     midi_offset: u8,
+    frame_times: Option<&[f64]>,
 ) -> Vec<(f64, MidiControlKind, i16)> {
     const BINS_PER_FRAME: usize = 264;
     if notes.is_empty() || contour.len() < n_frames * BINS_PER_FRAME || frame_secs <= 0.0 {
@@ -1205,8 +1684,23 @@ fn extract_contour_pitch_bends(
     }
     let mut events: Vec<(f64, MidiControlKind, i16)> = Vec::new();
     let mut last_emitted: i16 = 0;
+    let t_of = |frame: usize| -> f64 {
+        match frame_times {
+            Some(times) if frame < times.len() => times[frame],
+            _ => frame as f64 * frame_secs,
+        }
+    };
 
-    for note in notes {
+    for (note_idx, note) in notes.iter().enumerate() {
+        // A single channel bend lane cannot represent overlapping notes:
+        // suppress bends for any note that overlaps another (upstream
+        // drop_overlapping_pitch_bends behavior).
+        let overlaps_other = notes.iter().enumerate().any(|(j, other)| {
+            j != note_idx && other.start_secs < note.end_secs && note.start_secs < other.end_secs
+        });
+        if overlaps_other {
+            continue;
+        }
         let Some(pitch_idx) = note.pitch.checked_sub(midi_offset) else {
             continue;
         };
@@ -1215,8 +1709,8 @@ fn extract_contour_pitch_bends(
             continue;
         }
         let center = pitch_idx * 3 + 1;
-        let lo_bin = center.saturating_sub(5);
-        let hi_bin = (center + 5).min(BINS_PER_FRAME - 1);
+        let lo_bin = center.saturating_sub(15);
+        let hi_bin = (center + 15).min(BINS_PER_FRAME - 1);
         let start_f = ((note.start_secs / frame_secs).floor() as usize).min(n_frames);
         let end_f = ((note.end_secs / frame_secs).ceil() as usize).min(n_frames);
         if end_f <= start_f + 1 {
@@ -1224,6 +1718,7 @@ fn extract_contour_pitch_bends(
         }
 
         let mut prev_bend = 0_i16;
+        let mut last_emit_frame: Option<usize> = None;
         for frame in start_f..end_f {
             let base = frame * BINS_PER_FRAME;
             let mut w_sum = 0.0_f64;
@@ -1242,10 +1737,14 @@ fn extract_contour_pitch_bends(
             // Basic Pitch: 3 bins = 1 semitone; ±2 semitones = ±8192 ticks => 4096/3 ticks/bin.
             let raw = (avg_bins * (4096.0 / 3.0)).round() as i32;
             let bend = raw.clamp(-8_192, 8_191) as i16;
-            if bend.abs_diff(prev_bend) >= 140 || (frame == start_f && bend.abs() >= 180) {
-                events.push((frame as f64 * frame_secs, MidiControlKind::PitchBend, bend));
+            let min_interval_ok = last_emit_frame.is_none_or(|lf| frame.saturating_sub(lf) >= 2);
+            if (bend.abs_diff(prev_bend) >= 200 && min_interval_ok)
+                || (frame == start_f && bend.abs() >= 180)
+            {
+                events.push((t_of(frame), MidiControlKind::PitchBend, bend));
                 prev_bend = bend;
                 last_emitted = bend;
+                last_emit_frame = Some(frame);
             }
         }
         if last_emitted != 0 {
@@ -1273,12 +1772,11 @@ mod basic_pitch_impl {
     pub(super) const OVERLAP_SAMPLES: usize = OVERLAP_FRAMES * BP_FFT_HOP;
     pub(super) const HOP_SAMPLES: usize = WINDOW_SAMPLES - OVERLAP_SAMPLES;
 
-    pub(super) fn source_frame_count(samples: usize) -> usize {
-        samples * (22_050 / BP_FFT_HOP) / 22_050
-    }
-
     pub struct BasicPitchTranscriber {
         last_note: Mutex<Option<String>>,
+        /// Cached session, loaded once per transcriber (per pipeline run)
+        /// instead of rebuilding + re-optimizing the graph per stem.
+        session: Mutex<Option<ort::session::Session>>,
     }
 
     /// Basic Pitch outputs: (note activations, onset activations, pitch contour).
@@ -1288,6 +1786,7 @@ mod basic_pitch_impl {
         fn default() -> Self {
             Self {
                 last_note: Mutex::new(None),
+                session: Mutex::new(None),
             }
         }
     }
@@ -1321,7 +1820,14 @@ mod basic_pitch_impl {
                 cancel,
                 &|frac| progress(frac * 0.3),
             )?;
-            let mut session = super::super::stems::load_onnx_session(&model_path)?;
+            let mut session_guard = self
+                .session
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if session_guard.is_none() {
+                *session_guard = Some(super::super::stems::load_onnx_session(&model_path)?);
+            }
+            let session = session_guard.as_mut().expect("session just loaded");
             let input_name = session.inputs().first().map_or_else(
                 || "serving_default_input_2:0".to_owned(),
                 |input| input.name().to_owned(),
@@ -1335,7 +1841,8 @@ mod basic_pitch_impl {
             let mut note_all: Vec<f32> = Vec::new();
             let mut onset_all: Vec<f32> = Vec::new();
             let mut contour_all: Vec<f32> = Vec::new();
-            let mut has_contour = true;
+            let mut frame_times: Vec<f64> = Vec::new();
+            let mut has_contour = false;
             let mut total_frames = 0_usize;
             let mut window_start = 0_usize;
 
@@ -1365,15 +1872,27 @@ mod basic_pitch_impl {
                 }
                 let strip = OVERLAP_FRAMES / 2;
                 let valid_contour = contour.as_ref().filter(|c| c.len() == frames_here * 264);
-                if valid_contour.is_none() {
-                    has_contour = false;
+                if valid_contour.is_some() {
+                    has_contour = true;
                 }
                 for frame in strip..frames_here - strip {
                     note_all.extend_from_slice(&note[frame * 88..(frame + 1) * 88]);
                     onset_all.extend_from_slice(&onset[frame * 88..(frame + 1) * 88]);
-                    if has_contour && let Some(c) = valid_contour {
-                        contour_all.extend_from_slice(&c[frame * 264..(frame + 1) * 264]);
+                    // Zero-fill invalid/missing contour windows so frame
+                    // alignment is preserved (one bad window must not kill
+                    // bends for the whole song).
+                    match valid_contour {
+                        Some(c) => {
+                            contour_all.extend_from_slice(&c[frame * 264..(frame + 1) * 264]);
+                        }
+                        None => contour_all.extend(std::iter::repeat_n(0.0_f32, 264)),
                     }
+                    // Sample-accurate time: window start + frame offset,
+                    // minus the 3840-sample left pad. Without this, stitching
+                    // (142 frames kept per 36164-sample hop) drifts later by
+                    // ~8.5 ms per window.
+                    let padded_pos = window_start + frame * BP_FFT_HOP;
+                    frame_times.push((padded_pos as f64 - (OVERLAP_SAMPLES / 2) as f64) / 22_050.0);
                     total_frames += 1;
                 }
                 progress(0.3 + 0.7 * end as f32 / padded.len().max(1) as f32);
@@ -1383,15 +1902,22 @@ mod basic_pitch_impl {
                 window_start += HOP_SAMPLES;
             }
 
-            let source_frames = source_frame_count(mono.len());
-            let keep = source_frames.min(total_frames);
+            let duration_secs = mono.len() as f64 / 22_050.0;
+            let keep_by_time = frame_times.partition_point(|&t| t <= duration_secs);
+            let keep = keep_by_time.min(total_frames);
             note_all.truncate(keep * 88);
             onset_all.truncate(keep * 88);
-            if has_contour {
-                contour_all.truncate(keep * 264);
-            }
+            contour_all.truncate(keep * 264);
+            frame_times.truncate(keep);
             let frame_secs = BP_FFT_HOP as f64 / 22_050.0;
-            let notes = activations_to_notes_with_options(
+            // Upstream decoder behavior for the ONNX path: inferred onsets,
+            // residual-energy recovery, and no harmonic-ghost pruning
+            // (Basic Pitch has no such stage; the spectral path keeps it).
+            let mut bp_opts = *opts;
+            bp_opts.infer_onsets = true;
+            bp_opts.residual_pass = true;
+            bp_opts.suppress_harmonics = false;
+            let notes = activations_to_notes_impl(
                 &note_all,
                 &onset_all,
                 keep,
@@ -1399,16 +1925,25 @@ mod basic_pitch_impl {
                 frame_secs,
                 LOWEST_PITCH,
                 config,
-                opts,
+                &bp_opts,
+                Some(&frame_times),
             );
             let control_events = if opts.extract_pitch_bend && has_contour {
-                extract_contour_pitch_bends(&notes, &contour_all, keep, frame_secs, LOWEST_PITCH)
+                extract_contour_pitch_bends(
+                    &notes,
+                    &contour_all,
+                    keep,
+                    frame_secs,
+                    LOWEST_PITCH,
+                    Some(&frame_times),
+                )
             } else {
                 Vec::new()
             };
             Ok(MelodicOutput {
                 notes,
                 control_events,
+                warning: None,
             })
         }
     }
@@ -1424,10 +1959,10 @@ mod basic_pitch_impl {
         };
         let note_index = by_name("statefulpartitionedcall:1", "contour")
             .or_else(|| by_name("note", "onset"))
-            .unwrap_or(0);
+            .unwrap_or(1);
         let onset_index = by_name("statefulpartitionedcall:2", "contour")
             .or_else(|| by_name("onset", "note"))
-            .unwrap_or(1);
+            .unwrap_or(2);
         let contour_index =
             by_name("statefulpartitionedcall:0", "onset").or_else(|| by_name("contour", "onset"));
 
@@ -1501,25 +2036,21 @@ mod basic_pitch_impl {
         ) -> Result<MelodicOutput> {
             let opts = DecodeOptions::for_stem(kind);
             match self.transcribe_onnx(audio, config, &opts, cancel, progress) {
-                Ok(out) => {
-                    *self
-                        .last_note
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-                    Ok(out)
-                }
+                Ok(out) => Ok(out),
                 Err(super::super::AudioToMidiError::Cancelled) => {
                     Err(super::super::AudioToMidiError::Cancelled)
                 }
                 Err(err) => {
+                    let note =
+                        format!("Basic Pitch unavailable ({err}); built-in spectral fallback used");
                     *self
                         .last_note
                         .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(format!(
-                        "Basic Pitch unavailable ({err}); built-in spectral fallback used"
-                    ));
-                    SpectralMelodicTranscriber
-                        .transcribe_stem_melodic(kind, audio, config, cancel, progress)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(note.clone());
+                    let mut out = SpectralMelodicTranscriber
+                        .transcribe_stem_melodic(kind, audio, config, cancel, progress)?;
+                    out.warning = Some(note);
+                    Ok(out)
                 }
             }
         }
@@ -1555,23 +2086,41 @@ const OAF_DRUM_PITCHES: [u8; 8] = [36, 38, 48, 42, 51, 53, 49, 75];
 
 /// Uses Magenta Onsets & Frames Drums ONNX when compiled with `--features onnx`,
 /// falling back cleanly to the built-in multi-band drum detector on any error.
+/// Returns `(notes, warning)` where `warning` is `Some` exactly when the
+/// DSP fallback ran (the reason is included, never swallowed).
 pub fn transcribe_drums_auto(
     audio: &AudioBuffer,
     config: &TranscriptionConfig,
     cancel: &AtomicBool,
     progress: &dyn Fn(f32),
-) -> Result<Vec<TranscribedNote>> {
+) -> Result<(Vec<TranscribedNote>, Option<String>)> {
     #[cfg(feature = "onnx")]
     {
         match transcribe_drums_onnx(audio, config, cancel, progress) {
-            Ok(notes) => return Ok(notes),
-            Err(super::AudioToMidiError::Cancelled) => {
-                return Err(super::AudioToMidiError::Cancelled);
+            Ok(notes) => Ok((notes, None)),
+            Err(super::AudioToMidiError::Cancelled) => Err(super::AudioToMidiError::Cancelled),
+            Err(err) => {
+                let notes = transcribe_drums(audio, config, cancel, progress)?;
+                Ok((
+                    notes,
+                    Some(format!(
+                        "OAF drums unavailable ({err}); DSP drum detector used"
+                    )),
+                ))
             }
-            Err(_) => {}
         }
     }
-    transcribe_drums(audio, config, cancel, progress)
+    #[cfg(not(feature = "onnx"))]
+    {
+        let notes = transcribe_drums(audio, config, cancel, progress)?;
+        Ok((
+            notes,
+            Some(
+                "OAF drums unavailable (ONNX disabled in this build); DSP drum detector used"
+                    .to_owned(),
+            ),
+        ))
+    }
 }
 
 #[cfg(feature = "onnx")]
@@ -1609,7 +2158,6 @@ fn transcribe_drums_onnx(
     const OVERLAP_SAMPLES: usize = 44_100 * 2;
     const HOP_SAMPLES: usize = CHUNK_SAMPLES - OVERLAP_SAMPLES;
     const FRAMES_PER_SEC: f64 = 100.0;
-    const STRIP_FRAMES: usize = 100;
 
     let mut onset_all: Vec<f32> = Vec::new();
     let mut vel_all: Vec<f32> = Vec::new();
@@ -1651,17 +2199,24 @@ fn transcribe_drums_onnx(
             .map_err(|err| msg(format!("OaF drums velocity output invalid: {err}")))?;
 
         let n_frames = (onsets.len() / 8).min(vels.len() / 8);
-        let from = if start == 0 {
-            0
-        } else {
-            STRIP_FRAMES.min(n_frames)
-        };
-        let to = if end >= prepared.len() {
-            n_frames
-        } else {
-            n_frames.saturating_sub(STRIP_FRAMES).max(from)
-        };
-        for frame in from..to {
+        // Anchor frames to global sample position: the model emits
+        // samples/441+1 frames per chunk, so naive strip-counting drifts
+        // +10 ms per seam and duplicates the seam frame. Keep exactly the
+        // next 1800 global frames per interior chunk (2001-frame chunks
+        // overlap by 201), all remaining frames for the final chunk.
+        let base_frame = start / 441;
+        let is_last = end >= prepared.len();
+        for frame in 0..n_frames {
+            let global = base_frame + frame;
+            if global < total_frames {
+                continue;
+            }
+            if global > total_frames {
+                break;
+            }
+            if !is_last && global >= base_frame + 1800 {
+                break;
+            }
             onset_all.extend_from_slice(&onsets[frame * 8..(frame + 1) * 8]);
             vel_all.extend_from_slice(&vels[frame * 8..(frame + 1) * 8]);
             total_frames += 1;
@@ -1675,7 +2230,7 @@ fn transcribe_drums_onnx(
 
     // Local peak-picking per drum class with refractory spacing.
     let threshold = config.onset_threshold.clamp(0.2, 0.85);
-    let refract = ((config.min_note_secs.max(0.04) * FRAMES_PER_SEC).round() as usize).max(2);
+    let refract = ((0.045 * FRAMES_PER_SEC).round() as usize).max(2);
     let mut notes = Vec::new();
     for (drum_idx, &pitch) in OAF_DRUM_PITCHES.iter().enumerate() {
         let mut last: Option<usize> = None;
@@ -1728,6 +2283,77 @@ mod tests {
     use std::f32::consts::TAU;
 
     #[test]
+    fn aligned_notes_shift_by_full_phase_and_clamp_pickups() {
+        // Beat 1 at 0.40 s, 120 BPM (0.5 s per beat, 960 ticks). A stem
+        // whose earliest note is a 0.05 s pickup must take the same full
+        // shift as a later-entering stem: pickup clamps to tick 0, and
+        // the 1.20 s note lands at 0.80 s = 1536 ticks in both stems.
+        let tempo = daw_core::TempoMap::constant(120.0);
+        let stem_a = vec![
+            TranscribedNote {
+                pitch: 60,
+                velocity: 100,
+                start_secs: 0.05,
+                end_secs: 0.30,
+                pitch_bend: None,
+            },
+            TranscribedNote {
+                pitch: 64,
+                velocity: 100,
+                start_secs: 1.20,
+                end_secs: 1.45,
+                pitch_bend: None,
+            },
+        ];
+        let stem_b = vec![TranscribedNote {
+            pitch: 40,
+            velocity: 100,
+            start_secs: 1.20,
+            end_secs: 1.45,
+            pitch_bend: None,
+        }];
+        let notes_a = notes_to_midi_notes_aligned(&stem_a, &tempo, 0.40, 0.0);
+        let notes_b = notes_to_midi_notes_aligned(&stem_b, &tempo, 0.40, 0.0);
+        assert_eq!(notes_a[0].2, 0, "pickup clamps to tick 0, not padded");
+        assert_eq!(notes_a[1].2, 1536);
+        assert_eq!(notes_b[0].2, 1536, "both stems share one global shift");
+    }
+
+    #[test]
+    fn aligned_notes_trim_same_pitch_behind_chord_tones() {
+        // Overlapping same-pitch notes separated by another pitch in the
+        // chord: the second MIDI 60 must trim the first, even though it
+        // is not the last entry in sort order.
+        let tempo = daw_core::TempoMap::constant(120.0);
+        let stem = vec![
+            TranscribedNote {
+                pitch: 60,
+                velocity: 100,
+                start_secs: 0.0,
+                end_secs: 1.0,
+                pitch_bend: None,
+            },
+            TranscribedNote {
+                pitch: 64,
+                velocity: 100,
+                start_secs: 0.1,
+                end_secs: 0.3,
+                pitch_bend: None,
+            },
+            TranscribedNote {
+                pitch: 60,
+                velocity: 90,
+                start_secs: 0.5,
+                end_secs: 1.0,
+                pitch_bend: None,
+            },
+        ];
+        let notes = notes_to_midi_notes_aligned(&stem, &tempo, 0.0, 0.0);
+        let first = notes.iter().find(|n| n.0 == 60).expect("MIDI 60 present");
+        assert_eq!(first.2 + first.3, 960, "first note trimmed at second start");
+    }
+
+    #[test]
     fn activations_become_notes_with_velocity_and_min_duration() {
         // 88 pitches; pitch index 39 = MIDI 60 active on frames 2..8 with a
         // peak of 0.8; a 1-frame blip on MIDI 64 must be filtered out.
@@ -1753,8 +2379,10 @@ mod tests {
         assert_eq!(n.pitch, 60);
         assert!((n.start_secs - 0.05).abs() < 1e-9, "start {}", n.start_secs);
         assert!((n.end_secs - 0.2).abs() < 1e-9, "end {}", n.end_secs);
-        // Velocity derives from the onset peak (0.9) under onset peak-picking.
-        assert_eq!(n.velocity, (1.0_f32 + 126.0 * 0.9).round() as u8);
+        // Velocity derives from the MEAN frame activation over the note
+        // ((0.6*5 + 0.8)/6), not the onset spike.
+        let mean_act = (0.6 * 5.0 + 0.8) / 6.0;
+        assert_eq!(n.velocity, (1.0_f32 + 126.0 * mean_act).round() as u8);
 
         // No onset activation → no note (frame level alone never triggers).
         let silent_onset = vec![0.0_f32; frames * pitches];
@@ -1794,22 +2422,152 @@ mod tests {
         assert!(quantized[0].3 >= 120, "minimum 32nd duration");
         assert_eq!(quantized[0].0, 60);
 
-        // A zero/negative transcription span still gets a valid duration.
+        // Degenerate spans are filtered out (no phantom notes at tick 0);
+        // out-of-range pitch/velocity on a valid note still clamp.
         let degenerate = vec![TranscribedNote {
-            pitch: 200,  // clamped to 127
-            velocity: 0, // clamped to 1
+            pitch: 200,
+            velocity: 0,
             start_secs: 0.5,
             end_secs: 0.5,
             pitch_bend: None,
         }];
         for quantize in [false, true] {
             let out = notes_to_midi_notes(&degenerate, 120.0, quantize);
+            assert!(out.is_empty(), "degenerate note filtered: {out:?}");
+        }
+        let clamped = vec![TranscribedNote {
+            pitch: 200,  // clamped to 127
+            velocity: 0, // clamped to 1
+            start_secs: 0.5,
+            end_secs: 0.56,
+            pitch_bend: None,
+        }];
+        for quantize in [false, true] {
+            let out = notes_to_midi_notes(&clamped, 120.0, quantize);
+            assert_eq!(out.len(), 1);
             assert_eq!(out[0].0, 127);
             assert_eq!(out[0].1, 1);
-            // Strength-1.0 quantization floors durations at a 32nd (120
-            // ticks); the unquantized path floors them at a 64th (60).
-            let min_duration = if quantize { 120 } else { 60 };
-            assert!(out[0].3 >= min_duration, "duration {}", out[0].3);
+            assert!(out[0].3 >= 60, "duration {}", out[0].3);
+        }
+    }
+
+    #[test]
+    fn spectral_bass_sustained_low_sine_triggers_at_defaults() {
+        // Regression: low pitches (MIDI <= 57) use the 16384 FFT updated
+        // every 2nd hop, which historically never crossed the default
+        // onset threshold for sustained tones.
+        let sr = 22_050_u32;
+        let frames = (sr * 2) as usize;
+        let mono: Vec<f32> = (0..frames)
+            .map(|i| 0.5 * (2.0 * std::f32::consts::PI * 55.0 * i as f32 / sr as f32).sin())
+            .collect();
+        let audio = AudioBuffer::new(sr, vec![mono]);
+        let cancel = AtomicBool::new(false);
+        let out = SpectralMelodicTranscriber
+            .transcribe_stem_melodic(
+                StemKind::Bass,
+                &audio,
+                &TranscriptionConfig::default(),
+                &cancel,
+                &|_| {},
+            )
+            .unwrap();
+        assert!(
+            out.notes
+                .iter()
+                .any(|n| (32..=34).contains(&(n.pitch as i32))),
+            "55 Hz (MIDI 33) sustained tone detected at defaults: {:?}",
+            out.notes
+        );
+    }
+
+    #[test]
+    fn tempo_and_phase_from_click_train() {
+        // Clicks at 90 BPM starting 0.37 s in, 12 s long.
+        let sr = 44_100_u32;
+        let secs = 12.0_f64;
+        let mut mono = vec![0.0_f32; (sr as f64 * secs) as usize];
+        let period = 60.0 / 90.0;
+        let mut t = 0.37_f64;
+        while t < secs {
+            let idx = (t * sr as f64) as usize;
+            for (off, amp) in [(0_usize, 0.9_f32), (10, 0.5), (20, 0.25)] {
+                if idx + off < mono.len() {
+                    mono[idx + off] += amp * (if off == 0 { 1.0 } else { -0.5 });
+                }
+            }
+            t += period;
+        }
+        let audio = AudioBuffer::new(sr, vec![mono]);
+        let (bpm, phase) = estimate_tempo_and_phase(&audio).expect("tempo estimated");
+        assert!((bpm - 90.0).abs() < 1.5, "bpm {bpm}");
+        let phase_err = (phase - 0.37).abs().min((phase + period - 0.37).abs());
+        assert!(phase_err < 0.03, "phase {phase} (err {phase_err})");
+    }
+
+    #[test]
+    fn split_other_layers_rejects_single_wide_layer() {
+        let mk = |pitch: u8, start: f64, dur: f64| TranscribedNote {
+            pitch,
+            velocity: 90,
+            start_secs: start,
+            end_secs: start + dur,
+            pitch_bend: None,
+        };
+        // Pure wide-range arp: all short notes — must not split.
+        let arp: Vec<_> = (0..24)
+            .map(|i| mk(55 + (i % 12) as u8, i as f64 * 0.13, 0.1))
+            .collect();
+        assert!(split_other_layers(&arp).is_none(), "pure arp stays merged");
+        // Pure sustained pad chords: all long — must not split.
+        let pad: Vec<_> = (0..8)
+            .flat_map(|i| {
+                [48_u8, 52, 55, 59]
+                    .iter()
+                    .map(move |&p| mk(p, i as f64 * 2.0, 1.8))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert!(split_other_layers(&pad).is_none(), "pure pad stays merged");
+        // Genuine two layers: low long pad + high short lead.
+        let mut mixed = pad.clone();
+        for i in 0..16 {
+            mixed.push(mk(72 + (i % 5) as u8, i as f64 * 0.5 + 0.1, 0.18));
+        }
+        assert!(
+            split_other_layers(&mixed).is_some(),
+            "pad + lead evidence splits"
+        );
+    }
+
+    #[test]
+    fn chord_doublings_survive_polyphonic_decode() {
+        // C-major voicing with octave/fifth doublings at equal velocity:
+        // harmonic pruning must not delete the doublings (velocity ratio
+        // gate) and both doublings must be retained.
+        let (frames, pitches) = (40_usize, 88_usize);
+        let mut note = vec![0.0_f32; frames * pitches];
+        let mut onset = vec![0.0_f32; frames * pitches];
+        for &midi in &[48_u8, 55, 60, 64, 67, 72] {
+            let idx = usize::from(midi - 21);
+            for f in 2..20 {
+                note[f * pitches + idx] = 0.6;
+            }
+            onset[2 * pitches + idx] = 0.9;
+        }
+        let notes = activations_to_notes_with_options(
+            &note,
+            &onset,
+            frames,
+            pitches,
+            0.025,
+            21,
+            &TranscriptionConfig::default(),
+            &DecodeOptions::for_stem(StemKind::Piano),
+        );
+        let got: Vec<u8> = notes.iter().map(|n| n.pitch).collect();
+        for want in [48_u8, 55, 60, 64, 67, 72] {
+            assert!(got.contains(&want), "chord tone {want} retained: {got:?}");
         }
     }
 
@@ -1942,16 +2700,11 @@ mod tests {
     #[cfg(feature = "onnx")]
     #[test]
     fn basic_pitch_window_constants_match_upstream() {
-        use super::basic_pitch_impl::{
-            HOP_SAMPLES, OVERLAP_SAMPLES, WINDOW_SAMPLES, source_frame_count,
-        };
+        use super::basic_pitch_impl::{HOP_SAMPLES, OVERLAP_SAMPLES, WINDOW_SAMPLES};
         assert_eq!(WINDOW_SAMPLES, 43_844);
         assert_eq!(OVERLAP_SAMPLES, 30 * 256);
         assert_eq!(HOP_SAMPLES, 43_844 - 7_680);
         assert_eq!(HOP_SAMPLES, 36_164);
-        assert_eq!(source_frame_count(22_050), 86);
-        assert_eq!(source_frame_count(44_100), 172);
-        assert_eq!(source_frame_count(0), 0);
     }
 
     /// Live-inference smoke test against the real Basic Pitch model

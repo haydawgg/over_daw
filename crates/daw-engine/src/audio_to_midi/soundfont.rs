@@ -20,34 +20,12 @@ pub fn soundfont_cache_dir() -> PathBuf {
 }
 
 /// Checks env override, OverDAW cache, and common OS SoundFont locations without touching the network.
+/// Delegates to `daw-plugins`, which owns discovery because manual GM
+/// Player inserts must fall back the same way and cannot depend on
+/// `daw-engine`.
 #[must_use]
 pub fn find_available_soundfont() -> Option<PathBuf> {
-    if let Ok(path) = std::env::var("OVERDAW_SOUNDFONT_PATH") {
-        let p = PathBuf::from(path.trim());
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    let cached = soundfont_cache_dir().join(DEFAULT_SOUNDFONT_FILE);
-    if cached.is_file() && std::fs::metadata(&cached).map_or(0, |m| m.len()) > 1024 {
-        return Some(cached);
-    }
-    let system_candidates = [
-        "/usr/share/sounds/sf2/MuseScore_General.sf2",
-        "/usr/share/soundfonts/MuseScore_General.sf2",
-        "/usr/share/sounds/sf2/FluidR3_GM.sf2",
-        "/usr/share/soundfonts/FluidR3_GM.sf2",
-        "/usr/share/sounds/sf2/GeneralUser_GS.sf2",
-        "/usr/share/soundfonts/GeneralUser_GS.sf2",
-        "/usr/share/sounds/sf2/default-GM.sf2",
-    ];
-    for candidate in system_candidates {
-        let p = Path::new(candidate);
-        if p.is_file() {
-            return Some(p.to_path_buf());
-        }
-    }
-    None
+    daw_plugins::find_available_soundfont()
 }
 
 /// Downloads and SHA-256-verifies `MuseScore_General.sf2` (MIT, ~215 MB) if no SoundFont is present.

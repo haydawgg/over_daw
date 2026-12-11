@@ -123,7 +123,11 @@ fn probe_youtube_duration(yt_dlp: &Path, url: &str) -> Option<f64> {
     let mut cmd = Command::new(yt_dlp);
     cmd.args([
         "--skip-download",
+        "--no-playlist",
+        "--ignore-config",
         "--no-warnings",
+        "--socket-timeout",
+        "15",
         "--print",
         "%(duration)s",
     ])
@@ -384,7 +388,8 @@ pub fn download_youtube(
     // Reject overlong videos from yt-dlp metadata before downloading any
     // media (a multi-hour video would otherwise write gigabytes to the
     // temp directory before the post-decode duration check could fire).
-    if let Some(duration_secs) = probe_youtube_duration(&yt_dlp, url)
+    let probed_duration = probe_youtube_duration(&yt_dlp, url);
+    if let Some(duration_secs) = probed_duration
         && duration_secs > MAX_PIPELINE_DURATION_SECS
     {
         return Err(duration_limit_error(duration_secs));
@@ -400,9 +405,20 @@ pub fn download_youtube(
     let mut cmd = Command::new(&yt_dlp);
     cmd.args([
         "--no-playlist",
+        "--ignore-config",
         "--no-warnings",
+        "--retries",
+        "10",
+        "--fragment-retries",
+        "10",
+        "--extractor-retries",
+        "5",
+        "--socket-timeout",
+        "15",
+        "--max-filesize",
+        "300M",
         "-f",
-        "bestaudio/best",
+        "bestaudio[abr>=128]/bestaudio[ext=m4a]/bestaudio/best[height<=720]",
         "-o",
     ])
     .arg(&template)
@@ -440,10 +456,14 @@ pub fn download_youtube(
         .args(["-t", format!("{MAX_PIPELINE_DURATION_SECS:.0}").as_str()])
         .args([
             "-vn",
+            "-map",
+            "0:a:0",
             "-ac",
             "2",
             "-ar",
             SEPARATION_SAMPLE_RATE.to_string().as_str(),
+            "-c:a",
+            "pcm_s16le",
             "-f",
             "wav",
         ])
@@ -460,6 +480,24 @@ pub fn download_youtube(
 
     if !wav.is_file() || std::fs::metadata(&wav).map_or(0, |m| m.len()) == 0 {
         return Err(msg("ffmpeg produced no WAV output"));
+    }
+    // Never silently truncate: when the duration probe failed and ffmpeg's
+    // `-t` cap produced an exactly-at-limit file, the source was almost
+    // certainly longer than the cap — report it instead of importing a
+    // plausible-looking 15-minute prefix.
+    if probed_duration.is_none() {
+        let wav_bytes = std::fs::metadata(&wav).map_or(0, |m| m.len());
+        let est_frames = wav_bytes.saturating_sub(44) / 4;
+        let cap_frames = (MAX_PIPELINE_DURATION_SECS as usize).saturating_sub(2)
+            * SEPARATION_SAMPLE_RATE as usize;
+        if est_frames >= cap_frames as u64 {
+            return Err(msg(format!(
+                "audio exceeded the {:.0}-minute pipeline limit and was \
+                 truncated (its duration could not be probed) — choose a \
+                 shorter source",
+                MAX_PIPELINE_DURATION_SECS / 60.0
+            )));
+        }
     }
     Ok(DownloadedAudio {
         _dir: dir,
@@ -566,6 +604,8 @@ fn resample_channel(
     // The 0.9 margin puts the transition below output Nyquist.
     let bandwidth = if ratio > 1.0 { 0.9 / ratio } else { 1.0 };
     let half_width = (32.0 / bandwidth).ceil() as i64; // input-frame radius
+    let (sin_step, cos_step) = (std::f64::consts::PI * bandwidth).sin_cos();
+    let (win_step_sin, win_step_cos) = (std::f64::consts::PI / half_width as f64).sin_cos();
     let mut output = vec![0.0_f32; out_frames];
     for (out_index, out_sample) in output.iter_mut().enumerate() {
         if out_index % 4_096 == 0
@@ -582,21 +622,52 @@ fn resample_channel(
         }
         let mut sum = 0.0_f64;
         let mut weight_sum = 0.0_f64;
+        // Trig recurrence: tap distances step by exactly 1.0, so both the
+        // sinc sine and the Hann cosine rotate by a constant angle per
+        // tap instead of calling libm `sin`/`cos` for every one of the
+        // ~145 taps per output sample. Phases renormalize every 32 taps
+        // to bound drift over the widest kernel.
+        let first_distance = start as f64 - center;
+        // `sin_cos` returns (sin, cos).
+        let (mut sinc_sin, mut sinc_cos) =
+            (std::f64::consts::PI * bandwidth * first_distance).sin_cos();
+        let (mut win_sin, mut win_cos) =
+            (std::f64::consts::PI * first_distance / half_width as f64).sin_cos();
         for (offset, &sample) in input[start..=end.min(input.len() - 1)].iter().enumerate() {
-            let distance = (start + offset) as f64 - center;
+            let distance = first_distance + offset as f64;
             // Hann-windowed sinc: sinc(π·B·d) · hann(d / half_width),
             // B = bandwidth above. Normalized by the weight sum below.
-            let window_phase = distance / half_width as f64;
-            let window = 0.5 + 0.5 * (std::f64::consts::PI * window_phase).cos();
+            let window = 0.5 + 0.5 * win_cos;
             let sinc_phase = std::f64::consts::PI * bandwidth * distance;
             let sinc = if sinc_phase.abs() < 1e-9 {
                 1.0
             } else {
-                sinc_phase.sin() / sinc_phase
+                sinc_sin / sinc_phase
             };
             let weight = sinc * window * bandwidth;
             sum += f64::from(sample) * weight;
             weight_sum += weight;
+            // Rotate both phases one tap forward.
+            let next_sinc_sin = sinc_sin * cos_step + sinc_cos * sin_step;
+            let next_sinc_cos = sinc_cos * cos_step - sinc_sin * sin_step;
+            sinc_sin = next_sinc_sin;
+            sinc_cos = next_sinc_cos;
+            let next_win_sin = win_sin * win_step_cos + win_cos * win_step_sin;
+            let next_win_cos = win_cos * win_step_cos - win_sin * win_step_sin;
+            win_sin = next_win_sin;
+            win_cos = next_win_cos;
+            if offset % 32 == 31 {
+                let sinc_len = (sinc_sin * sinc_sin + sinc_cos * sinc_cos).sqrt();
+                if sinc_len > 0.0 {
+                    sinc_sin /= sinc_len;
+                    sinc_cos /= sinc_len;
+                }
+                let win_len = (win_sin * win_sin + win_cos * win_cos).sqrt();
+                if win_len > 0.0 {
+                    win_sin /= win_len;
+                    win_cos /= win_len;
+                }
+            }
         }
         if weight_sum.abs() > 1e-12 {
             *out_sample = (sum / weight_sum) as f32;
@@ -605,9 +676,66 @@ fn resample_channel(
     Ok(output)
 }
 
-/// Prepares audio for stem separation: 44.1 kHz stereo.
+/// Applies one static, linked gain stage to `buffer` (same gain on every
+/// channel, so the stereo image and relative stem balance are preserved):
+/// boosts quiet sources toward `target_lufs` (capped at `max_boost_db`) but
+/// never past `ceiling` peak. A constant gain — never per-stem, never
+/// time-varying — so downstream models see the levels they were trained on
+/// regardless of the uploader's mastering (quiet acoustic upload vs
+/// brickwall pop). Silence passes through untouched.
+fn gain_stage(
+    buffer: &AudioBuffer,
+    target_lufs: Option<f32>,
+    max_boost_db: f32,
+    ceiling: f32,
+) -> AudioBuffer {
+    let peak = buffer
+        .channels
+        .iter()
+        .flat_map(|ch| ch.iter())
+        .fold(0.0_f32, |acc, &s| acc.max(s.abs()));
+    if !peak.is_finite() || peak < 1e-4 {
+        return AudioBuffer::new(buffer.sample_rate, buffer.channels.clone());
+    }
+    let ceiling_gain_db = (ceiling / peak).log10() * 20.0;
+    // Without a loudness target this stage is ceiling-only: never boost.
+    let mut gain_db = if target_lufs.is_some() {
+        ceiling_gain_db
+    } else {
+        ceiling_gain_db.min(0.0)
+    };
+    if let Some(target) = target_lufs {
+        let mut meter = crate::loudness::LoudnessMeter::new(buffer.sample_rate);
+        let left = &buffer.channels[0];
+        let right = buffer.channels.get(1).unwrap_or(left);
+        for (&l, &r) in left.iter().zip(right.iter()) {
+            meter.push_frame(l, r);
+        }
+        let lufs = meter.integrated_lufs();
+        if lufs.is_finite() {
+            gain_db = (target - lufs).min(max_boost_db).min(ceiling_gain_db);
+        }
+    }
+    let gain = 10.0_f32.powf(gain_db / 20.0);
+    if (gain - 1.0).abs() < 1e-6 {
+        return AudioBuffer::new(buffer.sample_rate, buffer.channels.clone());
+    }
+    AudioBuffer::new(
+        buffer.sample_rate,
+        buffer
+            .channels
+            .iter()
+            .map(|ch| ch.iter().map(|&s| s * gain).collect())
+            .collect(),
+    )
+}
+
+/// Prepares audio for stem separation: 44.1 kHz stereo, loudness-staged to
+/// ≈−14 LUFS (boost capped at +18 dB, peak ceiling −1 dBFS) so HTDemucs
+/// sees mastered-mix levels even from quiet uploads.
 pub fn prepare_for_separation(buffer: &AudioBuffer) -> Result<AudioBuffer> {
-    resample(buffer, SEPARATION_SAMPLE_RATE, 2)
+    let resampled = resample(buffer, SEPARATION_SAMPLE_RATE, 2)?;
+    Ok(gain_stage(&resampled, Some(-14.0), 18.0, 0.89))
 }
 
 /// [`prepare_for_separation`] with cooperative cancellation.
@@ -615,20 +743,26 @@ pub fn prepare_for_separation_with_cancel(
     buffer: &AudioBuffer,
     cancel: &AtomicBool,
 ) -> Result<AudioBuffer> {
-    resample_with_cancel(buffer, SEPARATION_SAMPLE_RATE, 2, Some(cancel))
+    let resampled = resample_with_cancel(buffer, SEPARATION_SAMPLE_RATE, 2, Some(cancel))?;
+    Ok(gain_stage(&resampled, Some(-14.0), 18.0, 0.89))
 }
 
-/// [`prepare_for_transcription`] with cooperative cancellation.
+/// [`prepare_for_transcription`] with cooperative cancellation. The
+/// transcription stage only ceilings (never boosts): stems are already
+/// gain-staged at separation, and boosting per-stem would inflate bleed in
+/// absent stems.
 pub fn prepare_for_transcription_with_cancel(
     buffer: &AudioBuffer,
     cancel: &AtomicBool,
 ) -> Result<AudioBuffer> {
-    resample_with_cancel(buffer, TRANSCRIPTION_SAMPLE_RATE, 1, Some(cancel))
+    let resampled = resample_with_cancel(buffer, TRANSCRIPTION_SAMPLE_RATE, 1, Some(cancel))?;
+    Ok(gain_stage(&resampled, None, 0.0, 0.89))
 }
 
 /// Prepares a stem for Basic Pitch / spectral transcription: 22.05 kHz mono.
 pub fn prepare_for_transcription(buffer: &AudioBuffer) -> Result<AudioBuffer> {
-    resample(buffer, TRANSCRIPTION_SAMPLE_RATE, 1)
+    let resampled = resample(buffer, TRANSCRIPTION_SAMPLE_RATE, 1)?;
+    Ok(gain_stage(&resampled, None, 0.0, 0.89))
 }
 
 #[cfg(test)]
@@ -665,6 +799,48 @@ mod tests {
         );
         assert!(remix_channels(&[], 2).is_empty());
         assert!(remix_channels(&three, 0).is_empty());
+    }
+
+    #[test]
+    fn resample_channel_recurrence_matches_direct_trig() {
+        // Independent oracle: the same Hann-windowed sinc computed with a
+        // libm sin/cos call per tap must agree with the recurrence path.
+        let input: Vec<f32> = (0..4410)
+            .map(|i| {
+                (TAU * 440.0 * i as f32 / 44_100.0).sin() * 0.6
+                    + (TAU * 123.0 * i as f32 / 44_100.0).sin() * 0.3
+            })
+            .collect();
+        let got = resample_channel(&input, 44_100, 22_050, 2205, None).unwrap();
+        let ratio = 2.0_f64;
+        let bandwidth = 0.9 / ratio;
+        let half_width = (32.0 / bandwidth).ceil() as i64;
+        for (out_index, &sample) in got.iter().enumerate() {
+            let center = out_index as f64 * ratio;
+            let start = (center - half_width as f64).ceil().max(0.0) as usize;
+            let end =
+                ((center + half_width as f64).floor() as usize).min(input.len().saturating_sub(1));
+            let (mut sum, mut weight_sum) = (0.0_f64, 0.0_f64);
+            for (offset, &value) in input[start..=end].iter().enumerate() {
+                let distance = (start + offset) as f64 - center;
+                let window =
+                    0.5 + 0.5 * (std::f64::consts::PI * distance / half_width as f64).cos();
+                let phase = std::f64::consts::PI * bandwidth * distance;
+                let sinc = if phase.abs() < 1e-9 {
+                    1.0
+                } else {
+                    phase.sin() / phase
+                };
+                let weight = sinc * window * bandwidth;
+                sum += f64::from(value) * weight;
+                weight_sum += weight;
+            }
+            let expected = (sum / weight_sum) as f32;
+            assert!(
+                (sample - expected).abs() < 1e-4,
+                "output {out_index}: recurrence {sample} vs direct {expected}"
+            );
+        }
     }
 
     #[test]
@@ -822,6 +998,44 @@ mod tests {
         assert_eq!(parse_duration_probe(""), None);
         assert_eq!(parse_duration_probe("-3"), None);
         assert_eq!(parse_duration_probe("1e999"), None);
+    }
+
+    #[test]
+    fn separation_prep_boosts_quiet_audio_and_ceilings_loud_audio() {
+        let peak_of = |buf: &AudioBuffer| {
+            buf.channels
+                .iter()
+                .flat_map(|ch| ch.iter())
+                .fold(0.0_f32, |acc, &s| acc.max(s.abs()))
+        };
+        // Quiet (0.01 peak) stereo sine: boosted toward -14 LUFS, ceilinged.
+        let quiet = sine(44_100, 44_100 * 2, 440.0, 0.01);
+        let quiet_prep = prepare_for_separation(&quiet).unwrap();
+        let quiet_peak = peak_of(&quiet_prep);
+        assert!(
+            quiet_peak > 0.05 && quiet_peak <= 0.89,
+            "quiet boosted into a sane range, got {quiet_peak}"
+        );
+        // Hot float sine (2.0 peak): ceilinged to <= 0.89.
+        let hot = sine(44_100, 44_100, 440.0, 2.0);
+        let hot_prep = prepare_for_separation(&hot).unwrap();
+        assert!(
+            peak_of(&hot_prep) <= 0.89 + 1e-4,
+            "hot ceilinged, got {}",
+            peak_of(&hot_prep)
+        );
+        // Transcription prep never boosts: quiet stays quiet, hot ceilings.
+        let quiet_mono = prepare_for_transcription(&quiet).unwrap();
+        assert!(
+            peak_of(&quiet_mono) < 0.02,
+            "no boost in transcription prep"
+        );
+        let hot_mono = prepare_for_transcription(&hot).unwrap();
+        assert!(peak_of(&hot_mono) <= 0.89 + 1e-4, "transcription ceilinged");
+        // Silence passes through without NaN/gain explosion.
+        let silent = sine(44_100, 4_410, 440.0, 0.0);
+        let silent_prep = prepare_for_separation(&silent).unwrap();
+        assert_eq!(peak_of(&silent_prep), 0.0);
     }
 
     #[test]
