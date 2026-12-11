@@ -1616,6 +1616,23 @@ impl DawApp {
         loop_span: Option<(u64, u64)>,
         ui_time: f64,
     ) -> Result<(), ()> {
+        // Validate placement before writing any WAV: the target track may
+        // have been deleted/frozen while recording (the delete/freeze
+        // guards only cover the primary session track). Callers park the
+        // samples in memory on failure, so nothing is lost — but a WAV
+        // written here first would be orphaned by every failed retry.
+        if !self
+            .project
+            .track(track_id)
+            .is_some_and(|track| track.accepts_clips())
+        {
+            self.set_status(
+                "Recording couldn't be saved — its track no longer accepts clips",
+                true,
+                ui_time,
+            );
+            return Err(());
+        }
         let frames = samples.len() / 2;
         let track_name = self
             .project
@@ -2632,6 +2649,35 @@ mod tests {
         assert_eq!(app.project.track(track_id).unwrap().audio_clips.len(), 1);
         assert_eq!(app.project.track(extra_id).unwrap().audio_clips.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commit_take_to_missing_track_writes_no_orphan_wav() {
+        // The recording guards only check the primary session track, so
+        // an extra_audio track can be deleted/frozen mid-take. The commit
+        // must then fail before writing any WAV (the caller parks the
+        // samples in memory for Retry), never orphaning files that each
+        // retry would rewrite.
+        let mut app = DawApp::new();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("take.wav");
+        let result = app.commit_audio_take(
+            999_999,
+            0,
+            &[0.25; 200],
+            48_000,
+            0,
+            Some(&path),
+            false,
+            &[],
+            None,
+            0.0,
+        );
+        assert!(result.is_err(), "missing target track rejects the commit");
+        assert!(
+            !path.exists(),
+            "no WAV may be written when the take cannot be placed"
+        );
     }
 
     #[test]
