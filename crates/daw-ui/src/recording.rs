@@ -2045,9 +2045,9 @@ impl DawApp {
             }
         }
         if punch_stop {
-            if self.finish_recording(ui_time, true) {
-                self.update_dirty_state();
-            }
+            // Auto-stop is still a recording finish: commit it as one
+            // undoable edit like a manual stop, not a bare dirty flag.
+            self.finish_recording_as_edit(ui_time);
             let cmd_tx = self.channels.as_mut().map(|c| &mut c.cmd_tx);
             self.transport
                 .set_playing(&mut self.project.transport, false, cmd_tx);
@@ -2631,6 +2631,66 @@ mod tests {
         assert!(app.recording.unsaved_takes.is_empty());
         assert_eq!(app.project.track(track_id).unwrap().audio_clips.len(), 1);
         assert_eq!(app.project.track(extra_id).unwrap().audio_clips.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn punch_out_stop_lands_take_as_one_undoable_edit() {
+        let mut app = DawApp::new();
+        let track_id = app.project.tracks[0].id;
+        let dir =
+            std::env::temp_dir().join(format!("overdaw-punch-out-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        app.current_project_path = Some(dir.join("Song.overdaw.json"));
+        // No live input device in tests: pre-seed the open-failure cache so
+        // poll_recording's update_live_input does not try to open one.
+        app.recording.input_failure = Some((
+            app.recording.input_device.clone(),
+            app.selected_host_id,
+            None,
+        ));
+        app.recording.session = Some(RecordSession {
+            track_id,
+            phase: RecordPhase::Recording {
+                start_tick: 0,
+                active_notes: HashMap::new(),
+                notes: Vec::new(),
+                control_events: Vec::new(),
+                loop_len_ticks: 0,
+                wrap_count: 0,
+                last_raw_tick: 0,
+                prev_playhead_tick: 0,
+                audio_pass_frames: Vec::new(),
+            },
+            audio: Some(AudioTake {
+                samples: vec![0.25; 48_000 * 2],
+                started: true,
+                sample_rate: 48_000,
+                dropped_at_start: 0,
+                dropped_seen: 0,
+                errors_at_start: 0,
+                pass_frames: Vec::new(),
+            }),
+        });
+        app.recording.punch_out_tick = Some(960);
+        app.transport.playhead_tick = 960;
+        let undo_before = app.history.undo_len();
+
+        let ctx = egui::Context::default();
+        app.poll_recording(&ctx, 0.0);
+
+        assert!(app.recording.session.is_none(), "punch-out stopped the take");
+        assert_eq!(
+            app.project.track(track_id).unwrap().audio_clips.len(),
+            1,
+            "take landed"
+        );
+        assert_eq!(
+            app.history.undo_len(),
+            undo_before + 1,
+            "auto-stopped take is its own undo step"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
