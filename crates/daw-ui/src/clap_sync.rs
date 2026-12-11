@@ -260,18 +260,19 @@ impl DawApp {
     /// Folds the live state of every plug-in whose state may have changed
     /// (see `LoadedClapPlugin::save_state_if_dirty`) into the project. Cheap
     /// when nothing changed: no `save_state` call, no blob copy.
-    pub(crate) fn snapshot_clap_states_into_project(&mut self) {
-        self.snapshot_clap_states(false);
+    pub(crate) fn snapshot_clap_states_into_project(&mut self) -> Vec<ClapStateSaveFailure> {
+        self.snapshot_clap_states(false)
     }
 
     /// Like [`Self::snapshot_clap_states_into_project`] but saves every
     /// mounted plug-in, for durable writes (save, recovery, export, render)
     /// that must not trust plug-ins to report `mark_dirty`.
-    pub(crate) fn snapshot_all_clap_states_into_project(&mut self) {
-        self.snapshot_clap_states(true);
+    pub(crate) fn snapshot_all_clap_states_into_project(&mut self) -> Vec<ClapStateSaveFailure> {
+        self.snapshot_clap_states(true)
     }
 
-    fn snapshot_clap_states(&mut self, force: bool) {
+    fn snapshot_clap_states(&mut self, force: bool) -> Vec<ClapStateSaveFailure> {
+        let mut failures = Vec::new();
         // Read every slot first and write back only the blobs that changed, so tracks
         // still shared with undo snapshots are not copied for nothing.
         let mut changes = Vec::new();
@@ -291,15 +292,25 @@ impl DawApp {
                 .into_iter()
                 .chain(effects)
             {
-                if let Some(rec) = self.clap.mounted.get_mut(&(track.id, role))
-                    && rec.config.bundle_path == cfg.bundle_path
-                    && rec.config.plugin_id == cfg.plugin_id
-                    && rec.config.state_blob == cfg.state_blob
-                    && let Some(loaded) = self.clap.instances.get_mut(&rec.instance_id)
-                    && let Some(Ok(blob)) = save_if_needed(loaded, force)
-                    && let blob = compact_with(&cfg.plugin_id, blob, &rec.config.state_blob)
-                    && cfg.state_blob.as_ref() != blob.as_slice()
+                let Some(rec) = self.clap.mounted.get_mut(&(track.id, role)) else {
+                    continue;
+                };
+                if rec.config.bundle_path != cfg.bundle_path
+                    || rec.config.plugin_id != cfg.plugin_id
+                    || rec.config.state_blob != cfg.state_blob
                 {
+                    continue;
+                }
+                let Some(loaded) = self.clap.instances.get_mut(&rec.instance_id) else {
+                    continue;
+                };
+                let result = save_if_needed(loaded, force).map(|r| r.map_err(|e| e.to_string()));
+                let Some(blob) = apply_snapshot_result(&mut failures, &cfg.plugin_id, result)
+                else {
+                    continue;
+                };
+                let blob = compact_with(&cfg.plugin_id, blob, &rec.config.state_blob);
+                if cfg.state_blob.as_ref() != blob.as_slice() {
                     rec.config.state_blob = blob.into();
                     changes.push((track_index, role, rec.config.state_blob.clone()));
                 }
@@ -319,15 +330,24 @@ impl DawApp {
         let mut master_changes = Vec::new();
         for (index, cfg) in self.project.master_effects.iter().enumerate() {
             let role = ClapPluginRole::Effect(index as u8);
-            if let Some(rec) = self.clap.mounted.get_mut(&(daw_core::MASTER_BUS_ID, role))
-                && rec.config.bundle_path == cfg.bundle_path
-                && rec.config.plugin_id == cfg.plugin_id
-                && rec.config.state_blob == cfg.state_blob
-                && let Some(loaded) = self.clap.instances.get_mut(&rec.instance_id)
-                && let Some(Ok(blob)) = save_if_needed(loaded, force)
-                && let blob = compact_with(&cfg.plugin_id, blob, &rec.config.state_blob)
-                && cfg.state_blob.as_ref() != blob.as_slice()
+            let Some(rec) = self.clap.mounted.get_mut(&(daw_core::MASTER_BUS_ID, role)) else {
+                continue;
+            };
+            if rec.config.bundle_path != cfg.bundle_path
+                || rec.config.plugin_id != cfg.plugin_id
+                || rec.config.state_blob != cfg.state_blob
             {
+                continue;
+            }
+            let Some(loaded) = self.clap.instances.get_mut(&rec.instance_id) else {
+                continue;
+            };
+            let result = save_if_needed(loaded, force).map(|r| r.map_err(|e| e.to_string()));
+            let Some(blob) = apply_snapshot_result(&mut failures, &cfg.plugin_id, result) else {
+                continue;
+            };
+            let blob = compact_with(&cfg.plugin_id, blob, &rec.config.state_blob);
+            if cfg.state_blob.as_ref() != blob.as_slice() {
                 rec.config.state_blob = blob.into();
                 master_changes.push((index, rec.config.state_blob.clone()));
             }
@@ -337,6 +357,7 @@ impl DawApp {
                 cfg.state_blob = blob;
             }
         }
+        failures
     }
 
     pub(crate) fn sync_clap_plugins_to_engine(&mut self, ui_time: Option<f64>) {
@@ -590,5 +611,94 @@ fn save_if_needed(
         Some(loaded.save_state_clearing_dirty())
     } else {
         loaded.save_state_if_dirty()
+    }
+}
+
+/// A plug-in whose `state.save` failed during a snapshot. Durable-write
+/// paths (save, export) surface these instead of silently writing the
+/// project's stale state blob and marking the project clean.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ClapStateSaveFailure {
+    pub plugin_id: String,
+    pub error: String,
+}
+
+/// Folds one plug-in save attempt into `failures`: `Ok` yields the blob,
+/// `Err` is recorded (never silently dropped), `None` (plug-in not dirty)
+/// is skipped without a failure.
+fn apply_snapshot_result(
+    failures: &mut Vec<ClapStateSaveFailure>,
+    plugin_id: &str,
+    result: Option<Result<Vec<u8>, String>>,
+) -> Option<Vec<u8>> {
+    match result {
+        Some(Ok(blob)) => Some(blob),
+        Some(Err(error)) => {
+            failures.push(ClapStateSaveFailure {
+                plugin_id: plugin_id.to_owned(),
+                error,
+            });
+            None
+        }
+        None => None,
+    }
+}
+
+/// Abort message for durable writes when any plug-in state failed to
+/// save. Callers return before writing and before clearing the dirty
+/// flag or recovery snapshot.
+pub(crate) fn snapshot_abort_message(failures: &[ClapStateSaveFailure]) -> Option<String> {
+    failures.first().map(|failure| {
+        format!(
+            "Couldn't save plug-in state for {}: {} — nothing was written. \
+             Fix or reload the plug-in, then save again",
+            failure.plugin_id, failure.error
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_errors_propagate_and_block_durable_save() {
+        let mut failures = Vec::new();
+        // Err is recorded with its slot, not silently dropped.
+        assert_eq!(
+            apply_snapshot_result(
+                &mut failures,
+                "org.example.bad",
+                Some(Err("state.save exploded".to_owned())),
+            ),
+            None
+        );
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].plugin_id, "org.example.bad");
+        assert!(
+            failures[0].error.contains("exploded"),
+            "error text preserved: {}",
+            failures[0].error
+        );
+        // Ok passes the blob through; None (clean plug-in) records nothing.
+        assert_eq!(
+            apply_snapshot_result(&mut failures, "org.example.good", Some(Ok(vec![1, 2, 3]))),
+            Some(vec![1, 2, 3])
+        );
+        assert_eq!(
+            apply_snapshot_result(&mut failures, "org.example.clean", None),
+            None
+        );
+        assert_eq!(failures.len(), 1, "only the real failure is recorded");
+        // Durable-save gate: a recorded failure blocks the write (callers
+        // return before clearing dirty/recovery); no failure passes.
+        let message =
+            snapshot_abort_message(&failures).expect("recorded failure must block durable save");
+        assert!(
+            message.contains("org.example.bad"),
+            "names the plug-in: {message}"
+        );
+        assert!(message.contains("exploded"), "carries the error: {message}");
+        assert!(snapshot_abort_message(&[]).is_none());
     }
 }
