@@ -156,6 +156,16 @@ struct TrackChannel {
     /// it reaches its return when that return's latest input does. Sends
     /// tap at the node's output time, *before* the output-edge delay.
     send_delays: [CompensationDelay; MAX_RETURNS],
+    /// One re-timing line per insert sidechain: delays the source tap
+    /// from `out_time[source]` to this insert's input time (see
+    /// [`PathLatencies::sc_delay`]). Growable like send lines.
+    sc_delays: [CompensationDelay; daw_core::MAX_TRACK_EFFECTS],
+    /// Source track each `sc_delays` line is aligned for; a routing
+    /// change resets the line so stale samples cannot bleed through.
+    sc_sources: [u64; daw_core::MAX_TRACK_EFFECTS],
+    /// Main-path line applying the cumulative extra delay inserts with
+    /// early sidechains require (see [`PathLatencies::sc_main_delay`]).
+    sc_main_delay: CompensationDelay,
     /// Offline engines grow a too-short line in place before using it
     /// (allocation is fine off the audio callback); live engines request
     /// growth from the host instead.
@@ -264,9 +274,10 @@ struct TrackParams {
 pub(crate) const MAX_PATH_LATENCY: usize = 2 * MAX_CHAIN_LATENCY;
 
 /// Maximum capacity of each channel delay line: dry, output edge, stem
-/// alignment, then one per send slot.
-const DELAY_LINE_MAX: [usize; 3 + MAX_RETURNS] = {
-    let mut lines = [MAX_PATH_LATENCY; 3 + MAX_RETURNS];
+/// alignment, one per send slot, then one per insert sidechain plus the
+/// sidechain main-path line.
+const DELAY_LINE_MAX: [usize; 3 + MAX_RETURNS + daw_core::MAX_TRACK_EFFECTS + 1] = {
+    let mut lines = [MAX_PATH_LATENCY; 3 + MAX_RETURNS + daw_core::MAX_TRACK_EFFECTS + 1];
     lines[0] = MAX_PLUGIN_LATENCY;
     lines
 };
@@ -286,6 +297,14 @@ struct PathLatencies {
     out_delay: [u32; MAX_TRACKS],
     /// Delay applied to each send edge (indexed like `TrackChannel::sends`).
     send_delay: [[u32; MAX_RETURNS]; MAX_TRACKS],
+    /// Per-insert sidechain re-timing: delay to apply to the source tap
+    /// so it lands at this insert's input time. Zero when the tap would
+    /// need negative delay (see `sc_main_delay`).
+    sc_delay: [[i32; daw_core::MAX_TRACK_EFFECTS]; MAX_TRACKS],
+    /// Cumulative main-path delay that must be in effect *before* insert
+    /// `fx` for its sidechain to align (the consumer's own latency in
+    /// `out_time` includes the final total).
+    sc_main_delay: [[u32; daw_core::MAX_TRACK_EFFECTS]; MAX_TRACKS],
     /// Arrival of every path at the master bus (= reported mix latency).
     master: u32,
     /// Some chain or path was longer than the compensation buffers.
@@ -295,12 +314,20 @@ struct PathLatencies {
 impl TrackChannel {
     /// The channel's delay lines, indexed like [`DELAY_LINE_MAX`].
     fn delay_line_mut(&mut self, line: u8) -> Option<&mut CompensationDelay> {
-        Some(match line {
-            0 => &mut self.dry_compensation,
-            1 => &mut self.track_compensation,
-            2 => &mut self.return_alignment,
-            n => self.send_delays.get_mut(usize::from(n) - 3)?,
-        })
+        let line = usize::from(line);
+        match line {
+            0 => Some(&mut self.dry_compensation),
+            1 => Some(&mut self.track_compensation),
+            2 => Some(&mut self.return_alignment),
+            n if n < 3 + MAX_RETURNS => self.send_delays.get_mut(n - 3),
+            n if n < 3 + MAX_RETURNS + daw_core::MAX_TRACK_EFFECTS => {
+                self.sc_delays.get_mut(n - (3 + MAX_RETURNS))
+            }
+            n if n == 3 + MAX_RETURNS + daw_core::MAX_TRACK_EFFECTS => {
+                Some(&mut self.sc_main_delay)
+            }
+            _ => None,
+        }
     }
 
     /// Frames reserved by the compensation lines (live engines start at 0).
@@ -324,6 +351,11 @@ impl TrackChannel {
         for line in &mut self.send_delays {
             line.reset();
         }
+        for line in &mut self.sc_delays {
+            line.reset();
+        }
+        self.sc_main_delay.reset();
+        self.sc_sources = [0; daw_core::MAX_TRACK_EFFECTS];
     }
 
     fn new(sample_rate: u32, growable: bool) -> Self {
@@ -346,6 +378,9 @@ impl TrackChannel {
             // Send edges are sparse: offline engines size them on first use
             // instead of reserving 8 worst-case lines per channel.
             send_delays: std::array::from_fn(|_| CompensationDelay::growable()),
+            sc_delays: std::array::from_fn(|_| CompensationDelay::growable()),
+            sc_sources: [0; daw_core::MAX_TRACK_EFFECTS],
+            sc_main_delay: CompensationDelay::growable(),
             inline_growth: !growable,
             volume: 0.8,
             pan: 0.0,
@@ -507,6 +542,10 @@ struct TrackMixer {
     /// Frames accumulated into the channels' `master_sc_*` buffers for the
     /// current outer chunk (see `begin_master_sidechain_chunk`).
     master_sc_frames: usize,
+    /// Frame count of the previous `render_chunk` sub-slice. A pass-0
+    /// consumer sidechaining from a group/return hears that sub-slice's
+    /// tap, stale by exactly this many frames (see `path_latencies`).
+    last_render_frames: usize,
     /// One re-timing line per master insert. A master sidechain tap is
     /// captured at the source's output time; these lines delay it to the
     /// insert's input (master arrival plus every earlier master insert's
@@ -599,6 +638,7 @@ impl TrackMixer {
             send_scratch_r: vec![0.0; MAX_BLOCK_FRAMES],
             sc_scratch_r: vec![0.0; MAX_BLOCK_FRAMES],
             master_sc_frames: 0,
+            last_render_frames: 0,
             // Sized for the longest path plus the whole master insert rack;
             // allocated with the engine, never on the audio callback.
             master_sc_delays: std::array::from_fn(|_| {
@@ -699,10 +739,12 @@ impl TrackMixer {
             out_time: [0; MAX_TRACKS],
             out_delay: [0; MAX_TRACKS],
             send_delay: [[0; MAX_RETURNS]; MAX_TRACKS],
+            sc_delay: [[0; daw_core::MAX_TRACK_EFFECTS]; MAX_TRACKS],
+            sc_main_delay: [[0; daw_core::MAX_TRACK_EFFECTS]; MAX_TRACKS],
             master: 0,
             capped: false,
         };
-        let mut own = [0_u32; MAX_TRACKS];
+        let mut own_base = [0_u32; MAX_TRACKS];
         let mut target = [usize::MAX; MAX_TRACKS];
         let mut sends = [[usize::MAX; MAX_RETURNS]; MAX_TRACKS];
         let mut deps = [0_u64; MAX_TRACKS];
@@ -738,7 +780,7 @@ impl TrackMixer {
                     instrument + effects
                 };
                 paths.capped |= chain > MAX_CHAIN_LATENCY;
-                own[idx] = chain.min(MAX_CHAIN_LATENCY) as u32;
+                own_base[idx] = chain.min(MAX_CHAIN_LATENCY) as u32;
             }
             if let Some(bus) = bus_slot(slot.output_bus, false).filter(|&bus| bus != idx) {
                 target[idx] = bus;
@@ -753,28 +795,108 @@ impl TrackMixer {
                 }
             }
         }
-        // Kahn's order over bitmasks (cycle: take the first remaining node).
-        let mut visited = 0_u64;
+        // Sidechain main-path extras feed back into `own` (a consumer
+        // that must delay its main path for an early sidechain is a
+        // later node for everyone downstream), so iterate the timing
+        // computation to a fixed point (bounded; mutually dependent
+        // sidechains settle within a few passes or keep the last pass).
+        let mut own_extra = [0_u32; MAX_TRACKS];
         let in_use = |idx: usize| self.channels[idx].in_use;
         let total = (0..count).filter(|&idx| in_use(idx)).count();
-        for _ in 0..total {
-            let next = (0..count)
-                .find(|&idx| in_use(idx) && visited & (1 << idx) == 0 && deps[idx] & !visited == 0)
-                .or_else(|| (0..count).find(|&idx| in_use(idx) && visited & (1 << idx) == 0));
-            let Some(idx) = next else { break };
-            visited |= 1 << idx;
-            let out = paths.arrival[idx].saturating_add(own[idx]);
-            paths.out_time[idx] = out;
-            if target[idx] != usize::MAX {
-                let bus = target[idx];
-                paths.arrival[bus] = paths.arrival[bus].max(out);
-            } else {
-                paths.master = paths.master.max(out);
+        for _iteration in 0..6 {
+            let mut own = [0_u32; MAX_TRACKS];
+            for idx in 0..count {
+                own[idx] = own_base[idx].saturating_add(own_extra[idx]);
             }
-            for &ret in &sends[idx] {
-                if ret != usize::MAX {
-                    paths.arrival[ret] = paths.arrival[ret].max(out);
+            paths.arrival = [0; MAX_TRACKS];
+            paths.out_time = [0; MAX_TRACKS];
+            paths.master = 0;
+            // Kahn's order over bitmasks (cycle: take the first remaining node).
+            let mut visited = 0_u64;
+            for _ in 0..total {
+                let next = (0..count)
+                    .find(|&idx| {
+                        in_use(idx) && visited & (1 << idx) == 0 && deps[idx] & !visited == 0
+                    })
+                    .or_else(|| (0..count).find(|&idx| in_use(idx) && visited & (1 << idx) == 0));
+                let Some(idx) = next else { break };
+                visited |= 1 << idx;
+                let out = paths.arrival[idx].saturating_add(own[idx]);
+                paths.out_time[idx] = out;
+                if target[idx] != usize::MAX {
+                    let bus = target[idx];
+                    paths.arrival[bus] = paths.arrival[bus].max(out);
+                } else {
+                    paths.master = paths.master.max(out);
                 }
+                for &ret in &sends[idx] {
+                    if ret != usize::MAX {
+                        paths.arrival[ret] = paths.arrival[ret].max(out);
+                    }
+                }
+            }
+            // Per-insert sidechain alignment. Insert `fx` on slot `idx`
+            // processes its main audio at
+            // `arrival[idx] + prefix(fx) + main_extra`, while the source
+            // tap sits at `out_time[src]` (minus the previous sub-slice
+            // when the tap is stale: pass-0 consumer of a group/return
+            // source, or a track sidechaining from itself — both read
+            // last sub-slice's tap because the snapshot lands after the
+            // inserts). A positive remainder delays the tap; a negative
+            // one grows the main-path delay instead.
+            let mut changed = false;
+            for idx in 0..count {
+                paths.sc_delay[idx] = [0; daw_core::MAX_TRACK_EFFECTS];
+                paths.sc_main_delay[idx] = [0; daw_core::MAX_TRACK_EFFECTS];
+                if !in_use(idx) || self.channels[idx].frozen {
+                    continue;
+                }
+                let slot = &self.channels[idx];
+                let cons_pass = u8::from(slot.is_return || slot.is_group);
+                let mut main_extra: i64 = 0;
+                for fx in 0..daw_core::MAX_TRACK_EFFECTS {
+                    paths.sc_main_delay[idx][fx] = main_extra.max(0) as u32;
+                    let source_id = self.clap_rack.sidechain_source(slot.track_id, fx);
+                    if source_id == 0 {
+                        continue;
+                    }
+                    let Some(src_idx) = self
+                        .channels
+                        .iter()
+                        .position(|c| c.in_use && c.track_id == source_id)
+                    else {
+                        continue;
+                    };
+                    let src_pass = u8::from(
+                        self.channels[src_idx].is_return || self.channels[src_idx].is_group,
+                    );
+                    let stale = if src_idx == idx || (src_pass == 1 && cons_pass == 0) {
+                        self.last_render_frames as i64
+                    } else {
+                        0
+                    };
+                    let src_out = paths.out_time[src_idx] as i64 - stale;
+                    let prefix = self.clap_rack.effect_input_latency(slot.track_id, fx) as i64;
+                    let mut needed = paths.arrival[idx] as i64 + prefix + main_extra - src_out;
+                    if needed < 0 {
+                        main_extra += -needed;
+                        paths.sc_main_delay[idx][fx] = main_extra.max(0) as u32;
+                        needed = 0;
+                    }
+                    if needed > MAX_PATH_LATENCY as i64 {
+                        paths.capped = true;
+                        needed = MAX_PATH_LATENCY as i64;
+                    }
+                    paths.sc_delay[idx][fx] = needed as i32;
+                }
+                let total_extra = main_extra.max(0) as u32;
+                if own_extra[idx] != total_extra {
+                    own_extra[idx] = total_extra;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
             }
         }
         if paths.master as usize > MAX_PATH_LATENCY {
@@ -2220,9 +2342,31 @@ impl NoteSink for TrackMixer {
                         frames,
                     );
                     // Insert effects, each with an optional sidechain tap read
-                    // from the source channel's rendered output this block.
+                    // from the source channel's rendered output this block,
+                    // re-timed to this insert's input (`PathLatencies`).
+                    let mut applied_main_delay = 0_u32;
                     for fx_index in 0..daw_core::MAX_TRACK_EFFECTS {
                         let source_id = self.clap_rack.sidechain_source(track_id, fx_index);
+                        // Main-path delay for early sidechains: apply only
+                        // the increment since the previous insert.
+                        let want_main = if slot_index < MAX_TRACKS {
+                            paths.sc_main_delay[slot_index][fx_index]
+                        } else {
+                            0
+                        };
+                        if want_main > applied_main_delay {
+                            let delta = (want_main - applied_main_delay) as usize;
+                            let slot = &mut self.channels[slot_index];
+                            if slot.inline_growth {
+                                slot.sc_main_delay.grow_inline(delta, MAX_PATH_LATENCY);
+                            }
+                            slot.sc_main_delay.process(
+                                delta,
+                                &mut self.scratch_l[..frames],
+                                &mut self.scratch_r[..frames],
+                            );
+                            applied_main_delay = want_main;
+                        }
                         let sidechain = if source_id != 0 {
                             match self
                                 .channels
@@ -2230,20 +2374,54 @@ impl NoteSink for TrackMixer {
                                 .position(|c| c.in_use && c.track_id == source_id)
                             {
                                 Some(src_index) => {
+                                    {
+                                        let consumer = &mut self.channels[slot_index];
+                                        if consumer.sc_sources[fx_index] != source_id {
+                                            consumer.sc_delays[fx_index].reset();
+                                            consumer.sc_sources[fx_index] = source_id;
+                                        }
+                                    }
                                     self.sc_scratch_l[..frames].copy_from_slice(
                                         &self.channels[src_index].sc_tap_l[..frames],
                                     );
                                     self.sc_scratch_r[..frames].copy_from_slice(
                                         &self.channels[src_index].sc_tap_r[..frames],
                                     );
+                                    let delay = if slot_index < MAX_TRACKS {
+                                        paths.sc_delay[slot_index][fx_index].max(0) as usize
+                                    } else {
+                                        0
+                                    };
+                                    let consumer = &mut self.channels[slot_index];
+                                    if consumer.inline_growth {
+                                        consumer.sc_delays[fx_index]
+                                            .grow_inline(delay, MAX_PATH_LATENCY);
+                                    }
+                                    consumer.sc_delays[fx_index].process(
+                                        delay,
+                                        &mut self.sc_scratch_l[..frames],
+                                        &mut self.sc_scratch_r[..frames],
+                                    );
                                     Some((
                                         &self.sc_scratch_l[..frames] as &[f32],
                                         &self.sc_scratch_r[..frames] as &[f32],
                                     ))
                                 }
-                                None => None,
+                                None => {
+                                    let consumer = &mut self.channels[slot_index];
+                                    if consumer.sc_sources[fx_index] != 0 {
+                                        consumer.sc_delays[fx_index].reset();
+                                        consumer.sc_sources[fx_index] = 0;
+                                    }
+                                    None
+                                }
                             }
                         } else {
+                            let consumer = &mut self.channels[slot_index];
+                            if consumer.sc_sources[fx_index] != 0 {
+                                consumer.sc_delays[fx_index].reset();
+                                consumer.sc_sources[fx_index] = 0;
+                            }
                             None
                         };
                         self.clap_rack.process_effect_at(
@@ -2575,6 +2753,7 @@ impl NoteSink for TrackMixer {
         if !monitored && let Some(feed) = &mut self.monitor {
             feed.discard();
         }
+        self.last_render_frames = frames;
     }
 }
 
@@ -7461,6 +7640,173 @@ mod tests {
         );
         drop(engine);
         drop(loaded);
+    }
+
+    #[test]
+    fn track_sidechain_taps_are_retimed_per_insert() {
+        use crate::clap_host::LoadedClapPlugin;
+
+        // TestGainEffectPlugin<37>: every latency node below delays 37
+        // frames, so all alignments are exact integers.
+        let entry = crate::clap_host::tests::load_latency_entry();
+        let load = |role| {
+            LoadedClapPlugin::load_from_entry(
+                &entry,
+                "/virtual/latency.clap",
+                "org.overdaw.test.latency",
+                "Test Delay",
+                role,
+                48_000,
+                MAX_BLOCK_FRAMES,
+                None,
+            )
+            .unwrap()
+        };
+        let slot_of = |engine: &AudioEngine, track_id: u64| {
+            engine
+                .mixer
+                .channels
+                .iter()
+                .position(|c| c.in_use && c.track_id == track_id)
+                .expect("track slot")
+        };
+        let settle = |engine: &mut AudioEngine| {
+            let mut output = vec![0.0_f32; 512 * 2];
+            engine.render_interleaved_f32(&mut output, 2);
+        };
+
+        // A: consumer has an earlier latent insert (37) before the
+        // sidechained one; the tap must be delayed by exactly that.
+        {
+            let mut project = Project::demo_4bar();
+            let cons = project.tracks[0].id;
+            let src = project.add_track("Src").unwrap();
+            let (loaded_a, node_a) = load(ClapPluginRole::Effect(0));
+            let (loaded_b, node_b) = load(ClapPluginRole::Effect(1));
+            let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+            for (role, node) in [
+                (ClapPluginRole::Effect(0), node_a),
+                (ClapPluginRole::Effect(1), node_b),
+            ] {
+                channels
+                    .clap_cmd_tx
+                    .push(ClapTrackCommand::SetNode {
+                        track_id: cons,
+                        role,
+                        node: Some(node),
+                    })
+                    .unwrap();
+            }
+            channels
+                .clap_cmd_tx
+                .push(ClapTrackCommand::SetSidechain {
+                    track_id: cons,
+                    role: ClapPluginRole::Effect(1),
+                    source_track_id: Some(src),
+                })
+                .unwrap();
+            settle(&mut engine);
+            let paths = engine.mixer.path_latencies();
+            let idx = slot_of(&engine, cons);
+            assert_eq!(paths.sc_delay[idx][1], 37, "tap delayed by earlier insert");
+            assert_eq!(paths.sc_main_delay[idx][1], 0);
+            assert_eq!(paths.out_time[idx], 74, "two latent inserts, no extra");
+            drop(engine);
+            drop((loaded_a, loaded_b));
+        }
+
+        // B: latent source (37) feeding a sidechain whose consumer insert
+        // is first: the tap would be late, so the main path takes the
+        // extra 37 (and the path model charges it to the consumer).
+        {
+            let mut project = Project::demo_4bar();
+            let cons = project.tracks[0].id;
+            let src = project.add_track("Src").unwrap();
+            let (loaded_src, node_src) = load(ClapPluginRole::Effect(0));
+            let (loaded_cons, node_cons) = load(ClapPluginRole::Effect(0));
+            let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+            channels
+                .clap_cmd_tx
+                .push(ClapTrackCommand::SetNode {
+                    track_id: src,
+                    role: ClapPluginRole::Effect(0),
+                    node: Some(node_src),
+                })
+                .unwrap();
+            channels
+                .clap_cmd_tx
+                .push(ClapTrackCommand::SetNode {
+                    track_id: cons,
+                    role: ClapPluginRole::Effect(0),
+                    node: Some(node_cons),
+                })
+                .unwrap();
+            channels
+                .clap_cmd_tx
+                .push(ClapTrackCommand::SetSidechain {
+                    track_id: cons,
+                    role: ClapPluginRole::Effect(0),
+                    source_track_id: Some(src),
+                })
+                .unwrap();
+            settle(&mut engine);
+            let paths = engine.mixer.path_latencies();
+            let idx = slot_of(&engine, cons);
+            assert_eq!(paths.sc_delay[idx][0], 0, "no negative tap delay");
+            assert_eq!(paths.sc_main_delay[idx][0], 37, "main path takes the slack");
+            assert_eq!(paths.out_time[idx], 74, "37 insert + 37 sidechain extra");
+            drop(engine);
+            drop((loaded_src, loaded_cons));
+        }
+
+        // C: pass-0 consumer sidechaining from its group bus hears the
+        // previous sub-slice's tap (128 frames stale here), so the tap
+        // needs 74 (group out_time) - (-54 effective) = 54... computed
+        // as arrival(0) - (out_time[group]=74 - stale 128) = 54.
+        {
+            let mut project = Project::demo_4bar();
+            let cons = project.tracks[0].id;
+            let group = project.add_group_track("Bus").unwrap();
+            assert!(project.set_output_bus(cons, Some(group)));
+            let (loaded_g, node_g) = load(ClapPluginRole::Effect(0));
+            let (loaded_c, node_c) = load(ClapPluginRole::Effect(0));
+            let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+            channels
+                .clap_cmd_tx
+                .push(ClapTrackCommand::SetNode {
+                    track_id: group,
+                    role: ClapPluginRole::Effect(0),
+                    node: Some(node_g),
+                })
+                .unwrap();
+            channels
+                .clap_cmd_tx
+                .push(ClapTrackCommand::SetNode {
+                    track_id: cons,
+                    role: ClapPluginRole::Effect(0),
+                    node: Some(node_c),
+                })
+                .unwrap();
+            channels
+                .clap_cmd_tx
+                .push(ClapTrackCommand::SetSidechain {
+                    track_id: cons,
+                    role: ClapPluginRole::Effect(0),
+                    source_track_id: Some(group),
+                })
+                .unwrap();
+            settle(&mut engine);
+            engine.mixer.last_render_frames = 128;
+            let paths = engine.mixer.path_latencies();
+            let idx = slot_of(&engine, cons);
+            assert_eq!(
+                paths.sc_delay[idx][0], 54,
+                "stale cross-pass tap re-timed by out_time - last sub-slice"
+            );
+            assert_eq!(paths.sc_main_delay[idx][0], 0);
+            drop(engine);
+            drop((loaded_g, loaded_c));
+        }
     }
 
     #[test]
