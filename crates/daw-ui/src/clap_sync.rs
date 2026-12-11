@@ -490,6 +490,7 @@ impl DawApp {
             if let Some(rec) = self.clap.mounted.get_mut(&key)
                 && rec.config.bundle_path == cfg.bundle_path
                 && rec.config.plugin_id == cfg.plugin_id
+                && rec.config.isolated == cfg.isolated
                 && (rec.config.state_blob == cfg.state_blob || {
                     if cfg.state_blob.is_empty() && !rec.config.state_blob.is_empty() {
                         // Undo restored "no state" (e.g. a sampler back to
@@ -629,6 +630,19 @@ impl DawApp {
             ) {
                 Ok((mut loaded, mut node)) => {
                     node.set_bypassed(cfg.bypassed);
+                    if cfg.isolated {
+                        let child_state = loaded.save_state().ok();
+                        if let Err(err) =
+                            node.isolate(Path::new(&cfg.bundle_path), host.sample_rate, child_state)
+                        {
+                            first_err.get_or_insert_with(|| {
+                                format!(
+                                    "{}: isolation unavailable ({err}); running in-process",
+                                    cfg.plugin_name
+                                )
+                            });
+                        }
+                    }
                     let instance_id = loaded.instance_id();
                     let initial_state = loaded
                         .save_state()

@@ -41,8 +41,12 @@ pub const EVENT_PITCH_BEND: u32 = 4;
 pub const EVENT_CHOKE: u32 = 5;
 /// Release all voices across every supported note port and channel.
 pub const EVENT_RESET: u32 = 6;
+/// MIDI control change (`a` = CC number, `b` = value).
+pub const EVENT_CC: u32 = 7;
+/// Non-destructive parameter modulation (`a` = param id, `value` = amount).
+pub const EVENT_PARAM_MOD: u32 = 8;
 
-struct Events {
+pub(crate) struct Events {
     items: [IsolationEvent; MAX_EVENTS],
     len: usize,
     ordinary: usize,
@@ -51,7 +55,7 @@ struct Events {
 }
 
 impl Events {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             items: [IsolationEvent::default(); MAX_EVENTS],
             len: 0,
@@ -62,7 +66,7 @@ impl Events {
     }
 
     /// Return the number of input events discarded by this insertion.
-    fn push(&mut self, event: IsolationEvent) -> u64 {
+    pub(crate) fn push(&mut self, event: IsolationEvent) -> u64 {
         let release = Self::is_release(event.kind);
         if self.reset_only || (!release && self.ordinary == MAX_EVENTS - RELEASE_RESERVE) {
             return 1;
@@ -118,7 +122,11 @@ impl Events {
         self.synthetic_reset = true;
     }
 
-    fn clear(&mut self) {
+    pub(crate) fn as_slice(&self) -> &[IsolationEvent] {
+        &self.items[..self.len]
+    }
+
+    pub(crate) fn clear(&mut self) {
         self.len = 0;
         self.ordinary = 0;
         self.reset_only = false;
@@ -135,6 +143,7 @@ fn stereo(frames: usize) -> Stereo {
 struct Block {
     sequence: u64,
     input: Stereo,
+    sidechain: Stereo,
     output: Stereo,
     events: Events,
 }
@@ -144,6 +153,7 @@ impl Block {
         Self {
             sequence: 0,
             input: stereo(quantum),
+            sidechain: stereo(quantum),
             output: stereo(quantum),
             events: Events::new(),
         }
@@ -178,6 +188,22 @@ pub trait HostProcessor: Send + 'static {
         output_r: &mut [f32],
         events: &[IsolationEvent],
     );
+
+    /// Sidechain-aware variant; the default ignores the sidechain input
+    /// (silence-filled when the client supplied none).
+    #[allow(clippy::too_many_arguments)]
+    fn process_sc(
+        &mut self,
+        input_l: &[f32],
+        input_r: &[f32],
+        _sidechain_l: &[f32],
+        _sidechain_r: &[f32],
+        output_l: &mut [f32],
+        output_r: &mut [f32],
+        events: &[IsolationEvent],
+    ) {
+        self.process(input_l, input_r, output_l, output_r, events);
+    }
 }
 
 pub struct IsolatedClient {
@@ -276,10 +302,28 @@ impl IsolatedClient {
         output_r: &mut [f32],
         events: &[IsolationEvent],
     ) -> bool {
+        self.process_sc(input_l, input_r, None, output_l, output_r, events)
+    }
+
+    /// Like [`Self::process`], additionally carrying a stereo sidechain
+    /// input (silence when `None`).
+    pub fn process_sc(
+        &mut self,
+        input_l: &[f32],
+        input_r: &[f32],
+        sidechain: Option<(&[f32], &[f32])>,
+        output_l: &mut [f32],
+        output_r: &mut [f32],
+        events: &[IsolationEvent],
+    ) -> bool {
         let frames = input_l.len();
         assert_eq!(input_r.len(), frames);
         assert_eq!(output_l.len(), frames);
         assert_eq!(output_r.len(), frames);
+        if let Some((sc_l, sc_r)) = sidechain {
+            assert_eq!(sc_l.len(), frames);
+            assert_eq!(sc_r.len(), frames);
+        }
 
         let mut start = 0;
         let mut next_event = 0;
@@ -293,6 +337,16 @@ impl IsolatedClient {
             let plane = self.position..self.position + count;
             self.capture.input[0][plane.clone()].copy_from_slice(&input_l[start..end]);
             self.capture.input[1][plane.clone()].copy_from_slice(&input_r[start..end]);
+            match sidechain {
+                Some((sc_l, sc_r)) => {
+                    self.capture.sidechain[0][plane.clone()].copy_from_slice(&sc_l[start..end]);
+                    self.capture.sidechain[1][plane.clone()].copy_from_slice(&sc_r[start..end]);
+                }
+                None => {
+                    self.capture.sidechain[0][plane.clone()].fill(0.0);
+                    self.capture.sidechain[1][plane.clone()].fill(0.0);
+                }
+            }
             while let Some(event) = events.get(next_event).copied() {
                 let offset = event.sample_offset as usize;
                 if offset >= end {
@@ -471,9 +525,11 @@ fn run_host<P: HostProcessor>(
         let [left, right] = &mut block.output;
         left.fill(0.0);
         right.fill(0.0);
-        processor.process(
+        processor.process_sc(
             &block.input[0],
             &block.input[1],
+            &block.sidechain[0],
+            &block.sidechain[1],
             left,
             right,
             &block.events.items[..block.events.len],

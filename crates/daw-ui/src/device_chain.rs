@@ -167,6 +167,7 @@ enum ChainRequest {
     RemoveEffect(usize),
     MoveEffect(usize, i32),
     ToggleBypass(Option<usize>),
+    ToggleIsolated(Option<usize>),
     AddEffect(usize),
     OpenEditor(ClapPluginRole),
     ToggleWindow(u64, String),
@@ -703,6 +704,18 @@ impl DawApp {
                 let before = self.project.clone();
                 if let Some(cfg) = self.project.master_effects.get_mut(idx) {
                     cfg.bypassed = !cfg.bypassed;
+                }
+                self.commit_edit(
+                    &before,
+                    crate::edit::Sync::CLAP | crate::edit::Sync::SEQUENCE,
+                );
+            }
+            ChainRequest::ToggleIsolated(slot) => {
+                let Some(idx) = slot else { return };
+                self.snapshot_clap_states_into_project();
+                let before = self.project.clone();
+                if let Some(cfg) = self.project.master_effects.get_mut(idx) {
+                    cfg.isolated = !cfg.isolated;
                 }
                 self.commit_edit(
                     &before,
@@ -1532,6 +1545,23 @@ impl DawApp {
                         .clicked()
                     {
                         *request = Some(ChainRequest::ToggleBypass(slot.map(|(i, _)| i)));
+                    }
+                    if crate::clap_ui::builtin_kind(&cfg.plugin_id)
+                        == crate::clap_ui::BuiltinKind::Other
+                        && ui
+                            .add(
+                                Button::new("Isolated")
+                                    .small()
+                                    .toggled(cfg.isolated, role::ACCENT, OnStyle::Solid)
+                                    .tooltip(
+                                        "Run this plug-in's audio in a separate process, so a \
+                                         crash or hang cannot take down the DAW (experimental; \
+                                         adds a little latency)",
+                                    ),
+                            )
+                            .clicked()
+                    {
+                        *request = Some(ChainRequest::ToggleIsolated(slot.map(|(i, _)| i)));
                     }
                 });
             });
@@ -2752,6 +2782,28 @@ impl DawApp {
                         None => {
                             if let Some(cfg) = track.clap_instrument.as_mut() {
                                 cfg.bypassed = !cfg.bypassed;
+                            }
+                        }
+                    }
+                }
+                self.commit_edit(
+                    &before,
+                    crate::edit::Sync::CLAP | crate::edit::Sync::SEQUENCE,
+                );
+            }
+            ChainRequest::ToggleIsolated(slot) => {
+                self.snapshot_clap_states_into_project();
+                let before = self.project.clone();
+                if let Some(track) = self.project.track_mut(track_id) {
+                    match slot {
+                        Some(idx) => {
+                            if let Some(cfg) = track.clap_effects.get_mut(idx) {
+                                cfg.isolated = !cfg.isolated;
+                            }
+                        }
+                        None => {
+                            if let Some(cfg) = track.clap_instrument.as_mut() {
+                                cfg.isolated = !cfg.isolated;
                             }
                         }
                     }
