@@ -49,7 +49,8 @@ pub use model::{
     MidiLearnSourceKind, MidiLearnTarget, MidiMapping, MidiNote, MidiTake, ModSource, ModTarget,
     NoteFxConfig, ParamLane, Project, SendLane, StretchMode, SynthPatch, TRACK_COLOR_COUNT, Track,
     TrackInputSource, TrackKind, TrackModulator, TrackSend, TransportState, WarpMarker, Waveform,
-    automation_curve, automation_value, shifted_warp_markers, thin_automation_points,
+    automation_curve, automation_value, midi_target_track_id, shifted_warp_markers,
+    thin_automation_points,
 };
 pub use shared::Shared;
 pub use tempo::{TempoMap, TempoPoint, normalize_tempo_points};

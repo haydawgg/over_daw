@@ -1719,23 +1719,54 @@ impl Track {
     }
 
     /// Whether this track stays audible under solo (pure model twin of the
-    /// engine's `TrackMixer::solo_audible`): itself soloed, a group carrying a
-    /// soloed member, or a member of a soloed group.
+    /// engine's `TrackMixer::solo_audible`): itself soloed, any soloed
+    /// descendant member, any soloed ancestor bus, or a bus fed through a
+    /// return that receives from an audible track. The walk is a fixed
+    /// point over the whole routing graph, so nested groups
+    /// (`Track -> Group A -> Group B -> Master`) stay audible instead of
+    /// being muted by a single-hop check.
     #[must_use]
     pub fn solo_audible(self_track: &Track, tracks: &[Shared<Track>]) -> bool {
         if self_track.solo {
             return true;
         }
-        if self_track.is_group() {
-            return tracks
-                .iter()
-                .any(|t| t.solo && !t.is_return() && t.output_bus == Some(self_track.id));
+        let mut audible = vec![false; tracks.len()];
+        for (index, track) in tracks.iter().enumerate() {
+            audible[index] = track.solo && !track.is_return();
         }
-        self_track.output_bus.is_some_and(|gid| {
-            tracks
-                .iter()
-                .any(|t| t.solo && !t.is_return() && t.is_group() && t.id == gid)
-        })
+        loop {
+            let mut grew = false;
+            for (index, track) in tracks.iter().enumerate() {
+                if audible[index] {
+                    continue;
+                }
+                let ancestor_audible = track
+                    .output_bus
+                    .is_some_and(|bus| tracks.iter().zip(&audible).any(|(t, &a)| a && t.id == bus));
+                let descendant_audible = (track.is_group() || track.is_return())
+                    && tracks
+                        .iter()
+                        .zip(&audible)
+                        .any(|(t, &a)| a && t.output_bus == Some(track.id));
+                let fed_by_audible = tracks.iter().zip(&audible).any(|(t, &a)| {
+                    a && t
+                        .sends
+                        .iter()
+                        .any(|send| send.return_id == track.id && send.level > 0.0)
+                });
+                if ancestor_audible || descendant_audible || fed_by_audible {
+                    audible[index] = true;
+                    grew = true;
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+        tracks
+            .iter()
+            .zip(&audible)
+            .any(|(t, &a)| a && t.id == self_track.id)
     }
 
     /// Audio referenced by the project, including the frozen render and its source clips.
@@ -3000,7 +3031,12 @@ impl Project {
             // self-following.
         }
         for cfg in &mut self.master_effects {
-            cfg.sidechain_track_id = None;
+            if cfg
+                .sidechain_track_id
+                .is_some_and(|id| !all_ids.contains(&id))
+            {
+                cfg.sidechain_track_id = None;
+            }
         }
         let return_ids: Vec<u64> = self
             .tracks
@@ -4600,6 +4636,11 @@ impl Project {
             // Env followers of the deleted track keep the dangling id:
             // the engine reads a missing source as silence (0.0), never
             // as self-follow (which is reserved for an explicit `None`).
+        }
+        for cfg in &mut self.master_effects {
+            if cfg.sidechain_track_id == Some(track_id) {
+                cfg.sidechain_track_id = None;
+            }
         }
         true
     }
@@ -6527,6 +6568,24 @@ impl Project {
         }
         let removed = end_tick - start_tick;
         let tempo = self.tempo_map();
+        // The tempo map after deletion, precomputed so shifted
+        // fixed-tempo clips can be retimed from their old start to their
+        // new start while the old positions are still on the clips.
+        let mut after_points: Vec<TempoPoint> = self
+            .tempo_points
+            .iter()
+            .filter(|point| !(start_tick..end_tick).contains(&point.tick))
+            .map(|point| TempoPoint {
+                tick: if point.tick >= end_tick {
+                    point.tick - removed
+                } else {
+                    point.tick
+                },
+                bpm: point.bpm,
+            })
+            .collect();
+        normalize_tempo_points(&mut after_points);
+        let after_tempo = TempoMap::new(self.transport.bpm, &after_points);
         let mut next_id = self.next_id.max(1);
         for track_idx in 0..self.tracks.len() {
             let mut allocate = || {
@@ -6647,7 +6706,8 @@ impl Project {
                 }
                 if clip.start_tick >= end_tick {
                     let mut clip = clip;
-                    clip.start_tick -= removed;
+                    let new_start = clip.start_tick - removed;
+                    clip.retime(&tempo, &after_tempo, new_start);
                     audio.push(clip);
                     continue;
                 }
@@ -6680,7 +6740,8 @@ impl Project {
                         first_id,
                     );
                     for piece in &mut pieces {
-                        piece.start_tick -= removed;
+                        let new_start = piece.start_tick - removed;
+                        piece.retime(&tempo, &after_tempo, new_start);
                     }
                     if let Some(first) = pieces.first_mut() {
                         first.fade_in_ticks = 0;
@@ -6699,7 +6760,8 @@ impl Project {
                 if frozen_end <= start_tick {
                     track.frozen = Some(frozen);
                 } else if frozen.start_tick >= end_tick {
-                    frozen.start_tick -= removed;
+                    let new_start = frozen.start_tick - removed;
+                    frozen.retime(&tempo, &after_tempo, new_start);
                     track.frozen = Some(frozen);
                 }
             }
@@ -7229,7 +7291,8 @@ const fn splitmix64(state: u64) -> u64 {
     z ^ (z >> 31)
 }
 
-fn midi_target_track_id(target: &MidiLearnTarget) -> Option<u64> {
+#[must_use]
+pub fn midi_target_track_id(target: &MidiLearnTarget) -> Option<u64> {
     match target {
         MidiLearnTarget::TrackVolume { track_id }
         | MidiLearnTarget::TrackPan { track_id }

@@ -7,7 +7,7 @@ use std::path::Path;
 use midly::num::{u4, u7, u15, u24, u28};
 use midly::{Format, Header, MetaMessage, MidiMessage, Smf, Timing, TrackEvent, TrackEventKind};
 
-use crate::model::{MidiControlKind, MidiControlPoint, MidiNote, Project};
+use crate::model::{ClapPluginConfig, MidiControlKind, MidiControlPoint, MidiNote, Project, Track};
 use crate::tempo::{TempoPoint, normalize_tempo_points};
 use crate::time::{DEFAULT_BPM, PPQ, TimeSignature, clamp_bpm};
 
@@ -338,9 +338,65 @@ pub fn export_project_to_midi_bytes(project: &Project) -> Result<Vec<u8>, MidiFi
     });
     smf.tracks.push(conductor_track);
 
-    // Track 1..N: One MIDI track per OverDAW track.
-    for (idx, track) in project.tracks.iter().enumerate() {
-        let midi_channel = u4::new((idx % 16) as u8);
+    // Track 1..N: one MIDI track per MIDI-bearing OverDAW track. Group
+    // and return buses carry no notes of their own, so they get no SMF
+    // track and consume no channel. Channel assignment: drum tracks
+    // export on GM drum channel 10 (index 9); an explicit non-default
+    // `midi_output_channel` wins; other melodic tracks auto-assign
+    // round-robin skipping channel 10, so no melodic track lands on the
+    // drum channel by position alone.
+    fn track_is_drum(track: &Track) -> bool {
+        let is_drum_plugin = |cfg: &ClapPluginConfig| {
+            cfg.plugin_id == "org.overdaw.drum-rack"
+                || cfg.plugin_id == "org.overdaw.drums"
+                || (cfg.plugin_id == "org.overdaw.gm-player" && gm_blob_is_drum(&cfg.state_blob))
+        };
+        track.clap_instrument.as_ref().is_some_and(is_drum_plugin)
+    }
+    fn gm_blob_is_drum(blob: &[u8]) -> bool {
+        if blob.len() < 8 || &blob[..4] != b"ODP1" {
+            return false;
+        }
+        let count = u32::from_le_bytes(blob[4..8].try_into().unwrap_or_default()) as usize;
+        let mut pos = 8;
+        for _ in 0..count {
+            let Some(id) = blob
+                .get(pos..pos + 4)
+                .map(|b| u32::from_le_bytes(b.try_into().unwrap_or_default()))
+            else {
+                break;
+            };
+            let value = blob
+                .get(pos + 4..pos + 12)
+                .map(|b| f64::from_le_bytes(b.try_into().unwrap_or_default()))
+                .unwrap_or(0.0);
+            if id == 1 {
+                return value >= 0.5;
+            }
+            pos += 12;
+        }
+        false
+    }
+    let melodic_channels: Vec<u8> = (0..16_u8).filter(|channel| *channel != 9).collect();
+    let mut next_melodic = 0_usize;
+    for track in project.tracks.iter() {
+        if track.is_group() || track.is_return() {
+            continue;
+        }
+        let channel_index = if track_is_drum(track) {
+            if track.midi_output_channel != 0 {
+                track.midi_output_channel
+            } else {
+                9
+            }
+        } else if track.midi_output_channel != 0 {
+            track.midi_output_channel
+        } else {
+            let assigned = melodic_channels[next_melodic % melodic_channels.len()];
+            next_melodic += 1;
+            assigned
+        };
+        let midi_channel = u4::new(channel_index.min(15));
         #[derive(Clone, Copy)]
         enum ExportEvent {
             NoteOn { pitch: u8, vel: u8 },
