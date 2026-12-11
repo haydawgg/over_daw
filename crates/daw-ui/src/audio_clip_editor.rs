@@ -54,6 +54,10 @@ pub struct AudioClipEditor {
     /// Visible start offset within the clip's source window, in seconds.
     scroll_secs: f64,
     drag: AudioEditorDrag,
+    /// Warp markers snapshot at slip-drag start; each frame's markers are
+    /// recomputed from it (see `daw_core::shifted_warp_markers`), so drag
+    /// reversals stay lossless.
+    slip_start_warp_markers: Vec<daw_core::WarpMarker>,
     active_clip: Option<(u64, u64)>,
     /// Last drawn canvas rect (test positioning).
     #[cfg(test)]
@@ -498,17 +502,41 @@ impl AudioClipEditor {
             vis_start + ((x - wave_rect.left()) / wave_rect.width().max(1.0)) as f64 * span
         };
         let tick_at_x = |x: f32| -> u64 {
-            let frac = ((source_at_x(x) - clip.offset_secs) / window_secs).clamp(0.0, 1.0);
-            let tick = clip
-                .start_tick
-                .saturating_add((frac * clip.length_ticks as f64).round().max(0.0) as u64);
-            tick.min(clip.end_tick())
+            let src = source_at_x(x);
+            let end_tick = if clip.looped {
+                clip.start_tick.saturating_add(clip.loop_cycle_ticks())
+            } else {
+                clip.end_tick()
+            };
+            if src <= clip.source_secs_at_tick(clip.start_tick, &tempo) {
+                return clip.start_tick;
+            }
+            // The warp curve is monotonic in tick: binary-search the first
+            // tick whose source position reaches `src` (the curve inverse),
+            // instead of assuming a linear tick/source relationship.
+            let (mut lo, mut hi) = (clip.start_tick, end_tick);
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if clip.source_secs_at_tick(mid, &tempo) < src {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            lo
         };
         let x_of_tick = |tick: u64| -> f32 {
-            let frac = (tick.saturating_sub(clip.start_tick) as f64
-                / clip.length_ticks.max(1) as f64)
-                .clamp(0.0, 1.0);
-            x_of_source(clip.offset_secs + frac * window_secs)
+            let end_tick = if clip.looped {
+                clip.start_tick.saturating_add(clip.loop_cycle_ticks())
+            } else {
+                clip.end_tick()
+            };
+            let src = if tick >= end_tick {
+                clip.offset_secs + window_secs
+            } else {
+                clip.source_secs_at_tick(tick, &tempo)
+            };
+            x_of_source(src)
         };
 
         if let Some(buf) = &buf {
@@ -768,6 +796,9 @@ impl AudioClipEditor {
             } else {
                 AudioEditorDrag::None
             };
+            if let AudioEditorDrag::Slip { .. } = self.drag {
+                self.slip_start_warp_markers = clip.warp_markers.clone();
+            }
             if self.drag == AudioEditorDrag::Seek {
                 out.seek_tick = Some(tick_at_x(pos.x));
             }
@@ -809,6 +840,10 @@ impl AudioClipEditor {
                         && ac.offset_secs != new_offset
                     {
                         ac.offset_secs = new_offset;
+                        ac.warp_markers = daw_core::shifted_warp_markers(
+                            &self.slip_start_warp_markers,
+                            new_offset - start_offset,
+                        );
                         out.audio_clips_dirty = true;
                     }
                     out.gesture_active = true;
