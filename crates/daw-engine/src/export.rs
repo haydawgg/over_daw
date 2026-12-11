@@ -886,10 +886,17 @@ fn transcode_with_ffmpeg(
     }
     command.arg(staging_path);
     crate::ext_tools::configure_child(&mut command);
+    // stderr goes to a temp file, not a pipe: a chatty ffmpeg can fill the
+    // pipe buffer while we poll the child, deadlocking both sides.
+    let mut stderr_file = tempfile::tempfile()
+        .map_err(|err| ExportError::Encode(format!("could not stage ffmpeg stderr: {err}")))?;
+    let stderr_handle = stderr_file
+        .try_clone()
+        .map_err(|err| ExportError::Encode(format!("could not stage ffmpeg stderr: {err}")))?;
     command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped());
+        .stderr(std::process::Stdio::from(stderr_handle));
     let mut child = command
         .spawn()
         .map_err(|err| ExportError::Encode(format!("could not start ffmpeg: {err}")))?;
@@ -903,23 +910,17 @@ fn transcode_with_ffmpeg(
         if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(ExportError::Encode(
-                "ffmpeg cancelled before it finished".to_owned(),
-            ));
+            return Err(ExportError::Cancelled);
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     };
-    // The child has exited; collect its stderr diagnostics.
-    let stderr = child
-        .stderr
-        .take()
-        .map(|mut pipe| {
-            use std::io::Read;
-            let mut text = String::new();
-            let _ = pipe.read_to_string(&mut text);
-            text
-        })
-        .unwrap_or_default();
+    // The child has exited; read its diagnostics back from the temp file.
+    let mut stderr = String::new();
+    {
+        use std::io::{Read, Seek};
+        let _ = stderr_file.seek(std::io::SeekFrom::Start(0));
+        let _ = stderr_file.read_to_string(&mut stderr);
+    }
     if !status.success() {
         return Err(ExportError::Encode(format!(
             "ffmpeg exited with {status}: {}",
@@ -1235,126 +1236,135 @@ fn render_to_wav_inner(
     let mut peak_amplitude = 0.0_f32;
     let mut frames_written = 0_u64;
     let mut frames_rendered = 0_u64;
-    let latency_capped: bool;
-    {
-        let mut writer = if normalize {
-            None
-        } else {
-            Some(hound::WavWriter::new(
-                std::io::BufWriter::new(output.file_mut()),
-                spec,
-            )?)
-        };
-        let _ = channels.cmd_tx.push(Command::SetLoopEnabled(false));
-        let _ = channels.cmd_tx.push(Command::SetPlaying(true));
-        engine.render_interleaved_f32(&mut [], 2);
-        poll_offline_plugins(&mut engine, &mut channels, &mut mounted_claps, sample_rate)?;
-        latency_capped = engine.latency_capped();
-        let output_latency = engine.output_latency_frames() as u64;
+    let mut latency_capped = false;
+    let render_result = (|| -> Result<(), ExportError> {
+        {
+            let mut writer = if normalize {
+                None
+            } else {
+                Some(hound::WavWriter::new(
+                    std::io::BufWriter::new(output.file_mut()),
+                    spec,
+                )?)
+            };
+            let _ = channels.cmd_tx.push(Command::SetLoopEnabled(false));
+            let _ = channels.cmd_tx.push(Command::SetPlaying(true));
+            engine.render_interleaved_f32(&mut [], 2);
+            poll_offline_plugins(&mut engine, &mut channels, &mut mounted_claps, sample_rate)?;
+            latency_capped = engine.latency_capped();
+            let output_latency = engine.output_latency_frames() as u64;
 
-        // Media and plug-ins are set up: publish totals now so a progress consumer
-        // sees its first pulse after setup, not only once rendering starts.
-        if let Some(total) = options.progress_total {
-            total.store(song_frames.saturating_add(tail_frames), Ordering::Relaxed);
-        }
-        if let Some(done) = options.progress_done {
-            done.store(0, Ordering::Relaxed);
-        }
-
-        let mut buffer = vec![0.0_f32; EXPORT_CHUNK_FRAMES * 2];
-
-        // Render from the song start to preserve DSP history, and discard the early output.
-        let mut skip_frames = start_sample.saturating_add(output_latency);
-        for (playing, frames) in [(true, end_sample), (false, tail_frames + output_latency)] {
-            if frames == 0 {
-                continue;
+            // Media and plug-ins are set up: publish totals now so a progress consumer
+            // sees its first pulse after setup, not only once rendering starts.
+            if let Some(total) = options.progress_total {
+                total.store(song_frames.saturating_add(tail_frames), Ordering::Relaxed);
             }
-            if !playing {
-                let _ = channels.cmd_tx.push(Command::SetPlaying(false));
+            if let Some(done) = options.progress_done {
+                done.store(0, Ordering::Relaxed);
             }
-            render_frames_to_wav(
-                |buffer| {
-                    if options
+
+            let mut buffer = vec![0.0_f32; EXPORT_CHUNK_FRAMES * 2];
+
+            // Render from the song start to preserve DSP history, and discard the early output.
+            let mut skip_frames = start_sample.saturating_add(output_latency);
+            for (playing, frames) in [(true, end_sample), (false, tail_frames + output_latency)] {
+                if frames == 0 {
+                    continue;
+                }
+                if !playing {
+                    let _ = channels.cmd_tx.push(Command::SetPlaying(false));
+                }
+                render_frames_to_wav(
+                    |buffer| {
+                        if options
+                            .cancel
+                            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+                        {
+                            return Err(ExportError::Cancelled);
+                        }
+                        engine.render_interleaved_f32(buffer, 2);
+                        poll_offline_plugins(
+                            &mut engine,
+                            &mut channels,
+                            &mut mounted_claps,
+                            sample_rate,
+                        )?;
+                        if engine.output_latency_frames() as u64 != output_latency {
+                            return Err(ExportError::LatencyChanged);
+                        }
+                        Ok(())
+                    },
+                    writer.as_mut(),
+                    if normalize {
+                        Some(&mut collected)
+                    } else {
+                        None
+                    },
+                    &mut buffer,
+                    frames,
+                    wav_format,
+                    1.0,
+                    config.dither,
+                    &mut dither,
+                    preserve_headroom,
+                    &mut peak_amplitude,
+                    &mut frames_written,
+                    &mut frames_rendered,
+                    &mut skip_frames,
+                    options.progress_done,
+                    options.progress_rendered,
+                )?;
+            }
+            if let Some(w) = writer.take() {
+                w.finalize()?;
+            }
+        }
+
+        if normalize {
+            let gain = normalization_gain(&collected, sample_rate, config);
+            let mut peak = 0.0_f32;
+            let mut w = hound::WavWriter::new(std::io::BufWriter::new(output.file_mut()), spec)?;
+            for (index, &clean) in collected.iter().enumerate() {
+                if index % 65_536 == 0
+                    && options
                         .cancel
                         .is_some_and(|flag| flag.load(Ordering::Relaxed))
-                    {
-                        return Err(ExportError::Cancelled);
+                {
+                    return Err(ExportError::Cancelled);
+                }
+                let gained = clean * gain;
+                peak = peak.max(gained.abs());
+                match wav_format {
+                    WavFormat::Pcm16 => {
+                        w.write_sample(quantize_pcm16(
+                            clean,
+                            gain,
+                            if config.dither {
+                                Some(&mut dither)
+                            } else {
+                                None
+                            },
+                        ))?;
                     }
-                    engine.render_interleaved_f32(buffer, 2);
-                    poll_offline_plugins(
-                        &mut engine,
-                        &mut channels,
-                        &mut mounted_claps,
-                        sample_rate,
-                    )?;
-                    if engine.output_latency_frames() as u64 != output_latency {
-                        return Err(ExportError::LatencyChanged);
+                    WavFormat::Pcm24 => {
+                        w.write_sample(quantize_pcm24(clean, gain))?;
                     }
-                    Ok(())
-                },
-                writer.as_mut(),
-                if normalize {
-                    Some(&mut collected)
-                } else {
-                    None
-                },
-                &mut buffer,
-                frames,
-                wav_format,
-                1.0,
-                config.dither,
-                &mut dither,
-                preserve_headroom,
-                &mut peak_amplitude,
-                &mut frames_written,
-                &mut frames_rendered,
-                &mut skip_frames,
-                options.progress_done,
-                options.progress_rendered,
-            )?;
-        }
-        if let Some(w) = writer.take() {
+                    WavFormat::Float32 => {
+                        w.write_sample(gained)?;
+                    }
+                }
+            }
+            peak_amplitude = peak;
             w.finalize()?;
         }
-    }
+        Ok(())
+    })();
 
-    if normalize {
-        let gain = normalization_gain(&collected, sample_rate, config);
-        let mut peak = 0.0_f32;
-        let mut w = hound::WavWriter::new(std::io::BufWriter::new(output.file_mut()), spec)?;
-        for (index, &clean) in collected.iter().enumerate() {
-            if index % 65_536 == 0
-                && options
-                    .cancel
-                    .is_some_and(|flag| flag.load(Ordering::Relaxed))
-            {
-                return Err(ExportError::Cancelled);
-            }
-            let gained = clean * gain;
-            peak = peak.max(gained.abs());
-            match wav_format {
-                WavFormat::Pcm16 => {
-                    w.write_sample(quantize_pcm16(
-                        clean,
-                        gain,
-                        if config.dither {
-                            Some(&mut dither)
-                        } else {
-                            None
-                        },
-                    ))?;
-                }
-                WavFormat::Pcm24 => {
-                    w.write_sample(quantize_pcm24(clean, gain))?;
-                }
-                WavFormat::Float32 => {
-                    w.write_sample(gained)?;
-                }
-            }
-        }
-        peak_amplitude = peak;
-        w.finalize()?;
-    }
+    // Deactivate every offline plug-in before the engine and loaded handles
+    // drop, including on an early error: a CLAP node must see deactivate()
+    // (and its host/thread be joined), not just process teardown.
+    detach_offline_plugins(&mut engine, &mut channels, &mut mounted_claps);
+    render_result?;
 
     while channels.garbage_rx.pop().is_ok() {}
     drop(engine);
@@ -1369,6 +1379,33 @@ fn render_to_wav_inner(
         peak_amplitude,
         latency_capped,
     })
+}
+
+/// Detaches every offline CLAP node and runs the plug-in's `deactivate` on
+/// the returned node. Called on success and on every early error path.
+fn detach_offline_plugins(
+    engine: &mut AudioEngine,
+    channels: &mut EngineChannels,
+    plugins: &mut [(u64, Option<u64>, LoadedClapPlugin)],
+) {
+    for (track_id, _sidechain, plugin) in plugins.iter_mut() {
+        let role = plugin.role;
+        if channels
+            .clap_cmd_tx
+            .push(ClapTrackCommand::SetNode {
+                track_id: *track_id,
+                role,
+                node: None,
+            })
+            .is_err()
+        {
+            continue;
+        }
+        engine.render_interleaved_f32(&mut [], 2);
+        while let Ok(ClapPluginGarbage::Node(node)) = channels.clap_garbage_rx.pop() {
+            plugin.deactivate_node(node);
+        }
+    }
 }
 
 fn poll_offline_plugins(

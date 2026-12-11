@@ -4524,13 +4524,13 @@ fn render_track_audio_clips(
     }
 }
 
-/// Fixed-size (32-tap) Hann-windowed sinc interpolation at `src_pos`
-/// (source-sample units) for downsampling by `step > 1.0`: the cutoff
-/// scales with the output Nyquist (`0.45 / step` cycles per source
-/// sample) and weights are normalized by their sum, so passband gain
-/// stays ~unity while energy above output Nyquist is rejected instead
-/// of aliasing. Stack-only, allocation-free; taps outside the buffer
-/// are skipped (the clip-edge de-click envelope covers the boundary).
+/// Windowed-sinc interpolation at `src_pos` (source-sample units) for
+/// downsampling by `step > 1.0`: the cutoff scales with the output Nyquist
+/// (`0.45 / step` cycles per source sample) and weights are normalized by
+/// their sum, so passband gain stays ~unity while energy above output
+/// Nyquist is rejected instead of aliasing. Stack-only, allocation-free;
+/// taps outside the buffer are skipped (the clip-edge de-click envelope
+/// covers the boundary).
 #[cfg(test)]
 pub(crate) fn sinc_at(samples: &[f32], src_pos: f64, step: f64) -> f32 {
     sinc_at_stereo(samples, samples, src_pos, step).0
@@ -4539,32 +4539,38 @@ pub(crate) fn sinc_at(samples: &[f32], src_pos: f64, step: f64) -> f32 {
 /// [`sinc_at`] for a stereo pair, sharing one set of filter weights.
 ///
 /// The tap angles form arithmetic progressions, so the sinc numerator
-/// `sin(pi*fc*d)` and the Hann window `cos(pi*d/16)` are advanced by
+/// `sin(pi*fc*d)` and the Hann window `cos(pi*d/half)` are advanced by
 /// complex rotation from one seed each: 6 trig calls per output frame
-/// instead of 128 for the naive per-tap `sin`/`cos` on both channels.
+/// instead of `4 * half` for the naive per-tap `sin`/`cos` on both channels.
 #[inline]
+fn sinc_half_width(step: f64) -> isize {
+    (16.0 * (step / 4.0).max(1.0)).ceil().min(64.0) as isize
+}
+
+/// Hann-windowed sinc interpolation at `src_pos`; the tap count grows with
+/// `step` (see [`sinc_half_width`]).
 pub(crate) fn sinc_at_stereo(left: &[f32], right: &[f32], src_pos: f64, step: f64) -> (f32, f32) {
-    const HALF: isize = 16;
+    let half = sinc_half_width(step);
     let fc = 0.45 / step.max(1.0);
     let center = src_pos.floor() as isize;
-    let first = center - HALF + 1;
+    let first = center - half + 1;
     // Distance from the first tap; each later tap is one sample closer.
     let d_first = src_pos - first as f64;
     let pi = core::f64::consts::PI;
     // sin/cos of pi*fc*d, rotated by -pi*fc per tap.
     let (mut s, mut c) = (pi * fc * d_first).sin_cos();
     let (rot_s, rot_c) = (pi * fc).sin_cos();
-    // cos/sin of pi*d/HALF, rotated by -pi/HALF per tap.
-    let (mut ws, mut wc) = (pi * d_first / HALF as f64).sin_cos();
-    let (wrot_s, wrot_c) = (pi / HALF as f64).sin_cos();
+    // cos/sin of pi*d/half, rotated by -pi/half per tap.
+    let (mut ws, mut wc) = (pi * d_first / half as f64).sin_cos();
+    let (wrot_s, wrot_c) = (pi / half as f64).sin_cos();
     let len = left.len().min(right.len());
     let mut acc_l = 0.0_f64;
     let mut acc_r = 0.0_f64;
     let mut weight_sum = 0.0_f64;
-    for k in 0..(2 * HALF) {
+    for k in 0..(2 * half) {
         let tap = first + k;
         let d = d_first - k as f64;
-        if tap >= 0 && (tap as usize) < len && d.abs() < HALF as f64 {
+        if tap >= 0 && (tap as usize) < len && d.abs() < half as f64 {
             let window = 0.5 + 0.5 * wc;
             let x = pi * fc * d;
             let sinc = if x.abs() < 1e-6 { 1.0 } else { s / x };
@@ -4657,6 +4663,29 @@ mod tests {
                 (state as f32 / u32::MAX as f32) * 2.0 - 1.0
             })
             .collect()
+    }
+
+    #[test]
+    fn wide_step_sinc_rejects_above_nyquist_tones() {
+        // +24 st from a 96 kHz clip into a 48 kHz engine is a step of 8.
+        // The fixed 32-tap kernel truncated the main lobe and passed the
+        // alias; the widened kernel must reject it by well over 24 dB.
+        let tone = 0.1_f64; // cycles per source sample, above 0.45/8 cutoff
+        let frames = 16_384;
+        let samples: Vec<f32> = (0..frames)
+            .map(|i| (core::f64::consts::TAU * tone * i as f64).sin() as f32)
+            .collect();
+        let mut sum_sq = 0.0_f64;
+        let mut count = 0_u32;
+        for i in 0..2_000 {
+            let pos = 1_000.0 + i as f64 * 8.0;
+            let (l, _) = sinc_at_stereo(&samples, &samples, pos, 8.0);
+            sum_sq += f64::from(l) * f64::from(l);
+            count += 1;
+        }
+        let rms = (sum_sq / f64::from(count)).sqrt();
+        let db = 20.0 * rms.max(1e-12).log10();
+        assert!(db < -24.0, "alias rejected by only {db:.1} dB");
     }
 
     #[test]
