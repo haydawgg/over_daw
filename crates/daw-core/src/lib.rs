@@ -16,6 +16,7 @@ mod shared;
 mod takes;
 pub mod tempo;
 pub mod time;
+pub mod track_template;
 pub mod voice;
 
 pub use command::{
@@ -55,4 +56,5 @@ pub use time::{
     samples_per_tick, snap_tick, snap_tick_floor, snap_tick_with_swing, tick_to_musical_position,
     tick_to_sample, wrap_sample_in_loop, wrap_tick_in_loop,
 };
+pub use track_template::{TRACK_TEMPLATE_FORMAT, TrackTemplate, TrackTemplateError};
 pub use voice::{NoteSalt, derive_note_id};
