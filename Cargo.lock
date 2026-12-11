@@ -1136,6 +1136,7 @@ dependencies = [
  "directories",
  "flacenc",
  "hound",
+ "memmap2",
  "midir",
  "ort",
  "rtrb",

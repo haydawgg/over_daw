@@ -2597,7 +2597,7 @@ impl DawApp {
             self.set_status("Drum Rack slot no longer exists", true, ui_time);
             return;
         }
-        let frames = decoded.left.len().min(decoded.right.len());
+        let frames = decoded.left_slice().len().min(decoded.right_slice().len());
         if frames > daw_plugins::MAX_PAD_FRAMES {
             self.set_status(
                 format!(

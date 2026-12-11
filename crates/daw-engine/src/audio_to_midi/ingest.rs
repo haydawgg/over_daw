@@ -257,8 +257,8 @@ pub fn decode_local_file(path: &Path) -> Result<AudioBuffer> {
     Ok(AudioBuffer::new(
         decoded.sample_rate,
         vec![
-            decoded.left[..frames].to_vec(),
-            decoded.right[..frames].to_vec(),
+            decoded.left_slice()[..frames].to_vec(),
+            decoded.right_slice()[..frames].to_vec(),
         ],
     ))
 }

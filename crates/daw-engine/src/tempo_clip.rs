@@ -321,19 +321,19 @@ impl TempoClipRender {
         let mut start = self.source_start;
         for &(source, target) in &self.spans {
             let audio = self.render_span(start, source, target)?;
-            left.extend_from_slice(&audio.left);
-            right.extend_from_slice(&audio.right);
+            left.extend_from_slice(audio.left_slice());
+            right.extend_from_slice(audio.right_slice());
             start = start
                 .checked_add(source)
                 .ok_or(AudioEditError::TooManyFrames)?;
         }
         let peaks = compute_waveform_peaks(&left, &right);
-        Ok(Arc::new(DecodedAudio {
-            sample_rate: self.source.sample_rate,
+        Ok(Arc::new(DecodedAudio::from_channels(
+            self.source.sample_rate,
             left,
             right,
             peaks,
-        }))
+        )))
     }
 }
 
@@ -359,12 +359,12 @@ mod tests {
         let left: Vec<f32> = (0..seconds * RATE as usize)
             .map(|i| (i as f32 * 0.05).sin() * 0.5)
             .collect();
-        Arc::new(DecodedAudio {
-            sample_rate: RATE,
-            right: left.clone(),
+        Arc::new(DecodedAudio::from_channels(
+            RATE,
+            left.clone(),
             left,
-            peaks: Vec::new(),
-        })
+            Vec::new(),
+        ))
     }
 
     /// Four beats at 120 BPM: two seconds of audio over 4 * PPQ ticks.
@@ -405,7 +405,7 @@ mod tests {
         let render = TempoClipRender::new(&clip, &tempo, &source(2)).unwrap();
         assert_eq!(render.spans, vec![(1_000, 500), (1_000, 1_500)]);
         let audio = render.render().unwrap();
-        assert_eq!(audio.left.len(), 2_000);
+        assert_eq!(audio.left_slice().len(), 2_000);
     }
 
     #[test]
@@ -452,10 +452,10 @@ mod tests {
         assert_eq!(render.spans, vec![(1_000, 1_000), (1_000, 2_000)]);
         let audio = render.render().unwrap();
         let expected = tempo.tick_to_sample(clip.end_tick(), RATE) as usize;
-        assert_eq!(audio.left.len(), expected);
-        assert_eq!(audio.left.len(), 3_000);
+        assert_eq!(audio.left_slice().len(), expected);
+        assert_eq!(audio.left_slice().len(), 3_000);
         // The unchanged first span is a straight copy of the source.
-        assert_eq!(audio.left[..1_000], source(2).left[..1_000]);
+        assert_eq!(audio.left_slice()[..1_000], source(2).left_slice()[..1_000]);
     }
 
     #[test]
@@ -500,15 +500,15 @@ mod tests {
             "output fills the retimed tick span exactly"
         );
         let audio = render.render().unwrap();
-        assert_eq!(audio.left.len(), output_total);
-        assert!(audio.left.iter().all(|frame| frame.is_finite()));
+        assert_eq!(audio.left_slice().len(), output_total);
+        assert!(audio.left_slice().iter().all(|frame| frame.is_finite()));
 
         // Uniform tempo change: the whole frozen window stretches to the
         // new beat span instead of keeping its seconds (drift).
         let slow = TempoMap::constant(60.0);
         let render = TempoClipRender::new(&clip, &slow, &src).expect("uniform change stretches");
         assert_eq!(render.spans, vec![(2_000, 4_000)]);
-        assert_eq!(render.render().unwrap().left.len(), 4_000);
+        assert_eq!(render.render().unwrap().left_slice().len(), 4_000);
     }
 
     #[test]
@@ -536,9 +536,9 @@ mod tests {
         let audio = second.render().unwrap();
         let cycle1_frames = tempo.tick_to_sample(cycle, RATE) as usize;
         assert_eq!(cycle1_frames, 2_000);
-        assert_eq!(audio.left.len(), 2 * cycle1_frames);
+        assert_eq!(audio.left_slice().len(), 2 * cycle1_frames);
         assert!(
-            audio.left.iter().any(|&frame| frame.abs() > 0.01),
+            audio.left_slice().iter().any(|&frame| frame.abs() > 0.01),
             "cycle 2 renders audio through its full end"
         );
         // The whole clip through the schedule builder must agree.
@@ -561,8 +561,8 @@ mod tests {
         cache.insert("loop.wav", Arc::clone(&src));
         let (schedule, _) = cache.build_schedule(&project);
         assert_eq!(schedule.clips.len(), 2);
-        assert_eq!(schedule.clips[0].buffer.left.len(), 2_000);
-        assert_eq!(schedule.clips[1].buffer.left.len(), 4_000);
+        assert_eq!(schedule.clips[0].buffer.left_slice().len(), 2_000);
+        assert_eq!(schedule.clips[1].buffer.left_slice().len(), 4_000);
         assert_eq!(schedule.clips[1].end_tick, 2 * cycle);
     }
 
@@ -622,12 +622,12 @@ mod tests {
         }];
         clip.stretch_mode = StretchMode::Repitch;
         let unpitched = TempoClipRender::new(&clip, &tempo, &source(2)).unwrap();
-        assert_eq!(unpitched.render().unwrap().left.len(), 2_000);
+        assert_eq!(unpitched.render().unwrap().left_slice().len(), 2_000);
         clip.pitch_semitones = 12;
         let render = TempoClipRender::new(&clip, &tempo, &source(2)).unwrap();
         assert_eq!(render.pitch_semitones, 12.0);
         assert_eq!(
-            render.render().unwrap().left.len(),
+            render.render().unwrap().left_slice().len(),
             1_000,
             "+12 st repitch renders at double speed (half the frames)"
         );
