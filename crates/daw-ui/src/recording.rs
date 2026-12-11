@@ -2638,8 +2638,7 @@ mod tests {
     fn punch_out_stop_lands_take_as_one_undoable_edit() {
         let mut app = DawApp::new();
         let track_id = app.project.tracks[0].id;
-        let dir =
-            std::env::temp_dir().join(format!("overdaw-punch-out-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("overdaw-punch-out-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         app.current_project_path = Some(dir.join("Song.overdaw.json"));
@@ -2680,7 +2679,10 @@ mod tests {
         let ctx = egui::Context::default();
         app.poll_recording(&ctx, 0.0);
 
-        assert!(app.recording.session.is_none(), "punch-out stopped the take");
+        assert!(
+            app.recording.session.is_none(),
+            "punch-out stopped the take"
+        );
         assert_eq!(
             app.project.track(track_id).unwrap().audio_clips.len(),
             1,

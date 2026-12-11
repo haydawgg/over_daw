@@ -5001,7 +5001,7 @@ impl Project {
         let offset_delta = |abs_from: u64, abs_to: u64| {
             (original.source_secs_at_tick(abs_to, &tempo)
                 - original.source_secs_at_tick(abs_from, &tempo))
-                .max(0.0)
+            .max(0.0)
         };
         let sliced_takes = |piece_start: u64| -> Vec<AudioTake> {
             let delta = offset_delta(clip_start, piece_start);
@@ -7602,8 +7602,20 @@ mod tests {
             ..Default::default()
         }];
         project.normalize_plugin_refs();
-        let src_uid = project.track(from).unwrap().clap_instrument.as_ref().unwrap().uid;
-        let dst_uid = project.track(to).unwrap().clap_instrument.as_ref().unwrap().uid;
+        let src_uid = project
+            .track(from)
+            .unwrap()
+            .clap_instrument
+            .as_ref()
+            .unwrap()
+            .uid;
+        let dst_uid = project
+            .track(to)
+            .unwrap()
+            .clap_instrument
+            .as_ref()
+            .unwrap()
+            .uid;
         assert!(src_uid != 0 && dst_uid != 0 && src_uid != dst_uid);
         assert_eq!(
             project.track(from).unwrap().param_automation[0].plugin_uid,
