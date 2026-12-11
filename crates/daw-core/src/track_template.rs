@@ -90,6 +90,17 @@ fn strip_for_template(track: &mut Track) {
     {
         plugin.sidechain_track_id = None;
     }
+    // An EnvFollower source names a track in the *source* project; in a
+    // template it would point at an arbitrary track. Detach it to the
+    // explicit self-follow (`None`) the user can then repoint deliberately.
+    for modulator in &mut track.modulators {
+        if let crate::ModSource::EnvFollower {
+            source_track_id, ..
+        } = &mut modulator.source
+        {
+            *source_track_id = None;
+        }
+    }
 }
 
 impl Project {
@@ -139,7 +150,11 @@ impl Project {
             .and_then(|after| candidate.tracks.iter().position(|t| t.id == after))
             .map_or(candidate.tracks.len(), |pos| pos + 1);
         candidate.tracks.insert(index, track.into());
+        let was_playing = candidate.transport.playing;
         let (mut candidate, _notes) = candidate.sanitized_with_report();
+        // Sanitization stops transport for a freshly loaded file; inserting
+        // a template into a playing project must not stop playback.
+        candidate.transport.playing = was_playing;
         candidate
             .validate_loop_budgets()
             .map_err(TrackTemplateError::Invalid)?;
