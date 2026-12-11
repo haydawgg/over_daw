@@ -6149,7 +6149,10 @@ impl Project {
         let end_secs = clip.offset_secs + clip.source_duration_secs(&tempo);
         let remaining_secs = (end_secs - new_offset).max(0.0);
         let retained: Vec<WarpMarker> = rebase_warp_markers(&clip, next_start, end);
-        let warp_duration = (!retained.is_empty() || clip.follow_tempo).then_some(remaining_secs);
+        let warp_duration = (!clip.warp_markers.is_empty()
+            || clip.follow_tempo
+            || clip.source_window_secs.is_some())
+        .then_some(remaining_secs);
         let delta = new_offset - clip.offset_secs;
         let track = self.track_mut(track_id)?;
         let target = track.audio_clips.iter_mut().find(|c| c.id == clip_id)?;
@@ -10181,6 +10184,48 @@ mod tests {
             "song tick 2880 relative to the new start 1920"
         );
         assert_eq!(clip.source_window_secs, Some(0.75));
+    }
+
+    #[test]
+    fn trim_warped_non_follow_clip_past_last_marker_keeps_duration_twice() {
+        let mut project = Project::default();
+        let track = project.add_track("Audio").unwrap();
+        let id = project
+            .add_audio_clip(track, "Warp", "warp.wav", 0, 3_840)
+            .unwrap();
+        {
+            let clip = project.audio_clip_mut(track, id).unwrap();
+            clip.source_window_secs = Some(2.0);
+            clip.follow_tempo = false;
+            clip.warp_markers = vec![
+                WarpMarker {
+                    offset_ticks: 960,
+                    source_secs: 0.75,
+                },
+                WarpMarker {
+                    offset_ticks: 2_880,
+                    source_secs: 1.75,
+                },
+            ];
+        }
+        // Trimming to the last marker retains no markers, but the remaining
+        // warped duration (2.0 - 1.75) must survive.
+        assert_eq!(project.trim_audio_clip_start(track, id, 2_880), Some(id));
+        let clip = project.audio_clip(track, id).unwrap();
+        assert_eq!(
+            clip.source_window_secs,
+            Some(0.25),
+            "first trim past the last marker keeps the warped duration"
+        );
+        // A second left-trim on the resulting tail keeps it again
+        // (240 ticks into the tail: source 1.875, remaining 0.125s).
+        assert_eq!(project.trim_audio_clip_start(track, id, 3_120), Some(id));
+        let clip = project.audio_clip(track, id).unwrap();
+        assert_eq!(
+            clip.source_window_secs,
+            Some(0.125),
+            "second trim keeps the warped duration"
+        );
     }
     #[test]
     fn non_finite_floats_never_serialize_as_null() {
