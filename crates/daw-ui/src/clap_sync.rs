@@ -395,6 +395,9 @@ impl DawApp {
     }
 
     pub(crate) fn sync_clap_plugins_to_engine(&mut self, ui_time: Option<f64>) {
+        if self.playback_blocked_over_budget() {
+            return;
+        }
         self.clap.failed_mounts.clear();
         self.sync_clap_plugins(ui_time, false);
     }

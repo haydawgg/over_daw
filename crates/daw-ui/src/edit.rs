@@ -105,14 +105,15 @@ impl DawApp {
 
     /// Commits a recorded take. Recording is never rolled back (the take's
     /// audio is already on disk and the performance cannot be repeated),
-    /// so a take that pushes the project past the save budgets is kept
-    /// and the user is told what to remove before saving.
+    /// so a take that pushes the project past the playback budgets is kept
+    /// (the project still saves; playback is disabled in safe mode) and
+    /// the user is told what to remove to re-enable playback.
     pub(crate) fn commit_recorded_edit(&mut self, before: &Project, sync: Sync) -> bool {
         if let Err(err) = self.project.edit_budget_error(before) {
             self.set_status(
                 format!(
-                    "Recording kept, but the project is now too large to save ({err}). \
-                     Delete or shorten clips before saving."
+                    "Recording kept, but the project is now too large for playback ({err}). \
+                     Playback is disabled until you delete or shorten clips; saving still works."
                 ),
                 true,
                 self.last_ui_time,
@@ -215,6 +216,12 @@ impl DawApp {
     /// Pushes the engine state named by `sync`.
     pub(crate) fn apply_sync(&mut self, sync: Sync) {
         if sync.is_empty() {
+            return;
+        }
+        if self.playback_over_budget.is_some() || self.project.validate_loop_budgets().is_err() {
+            // Safe mode: a full resync re-evaluates the gate (clearing it
+            // and re-preparing playback once back under budget).
+            self.sync_project_to_engine(false, Some(self.last_ui_time));
             return;
         }
         if sync.contains(Sync::TRACKS) {
@@ -587,6 +594,25 @@ pub(crate) mod tests {
         assert!(app.project.validate_loop_budgets().is_ok());
     }
 
+    #[test]
+    fn over_budget_project_saves_and_gates_playback_until_repaired() {
+        let mut app = app();
+        let before = app.project.clone();
+        overfill(&mut app.project);
+        assert!(app.commit_recorded_edit(&before, Sync::NONE));
+        // Safe mode: playback preparation is blocked, but the project
+        // still serializes (lossless save/load round-trip).
+        assert!(app.playback_blocked_over_budget());
+        assert!(app.project.to_json_pretty().is_ok());
+        let json = app.project.to_json_pretty().unwrap();
+        assert!(Project::from_json(&json).is_ok());
+        // Repair under budget; the next full sync clears the gate.
+        app.project.tracks[0].clips[0].notes.truncate(10);
+        assert!(!app.playback_blocked_over_budget());
+        app.sync_project_to_engine(false, None);
+        assert!(app.playback_over_budget.is_none());
+    }
+
     /// Attaches a real (headless) engine to `app`, like `start_audio` does
     /// for a device. Commands are applied when the test renders a block.
     pub(crate) fn attach_engine(app: &mut DawApp) -> daw_engine::AudioEngine {
@@ -750,7 +776,12 @@ pub(crate) mod tests {
         let _ = track;
         app.sync_project_to_engine(false, None);
         app.selected_track_id = Some(copy);
-        assert!(engine_ids(&mut engine).contains(&copy));
+        // Safe mode: the over-budget state never reaches the engine at
+        // all (the frame guard below then rolls the project back).
+        assert!(
+            !engine_ids(&mut engine).contains(&copy),
+            "over-budget state must not be prepared for the engine"
+        );
         app.guard_frame_edits(&before);
         assert!(app.last_edit_rejected);
         assert!(
