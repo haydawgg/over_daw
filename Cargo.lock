@@ -1154,6 +1154,7 @@ dependencies = [
  "assert_no_alloc",
  "clack-extensions",
  "clack-plugin",
+ "directories",
  "rustysynth",
 ]
 
