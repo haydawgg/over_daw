@@ -12,7 +12,10 @@
 use daw_core::{MAX_RETURNS, MAX_TRACKS, TrackKind};
 
 /// Per-edge compensation cap, matching the live mixer's chain budget.
-pub const MAX_COMPENSATION_DELAY: u32 = 32_768;
+/// Matches `graph::MAX_PATH_LATENCY` (`2 * MAX_CHAIN_LATENCY` = 65 536) so
+/// the live mixer and the off-thread routing-plan compiler clamp at the
+/// same point instead of disagreeing on deeply nested paths.
+pub const MAX_COMPENSATION_DELAY: u32 = 65_536;
 pub const NO_DELAY_POOL_SLOT: u16 = u16::MAX;
 
 /// Sidechain sources tracked per node (instrument plus insert slots).
@@ -443,12 +446,20 @@ mod tests {
     }
 
     #[test]
+    fn compensation_cap_matches_the_live_path_model() {
+        assert_eq!(
+            MAX_COMPENSATION_DELAY as usize,
+            crate::graph::MAX_PATH_LATENCY
+        );
+    }
+
+    #[test]
     fn oversized_parallel_path_clamps_and_flags() {
         let t1 = node(1, 0, TrackKind::Instrument, Some(3), 0);
         let t2 = node(2, 1, TrackKind::Instrument, None, 0);
-        let g = node(3, 2, TrackKind::Group, None, 40_000);
+        let g = node(3, 2, TrackKind::Group, None, 70_000);
         let plan = compile_routing_plan(&[t1, t2, g]);
-        assert_eq!(plan.master_arrival_frames, 40_000);
+        assert_eq!(plan.master_arrival_frames, 70_000);
         assert_eq!(step(&plan, 2).output_delay_frames, MAX_COMPENSATION_DELAY);
         assert!(plan.latency_capped);
 

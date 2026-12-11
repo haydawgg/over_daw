@@ -303,77 +303,103 @@ impl AudioHost {
         if let Some(frames) = requested_buffer_size {
             config.buffer_size = cpal::BufferSize::Fixed(frames);
         }
-        let sample_rate = config.sample_rate;
-        let channels = config.channels;
+        let mut chosen_rate = config.sample_rate;
+        let mut chosen_channels = config.channels;
+        let chosen_format = sample_format;
 
         let error_count = Arc::new(AtomicU64::new(0));
-        let build_once =
-            |config: StreamConfig| -> Result<(cpal::Stream, EngineChannels), AudioHostError> {
-                // Live playback: delay lines grow on demand instead of
-                // preallocating the worst case for every channel.
-                let (engine, engine_channels) =
-                    AudioEngine::from_project_live(sample_rate, project);
-                let stream = match sample_format {
-                    SampleFormat::F32 => {
-                        build_stream::<f32>(&device, config, engine, Arc::clone(&error_count))?
-                    }
-                    SampleFormat::I16 => {
-                        build_stream::<i16>(&device, config, engine, Arc::clone(&error_count))?
-                    }
-                    SampleFormat::U16 => {
-                        build_stream::<u16>(&device, config, engine, Arc::clone(&error_count))?
-                    }
-                    SampleFormat::I32 => {
-                        build_stream::<i32>(&device, config, engine, Arc::clone(&error_count))?
-                    }
-                    SampleFormat::I24 => build_stream::<cpal::I24>(
-                        &device,
-                        config,
-                        engine,
-                        Arc::clone(&error_count),
-                    )?,
-                    SampleFormat::U24 => build_stream::<cpal::U24>(
-                        &device,
-                        config,
-                        engine,
-                        Arc::clone(&error_count),
-                    )?,
-                    SampleFormat::U32 => {
-                        build_stream::<u32>(&device, config, engine, Arc::clone(&error_count))?
-                    }
-                    SampleFormat::F64 => {
-                        build_stream::<f64>(&device, config, engine, Arc::clone(&error_count))?
-                    }
-                    other => return Err(AudioHostError::UnsupportedSampleFormat(other)),
-                };
-                stream
-                    .play()
-                    .map_err(|e| AudioHostError::PlayStream(e.to_string()))?;
-                Ok((stream, engine_channels))
+        let build_once = |config: StreamConfig,
+                          sample_format: SampleFormat,
+                          sample_rate: u32|
+         -> Result<(cpal::Stream, EngineChannels), AudioHostError> {
+            // Live playback: delay lines grow on demand instead of
+            // preallocating the worst case for every channel.
+            let (engine, engine_channels) = AudioEngine::from_project_live(sample_rate, project);
+            let stream = match sample_format {
+                SampleFormat::F32 => {
+                    build_stream::<f32>(&device, config, engine, Arc::clone(&error_count))?
+                }
+                SampleFormat::I16 => {
+                    build_stream::<i16>(&device, config, engine, Arc::clone(&error_count))?
+                }
+                SampleFormat::U16 => {
+                    build_stream::<u16>(&device, config, engine, Arc::clone(&error_count))?
+                }
+                SampleFormat::I32 => {
+                    build_stream::<i32>(&device, config, engine, Arc::clone(&error_count))?
+                }
+                SampleFormat::I24 => {
+                    build_stream::<cpal::I24>(&device, config, engine, Arc::clone(&error_count))?
+                }
+                SampleFormat::U24 => {
+                    build_stream::<cpal::U24>(&device, config, engine, Arc::clone(&error_count))?
+                }
+                SampleFormat::U32 => {
+                    build_stream::<u32>(&device, config, engine, Arc::clone(&error_count))?
+                }
+                SampleFormat::F64 => {
+                    build_stream::<f64>(&device, config, engine, Arc::clone(&error_count))?
+                }
+                other => return Err(AudioHostError::UnsupportedSampleFormat(other)),
             };
+            stream
+                .play()
+                .map_err(|e| AudioHostError::PlayStream(e.to_string()))?;
+            Ok((stream, engine_channels))
+        };
 
         let mut effective_buffer_size = requested_buffer_size;
-        let (stream, engine_channels) = match build_once(config) {
-            Ok(pair) => pair,
-            Err(_err) if requested_buffer_size.is_some() => {
-                fallback_notes.push(format!(
-                    "Requested buffer size of {} samples wasn't accepted by the driver; using the driver default.",
-                    requested_buffer_size.unwrap()
-                ));
-                let mut fallback_config = config;
-                fallback_config.buffer_size = cpal::BufferSize::Default;
-                effective_buffer_size = None;
-                build_once(fallback_config)?
+        let mut last_error = None;
+        let mut built = None;
+        match build_once(config, chosen_format, chosen_rate) {
+            Ok(pair) => built = Some(pair),
+            Err(err) => {
+                last_error = Some(err);
+                if let Some(frames) = requested_buffer_size {
+                    fallback_notes.push(format!(
+                        "Requested buffer size of {frames} samples wasn't accepted by the driver; using the driver default."
+                    ));
+                    let mut fallback_config = config;
+                    fallback_config.buffer_size = cpal::BufferSize::Default;
+                    effective_buffer_size = None;
+                    match build_once(fallback_config, chosen_format, chosen_rate) {
+                        Ok(pair) => built = Some(pair),
+                        Err(err) => last_error = Some(err),
+                    }
+                }
             }
-            Err(err) => return Err(err),
+        }
+        if built.is_none()
+            && let Some(want) = options.sample_rate
+        {
+            // The driver may reject the requested rate at stream-build time
+            // (shared-mode mixer restrictions, hardware exclusive mode).
+            let fallback = default_supported_config(&device)?;
+            let fallback_format = fallback.sample_format();
+            let fallback_config: StreamConfig = fallback.into();
+            fallback_notes.push(format!(
+                "Requested sample rate {want} Hz wasn't accepted by the driver; using {} Hz.",
+                fallback_config.sample_rate
+            ));
+            effective_buffer_size = None;
+            chosen_rate = fallback_config.sample_rate;
+            chosen_channels = fallback_config.channels;
+            match build_once(fallback_config, fallback_format, chosen_rate) {
+                Ok(pair) => built = Some(pair),
+                Err(err) => last_error = Some(err),
+            }
+        }
+        let Some((stream, engine_channels)) = built else {
+            return Err(last_error
+                .unwrap_or_else(|| AudioHostError::PlayStream("no output config".to_owned())));
         };
 
         Ok((
             Self {
                 _stream: stream,
                 host_id: resolved_host_id,
-                sample_rate,
-                channels,
+                sample_rate: chosen_rate,
+                channels: chosen_channels,
                 device_name: resolved_name,
                 error_count,
                 requested_buffer_size: effective_buffer_size,
@@ -417,8 +443,15 @@ fn default_supported_config(
     }
 }
 
-/// Picks a supported config for `want_rate` (preferring F32, then stereo),
-/// falling back to the device default with a note when unsupported.
+/// Ranking key for choosing a supported output config: stereo first,
+/// then sample format, then closeness to the requested rate. Channel count
+/// must come first: a mono F32 range should never win over stereo I32.
+fn config_rank(channels: u16, format: SampleFormat, min_rate: u32, want: u32) -> (bool, u8, u32) {
+    (channels != 2, format_rank(format), min_rate.abs_diff(want))
+}
+
+/// Picks a supported config for `want_rate`, falling back to the device
+/// default with a note when unsupported.
 fn pick_supported_config(
     device: &cpal::Device,
     want_rate: Option<u32>,
@@ -438,10 +471,11 @@ fn pick_supported_config(
                 && want <= range.max_sample_rate()
         })
         .min_by_key(|range| {
-            (
-                format_rank(range.sample_format()),
-                range.channels() != 2,
-                range.min_sample_rate().abs_diff(want),
+            config_rank(
+                range.channels(),
+                range.sample_format(),
+                range.min_sample_rate(),
+                want,
             )
         })
         .map(|range| range.with_sample_rate(want));
@@ -483,6 +517,13 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stereo_beats_mono_even_with_a_preferred_sample_format() {
+        let mono_f32 = config_rank(1, SampleFormat::F32, 48_000, 48_000);
+        let stereo_i32 = config_rank(2, SampleFormat::I32, 48_000, 48_000);
+        assert!(stereo_i32 < mono_f32, "{stereo_i32:?} < {mono_f32:?}");
+    }
 
     #[test]
     fn buffer_size_clamps_to_safe_and_device_ranges() {
