@@ -4252,6 +4252,12 @@ impl Project {
                             let mut lane_template = template.unwrap_or_default();
                             lane_template.slot = *slot;
                             lane_template.param_id = *param_id;
+                            // The template's uid names the source track's
+                            // plug-in instance; the destination may host a
+                            // different instance of the same plug-in, so
+                            // leave it unbound and let normalization rebind
+                            // by slot instead of dropping the lane.
+                            lane_template.plugin_uid = 0;
                             lane_template.lane = AutomationLane::default();
                             track.param_automation.push(lane_template);
                             Some(&mut track.param_automation.last_mut().unwrap().lane)
@@ -7563,6 +7569,62 @@ mod tests {
         // Remove the span from the destination.
         project.remove_automation_in_span(to, 1_920, 2_880);
         assert_eq!(ticks(&project, to), vec![2_880]);
+    }
+
+    #[test]
+    fn param_automation_drag_to_track_without_lane_keeps_points_after_normalize() {
+        let mut project = Project::demo_4bar();
+        let from = project.tracks[0].id;
+        let to = project.add_track("Dest").unwrap();
+        for track_id in [from, to] {
+            project.track_mut(track_id).unwrap().clap_instrument = Some(ClapPluginConfig {
+                plugin_id: "synth".to_owned(),
+                ..Default::default()
+            });
+        }
+        project.track_mut(from).unwrap().param_automation = vec![ParamLane {
+            slot: 0,
+            param_id: 7,
+            lane: AutomationLane {
+                enabled: true,
+                points: vec![
+                    AutomationPoint {
+                        tick: 0,
+                        value: 0.5,
+                        curve: 0.0,
+                    },
+                    AutomationPoint {
+                        tick: 960,
+                        value: 0.8,
+                        curve: 0.0,
+                    },
+                ],
+            },
+            ..Default::default()
+        }];
+        project.normalize_plugin_refs();
+        let src_uid = project.track(from).unwrap().clap_instrument.as_ref().unwrap().uid;
+        let dst_uid = project.track(to).unwrap().clap_instrument.as_ref().unwrap().uid;
+        assert!(src_uid != 0 && dst_uid != 0 && src_uid != dst_uid);
+        assert_eq!(
+            project.track(from).unwrap().param_automation[0].plugin_uid,
+            src_uid
+        );
+
+        project.carry_automation_on_move(from, to, 0, 1_920, 0);
+        // The edit-commit pass rebinds references by uid.
+        project.normalize_plugin_refs();
+
+        let dest = project.track(to).unwrap();
+        assert_eq!(dest.param_automation.len(), 1, "points must not be lost");
+        assert_eq!(dest.param_automation[0].plugin_uid, dst_uid);
+        let ticks: Vec<u64> = dest.param_automation[0]
+            .lane
+            .points
+            .iter()
+            .map(|point| point.tick)
+            .collect();
+        assert_eq!(ticks, vec![0, 960]);
     }
 
     #[test]
