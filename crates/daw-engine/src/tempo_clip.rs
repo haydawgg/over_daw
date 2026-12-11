@@ -273,7 +273,16 @@ impl TempoClipRender {
                 },
             ),
             StretchMode::Repitch => {
-                process_audio_window_repitch(&self.source, start, source, target)
+                // The schedule plays renders at rate 1.0, so the transpose
+                // must be folded into the render target: repitching up by
+                // `pitch_factor` consumes the source that much faster,
+                // matching the direct-playback `playback_rate` semantics.
+                let pitch_factor = 2.0_f64.powf(f64::from(self.pitch_semitones) / 12.0);
+                if !pitch_factor.is_finite() || pitch_factor <= 0.0 {
+                    return Err(AudioEditError::InvalidPitch);
+                }
+                let adjusted = ((target as f64 / pitch_factor).round() as usize).max(1);
+                process_audio_window_repitch(&self.source, start, source, adjusted)
             }
             StretchMode::Beats => process_audio_window_beats(
                 &self.source,
@@ -575,5 +584,26 @@ mod tests {
         assert_eq!(clip.warp_markers, snapshot);
         let render = TempoClipRender::new(&clip, &tempo, &source(2)).unwrap();
         assert_eq!(render.spans, vec![(750, 500), (1_250, 1_500)]);
+    }
+
+    #[test]
+    fn repitch_render_applies_pitch_transpose() {
+        let tempo = TempoMap::constant(120.0);
+        let mut clip = following_clip(&tempo);
+        clip.warp_markers = vec![daw_core::WarpMarker {
+            source_secs: 1.0,
+            offset_ticks: u64::from(PPQ),
+        }];
+        clip.stretch_mode = StretchMode::Repitch;
+        let unpitched = TempoClipRender::new(&clip, &tempo, &source(2)).unwrap();
+        assert_eq!(unpitched.render().unwrap().left.len(), 2_000);
+        clip.pitch_semitones = 12;
+        let render = TempoClipRender::new(&clip, &tempo, &source(2)).unwrap();
+        assert_eq!(render.pitch_semitones, 12.0);
+        assert_eq!(
+            render.render().unwrap().left.len(),
+            1_000,
+            "+12 st repitch renders at double speed (half the frames)"
+        );
     }
 }
