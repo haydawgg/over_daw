@@ -364,6 +364,7 @@ pub fn run_pipeline(
                 &title,
                 &stem.audio,
                 &output.notes,
+                cancel,
             ),
             _ => None,
         };

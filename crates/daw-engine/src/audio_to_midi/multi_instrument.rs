@@ -18,10 +18,14 @@ use super::stems::{ensure_model, load_onnx_session};
 pub const MUSCRIPTOR_COND_URL: &str =
     "https://huggingface.co/unifolia/muscriptor-small-onnx/resolve/main/muscriptor-small-cond.onnx";
 pub const MUSCRIPTOR_COND_FILE: &str = "muscriptor-small-cond.onnx";
+pub const MUSCRIPTOR_COND_SHA256: &str =
+    "bfdd8edb30affe9f085cf145400cbd3b320822946468a42d88664d2cd1d91d6b";
 
 pub const MUSCRIPTOR_LM_URL: &str =
     "https://huggingface.co/unifolia/muscriptor-small-onnx/resolve/main/muscriptor-small-lm.onnx";
 pub const MUSCRIPTOR_LM_FILE: &str = "muscriptor-small-lm.onnx";
+pub const MUSCRIPTOR_LM_SHA256: &str =
+    "88231c3343ecb11f8e3cba4dbf22835e7398122425025a5c00c60e4dfd2e1c66";
 
 // Exact MuScriptor MT3_FULL_PLUS 1393-token vocabulary layout:
 //   0: PAD, 1: EOS, 2: UNK
@@ -343,7 +347,14 @@ fn transcribe_muscriptor_onnx(
         MUSCRIPTOR_COND_FILE,
         MUSCRIPTOR_COND_URL,
         Some("OVERDAW_MUSCRIPTOR_COND_URL"),
-        None,
+        if std::env::var("OVERDAW_MUSCRIPTOR_COND_URL")
+            .ok()
+            .is_none_or(|value| value.trim().is_empty())
+        {
+            Some(MUSCRIPTOR_COND_SHA256)
+        } else {
+            None
+        },
         cancel,
         &|f| progress(f * 0.05),
     )?;
@@ -351,7 +362,14 @@ fn transcribe_muscriptor_onnx(
         MUSCRIPTOR_LM_FILE,
         MUSCRIPTOR_LM_URL,
         Some("OVERDAW_MUSCRIPTOR_LM_URL"),
-        None,
+        if std::env::var("OVERDAW_MUSCRIPTOR_LM_URL")
+            .ok()
+            .is_none_or(|value| value.trim().is_empty())
+        {
+            Some(MUSCRIPTOR_LM_SHA256)
+        } else {
+            None
+        },
         cancel,
         &|f| progress(0.05 + f * 0.25),
     )?;

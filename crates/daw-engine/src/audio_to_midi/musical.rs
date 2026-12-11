@@ -309,7 +309,6 @@ pub fn extract_tempo_points(
     let mut pending: Option<(f64, u64)> = None;
 
     while ((cursor_secs + window_secs) / frame_secs) as usize <= n_frames {
-        let bpm_before = active_bpm;
         let start = (cursor_secs / frame_secs) as usize;
         let end = (start + win_frames).min(n_frames);
         let seg = &flux[start..end];
@@ -391,10 +390,14 @@ pub fn extract_tempo_points(
                 }
             }
         }
-        // Advance by the tempo in force during this window (pre-update),
-        // so a newly emitted point cannot compress its own follow-up.
-        cursor_secs += 4.0 * bpb * 60.0 / bpm_before;
-        bar_index = bar_index.saturating_add(4);
+        // Advance to the next window using the tempo map actually emitted so
+        // far, anchored at the detected beat phase. Reusing the pre-update
+        // BPM ignored a change confirmed at the window start and let the
+        // detection grid drift away from the project's bar grid.
+        let next_bar = bar_index.saturating_add(4);
+        let emitted = daw_core::TempoMap::new(base_bpm, &points);
+        cursor_secs = beat_phase_secs.max(0.0) + emitted.tick_to_seconds(next_bar * bar_ticks);
+        bar_index = next_bar;
     }
 
     normalize_tempo_points(&mut points);
@@ -484,6 +487,56 @@ mod tests {
         cleanup_melodic_notes(StemKind::Guitar, &mut notes, None, false);
         assert_eq!(notes.len(), 6, "six strings max: {notes:?}");
         assert!(notes.iter().all(|n| n.velocity >= 95));
+    }
+
+    #[test]
+    fn tempo_points_land_on_their_bars_with_a_phase_offset() {
+        // Audit #14: detection windows drifted from the emitted tempo map and
+        // the phase was subtracted twice downstream.
+        let sr = 44_100_u32;
+        let secs = 70.0_f64;
+        let mut mono = vec![0.0_f32; (sr as f64 * secs) as usize];
+        let phase = 0.35_f64;
+        let mut t = phase;
+        let mut beat = 0_u64;
+        let mut bpm = 120.0_f64;
+        let mut clicks = 0_usize;
+        while t < secs {
+            let idx = (t * f64::from(sr)) as usize;
+            for (off, amp) in [(0_usize, 0.9_f32), (10, 0.5), (20, 0.25)] {
+                if idx + off < mono.len() {
+                    mono[idx + off] += amp * if off == 0 { 1.0 } else { -0.5 };
+                }
+            }
+            clicks += 1;
+            beat += 1;
+            t += 60.0 / bpm;
+            if beat.is_multiple_of(4) {
+                let bar = beat / 4;
+                bpm = match bar {
+                    4..=11 => 105.0,
+                    12.. => 118.0,
+                    _ => 120.0,
+                };
+            }
+        }
+        assert!(clicks > 16, "need several bars of clicks");
+        let audio = AudioBuffer::new(sr, vec![mono]);
+        let points = extract_tempo_points(&audio, 120.0, phase, 4);
+        assert!(!points.is_empty(), "no drift detected");
+        let bar_ticks = 3_840_u64;
+        assert!(
+            points
+                .iter()
+                .any(|p| p.tick == 4 * bar_ticks && (p.bpm - 105.0).abs() < 4.0),
+            "105 BPM point missing or off-bar: {points:?}"
+        );
+        assert!(
+            points
+                .iter()
+                .any(|p| p.tick == 12 * bar_ticks && (p.bpm - 118.0).abs() < 4.0),
+            "118 BPM point missing or off-bar: {points:?}"
+        );
     }
 
     #[test]
