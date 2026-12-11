@@ -288,7 +288,7 @@ impl DawApp {
         if self.is_dirty
             || self.gesture_in_progress
             || self.recording.session.is_some()
-            || self.recording.unsaved_take.is_some()
+            || !self.recording.unsaved_takes.is_empty()
             || self.auto_session.is_some()
         {
             self.files.pending_action = Some(action);
@@ -359,7 +359,7 @@ impl DawApp {
         self.audio_cache = AudioBufferCache::default();
         self.stop_sample_preview();
         self.recording.session = None;
-        self.recording.unsaved_take = None;
+        self.recording.unsaved_takes.clear();
         self.clap.editor_slot = None;
         self.files.show_missing_media = false;
         if !self.files.export.is_running() {
@@ -651,7 +651,7 @@ impl DawApp {
                 || self.files.pending_action.is_some()
                 || self.auto_session.is_some()
                 || self.recording.session.is_some()
-                || self.recording.unsaved_take.is_some())
+                || !self.recording.unsaved_takes.is_empty())
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             if self.files.export.is_running() {
@@ -917,7 +917,7 @@ impl DawApp {
                 if ui.add(Button::danger("Don't Save")).clicked() {
                     choice = Some("Discard Changes");
                 }
-                if self.recording.unsaved_take.is_some()
+                if !self.recording.unsaved_takes.is_empty()
                     && ui.add(Button::new("Discard Take Only")).clicked()
                 {
                     choice = Some("Discard Take Only");
@@ -949,7 +949,7 @@ impl DawApp {
                         // cancelled/failed save cannot lose it silently.
                         self.commit_edit(&before, crate::edit::Sync::NONE);
                     }
-                    if self.recording.unsaved_take.is_some() {
+                    if !self.recording.unsaved_takes.is_empty() {
                         // The take could not land and is parked in the
                         // banner; replacing the project now would drop it.
                         self.files.pending_action = None;
@@ -962,7 +962,7 @@ impl DawApp {
                         return;
                     }
                 }
-                if self.recording.unsaved_take.is_some() {
+                if !self.recording.unsaved_takes.is_empty() {
                     // A previously parked take is not part of the project:
                     // saving/replacing now would silently drop it. Route to
                     // Save Take As first (the pending action stays queued).
@@ -986,7 +986,7 @@ impl DawApp {
                 }
             }
             "Discard Take Only" => {
-                self.recording.unsaved_take = None;
+                self.recording.unsaved_takes.clear();
                 self.set_status("Discarded the unsaved recording", false, ui_time);
                 // Keep the pending action: with unsaved project edits the modal
                 // redraws next frame with the normal Save prompt; without any
