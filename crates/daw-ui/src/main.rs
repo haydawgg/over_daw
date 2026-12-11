@@ -1184,6 +1184,10 @@ impl DawApp {
         // project; abandon it instead of finishing against the undone one.
         self.auto_session = None;
         self.auto_write_request = None;
+        // A param drag in flight belongs to the pre-undo state too: abandon
+        // it so the next dragged frame records a fresh snapshot instead of
+        // folding into the undone gesture (which would lose its undo step).
+        self.param_gesture = None;
         // Capture plugin state changed since the last snapshot, so redo can restore it.
         self.snapshot_clap_states_into_project();
         if let Some(prev) = self.history.undo(&self.project) {
@@ -1205,6 +1209,7 @@ impl DawApp {
         }
         self.auto_session = None;
         self.auto_write_request = None;
+        self.param_gesture = None;
         if let Some(next) = self.history.redo(&self.project) {
             let label = daw_core::describe_change(&self.project, &next);
             self.clip_process = None;
@@ -1229,6 +1234,7 @@ impl DawApp {
         }
         self.auto_session = None;
         self.auto_write_request = None;
+        self.param_gesture = None;
         if steps < 0 {
             self.snapshot_clap_states_into_project();
         }

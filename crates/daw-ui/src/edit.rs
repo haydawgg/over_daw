@@ -305,6 +305,38 @@ mod tests {
     }
 
     #[test]
+    fn undo_redo_and_jump_clear_active_param_gesture() {
+        let mut app = app();
+        assert!(app.begin_param_gesture(ParamGestureKey::DeviceChain));
+        app.perform_undo(0.0);
+        assert!(
+            !app.param_gesture_active(ParamGestureKey::DeviceChain),
+            "undo abandons the in-flight drag gesture"
+        );
+        assert!(
+            app.begin_param_gesture(ParamGestureKey::DeviceChain),
+            "the next drag frame records a fresh pre-edit snapshot"
+        );
+        app.end_param_gesture(ParamGestureKey::DeviceChain);
+        // Redo path: stage a redoable edit, then simulate a live gesture.
+        app.edit(Sync::NONE, |app| app.project.master_volume = 0.5);
+        app.perform_undo(0.0);
+        app.param_gesture = Some(ParamGestureKey::ClapWindow);
+        app.perform_redo(0.0);
+        assert!(
+            !app.param_gesture_active(ParamGestureKey::ClapWindow),
+            "redo abandons the in-flight drag gesture"
+        );
+        // History-jump path.
+        app.param_gesture = Some(ParamGestureKey::DeviceChain);
+        app.jump_history(-1, 0.0);
+        assert!(
+            !app.param_gesture_active(ParamGestureKey::DeviceChain),
+            "jumping through history abandons the in-flight drag gesture"
+        );
+    }
+
+    #[test]
     fn random_edit_sequences_undo_back_to_the_original() {
         let mut app = app();
         let original = app.project.clone();
