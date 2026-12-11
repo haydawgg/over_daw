@@ -183,6 +183,12 @@ impl TempoLane {
         if let Some(mut edit) = self.editor {
             let mut open = true;
             let mut applied = false;
+            crate::modal_focus::claim_modal_keyboard(ui.ctx());
+            let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let esc = ui.input(|i| i.key_pressed(egui::Key::Escape)) && !ui.ctx().any_popup_open();
+            if esc {
+                open = false;
+            }
             egui::Window::new("Tempo Change")
                 .id(egui::Id::unique("arrangement_tempo_change"))
                 .open(&mut open)
@@ -207,6 +213,7 @@ impl TempoLane {
                     if ui
                         .add(crate::theme::Button::primary("Apply").small())
                         .clicked()
+                        || enter
                     {
                         // Apply closes the modal even when the value was
                         // already correct (apply_edit reports no change).

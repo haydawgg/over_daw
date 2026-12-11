@@ -1,22 +1,9 @@
-//! Audio & YouTube-to-MIDI pipeline: ingest a local file or YouTube URL,
-//! separate it into instrument stems, transcribe each stem to MIDI notes, and
-//! hand the result to the DAW as new tracks/clips.
-//!
-//! Everything in this module runs **off the real-time audio thread** (and off
-//! the UI thread — see [`worker`]). It reuses the engine's existing
-//! `symphonia` decoder ([`crate::decode_audio_file`]) and the core project
-//! model (`Project`/`Track`/`Clip`/`MidiNote` at 960 PPQ).
-//!
-//! Two interchangeable local backends exist per stage:
-//! - Stem separation: HTDemucs ONNX (`ort`, feature `onnx`) with a pure-Rust
-//!   DSP band-split fallback that is always available.
-//! - Melodic transcription: Spotify Basic Pitch ONNX (`ort`, feature `onnx`)
-//!   with a pure-Rust spectral-pitch fallback.
-//!
-//! Drums never go through melodic transcription; they use a multi-band
-//! transient detector in [`transcribe`].
-
+pub mod drum_kit;
 pub mod ingest;
+pub mod multi_instrument;
+pub mod musical;
+pub mod profile;
+pub mod soundfont;
 pub mod stems;
 pub mod transcribe;
 pub mod worker;
@@ -25,25 +12,28 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use daw_core::{Project, clamp_bpm};
+use daw_core::{ClapPluginConfig, LoopRegion, MidiControlKind, Project, clamp_bpm};
 
+pub use drum_kit::{ExtractedDrumKit, extract_song_drum_kit};
 pub use ingest::{AudioSource, DownloadedAudio};
+pub use musical::{KeyEstimate, cleanup_melodic_notes, detect_key, extract_tempo_points};
+pub use profile::{InstrumentRole, StemProfile, configure_track_for_role};
+pub use soundfont::{
+    DEFAULT_SOUNDFONT_FILE, DEFAULT_SOUNDFONT_SHA256, DEFAULT_SOUNDFONT_URL,
+    configure_track_for_gm, ensure_default_soundfont, find_available_soundfont, gm_player_config,
+    soundfont_cache_dir,
+};
 pub use stems::{RemoteApiSeparator, SeparatorBackend, Stem, StemSeparator};
 pub use transcribe::{
-    TranscribedNote, TranscriptionConfig, notes_to_midi_notes, notes_to_midi_notes_with_tempo,
-    seconds_to_tick,
+    DecodeOptions, MelodicOutput, TranscribedNote, TranscriptionConfig, notes_to_midi_notes,
+    notes_to_midi_notes_aligned, notes_to_midi_notes_with_tempo, seconds_to_tick,
 };
-pub use worker::{PipelineConfig, PipelineProgress, spawn_pipeline};
+pub use worker::{PipelineConfig, PipelineProgress, TranscriptionMode, spawn_pipeline};
 
-/// Errors raised by the audio-to-MIDI pipeline. Messages are written for the
-/// status bar / import dialog, so they name the missing tool or file.
 #[derive(Debug)]
 pub enum AudioToMidiError {
-    /// Cooperative cancellation via the shared `AtomicBool`.
     Cancelled,
-    /// An OS/process failure (spawn, download, subprocess exit, …).
     Io(std::io::Error),
-    /// A human-readable pipeline failure.
     Message(String),
 }
 
@@ -77,15 +67,12 @@ impl From<&str> for AudioToMidiError {
     }
 }
 
-/// Convenience result type for the pipeline.
 pub type Result<T> = std::result::Result<T, AudioToMidiError>;
 
-/// Builds a message error.
 pub fn msg(text: impl Into<String>) -> AudioToMidiError {
     AudioToMidiError::Message(text.into())
 }
 
-/// Returns [`AudioToMidiError::Cancelled`] when `cancel` is set.
 pub fn check_cancelled(cancel: &AtomicBool) -> Result<()> {
     if cancel.load(Ordering::Relaxed) {
         Err(AudioToMidiError::Cancelled)
@@ -94,60 +81,63 @@ pub fn check_cancelled(cancel: &AtomicBool) -> Result<()> {
     }
 }
 
-/// One of the four HTDemucs-style stems.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StemKind {
     Drums,
     Bass,
+    Guitar,
+    Piano,
     Other,
     Vocals,
 }
 
 impl StemKind {
-    /// All stems in HTDemucs output order.
-    pub const ALL: [Self; 4] = [Self::Drums, Self::Bass, Self::Other, Self::Vocals];
+    pub const ALL: [Self; 6] = [
+        Self::Drums,
+        Self::Bass,
+        Self::Guitar,
+        Self::Piano,
+        Self::Other,
+        Self::Vocals,
+    ];
 
-    /// Short label used in progress messages and checkboxes.
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
             Self::Drums => "Drums",
             Self::Bass => "Bass",
-            Self::Other => "Other",
+            Self::Guitar => "Guitar",
+            Self::Piano => "Piano",
+            Self::Other => "Other / Synth",
             Self::Vocals => "Vocals",
         }
     }
 
-    /// Name of the DAW track created for this stem.
     #[must_use]
     pub const fn track_name(self) -> &'static str {
         match self {
             Self::Drums => "Drums",
             Self::Bass => "Bass",
-            Self::Other => "Melody",
+            Self::Guitar => "Guitar",
+            Self::Piano => "Piano",
+            Self::Other => "Synth / Melody",
             Self::Vocals => "Vocals",
         }
     }
 
-    /// Whether this stem goes through melodic pitch transcription.
     #[must_use]
     pub const fn is_melodic(self) -> bool {
         !matches!(self, Self::Drums)
     }
 }
 
-/// Decoded PCM owned by the pipeline: one `Vec<f32>` per channel, all of
-/// equal length, normalized to roughly `[-1, 1]`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AudioBuffer {
     pub sample_rate: u32,
-    /// Per-channel samples (channel-major, not interleaved).
     pub channels: Vec<Vec<f32>>,
 }
 
 impl AudioBuffer {
-    /// Builds a buffer, trimming every channel to the shortest length and
-    /// replacing non-finite samples with silence.
     #[must_use]
     pub fn new(sample_rate: u32, channels: Vec<Vec<f32>>) -> Self {
         let frames = channels.iter().map(Vec::len).min().unwrap_or(0);
@@ -169,19 +159,16 @@ impl AudioBuffer {
         }
     }
 
-    /// Number of sample frames per channel.
     #[must_use]
     pub fn frames(&self) -> usize {
         self.channels.first().map_or(0, Vec::len)
     }
 
-    /// Number of channels.
     #[must_use]
     pub fn channel_count(&self) -> usize {
         self.channels.len()
     }
 
-    /// Duration in seconds.
     #[must_use]
     pub fn duration_secs(&self) -> f64 {
         if self.sample_rate == 0 {
@@ -191,7 +178,6 @@ impl AudioBuffer {
         }
     }
 
-    /// Mono mixdown (mean of all channels).
     #[must_use]
     pub fn mono(&self) -> Vec<f32> {
         ingest::remix_channels(&self.channels, 1)
@@ -201,54 +187,156 @@ impl AudioBuffer {
     }
 }
 
-/// Referenced type alias kept for ergonomic re-export in `lib.rs`.
 pub type PreparedBuffer = AudioBuffer;
 
-/// Everything the worker produced, ready to be applied to a [`Project`].
 #[derive(Debug, Clone)]
 pub struct ImportResult {
-    /// Display title (file stem or "YouTube import").
     pub title: String,
-    /// Estimated tempo from the transcription, when one could be detected.
     pub bpm: Option<f64>,
-    /// Source duration in seconds.
+    pub beat_phase_secs: f64,
     pub duration_secs: f64,
-    /// One entry per transcribed stem (notes still in seconds).
     pub stems: Vec<StemTranscription>,
-    /// Which separator actually ran (e.g. "HTDemucs ONNX (local)").
     pub separator_label: String,
-    /// Which melodic transcriber actually ran.
     pub transcriber_label: String,
+    /// Detected musical key (Batch 3), when melodic stems were transcribed.
+    pub detected_key: Option<KeyEstimate>,
+    /// Variable tempo drift points (Batch 3); empty for steady-tempo songs.
+    pub tempo_points: Vec<daw_core::TempoPoint>,
 }
 
-/// Transcription output for one stem, in seconds (ticks are assigned when
-/// the result is applied to a project, at the project's tempo).
 #[derive(Debug, Clone)]
 pub struct StemTranscription {
     pub kind: StemKind,
+    pub name: String,
+    pub role: InstrumentRole,
+    /// General MIDI program for this track (Batch 3: exact MuScriptor program
+    /// in multi-instrument mode; otherwise `role.gm_program()`).
+    pub gm_program: u8,
+    /// Whether this track is a drum track (GM drum kit / sampled kit).
+    pub is_drum: bool,
+    pub profile: StemProfile,
     pub notes: Vec<TranscribedNote>,
+    pub control_events: Vec<(f64, MidiControlKind, i16)>,
+    /// Isolated stem audio saved by the worker, when enabled.
+    pub audio_stem_path: Option<PathBuf>,
+    /// Song-sampled drum kit (Drum Rack), for drum stems when enabled.
+    pub extracted_drum_kit: Option<ExtractedDrumKit>,
 }
 
-/// Applies a finished [`ImportResult`] to `project`: one MIDI track per stem
-/// with a clip starting at bar 1 (tick 0), notes converted to ticks at the
-/// project tempo (optionally quantized), and default built-in instruments
-/// assigned (OverDAW Drums on the drum stem, a synth patch per melodic stem).
-///
-/// When `adopt_bpm` is set and the project has no musical content yet (the
-/// same rule as [`Project::import_midi`]), the detected BPM becomes the
-/// project tempo before ticks are computed. Returns the new track IDs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstrumentChoice {
+    /// Built-in OverDAW GM SoundFont player at a GM program (drum_mode = kit).
+    GmSoundFont {
+        program: u8,
+        drum_mode: bool,
+    },
+    /// Drum Rack kit sampled from the song's own drum stem.
+    SampledDrumKit,
+    BuiltIn(InstrumentRole),
+    Clap(ClapPluginConfig),
+    /// Keep the isolated stem audio instead of MIDI notes.
+    AudioStem,
+    Skip,
+}
+
+#[derive(Debug, Clone)]
+pub struct ImportOptions {
+    pub quantize_strength: f32,
+    pub align_to_beat: bool,
+    pub adopt_bpm: bool,
+    pub replace_existing_tracks: bool,
+    pub match_mix_levels: bool,
+    /// Also add muted original-audio stem tracks for A/B comparison.
+    pub include_muted_audio_stems: bool,
+    /// GM SoundFont (.sf2) for `InstrumentChoice::GmSoundFont`, if available.
+    pub soundfont_path: Option<PathBuf>,
+    /// Apply the detected variable tempo map (`ImportResult::tempo_points`).
+    pub follow_tempo_drift: bool,
+    pub track_choices: Vec<InstrumentChoice>,
+}
+
+impl Default for ImportOptions {
+    fn default() -> Self {
+        Self {
+            quantize_strength: 0.0,
+            align_to_beat: true,
+            adopt_bpm: true,
+            replace_existing_tracks: false,
+            match_mix_levels: true,
+            include_muted_audio_stems: false,
+            soundfont_path: find_available_soundfont(),
+            follow_tempo_drift: false,
+            track_choices: Vec::new(),
+        }
+    }
+}
+
 pub fn apply_import_result(
     project: &mut Project,
     result: &ImportResult,
     quantize: bool,
     adopt_bpm: bool,
 ) -> Vec<u64> {
+    apply_import_result_with_options(
+        project,
+        result,
+        &ImportOptions {
+            quantize_strength: if quantize { 1.0 } else { 0.0 },
+            adopt_bpm,
+            ..ImportOptions::default()
+        },
+    )
+}
+
+pub fn apply_import_result_with_options(
+    project: &mut Project,
+    result: &ImportResult,
+    options: &ImportOptions,
+) -> Vec<u64> {
+    let active_stems: Vec<(&StemTranscription, InstrumentChoice)> = result
+        .stems
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, stem)| {
+            let choice = options
+                .track_choices
+                .get(idx)
+                .cloned()
+                .unwrap_or(InstrumentChoice::BuiltIn(stem.role));
+            (!matches!(choice, InstrumentChoice::Skip)).then_some((stem, choice))
+        })
+        .collect();
+
+    if active_stems.is_empty() {
+        return Vec::new();
+    }
+
+    if options.replace_existing_tracks {
+        project.tracks.clear();
+        project.tempo_points.clear();
+        project.markers.clear();
+        project.master_volume_automation = Default::default();
+        project.master_param_automation.clear();
+        if !result.title.trim().is_empty() {
+            project.name = result.title.clone();
+        }
+    }
+
     let has_musical_content = project.tracks.iter().any(|t| {
         t.frozen.is_some()
             || !t.audio_clips.is_empty()
             || t.clips.iter().any(|c| !c.notes.is_empty())
     });
-    if adopt_bpm
+    // Batch 3: a detected variable tempo map replaces the single-BPM adoption
+    // when the user opted in to following tempo drift.
+    let follow_drift =
+        options.adopt_bpm && options.follow_tempo_drift && !result.tempo_points.is_empty();
+    if follow_drift {
+        if let Some(bpm) = result.bpm {
+            project.transport.bpm = clamp_bpm(bpm);
+        }
+        project.tempo_points = result.tempo_points.clone();
+    } else if options.adopt_bpm
         && !has_musical_content
         && project.tempo_points.is_empty()
         && let Some(bpm) = result.bpm
@@ -257,35 +345,207 @@ pub fn apply_import_result(
         project.transport.bpm = clamp_bpm(bpm);
         project.retime_audio_for_tempo(&before);
     }
-    // Ticks go through the full tempo map, so notes after a tempo change
-    // line up (a constant map degenerates to the old BPM arithmetic).
+
+    let reference_lufs = active_stems
+        .iter()
+        .map(|(stem, _)| stem.profile.integrated_lufs)
+        .filter(|v| v.is_finite())
+        .fold(f32::NEG_INFINITY, f32::max);
+    let reference_lufs = if reference_lufs.is_finite() {
+        reference_lufs
+    } else {
+        -16.0
+    };
+
     let tempo = project.tempo_map();
     let bar_ticks = project.transport.time_signature.ticks_per_bar().max(1);
+    let phase_shift = if options.align_to_beat {
+        result.beat_phase_secs
+    } else {
+        0.0
+    };
 
     let mut created = Vec::new();
-    for stem in &result.stems {
+    let mut max_end_bars: u32 = 4;
+
+    for (stem, choice) in &active_stems {
         if project.tracks.len() >= daw_core::MAX_TRACKS {
             break;
         }
-        // Even an empty transcription gets its track/clip: the user asked
-        // for that stem, and an empty clip is easy to delete.
-        let Some(track_id) = project.add_track(stem.kind.track_name()) else {
+        let track_label = match &choice {
+            InstrumentChoice::BuiltIn(role) => {
+                if stem.name.is_empty() {
+                    role.track_name().to_owned()
+                } else {
+                    stem.name.clone()
+                }
+            }
+            InstrumentChoice::Clap(cfg) => {
+                if !stem.name.is_empty() {
+                    stem.name.clone()
+                } else if !cfg.plugin_name.is_empty() {
+                    cfg.plugin_name.clone()
+                } else {
+                    stem.kind.track_name().to_owned()
+                }
+            }
+            InstrumentChoice::GmSoundFont { .. }
+            | InstrumentChoice::SampledDrumKit
+            | InstrumentChoice::AudioStem => {
+                if stem.name.is_empty() {
+                    stem.kind.track_name().to_owned()
+                } else {
+                    stem.name.clone()
+                }
+            }
+            InstrumentChoice::Skip => continue,
+        };
+        let Some(track_id) = project.add_track(track_label) else {
             break;
         };
-        assign_default_instrument(project, track_id, stem.kind);
+        if let Some(track) = project.track_mut(track_id) {
+            match choice {
+                InstrumentChoice::BuiltIn(role) => {
+                    configure_track_for_role(
+                        track,
+                        *role,
+                        &stem.profile,
+                        reference_lufs,
+                        options.match_mix_levels,
+                    );
+                }
+                InstrumentChoice::GmSoundFont { program, drum_mode } => {
+                    if let Some(sf2) = &options.soundfont_path {
+                        configure_track_for_gm(
+                            track,
+                            sf2,
+                            *program,
+                            *drum_mode,
+                            stem.role,
+                            &stem.profile,
+                            reference_lufs,
+                            options.match_mix_levels,
+                        );
+                    } else {
+                        configure_track_for_role(
+                            track,
+                            stem.role,
+                            &stem.profile,
+                            reference_lufs,
+                            options.match_mix_levels,
+                        );
+                    }
+                }
+                InstrumentChoice::SampledDrumKit => {
+                    configure_track_for_role(
+                        track,
+                        stem.role,
+                        &stem.profile,
+                        reference_lufs,
+                        options.match_mix_levels,
+                    );
+                    if let Some(kit) = &stem.extracted_drum_kit {
+                        track.clap_instrument = Some(kit.plugin_config.clone());
+                    }
+                }
+                InstrumentChoice::Clap(cfg) => {
+                    configure_track_for_role(
+                        track,
+                        stem.role,
+                        &stem.profile,
+                        reference_lufs,
+                        options.match_mix_levels,
+                    );
+                    track.clap_instrument = Some(cfg.clone());
+                    track.filter.enabled = false;
+                }
+                InstrumentChoice::AudioStem => {
+                    if stem.audio_stem_path.is_some() {
+                        // Original audio plays through the track itself; no
+                        // instrument is configured. Keep only mix balance.
+                        if options.match_mix_levels {
+                            let rel_db = if stem.profile.integrated_lufs.is_finite()
+                                && reference_lufs.is_finite()
+                            {
+                                (stem.profile.integrated_lufs - reference_lufs).clamp(-14.0, 4.0)
+                            } else {
+                                0.0
+                            };
+                            track.volume = (0.85 * 10.0_f32.powf(rel_db / 20.0)).clamp(0.25, 1.2);
+                            let pan_scale = if stem.is_drum { 0.15 } else { 0.75 };
+                            track.pan = (stem.profile.pan * pan_scale).clamp(-0.85, 0.85);
+                            track.stereo_width = stem.profile.stereo_width.clamp(0.4, 1.5);
+                        }
+                    } else {
+                        configure_track_for_role(
+                            track,
+                            stem.role,
+                            &stem.profile,
+                            reference_lufs,
+                            options.match_mix_levels,
+                        );
+                    }
+                }
+                InstrumentChoice::Skip => {}
+            }
+        }
 
-        let midi_notes = notes_to_midi_notes_with_tempo(&stem.notes, &tempo, quantize);
+        // "Keep as Original Audio Stem": an audio clip instead of MIDI notes.
+        if matches!(choice, InstrumentChoice::AudioStem)
+            && let Some(audio_path) = &stem.audio_stem_path
+        {
+            let end_ticks = tempo
+                .seconds_to_tick((result.duration_secs - phase_shift).max(0.0))
+                .max(1);
+            let bars = end_ticks.div_ceil(bar_ticks).max(1);
+            max_end_bars = max_end_bars.max(u32::try_from(bars).unwrap_or(u32::MAX));
+            let clip_len = bars.saturating_mul(bar_ticks).max(1);
+            let base_name = if stem.name.is_empty() {
+                stem.kind.label()
+            } else {
+                &stem.name
+            };
+            let clip_name = format!("{base_name} (Audio)");
+            if let Some(clip_id) = project.add_audio_clip(
+                track_id,
+                clip_name,
+                audio_path.to_string_lossy(),
+                0,
+                clip_len,
+            ) && let Some(clip) = project.audio_clip_mut(track_id, clip_id)
+            {
+                clip.offset_secs = phase_shift;
+                clip.source_window_secs = Some((result.duration_secs - phase_shift).max(0.1));
+            }
+            created.push(track_id);
+            continue;
+        }
+
+        let chosen_notes: &[TranscribedNote] = match choice {
+            InstrumentChoice::SampledDrumKit => stem
+                .extracted_drum_kit
+                .as_ref()
+                .map_or(&stem.notes, |kit| &kit.remapped_notes),
+            _ => &stem.notes,
+        };
+        let midi_notes = notes_to_midi_notes_aligned(
+            chosen_notes,
+            &tempo,
+            phase_shift,
+            options.quantize_strength,
+        );
         let last_tick = midi_notes
             .iter()
             .map(|&(_, _, start, dur)| start.saturating_add(dur))
             .max()
             .unwrap_or(0);
         let bars = last_tick.div_ceil(bar_ticks).max(1);
+        max_end_bars = max_end_bars.max(u32::try_from(bars).unwrap_or(u32::MAX));
         let clip_len = bars.saturating_mul(bar_ticks).max(1);
         let clip_name = if result.title.is_empty() {
-            stem.kind.label().to_owned()
+            stem.name.clone()
         } else {
-            format!("{} — {}", result.title, stem.kind.label())
+            format!("{} — {}", result.title, stem.name)
         };
         if let Some(clip_id) = project.add_clip(track_id, clip_name, 0, clip_len) {
             for (pitch, velocity, start_tick, duration_ticks) in midi_notes {
@@ -298,64 +558,72 @@ pub fn apply_import_result(
                     duration_ticks,
                 );
             }
+            for &(secs, kind, value) in &stem.control_events {
+                let tick = tempo.seconds_to_tick((secs - phase_shift).max(0.0));
+                if tick < clip_len {
+                    let _ = project.add_control_point(track_id, clip_id, kind, tick, value);
+                }
+            }
         }
         created.push(track_id);
     }
+
+    // Batch 2: optional muted original-audio stems for A/B comparison.
+    if options.include_muted_audio_stems {
+        for (stem, choice) in &active_stems {
+            if project.tracks.len() >= daw_core::MAX_TRACKS {
+                break;
+            }
+            if matches!(choice, InstrumentChoice::AudioStem) {
+                continue;
+            }
+            let Some(audio_path) = &stem.audio_stem_path else {
+                continue;
+            };
+            let base_name = if stem.name.is_empty() {
+                stem.kind.label()
+            } else {
+                &stem.name
+            };
+            let Some(track_id) = project.add_track(format!("{base_name} (Orig Audio)")) else {
+                break;
+            };
+            if let Some(track) = project.track_mut(track_id) {
+                track.muted = true;
+            }
+            let end_ticks = tempo
+                .seconds_to_tick((result.duration_secs - phase_shift).max(0.0))
+                .max(1);
+            let bars = end_ticks.div_ceil(bar_ticks).max(1);
+            max_end_bars = max_end_bars.max(u32::try_from(bars).unwrap_or(u32::MAX));
+            let clip_len = bars.saturating_mul(bar_ticks).max(1);
+            if let Some(clip_id) = project.add_audio_clip(
+                track_id,
+                format!("{base_name} (Orig Audio)"),
+                audio_path.to_string_lossy(),
+                0,
+                clip_len,
+            ) && let Some(clip) = project.audio_clip_mut(track_id, clip_id)
+            {
+                clip.offset_secs = phase_shift;
+                clip.source_window_secs = Some((result.duration_secs - phase_shift).max(0.1));
+            }
+            created.push(track_id);
+        }
+    }
+
+    if options.replace_existing_tracks && !created.is_empty() {
+        project.transport.loop_region =
+            LoopRegion::bars(0, max_end_bars, project.transport.time_signature, true);
+        project.transport.playhead_tick = 0;
+        if let Some(first) = project.tracks.first_mut() {
+            first.armed = true;
+        }
+    }
+    project.normalize_plugin_refs();
     created
 }
 
-/// Assigns the built-in instrument for a transcribed stem: the synthesized
-/// GM drum machine for drums, a per-stem synth patch otherwise.
-fn assign_default_instrument(project: &mut Project, track_id: u64, kind: StemKind) {
-    let Some(track) = project.track_mut(track_id) else {
-        return;
-    };
-    match kind {
-        StemKind::Drums => {
-            track.clap_instrument = Some(daw_core::ClapPluginConfig {
-                bundle_path: crate::clap_host::BUILTIN_BUNDLE_PATH.to_owned(),
-                plugin_id: daw_plugins::DRUMS_ID.to_owned(),
-                plugin_name: "OverDAW Drums".to_owned(),
-                ..Default::default()
-            });
-        }
-        StemKind::Bass => {
-            track.patch = daw_core::SynthPatch {
-                waveform: daw_core::Waveform::Square,
-                adsr: daw_core::AdsrParams {
-                    attack_secs: 0.005,
-                    decay_secs: 0.18,
-                    sustain_level: 0.75,
-                    release_secs: 0.08,
-                },
-                gain: 0.3,
-            };
-        }
-        StemKind::Other => {
-            track.patch = daw_core::SynthPatch {
-                waveform: daw_core::Waveform::Saw,
-                gain: 0.22,
-                ..Default::default()
-            };
-        }
-        StemKind::Vocals => {
-            track.patch = daw_core::SynthPatch {
-                waveform: daw_core::Waveform::Sine,
-                adsr: daw_core::AdsrParams {
-                    attack_secs: 0.03,
-                    decay_secs: 0.2,
-                    sustain_level: 0.8,
-                    release_secs: 0.15,
-                },
-                gain: 0.25,
-            };
-        }
-    }
-}
-
-/// Cache directory for downloaded model weights
-/// (`<cache>/OverDAW/audio-to-midi/models`, via the `directories` crate),
-/// falling back to the OS temp directory when no cache dir is resolvable.
 #[must_use]
 pub fn model_cache_dir() -> PathBuf {
     if let Some(dirs) = directories::ProjectDirs::from("org", "overdaw", "OverDAW") {
@@ -385,16 +653,30 @@ mod tests {
         ImportResult {
             title: "Test".to_owned(),
             bpm,
+            beat_phase_secs: 0.0,
             duration_secs: 2.0,
             stems: StemKind::ALL
                 .iter()
-                .map(|&kind| StemTranscription {
-                    kind,
-                    notes: vec![note(60, 0.0, 1.0)],
+                .map(|&kind| {
+                    let role = InstrumentRole::classify(kind, &StemProfile::default());
+                    StemTranscription {
+                        kind,
+                        name: kind.track_name().to_owned(),
+                        role,
+                        gm_program: role.gm_program(),
+                        is_drum: role.is_drum(),
+                        profile: StemProfile::default(),
+                        notes: vec![note(60, 0.0, 1.0)],
+                        control_events: Vec::new(),
+                        audio_stem_path: None,
+                        extracted_drum_kit: None,
+                    }
                 })
                 .collect(),
             separator_label: "stub".to_owned(),
             transcriber_label: "stub".to_owned(),
+            detected_key: None,
+            tempo_points: Vec::new(),
         }
     }
 
@@ -435,7 +717,7 @@ mod tests {
             true,
             true,
         );
-        assert_eq!(created.len(), 4);
+        assert_eq!(created.len(), StemKind::ALL.len());
         assert_eq!(project.transport.bpm, 140.0, "adopted detected tempo");
         for (&kind, &track_id) in StemKind::ALL.iter().zip(&created) {
             let track = project.track(track_id).unwrap();
@@ -449,13 +731,14 @@ mod tests {
                     Some(daw_plugins::DRUMS_ID)
                 ),
                 StemKind::Bass => {
-                    assert_eq!(track.patch.waveform, daw_core::Waveform::Square)
-                }
-                StemKind::Other => {
                     assert_eq!(track.patch.waveform, daw_core::Waveform::Saw)
                 }
-                StemKind::Vocals => {
-                    assert_eq!(track.patch.waveform, daw_core::Waveform::Sine)
+                StemKind::Guitar | StemKind::Piano => assert!(
+                    track.clap_instrument.is_some(),
+                    "{kind:?} uses a built-in CLAP instrument in Batch 1"
+                ),
+                StemKind::Other | StemKind::Vocals => {
+                    assert_eq!(track.patch.waveform, daw_core::Waveform::Saw)
                 }
             }
         }
@@ -479,7 +762,7 @@ mod tests {
             false,
             true,
         );
-        assert_eq!(created.len(), 4);
+        assert_eq!(created.len(), StemKind::ALL.len());
         assert_eq!(project.transport.bpm, before, "tempo left alone");
     }
 
@@ -489,13 +772,24 @@ mod tests {
         let result = ImportResult {
             title: "Empty".to_owned(),
             bpm: None,
+            beat_phase_secs: 0.0,
             duration_secs: 0.0,
             stems: vec![StemTranscription {
                 kind: StemKind::Vocals,
+                name: StemKind::Vocals.track_name().to_owned(),
+                role: InstrumentRole::LeadVocal,
+                gm_program: InstrumentRole::LeadVocal.gm_program(),
+                is_drum: false,
+                profile: StemProfile::default(),
                 notes: Vec::new(),
+                control_events: Vec::new(),
+                audio_stem_path: None,
+                extracted_drum_kit: None,
             }],
             separator_label: "stub".to_owned(),
             transcriber_label: "stub".to_owned(),
+            detected_key: None,
+            tempo_points: Vec::new(),
         };
         let created = apply_import_result(&mut project, &result, false, false);
         assert_eq!(created.len(), 1);
@@ -505,12 +799,168 @@ mod tests {
     }
 
     #[test]
+    fn audio_stem_choice_adds_audio_clip_and_muted_reference_tracks() {
+        let mut result = result_with_all_stems(None);
+        result.stems[5].audio_stem_path = Some(PathBuf::from("/tmp/vocals.wav"));
+        let mut project = empty_project();
+        let created = apply_import_result_with_options(
+            &mut project,
+            &result,
+            &ImportOptions {
+                include_muted_audio_stems: true,
+                track_choices: vec![
+                    InstrumentChoice::Skip,
+                    InstrumentChoice::Skip,
+                    InstrumentChoice::Skip,
+                    InstrumentChoice::Skip,
+                    InstrumentChoice::Skip,
+                    InstrumentChoice::AudioStem,
+                ],
+                ..ImportOptions::default()
+            },
+        );
+        assert_eq!(created.len(), 1, "audio choice needs no muted duplicate");
+        let track = project.track(created[0]).unwrap();
+        assert_eq!(track.clips.len(), 0);
+        assert_eq!(track.audio_clips.len(), 1);
+        assert_eq!(track.audio_clips[0].file_path, "/tmp/vocals.wav");
+    }
+
+    #[test]
+    fn muted_audio_stems_are_added_for_midi_tracks() {
+        let mut result = result_with_all_stems(None);
+        result.stems[0].audio_stem_path = Some(PathBuf::from("/tmp/drums.wav"));
+        let mut project = empty_project();
+        let created = apply_import_result_with_options(
+            &mut project,
+            &result,
+            &ImportOptions {
+                include_muted_audio_stems: true,
+                track_choices: StemKind::ALL
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, _)| {
+                        if idx == 0 {
+                            InstrumentChoice::BuiltIn(InstrumentRole::AcousticKit)
+                        } else {
+                            InstrumentChoice::Skip
+                        }
+                    })
+                    .collect(),
+                ..ImportOptions::default()
+            },
+        );
+        assert_eq!(created.len(), 2, "MIDI track plus muted reference");
+        let muted = project.track(created[1]).unwrap();
+        assert!(muted.muted);
+        assert_eq!(muted.audio_clips.len(), 1);
+    }
+
+    #[test]
+    fn gm_soundfont_choice_configures_gm_player() {
+        let mut result = result_with_all_stems(None);
+        result.stems[3].gm_program = 0;
+        result.stems[3].is_drum = false;
+        let mut project = empty_project();
+        let created = apply_import_result_with_options(
+            &mut project,
+            &result,
+            &ImportOptions {
+                soundfont_path: Some(PathBuf::from("/tmp/MuseScore_General.sf2")),
+                track_choices: vec![
+                    InstrumentChoice::Skip,
+                    InstrumentChoice::Skip,
+                    InstrumentChoice::Skip,
+                    InstrumentChoice::GmSoundFont {
+                        program: 0,
+                        drum_mode: false,
+                    },
+                    InstrumentChoice::Skip,
+                    InstrumentChoice::Skip,
+                ],
+                ..ImportOptions::default()
+            },
+        );
+        assert_eq!(created.len(), 1);
+        let track = project.track(created[0]).unwrap();
+        assert_eq!(
+            track.clap_instrument.as_ref().map(|c| c.plugin_id.as_str()),
+            Some(daw_plugins::GM_PLAYER_ID)
+        );
+    }
+
+    #[test]
+    fn sampled_drum_kit_choice_uses_remapped_notes() {
+        let mut result = result_with_all_stems(None);
+        result.stems[0].extracted_drum_kit = Some(ExtractedDrumKit {
+            plugin_config: daw_core::ClapPluginConfig {
+                plugin_id: daw_plugins::DRUM_RACK_ID.to_owned(),
+                plugin_name: "Sampled Kit (1 pads)".to_owned(),
+                ..Default::default()
+            },
+            remapped_notes: vec![note(daw_plugins::RACK_BASE_KEY, 0.0, 0.2)],
+            pad_count: 1,
+        });
+        let mut project = empty_project();
+        let created = apply_import_result_with_options(
+            &mut project,
+            &result,
+            &ImportOptions {
+                track_choices: vec![
+                    InstrumentChoice::SampledDrumKit,
+                    InstrumentChoice::Skip,
+                    InstrumentChoice::Skip,
+                    InstrumentChoice::Skip,
+                    InstrumentChoice::Skip,
+                    InstrumentChoice::Skip,
+                ],
+                ..ImportOptions::default()
+            },
+        );
+        assert_eq!(created.len(), 1);
+        let track = project.track(created[0]).unwrap();
+        assert_eq!(
+            track.clap_instrument.as_ref().map(|c| c.plugin_id.as_str()),
+            Some(daw_plugins::DRUM_RACK_ID)
+        );
+        assert_eq!(track.clips[0].notes[0].pitch, daw_plugins::RACK_BASE_KEY);
+    }
+
+    #[test]
+    fn follow_tempo_drift_adopts_tempo_points() {
+        let mut result = result_with_all_stems(Some(120.0));
+        result.tempo_points = vec![daw_core::TempoPoint {
+            tick: 7_680,
+            bpm: 100.0,
+        }];
+        let mut project = empty_project();
+        let created = apply_import_result_with_options(
+            &mut project,
+            &result,
+            &ImportOptions {
+                follow_tempo_drift: true,
+                ..ImportOptions::default()
+            },
+        );
+        assert!(!created.is_empty());
+        assert_eq!(project.tempo_points, result.tempo_points);
+        assert_eq!(project.transport.bpm, 120.0);
+    }
+
+    #[test]
     fn stem_kind_labels_and_ordering_are_stable() {
         assert_eq!(
             StemKind::ALL.map(StemKind::label),
-            ["Drums", "Bass", "Other", "Vocals"]
+            [
+                "Drums",
+                "Bass",
+                "Guitar",
+                "Piano",
+                "Other / Synth",
+                "Vocals"
+            ]
         );
-        assert_eq!(StemKind::Other.track_name(), "Melody");
+        assert_eq!(StemKind::Other.track_name(), "Synth / Melody");
         assert!(!StemKind::Drums.is_melodic());
         assert!(StemKind::Vocals.is_melodic());
     }

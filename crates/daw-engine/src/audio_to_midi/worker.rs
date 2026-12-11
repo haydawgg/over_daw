@@ -1,11 +1,3 @@
-//! Background pipeline execution.
-//!
-//! The whole import (download → decode → separate → transcribe) runs on a
-//! dedicated worker thread spawned by [`spawn_pipeline`]. The UI polls the
-//! [`PipelineProgress`] channel; the shared `Arc<AtomicBool>` cancels
-//! cooperatively at every stage boundary (and inside the DSP loops).
-//! Nothing here touches the real-time audio thread or blocks the UI thread.
-
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -13,36 +5,45 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use super::ingest::{
     load_audio, prepare_for_separation_with_cancel, prepare_for_transcription_with_cancel,
 };
+use super::profile::{InstrumentRole, StemProfile};
 use super::stems::{LocalOnnxSeparator, RemoteApiSeparator, SeparatorBackend};
 use super::transcribe::{
-    MelodicTranscriber, TranscriptionConfig, estimate_bpm, local_melodic_transcriber_box,
-    transcribe_stem,
+    MelodicTranscriber, TranscriptionConfig, estimate_bpm, estimate_tempo_and_phase,
+    local_melodic_transcriber_box, split_other_layers, transcribe_stem_detailed,
 };
 use super::{
-    AudioSource, AudioToMidiError, ImportResult, Result, StemKind, StemTranscription,
+    AudioBuffer, AudioSource, AudioToMidiError, ImportResult, Result, StemKind, StemTranscription,
     check_cancelled, msg,
 };
 
-/// Maximum source duration the in-memory pipeline accepts. Four stereo stem
-/// buffers at 44.1 kHz plus overlap-add accumulators grow linearly with
-/// length; 15 minutes keeps peak use bounded (~1.5–2 GB) on 8 GB machines.
 pub const MAX_PIPELINE_DURATION_SECS: f64 = 15.0 * 60.0;
 
-/// Everything the worker needs to run one import.
+/// Which transcription backend the pipeline runs (Batch 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TranscriptionMode {
+    /// 6-stem HTDemucs separation + per-stem Basic Pitch / spectral transcription.
+    #[default]
+    SixStemHybrid,
+    /// MuScriptor transformer directly on the full mix (up to 35 GM instruments).
+    MuScriptorMultiInstrument,
+}
+
 #[derive(Debug, Clone)]
 pub struct PipelineConfig {
-    /// Local file or YouTube URL.
     pub source: AudioSource,
-    /// Stems to extract/transcribe (empty means all four).
     pub enabled_stems: Vec<StemKind>,
-    /// Local ONNX/DSP or remote API separation.
     pub backend: SeparatorBackend,
-    /// Onset/frame thresholds and minimum note duration.
     pub transcription: TranscriptionConfig,
+    /// Persist separated stem WAVs (and the sampled drum kit) into the model
+    /// cache so the review step can offer original-audio stem tracks. The UI
+    /// enables this; tests leave it off to avoid touching the user cache.
+    pub save_audio_stems: bool,
+    pub mode: TranscriptionMode,
+    /// Softly prune short/quiet out-of-key bleed notes (Batch 3 key cleanup).
+    pub prune_out_of_key_bleed: bool,
 }
 
 impl PipelineConfig {
-    /// The stems to actually process (defaults to all four when empty).
     #[must_use]
     pub fn stems(&self) -> Vec<StemKind> {
         if self.enabled_stems.is_empty() {
@@ -53,26 +54,16 @@ impl PipelineConfig {
     }
 }
 
-/// Typed progress events streamed from the worker to the UI.
 #[derive(Debug, Clone)]
 pub enum PipelineProgress {
-    /// Downloading/decoding the source (`0.0..=1.0`).
     Downloading(f32),
-    /// Stem separation (`0.0..=1.0`).
     SeparatingStems(f32),
-    /// Transcribing one stem (`0.0..=1.0` within that stem).
     TranscribingStem(StemKind, f32),
-    /// Finished: the import result, ready to apply to the project.
     Ready(Box<ImportResult>),
-    /// The user cancelled; the worker stopped cooperatively.
     Cancelled,
-    /// Failed (message is display-ready).
     Error(String),
 }
 
-/// Spawns the pipeline on a background thread. Returns the progress channel
-/// and the cancellation flag (set it to stop). A spawn failure is returned
-/// instead of panicking the caller (the UI thread).
 pub fn spawn_pipeline(
     config: PipelineConfig,
 ) -> Result<(Receiver<PipelineProgress>, Arc<AtomicBool>)> {
@@ -106,8 +97,71 @@ fn run_pipeline_default(
     run_pipeline(config, &*separator, &*melodic, cancel, progress)
 }
 
-/// Runs the full pipeline synchronously with injected backends (used by
-/// [`spawn_pipeline`] and by tests with stub separators/transcribers).
+fn slugify(text: &str) -> String {
+    let slug: String = text
+        .chars()
+        .take(40)
+        .map(|c| {
+            if c.is_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let slug = slug.trim_matches('_');
+    if slug.is_empty() {
+        "import".to_owned()
+    } else {
+        slug.to_owned()
+    }
+}
+
+fn save_stem_audio(
+    config: &PipelineConfig,
+    kind: StemKind,
+    audio: &AudioBuffer,
+    slug: &str,
+    stamp: u64,
+) -> Option<std::path::PathBuf> {
+    if !config.save_audio_stems || audio.frames() == 0 || audio.sample_rate == 0 {
+        return None;
+    }
+    let dir = super::model_cache_dir().join("stems");
+    std::fs::create_dir_all(&dir).ok()?;
+    let path = dir.join(format!("{slug}-{stamp}-{}.wav", slugify(kind.label())));
+    let left = &audio.channels[0];
+    let right = audio.channels.get(1).unwrap_or(left);
+    let mut interleaved = Vec::with_capacity(audio.frames() * 2);
+    for (&l, &r) in left.iter().zip(right.iter()) {
+        interleaved.push(l);
+        interleaved.push(r);
+    }
+    crate::audio_input::write_recording_wav(&path, audio.sample_rate, &interleaved).ok()?;
+    Some(path)
+}
+
+fn rhythm_mix(stems: &[super::Stem]) -> Option<AudioBuffer> {
+    let rhythm: Vec<&AudioBuffer> = stems
+        .iter()
+        .filter(|s| matches!(s.kind, StemKind::Drums | StemKind::Bass))
+        .map(|s| &s.audio)
+        .collect();
+    let first = rhythm.first().copied()?;
+    let frames = rhythm.iter().map(|b| b.frames()).min().unwrap_or(0);
+    if frames == 0 {
+        return None;
+    }
+    let mut mono = vec![0.0_f32; frames];
+    for buf in rhythm {
+        let m = buf.mono();
+        for (dst, &src) in mono.iter_mut().zip(m.iter().take(frames)) {
+            *dst += src;
+        }
+    }
+    Some(AudioBuffer::new(first.sample_rate, vec![mono]))
+}
+
 pub fn run_pipeline(
     config: &PipelineConfig,
     separator: &dyn super::StemSeparator,
@@ -119,23 +173,16 @@ pub fn run_pipeline(
         let _ = progress.send(event);
     };
     check_cancelled(cancel)?;
-
-    // The remote backend is still a stub: fail before a multi-minute
-    // download/decode instead of after it.
     if let SeparatorBackend::Api { endpoint } = &config.backend {
         if endpoint.trim().is_empty() {
             return Err(msg("remote API selected but no endpoint configured: \
                  enter the stem-separation service URL in the import panel"));
         }
         return Err(msg(format!(
-            "remote stem API at {} is not implemented yet: \
-             use the Local backend, or implement the POST contract in \
-             RemoteApiSeparator::separate (daw-engine audio_to_midi::stems)",
+            "remote stem API at {} is not implemented yet: use the Local backend",
             endpoint
         )));
     }
-
-    // 1. Ingest.
     let audio = load_audio(&config.source, cancel, &|frac| {
         send(PipelineProgress::Downloading(frac));
     })?;
@@ -150,38 +197,94 @@ pub fn run_pipeline(
             MAX_PIPELINE_DURATION_SECS / 60.0
         )));
     }
-
-    // 2. Separate stems at 44.1 kHz stereo. The decoded source is dropped
-    // before the (larger) stem buffers are built.
     let mix = prepare_for_separation_with_cancel(&audio, cancel)?;
     drop(audio);
+
+    // Batch 3: MuScriptor transcribes the full mix into GM instrument tracks
+    // directly (no stem separation). The 6-stem hybrid below is the default.
+    if config.mode == TranscriptionMode::MuScriptorMultiInstrument {
+        let mut transcriptions =
+            super::multi_instrument::transcribe_multi_instrument(&mix, cancel, &|frac| {
+                send(PipelineProgress::SeparatingStems(frac))
+            })?;
+        if transcriptions.is_empty() {
+            return Err(msg(
+                "MuScriptor transcription produced no instrument tracks",
+            ));
+        }
+        let (bpm, beat_phase_secs) = match estimate_tempo_and_phase(&mix) {
+            Some((bpm, phase)) => (Some(bpm), phase),
+            None => {
+                let mut onsets: Vec<f64> = transcriptions
+                    .iter()
+                    .flat_map(|s| s.notes.iter().map(|n| n.start_secs))
+                    .collect();
+                onsets.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                (estimate_bpm(&onsets), 0.0)
+            }
+        };
+        let detected_key = super::detect_key(&transcriptions);
+        for stem in &mut transcriptions {
+            if stem.kind.is_melodic() && !stem.is_drum {
+                super::cleanup_melodic_notes(
+                    stem.kind,
+                    &mut stem.notes,
+                    detected_key,
+                    config.prune_out_of_key_bleed,
+                );
+            }
+        }
+        let tempo_points = bpm.map_or_else(Vec::new, |b| {
+            super::extract_tempo_points(&mix, b, beat_phase_secs, 4)
+        });
+        return Ok(ImportResult {
+            title,
+            bpm,
+            beat_phase_secs,
+            duration_secs,
+            stems: transcriptions,
+            separator_label: "MuScriptor multi-instrument (full mix)".to_owned(),
+            transcriber_label: "MuScriptor Small ONNX".to_owned(),
+            detected_key,
+            tempo_points,
+        });
+    }
+
     let enabled = config.stems();
     let stems = separator.separate(&mix, &enabled, cancel, &|frac| {
         send(PipelineProgress::SeparatingStems(frac));
     })?;
-    drop(mix);
     check_cancelled(cancel)?;
     if stems.is_empty() {
         return Err(msg("stem separation produced no stems"));
     }
 
-    // 3. Transcribe each stem (drums via the transient detector). Consume
-    // the stems so each buffer is freed as soon as its notes are extracted.
-    let mut transcriptions = Vec::with_capacity(stems.len());
+    // Estimate BPM + beat phase from Drums+Bass audio (falling back to full mix).
+    // Keep both buffers: they are the tempo-drift extraction source below.
+    let rhythm_audio = rhythm_mix(&stems);
+    let audio_tempo = rhythm_audio
+        .as_ref()
+        .and_then(estimate_tempo_and_phase)
+        .or_else(|| estimate_tempo_and_phase(&mix));
+    let slug = slugify(&title);
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+
+    let mut transcriptions = Vec::with_capacity(stems.len() + 1);
     let mut all_onsets: Vec<f64> = Vec::new();
     let mut drum_onsets: Vec<f64> = Vec::new();
+
     for stem in stems {
         check_cancelled(cancel)?;
-        // Drums keep their own rate (the detector is rate-agnostic); melodic
-        // stems are resampled in place without cloning the drum buffer.
         let prepared_owned;
-        let prepared: &super::AudioBuffer = if stem.kind == StemKind::Drums {
+        let prepared: &AudioBuffer = if stem.kind == StemKind::Drums {
             &stem.audio
         } else {
             prepared_owned = prepare_for_transcription_with_cancel(&stem.audio, cancel)?;
             &prepared_owned
         };
-        let notes = transcribe_stem(
+        let output = transcribe_stem_detailed(
             stem.kind,
             prepared,
             melodic,
@@ -191,35 +294,116 @@ pub fn run_pipeline(
                 send(PipelineProgress::TranscribingStem(stem.kind, frac));
             },
         )?;
-        for note in &notes {
+        for note in &output.notes {
             all_onsets.push(note.start_secs);
             if stem.kind == StemKind::Drums {
                 drum_onsets.push(note.start_secs);
             }
         }
+        let profile = StemProfile::analyze(&stem.audio, &output.notes);
+        let role = InstrumentRole::classify(stem.kind, &profile);
+        // Batch 2: persist the isolated stem audio (and, for drums, a sampled
+        // kit) while the buffers are still alive, for the review step.
+        let audio_stem_path = save_stem_audio(config, stem.kind, &stem.audio, &slug, stamp);
+        let extracted_drum_kit = if config.save_audio_stems && stem.kind == StemKind::Drums {
+            super::extract_song_drum_kit(&title, &stem.audio, &output.notes)
+        } else {
+            None
+        };
+
+        // If "Other" clearly mixes sustained chords with an upper melody, split into 2 tracks!
+        if stem.kind == StemKind::Other
+            && let Some((pad_notes, lead_notes)) = split_other_layers(&output.notes)
+        {
+            let pad_profile = StemProfile::analyze(&stem.audio, &pad_notes);
+            let lead_profile = StemProfile::analyze(&stem.audio, &lead_notes);
+            let lead_role = if lead_profile.sustain_ratio < 0.32 {
+                InstrumentRole::SynthPluck
+            } else {
+                InstrumentRole::SynthLead
+            };
+            transcriptions.push(StemTranscription {
+                kind: StemKind::Other,
+                name: InstrumentRole::StringsPad.track_name().to_owned(),
+                role: InstrumentRole::StringsPad,
+                gm_program: InstrumentRole::StringsPad.gm_program(),
+                is_drum: false,
+                profile: pad_profile,
+                notes: pad_notes,
+                control_events: Vec::new(),
+                // The saved stem WAV is the unsplit "Other" audio; attach it
+                // to the pad layer only so A/B tracks stay unique.
+                audio_stem_path: audio_stem_path.clone(),
+                extracted_drum_kit: None,
+            });
+            transcriptions.push(StemTranscription {
+                kind: StemKind::Other,
+                name: lead_role.track_name().to_owned(),
+                role: lead_role,
+                gm_program: lead_role.gm_program(),
+                is_drum: false,
+                profile: lead_profile,
+                notes: lead_notes,
+                control_events: output.control_events,
+                audio_stem_path: None,
+                extracted_drum_kit: None,
+            });
+            continue;
+        }
+
         transcriptions.push(StemTranscription {
             kind: stem.kind,
-            notes,
+            name: role.track_name().to_owned(),
+            role,
+            gm_program: role.gm_program(),
+            is_drum: role.is_drum(),
+            profile,
+            notes: output.notes,
+            control_events: output.control_events,
+            audio_stem_path,
+            extracted_drum_kit,
         });
     }
-    // A cancel that raced the last transcription must never produce Ready.
-    check_cancelled(cancel)?;
 
-    // Tempo: prefer the drum stem's pulse, fall back to every note onset.
-    let bpm = estimate_bpm(&drum_onsets).or_else(|| estimate_bpm(&all_onsets));
+    check_cancelled(cancel)?;
+    let (bpm, beat_phase_secs) = match audio_tempo {
+        Some((bpm, phase)) => (Some(bpm), phase),
+        None => (
+            estimate_bpm(&drum_onsets).or_else(|| estimate_bpm(&all_onsets)),
+            0.0,
+        ),
+    };
+
+    // Batch 3: key detection + bleed cleanup + variable tempo map.
+    let detected_key = super::detect_key(&transcriptions);
+    for stem in &mut transcriptions {
+        if stem.kind.is_melodic() && !stem.is_drum {
+            super::cleanup_melodic_notes(
+                stem.kind,
+                &mut stem.notes,
+                detected_key,
+                config.prune_out_of_key_bleed,
+            );
+        }
+    }
+    let tempo_source = rhythm_audio.as_ref().unwrap_or(&mix);
+    let tempo_points = bpm.map_or_else(Vec::new, |b| {
+        super::extract_tempo_points(tempo_source, b, beat_phase_secs, 4)
+    });
 
     Ok(ImportResult {
         title,
         bpm,
+        beat_phase_secs,
         duration_secs,
         stems: transcriptions,
         separator_label: separator.effective_label(),
         transcriber_label: melodic.effective_label(),
+        detected_key,
+        tempo_points,
     })
 }
 
-/// Applies a worker [`ImportResult`] — convenience re-export so callers do
-/// not need to reach into the module tree.
 pub fn apply_result(
     project: &mut daw_core::Project,
     result: &ImportResult,
@@ -315,6 +499,9 @@ mod tests {
                 frame_threshold: 0.25,
                 min_note_secs: 0.08,
             },
+            save_audio_stems: false,
+            mode: TranscriptionMode::default(),
+            prune_out_of_key_bleed: true,
         }
     }
 
@@ -342,17 +529,20 @@ mod tests {
             &tx,
         )
         .unwrap();
-        assert_eq!(result.stems.len(), 2);
+        // Batch 1 may also split "Other" into pad + lead layers.
+        assert!(
+            result.stems.len() == 2 || result.stems.len() == 3,
+            "enabled stems transcribed: {:?}",
+            result.stems.iter().map(|s| s.kind).collect::<Vec<_>>()
+        );
         let melody = result
             .stems
             .iter()
-            .find(|stem| stem.kind == StemKind::Other)
-            .unwrap();
-        assert!(
-            melody.notes.iter().any(|note| note.pitch == 69),
-            "440 Hz transcribed: {:?}",
-            melody.notes
-        );
+            .find(|stem| {
+                stem.kind == StemKind::Other && stem.notes.iter().any(|note| note.pitch == 69)
+            })
+            .unwrap_or_else(|| panic!("440 Hz transcribed: {:?}", result.stems));
+        let _ = melody;
         let drums = result
             .stems
             .iter()
@@ -383,10 +573,8 @@ mod tests {
         );
         // And applying it builds tracks/clips at bar 1.
         let mut project = daw_core::Project::demo_4bar();
-        let bpm_before = project.transport.bpm;
-        let _ = bpm_before;
         let tracks = crate::audio_to_midi::apply_import_result(&mut project, &result, true, false);
-        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks.len(), result.stems.len());
         for track_id in &tracks {
             let track = project.track(*track_id).unwrap();
             assert_eq!(track.clips.len(), 1);
@@ -404,12 +592,15 @@ mod tests {
     }
 
     #[test]
-    fn empty_stem_selection_defaults_to_all_four() {
+    fn empty_stem_selection_defaults_to_all_six() {
         let config = PipelineConfig {
             source: AudioSource::File(std::path::PathBuf::from("unused.wav")),
             enabled_stems: Vec::new(),
             backend: SeparatorBackend::LocalOnnx,
             transcription: TranscriptionConfig::default(),
+            save_audio_stems: false,
+            mode: TranscriptionMode::default(),
+            prune_out_of_key_bleed: true,
         };
         assert_eq!(config.stems(), StemKind::ALL.to_vec());
     }
@@ -425,6 +616,9 @@ mod tests {
                 endpoint: "https://stems.example.test/v1".to_owned(),
             },
             transcription: TranscriptionConfig::default(),
+            save_audio_stems: false,
+            mode: TranscriptionMode::default(),
+            prune_out_of_key_bleed: true,
         };
         let cancel = AtomicBool::new(false);
         let (tx, _rx) = channel();
@@ -485,7 +679,7 @@ mod tests {
     }
 
     // Without ONNX the local backend is the deterministic DSP fallback; with
-    // ONNX this would download the 316 MB HTDemucs model in `cargo test`, so
+    // ONNX this would download the 258 MB HTDemucs model in `cargo test`, so
     // the channel path is covered by `run_pipeline` here instead.
     #[cfg(not(feature = "onnx"))]
     #[test]
@@ -512,7 +706,6 @@ mod tests {
             }
         }
         let result = ready.expect("worker reported Ready");
-        assert_eq!(result.stems.len(), 1);
         assert_eq!(result.stems[0].kind, StemKind::Other);
         let _: &crate::audio_to_midi::transcribe::TranscribedNote = result.stems[0]
             .notes

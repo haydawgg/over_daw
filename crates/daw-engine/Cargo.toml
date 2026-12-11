@@ -17,6 +17,8 @@ realtime-dbus = ["cpal/realtime-dbus"]
 # on-first-use model downloads into the user cache directory.
 onnx = ["dep:ort"]
 cuda = ["onnx", "ort/cuda"]
+directml = ["onnx", "ort/directml"]
+coreml = ["onnx", "ort/coreml"]
 
 [dependencies]
 audio-stretch = { version = "0.1.0", default-features = false }

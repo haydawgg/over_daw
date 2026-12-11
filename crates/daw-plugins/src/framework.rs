@@ -60,6 +60,8 @@ pub enum Unit {
     /// Frequency multiples such as FM operator ratios.
     Multiplier,
     Cents,
+    /// General MIDI program number (0..127) shown with its preset name.
+    GmProgram,
     /// Plain number with two decimals.
     Plain,
 }
@@ -121,6 +123,10 @@ impl ParamSpec {
             Unit::Multiplier if self.stepped => write!(out, "x{value:.0}"),
             Unit::Multiplier => write!(out, "x{value:.2}"),
             Unit::Cents => write!(out, "{value:.1} ct"),
+            Unit::GmProgram => {
+                let idx = (value.round() as i64).clamp(0, 127) as usize;
+                write!(out, "{idx}: {}", crate::gm_player::GM_PROGRAM_NAMES[idx])
+            }
             Unit::Plain => write!(out, "{value:.2}"),
         }
     }

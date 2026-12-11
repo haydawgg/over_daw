@@ -9,7 +9,7 @@ use crate::{DawApp, EditorFocus, clipboard, theme};
 pub(super) struct StatusBar {
     /// Latest info message and when it was set.
     info: Option<(String, f64)>,
-    /// The info message was an undoable edit (transport toast shows Undo).
+    /// The info message was an undoable edit (the status pill shows Undo).
     info_undoable: bool,
     /// Unread errors, newest last. They stay until dismissed.
     errors: Vec<String>,
@@ -80,14 +80,14 @@ impl DawApp {
         }
     }
 
-    /// Like [`Self::set_status`] for info messages, but the transport toast
-    /// may offer an inline Undo pill for this message.
+    /// Like [`Self::set_status`] for info messages, but the status pill
+    /// offers an inline Undo button for this message.
     pub(super) fn set_undoable_status(&mut self, msg: impl Into<String>, ui_time: f64) {
         self.status_bar.info = Some((msg.into(), ui_time));
         self.status_bar.info_undoable = true;
     }
 
-    /// Transport-toast state: `(message, allow_undo)`. Errors win over info
+    /// Status-pill state: `(message, allow_undo)`. Errors win over info
     /// and never offer Undo.
     pub(super) fn toast_state(&self) -> (Option<String>, bool) {
         if let Some(error) = self.status_bar.errors.last() {
@@ -99,7 +99,7 @@ impl DawApp {
         }
     }
 
-    /// Clears the current info toast (used after its Undo pill fires).
+    /// Clears the current info message (used after its Undo pill fires).
     pub(super) fn clear_toast(&mut self) {
         self.status_bar.info = None;
         self.status_bar.info_undoable = false;
@@ -165,6 +165,22 @@ impl DawApp {
                                     .truncate(),
                                 )
                                 .on_hover_text(&message);
+                                // Unified pill (UX 1.4): multi-error count and
+                                // the Undo affordance for undoable edits live
+                                // here — the transport bar no longer duplicates
+                                // the toast.
+                                let error_count = self.status_bar.errors.len();
+                                if error_count > 1 {
+                                    theme::badge(ui, &format!("{error_count}"), role::DANGER);
+                                }
+                                if !is_error
+                                    && self.status_bar.info_undoable
+                                    && self.history.can_undo()
+                                    && ui.add(theme::Button::new("Undo").small()).clicked()
+                                {
+                                    self.clear_toast();
+                                    self.perform_undo(ui_time);
+                                }
                                 if message.starts_with("Exported ")
                                     && ui
                                         .add(theme::Button::new("Show in Folder").small())
@@ -172,8 +188,6 @@ impl DawApp {
                                 {
                                     self.show_export_folder(ui_time);
                                 }
-                                // Undo for undoable messages lives on the
-                                // transport toast pill (one Undo affordance).
                                 if message.contains("missing")
                                     && ui.add(theme::Button::new("Locate…").small()).clicked()
                                 {
@@ -275,16 +289,74 @@ impl DawApp {
                                 .status_bar
                                 .seen_overruns
                                 .saturating_sub(self.status_bar.overrun_baseline);
-                            if dsp_meter(
+                            let dsp_resp = dsp_meter(
                                 ui,
                                 self.status_bar.dsp_load,
                                 overloads,
                                 self.status_bar.overrun_flash > 0.0,
-                            )
-                            .clicked()
-                            {
-                                self.status_bar.overrun_baseline = self.status_bar.seen_overruns;
-                            }
+                            );
+                            // Click-to-open engine diagnostics (Feature 5):
+                            // latency/PDC + cache RAM, replacing the old
+                            // click-to-reset-overruns behavior (now a button
+                            // inside the popover).
+                            egui::Popup::menu(&dsp_resp)
+                                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                                .show(|ui| {
+                                    ui.set_min_width(270.0);
+                                    ui.label(theme::heading("Audio Engine & Latency"));
+                                    ui.add_space(4.0);
+                                    if let Some(host) = &self.audio_host {
+                                        let snap = self.latest_telemetry.as_ref();
+                                        let block = snap.map_or(0, |s| s.block_frames);
+                                        let block_ms = f64::from(block) * 1000.0
+                                            / f64::from(host.sample_rate.max(1));
+                                        let pdc = snap.map_or(0, |s| s.output_latency_frames);
+                                        let pdc_ms = f64::from(pdc) * 1000.0
+                                            / f64::from(host.sample_rate.max(1));
+                                        let capped = snap.is_some_and(|s| s.latency_capped);
+
+                                        ui.monospace(format!(
+                                            "Backend   {}\nRate      {} Hz ({} ch)\nBuffer    {} smp ({:.1} ms)\nPDC       {} smp ({:.1} ms){}\nDSP Peak  {:.0}% ({} overruns)",
+                                            host.host_id.name(),
+                                            host.sample_rate,
+                                            host.channels,
+                                            block,
+                                            block_ms,
+                                            pdc,
+                                            pdc_ms,
+                                            if capped { " [CAPPED]" } else { "" },
+                                            self.status_bar.dsp_load * 100.0,
+                                            overloads,
+                                        ));
+                                    }
+                                    ui.separator();
+                                    let used_mb =
+                                        self.audio_cache.resident_bytes() as f64
+                                            / (1024.0 * 1024.0);
+                                    let max_mb =
+                                        self.audio_cache.max_bytes() as f64 / (1024.0 * 1024.0);
+                                    ui.monospace(format!(
+                                        "Audio Cache  {used_mb:.1} / {max_mb:.0} MiB\nPlug-ins     {} mounted",
+                                        self.clap.mounted.len()
+                                    ));
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .add(theme::Button::new("Reset Overruns").small())
+                                            .clicked()
+                                        {
+                                            self.status_bar.overrun_baseline =
+                                                self.status_bar.seen_overruns;
+                                        }
+                                        if ui
+                                            .add(theme::Button::new("Audio Settings…").small())
+                                            .clicked()
+                                        {
+                                            self.show_audio_settings = true;
+                                            ui.close();
+                                        }
+                                    });
+                                });
                         }
                         if self.recording.live_input.is_some() {
                             ui.add_space(10.0);

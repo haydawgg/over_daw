@@ -38,7 +38,213 @@ pub(crate) fn midi_target_label(target: &MidiLearnTarget) -> String {
     }
 }
 
+/// [`midi_target_label`] with real track names resolved from the project
+/// (UX Batch 1.5): `"Drums Volume"`, `"Master · Compressor Threshold"`, ….
+pub(crate) fn midi_target_label_in_project(
+    project: &daw_core::Project,
+    target: &MidiLearnTarget,
+) -> String {
+    let track_name = |id: u64| {
+        if id == daw_core::MASTER_BUS_ID {
+            "Master".to_owned()
+        } else {
+            project
+                .track(id)
+                .map_or_else(|| format!("Track {id}"), |t| t.name.clone())
+        }
+    };
+    match target {
+        MidiLearnTarget::TrackVolume { track_id } => format!("{} Volume", track_name(*track_id)),
+        MidiLearnTarget::TrackPan { track_id } => format!("{} Pan", track_name(*track_id)),
+        MidiLearnTarget::TrackMute { track_id } => format!("{} Mute", track_name(*track_id)),
+        MidiLearnTarget::TrackSolo { track_id } => format!("{} Solo", track_name(*track_id)),
+        MidiLearnTarget::TrackSend {
+            track_id,
+            return_id,
+        } => format!("{} → {}", track_name(*track_id), track_name(*return_id)),
+        MidiLearnTarget::TrackMacro {
+            track_id,
+            mod_index,
+        } => format!("{} Macro {}", track_name(*track_id), mod_index + 1),
+        MidiLearnTarget::ClapParam {
+            track_id,
+            slot,
+            param_id,
+            ..
+        } => {
+            let param_name = if *track_id == daw_core::MASTER_BUS_ID {
+                project
+                    .master_param_automation
+                    .iter()
+                    .find(|l| l.slot == *slot && l.param_id == *param_id)
+                    .map(|l| l.name.clone())
+            } else {
+                project.track(*track_id).and_then(|t| {
+                    t.param_automation
+                        .iter()
+                        .find(|l| l.slot == *slot && l.param_id == *param_id)
+                        .map(|l| l.name.clone())
+                })
+            };
+            match param_name {
+                Some(name) if !name.is_empty() => format!("{} · {name}", track_name(*track_id)),
+                _ => format!("{} · Slot {slot} Param {param_id}", track_name(*track_id)),
+            }
+        }
+        _ => midi_target_label(target),
+    }
+}
+
+/// Live (playhead-evaluated, denormalized) value of an active plug-in
+/// parameter lane, for automation ghost indicators on sliders. `None` when
+/// no lane exists, the lane is Off/empty, or evaluating yields no value.
+pub(crate) fn param_live_value(
+    project: &daw_core::Project,
+    track_id: u64,
+    slot: u8,
+    param_id: u32,
+    tick: u64,
+) -> Option<f32> {
+    let lane = if track_id == daw_core::MASTER_BUS_ID {
+        project
+            .master_param_automation
+            .iter()
+            .find(|l| l.slot == slot && l.param_id == param_id)?
+    } else {
+        project
+            .track(track_id)?
+            .param_automation
+            .iter()
+            .find(|l| l.slot == slot && l.param_id == param_id)?
+    };
+    lane.lane
+        .is_active()
+        .then(|| lane.lane.value_at(tick))
+        .flatten()
+        .map(|n| lane.denormalize(n) as f32)
+}
+
+/// Short badge (`CC7` / `N60`) for the mapping bound to `target`, if any
+/// (Feature 4 Ableton-style overlay).
+#[must_use]
+pub(crate) fn mapping_badge_for(
+    project: &daw_core::Project,
+    target: &MidiLearnTarget,
+) -> Option<String> {
+    let mapping = project.midi_mappings.iter().find(|m| m.target == *target)?;
+    Some(match mapping.source.kind {
+        MidiLearnSourceKind::Cc(cc) => format!("CC{cc}"),
+        MidiLearnSourceKind::Note(note) => format!("N{note}"),
+    })
+}
+
+/// Paints the MIDI Learn overlay over a learnable control's rect: pulsing
+/// purple while armed (waiting for hardware input), steady blue when a
+/// mapping exists, faint accent otherwise. `armed` shows a `WAIT…` tag;
+/// a mapped control shows its `CCnn`/`Nnn` badge.
+pub(crate) fn paint_learn_overlay(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    armed: bool,
+    mapped_badge: Option<&str>,
+) {
+    let painter = ui.painter();
+    let pulse = crate::theme::pulse(ui.ctx(), 2.0);
+    let fill = if armed {
+        egui::Color32::from_rgba_unmultiplied(168, 120, 255, (55.0 + 45.0 * pulse) as u8)
+    } else if mapped_badge.is_some() {
+        egui::Color32::from_rgba_unmultiplied(92, 198, 255, 42)
+    } else {
+        egui::Color32::from_rgba_unmultiplied(138, 180, 248, 28)
+    };
+    let stroke_color = if armed {
+        egui::Color32::from_rgb(196, 150, 255)
+    } else if mapped_badge.is_some() {
+        crate::theme::role::PLAYHEAD
+    } else {
+        crate::theme::role::ACCENT.gamma_multiply(0.75)
+    };
+    painter.rect_filled(rect, 4.0, fill);
+    painter.rect_stroke(
+        rect,
+        4.0,
+        egui::Stroke::new(if armed { 1.8 } else { 1.0 }, stroke_color),
+        egui::StrokeKind::Inside,
+    );
+    let tag = if armed { Some("WAIT…") } else { mapped_badge };
+    if let Some(tag) = tag {
+        let galley = painter.layout_no_wrap(
+            tag.to_owned(),
+            egui::FontId::monospace(9.0),
+            egui::Color32::WHITE,
+        );
+        let badge_rect = egui::Rect::from_min_size(
+            rect.min + egui::vec2(2.0, 2.0),
+            galley.size() + egui::vec2(6.0, 2.0),
+        );
+        painter.rect_filled(
+            badge_rect,
+            3.0,
+            if armed {
+                egui::Color32::from_rgb(130, 82, 220)
+            } else {
+                egui::Color32::from_rgb(28, 76, 112)
+            },
+        );
+        painter.galley(
+            badge_rect.min + egui::vec2(3.0, 1.0),
+            galley,
+            egui::Color32::WHITE,
+        );
+    }
+}
+
 impl DawApp {
+    /// Slim purple banner shown while MIDI Learn mode is on (Feature 4),
+    /// drawn at the top of the central panel next to the take banner.
+    pub(crate) fn draw_midi_learn_banner(&mut self, ui: &mut egui::Ui, ui_time: f64) {
+        if !self.midi_learn_mode {
+            return;
+        }
+        egui::Frame::new()
+            .fill(egui::Color32::from_rgba_unmultiplied(88, 58, 170, 110))
+            .corner_radius(8.0)
+            .inner_margin(egui::Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new(
+                            "MIDI Learn Mode (Ctrl+M) — Click any highlighted control, \
+                             then turn a hardware knob or key",
+                        )
+                        .color(egui::Color32::WHITE),
+                    );
+                    if let Some(target) = &self.midi_learn_target {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Waiting for hardware input → {}",
+                                midi_target_label_in_project(&self.project, target)
+                            ))
+                            .color(crate::theme::role::AUTO_PARAM),
+                        );
+                    }
+                    ui.label(
+                        egui::RichText::new(format!("{} mapped", self.project.midi_mappings.len()))
+                            .color(egui::Color32::WHITE),
+                    );
+                    if ui
+                        .add(crate::theme::Button::primary("Done").small())
+                        .clicked()
+                    {
+                        self.midi_learn_mode = false;
+                        self.midi_learn_target = None;
+                        self.set_status("MIDI Learn off", false, ui_time);
+                    }
+                });
+            });
+        ui.add_space(4.0);
+    }
+
     /// Sends the current learned-CC bitmap so instruments do not also react
     /// to knobs that MIDI Learn owns.
     pub(crate) fn sync_consumed_midi_ccs(&mut self) {
@@ -323,28 +529,48 @@ impl DawApp {
                 param_id,
                 ..
             } => {
-                let info = self
-                    .project
-                    .track(*track_id)
-                    .and_then(|track| {
-                        track
-                            .param_automation
-                            .iter()
-                            .find(|lane| lane.slot == *slot && lane.param_id == *param_id)
-                    })
-                    .map(|lane| (lane.min, lane.max, lane.stepped));
-                let Some((min, max, stepped)) = info else {
+                let role = if *slot == 0 {
+                    daw_engine::clap_host::ClapPluginRole::Instrument
+                } else {
+                    daw_engine::clap_host::ClapPluginRole::Effect(slot - 1)
+                };
+                // Resolve bounds from the automation lane when one exists;
+                // otherwise read them (and the param name) straight off the
+                // mounted plug-in, so a learn created from the editor window
+                // works before any lane is shown. Covers the master bus too.
+                let info = if *track_id == daw_core::MASTER_BUS_ID {
+                    self.project
+                        .master_param_automation
+                        .iter()
+                        .find(|lane| lane.slot == *slot && lane.param_id == *param_id)
+                        .map(|lane| (lane.min, lane.max, lane.stepped, lane.name.clone()))
+                } else {
+                    self.project
+                        .track(*track_id)
+                        .and_then(|track| {
+                            track
+                                .param_automation
+                                .iter()
+                                .find(|lane| lane.slot == *slot && lane.param_id == *param_id)
+                        })
+                        .map(|lane| (lane.min, lane.max, lane.stepped, lane.name.clone()))
+                }
+                .or_else(|| {
+                    let rec = self.clap.mounted.get(&(*track_id, role))?;
+                    let loaded = self.clap.instances.get_mut(&rec.instance_id)?;
+                    loaded
+                        .list_params()
+                        .into_iter()
+                        .find(|p| p.id == *param_id)
+                        .map(|p| (p.min_value, p.max_value, p.is_stepped, p.name))
+                });
+                let Some((min, max, stepped, name)) = info else {
                     return false;
                 };
                 let mut param_value = min + f64::from(value) * (max - min);
                 if stepped {
                     param_value = param_value.round();
                 }
-                let role = if *slot == 0 {
-                    daw_engine::clap_host::ClapPluginRole::Instrument
-                } else {
-                    daw_engine::clap_host::ClapPluginRole::Effect(slot - 1)
-                };
                 if let Some(channels) = &mut self.channels {
                     channels.clap_cmd_tx.send(ClapTrackCommand::SetParam {
                         track_id: *track_id,
@@ -361,7 +587,7 @@ impl DawApp {
                         min,
                         max,
                         stepped,
-                        name: String::new(),
+                        name,
                     },
                     value,
                     ui_time,

@@ -15,7 +15,22 @@ use crate::{DawApp, theme};
 const AUDIO_EXTENSIONS: &[&str] = &["wav", "flac", "mp3", "ogg"];
 const MAX_WALK_DEPTH: usize = 6;
 
+/// Library browser tab (UX Batch 2.2): samples, CLAP instruments/effects,
+/// or on-disk track templates, all behind one shared search field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum BrowserTab {
+    #[default]
+    Samples,
+    Instruments,
+    Effects,
+    Templates,
+}
+
 pub(crate) struct SampleBrowser {
+    pub(crate) tab: BrowserTab,
+    /// Audition gain for sample previews (0.5 = -6 dB), sent to the engine
+    /// as [`Command::SetPreviewGain`].
+    pub(crate) preview_gain: f32,
     pub(crate) open: bool,
     pub(crate) folders: Vec<PathBuf>,
     /// Audio files found under `folders` by the last refresh (sorted).
@@ -49,6 +64,8 @@ pub(crate) struct SampleBrowser {
 impl Default for SampleBrowser {
     fn default() -> Self {
         Self {
+            tab: BrowserTab::default(),
+            preview_gain: 0.5,
             open: false,
             folders: Vec::new(),
             files: Vec::new(),
@@ -251,14 +268,55 @@ impl DawApp {
             .min_size(180.0)
             .max_size(440.0)
             .show_collapsible(ui, &mut open, |ui| {
-                ui.label(theme::heading("Samples"));
-                ui.label(
-                    egui::RichText::new("Click to audition · double-click inserts at the playhead · drag onto a track")
-                        .small()
-                        .color(theme::palette::TEXT_MUTED),
+                ui.horizontal(|ui| {
+                    ui.label(theme::heading("Library"));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if matches!(self.samples.tab, BrowserTab::Instruments | BrowserTab::Effects) {
+                            let scanning = self.clap.scan_rx.is_some();
+                            if scanning {
+                                ui.spinner();
+                            } else if ui
+                                .add(
+                                    theme::Button::new("Scan")
+                                        .small()
+                                        .kind(theme::Kind::Ghost)
+                                        .tooltip("Rescan CLAP plugin folders"),
+                                )
+                                .clicked()
+                            {
+                                let (tx, rx) = mpsc::channel();
+                                self.clap.scan_rx = Some(rx);
+                                std::thread::spawn(move || {
+                                    let _ = tx.send(crate::plugin_worker::scan());
+                                });
+                            }
+                        }
+                    });
+                });
+                ui.add_space(2.0);
+                theme::segmented(
+                    ui,
+                    "library_browser_tab",
+                    &mut self.samples.tab,
+                    &[
+                        (BrowserTab::Samples, "Samples"),
+                        (BrowserTab::Instruments, "Inst"),
+                        (BrowserTab::Effects, "FX"),
+                        (BrowserTab::Templates, "Tmpl"),
+                    ],
+                    theme::Size::Small,
                 );
+                if matches!(self.samples.tab, BrowserTab::Samples) {
+                    ui.add_space(2.0);
+                    ui.label(
+                        egui::RichText::new("Click to audition · double-click inserts at the playhead · drag onto a track")
+                            .small()
+                            .color(theme::palette::TEXT_MUTED),
+                    );
+                }
                 ui.add_space(4.0);
 
+                if matches!(self.samples.tab, BrowserTab::Samples) {
                 // Configured folders, with per-folder remove and an add picker.
                 let mut remove_folder: Option<PathBuf> = None;
                 for folder in self.samples.folders.clone() {
@@ -306,11 +364,60 @@ impl DawApp {
                 });
 
                 ui.add_space(4.0);
-                let _filter_resp = ui.add(
-                    egui::TextEdit::singleline(&mut self.samples.filter)
-                        .hint_text("Filter files")
-                        .desired_width(f32::INFINITY),
-                );
+                }
+ui.horizontal(|ui| {
+    let filter_resp = ui.add(
+        egui::TextEdit::singleline(&mut self.samples.filter)
+            .hint_text(match self.samples.tab {
+                BrowserTab::Samples => "Search samples…",
+                BrowserTab::Instruments => "Search instruments…",
+                BrowserTab::Effects => "Search effects…",
+                BrowserTab::Templates => "Search templates…",
+            })
+            .desired_width((ui.available_width() - 24.0).max(80.0)),
+    );
+    if filter_resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        self.samples.filter.clear();
+    }
+    if !self.samples.filter.is_empty()
+        && ui
+            .add(
+                theme::Button::icon(theme::Icon::Close)
+                    .small()
+                    .kind(theme::Kind::Ghost)
+                    .tooltip("Clear search"),
+            )
+            .clicked()
+    {
+        self.samples.filter.clear();
+    }
+});
+ui.add_space(4.0);
+                if matches!(self.samples.tab, BrowserTab::Samples) {
+ui.horizontal(|ui| {
+    theme::caption(ui, "Vol");
+    let mut gain = self.samples.preview_gain;
+    let resp = ui
+        .add(
+            theme::Slider::new(&mut gain, 0.0..=1.2)
+                .reset(0.5)
+                .width(100.0)
+                .label("Preview volume"),
+        )
+        .on_hover_text("Audition volume for sample previews (double-click = -6 dB)");
+    if resp.changed() {
+        self.samples.preview_gain = gain;
+        self.send_command(Command::SetPreviewGain(gain));
+    }
+    ui.label(
+        egui::RichText::new(crate::mixer::format_db(self.samples.preview_gain))
+            .small()
+            .monospace()
+            .color(theme::palette::TEXT_FAINT),
+    );
+});
+                }
+                if matches!(self.samples.tab, BrowserTab::Samples) {
                 ui.horizontal(|ui| {
                     if ui
                         .add(
@@ -337,6 +444,188 @@ impl DawApp {
                     }
                 });
 
+                }
+                match self.samples.tab {
+BrowserTab::Instruments | BrowserTab::Effects => {
+    let want_inst = self.samples.tab == BrowserTab::Instruments;
+    let needle = self.samples.filter.trim().to_ascii_lowercase();
+    let plugins: Vec<daw_engine::DiscoveredClapPlugin> = self
+        .clap
+        .discovered
+        .iter()
+        .filter(|p| if want_inst { p.is_instrument } else { p.is_effect })
+        .filter(|p| {
+            needle.is_empty()
+                || p.name.to_ascii_lowercase().contains(&needle)
+                || p.vendor
+                    .as_deref()
+                    .is_some_and(|v| v.to_ascii_lowercase().contains(&needle))
+                || p.features
+                    .iter()
+                    .any(|f| f.to_ascii_lowercase().contains(&needle))
+        })
+        .cloned()
+        .collect();
+
+    let mut apply_to_selected: Option<daw_engine::DiscoveredClapPlugin> = None;
+    let mut add_on_new_track: Option<daw_engine::DiscoveredClapPlugin> = None;
+
+    egui::ScrollArea::vertical()
+        .id_salt(("library_plugins_scroll", want_inst))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            if plugins.is_empty() {
+                ui.weak("No matching plug-ins. Click Scan to search CLAP folders.");
+                return;
+            }
+            for (group_title, is_builtin) in [("OverDAW Built-in", true), ("Third-Party CLAP", false)] {
+                let items: Vec<&daw_engine::DiscoveredClapPlugin> = plugins
+                    .iter()
+                    .filter(|p| daw_engine::clap_host::is_builtin_bundle(&p.path) == is_builtin)
+                    .collect();
+                if items.is_empty() {
+                    continue;
+                }
+                ui.label(theme::micro_heading(group_title));
+                ui.add_space(2.0);
+                for plugin in items {
+                    ui.horizontal(|ui| {
+                        let resp = ui
+                            .add(
+                                egui::Button::new(&plugin.name)
+                                    .min_size(egui::vec2((ui.available_width() - 32.0).max(80.0), 22.0)),
+                            )
+                            .on_hover_text(
+                                plugin
+                                    .description
+                                    .as_deref()
+                                    .unwrap_or(if want_inst {
+                                        "Click to load on selected track · + creates a new track"
+                                    } else {
+                                        "Click to insert on selected track"
+                                    }),
+                            );
+                        if resp.clicked() {
+                            apply_to_selected = Some(plugin.clone());
+                        }
+                        if want_inst
+                            && ui
+                                .add(
+                                    theme::Button::icon(theme::Icon::Plus)
+                                        .small()
+                                        .kind(theme::Kind::Ghost)
+                                        .tooltip("Create a new track with this instrument"),
+                                )
+                                .clicked()
+                        {
+                            add_on_new_track = Some(plugin.clone());
+                        }
+                    });
+                }
+                ui.add_space(6.0);
+            }
+        });
+
+    if let Some(plugin) = add_on_new_track {
+        if self.project.tracks.len() < daw_core::MAX_TRACKS {
+            let cfg = daw_core::ClapPluginConfig {
+                bundle_path: plugin.path.to_string_lossy().into_owned(),
+                plugin_id: plugin.id.clone(),
+                plugin_name: plugin.name.clone(),
+                ..Default::default()
+            };
+            self.edit(crate::edit::Sync::TRACKS, |app| {
+                if let Some(tid) = app.project.add_track(&plugin.name) {
+                    if let Some(t) = app.project.track_mut(tid) {
+                        t.clap_instrument = Some(cfg);
+                    }
+                    app.selected_track_id = Some(tid);
+                    app.selected_clip = None;
+                }
+            });
+            self.bottom_tab = crate::BottomTab::Devices;
+            self.set_status(format!("Created track with {}", plugin.name), false, ui_time);
+        } else {
+            self.set_status("Maximum tracks reached", true, ui_time);
+        }
+    } else if let Some(plugin) = apply_to_selected
+        && let Some(tid) = self.active_track_id()
+    {
+        let cfg = daw_core::ClapPluginConfig {
+            bundle_path: plugin.path.to_string_lossy().into_owned(),
+            plugin_id: plugin.id.clone(),
+            plugin_name: plugin.name.clone(),
+            ..Default::default()
+        };
+        let mut mounted = false;
+        self.edit(crate::edit::Sync::PLUGINS, |app| {
+            if let Some(track) = app.project.track_mut(tid) {
+                if want_inst && track.accepts_clips() {
+                    track.clap_instrument = Some(cfg);
+                    mounted = true;
+                } else if !want_inst
+                    && !track.is_frozen()
+                    && track.clap_effects.len() < daw_core::MAX_TRACK_EFFECTS
+                {
+                    track.clap_effects.push(cfg);
+                    mounted = true;
+                }
+            }
+        });
+        if mounted {
+            self.bottom_tab = crate::BottomTab::Devices;
+            self.set_status(format!("Loaded {}", plugin.name), false, ui_time);
+        } else {
+            self.set_status("Selected track cannot accept that plug-in", true, ui_time);
+        }
+    }
+}
+BrowserTab::Templates => {
+    ui.horizontal(|ui| {
+        if let Some(tid) = self.active_track_id()
+            && ui
+                .add(theme::Button::new("Save Track…").small())
+                .on_hover_text("Save the selected track's instrument, FX & settings as a template")
+                .clicked()
+        {
+            self.save_track_template(tid, ui_time);
+        }
+        if ui.add(theme::Button::new("Refresh").small()).clicked() {
+            self.refresh_track_templates();
+        }
+    });
+    ui.add_space(4.0);
+    let needle = self.samples.filter.trim().to_ascii_lowercase();
+    let entries: Vec<crate::track_templates::TemplateEntry> = self
+        .timeline
+        .track_templates
+        .iter()
+        .filter(|e| needle.is_empty() || e.name.to_ascii_lowercase().contains(&needle))
+        .cloned()
+        .collect();
+    let mut load_path: Option<PathBuf> = None;
+    egui::ScrollArea::vertical()
+        .id_salt("library_templates_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            if entries.is_empty() {
+                ui.weak("No track templates yet — save your favorite channel strips above.");
+                return;
+            }
+            for entry in &entries {
+                if ui
+                    .add(egui::Button::new(&entry.name).min_size(egui::vec2(ui.available_width(), 22.0)))
+                    .clicked()
+                {
+                    load_path = Some(entry.path.clone());
+                }
+            }
+        });
+    if let Some(path) = load_path {
+        self.add_track_from_template(&path, ui_time);
+    }
+}
+                BrowserTab::Samples => {
                 let files = self.samples.filtered();
                 self.samples.dragging = false;
                 // Up/Down steps the selection and auditions immediately,
@@ -434,6 +723,8 @@ impl DawApp {
                             }
                         }
                     });
+                }
+                }
             });
         if let Some(resp) = panel_resp {
             self.samples.panel_rect = resp.response.rect;

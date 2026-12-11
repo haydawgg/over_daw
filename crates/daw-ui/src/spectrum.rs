@@ -27,6 +27,9 @@ pub(crate) struct SpectrumAnalyzer {
     last_written: u64,
     last_time: f64,
     levels_db: [f32; POINTS + 1],
+    /// Peak-hold line: level each point peaked at, held then decaying.
+    peak_hold_db: [f32; POINTS + 1],
+    peak_hold_age: [f32; POINTS + 1],
     window: Vec<f32>,
     window_gain: f32,
     samples: Vec<f32>,
@@ -47,6 +50,8 @@ impl Default for SpectrumAnalyzer {
             last_written: 0,
             last_time: 0.0,
             levels_db: [FLOOR_DB; POINTS + 1],
+            peak_hold_db: [FLOOR_DB; POINTS + 1],
+            peak_hold_age: [0.0; POINTS + 1],
             window,
             window_gain,
             samples: vec![0.0; FFT_SIZE],
@@ -69,6 +74,8 @@ impl SpectrumAnalyzer {
             Some((track, written)) if track != self.track_id || written != self.last_written => {
                 if track != self.track_id {
                     self.levels_db = [FLOOR_DB; POINTS + 1];
+                    self.peak_hold_db = [FLOOR_DB; POINTS + 1];
+                    self.peak_hold_age = [0.0; POINTS + 1];
                 }
                 self.track_id = track;
                 self.last_written = written;
@@ -92,11 +99,33 @@ impl SpectrumAnalyzer {
                 (*level - RELEASE_DB_PER_SEC * dt).max(new)
             };
         }
+        self.update_peak_hold(dt);
     }
 
     fn release(&mut self, dt: f32) {
         for level in &mut self.levels_db {
             *level = (*level - RELEASE_DB_PER_SEC * dt).max(FLOOR_DB);
+        }
+        self.update_peak_hold(dt);
+    }
+
+    /// Advances the peak-hold line: latch new peaks, hold 0.65 s, then
+    /// decay toward the current level at 14 dB/s.
+    fn update_peak_hold(&mut self, dt: f32) {
+        const PEAK_HOLD_SECS: f32 = 0.65;
+        const PEAK_DECAY_DB_PER_SEC: f32 = 14.0;
+        for i in 0..=POINTS {
+            let cur = self.levels_db[i];
+            if cur >= self.peak_hold_db[i] {
+                self.peak_hold_db[i] = cur;
+                self.peak_hold_age[i] = 0.0;
+            } else {
+                self.peak_hold_age[i] += dt;
+                if self.peak_hold_age[i] >= PEAK_HOLD_SECS {
+                    self.peak_hold_db[i] =
+                        (self.peak_hold_db[i] - PEAK_DECAY_DB_PER_SEC * dt).max(cur);
+                }
+            }
         }
     }
 
@@ -105,6 +134,12 @@ impl SpectrumAnalyzer {
     pub(crate) fn levels_for(&self, track_id: u64) -> Option<&[f32; POINTS + 1]> {
         (self.track_id == track_id && self.levels_db.iter().any(|db| *db > FLOOR_DB))
             .then_some(&self.levels_db)
+    }
+
+    /// Peak-hold levels for `track_id`, when any peak is above the floor.
+    pub(crate) fn peak_hold_for(&self, track_id: u64) -> Option<&[f32; POINTS + 1]> {
+        (self.track_id == track_id && self.peak_hold_db.iter().any(|db| *db > FLOOR_DB))
+            .then_some(&self.peak_hold_db)
     }
 }
 
@@ -172,6 +207,114 @@ pub(crate) fn paint(painter: &egui::Painter, rect: egui::Rect, levels: &[f32; PO
         }
     }
     painter.add(egui::Shape::line(outline, egui::Stroke::new(1.0, edge)));
+}
+
+/// Paints the peak-hold line over spectrum `paint` output.
+pub(crate) fn paint_peak_hold(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    peaks: &[f32; POINTS + 1],
+) {
+    let y_of = |db: f32| {
+        let t = ((db - FLOOR_DB) / -FLOOR_DB).clamp(0.0, 1.0);
+        rect.bottom() - t * rect.height()
+    };
+    let x_of = |index: usize| rect.left() + rect.width() * index as f32 / POINTS as f32;
+    let pts: Vec<egui::Pos2> = peaks
+        .iter()
+        .enumerate()
+        .map(|(i, &db)| egui::pos2(x_of(i), y_of(db)))
+        .collect();
+    painter.add(egui::Shape::line(
+        pts,
+        egui::Stroke::new(
+            1.0,
+            egui::Color32::from_rgba_unmultiplied(168, 210, 255, 85),
+        ),
+    ));
+}
+
+/// Nearest musical note label for a frequency (`440` → `A4`), or empty out of range.
+#[must_use]
+pub(crate) fn freq_to_note_label(freq_hz: f32) -> String {
+    const NAMES: [&str; 12] = [
+        "C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B",
+    ];
+    if !freq_hz.is_finite() || freq_hz <= 0.0 {
+        return String::new();
+    }
+    let midi = (69.0 + 12.0 * (freq_hz / 440.0).log2()).round();
+    if !(0.0..=127.0).contains(&midi) {
+        return String::new();
+    }
+    let m = midi as i32;
+    format!("{}{}", NAMES[(m % 12) as usize], m / 12 - 1)
+}
+
+/// Musical-note hover crosshair for the EQ graph: full-height/width guides
+/// plus a pill readout (`1.00 kHz (C5)  +2.3 dB`) flipping sides near edges.
+pub(crate) fn paint_eq_crosshair(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    pos: egui::Pos2,
+    freq_hz: f32,
+    gain_db: f32,
+) {
+    if !rect.contains(pos) {
+        return;
+    }
+    let guide = egui::Stroke::new(1.0, egui::Color32::from_white_alpha(45));
+    painter.vline(pos.x, rect.y_range(), guide);
+    painter.hline(rect.x_range(), pos.y, guide);
+    let freq_text = if freq_hz >= 1_000.0 {
+        format!("{:.2} kHz", freq_hz / 1_000.0)
+    } else {
+        format!("{freq_hz:.0} Hz")
+    };
+    let note = freq_to_note_label(freq_hz);
+    let label = if note.is_empty() {
+        format!("{freq_text}  {gain_db:+.1} dB")
+    } else {
+        format!("{freq_text} ({note})  {gain_db:+.1} dB")
+    };
+    let anchor_right = pos.x > rect.center().x;
+    let text_pos = egui::pos2(
+        if anchor_right {
+            pos.x - 8.0
+        } else {
+            pos.x + 8.0
+        },
+        (pos.y - 10.0).clamp(rect.top() + 10.0, rect.bottom() - 10.0),
+    );
+    let align = if anchor_right {
+        egui::Align2::RIGHT_CENTER
+    } else {
+        egui::Align2::LEFT_CENTER
+    };
+    let galley = painter.layout_no_wrap(
+        label,
+        egui::FontId::monospace(10.0),
+        crate::theme::palette::TEXT,
+    );
+    let pill = align
+        .anchor_size(text_pos, galley.size())
+        .expand2(egui::vec2(5.0, 2.0));
+    painter.rect_filled(
+        pill,
+        4.0,
+        egui::Color32::from_rgba_unmultiplied(14, 17, 23, 215),
+    );
+    painter.rect_stroke(
+        pill,
+        4.0,
+        egui::Stroke::new(1.0, crate::theme::palette::BORDER_STRONG),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(
+        pill.min + egui::vec2(5.0, 2.0),
+        galley,
+        crate::theme::palette::TEXT,
+    );
 }
 
 #[cfg(test)]

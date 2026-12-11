@@ -9,8 +9,7 @@ impl DawApp {
     pub(crate) fn handle_keyboard_input(&mut self, ctx: &egui::Context, ui_time: f64) {
         if !editor_shortcuts_allowed(ctx)
             || ctx.text_edit_focused()
-            || self.files.blocks_editor_keys()
-            || self.show_audio_settings
+            || crate::modal_focus::any_dialog_blocks_shortcuts(self, ctx)
         {
             self.release_all_live_inputs();
             return;
@@ -29,6 +28,8 @@ impl DawApp {
         let mut undo_requested = false;
         let mut redo_requested = false;
         let mut save_requested = false;
+        let mut learn_toggle_requested = false;
+        let mut learn_exit_requested = false;
         let mut octave_delta: i8 = 0;
         // Not mid-drag: the drag's undo step must not be split around the new track.
         if self.bottom_tab == BottomTab::Mixer
@@ -84,6 +85,8 @@ impl DawApp {
                 undo_requested = true;
             } else if input.consume_key(egui::Modifiers::COMMAND, egui::Key::S) {
                 save_requested = true;
+            } else if input.consume_key(egui::Modifiers::COMMAND, egui::Key::M) {
+                learn_toggle_requested = true;
             }
 
             let no_cmd_mod = !input.modifiers.command
@@ -107,7 +110,10 @@ impl DawApp {
                     || self.project_title_draft.is_some()
                     || self.timeline.is_renaming()
                     || self.mixer.is_renaming();
-                if self.recording.session.is_some() && !dialog_owns_escape {
+                if self.midi_learn_mode && !dialog_owns_escape {
+                    // Escape leaves MIDI Learn mode before any panic/take cancel.
+                    learn_exit_requested = true;
+                } else if self.recording.session.is_some() && !dialog_owns_escape {
                     escape_cancel_recording = true;
                 } else if !dialog_owns_escape {
                     panic_all = true;
@@ -185,6 +191,26 @@ impl DawApp {
         if save_requested {
             self.save_project_or_pick(false, ui_time);
         }
+        if learn_toggle_requested {
+            self.midi_learn_mode = !self.midi_learn_mode;
+            if !self.midi_learn_mode {
+                self.midi_learn_target = None;
+            }
+            self.set_status(
+                if self.midi_learn_mode {
+                    "MIDI Learn on — click a highlighted control, then move a knob or key (Esc/Ctrl+M to exit)"
+                } else {
+                    "MIDI Learn off"
+                },
+                false,
+                ui_time,
+            );
+        }
+        if learn_exit_requested {
+            self.midi_learn_mode = false;
+            self.midi_learn_target = None;
+            self.set_status("MIDI Learn off", false, ui_time);
+        }
     }
 
     pub(crate) fn draw_piano_keyboard(&mut self, ui: &mut egui::Ui) {
@@ -203,6 +229,62 @@ impl DawApp {
             .filter(|&n| is_black_key(n))
             .collect();
 
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(crate::theme::micro_heading("Keyboard"));
+            if ui
+                .add_enabled(
+                    self.base_octave > 1,
+                    crate::theme::Button::new("Oct −")
+                        .small()
+                        .tooltip("Shift down one octave (Z)"),
+                )
+                .clicked()
+            {
+                self.base_octave = (self.base_octave - 1).clamp(1, 7);
+            }
+            ui.label(
+                egui::RichText::new(format!(
+                    "C{}–C{}",
+                    self.base_octave,
+                    (self.base_octave + 2).min(9)
+                ))
+                .small()
+                .monospace()
+                .color(crate::theme::palette::TEXT_MUTED),
+            );
+            if ui
+                .add_enabled(
+                    self.base_octave < 7,
+                    crate::theme::Button::new("Oct +")
+                        .small()
+                        .tooltip("Shift up one octave (X)"),
+                )
+                .clicked()
+            {
+                self.base_octave = (self.base_octave + 1).clamp(1, 7);
+            }
+            ui.separator();
+            if ui
+        .add(
+            crate::theme::Button::new("QWERTY Input")
+                .small()
+                .toggled(
+                    self.computer_keyboard_enabled,
+                    crate::theme::role::ACCENT,
+                    crate::theme::OnStyle::Tint,
+                )
+                .tooltip("Play notes with your computer keyboard (A–L white keys, W–P black keys)"),
+        )
+        .clicked()
+    {
+        self.computer_keyboard_enabled = !self.computer_keyboard_enabled;
+        if !self.computer_keyboard_enabled {
+            self.release_all_live_inputs();
+        }
+    }
+        });
+        ui.add_space(2.0);
         let available = ui.available_size();
         let kb_size = egui::vec2(available.x.max(240.0), available.y.clamp(48.0, 138.0));
         let (rect, response) = ui.allocate_exact_size(kb_size, egui::Sense::click_and_drag());

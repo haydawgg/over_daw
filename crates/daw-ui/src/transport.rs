@@ -38,6 +38,10 @@ pub struct TransportRecordUi<'a> {
     /// MIDI Learn is on: Play/Stop/Record clicks arm a learn target
     /// instead of performing their transport action.
     pub midi_learn_mode: bool,
+    /// Currently armed learn target (for the overlay's WAIT state).
+    pub midi_learn_target: Option<daw_core::MidiLearnTarget>,
+    /// Precomputed mapping badges for Play / Stop / Record, in that order.
+    pub learn_badges: [Option<String>; 3],
 }
 
 /// Master output shown at the right end of the transport row, visible in every view.
@@ -53,6 +57,10 @@ pub struct TransportMasterUi<'a> {
 }
 
 /// Center status-well toast between the readout capsule and Master.
+#[allow(
+    dead_code,
+    reason = "kept for caller compatibility; the status pill supersedes the transport toast"
+)]
 pub struct TransportToastUi {
     /// Current status message, if any.
     pub message: Option<String>,
@@ -290,7 +298,9 @@ impl TransportBar {
         viewport: Option<(u64, u64)>,
         record: TransportRecordUi<'_>,
         master: TransportMasterUi<'_>,
-        toast: TransportToastUi,
+        // Kept for caller compatibility; the unified status pill (status_bar.rs)
+        // now owns every toast/message, so the transport bar no longer renders one.
+        _toast: TransportToastUi,
         mut cmd_tx: Option<&mut EngineCommands>,
     ) -> TransportOutput {
         let mut out = TransportOutput::default();
@@ -320,7 +330,7 @@ impl TransportBar {
                 } else {
                     "Play (Space)"
                 });
-            if ui
+            let play_resp = ui
                 .add_enabled(
                     (audio_ready && !recording) || record.midi_learn_mode,
                     play,
@@ -329,9 +339,17 @@ impl TransportBar {
                     "Stop recording first"
                 } else {
                     "Choose an audio output in Audio & MIDI to enable playback"
-                })
-                .clicked()
-            {
+                });
+            if record.midi_learn_mode {
+                crate::midi_learn::paint_learn_overlay(
+                    ui,
+                    play_resp.rect,
+                    record.midi_learn_target
+                        == Some(daw_core::MidiLearnTarget::TransportPlay),
+                    record.learn_badges[0].as_deref(),
+                );
+            }
+            if play_resp.clicked() {
                 if record.midi_learn_mode {
                     out.learn_transport = Some(TransportLearnTarget::Play);
                 } else {
@@ -339,15 +357,22 @@ impl TransportBar {
                 }
             }
 
-            if ui
-                .add(
-                    Button::icon(Icon::Stop)
-                        .large()
-                        .min_width(60.0)
-                        .tooltip("Stop and return to the start"),
-                )
-                .clicked()
-            {
+            let stop_resp = ui.add(
+                Button::icon(Icon::Stop)
+                    .large()
+                    .min_width(60.0)
+                    .tooltip("Stop and return to the start"),
+            );
+            if record.midi_learn_mode {
+                crate::midi_learn::paint_learn_overlay(
+                    ui,
+                    stop_resp.rect,
+                    record.midi_learn_target
+                        == Some(daw_core::MidiLearnTarget::TransportStop),
+                    record.learn_badges[1].as_deref(),
+                );
+            }
+            if stop_resp.clicked() {
                 if record.midi_learn_mode {
                     out.learn_transport = Some(TransportLearnTarget::Stop);
                 } else {
@@ -395,6 +420,15 @@ impl TransportBar {
                         let rec_resp = ui
                             .add_enabled(audio_ready || record.midi_learn_mode, rec)
                             .on_disabled_hover_text("Choose an audio output before recording");
+                        if record.midi_learn_mode {
+                            crate::midi_learn::paint_learn_overlay(
+                                ui,
+                                rec_resp.rect,
+                                record.midi_learn_target
+                                    == Some(daw_core::MidiLearnTarget::TransportRecord),
+                                record.learn_badges[2].as_deref(),
+                            );
+                        }
                         if rec_resp.clicked() {
                             if record.midi_learn_mode {
                                 out.learn_transport = Some(TransportLearnTarget::Record);
@@ -911,54 +945,9 @@ impl TransportBar {
                 }
             }
 
-            // Center status well: latest status message (with an Undo pill for
-            // undoable edits) or subtle project context when idle.
-            {
-                let (text, is_message) = match &toast.message {
-                    Some(message) => (message.clone(), true),
-                    None => (toast.idle_context.clone(), false),
-                };
-                egui::Frame::new()
-                    .fill(palette::BG2)
-                    .stroke(egui::Stroke::new(
-                        1.0,
-                        egui::Color32::from_white_alpha(20),
-                    ))
-                    .corner_radius(egui::CornerRadius::same(10))
-                    .inner_margin(egui::Margin::symmetric(10, 6))
-                    .show(ui, |ui| {
-                        ui.set_max_width((ui.available_width() - 460.0).clamp(140.0, 340.0));
-                        ui.horizontal_centered(|ui| {
-                            if is_message {
-                                theme::status_dot(ui, role::ACCENT);
-                            }
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(&text)
-                                        .size(11.5)
-                                        .color(if is_message {
-                                            palette::TEXT
-                                        } else {
-                                            palette::TEXT_FAINT
-                                        }),
-                                )
-                                .truncate(),
-                            )
-                            .on_hover_text(&text);
-                            if is_message
-                                && toast.allow_undo
-                                && toast.can_undo
-                                && ui.add(Button::new("Undo").small()).clicked()
-                            {
-                                out.undo_clicked = true;
-                            }
-                        });
-                    });
-            }
-
             // Master output, pinned to the right of the row. When the window is too narrow
             // for it, it moves to its own line instead of painting over the loop controls.
-            const MASTER_WIDTH: f32 = 440.0;
+            const MASTER_WIDTH: f32 = 285.0;
             // (`available_width` ignores the row's used space in a wrapping layout.)
             if ui.max_rect().right() - ui.cursor().left() < MASTER_WIDTH {
                 ui.end_row();
@@ -985,7 +974,7 @@ impl TransportBar {
                                 .size(12.0)
                                 .color(role::DISPLAY),
                         );
-                        ui.spacing_mut().slider_width = 96.0;
+                        ui.spacing_mut().slider_width = 74.0;
                         let mut position = crate::mixer::gain_to_fader(*master.volume);
                         let response = crate::mixer::volume_slider(ui, &mut position, false);
                         if response.double_clicked() || response.changed() {
@@ -1244,7 +1233,7 @@ fn draw_master_meter(
     hold_right: f32,
     clipped: &mut bool,
 ) {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(132.0, 22.0), egui::Sense::click());
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(96.0, 20.0), egui::Sense::click());
     response.widget_info(|| {
         egui::WidgetInfo::labeled(
             egui::Role::Meter,
@@ -1425,6 +1414,8 @@ mod tests {
                             audio_channel_label: None,
                             capture_ready: false,
                             midi_learn_mode: false,
+                            midi_learn_target: None,
+                            learn_badges: [None, None, None],
                         },
                         TransportMasterUi {
                             volume: &mut master_volume,

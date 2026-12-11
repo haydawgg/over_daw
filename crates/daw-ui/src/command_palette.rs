@@ -50,6 +50,20 @@ const COMMANDS: &[(&str, &str)] = &[
     ("Keyboard shortcuts", "F1"),
     ("Toggle sample browser", ""),
     ("Collect all media…", ""),
+    ("Import Audio / YouTube to MIDI…", ""),
+    ("Freeze / Unfreeze track", ""),
+    ("Bounce track to audio", ""),
+    ("Toggle devices / piano roll", "Shift+Tab"),
+    ("Toggle track inspector", ""),
+    ("Toggle tempo lane", ""),
+    ("Toggle chromatic tuner", ""),
+    ("Toggle MIDI learn mode", ""),
+    ("Toggle piano keyboard", ""),
+    ("Slice audio clip to sampler", ""),
+    ("Workspace: Arrange", "F2"),
+    ("Workspace: Edit", "F3"),
+    ("Workspace: Mix", "F4"),
+    ("Workspace: Focus", "F5"),
 ];
 
 impl DawApp {
@@ -294,6 +308,110 @@ impl DawApp {
                     self.set_sample_browser_open(open);
                 }
                 "Collect all media…" => self.collect_all_media(time),
+                "Import Audio / YouTube to MIDI…" => {
+                    self.audio_to_midi.open = true;
+                }
+                "Freeze / Unfreeze track" => {
+                    if let Some(id) = track {
+                        let state = self.project.track(id).map(|t| {
+                            (
+                                t.is_frozen(),
+                                !t.clips.is_empty() || !t.audio_clips.is_empty(),
+                                t.is_return() || t.is_group(),
+                            )
+                        });
+                        match state {
+                            Some((true, _, false)) => {
+                                let _ = self.request_track_render(
+                                    crate::track_render::TrackRenderAction::Unfreeze(id),
+                                    time,
+                                );
+                            }
+                            Some((false, true, false)) => {
+                                let _ = self.request_track_render(
+                                    crate::track_render::TrackRenderAction::Render(
+                                        id,
+                                        crate::track_render::TrackRenderMode::Freeze,
+                                    ),
+                                    time,
+                                );
+                            }
+                            Some(_) => {
+                                self.set_status("Nothing to freeze on this track", true, time)
+                            }
+                            None => self.set_status("Select a track first", true, time),
+                        }
+                    } else {
+                        self.set_status("Select a track first", true, time);
+                    }
+                }
+                "Bounce track to audio" => {
+                    if let Some(id) = track {
+                        let bouncible = self.project.track(id).is_some_and(|t| {
+                            (!t.clips.is_empty() || !t.audio_clips.is_empty())
+                                && !t.is_return()
+                                && !t.is_group()
+                                && self.project.tracks.len() < daw_core::MAX_TRACKS
+                        });
+                        if bouncible {
+                            let _ = self.request_track_render(
+                                crate::track_render::TrackRenderAction::Render(
+                                    id,
+                                    crate::track_render::TrackRenderMode::Bounce,
+                                ),
+                                time,
+                            );
+                        } else {
+                            self.set_status("Nothing to bounce on this track", true, time);
+                        }
+                    } else {
+                        self.set_status("Select a track first", true, time);
+                    }
+                }
+                "Toggle devices / piano roll" => {
+                    self.bottom_tab = match self.bottom_tab {
+                        BottomTab::Devices => BottomTab::PianoRoll,
+                        _ => BottomTab::Devices,
+                    };
+                }
+                "Toggle track inspector" => {
+                    self.show_synth_panel = !self.show_synth_panel;
+                }
+                "Toggle tempo lane" => {
+                    self.timeline.tempo_lane.visible = !self.timeline.tempo_lane.visible;
+                }
+                "Toggle chromatic tuner" => {
+                    self.tuner.enabled = !self.tuner.enabled;
+                }
+                "Toggle MIDI learn mode" => {
+                    self.midi_learn_mode = !self.midi_learn_mode;
+                    if !self.midi_learn_mode {
+                        self.midi_learn_target = None;
+                    }
+                }
+                "Toggle piano keyboard" => {
+                    self.show_keyboard_panel = !self.show_keyboard_panel;
+                }
+                "Workspace: Arrange" | "Workspace: Edit" | "Workspace: Mix"
+                | "Workspace: Focus" => {
+                    let preset = match action {
+                        "Workspace: Arrange" => crate::workspace_layout::WorkspacePreset::Arrange,
+                        "Workspace: Edit" => crate::workspace_layout::WorkspacePreset::Edit,
+                        "Workspace: Mix" => crate::workspace_layout::WorkspacePreset::Mix,
+                        _ => crate::workspace_layout::WorkspacePreset::Focus,
+                    };
+                    let content_height = ctx.input(|i| i.content_rect().height());
+                    self.apply_workspace_preset(preset, content_height, time);
+                }
+                "Slice audio clip to sampler" => {
+                    if let (Some(tid), Some(SelectedClip::Audio(ac_id))) =
+                        (self.selected_track_id, self.selected_clip)
+                    {
+                        self.slice_clip_to_sampler(tid, ac_id, time);
+                    } else {
+                        self.set_status("Select an audio clip first", true, time);
+                    }
+                }
                 _ => {}
             },
             PaletteAction::SelectTrack(id) => {

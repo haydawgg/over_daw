@@ -612,6 +612,8 @@ pub enum Command {
     /// `Some` starts playback from the first frame, `None` stops. A replaced
     /// buffer is retired through [`Garbage::PreviewAudio`].
     PreviewAudio(Option<Arc<DecodedAudio>>),
+    /// Audition (sample-preview) gain, linear `0.0..=1.5` (UX Batch 2).
+    SetPreviewGain(f32),
     /// A larger buffer for a growable plug-in-delay-compensation line the
     /// audio thread asked for (allocated here, swapped in there; the old
     /// buffer comes back as [`Garbage::DelayBuffer`]).

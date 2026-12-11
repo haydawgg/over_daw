@@ -17,6 +17,7 @@ mod drums;
 pub mod dsp;
 mod eq;
 mod framework;
+pub mod gm_player;
 pub mod host_api;
 mod keys;
 mod limiter;
@@ -38,6 +39,7 @@ pub use eq::Eq;
 pub use framework::{
     BuiltinPlugin, Kernel, MAX_PARAMS, METER_PARAM_ID, ParamSpec, PluginInfo, Unit,
 };
+pub use gm_player::{GM_PLAYER_ID, GM_PROGRAM_NAMES, GmPlayer, pack_gm_state};
 pub use keys::FmKeys;
 pub use limiter::Limiter;
 pub use reverb::Reverb;
@@ -82,6 +84,7 @@ pub fn preset_state(plugin_id: &str, overrides: &[(u32, f64)]) -> Option<Vec<u8>
         Sampler::INFO,
         DrumRack::INFO,
         Saturator::INFO,
+        GmPlayer::INFO,
     ]
     .into_iter()
     .find(|info| info.id == plugin_id)?
@@ -143,6 +146,7 @@ impl OverDawFactory {
                 Self::entry::<Sampler>(),
                 Self::entry::<DrumRack>(),
                 Self::entry::<Saturator>(),
+                Self::entry::<GmPlayer>(),
             ],
         }
     }

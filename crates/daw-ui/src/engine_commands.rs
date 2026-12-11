@@ -79,7 +79,8 @@ fn coalesces(previous: &Command, next: &Command) -> bool {
         | (SwapPreparedSequence(_), SwapPreparedSequence(_))
         | (SwapPreparedAudioClips(_), SwapPreparedAudioClips(_))
         | (SetConsumedMidiCcs { .. }, SetConsumedMidiCcs { .. })
-        | (PreviewAudio(_), PreviewAudio(_)) => true,
+        | (PreviewAudio(_), PreviewAudio(_))
+        | (SetPreviewGain(_), SetPreviewGain(_)) => true,
         (SetTrackVolume { track_id: a, .. }, SetTrackVolume { track_id: b, .. })
         | (SetTrackPan { track_id: a, .. }, SetTrackPan { track_id: b, .. })
         | (SetTrackGain { track_id: a, .. }, SetTrackGain { track_id: b, .. })

@@ -1,21 +1,14 @@
-//! "Import Audio / YouTube to MIDI" panel.
-//!
-//! Collects a local file (via the shared async file picker) or a YouTube
-//! URL, the separation backend, the stems to extract, and transcription
-//! sensitivity controls; then drives the daw-engine background pipeline
-//! ([`daw_engine::spawn_pipeline`]) without ever blocking the UI thread.
-//! Finished results apply through the same history/sync path as a MIDI file
-//! import, so a YouTube import is one ordinary undo step.
-
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 
+use daw_core::ClapPluginConfig;
 use daw_engine::audio_to_midi::StemKind as MidiStemKind;
 use daw_engine::{
-    AudioSource, PipelineConfig, PipelineProgress, SeparatorBackend, TranscriptionConfig,
-    apply_import_result, spawn_pipeline,
+    AudioSource, ImportOptions, ImportResult, InstrumentChoice, InstrumentRole, PipelineConfig,
+    PipelineProgress, SeparatorBackend, TranscriptionConfig, TranscriptionMode,
+    apply_import_result_with_options, spawn_pipeline,
 };
 use eframe::egui;
 
@@ -25,36 +18,51 @@ use crate::{DawApp, first_selected_clip};
 struct AudioToMidiJob {
     progress: Receiver<PipelineProgress>,
     cancel: Arc<AtomicBool>,
-    /// The user pressed Cancel: ignore late progress and never apply a Ready.
     cancel_requested: bool,
-    /// Project generation at start; a result landing after a project switch
-    /// is discarded (the tracks it would attach to no longer exist).
     project_generation: u64,
-    quantize: bool,
-    adopt_bpm: bool,
 }
 
-/// Panel state for the audio-to-MIDI import dialog.
+struct PendingReview {
+    result: ImportResult,
+    choices: Vec<InstrumentChoice>,
+    enabled: Vec<bool>,
+}
+
 pub(crate) struct AudioToMidiPanel {
     pub open: bool,
     url: String,
     file_path: Option<PathBuf>,
-    /// `false` = Local ONNX/on-device, `true` = Remote API.
     backend_api: bool,
     api_endpoint: String,
     stem_drums: bool,
     stem_bass: bool,
+    stem_guitar: bool,
+    stem_piano: bool,
     stem_other: bool,
     stem_vocals: bool,
     onset_threshold: f32,
     frame_threshold: f32,
     min_note_secs: f32,
-    quantize: bool,
+    quantize_strength: f32,
+    align_to_beat: bool,
     adopt_bpm: bool,
+    match_mix_levels: bool,
+    replace_existing: bool,
+    replace_initialized: bool,
     job: Option<AudioToMidiJob>,
+    review: Option<PendingReview>,
     error: Option<String>,
     stage: String,
     progress_fraction: f32,
+    /// Batch 2/3: transcription engine, cleanup, GM SoundFont and A/B stems.
+    mode: TranscriptionMode,
+    prune_out_of_key_bleed: bool,
+    follow_tempo_drift: bool,
+    include_muted_audio_stems: bool,
+    soundfont_path: Option<PathBuf>,
+    sf_download_rx: Option<Receiver<std::result::Result<PathBuf, String>>>,
+    sf_download_progress: Arc<std::sync::atomic::AtomicU32>,
+    sf_download_cancel: Option<Arc<AtomicBool>>,
 }
 
 impl Default for AudioToMidiPanel {
@@ -67,17 +75,32 @@ impl Default for AudioToMidiPanel {
             api_endpoint: String::new(),
             stem_drums: true,
             stem_bass: true,
+            stem_guitar: true,
+            stem_piano: true,
             stem_other: true,
             stem_vocals: true,
             onset_threshold: 0.5,
             frame_threshold: 0.3,
             min_note_secs: 0.08,
-            quantize: true,
+            quantize_strength: 0.0,
+            align_to_beat: true,
             adopt_bpm: true,
+            match_mix_levels: true,
+            replace_existing: true,
+            replace_initialized: false,
             job: None,
+            review: None,
             error: None,
             stage: String::new(),
             progress_fraction: 0.0,
+            mode: TranscriptionMode::default(),
+            prune_out_of_key_bleed: true,
+            follow_tempo_drift: false,
+            include_muted_audio_stems: false,
+            soundfont_path: daw_engine::find_available_soundfont(),
+            sf_download_rx: None,
+            sf_download_progress: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            sf_download_cancel: None,
         }
     }
 }
@@ -90,6 +113,12 @@ impl AudioToMidiPanel {
         }
         if self.stem_bass {
             stems.push(MidiStemKind::Bass);
+        }
+        if self.stem_guitar {
+            stems.push(MidiStemKind::Guitar);
+        }
+        if self.stem_piano {
+            stems.push(MidiStemKind::Piano);
         }
         if self.stem_other {
             stems.push(MidiStemKind::Other);
@@ -108,23 +137,25 @@ impl AudioToMidiPanel {
         self.job.is_some()
     }
 
-    /// Drops any running import without applying it (project replacement,
-    /// app shutdown). The worker is cancelled and its result discarded.
     pub(crate) fn abandon(&mut self) {
         if let Some(job) = self.job.take() {
             job.cancel.store(true, Ordering::Relaxed);
         }
+        if let Some(cancel) = &self.sf_download_cancel {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.review = None;
         self.stage.clear();
         self.progress_fraction = 0.0;
         self.error = None;
         self.open = false;
+        self.replace_initialized = false;
     }
 
-    /// Records the file chosen in the shared picker (a file pick wins over
-    /// any typed URL) and reopens the panel.
     pub(crate) fn set_file_path(&mut self, path: PathBuf) {
         self.file_path = Some(path);
         self.url.clear();
+        self.review = None;
         self.error = None;
         self.open = true;
     }
@@ -135,24 +166,88 @@ impl AudioToMidiPanel {
             job.cancel.store(true, Ordering::Relaxed);
         }
     }
+
+    /// Starts the one-click GM SoundFont download on a background thread.
+    fn start_soundfont_download(&mut self) {
+        if self.sf_download_rx.is_some() {
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let progress = Arc::clone(&self.sf_download_progress);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker_cancel = Arc::clone(&cancel);
+        if std::thread::Builder::new()
+            .name("overdaw-soundfont-download".to_owned())
+            .spawn(move || {
+                let result = daw_engine::ensure_default_soundfont(&worker_cancel, &|frac| {
+                    progress.store(frac.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+                })
+                .map_err(|err| err.to_string());
+                let _ = tx.send(result);
+            })
+            .is_err()
+        {
+            self.error = Some("Could not start the SoundFont download thread".to_owned());
+            return;
+        }
+        self.sf_download_rx = Some(rx);
+        self.sf_download_cancel = Some(cancel);
+        self.sf_download_progress
+            .store(0.0_f32.to_bits(), Ordering::Relaxed);
+    }
+}
+
+fn is_unmodified_starter_project(app: &DawApp) -> bool {
+    app.current_project_path.is_none()
+        && !app.is_dirty
+        && app.project.tracks.len() == 1
+        && app.project.tracks[0].name == "Lead Synth"
+}
+
+fn choice_label(choice: &InstrumentChoice) -> String {
+    match choice {
+        InstrumentChoice::GmSoundFont { program, drum_mode } => {
+            if *drum_mode {
+                format!("GM Drum Kit (program {program})")
+            } else {
+                let idx = usize::from((*program).min(127));
+                format!("GM: {}", daw_plugins::GM_PROGRAM_NAMES[idx])
+            }
+        }
+        InstrumentChoice::SampledDrumKit => "Sampled Kit from Song (Drum Rack)".to_owned(),
+        InstrumentChoice::BuiltIn(role) => role.label().to_owned(),
+        InstrumentChoice::Clap(cfg) => {
+            if cfg.plugin_name.is_empty() {
+                cfg.plugin_id.clone()
+            } else {
+                format!("CLAP: {}", cfg.plugin_name)
+            }
+        }
+        InstrumentChoice::AudioStem => "Keep as Original Audio Stem".to_owned(),
+        InstrumentChoice::Skip => "Skip".to_owned(),
+    }
 }
 
 impl DawApp {
-    /// Starts the background pipeline from the panel's current settings.
     fn start_audio_to_midi_import(&mut self, ui_time: f64) {
         let panel = &self.audio_to_midi;
         if panel.is_running() {
             return;
         }
         let enabled_stems = panel.enabled_stems();
-        if enabled_stems.is_empty() {
+        if enabled_stems.is_empty() && panel.mode == TranscriptionMode::SixStemHybrid {
             self.set_status("Choose at least one stem to extract", true, ui_time);
             return;
         }
-        // Preflight the track budget: the pipeline can take minutes, and
-        // discovering the limit only afterwards wastes that work.
-        if self.project.tracks.len() + enabled_stems.len() > daw_core::MAX_TRACKS {
-            let free = daw_core::MAX_TRACKS.saturating_sub(self.project.tracks.len());
+        let existing_count = if panel.replace_existing {
+            0
+        } else {
+            self.project.tracks.len()
+        };
+        if panel.mode == TranscriptionMode::SixStemHybrid
+            && existing_count + enabled_stems.len() > daw_core::MAX_TRACKS
+        {
+            let free = daw_core::MAX_TRACKS.saturating_sub(existing_count);
             let message = format!(
                 "Not enough track slots: {} stem(s) selected but only {free} free \
                  (the project limit is {})",
@@ -197,6 +292,11 @@ impl DawApp {
                 min_note_secs: f64::from(panel.min_note_secs.clamp(0.01, 1.0)),
             }
             .sanitized(),
+            // The UI review step offers original-audio stems and sampled
+            // drum kits, so persist derived audio under the model cache.
+            save_audio_stems: true,
+            mode: panel.mode,
+            prune_out_of_key_bleed: panel.prune_out_of_key_bleed,
         };
         let (rx, cancel) = match spawn_pipeline(config) {
             Ok(handles) => handles,
@@ -207,41 +307,135 @@ impl DawApp {
                 return;
             }
         };
+        self.audio_to_midi.review = None;
         self.audio_to_midi.job = Some(AudioToMidiJob {
             progress: rx,
             cancel,
             cancel_requested: false,
             project_generation: self.project_generation,
-            quantize: panel.quantize,
-            adopt_bpm: panel.adopt_bpm,
         });
         self.audio_to_midi.error = None;
         self.audio_to_midi.stage = "Downloading / decoding…".to_owned();
         self.audio_to_midi.progress_fraction = 0.0;
-        self.set_status("Importing audio to MIDI…", false, ui_time);
+        self.set_status("Analyzing audio to MIDI…", false, ui_time);
     }
 
-    /// Drains worker progress; applies a finished import as one undo step.
+    fn commit_reviewed_import(&mut self, ui_time: f64) {
+        let Some(review) = self.audio_to_midi.review.take() else {
+            return;
+        };
+        let track_choices: Vec<InstrumentChoice> = review
+            .choices
+            .into_iter()
+            .zip(review.enabled)
+            .map(|(choice, on)| if on { choice } else { InstrumentChoice::Skip })
+            .collect();
+        let options = ImportOptions {
+            quantize_strength: self.audio_to_midi.quantize_strength,
+            align_to_beat: self.audio_to_midi.align_to_beat,
+            adopt_bpm: self.audio_to_midi.adopt_bpm,
+            replace_existing_tracks: self.audio_to_midi.replace_existing,
+            match_mix_levels: self.audio_to_midi.match_mix_levels,
+            include_muted_audio_stems: self.audio_to_midi.include_muted_audio_stems,
+            soundfont_path: self.audio_to_midi.soundfont_path.clone(),
+            follow_tempo_drift: self.audio_to_midi.follow_tempo_drift,
+            track_choices,
+        };
+        self.snapshot_clap_states_into_project();
+        let before = self.project.clone();
+        let created = apply_import_result_with_options(&mut self.project, &review.result, &options);
+        if created.is_empty() {
+            self.project = before;
+            self.sync_selection_bounds();
+            let message = "No tracks were added (check that at least one track is enabled and \
+                           the track limit is not reached)"
+                .to_owned();
+            self.audio_to_midi.error = Some(message.clone());
+            self.set_status(message, true, ui_time);
+            return;
+        }
+        self.commit_edit(&before, crate::edit::Sync::NONE);
+        self.audio_to_midi.open = false;
+        self.audio_to_midi.error = None;
+        self.audio_to_midi.replace_initialized = false;
+        self.selected_track_id = Some(created[0]);
+        self.selected_clip = first_selected_clip(&self.project, Some(created[0]));
+        self.bottom_tab = crate::BottomTab::PianoRoll;
+        self.editor_focus = crate::EditorFocus::PianoRoll;
+        self.sync_project_to_engine(options.replace_existing_tracks, Some(ui_time));
+
+        let note_count: usize = review
+            .result
+            .stems
+            .iter()
+            .zip(&options.track_choices)
+            .filter(|(_, c)| !matches!(c, InstrumentChoice::Skip))
+            .map(|(stem, _)| stem.notes.len())
+            .sum();
+        let tempo_note = review.result.bpm.map_or_else(
+            || "tempo not detected".to_owned(),
+            |bpm| format!("~{bpm:.1} BPM"),
+        );
+        self.set_status(
+            format!(
+                "Imported {}: {} track(s), {note_count} notes, {tempo_note} ({})",
+                review.result.title,
+                created.len(),
+                review.result.separator_label
+            ),
+            false,
+            ui_time,
+        );
+    }
+
     pub(crate) fn poll_audio_to_midi(&mut self, ui_time: f64) {
-        if self.audio_to_midi.job.is_none() {
+        // Batch 2: harvest a finished SoundFont download even between jobs.
+        if let Some(rx) = self.audio_to_midi.sf_download_rx.take() {
+            match rx.try_recv() {
+                Ok(Ok(path)) => {
+                    self.audio_to_midi.sf_download_cancel = None;
+                    self.audio_to_midi.soundfont_path = Some(path);
+                    if let Some(review) = &mut self.audio_to_midi.review {
+                        for (idx, stem) in review.result.stems.iter().enumerate() {
+                            let current = &review.choices[idx];
+                            if matches!(
+                                current,
+                                InstrumentChoice::Skip
+                                    | InstrumentChoice::SampledDrumKit
+                                    | InstrumentChoice::AudioStem
+                            ) {
+                                continue;
+                            }
+                            review.choices[idx] = InstrumentChoice::GmSoundFont {
+                                program: stem.gm_program,
+                                drum_mode: stem.is_drum,
+                            };
+                        }
+                    }
+                    self.set_status("GM SoundFont ready", false, ui_time);
+                }
+                Ok(Err(message)) => {
+                    self.audio_to_midi.sf_download_cancel = None;
+                    let message = format!("SoundFont download failed: {message}");
+                    self.audio_to_midi.error = Some(message.clone());
+                    self.set_status(message, true, ui_time);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.audio_to_midi.sf_download_rx = Some(rx);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.audio_to_midi.sf_download_cancel = None;
+                }
+            }
+        }
+        if self.audio_to_midi.job.is_none() || self.gesture_in_progress {
             return;
         }
-        // A live gesture owns the undo history this frame. Leave terminal
-        // events queued until it commits, or the import snapshot would split
-        // one drag into two undo steps.
-        if self.gesture_in_progress {
-            return;
-        }
-        let (quantize, adopt_bpm, generation, cancel_requested) = {
+        let (generation, cancel_requested) = {
             let Some(job) = &self.audio_to_midi.job else {
                 return;
             };
-            (
-                job.quantize,
-                job.adopt_bpm,
-                job.project_generation,
-                job.cancel_requested,
-            )
+            (job.project_generation, job.cancel_requested)
         };
         let mut disconnected = false;
         let mut drained: Vec<PipelineProgress> = Vec::new();
@@ -271,21 +465,28 @@ impl DawApp {
                 )
             });
         if !terminal {
-            // Progress only: update the bar unless the user already cancelled.
             if !cancel_requested {
                 for event in &drained {
                     match event {
                         PipelineProgress::Downloading(frac) => {
                             self.audio_to_midi.stage = "Downloading / decoding…".to_owned();
-                            self.audio_to_midi.progress_fraction = frac.clamp(0.0, 1.0) * 0.3;
+                            self.audio_to_midi.progress_fraction = frac.clamp(0.0, 1.0) * 0.25;
                         }
                         PipelineProgress::SeparatingStems(frac) => {
-                            self.audio_to_midi.stage = "Separating stems…".to_owned();
-                            self.audio_to_midi.progress_fraction = 0.3 + frac.clamp(0.0, 1.0) * 0.3;
+                            self.audio_to_midi.stage = if self.audio_to_midi.mode
+                                == TranscriptionMode::MuScriptorMultiInstrument
+                            {
+                                "Transcribing instruments (MuScriptor)…".to_owned()
+                            } else {
+                                "Separating 6 stems…".to_owned()
+                            };
+                            self.audio_to_midi.progress_fraction =
+                                0.25 + frac.clamp(0.0, 1.0) * 0.40;
                         }
                         PipelineProgress::TranscribingStem(kind, frac) => {
                             self.audio_to_midi.stage = format!("Transcribing {}…", kind.label());
-                            self.audio_to_midi.progress_fraction = 0.6 + frac.clamp(0.0, 1.0) * 0.4;
+                            self.audio_to_midi.progress_fraction =
+                                0.65 + frac.clamp(0.0, 1.0) * 0.35;
                         }
                         PipelineProgress::Ready(_)
                         | PipelineProgress::Cancelled
@@ -295,6 +496,7 @@ impl DawApp {
             }
             return;
         }
+
         self.audio_to_midi.job = None;
         self.audio_to_midi.progress_fraction = 0.0;
         self.audio_to_midi.stage.clear();
@@ -304,8 +506,6 @@ impl DawApp {
                 .iter()
                 .any(|event| matches!(event, PipelineProgress::Cancelled))
         {
-            // The user asked to stop: never apply a Ready that raced the
-            // cancel flag, and report cancellation as information, not an error.
             self.set_status("Audio-to-MIDI import cancelled", false, ui_time);
             return;
         }
@@ -334,94 +534,436 @@ impl DawApp {
         };
         if generation != self.project_generation {
             self.audio_to_midi.error = Some(
-                "The project changed while importing; the result was discarded. \
-                 Run the import again."
+                "The project changed while analyzing; the result was discarded. Run again."
                     .to_owned(),
             );
             self.set_status("Import discarded: project changed", true, ui_time);
             return;
         }
-        // Fold any live CLAP parameter state into the project before the
-        // pre-import snapshot, matching every other edit path.
-        self.snapshot_clap_states_into_project();
-        let before = self.project.clone();
-        let created = apply_import_result(&mut self.project, &result, quantize, adopt_bpm);
-        if created.is_empty() {
-            // Applying may already have adopted the detected tempo; restore
-            // the exact pre-import project so model and engine stay in sync.
-            self.project = before;
-            self.sync_selection_bounds();
-            let message = "Could not add the transcribed stems (the project already has the \
-                 maximum number of tracks)"
-                .to_owned();
-            self.audio_to_midi.error = Some(message.clone());
-            self.set_status(message, true, ui_time);
-            return;
-        }
-        // Through the undo funnel (records one step + dirty refresh); the
-        // engine resync below stays explicit with this call's ui_time.
-        self.commit_edit(&before, crate::edit::Sync::NONE);
-        self.audio_to_midi.open = false;
-        self.audio_to_midi.error = None;
-        self.selected_track_id = Some(created[0]);
-        self.selected_clip = first_selected_clip(&self.project, Some(created[0]));
-        self.bottom_tab = crate::BottomTab::PianoRoll;
-        // The tab change happens in logic(), before the UI's usual focus
-        // reset; set focus here so Mixer focus cannot linger over the roll.
-        self.editor_focus = crate::EditorFocus::PianoRoll;
-        self.sync_project_to_engine(false, Some(ui_time));
-        // Only stems that actually landed count toward the note total.
-        let note_count: usize = result
+
+        // Batch 2/3 smart defaults: sampled kit for drums when extracted,
+        // GM SoundFont when available, otherwise the sculpted built-in.
+        let sf2_ready = self.audio_to_midi.soundfont_path.is_some();
+        let choices: Vec<InstrumentChoice> = result
             .stems
             .iter()
-            .take(created.len())
-            .map(|stem| stem.notes.len())
-            .sum();
-        let tempo_note = result.bpm.map_or_else(
-            || "tempo not detected".to_owned(),
-            |bpm| format!("~{bpm:.0} BPM"),
+            .map(|s| {
+                if s.kind == MidiStemKind::Drums && s.extracted_drum_kit.is_some() {
+                    InstrumentChoice::SampledDrumKit
+                } else if sf2_ready {
+                    InstrumentChoice::GmSoundFont {
+                        program: s.gm_program,
+                        drum_mode: s.is_drum,
+                    }
+                } else {
+                    InstrumentChoice::BuiltIn(s.role)
+                }
+            })
+            .collect();
+        let any_notes = result.stems.iter().any(|s| !s.notes.is_empty());
+        let enabled: Vec<bool> = result
+            .stems
+            .iter()
+            .map(|s| !any_notes || !s.notes.is_empty())
+            .collect();
+        self.audio_to_midi.review = Some(PendingReview {
+            result: *result,
+            choices,
+            enabled,
+        });
+        self.audio_to_midi.open = true;
+        self.audio_to_midi.error = None;
+        self.set_status(
+            "Analysis complete — review and choose instruments",
+            false,
+            ui_time,
         );
-        let partial = created.len() < result.stems.len();
-        let message = if partial {
-            format!(
-                "Imported {} of {} stems from {} (track limit reached): \
-                 {note_count} notes, {tempo_note}",
-                created.len(),
-                result.stems.len(),
-                result.title
-            )
-        } else {
-            format!(
-                "Imported {}: {} stem(s), {note_count} notes, {tempo_note} ({})",
-                result.title,
-                created.len(),
-                result.separator_label
-            )
-        };
-        self.set_status(message, partial, ui_time);
     }
 
-    /// Draws the import modal (no-op while closed).
     pub(crate) fn draw_audio_to_midi_panel(&mut self, ctx: &egui::Context, ui_time: f64) {
         if !self.audio_to_midi.open {
+            self.audio_to_midi.replace_initialized = false;
             return;
         }
+        crate::modal_focus::claim_modal_keyboard(ctx);
+        if !self.audio_to_midi.replace_initialized {
+            self.audio_to_midi.replace_existing = is_unmodified_starter_project(self);
+            self.audio_to_midi.replace_initialized = true;
+        }
+
+        let discovered_instruments: Vec<ClapPluginConfig> = self
+            .clap
+            .discovered
+            .iter()
+            .filter(|p| p.is_instrument)
+            .map(|p| ClapPluginConfig {
+                bundle_path: p.path.to_string_lossy().into_owned(),
+                plugin_id: p.id.clone(),
+                plugin_name: p.name.clone(),
+                ..Default::default()
+            })
+            .collect();
+
         let mut start_clicked = false;
+        let mut apply_clicked = false;
+        let mut back_clicked = false;
         let mut browse_clicked = false;
         let mut cancel_clicked = false;
         let mut close_clicked = false;
+        let mut sf_download_clicked = false;
+
         let modal = egui::Modal::new(egui::Id::unique("audio_to_midi_import")).show(ctx, |ui| {
-            ui.set_width(460.0);
-            ui.label(crate::theme::heading("Import Audio / YouTube to MIDI").size(16.0));
+            ui.set_width(540.0);
+            let reviewing = self.audio_to_midi.review.is_some();
+            ui.label(
+                crate::theme::heading(if reviewing {
+                    "Review & Choose Instruments"
+                } else {
+                    "Import Audio / YouTube to MIDI"
+                })
+                .size(16.0),
+            );
             ui.add_space(4.0);
+
+            if let Some(review) = &mut self.audio_to_midi.review {
+                let tempo_str = review.result.bpm.map_or_else(
+                    || "Unknown BPM".to_owned(),
+                    |bpm| format!("{bpm:.1} BPM"),
+                );
+                let key_str = review
+                    .result
+                    .detected_key
+                    .map_or_else(String::new, |k| format!(" · Key: {}", k.label()));
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} · {:.1}s · {} · {}{}",
+                        review.result.title,
+                        review.result.duration_secs,
+                        tempo_str,
+                        review.result.separator_label,
+                        key_str
+                    ))
+                    .size(11.5)
+                    .color(crate::theme::palette::TEXT_MUTED),
+                );
+                ui.add_space(6.0);
+                // Batch 2: one-click GM SoundFont download when none is cached.
+                if self.audio_to_midi.soundfont_path.is_none() {
+                    egui::Frame::new()
+                        .fill(crate::theme::palette::BG2)
+                        .corner_radius(6.0)
+                        .inner_margin(egui::Margin::symmetric(8, 6))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    "Realistic GM instruments need a SoundFont: download \
+                                     MuseScore General (MIT, ~215 MB) for pianos, guitars, \
+                                     strings & drums.",
+                                );
+                                if self.audio_to_midi.sf_download_rx.is_some() {
+                                    let frac = f32::from_bits(
+                                        self.audio_to_midi
+                                            .sf_download_progress
+                                            .load(Ordering::Relaxed),
+                                    )
+                                    .clamp(0.0, 1.0);
+                                    ui.add(
+                                        egui::ProgressBar::new(frac)
+                                            .desired_width(140.0)
+                                            .text(format!("{:.0}%", frac * 100.0)),
+                                    );
+                                } else if ui
+                                    .add(crate::theme::Button::new("Download SoundFont").small())
+                                    .clicked()
+                                {
+                                    sf_download_clicked = true;
+                                }
+                            });
+                        });
+                    ui.add_space(6.0);
+                }
+                // Batch 3: one-click instrumentation palettes for every track.
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Assign all:");
+                    if ui
+                        .add_enabled(
+                            self.audio_to_midi.soundfont_path.is_some(),
+                            crate::theme::Button::new("GM SoundFont").small(),
+                        )
+                        .clicked()
+                    {
+                        for (i, stem) in review.result.stems.iter().enumerate() {
+                            review.choices[i] = InstrumentChoice::GmSoundFont {
+                                program: stem.gm_program,
+                                drum_mode: stem.is_drum,
+                            };
+                        }
+                    }
+                    if ui
+                        .add(crate::theme::Button::new("Auto-Match CLAPs").small())
+                        .on_hover_text("Match each track to your installed third-party CLAP plug-ins (falls back to GM/Built-in)")
+                        .clicked()
+                    {
+                        for (i, stem) in review.result.stems.iter().enumerate() {
+                            if let Some(matched) = crate::clap_matcher::match_installed_clap(
+                                stem.role,
+                                stem.gm_program,
+                                &self.clap.discovered,
+                            ) {
+                                review.choices[i] = matched;
+                            }
+                        }
+                    }
+                    if ui
+                        .add(crate::theme::Button::new("Built-in Synths").small())
+                        .clicked()
+                    {
+                        for (i, stem) in review.result.stems.iter().enumerate() {
+                            review.choices[i] = InstrumentChoice::BuiltIn(stem.role);
+                        }
+                    }
+                });
+                ui.add_space(8.0);
+                egui::ScrollArea::vertical()
+                    .max_height(360.0)
+                    .show(ui, |ui| {
+                        for (idx, stem) in review.result.stems.iter().enumerate() {
+                            egui::Frame::new()
+                                .fill(crate::theme::palette::BG2)
+                                .corner_radius(6.0)
+                                .inner_margin(egui::Margin::symmetric(8, 6))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.checkbox(&mut review.enabled[idx], "");
+                                        ui.vertical(|ui| {
+                                            ui.label(egui::RichText::new(&stem.name).strong());
+                                            let pan_label = crate::mixer::format_pan(stem.profile.pan);
+                                            let bend_info = if stem.control_events.is_empty() {
+                                                ""
+                                            } else {
+                                                " · pitch bend"
+                                            };
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "{} · {} notes · {:.0} LUFS · {}{}",
+                                                    stem.kind.label(),
+                                                    stem.notes.len(),
+                                                    stem.profile.integrated_lufs.max(-60.0),
+                                                    pan_label,
+                                                    bend_info
+                                                ))
+                                                .size(11.0)
+                                                .color(crate::theme::palette::TEXT_FAINT),
+                                            );
+                                        });
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                let current = &mut review.choices[idx];
+                                                egui::ComboBox::from_id_salt((
+                                                    "a2m_inst_choice",
+                                                    idx,
+                                                ))
+                                                .width(210.0)
+                                                .selected_text(choice_label(current))
+                                                .show_ui(ui, |ui| {
+                                                    if stem.extracted_drum_kit.is_some() {
+                                                        ui.selectable_value(
+                                                            current,
+                                                            InstrumentChoice::SampledDrumKit,
+                                                            "Sampled Drum Kit from Song (Drum Rack)",
+                                                        );
+                                                    }
+                                                    if stem.audio_stem_path.is_some() {
+                                                        ui.selectable_value(
+                                                            current,
+                                                            InstrumentChoice::AudioStem,
+                                                            "Keep as Original Audio Stem",
+                                                        );
+                                                    }
+                                                    if self.audio_to_midi.soundfont_path.is_some() {
+                                                        ui.separator();
+                                                        ui.label(
+                                                            egui::RichText::new("GM SoundFont")
+                                                                .small()
+                                                                .strong(),
+                                                        );
+                                                        if stem.is_drum {
+                                                            ui.selectable_value(
+                                                                current,
+                                                                InstrumentChoice::GmSoundFont {
+                                                                    program: 0,
+                                                                    drum_mode: true,
+                                                                },
+                                                                "GM Drum Kit (Standard)",
+                                                            );
+                                                            ui.selectable_value(
+                                                                current,
+                                                                InstrumentChoice::GmSoundFont {
+                                                                    program: 25,
+                                                                    drum_mode: true,
+                                                                },
+                                                                "GM Drum Kit (808 / Electronic)",
+                                                            );
+                                                        } else {
+                                                            for (prog, name) in
+                                                                daw_plugins::GM_PROGRAM_NAMES
+                                                                    .iter()
+                                                                    .enumerate()
+                                                            {
+                                                                ui.selectable_value(
+                                                                    current,
+                                                                    InstrumentChoice::GmSoundFont {
+                                                                        program: prog as u8,
+                                                                        drum_mode: false,
+                                                                    },
+                                                                    *name,
+                                                                );
+                                                            }
+                                                        }
+                                                    }
+                                                    ui.separator();
+                                                    ui.label(
+                                                        egui::RichText::new("Built-in Sculpted")
+                                                            .small()
+                                                            .strong(),
+                                                    );
+                                                    for role in InstrumentRole::ALL {
+                                                        let opt = InstrumentChoice::BuiltIn(role);
+                                                        ui.selectable_value(
+                                                            current,
+                                                            opt,
+                                                            role.label(),
+                                                        );
+                                                    }
+                                                    if !discovered_instruments.is_empty() {
+                                                        ui.separator();
+                                                        ui.label(
+                                                            egui::RichText::new(
+                                                                "Installed CLAP Instruments",
+                                                            )
+                                                            .small()
+                                                            .strong(),
+                                                        );
+                                                        for cfg in &discovered_instruments {
+                                                            let opt =
+                                                                InstrumentChoice::Clap(cfg.clone());
+                                                            ui.selectable_value(
+                                                                current,
+                                                                opt,
+                                                                format!("CLAP: {}", cfg.plugin_name),
+                                                            );
+                                                        }
+                                                    }
+                                                });
+                                            },
+                                        );
+                                    });
+                                });
+                            ui.add_space(4.0);
+                        }
+                    });
+
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(
+                        &mut self.audio_to_midi.replace_existing,
+                        "Replace current tracks",
+                    )
+                    .on_hover_text(
+                        "Clears existing tracks (like the starter demo) and sets project BPM & loop to the song",
+                    );
+                    ui.checkbox(&mut self.audio_to_midi.adopt_bpm, "Adopt BPM");
+                    ui.checkbox(&mut self.audio_to_midi.align_to_beat, "Align beat 1");
+                    ui.checkbox(
+                        &mut self.audio_to_midi.match_mix_levels,
+                        "Match stem volume & pan",
+                    );
+                    ui.checkbox(
+                        &mut self.audio_to_midi.include_muted_audio_stems,
+                        "Add muted original audio stems (A/B compare)",
+                    );
+                    if !review.result.tempo_points.is_empty() {
+                        ui.checkbox(
+                            &mut self.audio_to_midi.follow_tempo_drift,
+                            "Follow tempo drift (tempo map)",
+                        );
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Quantize");
+                    egui::ComboBox::from_id_salt("a2m_quantize_review")
+                        .selected_text(quantize_label(self.audio_to_midi.quantize_strength))
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.audio_to_midi.quantize_strength,
+                                0.0,
+                                "Off (original feel)",
+                            );
+                            ui.selectable_value(
+                                &mut self.audio_to_midi.quantize_strength,
+                                0.5,
+                                "Gentle (50% to 1/16)",
+                            );
+                            ui.selectable_value(
+                                &mut self.audio_to_midi.quantize_strength,
+                                1.0,
+                                "Strict (100% 1/16)",
+                            );
+                        });
+                });
+                if let Some(error) = &self.audio_to_midi.error {
+                    ui.add_space(6.0);
+                    ui.colored_label(ui.visuals().error_fg_color, error);
+                }
+                ui.add_space(10.0);
+                crate::theme::footer(ui, |ui| {
+                    use crate::theme::{Button, Kind};
+                    let any_enabled = review.enabled.iter().any(|&on| on);
+                    if ui
+                        .add_enabled(any_enabled, Button::primary("Add to Project").min_width(110.0))
+                        .clicked()
+                    {
+                        apply_clicked = true;
+                    }
+                    if ui.add(Button::new("Back").kind(Kind::Ghost)).clicked() {
+                        back_clicked = true;
+                    }
+                    if ui.add(Button::new("Close").kind(Kind::Ghost)).clicked() {
+                        close_clicked = true;
+                    }
+                });
+                return;
+            }
+
             ui.label(
                 egui::RichText::new(
-                    "Separates the audio into stems and transcribes each to a MIDI \
-                     track. Runs in the background; the engine keeps playing.",
+                    "Separates the song into 6 stems (Drums, Bass, Guitar, Piano, Synth/Other, \
+                     Vocals), transcribes each with pitch bend & dynamics, and lets you pick \
+                     instruments before adding to your project.",
                 )
                 .color(crate::theme::palette::TEXT_MUTED),
             );
-            ui.add_space(10.0);
+            ui.add_space(8.0);
+
+            if !cfg!(feature = "onnx") {
+                egui::Frame::new()
+                    .fill(crate::theme::role::DANGER_CONTAINER)
+                    .corner_radius(6.0)
+                    .inner_margin(egui::Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new(
+                                "ONNX neural models are disabled in this build — using basic DSP \
+                                 fallback. For studio-quality 6-stem HTDemucs + Basic Pitch, run \
+                                 with: cargo run -p daw-ui --features onnx (or --features cuda)",
+                            )
+                            .size(11.5)
+                            .color(crate::theme::role::ON_DANGER_CONTAINER),
+                        );
+                    });
+                ui.add_space(8.0);
+            }
 
             let running = self.audio_to_midi.is_running();
             let cancelling = self
@@ -429,19 +971,18 @@ impl DawApp {
                 .job
                 .as_ref()
                 .is_some_and(|job| job.cancel_requested);
-            // Scroll the body so the footer stays reachable on short windows
-            // and high UI zoom (long yt-dlp errors can wrap many lines).
+
             egui::ScrollArea::vertical()
-                .max_height(480.0)
+                .max_height(460.0)
                 .show(ui, |ui| {
-                    ui.set_width(440.0);
+                    ui.set_width(516.0);
                     ui.add_enabled_ui(!running, |ui| {
                         ui.horizontal(|ui| {
                             ui.label("YouTube URL");
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.audio_to_midi.url)
                                     .hint_text("https://www.youtube.com/watch?v=…")
-                                    .desired_width(300.0),
+                                    .desired_width(360.0),
                             );
                         });
                         ui.horizontal(|ui| {
@@ -456,83 +997,53 @@ impl DawApp {
                                 },
                             );
                             ui.label(
-                                egui::RichText::new(name).color(crate::theme::palette::TEXT_MUTED),
+                                egui::RichText::new(name)
+                                    .color(crate::theme::palette::TEXT_MUTED),
                             );
                             if ui.button("Browse…").clicked() {
                                 browse_clicked = true;
                             }
                         });
-                        if !self.audio_to_midi.url.trim().is_empty()
-                            && self.audio_to_midi.file_path.is_some()
-                        {
-                            ui.label(
-                                egui::RichText::new(
-                                    "A YouTube URL is set, so the chosen file is ignored.",
-                                )
-                                .size(11.0)
-                                .color(crate::theme::palette::TEXT_FAINT),
-                            );
-                        }
                         ui.add_space(6.0);
-
-                        egui::ComboBox::from_label("Backend")
-                            .selected_text(if self.audio_to_midi.backend_api {
-                                "Remote API"
-                            } else {
-                                "Local ONNX (on-device)"
+                        egui::ComboBox::from_label("Transcription engine")
+                            .selected_text(match self.audio_to_midi.mode {
+                                TranscriptionMode::SixStemHybrid => {
+                                    "6-Stem HTDemucs + Basic Pitch + OaF Drums (MIT/Apache)"
+                                }
+                                TranscriptionMode::MuScriptorMultiInstrument => {
+                                    "MuScriptor Multi-Instrument (up to 35 instruments · CC BY-NC 4.0)"
+                                }
                             })
                             .show_ui(ui, |ui| {
                                 ui.selectable_value(
-                                    &mut self.audio_to_midi.backend_api,
-                                    false,
-                                    "Local ONNX (on-device)",
+                                    &mut self.audio_to_midi.mode,
+                                    TranscriptionMode::SixStemHybrid,
+                                    "6-Stem HTDemucs + Basic Pitch + OaF Drums (MIT/Apache)",
                                 )
                                 .on_hover_text(
-                                    "HTDemucs + Basic Pitch on this machine (downloads models \
-                                     on first use); falls back to built-in DSP without the \
-                                     ONNX build",
+                                    "Separates 6 clean audio stems (lets you keep real vocal audio & sample the song's drum kit) + pitch bend.",
                                 );
                                 ui.selectable_value(
-                                    &mut self.audio_to_midi.backend_api,
-                                    true,
-                                    "Remote API",
+                                    &mut self.audio_to_midi.mode,
+                                    TranscriptionMode::MuScriptorMultiInstrument,
+                                    "MuScriptor Multi-Instrument (up to 35 instruments · CC BY-NC 4.0)",
                                 )
-                                .on_hover_text("External stem-separation HTTP service (stubbed)");
-                            });
-                        if !cfg!(feature = "onnx") {
-                            ui.label(
-                                egui::RichText::new(
-                                    "This build has no ONNX runtime: built-in DSP \
-                                     separation/transcription will be used.",
-                                )
-                                .size(11.0)
-                                .color(crate::theme::palette::TEXT_FAINT),
-                            );
-                        }
-                        if self.audio_to_midi.backend_api {
-                            ui.horizontal(|ui| {
-                                ui.label("API endpoint");
-                                ui.add(
-                                    egui::TextEdit::singleline(
-                                        &mut self.audio_to_midi.api_endpoint,
-                                    )
-                                    .hint_text("https://…/separate")
-                                    .desired_width(280.0),
+                                .on_hover_text(
+                                    "Kyutai × Mirelo × IRCAM 103M transformer (~412 MB download). Transcribes piano, guitars, bass, strings, brass, reeds, choir, synths & drums directly. Non-commercial weights (CC BY-NC 4.0).",
                                 );
                             });
-                        }
-                        ui.add_space(4.0);
-
-                        ui.label(egui::RichText::new("Stems to extract").strong());
-                        ui.horizontal(|ui| {
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new("Stems to extract (6-stem)").strong());
+                        ui.horizontal_wrapped(|ui| {
                             ui.checkbox(&mut self.audio_to_midi.stem_drums, "Drums");
                             ui.checkbox(&mut self.audio_to_midi.stem_bass, "Bass");
-                            ui.checkbox(&mut self.audio_to_midi.stem_other, "Other");
+                            ui.checkbox(&mut self.audio_to_midi.stem_guitar, "Guitar");
+                            ui.checkbox(&mut self.audio_to_midi.stem_piano, "Piano");
+                            ui.checkbox(&mut self.audio_to_midi.stem_other, "Other / Synth");
                             ui.checkbox(&mut self.audio_to_midi.stem_vocals, "Vocals");
                         });
                         ui.add_space(4.0);
-
-                        ui.label(egui::RichText::new("Transcription").strong());
+                        ui.label(egui::RichText::new("Transcription & Mix").strong());
                         ui.add(
                             egui::Slider::new(&mut self.audio_to_midi.onset_threshold, 0.05..=0.95)
                                 .text("Onset threshold"),
@@ -540,23 +1051,26 @@ impl DawApp {
                         ui.add(
                             egui::Slider::new(&mut self.audio_to_midi.frame_threshold, 0.05..=0.9)
                                 .text("Frame threshold"),
-                        )
-                        .on_hover_text(
-                            "Sustain gate for melodic stems; drum transients use the \
-                             onset threshold",
                         );
                         let min_ms = self.audio_to_midi.min_note_secs * 1000.0;
                         ui.add(
                             egui::Slider::new(&mut self.audio_to_midi.min_note_secs, 0.02..=0.5)
                                 .text(format!("Min note length ({min_ms:.0} ms)")),
-                        )
-                        .on_hover_text(
-                            "Shorter melodic notes are dropped; for drums this is the \
-                             minimum spacing between hits on one piece",
                         );
-                        ui.horizontal(|ui| {
-                            ui.checkbox(&mut self.audio_to_midi.quantize, "Quantize to 1/16");
-                            ui.checkbox(&mut self.audio_to_midi.adopt_bpm, "Adopt detected BPM");
+                        ui.horizontal_wrapped(|ui| {
+                            ui.checkbox(
+                                &mut self.audio_to_midi.replace_existing,
+                                "Replace current tracks",
+                            );
+                            ui.checkbox(&mut self.audio_to_midi.adopt_bpm, "Adopt BPM");
+                            ui.checkbox(&mut self.audio_to_midi.align_to_beat, "Align beat 1");
+                            ui.checkbox(
+                                &mut self.audio_to_midi.prune_out_of_key_bleed,
+                                "Clean out-of-key bleed",
+                            )
+                            .on_hover_text(
+                                "Detect the song key and softly prune short, quiet out-of-key bleed notes",
+                            );
                         });
                     });
 
@@ -565,7 +1079,7 @@ impl DawApp {
                         let percent = self.audio_to_midi.progress_fraction * 100.0;
                         ui.add(
                             egui::ProgressBar::new(self.audio_to_midi.progress_fraction)
-                                .desired_width(440.0)
+                                .desired_width(516.0)
                                 .text(format!("{} — {percent:.0}%", self.audio_to_midi.stage)),
                         );
                     }
@@ -574,20 +1088,18 @@ impl DawApp {
                         ui.colored_label(ui.visuals().error_fg_color, error);
                     }
                 });
+
             ui.add_space(12.0);
             crate::theme::footer(ui, |ui| {
                 use crate::theme::{Button, Kind};
-                let has_stems = !self.audio_to_midi.enabled_stems().is_empty();
+                let has_stems = !self.audio_to_midi.enabled_stems().is_empty()
+                    || self.audio_to_midi.mode
+                        == TranscriptionMode::MuScriptorMultiInstrument;
                 let can_start = !running && self.audio_to_midi.has_source() && has_stems;
-                let import = ui.add_enabled(can_start, Button::primary("Import").min_width(84.0));
-                let import = if !self.audio_to_midi.has_source() {
-                    import.on_disabled_hover_text("Choose an audio file or paste a YouTube URL")
-                } else if !has_stems {
-                    import.on_disabled_hover_text("Choose at least one stem to extract")
-                } else {
-                    import
-                };
-                if import.clicked() {
+                if ui
+                    .add_enabled(can_start, Button::primary("Analyze").min_width(92.0))
+                    .clicked()
+                {
                     start_clicked = true;
                 }
                 if running {
@@ -602,8 +1114,15 @@ impl DawApp {
                 }
             });
         });
+
         if start_clicked {
             self.start_audio_to_midi_import(ui_time);
+        }
+        if apply_clicked {
+            self.commit_reviewed_import(ui_time);
+        }
+        if back_clicked {
+            self.audio_to_midi.review = None;
         }
         if cancel_clicked {
             self.audio_to_midi.cancel();
@@ -612,13 +1131,22 @@ impl DawApp {
         if browse_clicked {
             self.files.picker = Some(FilePicker::AudioToMidiAudio);
         }
-        // While running, only the explicit Close button dismisses the panel:
-        // backdrop/Escape would hide the only visible progress indicator.
+        if sf_download_clicked {
+            self.audio_to_midi.start_soundfont_download();
+        }
         if close_clicked || (modal.should_close() && !self.audio_to_midi.is_running()) {
-            // Closing the panel does not cancel a running import: its result
-            // still lands (with a status message) when the worker finishes.
             self.audio_to_midi.open = false;
         }
+    }
+}
+
+fn quantize_label(strength: f32) -> &'static str {
+    if strength <= 0.01 {
+        "Off (original feel)"
+    } else if strength < 0.85 {
+        "Gentle (50% to 1/16)"
+    } else {
+        "Strict (100% 1/16)"
     }
 }
 
@@ -649,7 +1177,7 @@ mod tests {
     }
 
     // The panel's local backend is the real pipeline; under `--features onnx`
-    // that would download ~316 MB of models during `cargo test`. The engine
+    // that would download ~258 MB of models during `cargo test`. The engine
     // layer covers the ONNX path with its own ignored smoke tests.
     #[cfg(not(feature = "onnx"))]
     #[test]
@@ -662,7 +1190,10 @@ mod tests {
         let track_count_before = app.project.tracks.len();
         app.audio_to_midi.set_file_path(path);
         app.audio_to_midi.stem_bass = false;
+        app.audio_to_midi.stem_guitar = false;
+        app.audio_to_midi.stem_piano = false;
         app.audio_to_midi.stem_vocals = false;
+        app.audio_to_midi.replace_existing = false;
         app.start_audio_to_midi_import(0.0);
         assert!(app.audio_to_midi.is_running(), "worker started");
 
@@ -679,6 +1210,10 @@ mod tests {
             "no panel error: {:?}",
             app.audio_to_midi.error
         );
+        // Batch 1 parks the result in the review step; committing it applies
+        // the import as one undo step.
+        assert!(app.audio_to_midi.review.is_some(), "review pending");
+        app.commit_reviewed_import(0.1);
         // Drums + Other (Melody) tracks were added with notes at bar 1.
         assert_eq!(app.project.tracks.len(), track_count_before + 2);
         let new_tracks: Vec<_> = app.project.tracks.iter().skip(track_count_before).collect();
@@ -694,17 +1229,23 @@ mod tests {
             }),
             "exactly one clip per stem at bar 1: {new_tracks:?}"
         );
-        // The drum stem carries the built-in GM drum instrument.
+        // The drum stem carries a drum instrument: the Batch 2 sampled kit
+        // (Drum Rack) when extraction found clean hits in this tone, else
+        // the built-in GM drum instrument.
         let drums = new_tracks
             .iter()
             .find(|track| track.name == "Drums")
             .expect("drums track");
-        assert_eq!(
-            drums
-                .clap_instrument
-                .as_ref()
-                .map(|cfg| cfg.plugin_id.as_str()),
-            Some(daw_plugins::DRUMS_ID)
+        let drum_plugin = drums
+            .clap_instrument
+            .as_ref()
+            .map(|cfg| cfg.plugin_id.as_str());
+        assert!(
+            matches!(
+                drum_plugin,
+                Some(daw_plugins::DRUMS_ID) | Some(daw_plugins::DRUM_RACK_ID)
+            ),
+            "drums track uses a drum instrument, got {drum_plugin:?}"
         );
         assert!(app.history.can_undo(), "import is one undo step");
 
@@ -729,7 +1270,10 @@ mod tests {
         let before = app.project.clone();
         app.audio_to_midi.set_file_path(path);
         app.audio_to_midi.stem_bass = false;
+        app.audio_to_midi.stem_guitar = false;
+        app.audio_to_midi.stem_piano = false;
         app.audio_to_midi.stem_vocals = false;
+        app.audio_to_midi.replace_existing = false;
         app.start_audio_to_midi_import(0.0);
         for _ in 0..600 {
             app.poll_audio_to_midi(0.1);
@@ -744,6 +1288,8 @@ mod tests {
             "{:?}",
             app.audio_to_midi.error
         );
+        assert!(app.audio_to_midi.review.is_some(), "review pending");
+        app.commit_reviewed_import(0.1);
         let generated_ids: Vec<u64> = app
             .project
             .tracks
@@ -801,10 +1347,13 @@ mod tests {
         daw_engine::ImportResult {
             title: "test".to_owned(),
             bpm: None,
+            beat_phase_secs: 0.0,
             duration_secs: 0.0,
             stems: Vec::new(),
             separator_label: "stub".to_owned(),
             transcriber_label: "stub".to_owned(),
+            detected_key: None,
+            tempo_points: Vec::new(),
         }
     }
 
@@ -825,8 +1374,6 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
             cancel_requested,
             project_generation: app.project_generation.wrapping_add(generation_offset),
-            quantize: false,
-            adopt_bpm: false,
         });
     }
 
@@ -885,6 +1432,7 @@ mod tests {
         let mut app = DawApp::new();
         while app.project.add_track("filler").is_some() {}
         app.audio_to_midi.set_file_path(PathBuf::from("beat.wav"));
+        app.audio_to_midi.replace_existing = false;
         app.start_audio_to_midi_import(0.0);
         assert!(!app.audio_to_midi.is_running(), "no worker started");
         let error = app.audio_to_midi.error.clone().expect("preflight error");

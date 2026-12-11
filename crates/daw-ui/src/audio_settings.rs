@@ -14,10 +14,12 @@ impl DawApp {
         }
         let mut open = self.show_audio_settings;
         // Escape closes the settings window (it owns Escape while open, so the
-        // recording-cancel route in `handle_keyboard_input` yields to it).
-        if ctx.input(|input| input.key_pressed(egui::Key::Escape)) && !ctx.text_edit_focused() {
+        // recording-cancel route in `handle_keyboard_input` yields to it) —
+        // unless a popup/dropdown or text field owns Escape this frame.
+        if crate::modal_focus::escape_closes_dialog(self, ctx) {
             open = false;
         }
+        crate::modal_focus::claim_modal_keyboard(ctx);
         // Opens under its toolbar button (top right), clear of the menu, transport, and
         // inspector; it can still be dragged anywhere.
         let content = ctx.content_rect();
@@ -275,6 +277,7 @@ impl DawApp {
                     self.recording.input_failure = None;
                     // Reopens on the new device next frame if anything still needs it.
                     self.close_live_input();
+                    self.save_settings();
                 }
                 // Channels of the chosen device (the default device's real
                 // count when none is picked explicitly).
@@ -352,8 +355,7 @@ impl DawApp {
                                 .label("Audio latency"),
                         )
                         .on_hover_text(tip);
-                    let _ = slider_resp;
-                    crate::theme::value_box_sized(
+                    let offset_box = crate::theme::value_box_sized(
                         ui,
                         egui::vec2(crate::theme::VALUE_WIDTH, ui.spacing().interact_size.y),
                         egui::DragValue::new(&mut self.recording.offset_ms)
@@ -363,6 +365,12 @@ impl DawApp {
                             .fixed_decimals(0),
                     )
                     .on_hover_text(tip);
+                    if slider_resp.drag_stopped()
+                        || offset_box.drag_stopped()
+                        || offset_box.lost_focus()
+                    {
+                        self.save_settings();
+                    }
                 });
                 ui.horizontal(|ui| {
                     let testing = self.recording.input_testing;
@@ -441,7 +449,9 @@ impl DawApp {
                         Some(target) => {
                             ui.label(format!(
                                 "Waiting for hardware input → {}",
-                                crate::midi_learn::midi_target_label(target)
+                                crate::midi_learn::midi_target_label_in_project(
+                                    &self.project, target,
+                                )
                             ));
                         }
                         None => {
@@ -486,7 +496,9 @@ impl DawApp {
                             if ui
                                 .add(crate::theme::Button::new(format!(
                                     "Learn {}",
-                                    crate::midi_learn::midi_target_label(&target)
+                                    crate::midi_learn::midi_target_label_in_project(
+                                        &self.project, &target,
+                                    )
                                 ))
                                 .small())
                                 .clicked()
@@ -514,7 +526,8 @@ impl DawApp {
                                     };
                                     ui.monospace(source);
                                     ui.label("→");
-                                    ui.label(crate::midi_learn::midi_target_label(
+                                    ui.label(crate::midi_learn::midi_target_label_in_project(
+                                        &self.project,
                                         &mapping.target,
                                     ));
                                     let mut min = mapping.min;

@@ -59,6 +59,10 @@ pub struct AudioClipEditor {
     /// reversals stay lossless.
     slip_start_warp_markers: Vec<daw_core::WarpMarker>,
     active_clip: Option<(u64, u64)>,
+    /// Show detected transient markers on the waveform (UX 3.1).
+    show_transients: bool,
+    /// Cached transient frames for `(clip_id, file_path)`.
+    transient_cache: Option<(u64, String, Vec<usize>)>,
     /// Last drawn canvas rect (test positioning).
     #[cfg(test)]
     pub(crate) canvas_rect: Option<egui::Rect>,
@@ -79,6 +83,7 @@ impl AudioClipEditor {
         if self.active_clip != Some((track_id, clip_id)) {
             self.active_clip = Some((track_id, clip_id));
             self.span_secs = None;
+            self.transient_cache = None;
             self.scroll_secs = 0.0;
             self.drag = AudioEditorDrag::None;
         }
@@ -333,34 +338,78 @@ impl AudioClipEditor {
             ui.weak(fade_ms(snapshot.fade_out_ticks, false));
 
             ui.separator();
-            for (label, process) in [
-                ("Reverse", ClipProcess::Reverse),
-                ("Normalize", ClipProcess::Normalize),
-                ("Pitch −12", ClipProcess::Pitch(-12)),
-                ("Pitch −1", ClipProcess::Pitch(-1)),
-                ("Pitch +1", ClipProcess::Pitch(1)),
-                ("Pitch +12", ClipProcess::Pitch(12)),
-            ] {
-                if ui.add(Button::new(label).small()).clicked() {
-                    out.clip_process = Some(process);
-                }
+            theme::menu_button(
+                ui,
+                Button::new("Process")
+                    .small()
+                    .menu()
+                    .tooltip("Render a new processed WAV copy of this clip"),
+                |ui| {
+                    ui.set_min_width(180.0);
+                    for (label, process) in [
+                        ("Reverse", ClipProcess::Reverse),
+                        ("Normalize (0 dBFS)", ClipProcess::Normalize),
+                    ] {
+                        if ui.button(label).clicked() {
+                            out.clip_process = Some(process);
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    ui.weak("Render Pitch Shift");
+                    for (label, st) in [
+                        ("Down 1 Octave (−12 st)", -12_i8),
+                        ("Down 1 Semitone (−1 st)", -1),
+                        ("Up 1 Semitone (+1 st)", 1),
+                        ("Up 1 Octave (+12 st)", 12),
+                    ] {
+                        if ui.button(label).clicked() {
+                            out.clip_process = Some(ClipProcess::Pitch(st));
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    ui.weak("Render Time-Stretch");
+                    for (label, pct) in [
+                        ("Double Speed (50%)", 50_u16),
+                        ("Faster (75%)", 75),
+                        ("Slower (150%)", 150),
+                        ("Half Speed (200%)", 200),
+                    ] {
+                        if ui.button(label).clicked() {
+                            out.clip_process = Some(ClipProcess::Stretch(pct));
+                            ui.close();
+                        }
+                    }
+                },
+            );
+            if ui
+                .add(
+                    Button::new("Transients")
+                        .small()
+                        .toggled(
+                            self.show_transients,
+                            theme::role::ACCENT,
+                            theme::OnStyle::Tint,
+                        )
+                        .tooltip("Show detected audio transients on the waveform"),
+                )
+                .clicked()
+            {
+                self.show_transients = !self.show_transients;
             }
-            for (label, percent) in [
-                ("Time-Stretch 50%", 50_u16),
-                ("Time-Stretch 75%", 75),
-                ("Time-Stretch 150%", 150),
-                ("Time-Stretch 200%", 200),
-            ] {
-                if ui
-                    .add(
-                        Button::new(label)
-                            .small()
-                            .tooltip("Keep the pitch, change the length"),
-                    )
-                    .clicked()
-                {
-                    out.clip_process = Some(ClipProcess::Stretch(percent));
-                }
+            if ui
+                .add(
+                    Button::new("Auto-Warp")
+                        .small()
+                        .tooltip("Snap warp markers to detected transients on the beat grid"),
+                )
+                .clicked()
+                && let Some(buf) = audio_cache.get_cached(Path::new(&snapshot.file_path))
+                && auto_warp_clip_to_transients(project, track_id, clip_id, buf)
+            {
+                out.audio_clips_dirty = true;
+                out.discrete_edited = true;
             }
         });
 
@@ -476,10 +525,7 @@ impl AudioClipEditor {
             ui.weak("Ctrl+wheel zooms · drag ruler to seek · Alt+drag slips · drag fade handles");
         });
 
-        let preview_size = egui::vec2(
-            ui.available_width(),
-            ui.available_height().clamp(24.0, 140.0),
-        );
+        let preview_size = egui::vec2(ui.available_width(), ui.available_height().max(96.0));
         let (wave_rect, wave_resp) =
             ui.allocate_exact_size(preview_size, egui::Sense::click_and_drag());
         #[cfg(test)]
@@ -557,6 +603,39 @@ impl AudioClipEditor {
                 egui::FontId::proportional(12.0),
                 egui::Color32::from_rgb(155, 168, 185),
             );
+        }
+
+        if self.show_transients
+            && let Some(buf) = &buf
+        {
+            let cache_hit = self
+                .transient_cache
+                .as_ref()
+                .is_some_and(|(cid, path, _)| *cid == clip_id && path == &clip.file_path);
+            if !cache_hit {
+                let detected = daw_engine::detect_transients(buf, 0.55);
+                self.transient_cache = Some((clip_id, clip.file_path.clone(), detected));
+            }
+            if let Some((_, _, transients)) = &self.transient_cache {
+                let sr = f64::from(buf.sample_rate.max(1));
+                for &frame in transients {
+                    let secs = frame as f64 / sr;
+                    if secs < vis_start || secs > vis_start + span {
+                        continue;
+                    }
+                    let x = x_of_source(secs);
+                    wp.line_segment(
+                        [
+                            egui::pos2(x, wave_rect.top() + 14.0),
+                            egui::pos2(x, wave_rect.bottom() - 4.0),
+                        ],
+                        egui::Stroke::new(
+                            1.0,
+                            egui::Color32::from_rgba_unmultiplied(138, 246, 222, 65),
+                        ),
+                    );
+                }
+            }
         }
 
         let length = clip.length_ticks.max(1);
@@ -997,6 +1076,56 @@ impl AudioClipEditor {
             out.discrete_edited = true;
         }
     }
+}
+
+fn auto_warp_clip_to_transients(
+    project: &mut Project,
+    track_id: u64,
+    clip_id: u64,
+    buf: &daw_core::DecodedAudio,
+) -> bool {
+    let tempo = project.tempo_map();
+    let step = project.transport.time_signature.ticks_per_beat().max(1) / 2; // 1/8th-note snap for musical transient warping
+    let Some(clip) = project.audio_clip_mut(track_id, clip_id) else {
+        return false;
+    };
+    let sr = f64::from(buf.sample_rate.max(1));
+    let window_secs = clip.source_duration_secs(&tempo).max(1e-6);
+    let window_ticks = if clip.looped {
+        clip.loop_cycle_ticks()
+    } else {
+        clip.length_ticks
+    };
+    let transients = daw_engine::detect_transients(buf, 0.45);
+    let mut markers = Vec::new();
+    for frame in transients {
+        let src_secs = frame as f64 / sr;
+        let rel = src_secs - clip.offset_secs;
+        if rel <= 0.04 || rel >= window_secs - 0.04 {
+            continue;
+        }
+        let raw_offset = ((rel / window_secs) * window_ticks as f64).round() as u64;
+        let snapped = daw_core::snap_tick(raw_offset, step.max(1));
+        if snapped == 0 || snapped >= window_ticks {
+            continue;
+        }
+        if markers.last().is_none_or(|prev: &daw_core::WarpMarker| {
+            snapped > prev.offset_ticks && src_secs > prev.source_secs + 0.04
+        }) {
+            markers.push(daw_core::WarpMarker {
+                source_secs: src_secs,
+                offset_ticks: snapped,
+            });
+        }
+        if markers.len() >= 32 {
+            break;
+        }
+    }
+    if markers.is_empty() {
+        return false;
+    }
+    clip.warp_markers = markers;
+    true
 }
 
 impl crate::DawApp {
