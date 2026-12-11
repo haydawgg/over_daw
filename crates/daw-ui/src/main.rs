@@ -31,6 +31,7 @@ mod plugin_worker;
 mod project_files;
 mod recording;
 mod sample_browser;
+mod spectrum;
 mod status_bar;
 mod tempo_lane;
 mod theme;
@@ -557,6 +558,33 @@ impl DawApp {
                 self.recording.monitor_audio = scenario == Scenario::Recording;
                 self.recording.count_in_bars = 0;
                 self.start_recording(0.0);
+            }
+            Scenario::Spectrum => {
+                // A return carries only its inserts, so the EQ card (and
+                // its spectrum) sits at the start of the Devices row.
+                self.add_return(false, 0.0);
+                let first = self.project.tracks.first().map(|t| t.id);
+                let ret = self
+                    .project
+                    .tracks
+                    .iter()
+                    .find(|t| t.is_return())
+                    .map(|t| t.id);
+                if let (Some(first), Some(ret)) = (first, ret) {
+                    self.project.set_send_level(first, ret, 0.9);
+                    if let Some(track) = self.project.track_mut(ret) {
+                        track.clap_effects = vec![daw_core::ClapPluginConfig {
+                            bundle_path: daw_engine::clap_host::BUILTIN_BUNDLE_PATH.to_owned(),
+                            plugin_id: "org.overdaw.eq".to_owned(),
+                            plugin_name: "OverDAW EQ".to_owned(),
+                            ..Default::default()
+                        }];
+                    }
+                    self.selected_track_id = Some(ret);
+                }
+                self.bottom_tab = BottomTab::Devices;
+                self.sync_project_to_engine(false, None);
+                self.toggle_play_or_finish_recording(0.0);
             }
             Scenario::Tempo => {
                 let bar = self.project.transport.time_signature.ticks_per_bar();

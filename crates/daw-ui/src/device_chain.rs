@@ -36,6 +36,8 @@ pub(crate) struct DeviceChainState {
     /// locked at grab time so the band cannot switch mid-drag and two EQs
     /// on one track cannot cross-drag.
     eq_drag: Option<(u64, ClapPluginRole, usize)>,
+    /// Selected-track spectrum drawn behind EQ curves.
+    pub(crate) spectrum: crate::spectrum::SpectrumAnalyzer,
 }
 
 /// `(blob identity, blob_len, peaks)`. Identity is the `Arc` allocation
@@ -1404,7 +1406,23 @@ impl DawApp {
             ui.allocate_exact_size(egui::vec2(210.0, 92.0), egui::Sense::click_and_drag());
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 3.0, egui::Color32::from_rgb(18, 22, 28));
-        const POINTS: usize = 64;
+        // Live spectrum of this track (the engine analyzes the selected
+        // track; the inspector shows the selected track's chain).
+        if let Some(channels) = &self.channels {
+            let sample_rate = self
+                .audio_host
+                .as_ref()
+                .map_or(48_000, |host| host.sample_rate);
+            let now = ui.input(|i| i.time);
+            self.device_chain
+                .spectrum
+                .update(&channels.telemetry, sample_rate, now);
+        }
+        if let Some(levels) = self.device_chain.spectrum.levels_for(track_id) {
+            crate::spectrum::paint(&painter, rect, levels);
+            ui.ctx().request_repaint();
+        }
+        const POINTS: usize = crate::spectrum::POINTS;
         let mut points: Vec<egui::Pos2> = Vec::with_capacity(POINTS + 1);
         for i in 0..=POINTS {
             let frac = i as f32 / POINTS as f32;
