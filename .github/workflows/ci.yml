@@ -62,4 +62,9 @@ jobs:
           echo "CPAL_ASIO_DIR=$(cygpath -w "$sdk")" >> "$GITHUB_ENV"
       - name: Check Windows ASIO backend
         if: runner.os == 'Windows'
+        # Current SDK headers include `host/pc/asiolist.h` relative to the
+        # SDK root, which asio-sys 0.4 does not put on either include path.
+        env:
+          CXXFLAGS: /I${{ env.CPAL_ASIO_DIR }}
+          BINDGEN_EXTRA_CLANG_ARGS: -I${{ env.CPAL_ASIO_DIR }}
         run: cargo check -p daw-ui --features asio
