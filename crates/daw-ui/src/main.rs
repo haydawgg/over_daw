@@ -756,6 +756,8 @@ impl DawApp {
         self.clap.restarting.clear();
         self.clap.inactive.clear();
         self.clap.sync_pending = false;
+        self.clap.mount_backlog = false;
+        self.clap.failed_mounts.clear();
         self.clap.error = None;
         self.audio_error = None;
         self.latest_telemetry = None;
@@ -1698,6 +1700,9 @@ impl eframe::App for DawApp {
         self.drain_engine_queues(dt);
         if self.clap.sync_pending {
             self.sync_clap_plugins_to_engine(None);
+        } else if self.clap.mount_backlog {
+            self.continue_clap_mount_backlog();
+            ctx.request_repaint();
         }
         self.poll_file_jobs(ctx, ui_time);
         self.poll_media(ui_time);

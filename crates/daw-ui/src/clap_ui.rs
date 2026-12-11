@@ -39,6 +39,15 @@ pub(crate) struct ClapHosting {
     pub(crate) inactive: Vec<(ClapSlot, LoadedClapPlugin)>,
     pub(crate) error: Option<String>,
     pub(crate) sync_pending: bool,
+    /// Slots still waiting to mount: `sync_clap_plugins_to_engine` mounts
+    /// within a per-frame time budget and `logic` continues the rest on
+    /// the following frames, so opening a heavy project never freezes the
+    /// window for every plug-in at once.
+    pub(crate) mount_backlog: bool,
+    /// Slots whose mount failed, with the `(bundle_path, plugin_id)` that
+    /// failed. Backlog continuations skip them (no retry every frame);
+    /// every normal sync clears this and retries, as before.
+    pub(crate) failed_mounts: HashMap<ClapSlot, (String, String)>,
     /// Factory presets for the open editor's plug-in (loaded on open).
     pub(crate) factory_presets: Vec<daw_engine::clap_host::FactoryPresetInfo>,
     /// User presets for the open editor's plug-in.
@@ -67,6 +76,8 @@ impl Default for ClapHosting {
             inactive: Vec::new(),
             error: None,
             sync_pending: false,
+            mount_backlog: false,
+            failed_mounts: HashMap::new(),
             factory_presets: Vec::new(),
             user_presets: Vec::new(),
             presets_for: None,

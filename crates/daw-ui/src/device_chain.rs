@@ -1290,7 +1290,17 @@ impl DawApp {
             });
 
             let Some(instance_id) = instance_id else {
-                ui.weak("Not mounted (frozen track?)");
+                let failed = self.clap.failed_mounts.contains_key(&(track_id, role_slot));
+                if self.clap.mount_backlog && !failed {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.weak("Loading…");
+                    });
+                } else if failed {
+                    ui.weak("Couldn't load this plug-in (see the status bar)");
+                } else {
+                    ui.weak("Not mounted (frozen track?)");
+                }
                 return;
             };
             let params = self.chain_params(instance_id, ui_time);

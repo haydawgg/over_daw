@@ -383,12 +383,28 @@ impl DawApp {
     }
 
     pub(crate) fn sync_clap_plugins_to_engine(&mut self, ui_time: Option<f64>) {
+        self.clap.failed_mounts.clear();
+        self.sync_clap_plugins(ui_time, false);
+    }
+
+    /// Mounts more of the backlog left by a budgeted sync (see
+    /// [`ClapHosting::mount_backlog`]); called once per frame.
+    pub(crate) fn continue_clap_mount_backlog(&mut self) {
+        self.sync_clap_plugins(Some(self.last_ui_time), true);
+    }
+
+    fn sync_clap_plugins(&mut self, ui_time: Option<f64>, continuation: bool) {
+        let mut budget = MountBudget::start(std::time::Instant::now());
         self.drain_clap_garbage();
         self.clap.sync_pending = false;
+        self.clap.mount_backlog = false;
         let (Some(host), Some(ch)) = (&self.audio_host, &mut self.channels) else {
             return;
         };
 
+        // Insertion order = project order (instrument before its inserts,
+        // tracks top to bottom, master last), so mounts land predictably.
+        let mut order: Vec<ClapSlot> = Vec::new();
         let mut desired = HashMap::new();
         for track in self
             .project
@@ -398,6 +414,7 @@ impl DawApp {
         {
             if let Some(cfg) = &track.clap_instrument {
                 desired.insert((track.id, ClapPluginRole::Instrument), cfg);
+                order.push((track.id, ClapPluginRole::Instrument));
             }
             for (index, cfg) in track
                 .clap_effects
@@ -406,6 +423,7 @@ impl DawApp {
                 .enumerate()
             {
                 desired.insert((track.id, ClapPluginRole::Effect(index as u8)), cfg);
+                order.push((track.id, ClapPluginRole::Effect(index as u8)));
             }
         }
         for (index, cfg) in self
@@ -419,6 +437,7 @@ impl DawApp {
                 (daw_core::MASTER_BUS_ID, ClapPluginRole::Effect(index as u8)),
                 cfg,
             );
+            order.push((daw_core::MASTER_BUS_ID, ClapPluginRole::Effect(index as u8)));
         }
 
         // Each desired slot can need a SetNode reload plus a sidechain
@@ -449,8 +468,9 @@ impl DawApp {
         let mut first_err: Option<String> = None;
         let mut foreign_path_failed = false;
         let mut state_loaded = false;
-        for ((track_id, role), cfg) in desired {
-            let key = (track_id, role);
+        for key in order {
+            let (track_id, role) = key;
+            let cfg = desired[&key];
             if let Some(rec) = self.clap.mounted.get_mut(&key)
                 && rec.config.bundle_path == cfg.bundle_path
                 && rec.config.plugin_id == cfg.plugin_id
@@ -503,6 +523,22 @@ impl DawApp {
                 continue;
             }
 
+            // A fresh load: skip slots that already failed with this exact
+            // plug-in during this backlog, and stop for this frame once the
+            // budget is spent (the rest mount on the following frames).
+            if continuation
+                && self
+                    .clap
+                    .failed_mounts
+                    .get(&key)
+                    .is_some_and(|(bundle, id)| *bundle == cfg.bundle_path && *id == cfg.plugin_id)
+            {
+                continue;
+            }
+            if !budget.allow(std::time::Instant::now()) {
+                self.clap.mount_backlog = true;
+                continue;
+            }
             let expanded = match daw_engine::sample_refs::expand_for_plugin_reporting(
                 &cfg.plugin_id,
                 &cfg.state_blob,
@@ -564,6 +600,9 @@ impl DawApp {
                     );
                 }
                 Err(err) => {
+                    self.clap
+                        .failed_mounts
+                        .insert(key, (cfg.bundle_path.clone(), cfg.plugin_id.clone()));
                     first_err
                         .get_or_insert_with(|| format!("Could not load {}: {err}", cfg.plugin_id));
                     if !daw_engine::clap_host::bundle_path_loads_here(&cfg.bundle_path) {
@@ -600,7 +639,8 @@ impl DawApp {
             if let Some(t) = ui_time {
                 self.set_status(err, true, t);
             }
-        } else {
+        } else if !continuation {
+            // A continuation that hit no new error keeps earlier errors.
             self.clap.error = None;
         }
         // A plug-in saved under a path this machine does not have (another
@@ -614,6 +654,34 @@ impl DawApp {
                 let _ = tx.send(crate::plugin_worker::scan());
             });
         }
+    }
+}
+
+/// Per-frame time budget for instantiating/activating plug-ins. The first
+/// mount always proceeds (so a backlog always drains); later ones only
+/// while the frame has spent less than [`MountBudget::LIMIT`].
+struct MountBudget {
+    started: std::time::Instant,
+    mounts: usize,
+}
+
+impl MountBudget {
+    const LIMIT: std::time::Duration = std::time::Duration::from_millis(12);
+
+    fn start(now: std::time::Instant) -> Self {
+        Self {
+            started: now,
+            mounts: 0,
+        }
+    }
+
+    /// Whether another mount fits this frame (counts it when it does).
+    fn allow(&mut self, now: std::time::Instant) -> bool {
+        if self.mounts > 0 && now.duration_since(self.started) >= Self::LIMIT {
+            return false;
+        }
+        self.mounts += 1;
+        true
     }
 }
 
@@ -748,5 +816,22 @@ mod tests {
         let mut clean = DawApp::new();
         assert!(!clean.poll_snapshot_failed(&[]));
         assert!(!clean.is_dirty);
+    }
+
+    #[test]
+    fn mount_budget_always_allows_one_then_stops_at_the_limit() {
+        let t0 = std::time::Instant::now();
+        let mut budget = MountBudget::start(t0);
+        let late = t0 + MountBudget::LIMIT * 3;
+        assert!(budget.allow(late), "the first mount always proceeds");
+        assert!(
+            !budget.allow(late),
+            "then the spent budget stops further mounts"
+        );
+        let mut quick = MountBudget::start(t0);
+        for _ in 0..5 {
+            assert!(quick.allow(t0 + std::time::Duration::from_millis(1)));
+        }
+        assert!(!quick.allow(t0 + MountBudget::LIMIT));
     }
 }
