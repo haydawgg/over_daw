@@ -86,3 +86,88 @@ memory) running the existing `clap_host` code without eframe.
   correctly; verify activation-policy handling early.
 - Whether offline renders (`--render-wav`) should also isolate per plug-in or
   keep one worker per render (today's model is probably enough).
+
+## Addendum 2026-12-11 — RT contract, overhead, compatibility, migration
+
+Phase A (probe) is landed (`cf6cf96`). This addendum tightens Phase B so it
+can be built in independently testable milestones.
+
+### Real-time contract (no waiting on the audio thread)
+
+The "signal and wait with a deadline" sketch above still blocks the audio
+callback for up to the deadline. Prefer a **pipelined** exchange instead:
+
+- Each out-of-process node owns a shared-memory ring of **two** block slots
+  (`[Slot; 2]`, each: header + input/output planes for `MAX_BLOCK_FRAMES`
+  per port + a fixed event area). Block *N* writes inputs into slot
+  `N % 2` and **reads outputs of block N−1** from the other slot; it never
+  waits. The host process processes slot *N* while the DAW renders *N+1*.
+- Cost: exactly one block of extra latency per isolated node, reported to
+  PDC as plug-in latency (so it composes with the routing plan, 5.1).
+  Block size changes re-negotiate the slot layout off the audio thread.
+- Wake-up: the audio thread only posts (Windows `SetEvent` / Linux futex
+  wake / macOS `semaphore_signal`) — non-blocking calls. The host thread
+  blocks on its side.
+- If slot N−1 is not marked complete when needed (host late or dead): output
+  silence (or dry pass-through for effects), bump an overrun counter in
+  telemetry, never block. Three consecutive misses mark the node *stalled*.
+- Events: fixed-capacity event area per slot (same reserve rule as
+  `RELEASE_RESERVE`); overflow drops non-release events and counts them.
+- No allocation, lock or syscall other than the post on the audio path;
+  `assert_no_alloc` tests cover the client side with a fake host thread.
+
+### Control plane
+
+JSON-lines (7.3) over the child's stdin/stdout for: load/activate, state
+save/load (blob bytes base64 or via a temp file above a size threshold),
+param info and value queries, latency/tail/param-rescan notifications from
+the plug-in, GUI open/close, deactivate. All of it runs on the UI/main
+thread with timeouts, exactly where the in-process equivalents run today.
+
+### Crash and hang handling
+
+- Child exit (any status) → node marked **crashed**, outputs silence, card
+  shows "Plug-in crashed — Reload". Last good state = the blob captured by
+  the existing dirty-gated snapshot (1.1), so reload restores it.
+- Hang: a process heartbeat (control channel ping) plus the stalled flag;
+  the parent kills a child that misses both for 2 s.
+- State safety: never trust a state blob produced by a crashing session for
+  auto-reload more than once; a second crash on reload leaves the node
+  bypassed with the saved blob untouched in the project.
+
+### Measured-overhead targets (to verify, not yet measured)
+
+| Cost | Expectation | Gate |
+|---|---|---|
+| Extra latency | 1 block (e.g. 128–512 frames) per isolated node | reported via PDC |
+| CPU per node | context switch + 2 copies of the block | < 3 % of one core at 128 frames, 48 kHz |
+| Memory per node | process (~10–40 MB) + 2 slots | per-vendor process option if needed |
+| Glitch on crash | ≤ 2 blocks of silence on that node only | test plug-in |
+
+### Compatibility risks
+
+- Plug-ins that assume host-thread identity (`thread-check`), the `timer`
+  and `posix-fd` extensions: the child must implement them on its own
+  main loop (the current `OverDawClapHost` does — reuse it unchanged).
+- Sidechain / multi-port plug-ins: slot layout must carry every port; reuse
+  `PortMap` so mapping is identical in and out of process.
+- Sample-accurate automation: events carry block-relative times; identical.
+- Transport / steady time: copied into the slot header per block.
+- `latency.changed` / `tail.changed` / `params.rescan` must round-trip to
+  the UI exactly as today (mount restart path).
+- GUIs: floating windows from the child; macOS activation policy must be
+  verified first (open question above).
+- Offline render (`--render-wav`) keeps in-process loading inside the
+  render worker (already isolated from the UI).
+
+### Migration milestones
+
+1. **Test plug-ins**: crashing / hanging / slow CLAP built in the workspace
+   (feature-gated) + golden fixture using them in-process (expect crash).
+2. **Client ring + fake host thread** in-process (same shared-memory code,
+   no child): golden corpus null-diff with every built-in routed through it
+   and one block of reported latency. No child process yet.
+3. **`overdaw-plugin-host` child** using the same ring over real shared
+   memory; JSON-lines control plane; opt-in per plug-in toggle.
+4. Crash/hang handling + Reload UI; probe failures default to isolated.
+5. Default-on for third-party plug-ins once the overhead gate passes.

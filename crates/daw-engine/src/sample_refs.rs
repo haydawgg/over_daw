@@ -574,6 +574,25 @@ pub fn expand_for_plugin_in_reporting<'a>(
     cache: &mut crate::AudioBufferCache,
     base: Option<&std::path::Path>,
 ) -> Result<(std::borrow::Cow<'a, [u8]>, Vec<String>), SampleRefError> {
+    // The GM Player loads its `.sf2` itself (never decoded here), and a
+    // missing file would silently fall back to another SoundFont or to
+    // silence. Report it like a missing sample so exports refuse to render
+    // it unnoticed and live mounts can warn.
+    if is_gm_player(plugin_id) {
+        let missing = sample_ref_paths(plugin_id, blob)
+            .into_iter()
+            .filter(|path| {
+                let relative = std::path::Path::new(path);
+                let resolved = match base.filter(|_| relative.is_relative()) {
+                    Some(base) => base.join(relative),
+                    None => relative.to_path_buf(),
+                };
+                !resolved.is_file()
+            })
+            .map(|path| format!("SoundFont {path} is missing"))
+            .collect();
+        return Ok((std::borrow::Cow::Borrowed(blob), missing));
+    }
     let expanded = expand_sample_refs_reporting(plugin_id, blob, |path| {
         let relative = std::path::Path::new(path);
         let joined;
@@ -929,5 +948,44 @@ mod tests {
         assert_eq!(compact, reference, "the project keeps only the reference");
         sampler.deactivate_node(node);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_gm_soundfont_is_reported_not_silently_rendered() {
+        let dir = tempfile::tempdir().unwrap();
+        let present = dir.path().join("gm.sf2");
+        std::fs::write(&present, b"sf2").unwrap();
+        let mut cache = crate::AudioBufferCache::default();
+        let blob =
+            daw_plugins::pack_gm_state(&present.to_string_lossy(), 0, false, 0, 0.0, 0.0, 0.0);
+        let (state, warnings) =
+            expand_for_plugin_in_reporting(daw_plugins::GM_PLAYER_ID, &blob, &mut cache, None)
+                .unwrap();
+        assert!(warnings.is_empty());
+        assert_eq!(state.as_ref(), blob.as_slice(), "GM state passes through");
+        // Relative paths resolve against the project folder.
+        let relative = daw_plugins::pack_gm_state("gm.sf2", 0, false, 0, 0.0, 0.0, 0.0);
+        let (_, warnings) = expand_for_plugin_in_reporting(
+            daw_plugins::GM_PLAYER_ID,
+            &relative,
+            &mut cache,
+            Some(dir.path()),
+        )
+        .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let gone = daw_plugins::pack_gm_state(
+            &dir.path().join("moved.sf2").to_string_lossy(),
+            0,
+            false,
+            0,
+            0.0,
+            0.0,
+            0.0,
+        );
+        let (_, warnings) =
+            expand_for_plugin_in_reporting(daw_plugins::GM_PLAYER_ID, &gone, &mut cache, None)
+                .unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("SoundFont"), "{warnings:?}");
     }
 }

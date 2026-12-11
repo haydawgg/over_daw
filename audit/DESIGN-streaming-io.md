@@ -3,6 +3,17 @@
 Status: proposed (2026-12-10). Each part ships on its own; 7.1 has the most
 user impact (a crash mid-take currently loses the whole take).
 
+**Update 2026-12-11:** 7.1 step 1 (the take journal) is hardened: header
+patched on every append, OS-lock liveness (lock taken before the file
+exists), header repair by RIFF chunk walk that trims torn frames and never
+deletes unreadable files, collision-safe recovered names, a bounded writer
+queue that defers rather than drops, and per-take failure reporting (see
+`REMEDIATION-2026-12-11.md`). The "every 2 s" header interval below is
+superseded by per-append patching. Step 2 (the writer owns the take; the UI
+keeps peaks; parked takes become paths) is still open: the journal writer
+is the natural seed for `TrackRecorder`'s writer thread, so step 2 should
+promote it rather than add a second writer.
+
 ## Where memory and risk are today
 
 - **Recording** (`daw-ui/src/recording.rs`): the input ring

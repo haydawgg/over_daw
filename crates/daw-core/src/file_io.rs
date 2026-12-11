@@ -69,13 +69,82 @@ impl AtomicFile {
 
     pub fn commit(self, overwrite: bool) -> io::Result<()> {
         self.staging.as_file().sync_all()?;
+        let destination = self.destination;
         if overwrite {
-            self.staging.persist(self.destination)?;
+            self.staging.persist(&destination)?;
         } else {
-            self.staging.persist_noclobber(self.destination)?;
+            self.staging.persist_noclobber(&destination)?;
         }
+        sync_parent_dir(&destination);
         Ok(())
     }
+}
+
+/// Makes a just-renamed directory entry durable: on POSIX filesystems a
+/// rename is only crash-safe once the parent directory itself is synced
+/// (otherwise a power loss right after "Saved" can lose the new entry).
+/// Best effort — some filesystems refuse directory fsync, and Windows
+/// (NTFS journals metadata; directories cannot be opened for sync with
+/// std) needs nothing here.
+pub fn sync_parent_dir(path: &Path) {
+    #[cfg(unix)]
+    {
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// First path in `dir` named `file_name`, or `stem (2).ext`, `stem (3).ext`
+/// … that does not exist yet. Callers publish with no-clobber semantics
+/// (see [`copy_file_unique`]) so a racing writer still cannot be
+/// overwritten.
+#[must_use]
+pub fn unique_destination(dir: &Path, file_name: &str) -> PathBuf {
+    let candidate = dir.join(file_name);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let path = Path::new(file_name);
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
+    let ext = path.extension().and_then(|e| e.to_str());
+    (2_u32..)
+        .map(|n| match ext {
+            Some(ext) => dir.join(format!("{stem} ({n}).{ext}")),
+            None => dir.join(format!("{stem} ({n})")),
+        })
+        .find(|candidate| !candidate.exists())
+        .expect("an unused numbered name exists")
+}
+
+/// Copies `source` into `dir` under `file_name` (numbered on collision),
+/// staged and synced beside the destination and published without ever
+/// replacing an existing file. Returns the published path. A failure
+/// leaves no partial file behind.
+pub fn copy_file_unique(source: &Path, dir: &Path, file_name: &str) -> io::Result<PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    for _ in 0..16 {
+        let destination = unique_destination(dir, file_name);
+        let mut staged = AtomicFile::create(&destination)?;
+        let mut input = File::open(source)?;
+        io::copy(&mut input, staged.file_mut())?;
+        match staged.commit(false) {
+            Ok(()) => return Ok(destination),
+            // Lost a race for that name: pick the next one.
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!("no free file name for {file_name} in {}", dir.display()),
+    ))
 }
 
 pub fn write_atomically(path: &Path, bytes: &[u8], overwrite: bool) -> io::Result<()> {
@@ -174,5 +243,28 @@ mod tests {
             "not-yet-existing destination is not the same file"
         );
         assert!(paths_refer_to_same_file(&existing, &existing).unwrap());
+    }
+
+    #[test]
+    fn copy_file_unique_numbers_collisions_and_never_overwrites() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("src.wav");
+        std::fs::write(&source, b"new").unwrap();
+        let dir = temp.path().join("Media");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Drums.wav"), b"old").unwrap();
+        let first = copy_file_unique(&source, &dir, "Drums.wav").unwrap();
+        assert_eq!(first, dir.join("Drums (2).wav"));
+        let second = copy_file_unique(&source, &dir, "Drums.wav").unwrap();
+        assert_eq!(second, dir.join("Drums (3).wav"));
+        assert_eq!(std::fs::read(dir.join("Drums.wav")).unwrap(), b"old");
+        assert_eq!(std::fs::read(&first).unwrap(), b"new");
+        // Missing source: error, and nothing staged is left behind.
+        assert!(copy_file_unique(&temp.path().join("gone.wav"), &dir, "x.wav").is_err());
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names.len(), 3, "{names:?}");
     }
 }

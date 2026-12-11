@@ -767,8 +767,19 @@ pub struct SharedTelemetry {
     scope_samples: [AtomicU32; SCOPE_SAMPLES],
     /// Track whose signal fills `analyzer_samples` (`0` = none yet).
     analyzer_track_id: AtomicU64,
-    /// Total samples ever written to the analyzer ring (write cursor).
+    /// Total samples ever published to the analyzer ring (write cursor).
+    /// Monotonic across track switches, so a reader can detect a writer
+    /// that lapped it.
     analyzer_written: AtomicU64,
+    /// Cursor up to which slots may be mid-write (`>= analyzer_written`).
+    /// Raised before samples are stored, seqlock-style, so a reader that
+    /// observed an overwritten slot is guaranteed to see the claim.
+    analyzer_claimed: AtomicU64,
+    /// Cursor at which the current track's samples begin.
+    analyzer_start: AtomicU64,
+    /// Odd while a track switch is being published (seqlock): readers
+    /// retry instead of pairing one track's id with another's history.
+    analyzer_switch_seq: AtomicU32,
     analyzer_samples: [AtomicU32; ANALYZER_SAMPLES],
 }
 
@@ -814,6 +825,9 @@ impl SharedTelemetry {
             scope_samples: std::array::from_fn(|_| AtomicU32::new(0)),
             analyzer_track_id: AtomicU64::new(0),
             analyzer_written: AtomicU64::new(0),
+            analyzer_claimed: AtomicU64::new(0),
+            analyzer_start: AtomicU64::new(0),
+            analyzer_switch_seq: AtomicU32::new(0),
             analyzer_samples: std::array::from_fn(|_| AtomicU32::new(0)),
         }
     }
@@ -972,17 +986,34 @@ impl SharedTelemetry {
     }
 
     /// Appends the selected track's mono post-fader samples to the analyzer
-    /// ring (audio thread; lock- and allocation-free). Switching tracks
-    /// restarts the ring's history for the new track.
-    pub fn push_analyzer(&self, track_id: u64, samples: impl IntoIterator<Item = f32>) {
+    /// ring (audio thread; lock- and allocation-free, single writer).
+    /// Switching tracks restarts the ring's history for the new track.
+    pub fn push_analyzer<I>(&self, track_id: u64, samples: I)
+    where
+        I: IntoIterator<Item = f32>,
+        I::IntoIter: ExactSizeIterator,
+    {
+        let samples = samples.into_iter();
         let mut written = self.analyzer_written.load(Ordering::Relaxed);
         if self.analyzer_track_id.load(Ordering::Relaxed) != track_id {
-            // Readers check the track id before and after reading, so a
-            // switch can never mix two tracks' audio in one analysis.
-            self.analyzer_track_id.store(track_id, Ordering::Release);
-            written = 0;
-            self.analyzer_written.store(0, Ordering::Release);
+            // Seqlock-publish (track, start) as one unit: a reader can
+            // never pair the new id with the old track's history (or miss
+            // an A -> B -> A switch, which a bare id check would).
+            let seq = self.analyzer_switch_seq.load(Ordering::Relaxed);
+            self.analyzer_switch_seq
+                .store(seq.wrapping_add(1), Ordering::Relaxed);
+            std::sync::atomic::fence(Ordering::Release);
+            self.analyzer_track_id.store(track_id, Ordering::Relaxed);
+            self.analyzer_start.store(written, Ordering::Relaxed);
+            self.analyzer_switch_seq
+                .store(seq.wrapping_add(2), Ordering::Release);
         }
+        // Claim the slots about to be overwritten before touching them.
+        self.analyzer_claimed.store(
+            written.wrapping_add(samples.len() as u64),
+            Ordering::Relaxed,
+        );
+        std::sync::atomic::fence(Ordering::Release);
         for sample in samples {
             let value = if sample.is_finite() { sample } else { 0.0 };
             self.analyzer_samples[(written % ANALYZER_SAMPLES as u64) as usize]
@@ -993,23 +1024,34 @@ impl SharedTelemetry {
     }
 
     /// Copies the newest `out.len()` analyzer samples (oldest first) and
-    /// returns the track they belong to and the write cursor, or `None`
-    /// when fewer samples than requested exist for the current track.
-    /// Samples overwritten mid-read can tear; that only nudges one frame
-    /// of a visual analysis.
+    /// returns the track they belong to and the (monotonic) write cursor,
+    /// or `None` when fewer samples than requested exist for the current
+    /// track, a track switch raced the read, or the writer overwrote part
+    /// of the copied window while it was being read (a consistent window
+    /// is simply read again on the next UI frame).
     pub fn read_analyzer(&self, out: &mut [f32]) -> Option<(u64, u64)> {
         let len = out.len().min(ANALYZER_SAMPLES) as u64;
-        let track = self.analyzer_track_id.load(Ordering::Acquire);
-        let written = self.analyzer_written.load(Ordering::Acquire);
-        if track == 0 || written < len {
+        let seq = self.analyzer_switch_seq.load(Ordering::Acquire);
+        if seq & 1 == 1 {
             return None;
         }
-        let start = written - len;
+        let track = self.analyzer_track_id.load(Ordering::Relaxed);
+        let start = self.analyzer_start.load(Ordering::Relaxed);
+        let written = self.analyzer_written.load(Ordering::Acquire);
+        if track == 0 || written.saturating_sub(start) < len {
+            return None;
+        }
+        let first = written - len;
         for (index, slot) in out.iter_mut().take(len as usize).enumerate() {
-            let position = ((start + index as u64) % ANALYZER_SAMPLES as u64) as usize;
+            let position = ((first + index as u64) % ANALYZER_SAMPLES as u64) as usize;
             *slot = f32::from_bits(self.analyzer_samples[position].load(Ordering::Relaxed));
         }
-        (self.analyzer_track_id.load(Ordering::Acquire) == track).then_some((track, written))
+        std::sync::atomic::fence(Ordering::Acquire);
+        let switched = self.analyzer_switch_seq.load(Ordering::Relaxed) != seq;
+        // Slot `first` is reused once the writer claims `first + capacity`.
+        let lapped =
+            self.analyzer_claimed.load(Ordering::Relaxed) > first + ANALYZER_SAMPLES as u64;
+        (!switched && !lapped).then_some((track, written))
     }
 
     /// Reads the newest state snapshot and atomically resets master + track peak holds to `0.0`.
@@ -1423,7 +1465,67 @@ mod size_tests {
         telemetry.push_analyzer(9, [f32::NAN, 1.0]);
         assert_eq!(telemetry.read_analyzer(&mut out), None);
         let mut two = [5.0_f32; 2];
-        assert_eq!(telemetry.read_analyzer(&mut two), Some((9, 2)));
+        assert_eq!(telemetry.read_analyzer(&mut two), Some((9, total + 2)));
         assert_eq!(two, [0.0, 1.0], "non-finite samples stored as silence");
+        // A -> B -> A with the same sample count still restarts history.
+        telemetry.push_analyzer(7, [0.5; 2]);
+        assert_eq!(
+            telemetry.read_analyzer(&mut out),
+            None,
+            "only 2 of 4 for track 7"
+        );
+    }
+
+    #[test]
+    fn analyzer_reader_rejects_a_window_the_writer_is_lapping() {
+        use std::sync::atomic::Ordering;
+        let telemetry = crate::command::SharedTelemetry::default();
+        let cap = crate::command::ANALYZER_SAMPLES;
+        telemetry.push_analyzer(3, (0..cap).map(|i| i as f32));
+        let mut window = vec![0.0_f32; cap];
+        assert!(telemetry.read_analyzer(&mut window).is_some());
+        // Simulate the writer having claimed (and begun overwriting) the
+        // oldest slot of the window without publishing yet.
+        telemetry
+            .analyzer_claimed
+            .store(cap as u64 + 1, Ordering::Relaxed);
+        assert_eq!(telemetry.read_analyzer(&mut window), None, "torn window");
+        // A shorter window that the claim does not reach is still fine.
+        let mut recent = vec![0.0_f32; cap / 2];
+        assert!(telemetry.read_analyzer(&mut recent).is_some());
+        // A switch in progress (odd sequence) makes readers back off.
+        telemetry.analyzer_switch_seq.store(1, Ordering::Relaxed);
+        assert_eq!(telemetry.read_analyzer(&mut recent), None);
+    }
+
+    #[test]
+    fn analyzer_concurrent_reads_never_mix_tracks() {
+        // Writer alternates two tracks whose samples encode their id; every
+        // successful read must contain one track's values only.
+        let telemetry = std::sync::Arc::new(crate::command::SharedTelemetry::default());
+        let writer = {
+            let telemetry = std::sync::Arc::clone(&telemetry);
+            std::thread::spawn(move || {
+                for round in 0..2_000_u32 {
+                    let track = if round % 2 == 0 { 1 } else { 2 };
+                    for _ in 0..3 {
+                        telemetry.push_analyzer(track, std::iter::repeat_n(track as f32, 700));
+                    }
+                }
+            })
+        };
+        let mut out = vec![0.0_f32; 1_024];
+        let mut good = 0;
+        while !writer.is_finished() {
+            if let Some((track, _)) = telemetry.read_analyzer(&mut out) {
+                assert!(
+                    out.iter().all(|&s| s == track as f32),
+                    "read mixed tracks for {track}"
+                );
+                good += 1;
+            }
+        }
+        writer.join().unwrap();
+        let _ = good;
     }
 }

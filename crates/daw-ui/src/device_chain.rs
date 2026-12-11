@@ -234,23 +234,26 @@ impl DawApp {
             ClapPluginRole::Instrument => 0,
             ClapPluginRole::Effect(i) => i + 1,
         };
-        let norm = if info.max_value > info.min_value {
-            ((value - info.min_value) / (info.max_value - info.min_value)).clamp(0.0, 1.0) as f32
-        } else {
-            0.0
+        let normalize = |value: f64| {
+            if info.max_value > info.min_value {
+                ((value - info.min_value) / (info.max_value - info.min_value)).clamp(0.0, 1.0)
+                    as f32
+            } else {
+                0.0
+            }
         };
-        self.auto_write_request = Some((
-            track_id,
-            crate::auto_write::AutoLaneKind::Param {
-                slot,
-                param_id: info.id,
-                min: info.min_value,
-                max: info.max_value,
-                stepped: info.is_stepped,
-                name: info.name.clone(),
-            },
-            norm,
-        ));
+        let kind = crate::auto_write::AutoLaneKind::Param {
+            slot,
+            param_id: info.id,
+            min: info.min_value,
+            max: info.max_value,
+            stepped: info.is_stepped,
+            name: info.name.clone(),
+        };
+        // `info` is this frame's pre-edit snapshot: the value Touch
+        // returns to when the parameter had no automation.
+        self.pending_auto_origin = Some((track_id, kind.clone(), normalize(info.value)));
+        self.auto_write_request = Some((track_id, kind, normalize(value)));
     }
 
     /// Undo bookkeeping for device-chain parameter edits, mirroring the
@@ -3089,6 +3092,7 @@ mod tests {
             last_value: 0.0,
             last_call: 0.0,
             before: app.project.clone(),
+            origin: None,
         });
 
         app.apply_device_param_edits(track_id, &[(ClapPluginRole::Effect(0), 5, 12.0)], true);

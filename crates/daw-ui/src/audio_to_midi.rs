@@ -20,12 +20,19 @@ struct AudioToMidiJob {
     cancel: Arc<AtomicBool>,
     cancel_requested: bool,
     project_generation: u64,
+    /// Scratch space for staged stem WAVs / sampled kits. Dropping it
+    /// deletes everything the analysis wrote (cancel, error, discard).
+    staging: Option<tempfile::TempDir>,
 }
 
 struct PendingReview {
     result: ImportResult,
     choices: Vec<InstrumentChoice>,
     enabled: Vec<bool>,
+    /// The job's staging space; the review's audio paths point into it.
+    /// Committing copies only the selected media into the project and
+    /// then drops this (deleting the rest); closing the review drops it.
+    _staging: Option<tempfile::TempDir>,
 }
 
 pub(crate) struct AudioToMidiPanel {
@@ -44,6 +51,8 @@ pub(crate) struct AudioToMidiPanel {
     frame_threshold: f32,
     min_note_secs: f32,
     quantize_strength: f32,
+    /// Per-instrument quantize (drums strict, pitched gentle, vocals light).
+    quantize_per_instrument: bool,
     align_to_beat: bool,
     adopt_bpm: bool,
     match_mix_levels: bool,
@@ -59,6 +68,9 @@ pub(crate) struct AudioToMidiPanel {
     prune_out_of_key_bleed: bool,
     follow_tempo_drift: bool,
     include_muted_audio_stems: bool,
+    /// Stage separated stem audio so the review can offer original-audio
+    /// tracks and a song-sampled drum kit. Off = MIDI/GM only, no WAVs.
+    keep_stem_audio: bool,
     soundfont_path: Option<PathBuf>,
     sf_download_rx: Option<Receiver<std::result::Result<PathBuf, String>>>,
     sf_download_progress: Arc<std::sync::atomic::AtomicU32>,
@@ -83,6 +95,7 @@ impl Default for AudioToMidiPanel {
             frame_threshold: 0.25,
             min_note_secs: 0.05,
             quantize_strength: 0.0,
+            quantize_per_instrument: false,
             align_to_beat: true,
             adopt_bpm: true,
             match_mix_levels: true,
@@ -97,6 +110,7 @@ impl Default for AudioToMidiPanel {
             prune_out_of_key_bleed: false,
             follow_tempo_drift: false,
             include_muted_audio_stems: false,
+            keep_stem_audio: true,
             soundfont_path: daw_engine::find_available_soundfont(),
             sf_download_rx: None,
             sf_download_progress: Arc::new(std::sync::atomic::AtomicU32::new(0)),
@@ -203,6 +217,24 @@ impl AudioToMidiPanel {
     }
 }
 
+/// Deletes the project-media copies `adopt_import_media` made for an import
+/// that was then not committed (nothing references them).
+fn remove_adopted_media(result: &ImportResult) {
+    for stem in &result.stems {
+        if let Some(path) = &stem.audio_stem_path {
+            let _ = std::fs::remove_file(path);
+        }
+        if let Some(kit) = &stem.extracted_drum_kit {
+            for path in daw_engine::sample_refs::sample_ref_paths(
+                &kit.plugin_config.plugin_id,
+                &kit.plugin_config.state_blob,
+            ) {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+}
+
 fn is_unmodified_starter_project(app: &DawApp) -> bool {
     app.current_project_path.is_none()
         && !app.is_dirty
@@ -288,6 +320,25 @@ impl DawApp {
         } else {
             SeparatorBackend::LocalOnnx
         };
+        // Stem audio is only written when the user wants it offered (and
+        // only the 6-stem engine produces stems).
+        let staging = if panel.keep_stem_audio && panel.mode == TranscriptionMode::SixStemHybrid {
+            match tempfile::Builder::new()
+                .prefix("overdaw-audio-to-midi-")
+                .tempdir()
+            {
+                Ok(dir) => Some(dir),
+                Err(err) => {
+                    let message =
+                        format!("Could not create a scratch folder for stem audio: {err}");
+                    self.audio_to_midi.error = Some(message.clone());
+                    self.set_status(message, true, ui_time);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         let config = PipelineConfig {
             source,
             enabled_stems,
@@ -298,9 +349,9 @@ impl DawApp {
                 min_note_secs: f64::from(panel.min_note_secs.clamp(0.01, 1.0)),
             }
             .sanitized(),
-            // The UI review step offers original-audio stems and sampled
-            // drum kits, so persist derived audio under the model cache.
-            save_audio_stems: true,
+            // Staged in scratch space, never in the OS model cache: only
+            // what the review commits is copied into project media.
+            audio_staging_dir: staging.as_ref().map(|dir| dir.path().to_path_buf()),
             mode: panel.mode,
             prune_out_of_key_bleed: panel.prune_out_of_key_bleed,
         };
@@ -319,6 +370,7 @@ impl DawApp {
             cancel,
             cancel_requested: false,
             project_generation: self.project_generation,
+            staging,
         });
         self.audio_to_midi.error = None;
         self.audio_to_midi.stage = "Downloading / decoding…".to_owned();
@@ -345,12 +397,14 @@ impl DawApp {
         };
         let track_choices: Vec<InstrumentChoice> = review
             .choices
-            .into_iter()
-            .zip(review.enabled)
+            .iter()
+            .cloned()
+            .zip(review.enabled.iter().copied())
             .map(|(choice, on)| if on { choice } else { InstrumentChoice::Skip })
             .collect();
         let options = ImportOptions {
             quantize_strength: self.audio_to_midi.quantize_strength,
+            quantize_per_instrument: self.audio_to_midi.quantize_per_instrument,
             align_to_beat: self.audio_to_midi.align_to_beat,
             adopt_bpm: self.audio_to_midi.adopt_bpm,
             replace_existing_tracks: self.audio_to_midi.replace_existing,
@@ -360,20 +414,82 @@ impl DawApp {
             follow_tempo_drift: self.audio_to_midi.follow_tempo_drift,
             track_choices,
         };
-        self.snapshot_clap_states_into_project();
-        let before = self.project.clone();
-        let created = apply_import_result_with_options(&mut self.project, &review.result, &options);
-        if created.is_empty() {
-            self.project = before;
-            self.sync_selection_bounds();
-            let message = "No tracks were added (check that at least one track is enabled and \
-                           the track limit is not reached)"
-                .to_owned();
+        // Never cut an import short at the track limit: check the whole
+        // import against the free slots first and explain the shortfall.
+        let needed = daw_engine::import_track_count(&review.result, &options);
+        let existing = if options.replace_existing_tracks {
+            0
+        } else {
+            self.project.tracks.len()
+        };
+        let free = daw_core::MAX_TRACKS.saturating_sub(existing);
+        if needed > free {
+            let message = format!(
+                "This import needs {needed} track(s) but only {free} of {} are free. \
+                 Turn off some instruments{} or enable \"Replace current tracks\".",
+                daw_core::MAX_TRACKS,
+                if options.include_muted_audio_stems {
+                    " or the muted A/B audio stems"
+                } else {
+                    ""
+                }
+            );
             self.audio_to_midi.error = Some(message.clone());
             self.set_status(message, true, ui_time);
+            self.audio_to_midi.review = Some(review);
             return;
         }
-        self.commit_edit(&before, crate::edit::Sync::NONE);
+        // Copy only the media this import uses out of the scratch space
+        // into project-owned storage (beside the project once saved;
+        // "Collect media" moves it into Media/ like recordings).
+        // Nothing is created on disk for a MIDI/GM-only import.
+        let media_dir = crate::recording::recordings_dir(self.current_project_path.as_deref())
+            .join("Audio to MIDI");
+        let result = match daw_engine::adopt_import_media(
+            &review.result,
+            &options.track_choices,
+            options.include_muted_audio_stems,
+            &media_dir,
+        ) {
+            Ok(adopted) => adopted,
+            Err(err) => {
+                let message = format!("Could not copy stem audio into the project: {err}");
+                self.audio_to_midi.error = Some(message.clone());
+                self.set_status(message, true, ui_time);
+                self.audio_to_midi.review = Some(review);
+                return;
+            }
+        };
+        self.snapshot_clap_states_into_project();
+        let before = self.project.clone();
+        let created = apply_import_result_with_options(&mut self.project, &result, &options);
+        let committed = !created.is_empty() && {
+            if self.commit_edit(&before, crate::edit::Sync::NONE) {
+                true
+            } else {
+                // Rejected as a whole (too large to save).
+                self.sync_selection_bounds();
+                self.audio_to_midi.error =
+                    Some("The import is too large to save; deselect some instruments.".to_owned());
+                false
+            }
+        };
+        if !committed {
+            if created.is_empty() {
+                self.project = before;
+                self.sync_selection_bounds();
+                let message =
+                    "No tracks were added (check that at least one track is enabled)".to_owned();
+                self.audio_to_midi.error = Some(message.clone());
+                self.set_status(message, true, ui_time);
+            }
+            // Nothing references the copies made for this attempt.
+            remove_adopted_media(&result);
+            self.audio_to_midi.review = Some(review);
+            return;
+        }
+        // Committed: the staged scratch space (and every stem the user did
+        // not import) is deleted when `review` drops at the end.
         // The import may have pruned track-targeted MIDI mappings on
         // replace; release their CC ownership to match.
         self.sync_consumed_midi_ccs();
@@ -523,7 +639,9 @@ impl DawApp {
             return;
         }
 
-        self.audio_to_midi.job = None;
+        // Taking the job keeps its staging space alive only if the result
+        // reaches review; every early return below drops (deletes) it.
+        let staging = self.audio_to_midi.job.take().and_then(|job| job.staging);
         self.audio_to_midi.progress_fraction = 0.0;
         self.audio_to_midi.stage.clear();
 
@@ -600,6 +718,7 @@ impl DawApp {
             result: *result,
             choices,
             enabled,
+            _staging: staging,
         });
         self.audio_to_midi.open = true;
         self.audio_to_midi.error = None;
@@ -742,14 +861,23 @@ impl DawApp {
                         .on_hover_text("Match each track to your installed third-party CLAP plug-ins (falls back to GM/Built-in)")
                         .clicked()
                     {
+                        let gm_ready = self.audio_to_midi.soundfont_path.is_some();
                         for (i, stem) in review.result.stems.iter().enumerate() {
-                            if let Some(matched) = crate::clap_matcher::match_installed_clap(
+                            // No qualifying plug-in: an explicit GM/built-in
+                            // fallback, never a random unrelated instrument.
+                            review.choices[i] = crate::clap_matcher::match_installed_clap(
                                 stem.role,
                                 stem.gm_program,
                                 &self.clap.discovered,
-                            ) {
-                                review.choices[i] = matched;
-                            }
+                            )
+                            .unwrap_or(if gm_ready {
+                                InstrumentChoice::GmSoundFont {
+                                    program: stem.gm_program,
+                                    drum_mode: stem.is_drum,
+                                }
+                            } else {
+                                InstrumentChoice::BuiltIn(stem.role)
+                            });
                         }
                     }
                     if ui
@@ -930,24 +1058,29 @@ impl DawApp {
                 });
                 ui.horizontal(|ui| {
                     ui.label("Quantize");
+                    let current = (
+                        self.audio_to_midi.quantize_strength,
+                        self.audio_to_midi.quantize_per_instrument,
+                    );
                     egui::ComboBox::from_id_salt("a2m_quantize_review")
-                        .selected_text(quantize_label(self.audio_to_midi.quantize_strength))
+                        .selected_text(quantize_label(current.0, current.1))
                         .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut self.audio_to_midi.quantize_strength,
-                                0.0,
-                                "Off (original feel)",
-                            );
-                            ui.selectable_value(
-                                &mut self.audio_to_midi.quantize_strength,
-                                0.5,
-                                "Gentle (50% to 1/16)",
-                            );
-                            ui.selectable_value(
-                                &mut self.audio_to_midi.quantize_strength,
-                                1.0,
-                                "Strict (100% 1/16)",
-                            );
+                            for (strength, per_instrument) in
+                                [(0.0, false), (0.0, true), (0.5, false), (1.0, false)]
+                            {
+                                let selected = (current.0 - strength).abs() < 1e-6
+                                    && current.1 == per_instrument;
+                                if ui
+                                    .selectable_label(
+                                        selected,
+                                        quantize_label(strength, per_instrument),
+                                    )
+                                    .clicked()
+                                {
+                                    self.audio_to_midi.quantize_strength = strength;
+                                    self.audio_to_midi.quantize_per_instrument = per_instrument;
+                                }
+                            }
                         });
                 });
                 if let Some(error) = &self.audio_to_midi.error {
@@ -1148,6 +1281,18 @@ impl DawApp {
                             .on_hover_text(
                                 "Detect the song key and softly prune short, quiet out-of-key bleed notes",
                             );
+                            ui.add_enabled(
+                                self.audio_to_midi.mode == TranscriptionMode::SixStemHybrid,
+                                egui::Checkbox::new(
+                                    &mut self.audio_to_midi.keep_stem_audio,
+                                    "Offer stem audio & sampled drum kit",
+                                ),
+                            )
+                            .on_hover_text(
+                                "Keeps the separated stem audio while you review, so a stem can stay as real audio \
+                                 or the song's own drum hits can become a Drum Rack. Only what you import is \
+                                 copied next to the project; the rest is deleted. Turn off for MIDI-only imports.",
+                            );
                         });
                     });
 
@@ -1217,8 +1362,10 @@ impl DawApp {
     }
 }
 
-fn quantize_label(strength: f32) -> &'static str {
-    if strength <= 0.01 {
+fn quantize_label(strength: f32, per_instrument: bool) -> &'static str {
+    if per_instrument {
+        "Per instrument (drums 100%, bass/keys/guitar 50%, vocals/other 25%)"
+    } else if strength <= 0.01 {
         "Off (original feel)"
     } else if strength < 0.85 {
         "Gentle (50% to 1/16)"
@@ -1264,6 +1411,9 @@ mod tests {
         write_tone_wav(&path);
 
         let mut app = DawApp::new();
+        // Imported media lands beside the (saved) project, not in the
+        // user's data folder.
+        app.current_project_path = Some(dir.path().join("Song.overdaw"));
         let track_count_before = app.project.tracks.len();
         app.audio_to_midi.set_file_path(path);
         app.audio_to_midi.stem_bass = false;
@@ -1273,6 +1423,17 @@ mod tests {
         app.audio_to_midi.replace_existing = false;
         app.start_audio_to_midi_import(0.0);
         assert!(app.audio_to_midi.is_running(), "worker started");
+        let staging = app
+            .audio_to_midi
+            .job
+            .as_ref()
+            .and_then(|job| job.staging.as_ref())
+            .map(|dir| dir.path().to_path_buf())
+            .expect("stem audio is staged in scratch space");
+        assert!(
+            !staging.starts_with(daw_engine::audio_to_midi::model_cache_dir()),
+            "never in the OS model cache"
+        );
 
         for _ in 0..600 {
             app.poll_audio_to_midi(0.1);
@@ -1324,6 +1485,19 @@ mod tests {
             ),
             "drums track uses a drum instrument, got {drum_plugin:?}"
         );
+        // Every referenced sample is project media that outlives the
+        // scratch space, which is gone once the import is committed.
+        if let Some(cfg) = &drums.clap_instrument {
+            for sample in daw_engine::sample_refs::sample_ref_paths(&cfg.plugin_id, &cfg.state_blob)
+            {
+                assert!(
+                    std::path::Path::new(&sample).starts_with(dir.path()),
+                    "{sample} is project media"
+                );
+                assert!(std::path::Path::new(&sample).is_file());
+            }
+        }
+        assert!(!staging.exists(), "scratch stems deleted after the import");
         assert!(app.history.can_undo(), "import is one undo step");
 
         // Undo removes the imported tracks again; redo restores them.
@@ -1452,7 +1626,69 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
             cancel_requested,
             project_generation: app.project_generation.wrapping_add(generation_offset),
+            staging: None,
         });
+    }
+
+    #[test]
+    fn cancelled_or_failed_jobs_delete_their_staged_stems() {
+        for event in [
+            PipelineProgress::Cancelled,
+            PipelineProgress::Error("boom".to_owned()),
+        ] {
+            let mut app = DawApp::new();
+            fake_job(&mut app, event, false, 0);
+            let staging = tempfile::tempdir().unwrap();
+            let staged = staging.path().join("stems").join("song-drums.wav");
+            std::fs::create_dir_all(staged.parent().unwrap()).unwrap();
+            std::fs::write(&staged, b"x").unwrap();
+            let root = staging.path().to_path_buf();
+            app.audio_to_midi.job.as_mut().unwrap().staging = Some(staging);
+            app.poll_audio_to_midi(0.0);
+            assert!(!app.audio_to_midi.is_running());
+            assert!(!root.exists(), "staged stems removed");
+        }
+    }
+
+    #[test]
+    fn import_larger_than_the_free_track_slots_is_refused_whole() {
+        let mut app = DawApp::new();
+        while app.project.add_track("Filler").is_some() {}
+        let tracks_before = app.project.tracks.len();
+        let mut result = empty_result();
+        result.duration_secs = 2.0;
+        let stem = daw_engine::audio_to_midi::StemTranscription {
+            kind: MidiStemKind::Bass,
+            name: "Bass".to_owned(),
+            role: InstrumentRole::classify(MidiStemKind::Bass, &Default::default()),
+            gm_program: 33,
+            is_drum: false,
+            profile: Default::default(),
+            notes: Vec::new(),
+            control_events: Vec::new(),
+            audio_stem_path: None,
+            extracted_drum_kit: None,
+        };
+        result.stems = vec![stem.clone(), stem];
+        app.audio_to_midi.replace_existing = false;
+        app.audio_to_midi.review = Some(PendingReview {
+            choices: vec![InstrumentChoice::BuiltIn(result.stems[0].role); 2],
+            enabled: vec![true, true],
+            result,
+            _staging: None,
+        });
+        app.commit_reviewed_import(0.0);
+        assert_eq!(
+            app.project.tracks.len(),
+            tracks_before,
+            "nothing partially added"
+        );
+        assert!(
+            app.audio_to_midi.review.is_some(),
+            "review kept for adjustment"
+        );
+        let error = app.audio_to_midi.error.clone().unwrap_or_default();
+        assert!(error.contains("needs 2 track(s)"), "{error}");
     }
 
     #[test]

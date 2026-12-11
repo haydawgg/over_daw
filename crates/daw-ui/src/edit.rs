@@ -82,7 +82,42 @@ impl DawApp {
     /// whether the project changed. Callers capture `before` after
     /// `snapshot_clap_states_into_project`, as [`Self::edit`] does.
     pub(crate) fn commit_edit(&mut self, before: &Project, sync: Sync) -> bool {
-        self.commit_edit_inner(before, sync, true)
+        self.commit_edit_inner(before, sync, true, true)
+    }
+
+    /// Commits a recorded take. Recording is never rolled back (the take's
+    /// audio is already on disk and the performance cannot be repeated),
+    /// so a take that pushes the project past the save budgets is kept
+    /// and the user is told what to remove before saving.
+    pub(crate) fn commit_recorded_edit(&mut self, before: &Project, sync: Sync) -> bool {
+        if let Err(err) = self.project.edit_budget_error(before) {
+            self.set_status(
+                format!(
+                    "Recording kept, but the project is now too large to save ({err}). \
+                     Delete or shorten clips before saving."
+                ),
+                true,
+                self.last_ui_time,
+            );
+        }
+        self.commit_edit_inner(before, sync, true, false)
+    }
+
+    /// Rolls back an edit that would make the project unsaveable (past the
+    /// compiled-event or scheduled-audio budgets the loader enforces). The
+    /// whole edit is undone, never a part of it, and the user is told why.
+    /// Returns whether the edit was rejected.
+    pub(crate) fn reject_over_budget_edit(&mut self, before: &Project) -> bool {
+        let Err(err) = self.project.edit_budget_error(before) else {
+            return false;
+        };
+        self.project = before.clone();
+        self.set_status(
+            format!("Edit cancelled: the project would become too large to save ({err})."),
+            true,
+            self.last_ui_time,
+        );
+        true
     }
 
     /// Commits a multi-frame session whose `before` predates this frame (live
@@ -90,7 +125,7 @@ impl DawApp {
     /// already contains the session's intermediate points, and recording it
     /// before `before` would put the undo stack out of order.
     pub(crate) fn commit_session_edit(&mut self, before: &Project, sync: Sync) -> bool {
-        self.commit_edit_inner(before, sync, false)
+        self.commit_edit_inner(before, sync, false, true)
     }
 
     fn commit_edit_inner(
@@ -98,12 +133,19 @@ impl DawApp {
         before: &Project,
         sync: Sync,
         flush_frame_before: bool,
+        enforce_budget: bool,
     ) -> bool {
         // Chain edits only mutate chains: references re-derive their slots
         // from stable plug-in uids here (and drop when their plug-in left).
         self.project.normalize_derived_state();
         if !crate::projects_differ_ignoring_runtime(before, &self.project) {
             // Engine-only changes (e.g. a send already pushed) still resync.
+            self.apply_sync(sync);
+            return false;
+        }
+        if enforce_budget && self.reject_over_budget_edit(before) {
+            // The engine may already have been told about parts of the
+            // edit; resync it to the restored project.
             self.apply_sync(sync);
             return false;
         }
@@ -439,5 +481,85 @@ mod tests {
         assert!(Sync::PLUGINS.contains(Sync::CLAP));
         assert!(!Sync::NONE.contains(Sync::NONE));
         assert!(Sync::NONE.is_empty());
+    }
+
+    /// Pushes enough notes into the first clip to exceed the compiled
+    /// note-event budget the save path and the loader enforce.
+    fn overfill(project: &mut Project) {
+        let track = project.tracks[0].id;
+        let clip_id = project.tracks[0].clips[0].id;
+        let template = project.tracks[0].clips[0].notes[0];
+        let count = daw_core::MAX_COMPILED_NOTE_EVENTS / 2 + 1;
+        let mut next = project.next_id;
+        let clip = project.clip_mut(track, clip_id).unwrap();
+        clip.looped = false;
+        for i in 0..count {
+            let mut note = template;
+            note.id = next;
+            next += 1;
+            note.start_tick = (i as u64) % clip.length_ticks;
+            clip.notes.push(note);
+        }
+        project.next_id = next;
+    }
+
+    #[test]
+    fn edit_that_would_make_the_project_unsaveable_is_rolled_back_whole() {
+        let mut app = app();
+        let original = app.project.clone();
+        assert!(original.validate_loop_budgets().is_ok());
+        app.edit(Sync::NONE, |app| {
+            app.project.master_volume = 0.5; // part one of the edit
+            overfill(&mut app.project); // part two breaks the budget
+        });
+        assert!(
+            !crate::projects_differ_ignoring_runtime(&original, &app.project),
+            "no part of the rejected edit may remain"
+        );
+        assert_eq!(
+            app.history.undo_len(),
+            0,
+            "a rejected edit records no undo step"
+        );
+        assert!(
+            app.project.validate_loop_budgets().is_ok(),
+            "still saveable"
+        );
+        assert!(
+            app.status_messages_for_test()
+                .iter()
+                .any(|m| m.contains("too large to save")),
+            "the user is told why"
+        );
+    }
+
+    #[test]
+    fn recorded_takes_are_kept_even_past_the_budget_with_a_warning() {
+        let mut app = app();
+        let before = app.project.clone();
+        overfill(&mut app.project);
+        assert!(app.commit_recorded_edit(&before, Sync::NONE));
+        assert!(app.project.validate_loop_budgets().is_err(), "take kept");
+        assert!(
+            app.status_messages_for_test()
+                .iter()
+                .any(|m| m.contains("Recording kept"))
+        );
+        // Deleting material from an already over-budget project is allowed.
+        let before = app.project.clone();
+        app.edit(Sync::NONE, |app| {
+            let track = app.project.tracks[0].id;
+            let clip_id = app.project.tracks[0].clips[0].id;
+            app.project
+                .clip_mut(track, clip_id)
+                .unwrap()
+                .notes
+                .truncate(10);
+        });
+        assert!(crate::projects_differ_ignoring_runtime(
+            &before,
+            &app.project
+        ));
+        assert!(app.project.validate_loop_budgets().is_ok());
     }
 }

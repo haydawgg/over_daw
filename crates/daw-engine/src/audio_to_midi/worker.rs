@@ -34,10 +34,14 @@ pub struct PipelineConfig {
     pub enabled_stems: Vec<StemKind>,
     pub backend: SeparatorBackend,
     pub transcription: TranscriptionConfig,
-    /// Persist separated stem WAVs (and the sampled drum kit) into the model
-    /// cache so the review step can offer original-audio stem tracks. The UI
-    /// enables this; tests leave it off to avoid touching the user cache.
-    pub save_audio_stems: bool,
+    /// Where to stage separated stem WAVs (and the sampled drum kit) so the
+    /// review step can offer original-audio stem tracks and a song-sampled
+    /// Drum Rack. `None` writes no audio at all (MIDI/GM-only imports).
+    /// This is scratch space owned by the caller (a temporary directory):
+    /// staged files are never referenced by a project directly — the import
+    /// copies only the selected ones into project media
+    /// ([`super::adopt_import_media`]), and the caller deletes the rest.
+    pub audio_staging_dir: Option<std::path::PathBuf>,
     pub mode: TranscriptionMode,
     /// Softly prune short/quiet out-of-key bleed notes (Batch 3 key cleanup).
     pub prune_out_of_key_bleed: bool,
@@ -126,10 +130,10 @@ fn save_stem_audio(
     slug: &str,
     stamp: u64,
 ) -> Option<std::path::PathBuf> {
-    if !config.save_audio_stems || audio.frames() == 0 || audio.sample_rate == 0 {
+    let dir = config.audio_staging_dir.as_ref()?.join("stems");
+    if audio.frames() == 0 || audio.sample_rate == 0 {
         return None;
     }
-    let dir = super::model_cache_dir().join("stems");
     std::fs::create_dir_all(&dir).ok()?;
     let path = dir.join(format!("{slug}-{stamp}-{}.wav", slugify(kind.label())));
     let left = &audio.channels[0];
@@ -225,10 +229,17 @@ pub fn run_pipeline(
     // Batch 3: MuScriptor transcribes the full mix into GM instrument tracks
     // directly (no stem separation). The 6-stem hybrid below is the default.
     if config.mode == TranscriptionMode::MuScriptorMultiInstrument {
-        let mut transcriptions =
-            super::multi_instrument::transcribe_multi_instrument(&mix, cancel, &|frac| {
-                send(PipelineProgress::SeparatingStems(frac))
-            })?;
+        let output = super::multi_instrument::transcribe_multi_instrument(&mix, cancel, &|frac| {
+            send(PipelineProgress::SeparatingStems(frac))
+        })?;
+        let mut warnings = Vec::new();
+        if let Some(warning) =
+            super::multi_instrument::token_budget_warning(&output.truncated_chunks)
+        {
+            send(PipelineProgress::Warning(warning.clone()));
+            warnings.push(warning);
+        }
+        let mut transcriptions = output.tracks;
         if transcriptions.is_empty() {
             return Err(msg(
                 "MuScriptor transcription produced no instrument tracks",
@@ -269,7 +280,7 @@ pub fn run_pipeline(
             transcriber_label: "MuScriptor Small ONNX".to_owned(),
             detected_key,
             tempo_points,
-            warnings: Vec::new(),
+            warnings,
         });
     }
 
@@ -347,10 +358,14 @@ pub fn run_pipeline(
         // Batch 2: persist the isolated stem audio (and, for drums, a sampled
         // kit) while the buffers are still alive, for the review step.
         let audio_stem_path = save_stem_audio(config, stem.kind, &stem.audio, &slug, stamp);
-        let extracted_drum_kit = if config.save_audio_stems && stem.kind == StemKind::Drums {
-            super::extract_song_drum_kit(&title, &stem.audio, &output.notes)
-        } else {
-            None
+        let extracted_drum_kit = match &config.audio_staging_dir {
+            Some(staging) if stem.kind == StemKind::Drums => super::extract_song_drum_kit(
+                &staging.join("kits"),
+                &title,
+                &stem.audio,
+                &output.notes,
+            ),
+            _ => None,
         };
 
         // If "Other" clearly mixes sustained chords with an upper melody, split into 2 tracks!
@@ -588,7 +603,7 @@ mod tests {
                 frame_threshold: 0.25,
                 min_note_secs: 0.08,
             },
-            save_audio_stems: false,
+            audio_staging_dir: None,
             mode: TranscriptionMode::default(),
             prune_out_of_key_bleed: true,
         }
@@ -687,7 +702,7 @@ mod tests {
             enabled_stems: Vec::new(),
             backend: SeparatorBackend::LocalOnnx,
             transcription: TranscriptionConfig::default(),
-            save_audio_stems: false,
+            audio_staging_dir: None,
             mode: TranscriptionMode::default(),
             prune_out_of_key_bleed: true,
         };
@@ -705,7 +720,7 @@ mod tests {
                 endpoint: "https://stems.example.test/v1".to_owned(),
             },
             transcription: TranscriptionConfig::default(),
-            save_audio_stems: false,
+            audio_staging_dir: None,
             mode: TranscriptionMode::default(),
             prune_out_of_key_bleed: true,
         };

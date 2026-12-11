@@ -354,22 +354,31 @@ fn tempo_bytes(entry: &CachedTempoAudio) -> usize {
 /// queued job's cache key always matches the key later cycles look up —
 /// even when cycle 0 is unstretched and the first stretch is cycle 1.
 fn canonical_tempo_iters(requests: &[Option<crate::TempoClipRender>]) -> Vec<u64> {
-    requests
-        .iter()
-        .enumerate()
-        .map(|(iter, request)| match request {
+    canonical_iters_by_key(requests.iter().map(|request| {
+        request.as_ref().map(|request| {
+            (
+                request.source_start(),
+                request.spans.as_slice(),
+                request.stretch_mode,
+                request.pitch_semitones.to_bits(),
+            )
+        })
+    }))
+}
+
+/// For each iteration, the index of the first iteration with an equal key
+/// (itself when it is the first, or when it has no key). One hash lookup
+/// per iteration: a looped clip under a changing tempo can have thousands
+/// of distinct cycles, and the former scan over every earlier cycle made
+/// each schedule rebuild quadratic in the loop count.
+fn canonical_iters_by_key<K: std::hash::Hash + Eq>(
+    keys: impl Iterator<Item = Option<K>>,
+) -> Vec<u64> {
+    let mut first_seen: HashMap<K, u64> = HashMap::new();
+    keys.enumerate()
+        .map(|(iter, key)| match key {
             None => iter as u64,
-            Some(request) => (0..iter)
-                .find_map(|earlier| {
-                    requests[earlier].as_ref().and_then(|first| {
-                        (first.source_start() == request.source_start()
-                            && first.spans == request.spans
-                            && first.stretch_mode == request.stretch_mode
-                            && first.pitch_semitones.to_bits() == request.pitch_semitones.to_bits())
-                        .then_some(earlier as u64)
-                    })
-                })
-                .unwrap_or(iter as u64),
+            Some(key) => *first_seen.entry(key).or_insert(iter as u64),
         })
         .collect()
 }
@@ -1484,6 +1493,27 @@ mod tests {
         assert!(!stream_spec_changed(Some((48_000, 2)), 48_000, 2));
         assert!(stream_spec_changed(Some((48_000, 2)), 44_100, 2));
         assert!(stream_spec_changed(Some((48_000, 2)), 48_000, 1));
+    }
+
+    #[test]
+    fn canonical_iterations_map_each_repeat_to_its_first_occurrence() {
+        let keys = [
+            Some(1),
+            Some(2),
+            None,
+            Some(1),
+            Some(3),
+            Some(2),
+            None,
+            Some(1),
+        ];
+        assert_eq!(
+            canonical_iters_by_key(keys.into_iter()),
+            vec![0, 1, 2, 0, 4, 1, 6, 0]
+        );
+        // Linear even for thousands of distinct cycles (a tempo ramp).
+        let many = canonical_iters_by_key((0..100_000_u64).map(Some));
+        assert!(many.iter().enumerate().all(|(i, &c)| c == i as u64));
     }
 
     fn stereo_buffer(frames: usize) -> Arc<DecodedAudio> {

@@ -7910,6 +7910,144 @@ mod tests {
         drop(loaded);
     }
 
+    /// Renders `project` with one impulse (frame 256) on each track in
+    /// `sources` and a 37-frame latency test plug-in on each bus in
+    /// `latent`, and returns the output frames carrying signal plus the
+    /// engine's reported output latency.
+    fn impulse_arrivals(project: &Project, sources: &[u64], latent: &[u64]) -> (Vec<usize>, usize) {
+        use crate::clap_host::LoadedClapPlugin;
+        use daw_core::{DecodedAudio, ScheduledAudioClip};
+
+        let mut samples = vec![0.0; 512];
+        samples[256] = 0.5;
+        let buffer = Arc::new(DecodedAudio {
+            sample_rate: 48_000,
+            left: samples.clone(),
+            right: samples,
+            peaks: Vec::new(),
+        });
+        let schedule = AudioClipSchedule {
+            clips: sources
+                .iter()
+                .map(|&track_id| ScheduledAudioClip {
+                    track_id,
+                    clip_id: track_id,
+                    start_tick: 0,
+                    end_tick: 960,
+                    offset_secs: 0.0,
+                    gain: 1.0,
+                    fade_in_ticks: 0,
+                    fade_out_ticks: 0,
+                    fade_in_curve: daw_core::FadeCurve::EqualPower,
+                    fade_out_curve: daw_core::FadeCurve::EqualPower,
+                    playback_rate: 1.0,
+                    buffer: Arc::clone(&buffer),
+                })
+                .collect(),
+        };
+        let entry = crate::clap_host::tests::load_latency_entry();
+        let (mut engine, mut channels) =
+            AudioEngine::from_project_with_audio(48_000, project, schedule);
+        let mut loaded = Vec::new();
+        for &bus in latent {
+            let (plugin, node) = LoadedClapPlugin::load_from_entry(
+                &entry,
+                "/virtual/latency.clap",
+                "org.overdaw.test.latency",
+                "Test Delay",
+                ClapPluginRole::Effect(0),
+                48_000,
+                MAX_BLOCK_FRAMES,
+                None,
+            )
+            .unwrap();
+            channels
+                .clap_cmd_tx
+                .push(ClapTrackCommand::SetNode {
+                    track_id: bus,
+                    role: ClapPluginRole::Effect(0),
+                    node: Some(node),
+                })
+                .unwrap();
+            loaded.push(plugin);
+        }
+        channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+        let mut output = vec![0.0; 1024];
+        for block in output.chunks_mut(194) {
+            engine.render_interleaved_f32(block, 2);
+        }
+        let latency = engine.output_latency_frames();
+        let frames = output
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(_, frame)| frame.iter().any(|&sample| sample.abs() > 0.001))
+            .map(|(index, _)| index)
+            .collect();
+        drop(engine);
+        drop(loaded);
+        (frames, latency)
+    }
+
+    fn unity_project() -> (Project, u64) {
+        let mut project = Project::demo_4bar();
+        project.transport.loop_region.enabled = false;
+        project.master_volume = 1.0;
+        project.tracks[0].clips.clear();
+        project.tracks[0].volume = 1.0;
+        let dry = project.tracks[0].id;
+        (project, dry)
+    }
+
+    /// Flat case (already correct): a latent group and a dry sibling peak
+    /// together. Guards the reproductions below against a broken harness.
+    #[test]
+    fn pdc_flat_latent_group_aligns_with_a_dry_track() {
+        let (mut project, dry) = unity_project();
+        let grouped = project.add_track("Grouped").unwrap();
+        project.track_mut(grouped).unwrap().volume = 1.0;
+        let group = project.add_group_track("Bus").unwrap();
+        assert!(project.set_output_bus(grouped, Some(group)));
+        let (frames, latency) = impulse_arrivals(&project, &[dry, grouped], &[group]);
+        assert_eq!(latency, 37);
+        assert_eq!(frames, vec![256 + 37]);
+    }
+
+    /// Reproduction of the stage-latency defect (audit 2026-12-11, P1):
+    /// track --send--> return --output--> latent group. Correct PDC puts the
+    /// wet path and the dry track on the same frame; the stage model delays
+    /// the send by the group latency *and* runs it through the group.
+    #[test]
+    #[ignore = "known PDC defect: stage-based latency (Plan 5.1 phase 2 acceptance test)"]
+    fn pdc_return_into_latent_group_aligns_with_the_dry_track() {
+        let (mut project, dry) = unity_project();
+        let group = project.add_group_track("Bus").unwrap();
+        let ret = project.add_return_track("Return").unwrap();
+        assert!(project.set_send_level(dry, ret, 1.0));
+        assert!(project.set_output_bus(ret, Some(group)));
+        let (frames, latency) = impulse_arrivals(&project, &[dry], &[group]);
+        assert_eq!(latency, 37);
+        assert_eq!(frames, vec![256 + 37], "dry and wet arrive together");
+    }
+
+    /// Reproduction: two nested 37-frame groups and a parallel dry track.
+    /// The nested path is 74 frames late; every path must arrive at 74.
+    #[test]
+    #[ignore = "known PDC defect: stage-based latency (Plan 5.1 phase 2 acceptance test)"]
+    fn pdc_nested_latent_groups_align_with_a_parallel_track() {
+        let (mut project, dry) = unity_project();
+        let nested = project.add_track("Nested").unwrap();
+        project.track_mut(nested).unwrap().volume = 1.0;
+        let inner = project.add_group_track("Inner").unwrap();
+        let outer = project.add_group_track("Outer").unwrap();
+        assert!(project.set_output_bus(nested, Some(inner)));
+        assert!(project.set_output_bus(inner, Some(outer)));
+        let (frames, latency) = impulse_arrivals(&project, &[dry, nested], &[inner, outer]);
+        assert_eq!(latency, 74, "reported latency covers the whole path");
+        assert_eq!(frames, vec![256 + 74], "both paths arrive together");
+    }
+
     #[test]
     fn sidechain_tap_is_not_shifted_by_stage_compensation() {
         // Regression test: a sidechain trigger must not be delayed by the

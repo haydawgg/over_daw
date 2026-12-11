@@ -177,10 +177,7 @@ impl AudioTake {
             return Some(error);
         }
         match &mut self.journal {
-            Some(journal) => {
-                journal.sync(&self.samples);
-                journal.poll_error()
-            }
+            Some(journal) => journal.sync(&self.samples).or_else(|| journal.poll_error()),
             None => None,
         }
     }
@@ -1445,7 +1442,7 @@ impl DawApp {
             self.timeline.recording_peaks.clear();
             return;
         };
-        let mut journal_error: Option<String> = None;
+        let mut journal_errors: Vec<String> = Vec::new();
         match phase {
             RecordPhase::CountIn { .. } | RecordPhase::PreRoll { .. } => input.discard(),
             // Playback was requested but the engine has not started yet: nothing is being
@@ -1475,9 +1472,9 @@ impl DawApp {
                         take.dropped_seen = dropped;
                         take.started = true;
                     }
-                    if journal_error.is_none() {
-                        journal_error = take.sync_journal();
-                    }
+                    // Every take mirrors every drain; each failure is
+                    // reported (once) rather than only the first.
+                    journal_errors.extend(take.sync_journal());
                 };
                 apply(take, primary_map);
                 for (index, map) in &extra_maps {
@@ -1496,8 +1493,12 @@ impl DawApp {
             peaks.push(slice.iter().fold(0.0_f32, |peak, s| peak.max(s.abs())));
         }
         self.timeline.recording_sample_rate = take.sample_rate;
-        if let Some(error) = journal_error {
-            self.set_status(error, true, self.last_ui_time);
+        for error in journal_errors {
+            self.set_status(
+                format!("{error} — this take is no longer crash-protected"),
+                true,
+                self.last_ui_time,
+            );
         }
     }
 
@@ -1973,7 +1974,7 @@ impl DawApp {
             ui_time,
         ) {
             Ok(()) => {
-                self.commit_edit(&before, crate::edit::Sync::NONE);
+                self.commit_recorded_edit(&before, crate::edit::Sync::NONE);
                 Ok(())
             }
             Err(()) => Err(take),
@@ -2430,7 +2431,7 @@ impl DawApp {
             clip.control_events
                 .sort_by_key(|p| (p.tick, p.kind.order_key()));
         }
-        self.commit_edit(&before, crate::edit::Sync::NONE);
+        self.commit_recorded_edit(&before, crate::edit::Sync::NONE);
         self.selected_track_id = Some(track_id);
         self.selected_clip = Some(SelectedClip::Midi(clip_id));
         self.sync_sequence_to_engine();

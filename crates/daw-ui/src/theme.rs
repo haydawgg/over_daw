@@ -2180,9 +2180,7 @@ impl Widget for Slider<'_> {
                 });
                 if steps != 0.0 {
                     if let Some(step) = self.step.filter(|s| *s > 0.0) {
-                        // Stepped sliders move in whole steps: the 1%-of-range
-                        // nudge below would round straight back off.
-                        *self.value += steps.signum() * step;
+                        *self.value += stepped_nudge(steps, step, self.range.clone());
                     } else {
                         *self.value = self.denormalize(self.to_norm(*self.value) + steps * 0.01);
                     }
@@ -2665,6 +2663,18 @@ pub fn pulse(ctx: &egui::Context, hz: f64) -> f32 {
     (0.5 + 0.5 * (t * std::f64::consts::TAU).cos()) as f32
 }
 
+/// Keyboard nudge for a stepped slider: the same share of the range as an
+/// unstepped slider (1% per arrow press, 0.2% with Shift), rounded to whole
+/// steps but never less than one step, so Shift is finer than a plain press
+/// on large ranges, several presses in one frame all count, and a press can
+/// never round back to no movement on small ranges.
+fn stepped_nudge(steps: f32, step: f32, range: std::ops::RangeInclusive<f32>) -> f32 {
+    let span = (range.end() - range.start()).abs();
+    let whole = (steps * 0.01 * span / step).round();
+    let whole = if whole == 0.0 { steps.signum() } else { whole };
+    whole * step
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2900,5 +2910,19 @@ mod tests {
             );
         });
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn stepped_slider_nudges_respect_shift_and_press_count() {
+        // Small range: every press is at least one step, Shift included.
+        assert_eq!(stepped_nudge(1.0, 1.0, 0.0..=8.0), 1.0);
+        assert_eq!(stepped_nudge(0.2, 1.0, 0.0..=8.0), 1.0);
+        assert_eq!(stepped_nudge(-0.2, 1.0, 0.0..=8.0), -1.0);
+        // Large range: Shift is finer than a plain press.
+        assert_eq!(stepped_nudge(1.0, 1.0, 0.0..=1000.0), 10.0);
+        assert_eq!(stepped_nudge(0.2, 1.0, 0.0..=1000.0), 2.0);
+        // Two presses in one frame move twice as far.
+        assert_eq!(stepped_nudge(2.0, 1.0, 0.0..=1000.0), 20.0);
+        assert_eq!(stepped_nudge(0.4, 1.0, 0.0..=8.0), 1.0);
     }
 }

@@ -649,7 +649,9 @@ mod onnx_impl {
                 })
             };
 
-        #[allow(clippy::type_complexity)]
+        // `mut` is only used when a GPU execution-provider feature pushes a
+        // trial; the plain `onnx` build has none.
+        #[allow(clippy::type_complexity, unused_mut)]
         let mut trials: Vec<(&str, Box<dyn Fn() -> ort::ep::ExecutionProviderDispatch>)> =
             Vec::new();
         #[cfg(feature = "cuda")]

@@ -112,8 +112,28 @@ function Install-FromZip($plugin, $target) {
             if (-not (Test-Path -LiteralPath $source)) { throw "'$item' is missing from $($asset.Name)" }
             $leaf = Split-Path $item -Leaf
             $dest = Join-Path $target $leaf
-            if (Test-Path -LiteralPath $dest) { Remove-Item -LiteralPath $dest -Recurse -Force }
-            Copy-Item -LiteralPath $source -Destination $dest -Recurse -Force
+            # Stage beside the destination, then swap: a failed copy (disk
+            # full, file in use by a running host) must leave the working
+            # install in place rather than delete it first.
+            $suffix = [Guid]::NewGuid().ToString('N').Substring(0, 8)
+            $staged = Join-Path $target ".$leaf.overdaw-new-$suffix"
+            $backup = Join-Path $target ".$leaf.overdaw-old-$suffix"
+            try {
+                Copy-Item -LiteralPath $source -Destination $staged -Recurse -Force -ErrorAction Stop
+            } catch {
+                Remove-Item -LiteralPath $staged -Recurse -Force -ErrorAction SilentlyContinue
+                throw "could not stage $leaf (existing install left untouched): $_"
+            }
+            $hadOld = Test-Path -LiteralPath $dest
+            if ($hadOld) { Move-Item -LiteralPath $dest -Destination $backup -ErrorAction Stop }
+            try {
+                Move-Item -LiteralPath $staged -Destination $dest -ErrorAction Stop
+            } catch {
+                if ($hadOld) { Move-Item -LiteralPath $backup -Destination $dest -ErrorAction SilentlyContinue }
+                Remove-Item -LiteralPath $staged -Recurse -Force -ErrorAction SilentlyContinue
+                throw "could not replace $leaf (previous install restored): $_"
+            }
+            if ($hadOld) { Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue }
             Write-Host "  installed $dest" -ForegroundColor Green
         }
     } finally {

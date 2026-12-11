@@ -1,6 +1,13 @@
 use daw_core::ClapPluginConfig;
 use daw_engine::{DiscoveredClapPlugin, InstrumentChoice, InstrumentRole};
 
+/// Minimum score for an automatic match. Only a role-specific hit (a known
+/// synth/sampler for the role, or a drum plug-in for drums) clears it; a
+/// plug-in that merely *is* an instrument, or only gets the generic
+/// sample-player boost, does not — otherwise the only installed instrument
+/// would be assigned to every track whatever it sounds like.
+const MIN_MATCH_SCORE: i32 = 50;
+
 /// Picks the best matching installed third-party CLAP instrument for a detected `InstrumentRole`
 /// and GM program, preferring real third-party synths/samplers over built-ins when available.
 #[must_use]
@@ -27,7 +34,20 @@ pub(crate) fn match_installed_clap(
             .map(|f| f.to_ascii_lowercase())
             .collect();
         let has_feat = |needle: &str| feats.iter().any(|f| f == needle);
-        let text_has = |needle: &str| name.contains(needle) || desc.contains(needle);
+        let words: Vec<&str> = name
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .chain(desc.split(|c: char| !c.is_ascii_alphanumeric()))
+            .filter(|w| !w.is_empty())
+            .collect();
+        // Short tokens ("ep", "fm") only count as whole words: a substring
+        // test would match "deep", "step", "chfm"... and mis-assign plug-ins.
+        let text_has = |needle: &str| {
+            if needle.len() <= 3 && !needle.contains(' ') && !needle.contains('-') {
+                words.contains(&needle)
+            } else {
+                name.contains(needle) || desc.contains(needle)
+            }
+        };
 
         let mut score: i32 = 1; // baseline for any third-party instrument
 
@@ -122,7 +142,7 @@ pub(crate) fn match_installed_clap(
             }
         }
 
-        if best.is_none_or(|(best_score, _)| score > best_score) {
+        if score >= MIN_MATCH_SCORE && best.is_none_or(|(best_score, _)| score > best_score) {
             best = Some((score, plugin));
         }
     }
@@ -184,6 +204,45 @@ mod tests {
         ];
         let matched = match_installed_clap(InstrumentRole::Electronic808Kit, 0, &discovered);
         assert_eq!(matched_name(matched).as_deref(), Some("ChowKick"));
+    }
+
+    #[test]
+    fn an_unrelated_lone_instrument_is_not_auto_assigned() {
+        // The only installed instrument is a generic one with no evidence
+        // it suits the role: no match (the caller falls back to GM/built-in).
+        let discovered = vec![plugin("Mystery Box", "com.example.box", &["instrument"])];
+        for role in [
+            InstrumentRole::AcousticPiano,
+            InstrumentRole::SynthBass,
+            InstrumentRole::StringsPad,
+            InstrumentRole::SynthLead,
+        ] {
+            assert!(
+                match_installed_clap(role, 0, &discovered).is_none(),
+                "{role:?}"
+            );
+        }
+        // A sampler alone (generic boost) is not enough either for a role
+        // it has no specific evidence for.
+        let discovered = vec![plugin(
+            "Some Sampler",
+            "com.example.s",
+            &["instrument", "sampler"],
+        )];
+        assert!(match_installed_clap(InstrumentRole::SynthBass, 38, &discovered).is_none());
+        // Substrings of short tokens do not count ("Deep" is not "EP").
+        let discovered = vec![plugin("Deep Space", "com.example.deep", &["instrument"])];
+        assert!(match_installed_clap(InstrumentRole::ElectricPiano, 4, &discovered).is_none());
+        let discovered = vec![plugin("Retro EP", "com.example.ep", &["instrument"])];
+        assert_eq!(
+            matched_name(match_installed_clap(
+                InstrumentRole::ElectricPiano,
+                4,
+                &discovered
+            ))
+            .as_deref(),
+            Some("Retro EP")
+        );
     }
 
     #[test]

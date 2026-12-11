@@ -41,7 +41,15 @@ impl Biquad {
             + self.b2 * f64::from(state.x2)
             - self.a1 * f64::from(state.y1)
             - self.a2 * f64::from(state.y2);
-        let out = out as f32;
+        // Flush denormals (and any non-finite value) like the other engine
+        // filters (`fx::flush_denormal`): after silence the feedback state
+        // decays into subnormal floats, which are pathologically slow on
+        // x86 and contribute nothing (< -360 dBFS) to the measurement.
+        let out = if !out.is_finite() || out.abs() < 1e-18 {
+            0.0
+        } else {
+            out as f32
+        };
         state.x2 = state.x1;
         state.x1 = input;
         state.y2 = state.y1;
@@ -357,5 +365,23 @@ mod tests {
             (mixed - loud_only).abs() < 1.0,
             "gated integrated {mixed} should track loud-only {loud_only}"
         );
+    }
+
+    #[test]
+    fn biquad_state_never_goes_subnormal_after_silence() {
+        let filter = Biquad::shelf(48_000.0);
+        let mut state = BiquadState::default();
+        filter.process(&mut state, 1.0);
+        for _ in 0..200_000 {
+            let out = filter.process(&mut state, 0.0);
+            assert!(out == 0.0 || out.is_normal(), "subnormal output {out:e}");
+            assert!(state.y1 == 0.0 || state.y1.is_normal());
+            assert!(state.y2 == 0.0 || state.y2.is_normal());
+        }
+        assert_eq!(state.y1, 0.0, "decayed to exact silence");
+        // Non-finite input cannot poison the state either.
+        let mut state = BiquadState::default();
+        assert_eq!(filter.process(&mut state, f32::NAN), 0.0);
+        assert!(filter.process(&mut state, 0.5).is_finite());
     }
 }
