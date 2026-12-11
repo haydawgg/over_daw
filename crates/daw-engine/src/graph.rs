@@ -451,6 +451,7 @@ impl TrackChannel {
         let (gl, gr) = self.target_gains(any_solo, self.solo);
         self.current_gain_l = gl;
         self.current_gain_r = gr;
+        self.current_gate = self.target_gate(any_solo, self.solo);
         self.block_peak_l = 0.0;
         self.block_peak_r = 0.0;
         self.chunk_peak_l = 0.0;
@@ -496,17 +497,19 @@ impl TrackChannel {
         }
     }
 
-    fn target_gains(&self, any_solo: bool, solo_audible: bool) -> (f32, f32) {
-        let gate = self.target_gate(any_solo, solo_audible);
+    fn target_gains(&self, _any_solo: bool, _solo_audible: bool) -> (f32, f32) {
+        // Mute/solo is applied once by `current_gate` (see the render loop);
+        // folding it in here as well squared the gate and made reused slots
+        // fade in at the wrong level.
         if self.frozen {
-            return (gate, gate);
+            return (1.0, 1.0);
         }
         if self.is_group || self.is_return {
             // Stereo buses pass audio through: unity at center pan and
             // never above 1.0 per channel. Constant-power law here cost
             // every group bus 3 dB at pan 0.
             let pan = self.auto_pan.unwrap_or(self.pan).clamp(-1.0, 1.0);
-            let g = self.auto_volume.unwrap_or(self.volume) * gate;
+            let g = self.auto_volume.unwrap_or(self.volume);
             return (
                 g * (1.0 - pan).clamp(0.0, 1.0),
                 g * (1.0 + pan).clamp(0.0, 1.0),
@@ -522,7 +525,7 @@ impl TrackChannel {
         if pan_r < 1e-6 {
             pan_r = 0.0;
         }
-        let g = self.auto_volume.unwrap_or(self.volume) * gate;
+        let g = self.auto_volume.unwrap_or(self.volume);
         (g * pan_l, g * pan_r)
     }
 }
@@ -975,13 +978,14 @@ impl TrackMixer {
             .any(|c| c.in_use && c.solo && !c.is_return)
     }
 
-    /// Whether `slot` stays audible under solo: itself soloed, any soloed
-    /// descendant member, any soloed ancestor bus, or a bus fed through a
-    /// return receiving from an audible track. Fixed-point walk over the
-    /// whole routing graph so nested groups stay audible. Allocation-free
-    /// (the cycle guard is a `u64` bitmask over channel slots, and
-    /// `MAX_TRACKS` is 64) because this runs on the audio thread's
-    /// control path twin in `daw-core`.
+    /// Whether `slot` stays audible under solo. Two passes so soloing one
+    /// member of a group never un-mutes its siblings:
+    /// 1. downward from explicitly soloed buses to all their descendants;
+    /// 2. upward from that set through `output_bus` and active sends to the
+    ///    ancestor buses/returns that must render it.
+    ///
+    /// Allocation-free (the set is a `u64` bitmask over channel slots and
+    /// `MAX_TRACKS` is 64), so this can run on the audio control path.
     fn solo_audible(&self, slot: &TrackChannel) -> bool {
         if slot.solo {
             return true;
@@ -1015,20 +1019,31 @@ impl TrackMixer {
         if audible == 0 {
             return false;
         }
+        // Pass 1: a soloed bus brings all of its descendants with it.
         loop {
-            if (audible >> own) & 1 == 1 {
-                return true;
+            let before = audible;
+            for (index, channel) in self.channels.iter().enumerate().take(64) {
+                if !channel.in_use || (audible >> index) & 1 == 1 || channel.output_bus == 0 {
+                    continue;
+                }
+                if slot_of(channel.output_bus).is_some_and(|parent| (audible >> parent) & 1 == 1) {
+                    audible |= 1_u64 << index;
+                }
             }
+            if audible == before {
+                break;
+            }
+        }
+        // Pass 2: every bus/return that carries an audible signal must open,
+        // but opening it must not pull its other children in (pass 1 is over).
+        loop {
             let before = audible;
             for (index, channel) in self.channels.iter().enumerate().take(64) {
                 if !channel.in_use || (audible >> index) & 1 == 1 {
                     continue;
                 }
-                let ancestor_audible = channel.output_bus != 0
-                    && slot_of(channel.output_bus)
-                        .is_some_and(|ancestor| (audible >> ancestor) & 1 == 1);
-                let descendant_audible = (channel.is_group || channel.is_return)
-                    && self.channels.iter().enumerate().take(64).any(|(i, other)| {
+                let ancestor_of_audible =
+                    self.channels.iter().enumerate().take(64).any(|(i, other)| {
                         other.in_use
                             && (audible >> i) & 1 == 1
                             && other.output_bus == channel.track_id
@@ -1036,15 +1051,18 @@ impl TrackMixer {
                 let fed_by_audible = self.channels.iter().enumerate().take(64).any(|(i, other)| {
                     other.in_use
                         && (audible >> i) & 1 == 1
-                        && other.sends.iter().any(|&(return_id, level, _)| {
-                            return_id == channel.track_id && level > 0.0
-                        })
+                        && other.sends.iter().enumerate().any(
+                            |(send_index, &(return_id, level, _))| {
+                                return_id == channel.track_id
+                                    && (level > 0.0 || other.auto_sends[send_index].is_some())
+                            },
+                        )
                 });
-                if ancestor_audible || descendant_audible || fed_by_audible {
+                if ancestor_of_audible || fed_by_audible {
                     audible |= 1_u64 << index;
                 }
             }
-            if audible == before || audible == u64::MAX {
+            if audible == before {
                 break;
             }
         }
@@ -2560,8 +2578,8 @@ impl NoteSink for TrackMixer {
                         // The sidechain tap is the same post-fader signal
                         // before compensation (snapshotted above).
                         if sidechain_tapped {
-                            slot.sc_tap_l[i] *= slot.current_gain_l;
-                            slot.sc_tap_r[i] *= slot.current_gain_r;
+                            slot.sc_tap_l[i] *= slot.current_gate * slot.current_gain_l;
+                            slot.sc_tap_r[i] *= slot.current_gate * slot.current_gain_r;
                         }
                     }
                     // Sends: tap at `out_time`, scale, delay each edge to its
@@ -2783,6 +2801,10 @@ pub struct AudioEngine {
     /// Per-pitch bitmask of mixer channel slots currently holding a live
     /// note (bit `slot_idx` = `mixer.channels[slot_idx]`).
     midi_held_mask: [u64; 128],
+    /// Slots that received a live sustain-pedal down (bit `slot_idx`). A
+    /// hardware All-Notes-Off releases the pedal only where live gear or the
+    /// armed target actually latched it, never on sequenced tracks.
+    live_damper_mask: u64,
     telemetry: Arc<SharedTelemetry>,
     garbage_tx: Producer<Garbage>,
     garbage_overflow: [Option<Garbage>; GARBAGE_OVERFLOW_SLOTS],
@@ -2868,7 +2890,12 @@ impl AudioEngine {
             growable,
         );
 
-        let initial_armed = project.tracks.first().map_or(1, |t| t.id);
+        let initial_armed = project
+            .tracks
+            .iter()
+            .find(|t| t.armed)
+            .or_else(|| project.tracks.first())
+            .map_or(1, |t| t.id);
         engine
             .armed_track_id
             .store(initial_armed, Ordering::Relaxed);
@@ -2907,6 +2934,14 @@ impl AudioEngine {
                 .mixer
                 .set_modulators(track.id, &track.fixed_modulators());
             engine.mixer.set_note_fx(track.id, &track.fixed_note_fx());
+            if let Some(slot) = engine.mixer.find_slot_mut(track.id) {
+                // MIDI routing is part of the project, not UI-only state:
+                // a rebuilt/offline engine must hear the same port channels
+                // and armed live track as the live one.
+                slot.midi_in_channel = track.midi_input_channel.map(|c| c.min(15));
+                slot.midi_out_channel = track.midi_output_channel.min(15);
+                slot.midi_armed = track.armed;
+            }
         }
         engine.master_mono = project.master_mono;
         engine.master_mono_current = if project.master_mono { 1.0 } else { 0.0 };
@@ -2927,14 +2962,16 @@ impl AudioEngine {
             });
         engine.mixer.snap_all_gains();
         // Start on the automated master value so the first block doesn't
-        // fade from the static fader.
+        // fade from the static fader, but keep the static fader as the
+        // target: clearing the lane must return to `master_volume`, not to
+        // the automation value latched at tick 0.
         if let Some(value) = daw_core::automation_value(
             sequencer.master_volume_automation(),
             sequencer.tick_delayed_by(engine.output_latency_frames() as u64),
         ) {
             let mv = sanitize_volume(value);
             engine.current_master_gain = mv;
-            engine.target_master_gain = mv;
+            engine.auto_master_volume = Some(mv);
         }
 
         engine.publish_telemetry(0.0, 0.0);
@@ -2994,6 +3031,7 @@ impl AudioEngine {
             consumed_midi_ccs: [[0; 2]; 16],
             armed_track_id: Arc::clone(&armed_track_id),
             midi_held_mask: [0; 128],
+            live_damper_mask: 0,
             telemetry: Arc::clone(&telemetry),
             garbage_tx,
             garbage_overflow: std::array::from_fn(|_| None),
@@ -3332,6 +3370,37 @@ impl AudioEngine {
                         }
                     }
                 }
+            }
+
+            // Master fader and mono check apply to the instrument mix only:
+            // the metronome and sample preview are monitor signals and must
+            // not move LUFS, master peaks, the fader reading, or mono.
+            let mono_target = if self.master_mono && !self.mixer.stem_taps_active() {
+                1.0
+            } else {
+                0.0
+            };
+            for i in 0..chunk_frames {
+                self.current_master_gain +=
+                    (target_master - self.current_master_gain) * self.gain_smooth_coeff;
+                let l = self.scratch_left[i] * self.current_master_gain;
+                let r = self.scratch_right[i] * self.current_master_gain;
+                self.master_mono_current +=
+                    (mono_target - self.master_mono_current) * self.gain_smooth_coeff;
+                let (l, r) = if self.master_mono_current > 0.0 {
+                    let m = 0.5 * (l + r);
+                    let a = self.master_mono_current;
+                    (l + (m - l) * a, r + (m - r) * a)
+                } else {
+                    (l, r)
+                };
+                peak_left = peak_left.max(l.abs());
+                peak_right = peak_right.max(r.abs());
+                self.loudness.push_frame(l, r);
+                self.scratch_left[i] = l;
+                self.scratch_right[i] = r;
+            }
+            if !self.mixer.stem_taps_active() {
                 let latency = self.output_latency_frames();
                 self.mixer.metronome.mix_into(
                     &mut self.scratch_left,
@@ -3358,31 +3427,7 @@ impl AudioEngine {
             }
 
             for i in 0..chunk_frames {
-                self.current_master_gain +=
-                    (target_master - self.current_master_gain) * self.gain_smooth_coeff;
-
-                let l = self.scratch_left[i] * self.current_master_gain;
-                let r = self.scratch_right[i] * self.current_master_gain;
-                // Master mono check, smoothed in/out, before soft-clipping.
-                let mono_target = if self.master_mono && !self.mixer.stem_taps_active() {
-                    1.0
-                } else {
-                    0.0
-                };
-                self.master_mono_current +=
-                    (mono_target - self.master_mono_current) * self.gain_smooth_coeff;
-                let (l, r) = if self.master_mono_current > 0.0 {
-                    let m = 0.5 * (l + r);
-                    let a = self.master_mono_current;
-                    (l + (m - l) * a, r + (m - r) * a)
-                } else {
-                    (l, r)
-                };
-
-                peak_left = peak_left.max(l.abs());
-                peak_right = peak_right.max(r.abs());
-                self.loudness.push_frame(l, r);
-
+                let (l, r) = (self.scratch_left[i], self.scratch_right[i]);
                 let (l, r) = if self.output_soft_clip && !self.mixer.stem_taps_active() {
                     (soft_clip(l), soft_clip(r))
                 } else {
@@ -3708,6 +3753,7 @@ impl AudioEngine {
                     for &track_id in &all_ids[..all_count] {
                         self.mixer.control_change(track_id, 64, 0, NoteSource::Live);
                     }
+                    self.live_damper_mask = 0;
                 } else if cc == 64 {
                     // Pedal-down: current targets plus every track still
                     // holding a live note.
@@ -3734,6 +3780,15 @@ impl AudioEngine {
                     for &track_id in &broadcast[..broadcast_count] {
                         self.mixer
                             .control_change(track_id, cc, value, NoteSource::Live);
+                        if let Some(slot_index) = self
+                            .mixer
+                            .channels
+                            .iter()
+                            .position(|slot| slot.in_use && slot.track_id == track_id)
+                        {
+                            self.live_damper_mask |=
+                                1_u64.checked_shl(slot_index as u32).unwrap_or(0);
+                        }
                     }
                 } else {
                     for &track_id in &targets[..count] {
@@ -3748,17 +3803,36 @@ impl AudioEngine {
                 }
             }
             LiveMidiEvent::AllNotesOff => {
-                for index in 0..self.mixer.channels.len() {
-                    if self.mixer.channels[index].in_use {
-                        let track_id = self.mixer.channels[index].track_id;
-                        self.mixer.control_change(track_id, 64, 0, NoteSource::Live);
+                // Release the live pedal only on slots that actually latched
+                // it (or are targets of this panic). A sequenced instrument
+                // with its own clip-automated CC 64 must keep sustaining.
+                let mut pedal_mask = self.live_damper_mask;
+                for &track_id in &targets[..count] {
+                    if let Some(slot_index) = self
+                        .mixer
+                        .channels
+                        .iter()
+                        .position(|slot| slot.in_use && slot.track_id == track_id)
+                    {
+                        pedal_mask |= 1_u64.checked_shl(slot_index as u32).unwrap_or(0);
                     }
                 }
-                for slot in &mut self.mixer.channels {
-                    if slot.in_use {
-                        slot.synth.set_damper(false);
+                let mut pedal_ids = [0_u64; MAX_TRACKS];
+                let mut pedal_count = 0_usize;
+                for (slot_index, slot) in self.mixer.channels.iter().enumerate() {
+                    if pedal_mask >> slot_index & 1 != 0
+                        && slot.in_use
+                        && slot.track_id != 0
+                        && pedal_count < pedal_ids.len()
+                    {
+                        pedal_ids[pedal_count] = slot.track_id;
+                        pedal_count += 1;
                     }
                 }
+                for &track_id in &pedal_ids[..pedal_count] {
+                    self.mixer.control_change(track_id, 64, 0, NoteSource::Live);
+                }
+                self.live_damper_mask = 0;
                 for (pitch, mask) in self.midi_held_mask.iter_mut().enumerate() {
                     let held_mask = std::mem::take(mask);
                     let mut held_ids = [0_u64; MAX_TRACKS];
@@ -3797,6 +3871,7 @@ impl AudioEngine {
                 }
                 Command::AllNotesOff => {
                     self.midi_held_mask.fill(0);
+                    self.live_damper_mask = 0;
                     self.mixer.all_notes_off();
                 }
                 Command::SetPlaying(playing) => {
@@ -5819,6 +5894,68 @@ mod tests {
     }
 
     #[test]
+    fn master_automation_build_keeps_the_static_fader_as_target() {
+        // Audit #23: a tick-0 automation value must not replace the fader
+        // target, or disabling the lane keeps the old automated level.
+        use daw_core::{AutomationLane, AutomationPoint};
+        let mut project = Project::demo_4bar();
+        project.master_volume = 0.8;
+        project.master_volume_automation = AutomationLane {
+            enabled: true,
+            points: vec![AutomationPoint {
+                tick: 0,
+                value: 0.2,
+                curve: 0.0,
+            }],
+        };
+        let (engine, _channels) = AudioEngine::from_project(48_000, &project);
+        assert!((engine.current_master_gain - 0.2).abs() < 1e-4);
+        assert!(
+            (engine.target_master_gain - 0.8).abs() < 1e-4,
+            "static master fader stays the fallback target"
+        );
+        assert_eq!(engine.auto_master_volume, Some(0.2));
+    }
+
+    #[test]
+    fn metronome_and_preview_do_not_move_master_metering() {
+        // Audit #24: the click is a monitor signal; it must not register as
+        // programme material on the master meters or LUFS.
+        let mut project = Project::demo_4bar();
+        for track in &mut project.tracks {
+            track.clips.clear();
+            track.audio_clips.clear();
+        }
+        let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+        channels
+            .cmd_tx
+            .push(Command::SetMetronome {
+                enabled: true,
+                gain: 0.8,
+            })
+            .unwrap();
+        channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+        let mut buf = vec![0.0_f32; 512 * 2];
+        let mut click_peak = 0.0_f32;
+        for _ in 0..30 {
+            engine.render_interleaved_f32(&mut buf, 2);
+            click_peak = buf.iter().fold(click_peak, |p, s| p.max(s.abs()));
+        }
+        assert!(
+            click_peak > 0.01,
+            "metronome is still audible: {click_peak}"
+        );
+        let snapshot = channels.telemetry.read_and_reset_peaks();
+        assert_eq!(snapshot.peak_left, 0.0);
+        assert_eq!(snapshot.peak_right, 0.0);
+        assert!(
+            !snapshot.integrated_lufs.is_finite(),
+            "silence + click must stay gated: {}",
+            snapshot.integrated_lufs
+        );
+    }
+
+    #[test]
     fn from_project_prevents_block0_solo_bleed_and_filter_transient() {
         // 1. Solo bleed check: Track 1 has a note at tick 0, Track 2 is soloed.
         // Block 0 must emit zero sound from Track 1 immediately at startup.
@@ -5957,6 +6094,103 @@ mod tests {
     }
 
     #[test]
+    fn soloing_a_group_member_keeps_its_siblings_silent() {
+        // Audit #1: solo used to propagate back down from the group, so
+        // soloing Kick also un-muted Snare.
+        let mut project = Project::demo_4bar();
+        let kick = project.tracks[0].id;
+        project.tracks[0].name = "Kick".to_owned();
+        project.tracks[0].clips.clear();
+        project.tracks[0].pan = -1.0;
+        let snare = project.add_track("Snare").unwrap();
+        project.track_mut(snare).unwrap().pan = 1.0;
+        let group = project.add_group_track("Drums").unwrap();
+        assert!(project.set_output_bus(kick, Some(group)));
+        assert!(project.set_output_bus(snare, Some(group)));
+        for (track, pitch) in [(kick, 60_u8), (snare, 67_u8)] {
+            let clip = project.add_clip(track, "Loop", 0, 15_360).unwrap();
+            project
+                .add_note(track, clip, pitch, 100, 0, 15_360)
+                .unwrap();
+        }
+        project.track_mut(kick).unwrap().solo = true;
+
+        // Model twin agrees with the engine walk.
+        let tracks = project.tracks.clone();
+        assert!(daw_core::Track::solo_audible(&project.tracks[0], &tracks));
+        assert!(!daw_core::Track::solo_audible(
+            project.track(snare).unwrap(),
+            &tracks
+        ));
+        assert!(daw_core::Track::solo_audible(
+            project.track(group).unwrap(),
+            &tracks
+        ));
+
+        let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+        let _ = channels.cmd_tx.push(Command::SetPlaying(true));
+        let mut buf = vec![0.0_f32; 512 * 2];
+        let mut peak_l = 0.0_f32;
+        let mut peak_r = 0.0_f32;
+        for _ in 0..20 {
+            engine.render_interleaved_f32(&mut buf, 2);
+            let (pairs, _) = buf.as_chunks::<2>();
+            peak_l = pairs.iter().map(|f| f[0].abs()).fold(peak_l, f32::max);
+            peak_r = pairs.iter().map(|f| f[1].abs()).fold(peak_r, f32::max);
+        }
+        assert!(peak_l > 0.01, "soloed Kick is audible, got {peak_l}");
+        assert!(
+            peak_r < 1e-4,
+            "sibling Snare must stay silent under Kick solo, got {peak_r}"
+        );
+    }
+
+    #[test]
+    fn solo_upward_through_return_does_not_open_group_siblings() {
+        // Audit #1 second case: Track A (solo) -> Return -> Group must be
+        // audible, while unrelated Track B -> Group stays silent.
+        let mut project = Project::demo_4bar();
+        let a = project.tracks[0].id;
+        project.tracks[0].clips.clear();
+        project.tracks[0].pan = -1.0;
+        let b = project.add_track("B").unwrap();
+        project.track_mut(b).unwrap().pan = 1.0;
+        let bus = project.add_return_track("FX").unwrap();
+        let group = project.add_group_track("Out").unwrap();
+        assert!(project.set_output_bus(bus, Some(group)));
+        assert!(project.set_output_bus(b, Some(group)));
+        assert!(project.set_send_level(a, bus, 1.0));
+        for (track, pitch) in [(a, 60_u8), (b, 67_u8)] {
+            let clip = project.add_clip(track, "Loop", 0, 15_360).unwrap();
+            project
+                .add_note(track, clip, pitch, 100, 0, 15_360)
+                .unwrap();
+        }
+        project.track_mut(a).unwrap().solo = true;
+
+        let tracks = project.tracks.clone();
+        assert!(daw_core::Track::solo_audible(&project.tracks[0], &tracks));
+        assert!(
+            !daw_core::Track::solo_audible(project.track(b).unwrap(), &tracks),
+            "B feeds the same group but is not a descendant of the soloed A"
+        );
+
+        let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+        let _ = channels.cmd_tx.push(Command::SetPlaying(true));
+        let mut buf = vec![0.0_f32; 512 * 2];
+        let mut peak_r = 0.0_f32;
+        for _ in 0..20 {
+            engine.render_interleaved_f32(&mut buf, 2);
+            let (pairs, _) = buf.as_chunks::<2>();
+            peak_r = pairs.iter().map(|f| f[1].abs()).fold(peak_r, f32::max);
+        }
+        assert!(
+            peak_r < 1e-4,
+            "unrelated Track B must stay silent, got {peak_r}"
+        );
+    }
+
+    #[test]
     fn sends_feed_return_tracks_post_fader_and_returns_are_solo_safe() {
         // Returns the (return track peak, master peak) after a sustained note.
         let render = |send: f32, solo_lead: bool, mute_lead: bool| {
@@ -5996,6 +6230,85 @@ mod tests {
         assert!(solo_bus > 0.01, "soloing a track keeps its return audible");
         let (muted_bus, _) = render(1.0, false, true);
         assert_eq!(muted_bus, 0.0, "sends are post-fader");
+    }
+
+    #[test]
+    fn hardware_all_notes_off_does_not_latch_sequenced_sustain() {
+        // Audit #16: CC 123 from hardware must release the live pedal only on
+        // tracks that received it, never broadcast CC 64 = 0 to sequenced gear.
+        let mut project = Project::demo_4bar();
+        let sequenced = project.tracks[0].id;
+        project.tracks[0].armed = false;
+        project.tracks[0].midi_output_channel = 1;
+        let live = project.add_track("Live").unwrap();
+        project.track_mut(live).unwrap().armed = true;
+        project.track_mut(live).unwrap().midi_output_channel = 2;
+        let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+        for track in [sequenced, live] {
+            channels
+                .cmd_tx
+                .push(Command::SetTrackMidiOutput {
+                    track_id: track,
+                    port_index: Some(0),
+                    channel: if track == sequenced { 1 } else { 2 },
+                })
+                .unwrap();
+        }
+        let mut buf = vec![0.0_f32; 64 * 2];
+        engine.render_interleaved_f32(&mut buf, 2);
+        while channels.midi_out_rx.pop().is_ok() {}
+
+        let _ = push_live(
+            &mut channels,
+            LiveMidiEvent::ControlChange { cc: 64, value: 127 },
+        );
+        engine.render_interleaved_f32(&mut buf, 2);
+        while channels.midi_out_rx.pop().is_ok() {}
+
+        let _ = push_live(&mut channels, LiveMidiEvent::AllNotesOff);
+        engine.render_interleaved_f32(&mut buf, 2);
+        let mut sent = Vec::new();
+        while let Ok(packet) = channels.midi_out_rx.pop() {
+            sent.push(packet.bytes);
+        }
+        assert!(
+            !sent
+                .iter()
+                .any(|bytes| bytes[0] & 0xF0 == 0xB0 && bytes[1] == 64 && bytes[0] & 0x0F == 1),
+            "sequenced track 1 must not hear a live pedal-up: {sent:?}"
+        );
+        assert!(
+            sent.iter()
+                .any(|bytes| bytes[0] & 0xF0 == 0xB0 && bytes[1] == 64 && bytes[0] & 0x0F == 2),
+            "the live track's own pedal releases: {sent:?}"
+        );
+    }
+
+    #[test]
+    fn muted_slot_keeps_fader_level_and_snaps_its_gate() {
+        // Audit #16: the gate must not be folded into the fader gain (it was
+        // applied twice) and a reused slot must start with the right gate.
+        let mut project = Project::demo_4bar();
+        project.tracks[0].muted = true;
+        let other = project.add_track("Other").unwrap();
+        project.track_mut(other).unwrap().solo = true;
+        let (engine, _channels) = AudioEngine::from_project(48_000, &project);
+        let muted = engine
+            .mixer
+            .channels
+            .iter()
+            .find(|c| c.in_use && c.track_id == project.tracks[0].id)
+            .unwrap();
+        assert_eq!(muted.current_gate, 0.0);
+        assert!(muted.current_gain_l > 0.0, "fader level is not the gate");
+        let soloed = engine
+            .mixer
+            .channels
+            .iter()
+            .find(|c| c.in_use && c.track_id == other)
+            .unwrap();
+        assert_eq!(soloed.current_gate, 1.0);
+        assert!(soloed.current_gain_l > 0.0);
     }
 
     #[test]
@@ -6048,6 +6361,8 @@ mod tests {
     fn live_midi_events_route_to_armed_track_allocation_free() {
         let mut project = Project::demo_4bar();
         project.tracks[0].pan = -1.0; // Track 1 hard left
+        // Build copies project arm state now; only Track Two is armed here.
+        project.tracks[0].armed = false;
         let t2 = project.add_track("Track Two").unwrap();
         project.track_mut(t2).unwrap().pan = 1.0; // Track 2 hard right
 

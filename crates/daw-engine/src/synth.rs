@@ -40,6 +40,10 @@ struct Voice {
     last_sample: f32,
     declick_level: f32,
     stage: EnvStage,
+    /// This voice's note-off was latched by the sustain pedal and is waiting
+    /// for pedal-up. Per-voice so an older pedal-held note on the same pitch
+    /// is never released early by a re-strike.
+    sustained: bool,
 }
 
 impl Voice {
@@ -58,6 +62,7 @@ impl Voice {
             last_sample: 0.0,
             declick_level: 0.0,
             stage: EnvStage::Idle,
+            sustained: false,
         }
     }
 }
@@ -96,10 +101,8 @@ pub struct Synth {
     declick_decay: f32,
     voice_gain: f32,
     live_damper: bool,
-    live_sustained: [bool; 128],
     live_bend_ratio: f64,
     seq_damper: bool,
-    seq_sustained: [bool; 128],
     seq_bend_ratio: f64,
     trigger_counter: u64,
 }
@@ -120,10 +123,8 @@ impl Synth {
             declick_decay: compute_decay_factor(0.003, sr),
             voice_gain: 0.25,
             live_damper: false,
-            live_sustained: [false; 128],
             live_bend_ratio: 1.0,
             seq_damper: false,
-            seq_sustained: [false; 128],
             seq_bend_ratio: 1.0,
             trigger_counter: 0,
         }
@@ -204,14 +205,8 @@ impl Synth {
         let velocity_gain = f32::from(vel) / 127.0;
         let mut phase_inc = midi_note_to_freq(pitch) / f64::from(self.sample_rate);
         match source {
-            NoteSource::Live => {
-                self.live_sustained[pitch as usize] = false;
-                phase_inc *= self.live_bend_ratio;
-            }
-            NoteSource::Sequencer => {
-                self.seq_sustained[pitch as usize] = false;
-                phase_inc *= self.seq_bend_ratio;
-            }
+            NoteSource::Live => phase_inc *= self.live_bend_ratio,
+            NoteSource::Sequencer => phase_inc *= self.seq_bend_ratio,
         }
         self.trigger_counter = self.trigger_counter.saturating_add(1);
         let age = self.trigger_counter;
@@ -235,6 +230,7 @@ impl Synth {
             v.phase_inc = phase_inc;
             v.age = age;
             v.stage = EnvStage::Attack;
+            v.sustained = false;
             return;
         }
 
@@ -292,21 +288,30 @@ impl Synth {
         v.phase_inc = phase_inc;
         v.release_start_level = 0.0;
         v.stage = EnvStage::Attack;
+        v.sustained = false;
     }
 
     /// Releases active voices matching `(source, note_id)` for sequencer or `(source, pitch)` for live.
     pub fn note_off(&mut self, pitch: u8, source: NoteSource, note_id: Option<u64>) {
         let pitch = pitch.min(127);
-        match source {
-            NoteSource::Live if self.live_damper => {
-                self.live_sustained[pitch as usize] = true;
-                return;
+        let damper = match source {
+            NoteSource::Live => self.live_damper,
+            NoteSource::Sequencer => self.seq_damper,
+        };
+        if damper {
+            for v in &mut self.voices {
+                if !v.active || v.source != source || v.stage == EnvStage::Idle {
+                    continue;
+                }
+                let matches = match (source, note_id) {
+                    (NoteSource::Sequencer, Some(id)) => v.note_id == id,
+                    _ => v.pitch == pitch,
+                };
+                if matches {
+                    v.sustained = true;
+                }
             }
-            NoteSource::Sequencer if self.seq_damper => {
-                self.seq_sustained[pitch as usize] = true;
-                return;
-            }
-            _ => {}
+            return;
         }
         for v in &mut self.voices {
             if !v.active
@@ -321,6 +326,7 @@ impl Synth {
                 _ => v.pitch == pitch,
             };
             if matches {
+                v.sustained = false;
                 v.release_start_level = v.env_level.max(1e-5);
                 v.stage = EnvStage::Release;
             }
@@ -335,6 +341,7 @@ impl Synth {
                 && v.stage != EnvStage::Release
                 && v.stage != EnvStage::Idle
             {
+                v.sustained = false;
                 v.release_start_level = v.env_level.max(1e-5);
                 v.stage = EnvStage::Release;
             }
@@ -343,7 +350,6 @@ impl Synth {
             // Transport stop / loop wrap must never leave a sequencer pedal or
             // bend latched — and must not touch the live player's state.
             self.seq_damper = false;
-            self.seq_sustained.fill(false);
             self.seq_bend_ratio = 1.0;
         }
     }
@@ -357,6 +363,7 @@ impl Synth {
                 && v.stage != EnvStage::Idle
                 && !keep(v.note_id, v.pitch)
             {
+                v.sustained = false;
                 v.release_start_level = v.env_level.max(1e-5);
                 v.stage = EnvStage::Release;
             }
@@ -367,9 +374,14 @@ impl Synth {
     pub fn set_damper(&mut self, pressed: bool) {
         self.live_damper = pressed;
         if !pressed {
-            for pitch in 0..128 {
-                if std::mem::take(&mut self.live_sustained[pitch]) {
-                    self.note_off(pitch as u8, NoteSource::Live, None);
+            // Release exactly the voices whose note-off the pedal latched.
+            for v in &mut self.voices {
+                if v.active && v.source == NoteSource::Live && v.sustained {
+                    v.sustained = false;
+                    if v.stage != EnvStage::Release && v.stage != EnvStage::Idle {
+                        v.release_start_level = v.env_level.max(1e-5);
+                        v.stage = EnvStage::Release;
+                    }
                 }
             }
         }
@@ -380,9 +392,13 @@ impl Synth {
     pub fn set_sequencer_damper(&mut self, pressed: bool) {
         self.seq_damper = pressed;
         if !pressed {
-            for pitch in 0..128 {
-                if std::mem::take(&mut self.seq_sustained[pitch]) {
-                    self.note_off(pitch as u8, NoteSource::Sequencer, None);
+            for v in &mut self.voices {
+                if v.active && v.source == NoteSource::Sequencer && v.sustained {
+                    v.sustained = false;
+                    if v.stage != EnvStage::Release && v.stage != EnvStage::Idle {
+                        v.release_start_level = v.env_level.max(1e-5);
+                        v.stage = EnvStage::Release;
+                    }
                 }
             }
         }
@@ -435,13 +451,12 @@ impl Synth {
     pub fn all_notes_off(&mut self) {
         // Release the sustain pedals too, or later note-offs would stay latched.
         self.live_damper = false;
-        self.live_sustained.fill(false);
         self.seq_damper = false;
-        self.seq_sustained.fill(false);
         self.live_bend_ratio = 1.0;
         self.seq_bend_ratio = 1.0;
         for v in &mut self.voices {
             if v.active && v.stage != EnvStage::Release && v.stage != EnvStage::Idle {
+                v.sustained = false;
                 v.release_start_level = v.env_level.max(1e-5);
                 v.stage = EnvStage::Release;
             }
@@ -454,9 +469,7 @@ impl Synth {
     /// onto a new track reusing the slot.
     pub fn hard_reset(&mut self) {
         self.live_damper = false;
-        self.live_sustained.fill(false);
         self.seq_damper = false;
-        self.seq_sustained.fill(false);
         self.live_bend_ratio = 1.0;
         self.seq_bend_ratio = 1.0;
         self.voices = [Voice::empty(); MAX_VOICES];
@@ -629,6 +642,37 @@ mod tests {
         let (mut left, mut right) = ([0.0_f32; 512], [0.0_f32; 512]);
         for _ in 0..4 {
             synth.render_add(&mut left, &mut right, 512);
+        }
+        assert_eq!(synth.active_voice_count(), 0);
+    }
+
+    #[test]
+    fn repeated_notes_under_sustain_release_cleanly() {
+        // Audit #10: the old per-pitch sustain arrays leaked every earlier
+        // repeated note; the per-voice flag must release all of them.
+        let mut synth = Synth::new(48_000);
+        synth.set_adsr(AdsrParams {
+            attack_secs: 0.001,
+            decay_secs: 0.001,
+            sustain_level: 0.8,
+            release_secs: 0.002,
+        });
+        synth.control_change(64, 127, NoteSource::Sequencer);
+        let (mut left, mut right) = ([0.0_f32; 256], [0.0_f32; 256]);
+        for id in 0..4_u64 {
+            synth.note_on(60, 100, NoteSource::Sequencer, Some(id));
+            synth.render_add(&mut left, &mut right, 256);
+            synth.note_off(60, NoteSource::Sequencer, Some(id));
+            left.fill(0.0);
+            right.fill(0.0);
+        }
+        // Pedal up while the last note is still held, then its own note-off.
+        synth.control_change(64, 0, NoteSource::Sequencer);
+        synth.note_off(60, NoteSource::Sequencer, Some(3));
+        for _ in 0..8 {
+            left.fill(0.0);
+            right.fill(0.0);
+            synth.render_add(&mut left, &mut right, 256);
         }
         assert_eq!(synth.active_voice_count(), 0);
     }

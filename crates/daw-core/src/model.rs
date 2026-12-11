@@ -1763,12 +1763,11 @@ impl Track {
     }
 
     /// Whether this track stays audible under solo (pure model twin of the
-    /// engine's `TrackMixer::solo_audible`): itself soloed, any soloed
-    /// descendant member, any soloed ancestor bus, or a bus fed through a
-    /// return that receives from an audible track. The walk is a fixed
-    /// point over the whole routing graph, so nested groups
-    /// (`Track -> Group A -> Group B -> Master`) stay audible instead of
-    /// being muted by a single-hop check.
+    /// engine's `TrackMixer::solo_audible`). Two passes so soloing one member
+    /// of a group never un-mutes its siblings: first propagate downward from
+    /// explicitly soloed buses to their descendants, then upward from that set
+    /// through `output_bus` and active sends to the ancestor buses/returns
+    /// that must render it.
     #[must_use]
     pub fn solo_audible(self_track: &Track, tracks: &[Shared<Track>]) -> bool {
         if self_track.solo {
@@ -1778,27 +1777,57 @@ impl Track {
         for (index, track) in tracks.iter().enumerate() {
             audible[index] = track.solo && !track.is_return();
         }
+        if !audible.iter().any(|&a| a) {
+            return false;
+        }
+        // Pass 1: a soloed bus brings all of its descendants with it.
         loop {
             let mut grew = false;
             for (index, track) in tracks.iter().enumerate() {
                 if audible[index] {
                     continue;
                 }
-                let ancestor_audible = track
-                    .output_bus
-                    .is_some_and(|bus| tracks.iter().zip(&audible).any(|(t, &a)| a && t.id == bus));
-                let descendant_audible = (track.is_group() || track.is_return())
-                    && tracks
+                let parent_audible = track.output_bus.is_some_and(|bus| {
+                    tracks
                         .iter()
                         .zip(&audible)
-                        .any(|(t, &a)| a && t.output_bus == Some(track.id));
-                let fed_by_audible = tracks.iter().zip(&audible).any(|(t, &a)| {
-                    a && t
+                        .any(|(parent, &a)| a && parent.id == bus)
+                });
+                if parent_audible {
+                    audible[index] = true;
+                    grew = true;
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+        // Pass 2: open the buses/returns carrying an audible signal, without
+        // pulling in their other children (pass 1 already finished).
+        loop {
+            let mut grew = false;
+            for (index, track) in tracks.iter().enumerate() {
+                if audible[index] {
+                    continue;
+                }
+                let ancestor_of_audible = tracks
+                    .iter()
+                    .zip(&audible)
+                    .any(|(child, &a)| a && child.output_bus == Some(track.id));
+                let fed_by_audible = tracks.iter().zip(&audible).any(|(source, &a)| {
+                    if !a {
+                        return false;
+                    }
+                    source
                         .sends
                         .iter()
                         .any(|send| send.return_id == track.id && send.level > 0.0)
+                        || source
+                            .send_automation
+                            .iter()
+                            .any(|lane| lane.return_id == track.id && !lane.lane.points.is_empty())
                 });
-                if ancestor_audible || descendant_audible || fed_by_audible {
+                if ancestor_of_audible || fed_by_audible {
                     audible[index] = true;
                     grew = true;
                 }

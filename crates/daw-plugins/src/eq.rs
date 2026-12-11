@@ -187,6 +187,17 @@ impl Kernel for Eq {
         let sr = self.sample_rate;
         let hp_on = params[HP_ON] >= 0.5;
         let lp_on = params[LP_ON] >= 0.5;
+        // A bypassed band must not keep its delay registers: re-enabling it
+        // would otherwise ring out whatever was in the filter when it was
+        // switched off (audible as a stale tail / DC thump).
+        if !hp_on {
+            self.high_pass.reset();
+            self.high_pass_coeffs = BandCoeffs::EMPTY;
+        }
+        if !lp_on {
+            self.low_pass.reset();
+            self.low_pass_coeffs = BandCoeffs::EMPTY;
+        }
         for (l, r) in left.iter_mut().zip(right.iter_mut()) {
             let hp_freq = Self::clamped_freq(self.hp_freq.next(params[HP_FREQ]), sr);
             if self
@@ -306,5 +317,65 @@ impl Kernel for Eq {
             *l = sample.0 * output_gain;
             *r = sample.1 * output_gain;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn defaults() -> Vec<f32> {
+        Eq::INFO
+            .params
+            .iter()
+            .map(|spec| spec.default as f32)
+            .collect()
+    }
+
+    #[test]
+    fn toggling_hpf_resets_its_delay_state() {
+        // Audit #28: a bypassed biquad must not keep ringing when re-enabled.
+        let mut eq = Eq::new(48_000.0, 512);
+        let mut params = defaults();
+        params[HP_ON] = 1.0;
+        let mut left = vec![1.0_f32; 512];
+        let mut right = vec![1.0_f32; 512];
+        eq.render(&params, &mut left, &mut right);
+
+        params[HP_ON] = 0.0;
+        left.fill(0.0);
+        right.fill(0.0);
+        eq.render(&params, &mut left, &mut right);
+
+        params[HP_ON] = 1.0;
+        left.fill(0.0);
+        right.fill(0.0);
+        eq.render(&params, &mut left, &mut right);
+        assert!(
+            left.iter().chain(&right).all(|sample| *sample == 0.0),
+            "HPF re-enabled with stale state: {:?}",
+            &left[..8]
+        );
+    }
+
+    #[test]
+    fn toggling_lpf_resets_its_delay_state() {
+        let mut eq = Eq::new(48_000.0, 512);
+        let mut params = defaults();
+        params[LP_ON] = 1.0;
+        let mut left = vec![1.0_f32; 512];
+        let mut right = vec![1.0_f32; 512];
+        eq.render(&params, &mut left, &mut right);
+
+        params[LP_ON] = 0.0;
+        left.fill(0.0);
+        right.fill(0.0);
+        eq.render(&params, &mut left, &mut right);
+
+        params[LP_ON] = 1.0;
+        left.fill(0.0);
+        right.fill(0.0);
+        eq.render(&params, &mut left, &mut right);
+        assert!(left.iter().chain(&right).all(|sample| *sample == 0.0));
     }
 }

@@ -589,7 +589,21 @@ impl Sequencer {
                     .get(self.next_control_idx)
                     .copied()
                 {
-                    if self.tick_to_sample(ctrl.tick) > loop_end_sample {
+                    let ctrl_sample = self.tick_to_sample(ctrl.tick);
+                    if ctrl_sample > loop_end_sample {
+                        break;
+                    }
+                    // Events exactly at the loop end belong to the next pass,
+                    // not this one: firing them here applies the next bar's
+                    // CC (filter sweeps, program changes) inside the loop.
+                    // The one exception is pedal-up, which must release the
+                    // notes this pass is about to abandon.
+                    if ctrl_sample == loop_end_sample
+                        && !matches!(ctrl.kind, MidiControlKind::ControlChange(64))
+                    {
+                        break;
+                    }
+                    if ctrl_sample == loop_end_sample && ctrl.value >= 64 {
                         break;
                     }
                     fire_control_event(ctrl, sink);
@@ -659,6 +673,65 @@ impl Sequencer {
     }
 
     fn chase_at(&mut self, target_sample: u64, track: Option<u64>, sink: &mut impl NoteSink) {
+        // Chase controllers *before* notes: a note-on chased at a seek must
+        // already hear the sustained-pedal / pitch-bend state it starts under,
+        // and a recording sink must record the controller first.
+        let controls = &self.sequence.control_events;
+        let before = controls.partition_point(|ev| self.tick_to_sample(ev.tick) < target_sample);
+        if self.notes_indexed && self.controls.covers(controls) {
+            // Checkpointed index: at most one checkpoint span is scanned.
+            self.controls
+                .visit_latest_before(controls, before, track, |ev| {
+                    fire_control_event(ev, sink);
+                });
+        } else {
+            // Legacy (unprepared) sequence: reverse scan. The first event met
+            // per (track, kind) is the latest. Seen-set is a fixed per-track
+            // kind bitset (CC 0..=127 + pitch bend = 129 kinds, <= MAX_TRACKS
+            // tracks) on the stack — linear in event count, zero allocation.
+            // Latest events are collected (reverse order) into the preallocated
+            // scratch, then fired in forward tick order.
+            let mut seen: [(u64, [u64; 3]); daw_core::MAX_TRACKS] =
+                [(0, [0; 3]); daw_core::MAX_TRACKS];
+            let mut seen_count = 0_usize;
+            let scratch = &mut self.chase_scratch;
+            scratch.clear();
+            for ev in controls[..before].iter().rev() {
+                if track.is_some_and(|track| ev.track_id != track) {
+                    continue;
+                }
+                let kind_idx = match ev.kind {
+                    MidiControlKind::ControlChange(cc) => usize::from(cc),
+                    MidiControlKind::PitchBend => 128,
+                };
+                let mask = match seen[..seen_count]
+                    .iter_mut()
+                    .find(|(id, _)| *id == ev.track_id)
+                {
+                    Some((_, mask)) => mask,
+                    None => {
+                        if seen_count >= seen.len() {
+                            continue;
+                        }
+                        seen[seen_count] = (ev.track_id, [0; 3]);
+                        seen_count += 1;
+                        &mut seen[seen_count - 1].1
+                    }
+                };
+                let bit = 1_u64 << (kind_idx % 64);
+                if mask[kind_idx / 64] & bit != 0 {
+                    continue;
+                }
+                mask[kind_idx / 64] |= bit;
+                if scratch.len() < scratch.capacity() {
+                    scratch.push(*ev);
+                }
+            }
+            for ev in scratch.iter().rev() {
+                fire_control_event(*ev, sink);
+            }
+        }
+
         let position = |tick| self.tick_to_sample(tick);
         let mut trigger = |event: NoteEvent, end_tick| {
             if track.is_none_or(|track| event.track_id == track)
@@ -696,63 +769,6 @@ impl Sequencer {
                     trigger(start, end.tick);
                 }
             }
-        }
-
-        // Chase the latest controller value per (track, kind) strictly before
-        // the target, so a mid-clip start inherits pedal down / bent pitch.
-        let controls = &self.sequence.control_events;
-        let before = controls.partition_point(|ev| position(ev.tick) < target_sample);
-        if self.notes_indexed && self.controls.covers(controls) {
-            // Checkpointed index: at most one checkpoint span is scanned.
-            self.controls
-                .visit_latest_before(controls, before, track, |ev| {
-                    fire_control_event(ev, sink);
-                });
-            return;
-        }
-        // Legacy (unprepared) sequence: reverse scan. The first event met
-        // per (track, kind) is the latest. Seen-set is a fixed per-track
-        // kind bitset (CC 0..=127 + pitch bend = 129 kinds, <= MAX_TRACKS
-        // tracks) on the stack — linear in event count, zero allocation.
-        // Latest events are collected (reverse order) into the preallocated
-        // scratch, then fired in forward tick order.
-        let mut seen: [(u64, [u64; 3]); daw_core::MAX_TRACKS] = [(0, [0; 3]); daw_core::MAX_TRACKS];
-        let mut seen_count = 0_usize;
-        let scratch = &mut self.chase_scratch;
-        scratch.clear();
-        for ev in controls[..before].iter().rev() {
-            if track.is_some_and(|track| ev.track_id != track) {
-                continue;
-            }
-            let kind_idx = match ev.kind {
-                MidiControlKind::ControlChange(cc) => usize::from(cc),
-                MidiControlKind::PitchBend => 128,
-            };
-            let mask = match seen[..seen_count]
-                .iter_mut()
-                .find(|(id, _)| *id == ev.track_id)
-            {
-                Some((_, mask)) => mask,
-                None => {
-                    if seen_count >= seen.len() {
-                        continue;
-                    }
-                    seen[seen_count] = (ev.track_id, [0; 3]);
-                    seen_count += 1;
-                    &mut seen[seen_count - 1].1
-                }
-            };
-            let bit = 1_u64 << (kind_idx % 64);
-            if mask[kind_idx / 64] & bit != 0 {
-                continue;
-            }
-            mask[kind_idx / 64] |= bit;
-            if scratch.len() < scratch.capacity() {
-                scratch.push(*ev);
-            }
-        }
-        for ev in scratch.iter().rev() {
-            fire_control_event(*ev, sink);
         }
     }
 }
@@ -857,18 +873,23 @@ mod tests {
         notes: Vec<(usize, NoteEventKind)>,
         controls: Vec<(usize, MidiControlKind, i16)>,
         chunks: Vec<(u64, usize, f64)>,
+        /// Cross-type arrival order: 0 note-on, 1 note-off, 2 control, 3 bend.
+        order: Vec<u8>,
     }
 
     impl NoteSink for RecordingSink {
         fn note_on(&mut self, _: u64, _: u8, _: u8, _: NoteSource, _: Option<u64>) {
+            self.order.push(0);
             self.notes.push((self.rendered, NoteEventKind::NoteOn));
         }
 
         fn note_off(&mut self, _: u64, _: u8, _: NoteSource, _: Option<u64>) {
+            self.order.push(1);
             self.notes.push((self.rendered, NoteEventKind::NoteOff));
         }
 
         fn control_change(&mut self, _: u64, cc: u8, value: u8, _: NoteSource) {
+            self.order.push(2);
             self.controls.push((
                 self.rendered,
                 MidiControlKind::ControlChange(cc),
@@ -877,6 +898,7 @@ mod tests {
         }
 
         fn pitch_bend(&mut self, _: u64, bend: i16, _: NoteSource) {
+            self.order.push(3);
             self.controls
                 .push((self.rendered, MidiControlKind::PitchBend, bend));
         }
@@ -1640,6 +1662,98 @@ mod tests {
                 (0, MidiControlKind::ControlChange(1), 30),
                 (0, MidiControlKind::ControlChange(1), 31),
             ]
+        );
+    }
+
+    #[test]
+    fn loop_wrap_does_not_fire_next_bar_controls() {
+        // Audit #17: a CC exactly at the loop end belongs to the next pass;
+        // firing it inside the loop applies the next bar's state early.
+        let loop_region = LoopRegion {
+            enabled: true,
+            start_tick: 0,
+            end_tick: 3_840,
+        };
+        let sequence = SequenceData {
+            events: Vec::new(),
+            control_events: vec![
+                ControlEvent {
+                    tick: 0,
+                    track_id: 1,
+                    kind: MidiControlKind::ControlChange(1),
+                    value: 5,
+                },
+                ControlEvent {
+                    tick: 3_840,
+                    track_id: 1,
+                    kind: MidiControlKind::ControlChange(1),
+                    value: 127,
+                },
+            ],
+            ..Default::default()
+        };
+        let mut sequencer = Sequencer::new(9_600, sequence, loop_region);
+        let mut sink = RecordingSink::default();
+        sequencer.set_playing(true, &mut sink);
+        let mut left = vec![0.0_f32; 9_600];
+        let mut right = vec![0.0_f32; 9_600];
+        // 40 000 frames > two 19 200-sample loop passes at 9.6 kHz / 120 BPM.
+        for _ in 0..5 {
+            sequencer.process_block(&mut sink, &mut left, &mut right, 8_000);
+        }
+        assert!(
+            sink.controls
+                .iter()
+                .any(|(_, kind, value)| *kind == MidiControlKind::ControlChange(1) && *value == 5),
+            "loop-start CC still fires"
+        );
+        assert!(
+            !sink.controls.iter().any(|(_, kind, value)| *kind
+                == MidiControlKind::ControlChange(1)
+                && *value == 127),
+            "next-bar CC must not fire inside the loop"
+        );
+    }
+
+    #[test]
+    fn chase_fires_controllers_before_chased_notes() {
+        // Audit #17: a seek into a bent/sustained note must deliver the
+        // controller first, or the note starts unshaped and a recording
+        // sink captures the wrong order.
+        let mut sequence = single_note(0, 3_840);
+        sequence.control_events.push(ControlEvent {
+            tick: 480,
+            track_id: 1,
+            kind: MidiControlKind::PitchBend,
+            value: -4_096,
+        });
+        let loop_region = LoopRegion {
+            enabled: false,
+            start_tick: 0,
+            end_tick: 100_000,
+        };
+        let mut sequencer = Sequencer::new(9_600, sequence, loop_region);
+        let mut sink = RecordingSink::default();
+        sequencer.set_playing(true, &mut sink);
+        sink.order.clear();
+        sequencer.seek_tick(1_000, 1, &mut sink);
+        let mut left = vec![0.0_f32; 256];
+        let mut right = vec![0.0_f32; 256];
+        sequencer.process_block(&mut sink, &mut left, &mut right, 256);
+        let bend = sink
+            .order
+            .iter()
+            .position(|&kind| kind == 3)
+            .expect("chased pitch bend");
+        let note = sink
+            .order
+            .iter()
+            .position(|&kind| kind == 0)
+            .expect("chased note-on");
+        assert!(
+            bend < note,
+            "bend must reach the sink before the note: {:?}",
+            sink.order
         );
     }
 
