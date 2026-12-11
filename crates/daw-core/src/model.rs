@@ -3393,6 +3393,116 @@ impl Project {
         Ok(())
     }
 
+    /// Longest looped length for one MIDI clip that keeps the project-wide
+    /// compiled note/control totals (see [`Self::validate_loop_budgets`])
+    /// within budget, given the clip's per-cycle note/control counts.
+    /// Minimizes the per-clip iteration cap and the remaining project
+    /// budget over every other clip; at least one iteration is always
+    /// allowed (a looped clip of length >= 1 expands to one cycle).
+    fn midi_loop_length_cap(
+        &self,
+        track_id: u64,
+        clip_id: u64,
+        cycle: u64,
+        notes_in_cycle: u64,
+        controls_in_cycle: u64,
+    ) -> u64 {
+        let mut other_notes: u128 = 0;
+        let mut other_controls: u128 = 0;
+        for track in &self.tracks {
+            if track.is_frozen() {
+                continue;
+            }
+            for clip in &track.clips {
+                if (track.id == track_id && clip.id == clip_id)
+                    || clip.length_ticks == 0
+                    || clip.muted
+                {
+                    continue;
+                }
+                let other_cycle = if clip.looped {
+                    clip.loop_cycle_ticks()
+                } else {
+                    clip.length_ticks.max(1)
+                };
+                let iterations: u128 = if clip.looped {
+                    u128::from(clip.length_ticks.div_ceil(other_cycle).max(1))
+                } else {
+                    1
+                };
+                other_notes = other_notes.saturating_add(
+                    clip.notes
+                        .iter()
+                        .filter(|note| note.start_tick < other_cycle)
+                        .count() as u128
+                        * iterations
+                        * 2,
+                );
+                other_controls = other_controls.saturating_add(
+                    clip.control_events
+                        .iter()
+                        .filter(|point| point.tick < other_cycle && point.kind.is_persistable())
+                        .count() as u128
+                        * iterations,
+                );
+            }
+        }
+        let mut max_iterations = u128::from(MAX_LOOP_ITERATIONS_PER_CLIP);
+        let per_cycle_notes = u128::from(notes_in_cycle) * 2;
+        if let Some(allowed) = (MAX_COMPILED_NOTE_EVENTS as u128)
+            .saturating_sub(other_notes)
+            .checked_div(per_cycle_notes)
+        {
+            max_iterations = max_iterations.min(allowed);
+        }
+        let per_cycle_controls = u128::from(controls_in_cycle);
+        if let Some(allowed) = (MAX_COMPILED_CONTROL_EVENTS as u128)
+            .saturating_sub(other_controls)
+            .checked_div(per_cycle_controls)
+        {
+            max_iterations = max_iterations.min(allowed);
+        }
+        cycle
+            .max(1)
+            .saturating_mul(max_iterations.max(1).min(u128::from(u64::MAX)) as u64)
+    }
+
+    /// Longest looped length for one audio clip that keeps the project-wide
+    /// scheduled-audio total (see [`Self::validate_loop_budgets`]) within
+    /// budget. Minimizes the per-clip iteration cap and the remaining
+    /// project budget over every other clip; at least one iteration is
+    /// always allowed.
+    fn audio_loop_length_cap(&self, track_id: u64, clip_id: u64, cycle: u64) -> u64 {
+        let mut other_entries: u128 = 0;
+        for track in &self.tracks {
+            for clip in track.playback_audio_clips() {
+                if (track.id == track_id && clip.id == clip_id)
+                    || clip.length_ticks == 0
+                    || clip.muted
+                {
+                    continue;
+                }
+                let iterations: u128 = if clip.looped {
+                    u128::from(
+                        clip.length_ticks
+                            .div_ceil(clip.loop_cycle_ticks())
+                            .max(1),
+                    )
+                } else {
+                    1
+                };
+                other_entries = other_entries.saturating_add(iterations);
+            }
+        }
+        let remaining = (MAX_SCHEDULED_AUDIO_CLIPS as u128).saturating_sub(other_entries);
+        let max_iterations = u128::from(MAX_LOOP_ITERATIONS_PER_CLIP)
+            .min(remaining)
+            .max(1);
+        cycle
+            .max(1)
+            .saturating_mul(max_iterations.min(u128::from(u64::MAX)) as u64)
+    }
+
     /// Converts song-absolute warp marker ticks (format < 2) to
     /// clip-relative offsets. Markers before their clip's start (invalid in
     /// the old format too) are dropped.
@@ -4586,15 +4696,40 @@ impl Project {
 
     /// Resizes a clip's length in ticks (clamped `>= 1`). Returns `true` if changed.
     pub fn resize_clip(&mut self, track_id: u64, clip_id: u64, length_ticks: u64) -> bool {
+        if self.track(track_id).is_some_and(|track| track.is_frozen()) {
+            return false;
+        }
+        let Some(clip) = self.clip(track_id, clip_id) else {
+            return false;
+        };
+        let cap = if clip.looped {
+            let cycle = clip.loop_cycle_ticks();
+            let notes_in_cycle = clip
+                .notes
+                .iter()
+                .filter(|note| note.start_tick < cycle)
+                .count() as u64;
+            let controls_in_cycle = clip
+                .control_events
+                .iter()
+                .filter(|point| point.tick < cycle && point.kind.is_persistable())
+                .count() as u64;
+            Some(self.midi_loop_length_cap(
+                track_id,
+                clip_id,
+                cycle,
+                notes_in_cycle,
+                controls_in_cycle,
+            ))
+        } else {
+            None
+        };
         let Some(clip) = self.clip_mut(track_id, clip_id) else {
             return false;
         };
-        let clamped = if clip.looped {
-            length_ticks
-                .max(1)
-                .min(loop_max_length(clip.loop_cycle_ticks()))
-        } else {
-            length_ticks.max(1)
+        let clamped = match cap {
+            Some(cap) => length_ticks.max(1).min(cap),
+            None => length_ticks.max(1),
         };
         if clip.length_ticks == clamped {
             return false;
@@ -4688,15 +4823,27 @@ impl Project {
 
     /// Resizes an audio clip's timeline duration in ticks (clamped `>= 1`). Returns `true` if changed.
     pub fn resize_audio_clip(&mut self, track_id: u64, clip_id: u64, length_ticks: u64) -> bool {
+        if self.track(track_id).is_some_and(|track| track.is_frozen()) {
+            return false;
+        }
+        let Some(clip) = self.audio_clip(track_id, clip_id) else {
+            return false;
+        };
+        let cap = if clip.looped {
+            Some(self.audio_loop_length_cap(
+                track_id,
+                clip_id,
+                clip.loop_cycle_ticks(),
+            ))
+        } else {
+            None
+        };
         let Some(clip) = self.audio_clip_mut(track_id, clip_id) else {
             return false;
         };
-        let clamped = if clip.looped {
-            length_ticks
-                .max(1)
-                .min(loop_max_length(clip.loop_cycle_ticks()))
-        } else {
-            length_ticks.max(1)
+        let clamped = match cap {
+            Some(cap) => length_ticks.max(1).min(cap),
+            None => length_ticks.max(1),
         };
         if clip.length_ticks == clamped {
             return false;
@@ -4721,6 +4868,31 @@ impl Project {
     /// Toggles pattern looping on a MIDI clip. Enabling for the first time
     /// captures the current length as the loop cycle. Returns `true` if changed.
     pub fn set_clip_looped(&mut self, track_id: u64, clip_id: u64, looped: bool) -> bool {
+        if self.track(track_id).is_some_and(|track| track.is_frozen()) {
+            return false;
+        }
+        let Some(clip) = self.clip(track_id, clip_id) else {
+            return false;
+        };
+        if clip.looped == looped {
+            return false;
+        }
+        let cap = if looped {
+            let cycle = clip.loop_cycle_ticks();
+            let notes_in_cycle = clip
+                .notes
+                .iter()
+                .filter(|note| note.start_tick < cycle)
+                .count() as u64;
+            let controls_in_cycle = clip
+                .control_events
+                .iter()
+                .filter(|point| point.tick < cycle && point.kind.is_persistable())
+                .count() as u64;
+            self.midi_loop_length_cap(track_id, clip_id, cycle, notes_in_cycle, controls_in_cycle)
+        } else {
+            0
+        };
         let Some(clip) = self.clip_mut(track_id, clip_id) else {
             return false;
         };
@@ -4731,11 +4903,8 @@ impl Project {
         if looped && clip.loop_length_ticks.is_none() {
             clip.loop_length_ticks = Some(clip.length_ticks.max(1));
         }
-        if looped {
-            let max_len = loop_max_length(clip.loop_cycle_ticks());
-            if clip.length_ticks > max_len {
-                clip.length_ticks = max_len;
-            }
+        if looped && clip.length_ticks > cap {
+            clip.length_ticks = cap.max(1);
         }
         true
     }
@@ -4743,6 +4912,20 @@ impl Project {
     /// Toggles pattern looping on an audio clip (see [`Self::set_clip_looped`]).
     pub fn set_audio_clip_looped(&mut self, track_id: u64, clip_id: u64, looped: bool) -> bool {
         let tempo = self.tempo_map();
+        if self.track(track_id).is_some_and(|track| track.is_frozen()) {
+            return false;
+        }
+        let Some(clip) = self.audio_clip(track_id, clip_id) else {
+            return false;
+        };
+        if clip.looped == looped {
+            return false;
+        }
+        let cap = if looped {
+            self.audio_loop_length_cap(track_id, clip_id, clip.loop_cycle_ticks())
+        } else {
+            0
+        };
         let Some(clip) = self.audio_clip_mut(track_id, clip_id) else {
             return false;
         };
@@ -4753,11 +4936,8 @@ impl Project {
         if looped && clip.loop_length_ticks.is_none() {
             clip.loop_length_ticks = Some(clip.length_ticks.max(1));
         }
-        if looped {
-            let max_len = loop_max_length(clip.loop_cycle_ticks());
-            if clip.length_ticks > max_len {
-                clip.set_length_ticks(max_len);
-            }
+        if looped && clip.length_ticks > cap {
+            clip.set_length_ticks(cap.max(1));
         }
         if looped && clip.source_window_secs.is_none() {
             // Canonical invariant: a looped clip's `duration_secs` is the
@@ -10252,6 +10432,66 @@ mod tests {
         assert!(project.validate_loop_budgets().is_ok());
         let json = project.to_json_pretty().unwrap();
         assert!(Project::from_json(&json).is_ok());
+    }
+
+    #[test]
+    fn loop_resize_and_enable_respect_project_wide_budgets() {
+        // MIDI: a 3,840-tick cycle holding 31 notes expands past the
+        // project-wide compiled-note budget well before the per-clip
+        // 4,096-iteration cap. Resizing must clamp to the project budget
+        // so the project stays saveable/loadable.
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let clip = project.add_clip(track, "Dense", 0, 3_840).unwrap();
+        for index in 0..31 {
+            project
+                .add_note(track, clip, 60, 100, index * 120, 60)
+                .unwrap();
+        }
+        assert!(project.set_clip_looped(track, clip, true));
+        assert!(project.resize_clip(track, clip, 3_840 * 5_000));
+        assert!(
+            project.validate_loop_budgets().is_ok(),
+            "resize must keep the project within the compiled-note budget"
+        );
+        let length = project.clip(track, clip).unwrap().length_ticks;
+        assert!(
+            length < 3_840 * MAX_LOOP_ITERATIONS_PER_CLIP,
+            "31 notes/cycle cannot afford the full per-clip iteration cap"
+        );
+        let json = project.to_json_pretty().unwrap();
+        assert!(Project::from_json(&json).is_ok(), "clamped project round-trips");
+
+        // Audio: other clips already schedule 64,000 entries, leaving
+        // 1,536 of the 65,536 scheduled-audio budget for the target clip.
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        for _ in 0..16 {
+            let other = project
+                .add_audio_clip(track, "Filler", "filler.wav", 0, 960 * 4_000)
+                .unwrap();
+            let clip = project.audio_clip_mut(track, other).unwrap();
+            clip.looped = true;
+            clip.loop_length_ticks = Some(960);
+        }
+        assert!(project.validate_loop_budgets().is_ok());
+        let target = project
+            .add_audio_clip(track, "Target", "target.wav", 0, 960)
+            .unwrap();
+        project
+            .audio_clip_mut(track, target)
+            .unwrap()
+            .loop_length_ticks = Some(960);
+        assert!(project.resize_audio_clip(track, target, 960 * 5_000));
+        // Enabling loop on the unlooped target must clamp by the remaining
+        // scheduled-audio budget, not only the per-clip cap.
+        assert!(project.set_audio_clip_looped(track, target, true));
+        assert_eq!(
+            project.audio_clip(track, target).unwrap().length_ticks,
+            960 * 1_536,
+            "audio loop length clamps to the remaining scheduled-clip budget"
+        );
+        assert!(project.validate_loop_budgets().is_ok());
     }
 
     #[test]
