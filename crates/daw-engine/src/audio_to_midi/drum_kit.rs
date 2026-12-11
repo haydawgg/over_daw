@@ -128,6 +128,7 @@ pub fn extract_song_drum_kit(
     title: &str,
     drum_audio: &AudioBuffer,
     drum_notes: &[TranscribedNote],
+    cancel: &std::sync::atomic::AtomicBool,
 ) -> Option<ExtractedDrumKit> {
     let frames = drum_audio.frames();
     let sr = drum_audio.sample_rate;
@@ -155,56 +156,73 @@ pub fn extract_song_drum_kit(
     let left = &drum_audio.channels[0];
     let right = drum_audio.channels.get(1).unwrap_or(left);
 
+    // One sorted time axis for every hit: nearest-neighbour and "next onset"
+    // queries are binary searches instead of full scans (the old score
+    // closure was O(N) per comparison, i.e. O(N^2) per pad on a dense song).
+    let mut all_times: Vec<f64> = drum_notes.iter().map(|note| note.start_secs).collect();
+    all_times.sort_by(f64::total_cmp);
+    let nearest = |times: &[f64], at: f64| -> Option<f64> {
+        let index = times.partition_point(|&t| t < at);
+        let before = index.checked_sub(1).map(|i| at - times[i]);
+        let after = times.get(index).map(|&t| t - at);
+        match (before, after) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    };
+
     let mut state_blob = daw_plugins::preset_state(daw_plugins::DRUM_RACK_ID, &[])?;
     let mut pitch_to_pad: HashMap<u8, u8> = HashMap::new();
     let mut pad_count = 0_usize;
 
     for spec in PAD_SPECS {
-        let candidates: Vec<(usize, &TranscribedNote)> = drum_notes
-            .iter()
-            .enumerate()
-            .filter(|(_, n)| spec.gm_pitches.contains(&n.pitch))
-            .collect();
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        let mut same_times: Vec<f64> = Vec::new();
+        let mut other_times: Vec<f64> = Vec::new();
+        let mut candidates: Vec<&TranscribedNote> = Vec::new();
+        for note in drum_notes {
+            if spec.gm_pitches.contains(&note.pitch) {
+                same_times.push(note.start_secs);
+                candidates.push(note);
+            } else {
+                other_times.push(note.start_secs);
+            }
+        }
         if candidates.is_empty() {
             continue;
         }
+        same_times.sort_by(f64::total_cmp);
+        other_times.sort_by(f64::total_cmp);
 
-        // Score hits by (isolation from other pieces) * (velocity) so we sample the cleanest hit.
-        let best = candidates.iter().copied().max_by(|(_, a), (_, b)| {
-            let score = |note: &TranscribedNote| -> f64 {
-                let nearest_other = drum_notes
-                    .iter()
-                    .filter(|other| !spec.gm_pitches.contains(&other.pitch))
-                    .map(|other| (other.start_secs - note.start_secs).abs())
-                    .fold(1.0_f64, f64::min);
-                let next_same = drum_notes
-                    .iter()
-                    .filter(|other| {
-                        spec.gm_pitches.contains(&other.pitch)
-                            && other.start_secs > note.start_secs + 0.02
-                    })
-                    .map(|other| other.start_secs - note.start_secs)
-                    .fold(spec.slice_secs, f64::min);
-                let isolation = nearest_other.min(0.25) * 4.0;
-                let headroom = (next_same / spec.slice_secs).min(1.0);
-                f64::from(note.velocity) * (0.4 + 0.6 * isolation) * (0.5 + 0.5 * headroom)
-            };
-            score(a)
-                .partial_cmp(&score(b))
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })?;
-
-        let hit = best.1;
+        // Score every candidate exactly once: isolation from other pieces,
+        // then room before the next hit on the same pad, scaled by velocity.
+        let mut best: Option<(f64, &TranscribedNote)> = None;
+        for &note in &candidates {
+            let nearest_other = nearest(&other_times, note.start_secs).unwrap_or(1.0);
+            let next_same = same_times
+                .get(same_times.partition_point(|&t| t <= note.start_secs + 0.02))
+                .map_or(spec.slice_secs, |&t| t - note.start_secs)
+                .min(spec.slice_secs);
+            let isolation = nearest_other.min(0.25) * 4.0;
+            let headroom = (next_same / spec.slice_secs).min(1.0);
+            let score = f64::from(note.velocity) * (0.4 + 0.6 * isolation) * (0.5 + 0.5 * headroom);
+            if best.is_none_or(|(best_score, _)| score > best_score) {
+                best = Some((score, note));
+            }
+        }
+        let hit = best?.1;
         let pre_frames = (0.004 * f64::from(sr)).round() as usize;
         let center = (hit.start_secs * f64::from(sr)).round() as usize;
         let start = center.saturating_sub(pre_frames).min(frames - 1);
 
         // Trim slice before the next onset on any piece so bleed stays minimal.
-        let next_any = drum_notes
-            .iter()
-            .filter(|n| n.start_secs > hit.start_secs + 0.045)
-            .map(|n| n.start_secs - hit.start_secs)
-            .fold(spec.slice_secs, f64::min)
+        let next_any = all_times
+            .get(all_times.partition_point(|&t| t <= hit.start_secs + 0.045))
+            .map_or(spec.slice_secs, |&t| t - hit.start_secs)
             .min(spec.slice_secs);
         let slice_len = ((next_any * f64::from(sr)).round() as usize)
             .clamp((0.06 * f64::from(sr)) as usize, daw_plugins::MAX_PAD_FRAMES)
@@ -298,4 +316,25 @@ pub fn extract_song_drum_kit(
         remapped_notes,
         pad_count,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extraction_stops_immediately_when_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let sr = 44_100_u32;
+        let audio = AudioBuffer::new(sr, vec![vec![0.1_f32; sr as usize]]);
+        let notes = vec![TranscribedNote {
+            pitch: 36,
+            velocity: 100,
+            start_secs: 0.2,
+            end_secs: 0.4,
+            pitch_bend: None,
+        }];
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        assert!(extract_song_drum_kit(dir.path(), "Cancelled", &audio, &notes, &cancel).is_none());
+    }
 }

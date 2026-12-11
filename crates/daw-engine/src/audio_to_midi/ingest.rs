@@ -415,6 +415,21 @@ fn read_tail(path: &Path, max_chars: usize) -> String {
 /// Downloads a YouTube URL's best audio with `yt-dlp`, then extracts a
 /// 44.1 kHz stereo WAV with `ffmpeg`. Returns actionable errors when either
 /// tool is missing. The temp dir is deleted when the result drops.
+/// The file yt-dlp produced: anything except its log and the host's later
+/// `audio.wav`/`ffmpeg.log` outputs. A WAV download is valid.
+fn select_downloaded_source(dir: &Path) -> Result<PathBuf> {
+    std::fs::read_dir(dir)?
+        .filter_map(std::result::Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.is_file()
+                && path.file_name().is_some_and(|name| {
+                    name != "yt-dlp.log" && name != "ffmpeg.log" && name != "audio.wav"
+                })
+        })
+        .ok_or_else(|| msg("yt-dlp finished but produced no audio file"))
+}
+
 pub fn download_youtube(
     url: &str,
     cancel: &AtomicBool,
@@ -489,18 +504,7 @@ pub fn download_youtube(
     check_cancelled(cancel)?;
     progress(0.6);
 
-    // The downloaded media file: the first non-WAV, non-log file in the dir.
-    let raw = std::fs::read_dir(dir.path())?
-        .filter_map(std::result::Result::ok)
-        .map(|entry| entry.path())
-        .find(|path| {
-            path.is_file()
-                && path.file_name().is_some_and(|name| name != "yt-dlp.log")
-                && !path
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
-        })
-        .ok_or_else(|| msg("yt-dlp finished but produced no audio file"))?;
+    let raw = select_downloaded_source(dir.path())?;
 
     let wav = dir.path().join("audio.wav");
     let ffmpeg_log = dir.path().join("ffmpeg.log");
@@ -937,6 +941,22 @@ mod tests {
         assert!(resample(&bad, 44_100, 1).is_err());
         assert!(resample(&source, 0, 1).is_err());
         assert!(resample(&source, 44_100, 0).is_err());
+    }
+
+    #[test]
+    fn youtube_download_selection_accepts_a_wav_source() {
+        // Audit #29c: every `.wav` was skipped as if it were our own ffmpeg
+        // output, so a WAV download looked like "no audio file".
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("yt-dlp.log"), b"log").unwrap();
+        std::fs::write(dir.path().join("source.wav"), b"RIFF").unwrap();
+        let selected = super::select_downloaded_source(dir.path()).unwrap();
+        assert_eq!(selected.file_name().unwrap(), "source.wav");
+        // The host's own outputs are still skipped.
+        std::fs::write(dir.path().join("audio.wav"), b"RIFF").unwrap();
+        std::fs::write(dir.path().join("ffmpeg.log"), b"log").unwrap();
+        let selected = super::select_downloaded_source(dir.path()).unwrap();
+        assert_eq!(selected.file_name().unwrap(), "source.wav");
     }
 
     #[test]

@@ -1252,4 +1252,41 @@ mod tests {
         }
         assert!(!has_partial(dir.path()));
     }
+
+    #[test]
+    fn all_pinned_model_hashes_reject_tampered_payloads() {
+        // Audit #8: these three downloads were unverified.
+        let cases = [
+            (
+                crate::audio_to_midi::transcribe::OAF_DRUMS_MODEL_FILE,
+                crate::audio_to_midi::transcribe::OAF_DRUMS_MODEL_SHA256,
+            ),
+            (
+                crate::audio_to_midi::multi_instrument::MUSCRIPTOR_COND_FILE,
+                crate::audio_to_midi::multi_instrument::MUSCRIPTOR_COND_SHA256,
+            ),
+            (
+                crate::audio_to_midi::multi_instrument::MUSCRIPTOR_LM_FILE,
+                crate::audio_to_midi::multi_instrument::MUSCRIPTOR_LM_SHA256,
+            ),
+        ];
+        for (file, sha) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let result = ensure_model_cached(
+                dir.path(),
+                file,
+                "u",
+                Some(sha),
+                &cancel,
+                &|_| {},
+                |dest, _, _| {
+                    std::fs::write(dest, b"tampered payload")?;
+                    Ok(())
+                },
+            );
+            assert!(result.is_err(), "{file} accepted a tampered download");
+            assert!(!dir.path().join(file).exists(), "{file} was published");
+        }
+    }
 }

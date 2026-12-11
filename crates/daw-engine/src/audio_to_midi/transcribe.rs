@@ -1812,8 +1812,16 @@ fn extract_contour_pitch_bends(
         let center = pitch_idx * 3 + 1;
         let lo_bin = center.saturating_sub(15);
         let hi_bin = (center + 15).min(BINS_PER_FRAME - 1);
-        let start_f = ((note.start_secs / frame_secs).floor() as usize).min(n_frames);
-        let end_f = ((note.end_secs / frame_secs).ceil() as usize).min(n_frames);
+        let start_f = match frame_times {
+            Some(times) => times.partition_point(|&t| t < note.start_secs),
+            None => (note.start_secs / frame_secs).floor() as usize,
+        }
+        .min(n_frames);
+        let end_f = match frame_times {
+            Some(times) => times.partition_point(|&t| t <= note.end_secs),
+            None => (note.end_secs / frame_secs).ceil() as usize,
+        }
+        .min(n_frames);
         if end_f <= start_f + 1 {
             continue;
         }
@@ -1892,6 +1900,16 @@ mod basic_pitch_impl {
         }
     }
 
+    /// Leading + trailing half-overlap padding. The trailing pad is what
+    /// lets the last window cover the song's final ~174 ms.
+    fn padded_input(mono: &[f32]) -> Vec<f32> {
+        std::iter::once(vec![0.0; OVERLAP_SAMPLES / 2])
+            .chain(std::iter::once(mono.to_vec()))
+            .chain(std::iter::once(vec![0.0; OVERLAP_SAMPLES / 2]))
+            .flatten()
+            .collect()
+    }
+
     impl BasicPitchTranscriber {
         #[must_use]
         pub fn new() -> Self {
@@ -1934,10 +1952,7 @@ mod basic_pitch_impl {
                 |input| input.name().to_owned(),
             );
             let mono = &audio.channels[0];
-            let padded: Vec<f32> = std::iter::once(vec![0.0; OVERLAP_SAMPLES / 2])
-                .chain(std::iter::once(mono.clone()))
-                .flatten()
-                .collect();
+            let padded = padded_input(mono);
 
             let mut note_all: Vec<f32> = Vec::new();
             let mut onset_all: Vec<f32> = Vec::new();
@@ -2160,6 +2175,24 @@ mod basic_pitch_impl {
     pub fn local_melodic_transcriber() -> Box<dyn MelodicTranscriber> {
         Box::new(BasicPitchTranscriber::new())
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn padded_input_keeps_a_trailing_half_overlap() {
+            let mono = vec![0.25_f32; 39_990];
+            let padded = padded_input(&mono);
+            assert_eq!(padded.len(), 39_990 + OVERLAP_SAMPLES);
+            assert!(
+                padded[padded.len() - OVERLAP_SAMPLES / 2..]
+                    .iter()
+                    .all(|&s| s == 0.0),
+                "trailing half-overlap must be silence"
+            );
+        }
+    }
 }
 
 #[cfg(feature = "onnx")]
@@ -2180,6 +2213,8 @@ pub fn local_melodic_transcriber_box() -> Box<dyn MelodicTranscriber> {
 pub const OAF_DRUMS_MODEL_URL: &str =
     "https://huggingface.co/thebluescreen/oaf-drums-onnx/resolve/main/oaf_drums.onnx";
 pub const OAF_DRUMS_MODEL_FILE: &str = "oaf_drums.onnx";
+pub const OAF_DRUMS_MODEL_SHA256: &str =
+    "23d4b05ce7e9715bdb4396823d68bc886e8a958fa9f6266c0f7132b78098b521";
 // Eight trained GM drum pitches of Magenta Onsets & Frames Drums (E-GMD):
 // kick, snare, toms, closed hi-hat, ride, ride bell/cowbell, crash, clave.
 #[cfg(feature = "onnx")]
@@ -2224,6 +2259,20 @@ pub fn transcribe_drums_auto(
     }
 }
 
+/// First and end frame kept from one drum chunk: 1 s (100 frames) is
+/// stripped from each interior seam, 1.9 s is kept per 2 s chunk, and the
+/// final chunk keeps everything after its left strip.
+#[cfg(any(feature = "onnx", test))]
+fn drum_chunk_keep_range(start: usize, n_frames: usize, is_last: bool) -> (usize, usize) {
+    let keep_start = if start == 0 { 0 } else { 100 };
+    let keep_end = if is_last {
+        n_frames
+    } else {
+        n_frames.min(1900)
+    };
+    (keep_start.min(n_frames), keep_end)
+}
+
 #[cfg(feature = "onnx")]
 fn transcribe_drums_onnx(
     audio: &AudioBuffer,
@@ -2244,7 +2293,16 @@ fn transcribe_drums_onnx(
         OAF_DRUMS_MODEL_FILE,
         OAF_DRUMS_MODEL_URL,
         Some("OVERDAW_DRUMS_ONNX_URL"),
-        None,
+        // A custom override URL is trusted as-is (dev/self-hosted models);
+        // the pinned default download is always verified.
+        if std::env::var("OVERDAW_DRUMS_ONNX_URL")
+            .ok()
+            .is_none_or(|value| value.trim().is_empty())
+        {
+            Some(OAF_DRUMS_MODEL_SHA256)
+        } else {
+            None
+        },
         cancel,
         &|frac| progress(frac * 0.25),
     )?;
@@ -2264,12 +2322,19 @@ fn transcribe_drums_onnx(
     let mut vel_all: Vec<f32> = Vec::new();
     let mut total_frames = 0_usize;
     let mut start = 0_usize;
+    let expected_total = prepared.len() / 441 + 1;
 
     loop {
         check_cancelled(cancel)?;
         let end = (start + CHUNK_SAMPLES).min(prepared.len());
         let slice = &prepared[start..end];
         if slice.len() < 2_049 {
+            // Too short to infer, but its duration still belongs to the
+            // song: pad silence instead of silently truncating the tail.
+            let tail = expected_total.saturating_sub(total_frames);
+            onset_all.extend(std::iter::repeat_n(0.0_f32, tail * 8));
+            vel_all.extend(std::iter::repeat_n(0.0_f32, tail * 8));
+            total_frames = expected_total;
             break;
         }
         let chunk: Vec<f32> = slice.iter().map(|s| s.clamp(-1.0, 1.0)).collect();
@@ -2300,23 +2365,31 @@ fn transcribe_drums_onnx(
             .map_err(|err| msg(format!("OaF drums velocity output invalid: {err}")))?;
 
         let n_frames = (onsets.len() / 8).min(vels.len() / 8);
-        // Anchor frames to global sample position: the model emits
-        // samples/441+1 frames per chunk, so naive strip-counting drifts
-        // +10 ms per seam and duplicates the seam frame. Keep exactly the
-        // next 1800 global frames per interior chunk (2001-frame chunks
-        // overlap by 201), all remaining frames for the final chunk.
         let base_frame = start / 441;
         let is_last = end >= prepared.len();
-        for frame in 0..n_frames {
-            let global = base_frame + frame;
+        // Strip 1 s of overlap on each interior seam: keep 0..1900 on the
+        // first chunk, 100..1900 on interior chunks, and 100..end on the
+        // final chunk. Chunk starts advance by exactly 1800 frames, so the
+        // kept ranges stay contiguous without duplicating seam frames.
+        let (keep_start, keep_end) = drum_chunk_keep_range(start, n_frames, is_last);
+        let first_global = base_frame.saturating_add(keep_start).min(expected_total);
+        let gap = first_global.saturating_sub(total_frames);
+        if gap > 0 {
+            // A short previous chunk must not shift later hits: pad silence.
+            onset_all.extend(std::iter::repeat_n(0.0_f32, gap * 8));
+            vel_all.extend(std::iter::repeat_n(0.0_f32, gap * 8));
+            total_frames = first_global;
+        }
+        for frame in keep_start..keep_end {
+            let global = base_frame.saturating_add(frame);
             if global < total_frames {
                 continue;
             }
             if global > total_frames {
-                break;
-            }
-            if !is_last && global >= base_frame + 1800 {
-                break;
+                let gap = global - total_frames;
+                onset_all.extend(std::iter::repeat_n(0.0_f32, gap * 8));
+                vel_all.extend(std::iter::repeat_n(0.0_f32, gap * 8));
+                total_frames = global;
             }
             onset_all.extend_from_slice(&onsets[frame * 8..(frame + 1) * 8]);
             vel_all.extend_from_slice(&vels[frame * 8..(frame + 1) * 8]);
@@ -2324,6 +2397,14 @@ fn transcribe_drums_onnx(
         }
         progress(0.25 + 0.75 * end as f32 / prepared.len().max(1) as f32);
         if end >= prepared.len() {
+            // Keep the full song length even when the final chunk was short.
+            let expected = expected_total;
+            let tail = expected.saturating_sub(total_frames);
+            if tail > 0 {
+                onset_all.extend(std::iter::repeat_n(0.0_f32, tail * 8));
+                vel_all.extend(std::iter::repeat_n(0.0_f32, tail * 8));
+                total_frames = expected;
+            }
             break;
         }
         start += HOP_SAMPLES;
@@ -2928,6 +3009,46 @@ mod tests {
             "1.5 s is beat 3: 0.5 s at 120 BPM then 1 s at 60 BPM"
         );
         assert_eq!(ticks[0].3, 960, "1 s at 60 BPM is one beat");
+    }
+
+    #[test]
+    fn contour_bends_use_fractional_frame_times() {
+        // Audit #7: deriving frames from `secs / frame_secs` ignored the
+        // stitched frame_times, so long songs read bends from the wrong
+        // (later) part of the contour.
+        let frames = 300_usize;
+        let mut contour = vec![0.0_f32; frames * 264];
+        let note = TranscribedNote {
+            pitch: 60,
+            velocity: 100,
+            start_secs: 2.0,
+            end_secs: 2.1,
+            pitch_bend: None,
+        };
+        let center = 60 * 3 + 1 + 15;
+        for frame in 100..106 {
+            contour[frame * 264 + center] = 1.0;
+        }
+        // 20 ms per frame instead of the nominal 10 ms.
+        let times: Vec<f64> = (0..frames).map(|i| i as f64 * 0.02).collect();
+        let events = extract_contour_pitch_bends(&[note], &contour, frames, 0.01, 0, Some(&times));
+        assert!(!events.is_empty());
+        for (secs, kind, value) in events {
+            if kind == MidiControlKind::PitchBend && value != 0 {
+                assert!(
+                    (2.0..=2.1).contains(&secs),
+                    "bend emitted at {secs}, outside the note (frame_times ignored)"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn drum_chunk_bounds_strip_one_second_per_interior_seam() {
+        // Audit #15: interior seams kept overlap frames / duplicated hits.
+        assert_eq!(drum_chunk_keep_range(0, 2_001, false), (0, 1_900));
+        assert_eq!(drum_chunk_keep_range(793_800, 1_799, false), (100, 1_799));
+        assert_eq!(drum_chunk_keep_range(793_800, 1_799, true), (100, 1_799));
     }
 
     #[test]

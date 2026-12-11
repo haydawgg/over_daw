@@ -360,35 +360,50 @@ pub fn apply_import_result_with_options(
     // when the user opted in to following tempo drift.
     // One global beat-phase shift for notes, bends, audio, and tempo
     // points alike; computed here so tempo adoption uses the same value.
-    let phase_shift = if options.align_to_beat && result.beat_phase_secs.is_finite() {
+    let beat_phase = if result.beat_phase_secs.is_finite() {
         result
             .beat_phase_secs
             .clamp(0.0, result.duration_secs.max(0.0))
     } else {
         0.0
     };
-    let follow_drift =
-        options.adopt_bpm && options.follow_tempo_drift && !result.tempo_points.is_empty();
+    let phase_shift = if options.align_to_beat {
+        beat_phase
+    } else {
+        0.0
+    };
+    // Following drift may only rewrite the tempo map when the target project
+    // has no musical content/tempo of its own (or everything is replaced).
+    let may_rewrite_tempo = options.replace_existing_tracks
+        || (!has_musical_content && project.tempo_points.is_empty());
+    let follow_drift = options.adopt_bpm
+        && options.follow_tempo_drift
+        && !result.tempo_points.is_empty()
+        && may_rewrite_tempo;
     if follow_drift {
         let before = project.tempo_map();
         if let Some(bpm) = result.bpm {
             project.transport.bpm = clamp_bpm(bpm);
         }
-        project.tempo_points = if phase_shift > 0.0 {
+        project.tempo_points = if options.align_to_beat {
+            // Detection windows already start at the beat phase and emit bar
+            // ticks, so tempo points are phase-aligned. Subtracting the phase
+            // again here used to push every point off the bar grid.
+            result.tempo_points.clone()
+        } else {
+            // Without beat alignment the project origin is audio t = 0, so
+            // phase-aligned points must move right by the detected phase.
             let detected_bpm = result.bpm.unwrap_or(project.transport.bpm);
             let detected = daw_core::TempoMap::new(detected_bpm, &result.tempo_points);
             result
                 .tempo_points
                 .iter()
                 .map(|point| daw_core::TempoPoint {
-                    tick: detected.seconds_to_tick(
-                        (detected.tick_to_seconds(point.tick) - phase_shift).max(0.0),
-                    ),
+                    tick: detected
+                        .seconds_to_tick(detected.tick_to_seconds(point.tick) + beat_phase),
                     bpm: point.bpm,
                 })
                 .collect()
-        } else {
-            result.tempo_points.clone()
         };
         // Existing fixed-tempo clips keep their played seconds under the
         // new map, exactly as the single-BPM adoption below does.
@@ -1358,6 +1373,86 @@ mod tests {
         assert!(!created.is_empty());
         assert_eq!(project.tempo_points, result.tempo_points);
         assert_eq!(project.transport.bpm, 120.0);
+    }
+
+    #[test]
+    fn aligned_tempo_points_are_not_phase_shifted_twice() {
+        // Audit #14/#25: detection already anchors bars at the beat phase.
+        let mut result = result_with_all_stems(Some(120.0));
+        result.beat_phase_secs = 0.35;
+        result.tempo_points = vec![daw_core::TempoPoint {
+            tick: 7_680,
+            bpm: 100.0,
+        }];
+        let mut project = empty_project();
+        apply_import_result_with_options(
+            &mut project,
+            &result,
+            &ImportOptions {
+                follow_tempo_drift: true,
+                ..ImportOptions::default()
+            },
+        );
+        assert_eq!(project.tempo_points, result.tempo_points);
+    }
+
+    #[test]
+    fn unaligned_tempo_points_move_right_by_the_beat_phase() {
+        let mut result = result_with_all_stems(Some(120.0));
+        result.beat_phase_secs = 0.35;
+        result.tempo_points = vec![daw_core::TempoPoint {
+            tick: 7_680,
+            bpm: 100.0,
+        }];
+        let mut project = empty_project();
+        apply_import_result_with_options(
+            &mut project,
+            &result,
+            &ImportOptions {
+                align_to_beat: false,
+                follow_tempo_drift: true,
+                ..ImportOptions::default()
+            },
+        );
+        assert_eq!(project.tempo_points.len(), 1);
+        assert!(
+            project.tempo_points[0].tick > 7_680,
+            "audio-origin import shifts the point right: {:?}",
+            project.tempo_points
+        );
+    }
+
+    #[test]
+    fn follow_drift_does_not_clobber_a_projects_existing_tempo() {
+        // Audit #25: drift adoption used to overwrite the tempo map of any
+        // project, even one with musical content and its own tempo points.
+        let mut result = result_with_all_stems(Some(100.0));
+        result.tempo_points = vec![daw_core::TempoPoint {
+            tick: 7_680,
+            bpm: 90.0,
+        }];
+        let mut project = Project::demo_4bar();
+        project.tempo_points = vec![daw_core::TempoPoint {
+            tick: 3_840,
+            bpm: 128.0,
+        }];
+        let bpm_before = project.transport.bpm;
+        apply_import_result_with_options(
+            &mut project,
+            &result,
+            &ImportOptions {
+                follow_tempo_drift: true,
+                ..ImportOptions::default()
+            },
+        );
+        assert_eq!(project.transport.bpm, bpm_before);
+        assert_eq!(
+            project.tempo_points,
+            vec![daw_core::TempoPoint {
+                tick: 3_840,
+                bpm: 128.0,
+            }]
+        );
     }
 
     #[test]
