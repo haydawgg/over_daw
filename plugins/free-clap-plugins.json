@@ -1,5 +1,5 @@
 {
-  "about": "Free CLAP plug-ins that work in OverDAW. Read by scripts/install-free-clap-plugins.ps1. Binaries are not stored in this repository; the script downloads each one from its author's official release.",
+  "about": "Free CLAP plug-ins that work in OverDAW. Read by scripts/install-free-clap-plugins.ps1. Binaries are not stored in this repository; the script downloads each one from its author's official release. Assets GitHub publishes no digest for are pinned in a plug-in's \"sha256\" map (asset file name to SHA-256); the script verifies against it and warns when neither exists.",
   "plugins": [
     {
       "id": "surge-xt",
@@ -12,7 +12,8 @@
       "repo": "surge-synthesizer/releases-xt",
       "asset": "^surge-xt-win64-[0-9.]+-portable-install\\.zip$",
       "copy": ["Surge Synth Team"],
-      "note": "Portable build: the synth and its factory data live together in one folder."
+      "note": "Portable build: the synth and its factory data live together in one folder.",
+      "sha256": { "surge-xt-win64-1.3.4-portable-install.zip": "a5f2376702ad218c0382640ed0c7b9ebb222ba2410a210879899c0f726859d8e" }
     },
     {
       "id": "dexed",
@@ -106,7 +107,8 @@
       "install": "installer",
       "repo": "TheWaveWarden/odin2",
       "asset": "^Odin2.*WinInstaller\\.exe$",
-      "note": "Ships only as an installer; tick the CLAP option."
+      "note": "Ships only as an installer; tick the CLAP option.",
+      "sha256": { "Odin2.4.1WinInstaller.exe": "c8e42d8f67f7a49328de0727bb9e97c7681b02300f1b0ccc5c24d31d065e3ae2" }
     },
     {
       "id": "chowkick",
@@ -118,7 +120,8 @@
       "install": "installer",
       "repo": "Chowdhury-DSP/ChowKick",
       "asset": "^ChowKick-Win-64bit-.*\\.exe$",
-      "note": "Ships only as an installer; tick the CLAP option."
+      "note": "Ships only as an installer; tick the CLAP option.",
+      "sha256": { "ChowKick-Win-64bit-1.2.0.exe": "d136b3938111a118d64e1dfc01f6b153a8c3ee5641001aed31b42cb033616c82" }
     },
     {
       "id": "vital",
@@ -187,7 +190,8 @@
       "install": "tool",
       "repo": "surge-synthesizer/clap-info",
       "asset": "^clap-info-win-x64\\.zip$",
-      "copy": ["clap-info.exe"]
+      "copy": ["clap-info.exe"],
+      "sha256": { "clap-info-win-x64.zip": "bc258a0e1cfb000d8598cadca56a0ce22c67edc4d420bb80ed75638e5a79e41b" }
     },
     {
       "id": "clap-validator",

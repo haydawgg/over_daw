@@ -62,22 +62,36 @@ function Find-Asset($plugin) {
 }
 
 # Verifies a download against the SHA-256 digest GitHub publishes for the release
-# asset. A mismatch aborts the install; assets uploaded before GitHub started
-# publishing digests have none, which is reported instead of silently trusted.
-function Assert-Digest($asset, $path) {
-    if (-not $asset.Digest) {
-        Write-Warning "  no published checksum for $($asset.Name); installed without verification"
+# asset and/or the checksum pinned in the manifest's per-plug-in "sha256" map
+# (asset file name -> hex digest; used for assets uploaded before GitHub started
+# publishing digests). Every available checksum must match; a mismatch aborts the
+# install. An asset with neither is reported instead of silently trusted.
+function Assert-Digest($plugin, $asset, $path) {
+    $expected = @()
+    if ($asset.Digest) {
+        if ($asset.Digest -notmatch '^sha256:([0-9a-fA-F]{64})$') {
+            throw "unsupported digest '$($asset.Digest)' for $($asset.Name)"
+        }
+        $expected += @{ Source = 'GitHub'; Hash = $Matches[1].ToLowerInvariant() }
+    }
+    $pinned = if ($plugin.sha256) { $plugin.sha256.PSObject.Properties[$asset.Name] } else { $null }
+    if ($pinned) {
+        if ($pinned.Value -notmatch '^[0-9a-fA-F]{64}$') {
+            throw "malformed pinned checksum for $($asset.Name) in the manifest"
+        }
+        $expected += @{ Source = 'pinned'; Hash = $pinned.Value.ToLowerInvariant() }
+    }
+    if (-not $expected) {
+        Write-Warning "  no published or pinned checksum for $($asset.Name); installed without verification"
         return
     }
-    if ($asset.Digest -notmatch '^sha256:([0-9a-fA-F]{64})$') {
-        throw "unsupported digest '$($asset.Digest)' for $($asset.Name)"
-    }
-    $expected = $Matches[1].ToLowerInvariant()
     $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash.ToLowerInvariant()
-    if ($actual -ne $expected) {
-        throw "checksum mismatch for $($asset.Name): expected $expected, got $actual"
+    foreach ($check in $expected) {
+        if ($actual -ne $check.Hash) {
+            throw "checksum mismatch for $($asset.Name) ($($check.Source)): expected $($check.Hash), got $actual"
+        }
     }
-    Write-Host "  verified SHA-256"
+    Write-Host "  verified SHA-256 ($(($expected | ForEach-Object { $_.Source }) -join ' + '))"
 }
 
 function Install-FromZip($plugin, $target) {
@@ -88,7 +102,7 @@ function Install-FromZip($plugin, $target) {
         $zip = Join-Path $work $asset.Name
         Write-Host "  downloading $($asset.Name) ($($asset.Release))"
         Invoke-WebRequest -Headers $downloadHeaders -Uri $asset.Url -OutFile $zip
-        Assert-Digest $asset $zip
+        Assert-Digest $plugin $asset $zip
         $extracted = Join-Path $work 'x'
         Expand-Archive -Path $zip -DestinationPath $extracted
         if ($plugin.folder) { $target = Join-Path $target $plugin.folder }
@@ -115,7 +129,7 @@ function Install-WithInstaller($plugin) {
         $exe = Join-Path $work $asset.Name
         Write-Host "  downloading $($asset.Name) ($($asset.Release))"
         Invoke-WebRequest -Headers $downloadHeaders -Uri $asset.Url -OutFile $exe
-        Assert-Digest $asset $exe
+        Assert-Digest $plugin $asset $exe
         Write-Host "  running the installer; follow its prompts (choose the CLAP format)" -ForegroundColor Yellow
         Start-Process -FilePath $exe -Wait
     } finally {
