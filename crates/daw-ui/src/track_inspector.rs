@@ -155,6 +155,25 @@ impl DawApp {
                         None => (None, (false, false)),
                     };
                 let instrument_mounted = instrument_instance.is_some();
+                // Tuner: detect on the selected track's signal (the same
+                // engine ring as the EQ spectrum) before borrowing the track.
+                if let Some(channels) = &self.channels {
+                    let sample_rate = self
+                        .audio_host
+                        .as_ref()
+                        .map_or(48_000, |host| host.sample_rate);
+                    self.tuner
+                        .update(&channels.telemetry, sample_rate, ui.input(|i| i.time));
+                }
+                let tuner_enabled = self.tuner.enabled;
+                let tuner_reading = self
+                    .active_track_id()
+                    .and_then(|id| self.tuner.reading_for(id));
+                if tuner_enabled {
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(66));
+                }
+                let mut toggle_tuner = false;
                 if let Some(track) = self.active_track_mut() {
                     let tid = track.id;
                     inspector_tid = Some(tid);
@@ -241,7 +260,22 @@ impl DawApp {
                             track.monitor_input = !track.monitor_input;
                             synth_discrete = true;
                         }
+                        if ui
+                            .add(
+                                Button::new("Tuner")
+                                    .small()
+                                    .pill()
+                                    .toggled(tuner_enabled, role::ACCENT, OnStyle::Tint)
+                                    .tooltip("Chromatic tuner for this track's signal (play a note, or monitor an input)"),
+                            )
+                            .clicked()
+                        {
+                            toggle_tuner = true;
+                        }
                     });
+                    if tuner_enabled {
+                        crate::tuner::readout(ui, tuner_reading);
+                    }
                     ui.horizontal_wrapped(|ui| {
                         theme::caption_fixed(ui, "MIDI In");
                         let port = track
@@ -1099,6 +1133,9 @@ impl DawApp {
                     self.auto_write_request = auto_write_local;
                 }
 
+                if toggle_tuner {
+                    self.tuner.enabled = !self.tuner.enabled;
+                }
                 if clap_scan_request && self.clap.scan_rx.is_none() {
                     let (tx, rx) = std::sync::mpsc::channel();
                     self.clap.scan_rx = Some(rx);
