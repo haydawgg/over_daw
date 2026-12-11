@@ -441,7 +441,7 @@ pub fn run_requested() -> Option<io::Result<()>> {
                 // Commit staged stems together (two-phase, with rollback),
                 // or clean them all up.
                 if failure.is_none() {
-                    failure = commit_staged_stems(&staged_paths, &stems).err();
+                    failure = commit_staged_stems(&staged_paths, &stems, job.overwrite).err();
                 }
                 if failure.is_some() {
                     cleanup_staged(&staged_paths);
@@ -550,7 +550,19 @@ pub fn render_track(
 fn commit_staged_stems(
     staged_paths: &[PathBuf],
     stems: &[(u64, PathBuf)],
+    overwrite: bool,
 ) -> Result<(), ExportError> {
+    // Without overwrite consent, refuse to touch any destination that
+    // exists at commit time — the pre-render collision check cannot see
+    // files created while the (potentially long) render was running.
+    if !overwrite
+        && stems
+            .iter()
+            .any(|(_, destination)| destination.try_exists().unwrap_or(false))
+    {
+        cleanup_staged_files(staged_paths);
+        return Err(ExportError::DestinationExists);
+    }
     // Phase 1: move existing destinations aside.
     let mut backups: Vec<(PathBuf, PathBuf)> = Vec::new();
     for (index, (_, destination)) in stems.iter().enumerate() {
@@ -814,7 +826,7 @@ mod tests {
         let staged = vec![staged_a.clone(), staged_b.clone()];
 
         assert!(
-            commit_staged_stems(&staged, &stems).is_err(),
+            commit_staged_stems(&staged, &stems, true).is_err(),
             "stem B cannot be placed"
         );
         assert_eq!(
@@ -853,10 +865,36 @@ mod tests {
         let stems = vec![(1, dest_a.clone()), (2, dest_b.clone())];
         let staged = vec![staged_a.clone(), staged_b.clone()];
 
-        assert!(commit_staged_stems(&staged, &stems).is_err());
+        assert!(commit_staged_stems(&staged, &stems, true).is_err());
         assert_eq!(std::fs::read(&dest_a).unwrap(), b"OLD1");
         assert!(dest_b.is_dir(), "directory destination untouched");
         assert!(!staged_a.exists() && !staged_b.exists());
+    }
+
+    #[test]
+    fn stem_commit_without_overwrite_never_clobbers_late_arrivals() {
+        // Regression: the no-overwrite collision check runs before the
+        // long render, but a file created at a destination *during*
+        // rendering must not be backed up, replaced, and deleted by the
+        // commit just because the commit itself has no consent flag.
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("stemA.wav");
+        std::fs::write(&dest, b"ARRIVED-DURING-RENDER").unwrap();
+        let staged = dir.path().join("stagedA.tmp");
+        std::fs::write(&staged, b"NEW-A").unwrap();
+        let stems = vec![(1, dest.clone())];
+
+        let result = commit_staged_stems(std::slice::from_ref(&staged), &stems, false);
+        assert!(
+            matches!(result, Err(ExportError::DestinationExists)),
+            "no-overwrite commit must refuse a destination that appeared during rendering, got: {result:?}"
+        );
+        assert_eq!(
+            std::fs::read(&dest).unwrap(),
+            b"ARRIVED-DURING-RENDER",
+            "late-arriving destination preserved byte-for-byte"
+        );
+        assert!(!staged.exists(), "staged file cleaned up on refusal");
     }
 
     #[test]
@@ -873,7 +911,7 @@ mod tests {
         let stems = vec![(1, dest_a.clone()), (2, dest_b.clone())];
         let staged = vec![staged_a.clone(), staged_b.clone()];
 
-        commit_staged_stems(&staged, &stems).expect("both stems commit");
+        commit_staged_stems(&staged, &stems, true).expect("both stems commit");
         assert_eq!(std::fs::read(&dest_a).unwrap(), b"NEW-A");
         assert_eq!(std::fs::read(&dest_b).unwrap(), b"NEW-B");
         assert!(!staged_a.exists() && !staged_b.exists());
