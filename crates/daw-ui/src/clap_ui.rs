@@ -48,6 +48,11 @@ pub(crate) struct ClapHosting {
     /// failed. Backlog continuations skip them (no retry every frame);
     /// every normal sync clears this and retries, as before.
     pub(crate) failed_mounts: HashMap<ClapSlot, (String, String)>,
+    /// Pre-mount safety checks of third-party plug-ins.
+    pub(crate) probes: crate::plugin_probe::PluginProbes,
+    /// Slots held back by a safety check: `(probe key, failure message)`;
+    /// no message = the check is still running. Rebuilt on every sync.
+    pub(crate) probe_held: HashMap<ClapSlot, (String, Option<String>)>,
     /// Factory presets for the open editor's plug-in (loaded on open).
     pub(crate) factory_presets: Vec<daw_engine::clap_host::FactoryPresetInfo>,
     /// User presets for the open editor's plug-in.
@@ -78,6 +83,10 @@ impl Default for ClapHosting {
             sync_pending: false,
             mount_backlog: false,
             failed_mounts: HashMap::new(),
+            probes: crate::plugin_probe::PluginProbes::load(
+                crate::plugin_probe::PluginProbes::default_path(),
+            ),
+            probe_held: HashMap::new(),
             factory_presets: Vec::new(),
             user_presets: Vec::new(),
             presets_for: None,

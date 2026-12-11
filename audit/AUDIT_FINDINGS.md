@@ -48,4 +48,9 @@
 Load, activate, `process()`, GUI and teardown of third-party plug-ins run inside the DAW process
 and on its audio callback. A crashing or hanging plug-in takes down or wedges the app.
 Fix: out-of-process hosting. Deferred by decision; built-ins are unaffected.
+**Mitigated (2026-12-10, Plan 7.4 phase A):** before a plug-in version's first live mount
+it is loaded, activated, run and state-round-tripped in a worker process; crashed, hung
+or failed plug-ins are not mounted unless the user chooses "Mount anyway". This catches
+load/activate/first-process failures, not crashes that depend on later state or the GUI.
+See `DESIGN-plugin-isolation.md`.
 

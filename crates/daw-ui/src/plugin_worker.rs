@@ -191,7 +191,7 @@ fn child(
 pub fn run_requested() -> Option<io::Result<()>> {
     let mut args = std::env::args_os().skip(1);
     let mode = args.next()?;
-    if mode != "--scan-clap" && mode != "--render-wav" {
+    if mode != "--scan-clap" && mode != "--render-wav" && mode != "--probe-clap" {
         return None;
     }
     Some((|| {
@@ -205,6 +205,20 @@ pub fn run_requested() -> Option<io::Result<()>> {
         let progress_path = args.next().map(PathBuf::from);
         let bytes = if mode == "--scan-clap" {
             serde_json::to_vec(&daw_engine::clap_host::scan_clap_plugins_in(&[input]))?
+        } else if mode == "--probe-clap" {
+            // Hard stop: a hung plug-in must never outlive the check, even
+            // when the app that started it has already quit (the parent's
+            // own timeout only runs while the parent does). A thread can end
+            // the process while the main thread is stuck inside the plug-in.
+            std::thread::spawn(|| {
+                std::thread::sleep(PROBE_TIMEOUT + Duration::from_secs(5));
+                std::process::exit(3);
+            });
+            let job: ProbeJob = serde_json::from_reader(fs::File::open(input)?)?;
+            let result = run_probe(&job);
+            serde_json::to_vec(&ProbeReport {
+                error: result.err(),
+            })?
         } else {
             let job: Render = serde_json::from_reader(fs::File::open(input)?)?;
             // A heartbeat thread republishes the render counters to the
@@ -713,6 +727,141 @@ fn run_render(
     }
 }
 
+/// A pre-mount safety check of one plug-in (Plan 7.4 phase A).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub(crate) struct ProbeJob {
+    pub bundle_path: String,
+    pub plugin_id: String,
+    pub plugin_name: String,
+    pub instrument: bool,
+    pub sample_rate: u32,
+}
+
+#[derive(Deserialize, Serialize)]
+struct ProbeReport {
+    error: Option<String>,
+}
+
+/// How a probe ended.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) enum ProbeOutcome {
+    Ok,
+    /// The worker died (crash, abort) without reporting.
+    Crashed(String),
+    /// The worker did not finish within [`PROBE_TIMEOUT`].
+    Hung,
+    /// The plug-in reported an error (load/activate/state failure).
+    Failed(String),
+}
+
+/// Longest a probe may take before the plug-in counts as hung.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Runs inside the worker: load, activate, process silence, noise and (for
+/// instruments) a note, save and reload state, then tear down.
+fn run_probe(job: &ProbeJob) -> Result<(), String> {
+    #[cfg(debug_assertions)]
+    match std::env::var("OVERDAW_PROBE_TEST").as_deref() {
+        Ok("crash") => std::process::abort(),
+        Ok("hang") => loop {
+            std::thread::sleep(Duration::from_secs(60));
+        },
+        _ => {}
+    }
+    use daw_engine::clap_host::{ClapPluginRole, LoadedClapPlugin};
+    let role = if job.instrument {
+        ClapPluginRole::Instrument
+    } else {
+        ClapPluginRole::Effect(0)
+    };
+    let (mut loaded, mut node) = LoadedClapPlugin::load_from_path(
+        Path::new(&job.bundle_path),
+        &job.plugin_id,
+        &job.plugin_name,
+        role,
+        job.sample_rate.max(8_000),
+        daw_engine::MAX_BLOCK_FRAMES,
+        None,
+    )
+    .map_err(|err| err.to_string())?;
+    let frames = daw_engine::MAX_BLOCK_FRAMES.min(512);
+    let mut noise_state = 0x1234_5678_u32;
+    let mut in_l = vec![0.0_f32; frames];
+    let mut in_r = vec![0.0_f32; frames];
+    let mut out_l = vec![0.0_f32; frames];
+    let mut out_r = vec![0.0_f32; frames];
+    for block in 0..16 {
+        if block >= 8 {
+            for (l, r) in in_l.iter_mut().zip(&mut in_r) {
+                noise_state = noise_state
+                    .wrapping_mul(1_664_525)
+                    .wrapping_add(1_013_904_223);
+                let sample = (noise_state >> 8) as f32 / (1 << 24) as f32 * 0.5 - 0.25;
+                (*l, *r) = (sample, -sample);
+            }
+        }
+        if job.instrument {
+            match block {
+                2 => node.queue_note_on(0, 60, 100, None),
+                6 => node.queue_note_off(0, 60, None),
+                _ => {}
+            }
+        }
+        node.process_block(&in_l, &in_r, &mut out_l, &mut out_r, frames, None);
+    }
+    let state = loaded.save_state().map_err(|err| err.to_string())?;
+    if !state.is_empty() {
+        loaded.load_state(&state).map_err(|err| err.to_string())?;
+    }
+    drop(node);
+    drop(loaded);
+    Ok(())
+}
+
+/// Probes `job` in a worker process. Never panics; any way the worker can
+/// end maps to an outcome.
+pub(crate) fn probe(job: &ProbeJob) -> ProbeOutcome {
+    let Ok(dir) = tempfile::tempdir() else {
+        return ProbeOutcome::Failed("could not create a temporary folder".to_owned());
+    };
+    let input = dir.path().join("probe.json");
+    let output = dir.path().join("report.json");
+    if let Err(err) = serde_json::to_vec(job)
+        .map_err(io::Error::other)
+        .and_then(|bytes| fs::write(&input, bytes))
+    {
+        return ProbeOutcome::Failed(err.to_string());
+    }
+    let result = child(
+        "--probe-clap",
+        &input,
+        &output,
+        None,
+        Some(PROBE_TIMEOUT),
+        None,
+        None,
+        None,
+        None,
+    );
+    let report = fs::File::open(&output)
+        .ok()
+        .and_then(|file| serde_json::from_reader::<_, ProbeReport>(file).ok());
+    classify_probe(result, report.map(|report| report.error))
+}
+
+/// Maps a finished worker run onto a [`ProbeOutcome`]. `report` is the
+/// worker's own result, when it got as far as writing one.
+fn classify_probe(result: io::Result<()>, report: Option<Option<String>>) -> ProbeOutcome {
+    match (result, report) {
+        (Err(err), _) if err.kind() == io::ErrorKind::TimedOut => ProbeOutcome::Hung,
+        (_, Some(Some(error))) => ProbeOutcome::Failed(error),
+        (Ok(()), Some(None)) => ProbeOutcome::Ok,
+        (Ok(()), None) => ProbeOutcome::Crashed("the check exited without a report".to_owned()),
+        (Err(err), None) => ProbeOutcome::Crashed(err.to_string()),
+        (Err(err), Some(None)) => ProbeOutcome::Crashed(err.to_string()),
+    }
+}
+
 pub fn scan() -> Vec<DiscoveredClapPlugin> {
     // Built-ins are our own code, so they are listed in-process instead of in a scan worker.
     let mut plugins = daw_engine::clap_host::builtin_clap_plugins();
@@ -926,5 +1075,52 @@ mod tests {
                 .all(|name| name == "stemA.wav" || name == "stemB.wav"),
             ".bak files deleted after success, dir holds {names:?}"
         );
+    }
+
+    #[test]
+    fn probe_outcomes_classify_every_way_a_worker_ends() {
+        let timed_out = || Err(io::Error::new(io::ErrorKind::TimedOut, "slow"));
+        let exited = || {
+            Err(io::Error::other(
+                "Plugin worker exited with exit code: 0xc0000409",
+            ))
+        };
+        assert_eq!(classify_probe(Ok(()), Some(None)), ProbeOutcome::Ok);
+        assert_eq!(classify_probe(timed_out(), None), ProbeOutcome::Hung);
+        assert_eq!(classify_probe(timed_out(), Some(None)), ProbeOutcome::Hung);
+        assert!(matches!(
+            classify_probe(exited(), None),
+            ProbeOutcome::Crashed(_)
+        ));
+        assert!(matches!(
+            classify_probe(Ok(()), None),
+            ProbeOutcome::Crashed(_)
+        ));
+        assert_eq!(
+            classify_probe(exited(), Some(Some("activate failed".to_owned()))),
+            ProbeOutcome::Failed("activate failed".to_owned())
+        );
+    }
+
+    #[test]
+    fn probe_runs_a_builtin_plugin_cleanly_in_process() {
+        for (plugin_id, instrument) in [("org.overdaw.eq", false), ("org.overdaw.drums", true)] {
+            let job = ProbeJob {
+                bundle_path: daw_engine::clap_host::BUILTIN_BUNDLE_PATH.to_owned(),
+                plugin_id: plugin_id.to_owned(),
+                plugin_name: plugin_id.to_owned(),
+                instrument,
+                sample_rate: 48_000,
+            };
+            assert_eq!(run_probe(&job), Ok(()), "{plugin_id}");
+        }
+        let missing = ProbeJob {
+            bundle_path: "C:/nowhere/missing.clap".to_owned(),
+            plugin_id: "com.example.missing".to_owned(),
+            plugin_name: "Missing".to_owned(),
+            instrument: false,
+            sample_rate: 48_000,
+        };
+        assert!(run_probe(&missing).is_err());
     }
 }

@@ -382,6 +382,18 @@ impl DawApp {
         failures
     }
 
+    /// Collects finished plug-in safety checks; re-syncs so passed
+    /// plug-ins mount and failed ones report. Called once per frame.
+    pub(crate) fn poll_plugin_probes(&mut self, ui_time: f64) {
+        let (finished, failures) = self.clap.probes.poll();
+        if finished > 0 {
+            self.sync_clap_plugins_to_engine(Some(ui_time));
+        }
+        if let Some(first) = failures.into_iter().next() {
+            self.set_status(first, true, ui_time);
+        }
+    }
+
     pub(crate) fn sync_clap_plugins_to_engine(&mut self, ui_time: Option<f64>) {
         self.clap.failed_mounts.clear();
         self.sync_clap_plugins(ui_time, false);
@@ -465,6 +477,7 @@ impl DawApp {
             false
         });
 
+        self.clap.probe_held.clear();
         let mut first_err: Option<String> = None;
         let mut foreign_path_failed = false;
         let mut state_loaded = false;
@@ -534,6 +547,48 @@ impl DawApp {
                     .is_some_and(|(bundle, id)| *bundle == cfg.bundle_path && *id == cfg.plugin_id)
             {
                 continue;
+            }
+            // Third-party plug-ins pass a one-time safety check in a worker
+            // process before their first live mount (Plan 7.4 phase A).
+            if crate::plugin_probe::needs_probe(&cfg.bundle_path)
+                && let Some(probe_key) =
+                    crate::plugin_probe::probe_key(&cfg.bundle_path, &cfg.plugin_id)
+            {
+                use crate::plugin_probe::Gate;
+                match self.clap.probes.gate(&probe_key) {
+                    Gate::Mount => {}
+                    Gate::Checking => {
+                        self.clap.probes.start(
+                            &probe_key,
+                            crate::plugin_worker::ProbeJob {
+                                bundle_path: cfg.bundle_path.clone(),
+                                plugin_id: cfg.plugin_id.clone(),
+                                plugin_name: cfg.plugin_name.clone(),
+                                instrument: role == ClapPluginRole::Instrument,
+                                sample_rate: host.sample_rate,
+                            },
+                        );
+                        self.clap.probe_held.insert(key, (probe_key, None));
+                        continue;
+                    }
+                    Gate::Blocked(message) => {
+                        let name = if cfg.plugin_name.is_empty() {
+                            &cfg.plugin_id
+                        } else {
+                            &cfg.plugin_name
+                        };
+                        first_err.get_or_insert_with(|| format!("{name} {message}"));
+                        self.clap.probe_held.insert(key, (probe_key, Some(message)));
+                        if self.clap.mounted.remove(&key).is_some() {
+                            send(ClapTrackCommand::SetNode {
+                                track_id,
+                                role,
+                                node: None,
+                            });
+                        }
+                        continue;
+                    }
+                }
             }
             if !budget.allow(std::time::Instant::now()) {
                 self.clap.mount_backlog = true;

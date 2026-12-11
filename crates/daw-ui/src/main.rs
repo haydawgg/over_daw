@@ -27,6 +27,7 @@ mod midi_input;
 mod midi_learn;
 mod mixer;
 mod piano_roll;
+mod plugin_probe;
 mod plugin_worker;
 mod project_files;
 mod recording;
@@ -1815,6 +1816,10 @@ impl eframe::App for DawApp {
         } else if self.clap.mount_backlog {
             self.continue_clap_mount_backlog();
             ctx.request_repaint();
+        }
+        if self.clap.probes.any_running() {
+            self.poll_plugin_probes(ui_time);
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
         self.poll_file_jobs(ctx, ui_time);
         self.poll_media(ui_time);
