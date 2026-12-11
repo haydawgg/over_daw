@@ -341,6 +341,23 @@ impl AudioClipEditor {
                     out.clip_process = Some(process);
                 }
             }
+            for (label, percent) in [
+                ("Time-Stretch 50%", 50_u16),
+                ("Time-Stretch 75%", 75),
+                ("Time-Stretch 150%", 150),
+                ("Time-Stretch 200%", 200),
+            ] {
+                if ui
+                    .add(
+                        Button::new(label)
+                            .small()
+                            .tooltip("Keep the pitch, change the length"),
+                    )
+                    .clicked()
+                {
+                    out.clip_process = Some(ClipProcess::Stretch(percent));
+                }
+            }
         });
 
         // --- Source row (existing locate/retry behavior, reported via output).
