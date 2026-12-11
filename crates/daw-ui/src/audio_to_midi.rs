@@ -715,6 +715,88 @@ mod tests {
         assert_eq!(app.project.tracks.len(), track_count_before + 2);
     }
 
+    // Section B: undoing a conversion import must remove the generated
+    // tracks/clips exactly (pre-import project restored, no orphan ids in
+    // selection, timeline selection, or the engine track registry).
+    #[cfg(not(feature = "onnx"))]
+    #[test]
+    fn panel_import_undo_leaves_no_orphans() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("beat.wav");
+        write_tone_wav(&path);
+
+        let mut app = DawApp::new();
+        let before = app.project.clone();
+        app.audio_to_midi.set_file_path(path);
+        app.audio_to_midi.stem_bass = false;
+        app.audio_to_midi.stem_vocals = false;
+        app.start_audio_to_midi_import(0.0);
+        for _ in 0..600 {
+            app.poll_audio_to_midi(0.1);
+            if !app.audio_to_midi.is_running() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(!app.audio_to_midi.is_running(), "worker finished");
+        assert!(
+            app.audio_to_midi.error.is_none(),
+            "{:?}",
+            app.audio_to_midi.error
+        );
+        let generated_ids: Vec<u64> = app
+            .project
+            .tracks
+            .iter()
+            .filter(|track| !before.tracks.iter().any(|old| old.id == track.id))
+            .map(|track| track.id)
+            .collect();
+        assert!(!generated_ids.is_empty(), "import generated tracks");
+        assert!(
+            generated_ids
+                .iter()
+                .all(|id| app.selected_track_id == Some(*id) || app.project.track(*id).is_some()),
+        );
+
+        app.perform_undo(0.2);
+        // update() runs this every frame; call it here for the same effect.
+        app.sync_selection_bounds();
+
+        assert!(
+            !crate::projects_differ_ignoring_runtime(&app.project, &before),
+            "undo restores the exact pre-import project"
+        );
+        for id in &generated_ids {
+            assert!(
+                app.project.track(*id).is_none(),
+                "generated track {id} still in project after undo"
+            );
+            assert!(
+                !app.engine_track_ids.contains(id),
+                "generated track {id} still in engine_track_ids after undo"
+            );
+        }
+        if let Some(tid) = app.selected_track_id {
+            assert!(
+                app.project.track(tid).is_some(),
+                "selected_track_id {tid} dangles after undo"
+            );
+        }
+        if let Some(clip) = app.selected_clip {
+            let tid = app.selected_track_id.expect("clip implies a track");
+            assert!(
+                clip.bounds(&app.project, tid).is_some(),
+                "selected_clip dangles after undo"
+            );
+        }
+        for &(tid, clip) in &app.timeline.selection {
+            assert!(
+                clip.bounds(&app.project, tid).is_some(),
+                "timeline selection ({tid}, {clip:?}) dangles after undo"
+            );
+        }
+    }
+
     fn empty_result() -> daw_engine::ImportResult {
         daw_engine::ImportResult {
             title: "test".to_owned(),
