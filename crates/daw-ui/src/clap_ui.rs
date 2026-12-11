@@ -434,32 +434,7 @@ impl DawApp {
                             {
                                 open_editor = Some((track_id, role));
                             }
-                            theme::menu_button(ui, Button::new("Controls").small(), |ui| {
-                                ui.set_min_width(190.0);
-                                if ui
-                                    .add_enabled(mounted, egui::Button::new("Parameters…"))
-                                    .clicked()
-                                {
-                                    open_editor = Some((track_id, role));
-                                    ui.close();
-                                }
-                                if ui
-                                    .add_enabled(has_window, egui::Button::new("Plugin Window"))
-                                    .clicked()
-                                    && let Some(id) = instance_id
-                                {
-                                    let name = if cfg.plugin_name.is_empty() {
-                                        &cfg.plugin_id
-                                    } else {
-                                        &cfg.plugin_name
-                                    };
-                                    toggle_window = Some((
-                                        id,
-                                        format!("{name} — {track_name} (Insert {})", index + 1),
-                                    ));
-                                    ui.close();
-                                }
-                            });
+
                         });
                     });
                 if let Some(config) = replacement {
@@ -713,6 +688,8 @@ impl DawApp {
         let mut preset_apply_index: Option<usize> = None;
         let mut save_preset_requested = false;
         let mut edited_params: Vec<(u32, f64)> = Vec::new();
+        let mut midi_learn_param: Option<u32> = None;
+        let mut reset_param: Option<(u32, f64)> = None;
         let mut param_held = false;
         let mut automate: Option<daw_core::ParamLane> = None;
         let automation_slot = match role {
@@ -951,6 +928,27 @@ impl DawApp {
                                             !p.is_readonly,
                                             egui::Checkbox::without_text(&mut on),
                                         );
+                                        if self.midi_learn_mode {
+                                            let target = daw_core::MidiLearnTarget::ClapParam {
+                                                track_id,
+                                                slot: automation_slot,
+                                                param_id: p.id,
+                                                plugin_uid: 0,
+                                            };
+                                            crate::midi_learn::paint_learn_overlay(
+                                                ui,
+                                                resp.rect,
+                                                self.midi_learn_target.as_ref() == Some(&target),
+                                                crate::midi_learn::mapping_badge_for(
+                                                    &self.project,
+                                                    &target,
+                                                )
+                                                .as_deref(),
+                                            );
+                                            if resp.clicked() {
+                                                midi_learn_param = Some(p.id);
+                                            }
+                                        }
                                         if resp.changed() {
                                             val = if on { 1.0 } else { 0.0 };
                                             true
@@ -959,16 +957,64 @@ impl DawApp {
                                         }
                                     } else {
                                         let mut val_f = val as f32;
+                                        let live = crate::midi_learn::param_live_value(
+                                            &self.project,
+                                            track_id,
+                                            automation_slot,
+                                            p.id,
+                                            self.transport.playhead_tick,
+                                        );
                                         let mut slider = theme::Slider::new(
                                             &mut val_f,
                                             (p.min_value as f32)..=(p.max_value as f32),
                                         )
+                                        .reset(p.default_value as f32)
                                         .width((ui.available_width() - 90.0).max(60.0))
                                         .label(p.name.clone());
                                         if p.is_stepped {
                                             slider = slider.step_by(1.0);
                                         }
+                                        if let Some(live) = live {
+                                            slider = slider
+                                                .automation(Some(theme::role::AUTO_PARAM))
+                                                .live_value(Some(live));
+                                        }
                                         let resp = ui.add_enabled(!p.is_readonly, slider);
+                                        if !p.is_readonly {
+                                            let param_id = p.id;
+                                            let default_value = p.default_value;
+                                            resp.context_menu(|ui| {
+                                                if ui.button("MIDI Learn Parameter").clicked() {
+                                                    midi_learn_param = Some(param_id);
+                                                    ui.close();
+                                                }
+                                                if ui.button("Reset to Default").clicked() {
+                                                    reset_param = Some((param_id, default_value));
+                                                    ui.close();
+                                                }
+                                            });
+                                        }
+                                        if self.midi_learn_mode {
+                                            let target = daw_core::MidiLearnTarget::ClapParam {
+                                                track_id,
+                                                slot: automation_slot,
+                                                param_id: p.id,
+                                                plugin_uid: 0,
+                                            };
+                                            crate::midi_learn::paint_learn_overlay(
+                                                ui,
+                                                resp.rect,
+                                                self.midi_learn_target.as_ref() == Some(&target),
+                                                crate::midi_learn::mapping_badge_for(
+                                                    &self.project,
+                                                    &target,
+                                                )
+                                                .as_deref(),
+                                            );
+                                            if resp.clicked() {
+                                                midi_learn_param = Some(p.id);
+                                            }
+                                        }
                                         let primary_held = resp.is_pointer_button_down_on()
                                             && ui.input(|i| i.pointer.primary_down());
                                         param_held |= primary_held || resp.dragged();
@@ -1013,6 +1059,24 @@ impl DawApp {
             self.clap.param_cache = Some((instance_id, fetched_at, params));
         } else {
             self.clap.editor_slot = None;
+        }
+        // Right-click MIDI Learn / Reset from a parameter slider (UX 1.2).
+        // The reset rides the normal edited-params path below (gesture
+        // snapshot, lane switch-off, SetParam) like a slider edit.
+        if let Some(pid) = midi_learn_param {
+            self.midi_learn_mode = true;
+            self.arm_midi_learn(
+                daw_core::MidiLearnTarget::ClapParam {
+                    track_id,
+                    slot: automation_slot,
+                    param_id: pid,
+                    plugin_uid: 0,
+                },
+                ui_time,
+            );
+        }
+        if let Some(reset) = reset_param {
+            edited_params.push(reset);
         }
         // This window draws after the frame's undo bookkeeping, so it records its own steps.
         if let Some(index) = preset_apply_index {

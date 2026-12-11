@@ -174,6 +174,24 @@ impl DawApp {
                         .request_repaint_after(std::time::Duration::from_millis(66));
                 }
                 let mut toggle_tuner = false;
+                let mut learn_arm_request: Option<daw_core::MidiLearnTarget> = None;
+                let playhead_tick = self.transport.playhead_tick;
+                // Learn overlay state is hoisted like the tuner state: the
+                // track borrow below holds `self` mutably for the whole card.
+                let learn_mode = self.midi_learn_mode;
+                let learn_target = self.midi_learn_target.clone();
+                let learn_badge_vol = self.active_track_id().and_then(|id| {
+                    crate::midi_learn::mapping_badge_for(
+                        &self.project,
+                        &daw_core::MidiLearnTarget::TrackVolume { track_id: id },
+                    )
+                });
+                let learn_badge_pan = self.active_track_id().and_then(|id| {
+                    crate::midi_learn::mapping_badge_for(
+                        &self.project,
+                        &daw_core::MidiLearnTarget::TrackPan { track_id: id },
+                    )
+                });
                 if let Some(track) = self.active_track_mut() {
                     let tid = track.id;
                     inspector_tid = Some(tid);
@@ -276,6 +294,26 @@ impl DawApp {
                     if tuner_enabled {
                         crate::tuner::readout(ui, tuner_reading);
                     }
+                    // Hardware routing lives behind a collapsing header so
+                    // the inspector stays uncluttered (UX Batch 2.3); it
+                    // opens by default only for non-default routing.
+                    let io_summary = format!(
+                        "I/O & Routing ({} · {})",
+                        track.midi_input_port.as_deref().unwrap_or("All MIDI"),
+                        match track.input_source {
+                            daw_core::TrackInputSource::Midi => "MIDI",
+                            daw_core::TrackInputSource::AudioMono(_) => "Audio Mono",
+                            daw_core::TrackInputSource::AudioStereo(_) => "Audio Stereo",
+                        }
+                    );
+                    let non_default_io = track.midi_input_port.is_some()
+                        || track.midi_input_channel.is_some()
+                        || track.midi_output_port.is_some()
+                        || track.input_source != daw_core::TrackInputSource::Midi;
+                    egui::CollapsingHeader::new(io_summary)
+                        .id_salt(("inspector_io_routing", tid))
+                        .default_open(non_default_io)
+                        .show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         theme::caption_fixed(ui, "MIDI In");
                         let port = track
@@ -451,23 +489,40 @@ impl DawApp {
                             synth_discrete = true;
                         }
                     });
+                        });
                     }
                     ui.add_space(4.0);
 
                     // Volume and pan, the same as the mixer strip, without leaving Arrange.
                     let vol_auto = track.volume_automation.is_active();
+                    let live_vol_pos = vol_auto
+                        .then(|| track.volume_automation.value_at(playhead_tick))
+                        .flatten()
+                        .map(mixer::gain_to_fader);
                     ui.horizontal(|ui| {
                         theme::caption_fixed(ui, if vol_auto { "Vol (Auto)" } else { "Volume" });
                         let value_w = theme::VALUE_WIDTH;
                         ui.spacing_mut().slider_width =
                             (ui.available_width() - value_w - 2.0 * ui.spacing().item_spacing.x).max(48.0);
                         let mut position = mixer::gain_to_fader(track.volume);
-                        let slider = mixer::volume_slider(ui, &mut position, false)
+                        let slider = mixer::volume_slider_live(ui, &mut position, false, live_vol_pos)
                             .on_hover_text(if vol_auto {
                                 "Volume is automated (Read) — switch the track's Volume lane to Off to control it here"
                             } else {
                                 "Track volume · double-click for 0 dB"
                             });
+                        if learn_mode {
+                            let target = daw_core::MidiLearnTarget::TrackVolume { track_id: tid };
+                            crate::midi_learn::paint_learn_overlay(
+                                ui,
+                                slider.rect,
+                                learn_target.as_ref() == Some(&target),
+                                learn_badge_vol.as_deref(),
+                            );
+                            if slider.clicked() {
+                                learn_arm_request = Some(target);
+                            }
+                        }
                         let mut changed = false;
                         if slider.double_clicked() {
                             track.volume = 1.0;
@@ -521,17 +576,32 @@ impl DawApp {
                         }
                     });
                     let pan_auto = track.pan_automation.is_active();
+                    let live_pan = pan_auto
+                        .then(|| track.pan_automation.value_at(playhead_tick))
+                        .flatten();
                     ui.horizontal(|ui| {
                         theme::caption_fixed(ui, if pan_auto { "Pan (Auto)" } else { "Pan" });
                         let value_w = theme::VALUE_WIDTH;
                         ui.spacing_mut().slider_width =
                             (ui.available_width() - value_w - 2.0 * ui.spacing().item_spacing.x).max(48.0);
-                        let slider = mixer::pan_slider(ui, &mut track.pan)
+                        let slider = mixer::pan_slider_live(ui, &mut track.pan, live_pan)
                             .on_hover_text(if pan_auto {
                                 "Pan is automated (Read) — switch the track's Pan lane to Off to control it here"
                             } else {
                                 "Track pan · double-click to center"
                             });
+                        if learn_mode {
+                            let target = daw_core::MidiLearnTarget::TrackPan { track_id: tid };
+                            crate::midi_learn::paint_learn_overlay(
+                                ui,
+                                slider.rect,
+                                learn_target.as_ref() == Some(&target),
+                                learn_badge_pan.as_deref(),
+                            );
+                            if slider.clicked() {
+                                learn_arm_request = Some(target);
+                            }
+                        }
                         let mut changed = slider.changed();
                         if slider.double_clicked() {
                             track.pan = 0.0;
@@ -801,31 +871,7 @@ impl DawApp {
                             {
                                 clap_open_instrument = true;
                             }
-                            theme::menu_button(ui, Button::new("Controls").small(), |ui| {
-                                ui.set_min_width(190.0);
-                                if ui
-                                    .add_enabled(instrument_mounted, egui::Button::new("Parameters…"))
-                                    .clicked()
-                                {
-                                    clap_open_instrument = true;
-                                    ui.close();
-                                }
-                                if ui
-                                    .add_enabled(
-                                        instrument_window.0,
-                                        egui::Button::new("Plugin Window"),
-                                    )
-                                    .clicked()
-                                    && let Some(instance_id) = instrument_instance
-                                {
-                                    let plugin_name = clap_instrument.clone().unwrap_or_default();
-                                    clap_toggle_window = Some((
-                                        instance_id,
-                                        format!("{plugin_name} — {} (Instrument)", track.name),
-                                    ));
-                                    ui.close();
-                                }
-                            });
+
                         });
                     } else {
                     ui.horizontal(|ui| {
@@ -1135,6 +1181,9 @@ impl DawApp {
 
                 if toggle_tuner {
                     self.tuner.enabled = !self.tuner.enabled;
+                }
+                if let Some(target) = learn_arm_request {
+                    self.arm_midi_learn(target, ui_time);
                 }
                 if clap_scan_request && self.clap.scan_rx.is_none() {
                     let (tx, rx) = std::sync::mpsc::channel();

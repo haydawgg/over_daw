@@ -26,17 +26,17 @@ use sha2::Digest;
 use super::ingest::SEPARATION_SAMPLE_RATE;
 use super::{AudioBuffer, Result, StemKind, check_cancelled, model_cache_dir, msg};
 
-/// Default HTDemucs ONNX export (StemSplitio's single-file 4-stem build on
-/// Hugging Face). Verified reachable at implementation time; override with
-/// `OVERDAW_HTDEMUCS_URL` if it ever moves.
+/// Default HTDemucs ONNX export (StemSplitio's MIT-licensed single-file
+/// 6-stem build on Hugging Face); override with `OVERDAW_HTDEMUCS_URL` if
+/// it ever moves.
 pub const HTDEMUCS_MODEL_URL: &str =
-    "https://huggingface.co/StemSplitio/htdemucs-onnx/resolve/main/htdemucs.onnx";
+    "https://huggingface.co/StemSplitio/htdemucs-6s-onnx/resolve/main/htdemucs_6s.onnx";
 /// File name the HTDemucs weights are cached under.
-pub const HTDEMUCS_MODEL_FILE: &str = "htdemucs.onnx";
-/// SHA-256 of the pinned StemSplitio `htdemucs.onnx` (316,446,953 bytes),
-/// verified at implementation time. Corrupt/partial caches are replaced.
+pub const HTDEMUCS_MODEL_FILE: &str = "htdemucs_6s.onnx";
+/// SHA-256 of the pinned StemSplitio `htdemucs_6s.onnx`. Corrupt/partial
+/// caches are replaced.
 pub const HTDEMUCS_MODEL_SHA256: &str =
-    "68d0bf16428ef66e692cdff8a9ccf28f1ef3f69440d57e58605a4cc55fcc5e74";
+    "48f8e84945579f8ab340e083339e9221e03785dbe733a52c388200b6d3ca779a";
 /// HTDemucs segment length in samples at 44.1 kHz (7.8 s).
 pub const HTDEMUCS_SEGMENT_SAMPLES: usize = 343_980;
 
@@ -105,7 +105,7 @@ impl StemSeparator for LocalOnnxSeparator {
     fn label(&self) -> &'static str {
         #[cfg(feature = "onnx")]
         {
-            "HTDemucs ONNX (local)"
+            "HTDemucs 6-Stem ONNX (local)"
         }
         #[cfg(not(feature = "onnx"))]
         {
@@ -317,17 +317,18 @@ fn heuristic_channel(
     check_cancelled(cancel)?;
     let lp150_twice = lowpass(&lp150, sample_rate, 150.0);
     check_cancelled(cancel)?;
+    let lp300 = lowpass(channel, sample_rate, 300.0);
+    check_cancelled(cancel)?;
     let lp700 = lowpass(channel, sample_rate, 700.0);
     check_cancelled(cancel)?;
     let lp3400 = lowpass(channel, sample_rate, 3_400.0);
     check_cancelled(cancel)?;
+    let lp5500 = lowpass(channel, sample_rate, 5_500.0);
+    check_cancelled(cancel)?;
+
     let output: Vec<f32> = match kind {
-        StemKind::Bass => lp150_twice.clone(),
+        StemKind::Bass => lp150_twice,
         StemKind::Drums => {
-            // Transient-gated residual: the high-passed signal (snare snap,
-            // hats) plus the low band opened only around flux spikes, so a
-            // sustained bass note does not leak into the drum stem through
-            // filter phase shift alone.
             let gate = transient_gate(&lp150_twice, sample_rate);
             channel
                 .iter()
@@ -339,18 +340,34 @@ fn heuristic_channel(
         }
         StemKind::Vocals => lp3400
             .iter()
-            .zip(&lowpass(channel, sample_rate, 300.0))
+            .zip(&lp300)
             .map(|(high, low)| high - low)
+            .collect(),
+        StemKind::Guitar => {
+            let band: Vec<f32> = lp3400
+                .iter()
+                .zip(&lp150_twice)
+                .map(|(hi, lo)| hi - lo)
+                .collect();
+            let gate = transient_gate(&band, sample_rate);
+            band.iter()
+                .zip(&gate)
+                .map(|(s, g)| s * (0.45 + 0.55 * g))
+                .collect()
+        }
+        StemKind::Piano => lp5500
+            .iter()
+            .zip(&lp150_twice)
+            .map(|(hi, lo)| (hi - lo) * 0.85)
             .collect(),
         StemKind::Other => channel
             .iter()
             .zip(&lp150_twice)
             .zip(&lp3400)
-            .zip(&lowpass(channel, sample_rate, 300.0))
+            .zip(&lp300)
             .map(|(((sample, bass), mid_high), mid_low)| sample - bass - (mid_high - mid_low))
             .collect(),
     };
-    // Gentle headroom: filter-bank recombination can overshoot slightly.
     Ok(output
         .into_iter()
         .map(|s| s.clamp(-1.5, 1.5) * 0.9)
@@ -628,12 +645,39 @@ mod onnx_impl {
                 }
             }
         }
+        #[cfg(all(feature = "directml", target_os = "windows"))]
+        {
+            let providers = vec![ort::ep::DirectML::default().build(), cpu()];
+            match build(providers) {
+                Ok(session) => return Ok(session),
+                Err(err) => eprintln!("overdaw: DirectML EP unavailable ({err}); using CPU"),
+            }
+        }
+        #[cfg(all(feature = "coreml", target_os = "macos"))]
+        {
+            let providers = vec![ort::ep::CoreML::default().build(), cpu()];
+            match build(providers) {
+                Ok(session) => return Ok(session),
+                Err(err) => eprintln!("overdaw: CoreML EP unavailable ({err}); using CPU"),
+            }
+        }
         build(vec![cpu()])
+    }
+
+    fn demucs_slot(kind: StemKind) -> usize {
+        match kind {
+            StemKind::Drums => 0,
+            StemKind::Bass => 1,
+            StemKind::Other => 2,
+            StemKind::Vocals => 3,
+            StemKind::Guitar => 4,
+            StemKind::Piano => 5,
+        }
     }
 
     impl StemSeparator for OnnxDemucsSeparator {
         fn label(&self) -> &'static str {
-            "HTDemucs ONNX (local)"
+            "HTDemucs 6-Stem ONNX (local)"
         }
 
         fn separate(
@@ -652,38 +696,25 @@ mod onnx_impl {
             }
             let mut session = self.load_session(cancel, progress)?;
             let frames = audio.frames();
-            // The export has a fixed input length: always run full segments
-            // (short tails are zero-padded below), never shrink the window.
             let segment = HTDEMUCS_SEGMENT_SAMPLES;
-            let shift = (segment * 3 / 4).max(1);
-            // Overlap-add accumulators only for the stems the caller asked
-            // for: a 4-stem buffer set would double peak memory for nothing.
-            let slot_indices: Vec<usize> = enabled
-                .iter()
-                .map(|kind| {
-                    StemKind::ALL
-                        .iter()
-                        .position(|candidate| candidate == kind)
-                        .unwrap_or(0)
-                })
-                .collect();
+            let fade = (segment / 4).max(1);
+            let shift = segment.saturating_sub(fade).max(1);
+
+            let slot_indices: Vec<usize> = enabled.iter().map(|&kind| demucs_slot(kind)).collect();
             let mut accum: Vec<(Vec<f32>, Vec<f32>)> = slot_indices
                 .iter()
                 .map(|_| (vec![0.0; frames], vec![0.0; frames]))
                 .collect();
             let mut weights = vec![0.0_f32; frames];
 
-            let window: Vec<f32> = (0..segment)
-                .map(|i| {
-                    // Hann window.
-                    let phase = std::f32::consts::PI * i as f32 / segment.max(1) as f32;
-                    phase.sin() * phase.sin()
-                })
-                .collect();
-
             let mut start = 0_usize;
             let mut done_chunks = 0_usize;
             let total_chunks = frames.div_ceil(shift).max(1);
+            let input_name = session
+                .inputs()
+                .first()
+                .map_or_else(|| "mix".to_owned(), |input| input.name().to_owned());
+
             loop {
                 check_cancelled(cancel)?;
                 let end = (start + segment).min(frames);
@@ -691,9 +722,6 @@ mod onnx_impl {
                 if take == 0 {
                     break;
                 }
-                // Zero-pad the tail chunk to the full segment and clamp to
-                // the model's documented [-1, 1] input range (decoded files
-                // may contain hotter-than-unity samples).
                 let mut input = vec![0.0_f32; segment * 2];
                 for channel in 0..2 {
                     let source = &audio.channels[channel][start..end];
@@ -707,25 +735,35 @@ mod onnx_impl {
                     input.as_slice(),
                 ))
                 .map_err(|err| msg(format!("HTDemucs input tensor failed: {err}")))?;
-                let input_name = session
-                    .inputs()
-                    .first()
-                    .map_or_else(|| "input".to_owned(), |input| input.name().to_owned());
+
                 let outputs = session
                     .run(ort::inputs![input_name.as_str() => tensor])
                     .map_err(|err| msg(format!("HTDemucs inference failed: {err}")))?;
                 let stems = extract_demucs_outputs(&outputs, segment)?;
-                for (enabled_index, &model_slot) in slot_indices.iter().enumerate() {
-                    let (left, right) = &stems[model_slot];
-                    let accumulator = &mut accum[enabled_index];
-                    for frame in 0..take {
-                        let weight = window[frame];
-                        accumulator.0[start + frame] += left[frame] * weight;
-                        accumulator.1[start + frame] += right[frame] * weight;
-                    }
-                }
+
+                let fade_in = start > 0;
+                let fade_out = end < frames;
                 for frame in 0..take {
-                    weights[start + frame] += window[frame];
+                    let w_in = if fade_in && frame < fade {
+                        (frame + 1) as f32 / (fade + 1) as f32
+                    } else {
+                        1.0
+                    };
+                    let w_out = if fade_out && frame >= segment.saturating_sub(fade) {
+                        let rem = segment - frame;
+                        rem as f32 / (fade + 1) as f32
+                    } else {
+                        1.0
+                    };
+                    let weight = w_in.min(w_out);
+                    weights[start + frame] += weight;
+                    for (enabled_index, &model_slot) in slot_indices.iter().enumerate() {
+                        if let Some((left, right)) = stems.get(model_slot) {
+                            let accumulator = &mut accum[enabled_index];
+                            accumulator.0[start + frame] += left[frame] * weight;
+                            accumulator.1[start + frame] += right[frame] * weight;
+                        }
+                    }
                 }
                 done_chunks += 1;
                 progress(0.3 + 0.7 * done_chunks as f32 / total_chunks as f32);
@@ -735,8 +773,6 @@ mod onnx_impl {
                 start += shift;
             }
 
-            // Move each accumulator into its result (normalizing in place)
-            // instead of allocating a second full-length copy per channel.
             let mut result = Vec::with_capacity(enabled.len());
             for (&kind, (mut left, mut right)) in enabled.iter().zip(accum) {
                 for channel in [&mut left, &mut right] {
@@ -752,9 +788,8 @@ mod onnx_impl {
             Ok(result)
         }
     }
-
     /// Normalizes whatever the HTDemucs export returns into per-stem
-    /// `[left, right]` segment buffers in [`StemKind::ALL`] order.
+    /// `[left, right]` segment buffers in slot order (see `demucs_slot`).
     fn extract_demucs_outputs(
         outputs: &ort::session::SessionOutputs<'_>,
         segment: usize,
@@ -768,18 +803,22 @@ mod onnx_impl {
                 .iter()
                 .map(|&dim| usize::try_from(dim).unwrap_or(0))
                 .collect();
-            // The pinned export is [1, 4, 2, T] stem-major/channel-major
-            // (Demucs order). Validate the leading dims too: an export with
-            // the same element count but [1, 2, 4, T] would silently swap
-            // stems and channels if only the length were checked.
-            let layout_ok = match dims.as_slice() {
-                [1, 4, 2, frames] => *frames == segment,
-                [4, 2, frames] => *frames == segment,
-                _ => false,
+            let stem_count = match dims.as_slice() {
+                [1, count, 2, frames] | [count, 2, frames]
+                    if (*count == 4 || *count == 6) && *frames == segment =>
+                {
+                    *count
+                }
+                _ => {
+                    return Err(msg(format!(
+                        "unexpected HTDemucs output shape {dims:?} ({} values, want [1, 6, 2, {segment}])",
+                        data.len(),
+                    )));
+                }
             };
-            if layout_ok && data.len() == 4 * expected {
-                let mut stems = Vec::with_capacity(4);
-                for stem in 0..4 {
+            if data.len() == stem_count * expected {
+                let mut stems = Vec::with_capacity(stem_count);
+                for stem in 0..stem_count {
                     let base = stem * expected;
                     stems.push((
                         data[base..base + segment].to_vec(),
@@ -789,13 +828,14 @@ mod onnx_impl {
                 return Ok(stems);
             }
             return Err(msg(format!(
-                "unexpected HTDemucs output shape {dims:?} ({} values, want [1, 4, 2, {segment}])",
+                "unexpected HTDemucs output size {} (expected {})",
                 data.len(),
+                stem_count * expected,
             )));
         }
         if outputs.len() >= 4 {
-            // One tensor per stem; order by output name when recognizable.
-            let mut by_kind: Vec<Option<(Vec<f32>, Vec<f32>)>> = vec![None, None, None, None];
+            let total = if outputs.len() >= 6 { 6 } else { 4 };
+            let mut by_kind: Vec<Option<(Vec<f32>, Vec<f32>)>> = vec![None; total];
             for (index, (output_name, output)) in outputs.iter().enumerate() {
                 let name = output_name.to_ascii_lowercase();
                 let (shape, data) = output
@@ -811,8 +851,7 @@ mod onnx_impl {
                 );
                 if !layout_ok || data.len() != expected {
                     return Err(msg(format!(
-                        "HTDemucs stem output {name} has shape {dims:?} / {} values, \
-                         want [2, {segment}]",
+                        "HTDemucs stem output {name} has shape {dims:?} / {} values, want [2, {segment}]",
                         data.len()
                     )));
                 }
@@ -821,25 +860,27 @@ mod onnx_impl {
                     0
                 } else if name.contains("bass") {
                     1
-                } else if name.contains("vocal") {
-                    3
                 } else if name.contains("other") {
                     2
+                } else if name.contains("vocal") {
+                    3
+                } else if name.contains("guitar") && total >= 6 {
+                    4
+                } else if name.contains("piano") && total >= 6 {
+                    5
                 } else {
-                    index.min(3)
+                    index.min(total - 1)
                 };
                 by_kind[slot] = Some(pair);
             }
-            let mut stems = Vec::with_capacity(4);
+            let mut stems = Vec::with_capacity(total);
             for slot in by_kind {
-                stems.push(
-                    slot.ok_or_else(|| msg("HTDemucs outputs did not cover all four stems"))?,
-                );
+                stems.push(slot.ok_or_else(|| msg("HTDemucs outputs did not cover all stems"))?);
             }
             return Ok(stems);
         }
         Err(msg(format!(
-            "HTDemucs returned {} outputs (expected 1 or 4)",
+            "HTDemucs returned {} outputs (expected 1, 4, or 6)",
             outputs.len()
         )))
     }
@@ -888,7 +929,7 @@ mod tests {
         let stems = HeuristicSeparator
             .separate(&audio, &StemKind::ALL, &cancel, &|p| last_progress.set(p))
             .unwrap();
-        assert_eq!(stems.len(), 4);
+        assert_eq!(stems.len(), StemKind::ALL.len());
         assert!((last_progress.get() - 1.0).abs() < 1e-6);
         for stem in &stems {
             assert_eq!(stem.audio.frames(), audio.frames());
@@ -908,6 +949,8 @@ mod tests {
             "bass stem dominates vocals on a bass-heavy mix"
         );
         assert!(by_kind(StemKind::Other) > 0.0);
+        assert!(by_kind(StemKind::Piano) > 0.0);
+        assert!(by_kind(StemKind::Guitar) > 0.0);
         // Drums stem carries the kick attack: energy concentrated near 0.1 s.
         let drums = &stems
             .iter()
@@ -927,11 +970,11 @@ mod tests {
     }
 
     /// Live-inference smoke test against the real HTDemucs model
-    /// (316 MB, downloaded into the cache dir on first run). Ignored by
+    /// (258 MB, downloaded into the cache dir on first run). Ignored by
     /// default; run with `--ignored --features onnx`.
     #[cfg(feature = "onnx")]
     #[test]
-    #[ignore = "requires the HTDemucs ONNX model (316 MB download on first use)"]
+    #[ignore = "requires the HTDemucs ONNX model (258 MB download on first use)"]
     fn htdemucs_onnx_smoke_separates_a_tone() {
         let audio = mix_with_kick_bass_and_tone();
         let cancel = AtomicBool::new(false);
@@ -957,7 +1000,9 @@ mod tests {
             );
         }
         assert!(
-            separator.effective_label().starts_with("HTDemucs ONNX")
+            separator
+                .effective_label()
+                .starts_with("HTDemucs 6-Stem ONNX")
                 && !separator.effective_label().contains("unavailable"),
             "expected the ONNX path without fallback, got: {}",
             separator.effective_label()

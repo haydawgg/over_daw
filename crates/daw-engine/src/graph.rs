@@ -2457,6 +2457,9 @@ pub struct AudioEngine {
     last_block_frames: u32,
     loudness: Box<crate::loudness::LoudnessMeter>,
     loudness_was_playing: bool,
+    /// Audition preview gain (linear), default 0.5 (-6 dB) so previews
+    /// never blast at full scale (UX Batch 2).
+    preview_gain: f32,
     preview: Option<Arc<DecodedAudio>>,
     preview_pos: f64,
     preview_active: bool,
@@ -2665,6 +2668,7 @@ impl AudioEngine {
             last_block_frames: 0,
             loudness: Box::new(crate::loudness::LoudnessMeter::new(sample_rate)),
             loudness_was_playing: false,
+            preview_gain: 0.5,
             preview: None,
             preview_pos: 0.0,
             preview_active: false,
@@ -3102,8 +3106,8 @@ impl AudioEngine {
             let frac = (self.preview_pos - index as f64) as f32;
             let l = buffer.left[index] * (1.0 - frac) + buffer.left[index + 1] * frac;
             let r = buffer.right[index] * (1.0 - frac) + buffer.right[index + 1] * frac;
-            self.scratch_left[i] += l;
-            self.scratch_right[i] += r;
+            self.scratch_left[i] += l * self.preview_gain;
+            self.scratch_right[i] += r * self.preview_gain;
             self.preview_pos += step;
         }
         if finished || self.preview_pos >= total as f64 {
@@ -3621,6 +3625,11 @@ impl AudioEngine {
                         AudioClips::Prepared(new_schedule),
                     );
                     self.retire_garbage(old.into_garbage());
+                }
+                Command::SetPreviewGain(gain) => {
+                    if gain.is_finite() {
+                        self.preview_gain = gain.clamp(0.0, 1.5);
+                    }
                 }
                 Command::PreviewAudio(audio) => {
                     if let Some(old) = self.preview.take() {

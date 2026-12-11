@@ -12,6 +12,8 @@ mod audio_settings;
 mod audio_to_midi;
 mod auto_write;
 mod capture;
+mod chord_detect;
+mod clap_matcher;
 mod clap_sync;
 mod clap_ui;
 mod clip_edit;
@@ -26,6 +28,7 @@ mod media;
 mod midi_input;
 mod midi_learn;
 mod mixer;
+mod modal_focus;
 mod piano_roll;
 mod plugin_probe;
 mod plugin_worker;
@@ -43,6 +46,7 @@ mod track_render;
 mod track_templates;
 mod transport;
 mod tuner;
+mod workspace_layout;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -1546,6 +1550,7 @@ impl DawApp {
         if !self.show_shortcuts {
             return;
         }
+        crate::modal_focus::claim_modal_keyboard(ctx);
         let key = |k| clipboard::shortcut_text(ctx, k);
         let combo = |mods, k| ctx.format_shortcut(&egui::KeyboardShortcut::new(mods, k));
         let groups: [(&str, Vec<(String, &str)>); 5] = [
@@ -1573,6 +1578,11 @@ impl DawApp {
                         "Interface smaller",
                     ),
                     ("F1".into(), "This list"),
+                    ("F2".into(), "Workspace: Arrange (outside Timeline)"),
+                    ("F3".into(), "Workspace: Edit"),
+                    ("F4".into(), "Workspace: Mix"),
+                    ("F5".into(), "Workspace: Focus"),
+                    (key(egui::Key::M), "Toggle MIDI Learn mode"),
                 ],
             ),
             (
@@ -1580,7 +1590,7 @@ impl DawApp {
                 vec![
                     (key(egui::Key::T), "Add track"),
                     (duplicate_track_shortcut(ctx), "Duplicate track"),
-                    ("F2".into(), "Rename clip or track"),
+                    ("F2".into(), "Rename clip or track (Timeline focus)"),
                     (key(egui::Key::D), "Duplicate clips"),
                     (key(egui::Key::L), "Loop the selection"),
                     (key(egui::Key::E), "Split at the playhead"),
@@ -1908,6 +1918,8 @@ impl eframe::App for DawApp {
         let previous_tab = self.bottom_tab;
         self.draw_command_palette(&ctx, ui_time);
         self.handle_keyboard_input(&ctx, ui_time);
+        let content_height = ctx.input(|i| i.content_rect().height());
+        self.handle_workspace_hotkeys(&ctx, content_height, ui_time);
 
         // Undo needs the pre-edit project, but cloning it every frame is costly for big
         // sessions. Edits only come from input, so skip the copy on hover-only frames
@@ -2412,6 +2424,13 @@ impl eframe::App for DawApp {
                         ) {
                             self.bottom_tab = tab;
                         }
+                        if !compact {
+                            ui.add_space(6.0);
+                            theme::divider_v(ui, 16.0);
+                            ui.add_space(6.0);
+                            let content_h = ui.ctx().input(|i| i.content_rect().height());
+                            self.draw_workspace_switcher(ui, content_h, ui_time);
+                        }
                     });
                 });
 
@@ -2443,6 +2462,12 @@ impl eframe::App for DawApp {
                 let previous_tempo = self.project.tempo_map();
                 let mut punch_region = self.project.transport.punch_region;
                 let loop_region = self.project.transport.loop_region;
+                let learn_badges = [
+                    daw_core::MidiLearnTarget::TransportPlay,
+                    daw_core::MidiLearnTarget::TransportStop,
+                    daw_core::MidiLearnTarget::TransportRecord,
+                ]
+                .map(|t| crate::midi_learn::mapping_badge_for(&self.project, &t));
                 let transport_out = self.transport.ui(
                     ui,
                     &mut self.project.transport,
@@ -2480,6 +2505,8 @@ impl eframe::App for DawApp {
                         audio_channel_label: Some(self.recording.input_channel_map.label()),
                         capture_ready: self.retro.has_notes(),
                         midi_learn_mode: self.midi_learn_mode,
+                        midi_learn_target: self.midi_learn_target.clone(),
+                        learn_badges,
                     },
                     transport::TransportMasterUi {
                         volume: &mut self.project.master_volume,
@@ -2667,6 +2694,7 @@ impl eframe::App for DawApp {
         egui::CentralPanel::default().show(ui, |ui| {
             // A parked failed take outranks tips: it is data at risk.
             self.draw_unsaved_take_banner(ui, ui_time);
+            self.draw_midi_learn_banner(ui, ui_time);
             // Tips are about arranging and editing; the mixer gets the full height.
             if self.bottom_tab != BottomTab::Mixer {
                 self.draw_tip_strip(ui);
@@ -3144,6 +3172,9 @@ impl eframe::App for DawApp {
                                 .unwrap_or((0, false, false))
                         })
                         .collect();
+                    self.mixer.playhead_tick = self.transport.playhead_tick;
+                    self.mixer.midi_learn_mode = self.midi_learn_mode;
+                    self.mixer.midi_learn_target = self.midi_learn_target.clone();
                     let m_out = self.mixer.ui(
                         ui,
                         &mut self.project,
@@ -3197,6 +3228,30 @@ impl eframe::App for DawApp {
                             ui_time,
                             self.frame_before.clone(),
                         );
+                    }
+                    // Right-click Automate / MIDI Learn / Master devices
+                    // (UX Batch 1.1 + 3.4).
+                    if let Some((track_id, param)) = m_out.open_auto_lane {
+                        if track_id == daw_core::MASTER_BUS_ID {
+                            self.timeline.show_master_automation = true;
+                            if !self.timeline.master_auto_lanes.contains(&param) {
+                                self.timeline.master_auto_lanes.push(param);
+                            }
+                        } else {
+                            let lanes =
+                                self.timeline.automation_lanes.entry(track_id).or_default();
+                            if !lanes.contains(&param) {
+                                lanes.push(param);
+                            }
+                        }
+                    }
+                    if let Some(target) = m_out.learn_target {
+                        self.midi_learn_mode = true;
+                        self.arm_midi_learn(target, ui_time);
+                    }
+                    if m_out.select_master_devices {
+                        self.bottom_tab = BottomTab::Devices;
+                        self.selected_track_id = Some(daw_core::MASTER_BUS_ID);
                     }
                     if let Some(action) = m_out.track_render_action {
                         frame_discrete_edited |= self.request_track_render(action, ui_time);

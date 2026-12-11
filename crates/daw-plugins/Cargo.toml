@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 clack-plugin.workspace = true
+rustysynth.workspace = true
 clack-extensions = { workspace = true, features = ["clack-plugin"] }
 
 [dev-dependencies]

@@ -1,0 +1,454 @@
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::BufReader;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use clack_plugin::plugin::features::{INSTRUMENT, SAMPLER, STEREO, SYNTHESIZER};
+use rustysynth::{SoundFont, Synthesizer, SynthesizerSettings};
+
+use crate::dsp::{Smoothed, db_to_gain};
+use crate::framework::{Kernel, PITCH_BEND_RANGE, ParamSpec, PluginInfo, Unit};
+
+pub const GM_PLAYER_ID: &str = "org.overdaw.gm-player";
+pub const SOUNDFONT_MAGIC: &[u8; 4] = b"ODSF";
+
+const PROGRAM: usize = 0;
+const DRUM_MODE: usize = 1;
+const BANK: usize = 2;
+const REVERB: usize = 3;
+const CHORUS: usize = 4;
+const LEVEL: usize = 5;
+
+const PARAMS: &[ParamSpec] = &[
+    ParamSpec::new(0, "Program", 0.0, 127.0, 0.0, Unit::GmProgram).stepped(),
+    ParamSpec::new(1, "Drum Kit", 0.0, 1.0, 0.0, Unit::Plain).stepped(),
+    ParamSpec::new(2, "Bank", 0.0, 127.0, 0.0, Unit::Plain).stepped(),
+    ParamSpec::new(3, "Reverb", 0.0, 1.0, 0.25, Unit::Percent),
+    ParamSpec::new(4, "Chorus", 0.0, 1.0, 0.12, Unit::Percent),
+    ParamSpec::new(5, "Level", -24.0, 6.0, 0.0, Unit::Decibels),
+];
+
+pub const GM_PROGRAM_NAMES: [&str; 128] = [
+    "Acoustic Grand Piano",
+    "Bright Acoustic Piano",
+    "Electric Grand Piano",
+    "Honky-tonk Piano",
+    "Electric Piano 1 (Rhodes)",
+    "Electric Piano 2 (DX)",
+    "Harpsichord",
+    "Clavinet",
+    "Celesta",
+    "Glockenspiel",
+    "Music Box",
+    "Vibraphone",
+    "Marimba",
+    "Xylophone",
+    "Tubular Bells",
+    "Dulcimer",
+    "Drawbar Organ",
+    "Percussive Organ",
+    "Rock Organ",
+    "Church Organ",
+    "Reed Organ",
+    "Accordion",
+    "Harmonica",
+    "Tango Accordion",
+    "Acoustic Guitar (nylon)",
+    "Acoustic Guitar (steel)",
+    "Electric Guitar (jazz)",
+    "Electric Guitar (clean)",
+    "Electric Guitar (muted)",
+    "Overdriven Guitar",
+    "Distortion Guitar",
+    "Guitar Harmonics",
+    "Acoustic Bass",
+    "Electric Bass (finger)",
+    "Electric Bass (pick)",
+    "Fretless Bass",
+    "Slap Bass 1",
+    "Slap Bass 2",
+    "Synth Bass 1",
+    "Synth Bass 2",
+    "Violin",
+    "Viola",
+    "Cello",
+    "Contrabass",
+    "Tremolo Strings",
+    "Pizzicato Strings",
+    "Orchestral Harp",
+    "Timpani",
+    "String Ensemble 1",
+    "String Ensemble 2",
+    "Synth Strings 1",
+    "Synth Strings 2",
+    "Choir Aahs",
+    "Voice Oohs",
+    "Synth Voice",
+    "Orchestra Hit",
+    "Trumpet",
+    "Trombone",
+    "Tuba",
+    "Muted Trumpet",
+    "French Horn",
+    "Brass Section",
+    "Synth Brass 1",
+    "Synth Brass 2",
+    "Soprano Sax",
+    "Alto Sax",
+    "Tenor Sax",
+    "Baritone Sax",
+    "Oboe",
+    "English Horn",
+    "Bassoon",
+    "Clarinet",
+    "Piccolo",
+    "Flute",
+    "Recorder",
+    "Pan Flute",
+    "Blown Bottle",
+    "Shakuhachi",
+    "Whistle",
+    "Ocarina",
+    "Lead 1 (square)",
+    "Lead 2 (sawtooth)",
+    "Lead 3 (calliope)",
+    "Lead 4 (chiff)",
+    "Lead 5 (charang)",
+    "Lead 6 (voice)",
+    "Lead 7 (fifths)",
+    "Lead 8 (bass + lead)",
+    "Pad 1 (new age)",
+    "Pad 2 (warm)",
+    "Pad 3 (polysynth)",
+    "Pad 4 (choir)",
+    "Pad 5 (bowed)",
+    "Pad 6 (metallic)",
+    "Pad 7 (halo)",
+    "Pad 8 (sweep)",
+    "FX 1 (rain)",
+    "FX 2 (soundtrack)",
+    "FX 3 (crystal)",
+    "FX 4 (atmosphere)",
+    "FX 5 (brightness)",
+    "FX 6 (goblins)",
+    "FX 7 (echoes)",
+    "FX 8 (sci-fi)",
+    "Sitar",
+    "Banjo",
+    "Shamisen",
+    "Koto",
+    "Kalimba",
+    "Bagpipe",
+    "Fiddle",
+    "Shanai",
+    "Tinkle Bell",
+    "Agogo",
+    "Steel Drums",
+    "Woodblock",
+    "Taiko Drum",
+    "Melodic Tom",
+    "Synth Drum",
+    "Reverse Cymbal",
+    "Guitar Fret Noise",
+    "Breath Noise",
+    "Seashore",
+    "Bird Tweet",
+    "Telephone Ring",
+    "Helicopter",
+    "Applause",
+    "Gunshot",
+];
+
+/// Packs a SoundFont path reference into an `ODP1` + `ODX1(ODSF)` state blob.
+/// Never embeds the `.sf2` audio bytes, keeping project files small.
+#[must_use]
+pub fn pack_gm_state(
+    sf2_path: &str,
+    program: u8,
+    drum_mode: bool,
+    bank: u8,
+    reverb: f64,
+    chorus: f64,
+    level_db: f64,
+) -> Vec<u8> {
+    let overrides = [
+        (0_u32, f64::from(program.min(127))),
+        (1, if drum_mode { 1.0 } else { 0.0 }),
+        (2, f64::from(bank.min(127))),
+        (3, reverb.clamp(0.0, 1.0)),
+        (4, chorus.clamp(0.0, 1.0)),
+        (5, level_db.clamp(-24.0, 6.0)),
+    ];
+    let mut out = crate::framework::STATE_MAGIC.to_vec();
+    out.extend_from_slice(&(PARAMS.len() as u32).to_le_bytes());
+    for spec in PARAMS {
+        let val = overrides
+            .iter()
+            .find(|(id, _)| *id == spec.id)
+            .map_or(spec.default, |&(_, v)| v);
+        out.extend_from_slice(&spec.id.to_le_bytes());
+        out.extend_from_slice(&val.clamp(spec.min, spec.max).to_le_bytes());
+    }
+    let path_bytes = sf2_path.as_bytes();
+    let extra_len = 4 + 4 + path_bytes.len();
+    out.extend_from_slice(b"ODX1");
+    out.extend_from_slice(&(extra_len as u32).to_le_bytes());
+    out.extend_from_slice(SOUNDFONT_MAGIC);
+    out.extend_from_slice(&(path_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(path_bytes);
+    out
+}
+
+#[must_use]
+pub fn parse_soundfont_path(extra: &[u8]) -> Option<String> {
+    let rest = extra.strip_prefix(SOUNDFONT_MAGIC.as_slice())?;
+    let (len_bytes, tail) = rest.split_first_chunk::<4>()?;
+    let len = u32::from_le_bytes(*len_bytes) as usize;
+    if len == 0 || len > 32 * 1024 {
+        return None;
+    }
+    let slice = tail.get(..len)?;
+    std::str::from_utf8(slice).ok().map(ToOwned::to_owned)
+}
+
+fn load_soundfont_cached(path: &Path) -> Option<Arc<SoundFont>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<SoundFont>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = path.to_path_buf();
+    if let Ok(guard) = cache.lock()
+        && let Some(existing) = guard.get(&key)
+    {
+        return Some(Arc::clone(existing));
+    }
+    let file = File::open(path).ok()?;
+    let mut reader = BufReader::new(file);
+    let sf = Arc::new(SoundFont::new(&mut reader).ok()?);
+    if let Ok(mut guard) = cache.lock() {
+        // Keep cache bounded to 4 SoundFonts in memory.
+        if guard.len() >= 4 {
+            guard.clear();
+        }
+        guard.insert(key, Arc::clone(&sf));
+    }
+    Some(sf)
+}
+
+pub struct GmPlayer {
+    sample_rate: f32,
+    synth: Option<Synthesizer>,
+    last_program: i32,
+    last_bank: i32,
+    last_drum_mode: bool,
+    last_reverb_cc: i32,
+    last_chorus_cc: i32,
+    level: Smoothed,
+}
+
+impl GmPlayer {
+    fn channel(&self) -> i32 {
+        if self.last_drum_mode {
+            Synthesizer::PERCUSSION_CHANNEL as i32
+        } else {
+            0
+        }
+    }
+
+    fn apply_program_and_cc(&mut self, params: &[f32]) {
+        let Some(synth) = &mut self.synth else {
+            return;
+        };
+        let program = (params[PROGRAM].round() as i32).clamp(0, 127);
+        let drum_mode = params[DRUM_MODE] >= 0.5;
+        let bank = (params[BANK].round() as i32).clamp(0, 127);
+        let reverb_cc = (params[REVERB].clamp(0.0, 1.0) * 127.0).round() as i32;
+        let chorus_cc = (params[CHORUS].clamp(0.0, 1.0) * 127.0).round() as i32;
+
+        if drum_mode != self.last_drum_mode {
+            synth.note_off_all(true);
+            self.last_drum_mode = drum_mode;
+            self.last_program = -1;
+            self.last_bank = -1;
+            self.last_reverb_cc = -1;
+            self.last_chorus_cc = -1;
+        }
+        let ch = if drum_mode {
+            Synthesizer::PERCUSSION_CHANNEL as i32
+        } else {
+            0
+        };
+        if bank != self.last_bank && !drum_mode {
+            synth.process_midi_message(ch, 0xB0, 0, bank);
+            synth.process_midi_message(ch, 0xB0, 32, 0);
+            self.last_bank = bank;
+            self.last_program = -1;
+        }
+        if program != self.last_program {
+            synth.process_midi_message(ch, 0xC0, program, 0);
+            self.last_program = program;
+        }
+        if reverb_cc != self.last_reverb_cc {
+            synth.process_midi_message(ch, 0xB0, 91, reverb_cc);
+            self.last_reverb_cc = reverb_cc;
+        }
+        if chorus_cc != self.last_chorus_cc {
+            synth.process_midi_message(ch, 0xB0, 93, chorus_cc);
+            self.last_chorus_cc = chorus_cc;
+        }
+    }
+}
+
+impl Kernel for GmPlayer {
+    const INFO: PluginInfo = PluginInfo {
+        id: GM_PLAYER_ID,
+        name: "OverDAW GM Player",
+        description: "General MIDI SoundFont2 (.sf2) instrument player supporting all 128 GM programs and drum kits",
+        features: &[INSTRUMENT, SAMPLER, SYNTHESIZER, STEREO],
+        instrument: true,
+        has_sidechain: false,
+        params: PARAMS,
+    };
+
+    fn new(sample_rate: f32, _max_frames: usize) -> Self {
+        Self {
+            sample_rate: sample_rate.max(1.0),
+            synth: None,
+            last_program: -1,
+            last_bank: -1,
+            last_drum_mode: false,
+            last_reverb_cc: -1,
+            last_chorus_cc: -1,
+            level: Smoothed::new(0.015, sample_rate.max(1.0)),
+        }
+    }
+
+    fn reset(&mut self) {
+        if let Some(synth) = &mut self.synth {
+            synth.note_off_all(true);
+            synth.reset_all_controllers();
+        }
+        self.last_program = -1;
+        self.last_bank = -1;
+        self.last_reverb_cc = -1;
+        self.last_chorus_cc = -1;
+        self.level.reset();
+    }
+
+    fn load_extra(&mut self, data: &[u8]) {
+        let Some(path_str) = parse_soundfont_path(data) else {
+            self.synth = None;
+            return;
+        };
+        let path = Path::new(&path_str);
+        let Some(sf) = load_soundfont_cached(path) else {
+            self.synth = None;
+            return;
+        };
+        let sr = (self.sample_rate.round() as i32).clamp(16_000, 192_000);
+        let settings = SynthesizerSettings::new(sr);
+        self.synth = Synthesizer::new(&sf, &settings).ok();
+        self.last_program = -1;
+        self.last_bank = -1;
+        self.last_reverb_cc = -1;
+        self.last_chorus_cc = -1;
+    }
+
+    fn sync_params(&mut self, params: &[f32]) {
+        if params.len() >= PARAMS.len() {
+            self.apply_program_and_cc(params);
+        }
+    }
+
+    fn note_on(&mut self, key: u8, velocity: f32) {
+        let ch = self.channel();
+        if let Some(synth) = &mut self.synth {
+            let vel = (velocity.clamp(0.0, 1.0) * 127.0).round().clamp(1.0, 127.0) as i32;
+            synth.note_on(ch, i32::from(key.min(127)), vel);
+        }
+    }
+
+    fn note_off(&mut self, key: u8) {
+        let ch = self.channel();
+        if let Some(synth) = &mut self.synth {
+            synth.note_off(ch, i32::from(key.min(127)));
+        }
+    }
+
+    fn choke(&mut self) {
+        if let Some(synth) = &mut self.synth {
+            synth.note_off_all(true);
+        }
+    }
+
+    fn pitch_bend(&mut self, semitones: f32) {
+        let ch = self.channel();
+        if let Some(synth) = &mut self.synth {
+            let norm = (semitones / PITCH_BEND_RANGE).clamp(-1.0, 1.0);
+            let raw = (norm * 8_192.0 + 8_192.0).round().clamp(0.0, 16_383.0) as i32;
+            synth.process_midi_message(ch, 0xE0, raw & 0x7F, (raw >> 7) & 0x7F);
+        }
+    }
+
+    fn tail_frames(&self, _params: &[f32]) -> u32 {
+        (2.0 * self.sample_rate).round() as u32
+    }
+
+    fn render(&mut self, params: &[f32], left: &mut [f32], right: &mut [f32]) {
+        let frames = left.len().min(right.len());
+        if frames == 0 {
+            return;
+        }
+        self.apply_program_and_cc(params);
+        let Some(synth) = &mut self.synth else {
+            left[..frames].fill(0.0);
+            right[..frames].fill(0.0);
+            return;
+        };
+        synth.render(&mut left[..frames], &mut right[..frames]);
+        let target = db_to_gain(params[LEVEL].clamp(-24.0, 6.0));
+        for (l, r) in left[..frames].iter_mut().zip(&mut right[..frames]) {
+            let g = self.level.next(target);
+            *l = if l.is_finite() {
+                (*l * g).clamp(-8.0, 8.0)
+            } else {
+                0.0
+            };
+            *r = if r.is_finite() {
+                (*r * g).clamp(-8.0, 8.0)
+            } else {
+                0.0
+            };
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use assert_no_alloc::assert_no_alloc;
+
+    #[test]
+    fn gm_player_renders_allocation_free_without_soundfont() {
+        let mut player = GmPlayer::new(48_000.0, 256);
+        let params = [0.0, 0.0, 0.0, 0.25, 0.12, 0.0];
+        let mut l = [0.0_f32; 256];
+        let mut r = [0.0_f32; 256];
+        assert_no_alloc(|| {
+            player.note_on(60, 0.8);
+            player.pitch_bend(1.0);
+            player.render(&params, &mut l, &mut r);
+            player.note_off(60);
+        });
+        assert!(l.iter().chain(&r).all(|s| s.is_finite()));
+    }
+
+    #[test]
+    fn gm_state_roundtrips_soundfont_path_without_embedding_pcm() {
+        let state = pack_gm_state("/tmp/MuseScore_General.sf2", 33, false, 0, 0.2, 0.1, -1.5);
+        assert!(state.len() < 256, "state stays tiny: {} bytes", state.len());
+        let extra_pos = state.windows(4).position(|w| w == b"ODX1").unwrap();
+        let len =
+            u32::from_le_bytes(state[extra_pos + 4..extra_pos + 8].try_into().unwrap()) as usize;
+        let parsed = parse_soundfont_path(&state[extra_pos + 8..extra_pos + 8 + len]);
+        assert_eq!(parsed.as_deref(), Some("/tmp/MuseScore_General.sf2"));
+    }
+}

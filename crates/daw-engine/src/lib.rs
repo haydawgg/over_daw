@@ -38,9 +38,11 @@ pub use audio_to_midi::ingest::{
     decode_local_file, prepare_for_separation, prepare_for_transcription,
 };
 pub use audio_to_midi::{
-    AudioBuffer as AudioToMidiBuffer, AudioSource, AudioToMidiError, ImportResult, PipelineConfig,
-    PipelineProgress, SeparatorBackend, StemKind as AudioToMidiStemKind, TranscriptionConfig,
-    apply_import_result, spawn_pipeline,
+    AudioBuffer as AudioToMidiBuffer, AudioSource, AudioToMidiError, ExtractedDrumKit,
+    ImportOptions, ImportResult, InstrumentChoice, InstrumentRole, KeyEstimate, PipelineConfig,
+    PipelineProgress, SeparatorBackend, StemKind as AudioToMidiStemKind, StemProfile,
+    TranscriptionConfig, TranscriptionMode, apply_import_result, apply_import_result_with_options,
+    ensure_default_soundfont, find_available_soundfont, spawn_pipeline,
 };
 pub use clap_host::{
     ClapAudioNode, ClapHostError, ClapParamInfo, ClapPluginRack, DiscoveredClapPlugin,

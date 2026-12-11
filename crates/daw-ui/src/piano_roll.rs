@@ -850,6 +850,39 @@ impl PianoRollView {
         // Refresh visible rows for this clip/mode before any pointer math.
         self.visible_pitches = self.compute_visible_pitches(project, track_id, clip_id);
 
+        // Live chord-name sources (Feature 2): selected notes, else notes
+        // sounding at the playhead during playback, else flashed pitches.
+        let chord_pitches: Vec<u8> = {
+            let mut pitches: Vec<u8> = Vec::new();
+            if let Some(clip) = project.clip(track_id, clip_id) {
+                let selected: Vec<u8> = clip
+                    .notes
+                    .iter()
+                    .filter(|n| self.selected_notes.contains(&n.id))
+                    .map(|n| n.pitch)
+                    .collect();
+                if selected.len() >= 2 {
+                    pitches = selected;
+                } else if project.transport.playing {
+                    let local = playhead_tick.saturating_sub(clip_start_tick);
+                    pitches = clip
+                        .notes
+                        .iter()
+                        .filter(|n| {
+                            n.start_tick <= local && local < n.start_tick + n.duration_ticks
+                        })
+                        .map(|n| n.pitch)
+                        .collect();
+                }
+            }
+            if pitches.len() < 2 {
+                pitches = (0..128_u8)
+                    .filter(|&p| self.pitch_flash[usize::from(p)] > 0.35)
+                    .collect();
+            }
+            pitches
+        };
+
         // On narrow editors (small windows, large display scaling) drop the captions so the
         // toolbar stays on one row and the grid keeps its height.
         let narrow = ui.available_width() < 980.0;
@@ -861,6 +894,13 @@ impl PianoRollView {
                 *editor_focus = EditorFocus::PianoRoll;
             }
             ui.add_space(6.0);
+            if let Some(chord) = crate::chord_detect::detect_chord(
+                &chord_pitches,
+                self.scale.is_some_and(|(_, k)| scale_uses_flats(k)),
+            ) {
+                theme::badge(ui, &chord, role::ACCENT);
+                ui.add_space(6.0);
+            }
             if theme::segmented_with_tips(
                 ui,
                 "piano_roll_tool",
@@ -3397,6 +3437,14 @@ impl PianoRollView {
             .track(track_id)
             .map_or(theme::role::ACCENT_HOVER, crate::track_accent_color);
         if let Some(clip) = project.clip(track_id, clip_id) {
+            // Pitch-bend ribbon source points (Feature 2), sorted once.
+            let mut bend_points: Vec<&daw_core::MidiControlPoint> = clip
+                .control_events
+                .iter()
+                .filter(|e| e.kind == MidiControlKind::PitchBend)
+                .collect();
+            bend_points.sort_by_key(|e| e.tick);
+            let has_bend = bend_points.iter().any(|e| e.value.abs() > 120);
             for note in &clip.notes {
                 let Some(row) = self.row_of_pitch(note.pitch) else {
                     continue;
@@ -3453,15 +3501,13 @@ impl PianoRollView {
                 });
                 let out_of_bounds = note.start_tick >= clip_length_ticks;
 
-                let vel_factor = 0.55 + 0.45 * (f32::from(note.velocity) / 127.0);
+                let vel_t = (f32::from(note.velocity) / 127.0).clamp(0.15, 1.0);
                 let fill = if out_of_bounds {
                     egui::Color32::from_rgb(76, 82, 92)
                 } else if selected {
                     note_accent.lerp_to_gamma(egui::Color32::WHITE, 0.55)
                 } else {
-                    let [r, g, b, _] = note_accent.to_array();
-                    let scale = |c: u8| (f32::from(c) * vel_factor) as u8;
-                    egui::Color32::from_rgb(scale(r), scale(g), scale(b))
+                    theme::mix(note_accent.gamma_multiply(0.55), note_accent, vel_t)
                 };
 
                 if self.pitch_view_mode == PitchViewMode::DrumKit {
@@ -3518,21 +3564,58 @@ impl PianoRollView {
                     ),
                     egui::StrokeKind::Inside,
                 );
-                if nr.width() >= 30.0 && nr.height() >= 11.0 {
-                    let [r, g, b, _] = fill.to_array();
-                    let luma = 0.299 * f32::from(r) + 0.587 * f32::from(g) + 0.114 * f32::from(b);
-                    let text = if luma > 140.0 {
-                        egui::Color32::from_rgb(14, 18, 24)
-                    } else {
-                        egui::Color32::from_white_alpha(230)
+                if nr.height() >= 13.0 && nr.width() >= 26.0 {
+                    painter
+                        .with_clip_rect(nr.shrink2(egui::vec2(3.0, 0.0)).intersect(vis))
+                        .text(
+                            egui::pos2(nr.left() + 3.0, nr.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            pitch_name_for_scale(note.pitch, self.scale),
+                            egui::FontId::proportional(10.0),
+                            theme::text_on(fill),
+                        );
+                }
+                // Pitch-bend ribbon curving across the note when the clip
+                // carries bends beyond a deadband (Feature 2).
+                if has_bend {
+                    let end_tick = note.start_tick + note.duration_ticks;
+                    let bend_at = |tick: u64| {
+                        bend_points
+                            .iter()
+                            .rev()
+                            .find(|e| e.tick <= tick)
+                            .map_or(0, |e| e.value)
                     };
-                    painter.with_clip_rect(nr.shrink(1.0).intersect(vis)).text(
-                        egui::pos2(nr.left() + 4.0, nr.center().y),
-                        egui::Align2::LEFT_CENTER,
-                        pitch_name(note.pitch),
-                        egui::FontId::proportional((nr.height() - 3.0).clamp(8.0, 11.0)),
-                        text,
-                    );
+                    let mut samples: Vec<(u64, i16)> =
+                        vec![(note.start_tick, bend_at(note.start_tick))];
+                    for e in &bend_points {
+                        if e.tick > note.start_tick && e.tick < end_tick {
+                            samples.push((e.tick, e.value));
+                        }
+                    }
+                    samples.push((end_tick, bend_at(end_tick)));
+                    if samples.iter().any(|&(_, b)| b.abs() > 120) {
+                        let pts: Vec<egui::Pos2> = samples
+                            .iter()
+                            .map(|&(tick, bend)| {
+                                let x = (nr.left()
+                                    + ((tick - note.start_tick) as f32) * px_per_tick)
+                                    .clamp(nr.left(), nr.right());
+                                let y = (nr.center().y
+                                    - (f32::from(bend) / 8192.0) * 2.0 * self.row_height)
+                                    .clamp(nr.top() + 1.0, nr.bottom() - 1.0);
+                                egui::pos2(x, y)
+                            })
+                            .collect();
+                        painter.add(egui::Shape::line(
+                            pts.clone(),
+                            egui::Stroke::new(3.5, role::PLAYHEAD.gamma_multiply(0.35)),
+                        ));
+                        painter.add(egui::Shape::line(
+                            pts,
+                            egui::Stroke::new(1.5, role::PLAYHEAD),
+                        ));
+                    }
                 }
                 if selected {
                     let grip_x = nr.right() - 3.0;

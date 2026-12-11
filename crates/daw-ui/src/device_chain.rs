@@ -38,6 +38,10 @@ pub(crate) struct DeviceChainState {
     eq_drag: Option<(u64, ClapPluginRole, usize)>,
     /// Selected-track spectrum drawn behind EQ curves.
     pub(crate) spectrum: crate::spectrum::SpectrumAnalyzer,
+    /// Rolling gain-reduction history per compressor/limiter instance.
+    gr_history: HashMap<u64, std::collections::VecDeque<f32>>,
+    /// Last GR sample time (UI seconds) per instance, throttling to ~30 Hz.
+    gr_last_sample: HashMap<u64, f64>,
 }
 
 /// `(blob identity, blob_len, peaks)`. Identity is the `Arc` allocation
@@ -296,6 +300,12 @@ impl DawApp {
     /// framework, like the other editors: slider drags report gesture
     /// (one undo step on release), clicks/toggles report discrete.
     pub(super) fn draw_device_chain(&mut self, ui: &mut egui::Ui, ui_time: f64) -> (bool, bool) {
+        // UX 3.4: the master bus viewed as a device chain (reached from the
+        // mixer master's "Open Master in Device Chain" menu item). The
+        // generic device_card faces already work on MASTER_BUS_ID.
+        if self.selected_track_id == Some(daw_core::MASTER_BUS_ID) {
+            return self.draw_master_device_chain(ui, ui_time);
+        }
         let Some(track_id) = self.active_track_id() else {
             ui.label("Select a track to view its device chain.");
             return (false, false);
@@ -523,6 +533,267 @@ impl DawApp {
             self.apply_chain_request(track_id, req, ui_time);
         }
         (gesture_active, discrete_edited)
+    }
+
+    /// Master-bus device chain: the insert effects on `MASTER_BUS_ID`,
+    /// edited through the same cards/requests as a track chain but applied
+    /// to `project.master_effects` (see [`Self::apply_master_chain_request`]).
+    fn draw_master_device_chain(&mut self, ui: &mut egui::Ui, ui_time: f64) -> (bool, bool) {
+        let track_id = daw_core::MASTER_BUS_ID;
+        ui.horizontal(|ui| {
+            ui.label(theme::heading("Devices — Master"));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add(Button::new("Clip Editor").small().tooltip("Shift+Tab"))
+                    .clicked()
+                {
+                    self.bottom_tab = crate::BottomTab::PianoRoll;
+                }
+            });
+        });
+        ui.add_space(4.0);
+
+        let mut request: Option<ChainRequest> = None;
+        let mut edited_params: Vec<(ClapPluginRole, u32, f64)> = Vec::new();
+        let mut param_held = false;
+
+        egui::ScrollArea::horizontal()
+            .id_salt("master_device_chain_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.horizontal_top(|ui| {
+                    let effects: Vec<ClapPluginConfig> = self.project.master_effects.clone();
+                    let effect_count = effects.len();
+                    if effects.is_empty() {
+                        ui.weak(
+                            "No master inserts yet — add one on the right, or with \
+                             Delay/Reverb in the mixer master strip.",
+                        );
+                    }
+                    for (index, cfg) in effects.iter().enumerate() {
+                        self.device_card(
+                            ui,
+                            ui_time,
+                            track_id,
+                            ClapPluginRole::Effect(index as u8),
+                            cfg,
+                            Some((index, effect_count)),
+                            &mut request,
+                            &mut edited_params,
+                            &mut param_held,
+                        );
+                    }
+                    if effect_count < MAX_TRACK_EFFECTS {
+                        theme::card(ui, |ui| {
+                            ui.set_width(150.0);
+                            ui.label(theme::micro_heading("Insert"));
+                            let mut chosen: Option<usize> = None;
+                            theme::Dropdown::new("master_device_chain_add_fx", "+ Add FX")
+                                .small()
+                                .width(130.0)
+                                .show(ui, |ui| {
+                                    for (idx, plugin) in self.clap.discovered.iter().enumerate() {
+                                        if plugin.is_effect
+                                            && ui
+                                                .selectable_label(
+                                                    false,
+                                                    format!("{} ({})", plugin.name, plugin.id),
+                                                )
+                                                .clicked()
+                                        {
+                                            chosen = Some(idx);
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                            if let Some(idx) = chosen {
+                                request = Some(ChainRequest::AddEffect(idx));
+                            }
+                        });
+                    } else {
+                        ui.label(format!("Max {MAX_TRACK_EFFECTS} inserts"));
+                    }
+                });
+            });
+
+        // Same parameter-edit tail as the track chain (gesture snapshot,
+        // cache reflection, SetParam sends), keyed on the master bus.
+        self.apply_device_param_edits(track_id, &edited_params, param_held);
+        if !param_held {
+            self.end_param_gesture(crate::edit::ParamGestureKey::DeviceChain);
+        }
+        for (role_slot, param_id, value) in &edited_params {
+            if let Some(rec) = self.clap.mounted.get(&(track_id, *role_slot))
+                && let Some((_, params)) = self.device_chain.param_cache.get_mut(&rec.instance_id)
+                && let Some(param) = params.iter_mut().find(|p| p.id == *param_id)
+            {
+                param.value = *value;
+            }
+        }
+        if !edited_params.is_empty() {
+            if let Some(ch) = &mut self.channels {
+                for (role_slot, param_id, value) in edited_params {
+                    ch.clap_cmd_tx.send(ClapTrackCommand::SetParam {
+                        track_id,
+                        role: role_slot,
+                        param_id,
+                        value,
+                    });
+                }
+            }
+            self.is_dirty = true;
+        }
+        if let Some(req) = request {
+            self.apply_master_chain_request(req, ui_time);
+        }
+        (false, false)
+    }
+
+    /// Applies a [`ChainRequest`] raised by a master-bus device card:
+    /// structural edits go through the same snapshot → mutate → commit
+    /// funnel as track chains, but against `project.master_effects`.
+    fn apply_master_chain_request(&mut self, request: ChainRequest, ui_time: f64) {
+        const MASTER: u64 = daw_core::MASTER_BUS_ID;
+        match request {
+            ChainRequest::BuiltinPreset { role, params } => {
+                self.snapshot_clap_states_into_project();
+                let before = self.project.clone();
+                let plugin_id =
+                    crate::clap_ui::project_plugin_slot_mut(&mut self.project, MASTER, role)
+                        .map(|cfg| cfg.plugin_id.clone());
+                let Some(blob) = plugin_id
+                    .as_deref()
+                    .and_then(|id| daw_plugins::preset_state(id, params))
+                else {
+                    return;
+                };
+                if let Some(cfg) =
+                    crate::clap_ui::project_plugin_slot_mut(&mut self.project, MASTER, role)
+                {
+                    cfg.state_blob = blob.into();
+                }
+                self.commit_edit(&before, crate::edit::Sync::CLAP);
+                if let Some(instance_id) = self
+                    .clap
+                    .mounted
+                    .get(&(MASTER, role))
+                    .map(|rec| rec.instance_id)
+                {
+                    self.device_chain.param_cache.remove(&instance_id);
+                }
+            }
+            ChainRequest::ToggleBypass(slot) => {
+                // Master slots are effects only; an instrument-slot toggle
+                // (None) has no master equivalent.
+                let Some(idx) = slot else { return };
+                self.snapshot_clap_states_into_project();
+                let before = self.project.clone();
+                if let Some(cfg) = self.project.master_effects.get_mut(idx) {
+                    cfg.bypassed = !cfg.bypassed;
+                }
+                self.commit_edit(
+                    &before,
+                    crate::edit::Sync::CLAP | crate::edit::Sync::SEQUENCE,
+                );
+            }
+            ChainRequest::RemoveEffect(index) => {
+                self.snapshot_clap_states_into_project();
+                let before = self.project.clone();
+                if index < self.project.master_effects.len() {
+                    self.project.master_effects.remove(index);
+                }
+                match self.clap.editor_slot {
+                    Some((owner, ClapPluginRole::Effect(i)))
+                        if owner == MASTER && usize::from(i) == index =>
+                    {
+                        self.clap.editor_slot = None;
+                    }
+                    Some((owner, ClapPluginRole::Effect(i)))
+                        if owner == MASTER && usize::from(i) > index =>
+                    {
+                        self.clap.editor_slot = Some((MASTER, ClapPluginRole::Effect(i - 1)));
+                    }
+                    _ => {}
+                }
+                self.commit_edit(
+                    &before,
+                    crate::edit::Sync::CLAP
+                        | crate::edit::Sync::SEQUENCE
+                        | crate::edit::Sync::MODULATION,
+                );
+            }
+            ChainRequest::MoveEffect(index, dir) => {
+                self.snapshot_clap_states_into_project();
+                let before = self.project.clone();
+                let len = self.project.master_effects.len();
+                let can_move = (dir < 0 && index > 0) || (dir > 0 && index + 1 < len);
+                if dir < 0 && index > 0 {
+                    self.project.master_effects.swap(index, index - 1);
+                } else if dir > 0 && index + 1 < len {
+                    self.project.master_effects.swap(index, index + 1);
+                }
+                if can_move {
+                    let other = (index as i32 + dir) as u8;
+                    match self.clap.editor_slot {
+                        Some((owner, ClapPluginRole::Effect(i)))
+                            if owner == MASTER && usize::from(i) == index =>
+                        {
+                            self.clap.editor_slot = Some((MASTER, ClapPluginRole::Effect(other)));
+                        }
+                        Some((owner, ClapPluginRole::Effect(i)))
+                            if owner == MASTER && i == other =>
+                        {
+                            self.clap.editor_slot =
+                                Some((MASTER, ClapPluginRole::Effect(index as u8)));
+                        }
+                        _ => {}
+                    }
+                }
+                self.commit_edit(
+                    &before,
+                    crate::edit::Sync::CLAP
+                        | crate::edit::Sync::SEQUENCE
+                        | crate::edit::Sync::MODULATION,
+                );
+            }
+            ChainRequest::AddEffect(discovered_idx) => {
+                let Some(plugin) = self.clap.discovered.get(discovered_idx).cloned() else {
+                    return;
+                };
+                self.snapshot_clap_states_into_project();
+                let before = self.project.clone();
+                if self.project.master_effects.len() < MAX_TRACK_EFFECTS {
+                    self.project.master_effects.push(ClapPluginConfig {
+                        bundle_path: plugin.path.to_string_lossy().into_owned(),
+                        plugin_id: plugin.id,
+                        plugin_name: plugin.name,
+                        ..Default::default()
+                    });
+                }
+                self.commit_edit(
+                    &before,
+                    crate::edit::Sync::CLAP | crate::edit::Sync::SEQUENCE,
+                );
+            }
+            ChainRequest::OpenEditor(role_slot) => {
+                self.clap.editor_slot = Some((MASTER, role_slot));
+            }
+            ChainRequest::ToggleWindow(instance_id, title) => {
+                if let Some(loaded) = self.clap.instances.get_mut(&instance_id) {
+                    if loaded.editor_open() {
+                        loaded.close_editor();
+                    } else if let Err(err) = loaded.open_editor(&title) {
+                        self.set_status(format!("Could not open editor: {err}"), true, ui_time);
+                    }
+                }
+            }
+            // Synth presets and drum-pad actions only exist on track chains.
+            ChainRequest::SynthPreset(_)
+            | ChainRequest::DrumTap(_)
+            | ChainRequest::DrumPadCommit { .. }
+            | ChainRequest::DrumPadClear(_)
+            | ChainRequest::DrumPadLoad(_) => {}
+        }
     }
 
     fn modulators_card(&mut self, ui: &mut egui::Ui, track_id: u64, ui_time: f64) -> (bool, bool) {
@@ -1411,18 +1682,53 @@ impl DawApp {
         role_slot: ClapPluginRole,
     ) {
         for param in params.iter().take(6) {
-            let mut value = param.value;
-            let resp = ui.add(
-                egui::Slider::new(&mut value, param.min_value..=param.max_value).text(&param.name),
+            let slot = match role_slot {
+                ClapPluginRole::Instrument => 0,
+                ClapPluginRole::Effect(i) => i + 1,
+            };
+            let live = crate::midi_learn::param_live_value(
+                &self.project,
+                track_id,
+                slot,
+                param.id,
+                self.transport.playhead_tick,
             );
+            let mut value = param.value as f32;
+            let mut slider =
+                theme::Slider::new(&mut value, param.min_value as f32..=param.max_value as f32)
+                    .label(param.name.clone());
+            if let Some(live) = live {
+                slider = slider
+                    .automation(Some(theme::role::AUTO_PARAM))
+                    .live_value(Some(live));
+            }
+            let resp = ui.add(slider);
+            if self.midi_learn_mode {
+                let target = daw_core::MidiLearnTarget::ClapParam {
+                    track_id,
+                    slot,
+                    param_id: param.id,
+                    plugin_uid: 0,
+                };
+                crate::midi_learn::paint_learn_overlay(
+                    ui,
+                    resp.rect,
+                    self.midi_learn_target.as_ref() == Some(&target),
+                    crate::midi_learn::mapping_badge_for(&self.project, &target).as_deref(),
+                );
+                if resp.clicked() {
+                    let now = ui.input(|i| i.time);
+                    self.arm_midi_learn(target, now);
+                }
+            }
             let primary_held =
                 resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down());
             *param_held |= resp.dragged() || primary_held;
             if resp.dragged() || primary_held {
-                self.queue_param_auto_write(track_id, role_slot, param, value);
+                self.queue_param_auto_write(track_id, role_slot, param, f64::from(value));
             }
             if resp.changed() {
-                edited.push((role_slot, param.id, value));
+                edited.push((role_slot, param.id, f64::from(value)));
             }
         }
     }
@@ -1462,6 +1768,9 @@ impl DawApp {
         if let Some(levels) = self.device_chain.spectrum.levels_for(track_id) {
             crate::spectrum::paint(&painter, rect, levels);
             ui.ctx().request_repaint();
+        }
+        if let Some(peaks) = self.device_chain.spectrum.peak_hold_for(track_id) {
+            crate::spectrum::paint_peak_hold(&painter, rect, peaks);
         }
         const POINTS: usize = crate::spectrum::POINTS;
         let mut points: Vec<egui::Pos2> = Vec::with_capacity(POINTS + 1);
@@ -1566,7 +1875,64 @@ impl DawApp {
         if resp.drag_stopped() {
             self.device_chain.eq_drag = None;
         }
+        // Musical-note hover crosshair (Feature 3).
+        if let Some(pos) = resp.hover_pos()
+            && rect.contains(pos)
+        {
+            let frac = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+            let freq_hz = 20.0 * 1000.0_f32.powf(frac);
+            let gain_db = eq_response_db(params, freq_hz, sr) as f32;
+            crate::spectrum::paint_eq_crosshair(&painter, rect, pos, freq_hz, gain_db);
+        }
         ui.weak("Drag a band handle: freq/gain · wheel on a handle: Q");
+    }
+
+    /// Rolling gain-reduction ribbon: filled area + line over the last
+    /// [`Self::GR_HISTORY_LEN`] samples (Feature 3).
+    const GR_HISTORY_LEN: usize = 96;
+
+    fn paint_gr_ribbon(
+        painter: &egui::Painter,
+        rect: egui::Rect,
+        history: &std::collections::VecDeque<f32>,
+        max_db: f32,
+    ) {
+        painter.rect_filled(rect, 4.0, crate::theme::palette::BG0);
+        painter.rect_stroke(
+            rect,
+            4.0,
+            egui::Stroke::new(1.0, crate::theme::palette::BORDER),
+            egui::StrokeKind::Inside,
+        );
+        if history.len() < 2 {
+            return;
+        }
+        let fill = egui::Color32::from_rgba_unmultiplied(232, 92, 92, 55);
+        let line = egui::Color32::from_rgb(245, 118, 102);
+        let n = (Self::GR_HISTORY_LEN - 1).max(1) as f32;
+        let offset = Self::GR_HISTORY_LEN.saturating_sub(history.len());
+        let mut outline = Vec::with_capacity(history.len());
+        for (i, &gr) in history.iter().enumerate() {
+            let x = rect.left() + rect.width() * ((offset + i) as f32 / n);
+            let frac = (gr / max_db.max(1.0)).clamp(0.0, 1.0);
+            let y = rect.top() + rect.height() * frac;
+            let pt = egui::pos2(x, y);
+            outline.push(pt);
+            if i > 0 {
+                let prev = outline[i - 1];
+                painter.add(egui::Shape::convex_polygon(
+                    vec![
+                        egui::pos2(prev.x, rect.top()),
+                        egui::pos2(pt.x, rect.top()),
+                        pt,
+                        prev,
+                    ],
+                    fill,
+                    egui::Stroke::NONE,
+                ));
+            }
+        }
+        painter.add(egui::Shape::line(outline, egui::Stroke::new(1.5, line)));
     }
 
     fn dynamics_face(
@@ -1622,6 +1988,39 @@ impl DawApp {
                 2.0,
                 role::RECORD,
             );
+        }
+        // Rolling GR ribbon, sampled at ~30 Hz (Feature 3).
+        let now = ui.input(|i| i.time);
+        let sampled = {
+            let last = self
+                .device_chain
+                .gr_last_sample
+                .entry(instance_id)
+                .or_insert(0.0);
+            if now - *last >= 1.0 / 30.0 {
+                *last = now;
+                true
+            } else {
+                false
+            }
+        };
+        if sampled {
+            let history = self.device_chain.gr_history.entry(instance_id).or_default();
+            history.push_back(gr.max(0.0));
+            while history.len() > Self::GR_HISTORY_LEN {
+                history.pop_front();
+            }
+        }
+        let (ribbon_rect, _) =
+            ui.allocate_exact_size(egui::vec2(rect.width(), 26.0), egui::Sense::hover());
+        let ribbon_painter = ui.painter_at(ribbon_rect);
+        if let Some(history) = self.device_chain.gr_history.get(&instance_id) {
+            Self::paint_gr_ribbon(&ribbon_painter, ribbon_rect, history, 24.0);
+            let still_active = gr > 0.05 || history.back().is_some_and(|&last| last > 0.05);
+            if still_active {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(33));
+            }
         }
         ui.label(format!("GR {gr:.1} dB"));
     }

@@ -50,6 +50,12 @@ pub struct MixerOutput {
     pub open_device_chain: Option<u64>,
     /// Live Touch/Latch write: `(track id or MASTER_BUS_ID, lane, value)`.
     pub auto_write: Option<(u64, crate::auto_write::AutoLaneKind, f32)>,
+    /// Right-click "Automate … (Show Lane)": `(track or MASTER_BUS_ID, param)`.
+    pub open_auto_lane: Option<(u64, crate::timeline::AutoParam)>,
+    /// Right-click "MIDI Learn …" on a strip/master control.
+    pub learn_target: Option<daw_core::MidiLearnTarget>,
+    /// Right-click "Open Master in Device Chain" on the master strip.
+    pub select_master_devices: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -106,6 +112,12 @@ impl StereoMeterState {
 /// Interactive multi-track Mixer + Master bus UI state.
 #[derive(Default)]
 pub struct MixerView {
+    /// Playhead tick mirrored from the transport each frame, for live
+    /// automation ghost values (defaults to 0 in tests).
+    pub playhead_tick: u64,
+    /// MIDI Learn overlay state mirrored from the app shell (Feature 4).
+    pub midi_learn_mode: bool,
+    pub midi_learn_target: Option<daw_core::MidiLearnTarget>,
     track_meters: HashMap<u64, StereoMeterState>,
     master_meter: StereoMeterState,
     /// Latest BS.1770 loudness readings from engine telemetry.
@@ -188,6 +200,29 @@ impl MixerView {
         self.track_meters
             .retain(|id, _| project.track(*id).is_some());
 
+        let learn_badges: Vec<(daw_core::MidiLearnTarget, String)> = project
+            .midi_mappings
+            .iter()
+            .map(|m| {
+                (
+                    m.target.clone(),
+                    match m.source.kind {
+                        daw_core::MidiLearnSourceKind::Cc(cc) => {
+                            format!("CC{cc}")
+                        }
+                        daw_core::MidiLearnSourceKind::Note(note) => {
+                            format!("N{note}")
+                        }
+                    },
+                )
+            })
+            .collect();
+        let badge_for = |target: &daw_core::MidiLearnTarget| {
+            learn_badges
+                .iter()
+                .find(|(t, _)| t == target)
+                .map(|(_, b)| b.as_str())
+        };
         let show_fx = !compact || self.show_fx_in_compact;
         let any_clipped =
             self.master_meter.clipped || self.track_meters.values().any(|m| m.clipped);
@@ -311,7 +346,16 @@ impl MixerView {
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             ui.horizontal_top(|ui| {
+                                let mut prev_kind: Option<daw_core::TrackKind> = None;
                                 for (strip_index, track) in project.tracks.iter_mut().enumerate() {
+                                    // Visual divider where the strip kind changes
+                                    // (Instrument → Group → Return).
+                                    if prev_kind.is_some_and(|prev| prev != track.kind) {
+                                        ui.add_space(4.0);
+                                        theme::divider_v(ui, (strip_h - 28.0).max(160.0));
+                                        ui.add_space(4.0);
+                                    }
+                                    prev_kind = Some(track.kind);
                                     let selected = *selected_track_id == Some(track.id);
                                     let accent = crate::track_accent_color(track);
                                     let meter = self.track_meters.entry(track.id).or_default();
@@ -630,6 +674,13 @@ impl MixerView {
                                                 // Pan slider (double-click resets to Center).
                                                 let frozen = track.is_frozen();
                                                 let pan_auto = track.pan_automation.is_active();
+                                                let live_pan = pan_auto
+                                                    .then(|| {
+                                                        track.pan_automation.value_at(
+                                                            self.playhead_tick,
+                                                        )
+                                                    })
+                                                    .flatten();
                                                 let pan_tip = if pan_auto {
                                                     "Pan is automated (Read) — switch the track's Pan lane to Off to control it here"
                                                 } else {
@@ -643,7 +694,7 @@ impl MixerView {
                                                 ui.horizontal(|ui| {
                                                     // Edit a copy so drawing never unshares the track from undo snapshots.
                                                     let mut pan = track.pan;
-                                                    let pan_resp = ui.add_enabled_ui(!frozen, |ui| pan_slider(ui, &mut pan))
+                                                    let pan_resp = ui.add_enabled_ui(!frozen, |ui| pan_slider_live(ui, &mut pan, live_pan))
                                                         .inner.on_hover_text(pan_tip)
                                                         .on_disabled_hover_text("Unfreeze the track to edit pan");
                                                     if pan != track.pan {
@@ -720,6 +771,69 @@ impl MixerView {
                                                         &mut out.gesture_active,
                                                         &mut out.discrete_edited,
                                                     );
+                                                    // Touch/Latch: a held pan writes even
+                                                    // when the value stops changing.
+                                                    let pan_held = pan_resp.dragged()
+                                                        || pan_value.dragged()
+                                                        || ((pan_resp.is_pointer_button_down_on()
+                                                            || pan_value
+                                                                .is_pointer_button_down_on())
+                                                            && ui.input(|i| {
+                                                                i.pointer.primary_down()
+                                                            }));
+                                                    if pan_held && !frozen {
+                                                        out.auto_write = Some((
+                                                            track.id,
+                                                            crate::auto_write::AutoLaneKind::Pan,
+                                                            track.pan,
+                                                        ));
+                                                    }
+                                                    for resp in [&pan_resp, &pan_value] {
+                                                        resp.context_menu(|ui| {
+                                                            if ui
+                                                                .button("Automate Pan (Show Lane)")
+                                                                .clicked()
+                                                            {
+                                                                out.open_auto_lane = Some((
+                                                                    track.id,
+                                                                    crate::timeline::AutoParam::Pan,
+                                                                ));
+                                                                ui.close();
+                                                            }
+                                                            if ui.button("MIDI Learn Pan").clicked()
+                                                            {
+                                                                out.learn_target = Some(
+                                                                    daw_core::MidiLearnTarget::TrackPan {
+                                                                        track_id: track.id,
+                                                                    },
+                                                                );
+                                                                ui.close();
+                                                            }
+                                                            if !frozen
+                                                                && ui.button("Reset to Center").clicked()
+                                                            {
+                                                                track.pan = 0.0;
+                                                                out.commands.push(Command::SetTrackPan {
+                                                                    track_id: track.id,
+                                                                    pan: 0.0,
+                                                                });
+                                                                out.discrete_edited = true;
+                                                                ui.close();
+                                                            }
+                                                        });
+                                                    }
+                                                    if self.midi_learn_mode {
+                                                        let target = daw_core::MidiLearnTarget::TrackPan {
+                                                            track_id: track.id,
+                                                        };
+                                                        let armed = self.midi_learn_target.as_ref() == Some(&target);
+                                                        let badge = badge_for(&target);
+                                                        crate::midi_learn::paint_learn_overlay(ui, pan_resp.rect, armed, badge);
+                                                        crate::midi_learn::paint_learn_overlay(ui, pan_value.rect, armed, badge);
+                                                        if pan_resp.clicked() || pan_value.clicked() {
+                                                            out.learn_target = Some(target);
+                                                        }
+                                                    }
                                                 });
 
                                                 // Record arm / Monitor / Mute / Solo row, matching the
@@ -756,27 +870,55 @@ impl MixerView {
                                                         out.discrete_edited = true;
                                                     }
                                                     }
-                                                    if ui
-                                                        .add(
-                                                            Button::new("M")
-                                                                .min_width(btn_w)
-                                                                .toggled(track.muted, role::MUTE, OnStyle::Solid)
-                                                                .tooltip("Mute · Alt-click: unmute all"),
-                                                        )
-                                                        .clicked()
-                                                    {
+                                                    let mute_resp = ui.add(
+                                                        Button::new("M")
+                                                            .min_width(btn_w)
+                                                            .toggled(track.muted, role::MUTE, OnStyle::Solid)
+                                                            .tooltip("Mute · Alt-click: unmute all"),
+                                                    );
+                                                    if self.midi_learn_mode {
+                                                        let target = daw_core::MidiLearnTarget::TrackMute {
+                                                            track_id: track.id,
+                                                        };
+                                                        crate::midi_learn::paint_learn_overlay(
+                                                            ui,
+                                                            mute_resp.rect,
+                                                            self.midi_learn_target.as_ref()
+                                                                == Some(&target),
+                                                            badge_for(&target),
+                                                        );
+                                                        if mute_resp.clicked() {
+                                                            out.learn_target = Some(target);
+                                                        }
+                                                    } else if mute_resp.clicked() {
                                                         mute_request = Some((track.id, ui.input(|i| i.modifiers.alt)));
                                                     }
-                                                    if !track.is_return() && ui
-                                                        .add(
+                                                    let solo_resp = (!track.is_return()).then(|| {
+                                                        ui.add(
                                                             Button::new("S")
                                                                 .min_width(btn_w)
                                                                 .toggled(track.solo, role::SOLO, OnStyle::Solid)
                                                                 .tooltip("Solo · Alt-click: solo only this track"),
                                                         )
-                                                        .clicked()
-                                                    {
-                                                        solo_request = Some((track.id, ui.input(|i| i.modifiers.alt)));
+                                                    });
+                                                    if let Some(solo_resp) = solo_resp {
+                                                        if self.midi_learn_mode {
+                                                            let target = daw_core::MidiLearnTarget::TrackSolo {
+                                                                track_id: track.id,
+                                                            };
+                                                            crate::midi_learn::paint_learn_overlay(
+                                                                ui,
+                                                                solo_resp.rect,
+                                                                self.midi_learn_target.as_ref()
+                                                                    == Some(&target),
+                                                                badge_for(&target),
+                                                            );
+                                                            if solo_resp.clicked() {
+                                                                out.learn_target = Some(target);
+                                                            }
+                                                        } else if solo_resp.clicked() {
+                                                            solo_request = Some((track.id, ui.input(|i| i.modifiers.alt)));
+                                                        }
                                                     }
                                                 });
 
@@ -784,11 +926,19 @@ impl MixerView {
 
                                                 // Volume fader with 0 dB unity mark + Vertical stereo meter with peak hold & clip latch.
                                                 let vol_auto = track.volume_automation.is_active();
+                                                let live_vol_pos = vol_auto
+                                                    .then(|| {
+                                                        track.volume_automation.value_at(
+                                                            self.playhead_tick,
+                                                        )
+                                                    })
+                                                    .flatten()
+                                                    .map(gain_to_fader);
                                                 ui.horizontal(|ui| {
                                                     ui.add_space(6.0);
                                                     ui.style_mut().spacing.slider_width = fader_h;
                                                     let mut position = gain_to_fader(track.volume);
-                                                    let mut vol_resp = ui.add_enabled_ui(!frozen, |ui| volume_slider(ui, &mut position, true))
+                                                    let mut vol_resp = ui.add_enabled_ui(!frozen, |ui| volume_slider_live(ui, &mut position, true, live_vol_pos))
                                                         .inner.on_disabled_hover_text("Unfreeze the track to edit volume");
                                                     if vol_auto {
                                                         vol_resp = vol_resp.on_hover_text(
@@ -798,7 +948,7 @@ impl MixerView {
                                                     if vol_resp.changed() {
                                                         track.volume = fader_to_gain(position);
                                                     }
-                                                    paint_fader(ui, vol_resp.rect, position, vol_auto, vol_resp.hovered() || vol_resp.dragged());
+                                                    paint_fader(ui, vol_resp.rect, position, vol_auto, live_vol_pos, vol_resp.hovered() || vol_resp.dragged());
                                                     if vol_resp.double_clicked() {
                                                         track.volume = 1.0;
                                                         out.commands.push(
@@ -824,6 +974,66 @@ impl MixerView {
                                                         &mut out.gesture_active,
                                                         &mut out.discrete_edited,
                                                     );
+                                                    // Touch/Latch held writes (the dB box
+                                                    // below does the same for its own drags).
+                                                    let vol_held = vol_resp.dragged()
+                                                        || (vol_resp.is_pointer_button_down_on()
+                                                            && ui.input(|i| {
+                                                                i.pointer.primary_down()
+                                                            }));
+                                                    if vol_held && !frozen {
+                                                        out.auto_write = Some((
+                                                            track.id,
+                                                            crate::auto_write::AutoLaneKind::Volume,
+                                                            track.volume,
+                                                        ));
+                                                    }
+                                                    if self.midi_learn_mode {
+                                                        let target = daw_core::MidiLearnTarget::TrackVolume {
+                                                            track_id: track.id,
+                                                        };
+                                                        crate::midi_learn::paint_learn_overlay(
+                                                            ui,
+                                                            vol_resp.rect,
+                                                            self.midi_learn_target.as_ref() == Some(&target),
+                                                            badge_for(&target),
+                                                        );
+                                                        if vol_resp.clicked() {
+                                                            out.learn_target = Some(target);
+                                                        }
+                                                    }
+                                                    vol_resp.context_menu(|ui| {
+                                                        if ui
+                                                            .button("Automate Volume (Show Lane)")
+                                                            .clicked()
+                                                        {
+                                                            out.open_auto_lane = Some((
+                                                                track.id,
+                                                                crate::timeline::AutoParam::Volume,
+                                                            ));
+                                                            ui.close();
+                                                        }
+                                                        if ui.button("MIDI Learn Volume").clicked()
+                                                        {
+                                                            out.learn_target = Some(
+                                                                daw_core::MidiLearnTarget::TrackVolume {
+                                                                    track_id: track.id,
+                                                                },
+                                                            );
+                                                            ui.close();
+                                                        }
+                                                        if !frozen
+                                                            && ui.button("Reset to 0.0 dB").clicked()
+                                                        {
+                                                            track.volume = 1.0;
+                                                            out.commands.push(Command::SetTrackVolume {
+                                                                track_id: track.id,
+                                                                volume: 1.0,
+                                                            });
+                                                            out.discrete_edited = true;
+                                                            ui.close();
+                                                        }
+                                                    });
 
                                                     ui.add_space(34.0);
                                                     draw_vertical_stereo_meter(
@@ -923,6 +1133,61 @@ impl MixerView {
                                                     &mut out.gesture_active,
                                                     &mut out.discrete_edited,
                                                 );
+                                                let db_held = db_value.dragged()
+                                                    || (db_value.is_pointer_button_down_on()
+                                                        && ui.input(|i| i.pointer.primary_down()));
+                                                if db_held && !frozen {
+                                                    out.auto_write = Some((
+                                                        track.id,
+                                                        crate::auto_write::AutoLaneKind::Volume,
+                                                        track.volume,
+                                                    ));
+                                                }
+                                                if self.midi_learn_mode {
+                                                    let target = daw_core::MidiLearnTarget::TrackVolume {
+                                                        track_id: track.id,
+                                                    };
+                                                    crate::midi_learn::paint_learn_overlay(
+                                                        ui,
+                                                        db_value.rect,
+                                                        self.midi_learn_target.as_ref() == Some(&target),
+                                                        badge_for(&target),
+                                                    );
+                                                    if db_value.clicked() {
+                                                        out.learn_target = Some(target);
+                                                    }
+                                                }
+                                                db_value.context_menu(|ui| {
+                                                    if ui
+                                                        .button("Automate Volume (Show Lane)")
+                                                        .clicked()
+                                                    {
+                                                        out.open_auto_lane = Some((
+                                                            track.id,
+                                                            crate::timeline::AutoParam::Volume,
+                                                        ));
+                                                        ui.close();
+                                                    }
+                                                    if ui.button("MIDI Learn Volume").clicked() {
+                                                        out.learn_target = Some(
+                                                            daw_core::MidiLearnTarget::TrackVolume {
+                                                                track_id: track.id,
+                                                            },
+                                                        );
+                                                        ui.close();
+                                                    }
+                                                    if !frozen
+                                                        && ui.button("Reset to 0.0 dB").clicked()
+                                                    {
+                                                        track.volume = 1.0;
+                                                        out.commands.push(Command::SetTrackVolume {
+                                                            track_id: track.id,
+                                                            volume: 1.0,
+                                                        });
+                                                        out.discrete_edited = true;
+                                                        ui.close();
+                                                    }
+                                                });
 
                                                 if show_fx {
                                                     ui.separator();
@@ -1148,24 +1413,64 @@ impl MixerView {
                                                                 continue;
                                                             }
                                                             let mut level = track.send_level(*return_id);
-                                                            let resp = percent_slider_2row(
-                                                                ui,
-                                                                return_name,
-                                                                &mut level,
-                                                                1.0,
-                                                                Some(0.0),
-                                                            )
-                                                            .on_hover_text(format!(
-                                                                "Send to “{return_name}” (post-fader). Double-click to reset."
+                                                            // Compact single-row send bar with
+                                                            // an inline Pre/Post toggle (only
+                                                            // when a send entry already exists).
+                                                            let live_send = track
+                                                                .send_automation
+                                                                .iter()
+                                                                .find(|s| {
+                                                                    s.return_id == *return_id
+                                                                        && s.lane.is_active()
+                                                                })
+                                                                .and_then(|s| {
+                                                                    s.lane.value_at(
+                                                                        self.playhead_tick,
+                                                                    )
+                                                                });
+                                                            let pre_fader: Option<&mut bool> = track
+                                                                .sends
+                                                                .iter_mut()
+                                                                .find(|s| {
+                                                                    s.return_id == *return_id
+                                                                })
+                                                                .map(|s| &mut s.pre_fader);
+                                                            let (resp, pre_toggled) =
+                                                                compact_send_row(
+                                                                    ui,
+                                                                    return_name,
+                                                                    &mut level,
+                                                                    pre_fader,
+                                                                    (strip_w - 6.0).max(60.0),
+                                                                    live_send,
+                                                                );
+                                                            let resp = resp.on_hover_text(format!(
+                                                                "Send to “{return_name}”. Double-click to reset."
                                                             ));
-                                                            if resp.double_clicked() {
-                                                                level = 0.0;
+                                                            if self.midi_learn_mode {
+                                                                let target = daw_core::MidiLearnTarget::TrackSend {
+                                                                    track_id: track.id,
+                                                                    return_id: *return_id,
+                                                                };
+                                                                crate::midi_learn::paint_learn_overlay(
+                                                                    ui,
+                                                                    resp.rect,
+                                                                    self.midi_learn_target.as_ref() == Some(&target),
+                                                                    badge_for(&target),
+                                                                );
+                                                                if resp.clicked() {
+                                                                    out.learn_target = Some(target);
+                                                                }
                                                             }
-                                                            if resp.changed() || resp.double_clicked() {
+                                                            if resp.changed()
+                                                                || resp.dragged()
+                                                                || resp.double_clicked()
+                                                                || pre_toggled
+                                                            {
                                                                 track.set_send(*return_id, level);
                                                                 routing_changed = true;
                                                             }
-                                                            if resp.double_clicked() {
+                                                            if resp.double_clicked() || pre_toggled {
                                                                 out.discrete_edited = true;
                                                             }
                                                             if resp.dragged()
@@ -1187,36 +1492,6 @@ impl MixerView {
                                                                 &mut out.gesture_active,
                                                                 &mut out.discrete_edited,
                                                             );
-                                                            if let Some(send) = track
-                                                                .sends
-                                                                .iter_mut()
-                                                                .find(|s| s.return_id == *return_id)
-                                                            {
-                                                                let pre = send.pre_fader;
-                                                                if ui
-                                                                    .add(
-                                                                        Button::new(if pre {
-                                                                            "Pre"
-                                                                        } else {
-                                                                            "Post"
-                                                                        })
-                                                                        .small()
-                                                                        .toggled(
-                                                                            pre,
-                                                                            role::ACCENT,
-                                                                            OnStyle::Tint,
-                                                                        )
-                                                                        .tooltip(
-                                                                            "Tap this send before (Pre) or after (Post) the track fader",
-                                                                        ),
-                                                                    )
-                                                                    .clicked()
-                                                                {
-                                                                    send.pre_fader = !pre;
-                                                                    routing_changed = true;
-                                                                    out.discrete_edited = true;
-                                                                }
-                                                            }
                                                         }
                                                     }
                                                     if routing_changed {
@@ -1495,11 +1770,29 @@ impl MixerView {
                                     ui.add_space(12.0);
                                     ui.style_mut().spacing.slider_width = master_fader_h;
                                     let mut position = gain_to_fader(project.master_volume);
-                                    let mv_resp = volume_slider(ui, &mut position, true);
+                                    let master_vol_auto =
+                                        project.master_volume_automation.is_active();
+                                    let master_live_pos = master_vol_auto
+                                        .then(|| {
+                                            project
+                                                .master_volume_automation
+                                                .value_at(self.playhead_tick)
+                                        })
+                                        .flatten()
+                                        .map(gain_to_fader);
+                                    let mv_resp =
+                                        volume_slider_live(ui, &mut position, true, master_live_pos);
                                     if mv_resp.changed() {
                                         project.master_volume = fader_to_gain(position);
                                     }
-                                    paint_fader(ui, mv_resp.rect, position, false, mv_resp.hovered() || mv_resp.dragged());
+                                    paint_fader(
+                                        ui,
+                                        mv_resp.rect,
+                                        position,
+                                        master_vol_auto,
+                                        master_live_pos,
+                                        mv_resp.hovered() || mv_resp.dragged(),
+                                    );
                                     if mv_resp.double_clicked() {
                                         project.master_volume = 1.0;
                                         out.commands.push(Command::SetMasterVolume(1.0));
@@ -1512,6 +1805,52 @@ impl MixerView {
                                         &mut out.gesture_active,
                                         &mut out.discrete_edited,
                                     );
+                                    let master_held = mv_resp.dragged()
+                                        || (mv_resp.is_pointer_button_down_on()
+                                            && ui.input(|i| i.pointer.primary_down()));
+                                    if master_held {
+                                        out.auto_write = Some((
+                                            daw_core::MASTER_BUS_ID,
+                                            crate::auto_write::AutoLaneKind::Volume,
+                                            project.master_volume,
+                                        ));
+                                    }
+                                    if self.midi_learn_mode {
+                                        let target = daw_core::MidiLearnTarget::MasterVolume;
+                                        crate::midi_learn::paint_learn_overlay(
+                                            ui,
+                                            mv_resp.rect,
+                                            self.midi_learn_target.as_ref() == Some(&target),
+                                            badge_for(&target),
+                                        );
+                                        if mv_resp.clicked() {
+                                            out.learn_target = Some(target);
+                                        }
+                                    }
+                                    mv_resp.context_menu(|ui| {
+                                        if ui.button("Automate Master Volume").clicked() {
+                                            out.open_auto_lane = Some((
+                                                daw_core::MASTER_BUS_ID,
+                                                crate::timeline::AutoParam::Volume,
+                                            ));
+                                            ui.close();
+                                        }
+                                        if ui.button("MIDI Learn Master Volume").clicked() {
+                                            out.learn_target =
+                                                Some(daw_core::MidiLearnTarget::MasterVolume);
+                                            ui.close();
+                                        }
+                                        if ui.button("Open Master in Device Chain").clicked() {
+                                            out.select_master_devices = true;
+                                            ui.close();
+                                        }
+                                        if ui.button("Reset to 0.0 dB").clicked() {
+                                            project.master_volume = 1.0;
+                                            out.commands.push(Command::SetMasterVolume(1.0));
+                                            out.discrete_edited = true;
+                                            ui.close();
+                                        }
+                                    });
 
                                     ui.add_space(34.0);
                                     draw_vertical_stereo_meter(
@@ -1531,6 +1870,19 @@ impl MixerView {
                                     db_drag_value(&mut db),
                                 )
                                     .on_hover_text("Drag or type a level in dB (\"-inf\" for silence)");
+                                let master_vol_auto =
+                                    project.master_volume_automation.is_active();
+                                if master_vol_auto {
+                                    ui.painter().rect_stroke(
+                                        db_value.rect,
+                                        2.0,
+                                        egui::Stroke::new(
+                                            1.0,
+                                            egui::Color32::from_rgb(255, 196, 96),
+                                        ),
+                                        egui::StrokeKind::Outside,
+                                    );
+                                }
                                 if db_value.changed() {
                                     project.master_volume = db_to_gain(db);
                                     out.commands.push(Command::SetMasterVolume(project.master_volume));
@@ -1540,6 +1892,52 @@ impl MixerView {
                                     &mut out.gesture_active,
                                     &mut out.discrete_edited,
                                 );
+                                let master_db_held = db_value.dragged()
+                                    || (db_value.is_pointer_button_down_on()
+                                        && ui.input(|i| i.pointer.primary_down()));
+                                if master_db_held {
+                                    out.auto_write = Some((
+                                        daw_core::MASTER_BUS_ID,
+                                        crate::auto_write::AutoLaneKind::Volume,
+                                        project.master_volume,
+                                    ));
+                                }
+                                if self.midi_learn_mode {
+                                    let target = daw_core::MidiLearnTarget::MasterVolume;
+                                    crate::midi_learn::paint_learn_overlay(
+                                        ui,
+                                        db_value.rect,
+                                        self.midi_learn_target.as_ref() == Some(&target),
+                                        badge_for(&target),
+                                    );
+                                    if db_value.clicked() {
+                                        out.learn_target = Some(target);
+                                    }
+                                }
+                                db_value.context_menu(|ui| {
+                                    if ui.button("Automate Master Volume").clicked() {
+                                        out.open_auto_lane = Some((
+                                            daw_core::MASTER_BUS_ID,
+                                            crate::timeline::AutoParam::Volume,
+                                        ));
+                                        ui.close();
+                                    }
+                                    if ui.button("MIDI Learn Master Volume").clicked() {
+                                        out.learn_target =
+                                            Some(daw_core::MidiLearnTarget::MasterVolume);
+                                        ui.close();
+                                    }
+                                    if ui.button("Open Master in Device Chain").clicked() {
+                                        out.select_master_devices = true;
+                                        ui.close();
+                                    }
+                                    if ui.button("Reset to 0.0 dB").clicked() {
+                                        project.master_volume = 1.0;
+                                        out.commands.push(Command::SetMasterVolume(1.0));
+                                        out.discrete_edited = true;
+                                        ui.close();
+                                    }
+                                });
 
                                 // Master mono compatibility check.
                                 if ui
@@ -1756,13 +2154,44 @@ impl MixerView {
     }
 }
 
-/// Pan controls accept both dragging and a double click to re-center.
-pub(crate) fn pan_slider(ui: &mut egui::Ui, pan: &mut f32) -> egui::Response {
-    ui.add(
-        theme::Slider::bipolar(pan, -1.0..=1.0)
-            .reset(0.0)
-            .label("Pan"),
-    )
+/// Pan slider with a live automation ghost when `live_pan` is active.
+pub(crate) fn pan_slider_live(
+    ui: &mut egui::Ui,
+    pan: &mut f32,
+    live_pan: Option<f32>,
+) -> egui::Response {
+    let mut slider = theme::Slider::bipolar(pan, -1.0..=1.0)
+        .reset(0.0)
+        .label("Pan");
+    if let Some(live) = live_pan {
+        slider = slider
+            .automation(Some(theme::role::AUTO_PAN))
+            .live_value(Some(live));
+    }
+    ui.add(slider)
+}
+
+/// Volume slider with a live automation ghost when `live_position` is active.
+pub(crate) fn volume_slider_live(
+    ui: &mut egui::Ui,
+    position: &mut f32,
+    vertical: bool,
+    live_position: Option<f32>,
+) -> egui::Response {
+    let mut slider = theme::Slider::new(position, 0.0..=1.0)
+        .tick(gain_to_fader(1.0))
+        .reset(gain_to_fader(1.0))
+        .label("Volume");
+    if let Some(live) = live_position {
+        slider = slider
+            .automation(Some(theme::role::AUTO_VOLUME))
+            .live_value(Some(live));
+    }
+    if vertical {
+        slider = slider.vertical();
+    }
+    ui.add(slider)
+        .on_hover_text("Double-click to reset to 0 dB")
 }
 
 /// Volume controls accept both dragging and a double click to reset to unity.
@@ -1861,9 +2290,115 @@ pub(crate) fn percent_slider_2row(
     )
 }
 
+fn compact_send_row(
+    ui: &mut egui::Ui,
+    name: &str,
+    level: &mut f32,
+    pre_fader: Option<&mut bool>,
+    width: f32,
+    live_level: Option<f32>,
+) -> (egui::Response, bool) {
+    let mut pre_toggled = false;
+    let bar_w = if pre_fader.is_some() {
+        (width - 28.0).max(52.0)
+    } else {
+        width
+    };
+    let resp = ui
+        .horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            let (rect, resp) =
+                ui.allocate_exact_size(egui::vec2(bar_w, 18.0), egui::Sense::click_and_drag());
+            if resp.double_clicked() {
+                *level = 0.0;
+            } else if resp.dragged()
+                && let Some(pos) = resp.interact_pointer_pos()
+            {
+                *level = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+            }
+            let painter = ui.painter_at(rect);
+            painter.rect_filled(rect, 3.0, palette::BG0);
+            if *level > 0.001 {
+                let fill = egui::Rect::from_min_size(
+                    rect.min,
+                    egui::vec2(rect.width() * level.clamp(0.0, 1.0), rect.height()),
+                );
+                let color = if pre_fader.as_deref().copied().unwrap_or(false) {
+                    role::MONITOR.gamma_multiply(0.55)
+                } else {
+                    role::ACCENT.gamma_multiply(0.55)
+                };
+                painter.rect_filled(fill, 3.0, color);
+            }
+            painter.rect_stroke(
+                rect,
+                3.0,
+                egui::Stroke::new(
+                    1.0,
+                    if resp.hovered() || resp.dragged() {
+                        role::ACCENT
+                    } else {
+                        palette::BORDER
+                    },
+                ),
+                egui::StrokeKind::Inside,
+            );
+            // Live automation ghost tick on the send bar.
+            if let Some(live) = live_level {
+                let lx = rect.left() + rect.width() * live.clamp(0.0, 1.0);
+                painter.line_segment(
+                    [egui::pos2(lx, rect.top()), egui::pos2(lx, rect.bottom())],
+                    egui::Stroke::new(2.0, theme::role::AUTO_VOLUME),
+                );
+            }
+            let label = format!("{name} {:.0}%", *level * 100.0);
+            painter.text(
+                egui::pos2(rect.left() + 5.0, rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                label,
+                egui::FontId::proportional(10.0),
+                if *level > 0.001 {
+                    palette::TEXT
+                } else {
+                    palette::TEXT_FAINT
+                },
+            );
+            if let Some(pre) = pre_fader {
+                let lbl = if *pre { "P" } else { "F" };
+                if ui
+                    .add(
+                        Button::new(lbl)
+                            .small()
+                            .min_width(22.0)
+                            .toggled(*pre, role::MONITOR, OnStyle::Tint)
+                            .tooltip(if *pre {
+                                "Pre-fader send (click for post-fader)"
+                            } else {
+                                "Post-fader send (click for pre-fader)"
+                            }),
+                    )
+                    .clicked()
+                {
+                    *pre = !*pre;
+                    pre_toggled = true;
+                }
+            }
+            resp
+        })
+        .inner;
+    (resp, pre_toggled)
+}
+
 /// Decorate the themed fader: lit fill below the thumb, a matte cap, and dB
 /// scale ticks in the gap between the trough and the stereo meter.
-fn paint_fader(ui: &egui::Ui, rect: egui::Rect, position: f32, automated: bool, hovered: bool) {
+fn paint_fader(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    position: f32,
+    automated: bool,
+    live_position: Option<f32>,
+    hovered: bool,
+) {
     // The themed vertical slider's thumb travels with a 7 px inset (half its
     // 14 px along-throw size); mirror that here.
     let travel = rect.y_range().shrink(7.0).flipped();
@@ -1926,6 +2461,15 @@ fn paint_fader(ui: &egui::Ui, rect: egui::Rect, position: f32, automated: bool, 
         ],
         egui::Stroke::new(1.5, palette::BG0),
     );
+    // Live automation ghost: where the lane is driving the fader right now.
+    if let Some(live) = live_position {
+        let ly = egui::lerp(travel, live.clamp(0.0, 1.0));
+        painter.line_segment(
+            [egui::pos2(x - 12.0, ly), egui::pos2(x + 12.0, ly)],
+            egui::Stroke::new(2.0, theme::role::AUTO_VOLUME),
+        );
+        painter.circle_filled(egui::pos2(x, ly), 3.2, theme::role::AUTO_VOLUME);
+    }
 }
 
 fn draw_vertical_stereo_meter(ui: &mut egui::Ui, meter: &mut StereoMeterState, size: egui::Vec2) {
