@@ -4993,8 +4993,15 @@ impl Project {
             return false;
         }
         let tempo = self.tempo_map();
+        // Take offsets shift by the source distance from the clip start to
+        // the piece start. Use the wrapped position: on a looped clip a
+        // cycle-aligned piece restarts at the window start, so a boundary
+        // there must not shift takes by a whole cycle (unlike
+        // `source_secs_between`, whose interval-end unwraps boundaries).
         let offset_delta = |abs_from: u64, abs_to: u64| {
-            Self::source_secs_between(&original, &tempo, abs_from, abs_to)
+            (original.source_secs_at_tick(abs_to, &tempo)
+                - original.source_secs_at_tick(abs_from, &tempo))
+                .max(0.0)
         };
         let sliced_takes = |piece_start: u64| -> Vec<AudioTake> {
             let delta = offset_delta(clip_start, piece_start);
@@ -5809,14 +5816,6 @@ impl Project {
                 ..*point
             })
             .collect()
-    }
-
-    /// Source-audio seconds between two song ticks of `clip` (slip/section
-    /// splits), following warp markers and loop phase.
-    fn source_secs_between(clip: &AudioClip, tempo: &TempoMap, from: u64, to: u64) -> f64 {
-        (Self::source_secs_at_interval_end(clip, tempo, from, to)
-            - clip.source_secs_at_tick(from, tempo))
-        .max(0.0)
     }
 
     /// Source position at the end of `[from, to)`: a `to` landing exactly
@@ -9698,6 +9697,48 @@ mod tests {
         );
         let middle = clips.iter().find(|c| c.start_tick == 960).unwrap();
         assert_eq!(middle.file_path, "b.wav");
+    }
+
+    #[test]
+    fn audio_comp_on_looped_clip_keeps_cycle_aligned_take_offsets() {
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let id = project
+            .add_audio_clip(track, "LoopComp", "a.wav", 0, 7_680)
+            .unwrap();
+        {
+            let clip = project.audio_clip_mut(track, id).unwrap();
+            clip.looped = true;
+            clip.loop_length_ticks = Some(1_920);
+            clip.takes = vec![
+                AudioTake {
+                    name: "Take 1".to_owned(),
+                    file_path: "a.wav".to_owned(),
+                    offset_secs: 0.0,
+                },
+                AudioTake {
+                    name: "Take 2".to_owned(),
+                    file_path: "b.wav".to_owned(),
+                    offset_secs: 0.0,
+                },
+            ];
+            clip.active_take = 0;
+        }
+        assert!(project.comp_audio_take_range(track, id, 1, 1_920, 3_840));
+        let clips = &project.track(track).unwrap().audio_clips;
+        let middle = clips.iter().find(|c| c.start_tick == 1_920).unwrap();
+        assert_eq!(middle.file_path, "b.wav");
+        assert!(
+            middle.offset_secs.abs() < 1e-9,
+            "comped looped piece starts at the window start, got {}",
+            middle.offset_secs
+        );
+        let tail = clips.iter().find(|c| c.start_tick == 3_840).unwrap();
+        assert!(
+            tail.takes[1].offset_secs.abs() < 1e-9,
+            "untouched looped remainder keeps take offsets, got {}",
+            tail.takes[1].offset_secs
+        );
     }
 
     #[test]
