@@ -343,7 +343,11 @@ pub fn set_pad_sample_ref(
     }
     let (rack_blob, mut refs) = split_pad_refs(existing_state);
     // The pad's inline PCM (if any) is dropped: the reference replaces it.
-    let rack_blob = daw_plugins::update_pad_in_state(&rack_blob, pad, meta, Some((1, &[], &[])));
+    // Keep the pad's existing sample rate instead of stamping the dummy `1`
+    // used by the empty PCM tuple.
+    let kept_rate = meta.sample_rate.max(1);
+    let rack_blob =
+        daw_plugins::update_pad_in_state(&rack_blob, pad, meta, Some((kept_rate, &[], &[])));
     refs.retain(|(index, _)| *index != pad);
     refs.push((pad, sample));
     refs.sort_by_key(|(index, _)| *index);
@@ -461,6 +465,11 @@ pub fn expand_sample_refs_reporting(
         let mut state = join_state(params, rack);
         let metas = daw_plugins::parse_pad_metas(&state);
         let mut warnings = Vec::new();
+        // Inline (non-reference) pads already occupy part of the rack budget.
+        let mut total_frames: usize = metas
+            .iter()
+            .map(|meta| meta.frame_count as usize)
+            .fold(0usize, usize::saturating_add);
         for (pad, sample) in refs {
             let audio = match load(&sample.path) {
                 Ok(audio) => audio,
@@ -470,8 +479,19 @@ pub fn expand_sample_refs_reporting(
                 }
             };
             let (rate, left, right) = sample.window(&audio);
-            let left = &left[..left.len().min(daw_plugins::MAX_PAD_FRAMES)];
-            let right = &right[..right.len().min(daw_plugins::MAX_PAD_FRAMES)];
+            let frames = left.len().min(daw_plugins::MAX_PAD_FRAMES);
+            if total_frames.saturating_add(frames) > daw_plugins::MAX_RACK_TOTAL_FRAMES {
+                warnings.push(format!(
+                    "pad {}: {} exceeds the drum rack's {}-frame sample budget",
+                    pad + 1,
+                    sample.path,
+                    daw_plugins::MAX_RACK_TOTAL_FRAMES
+                ));
+                continue;
+            }
+            total_frames = total_frames.saturating_add(frames);
+            let left = &left[..frames];
+            let right = &right[..frames];
             state = daw_plugins::update_pad_in_state(
                 &state,
                 pad,
@@ -579,18 +599,35 @@ pub fn expand_for_plugin_in_reporting<'a>(
     // silence. Report it like a missing sample so exports refuse to render
     // it unnoticed and live mounts can warn.
     if is_gm_player(plugin_id) {
-        let missing = sample_ref_paths(plugin_id, blob)
-            .into_iter()
-            .filter(|path| {
+        let paths = sample_ref_paths(plugin_id, blob);
+        let mut missing = Vec::new();
+        for path in &paths {
+            let relative = std::path::Path::new(path);
+            let resolved = match base.filter(|_| relative.is_relative()) {
+                Some(base) => base.join(relative),
+                None => relative.to_path_buf(),
+            };
+            if !resolved.is_file() {
+                missing.push(format!("SoundFont {path} is missing"));
+            }
+        }
+        // A relative SoundFont path was validated against the project
+        // directory but the plug-in would resolve it against the process CWD.
+        // Hand the player the resolved absolute path inside ODSF; compacting
+        // restores the project-relative form on save.
+        if let Some(base) = base
+            && let Some(path) = paths.iter().find(|path| {
                 let relative = std::path::Path::new(path);
-                let resolved = match base.filter(|_| relative.is_relative()) {
-                    Some(base) => base.join(relative),
-                    None => relative.to_path_buf(),
-                };
-                !resolved.is_file()
+                relative.is_relative() && base.join(relative).is_file()
             })
-            .map(|path| format!("SoundFont {path} is missing"))
-            .collect();
+        {
+            let absolute = base.join(path).to_string_lossy().into_owned();
+            if let Some(rewritten) =
+                remap_sample_ref_paths(plugin_id, blob, |_| Some(absolute.clone()))
+            {
+                return Ok((std::borrow::Cow::Owned(rewritten), missing));
+            }
+        }
         return Ok((std::borrow::Cow::Borrowed(blob), missing));
     }
     let expanded = expand_sample_refs_reporting(plugin_id, blob, |path| {
@@ -783,6 +820,77 @@ mod tests {
         assert_eq!(paths, ["Media/ODPR/kick.wav", "snare.wav"]);
         let kick = pad_sample_ref(&state, 0).unwrap();
         assert_eq!(kick.path, "Media/ODPR/kick.wav");
+    }
+
+    #[test]
+    fn drum_rack_expansion_reports_the_total_frame_budget() {
+        // Audit #22: pads past the rack budget were silently skipped.
+        let meta = daw_plugins::DrumPadMeta::default();
+        let mut state = Vec::new();
+        for pad in 0..10 {
+            state = set_pad_sample_ref(
+                &state,
+                pad,
+                &meta,
+                SampleRef::whole(format!("pad{pad}.wav")),
+            );
+        }
+        let audio = audio(480_000);
+        let expanded = expand_sample_refs_reporting(daw_plugins::DRUM_RACK_ID, &state, |_| {
+            Ok(Arc::clone(&audio))
+        })
+        .unwrap();
+        assert_eq!(
+            expanded.warnings.len(),
+            2,
+            "10 x 480k frames exceeds the 4M budget: {:?}",
+            expanded.warnings
+        );
+        assert!(expanded.warnings[0].contains("sample budget"));
+        assert!(
+            expand_sample_refs(daw_plugins::DRUM_RACK_ID, &state, |_| Ok(Arc::clone(
+                &audio
+            )))
+            .is_err(),
+            "strict expansion refuses the overflow"
+        );
+    }
+
+    #[test]
+    fn pad_reference_keeps_its_sample_rate() {
+        // Audit #22: clearing PCM used to stamp sample_rate = 1 on the pad.
+        let meta = daw_plugins::DrumPadMeta {
+            sample_rate: 44_100,
+            ..Default::default()
+        };
+        let state = set_pad_sample_ref(&[], 0, &meta, SampleRef::whole("kick.wav"));
+        let metas = daw_plugins::parse_pad_metas(&state);
+        assert_eq!(metas[0].sample_rate, 44_100);
+    }
+
+    #[test]
+    fn relative_gm_soundfont_is_resolved_against_the_project_directory() {
+        // Audit #3: the path was validated against the project dir but the
+        // player resolved it against its process CWD.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("gm.sf2"), b"not a real font").unwrap();
+        let state = daw_plugins::pack_gm_state("gm.sf2", 0, false, 0, 0.0, 0.0, 0.0);
+        let mut cache = crate::AudioBufferCache::default();
+        let (expanded, warnings) = expand_for_plugin_in_reporting(
+            daw_plugins::GM_PLAYER_ID,
+            &state,
+            &mut cache,
+            Some(dir.path()),
+        )
+        .unwrap();
+        assert!(warnings.is_empty());
+        let std::borrow::Cow::Owned(bytes) = expanded else {
+            panic!("relative SoundFont must be rewritten");
+        };
+        let path = daw_plugins::gm_soundfont_path(&bytes).unwrap();
+        let path = std::path::Path::new(&path);
+        assert!(path.is_absolute(), "{path:?}");
+        assert_eq!(path, dir.path().join("gm.sf2"));
     }
 
     #[test]

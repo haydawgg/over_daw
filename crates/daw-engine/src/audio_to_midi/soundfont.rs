@@ -219,3 +219,17 @@ pub fn configure_track_for_gm(
         track.stereo_width = profile.stereo_width.clamp(0.4, 1.5);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gm_discovery_searches_the_engine_cache_directory() {
+        let dirs = daw_plugins::gm_player::soundfont_cache_dirs();
+        assert!(
+            dirs.contains(&soundfont_cache_dir()),
+            "GM player must search {dirs:?} for the downloaded font"
+        );
+    }
+}
