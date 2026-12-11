@@ -320,6 +320,122 @@ impl ScaleKind {
     }
 }
 
+/// Chord quality that can be inserted at the playhead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChordKind {
+    Major,
+    Minor,
+    Major7,
+    Minor7,
+    Dominant7,
+    CustomDim,
+    Augmented,
+    Sus4,
+    Sus2,
+}
+
+impl ChordKind {
+    pub const ALL: [Self; 9] = [
+        Self::Major,
+        Self::Minor,
+        Self::Major7,
+        Self::Minor7,
+        Self::Dominant7,
+        Self::CustomDim,
+        Self::Augmented,
+        Self::Sus4,
+        Self::Sus2,
+    ];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Major => "Major",
+            Self::Minor => "Minor",
+            Self::Major7 => "Major 7",
+            Self::Minor7 => "Minor 7",
+            Self::Dominant7 => "Dominant 7",
+            Self::CustomDim => "Diminished",
+            Self::Augmented => "Augmented",
+            Self::Sus4 => "Sus4",
+            Self::Sus2 => "Sus2",
+        }
+    }
+
+    /// Semitones above the root that make up the chord.
+    #[must_use]
+    pub const fn intervals(self) -> &'static [u8] {
+        match self {
+            Self::Major => &[0, 4, 7],
+            Self::Minor => &[0, 3, 7],
+            Self::Major7 => &[0, 4, 7, 11],
+            Self::Minor7 => &[0, 3, 7, 10],
+            Self::Dominant7 => &[0, 4, 7, 10],
+            Self::CustomDim => &[0, 3, 6],
+            Self::Augmented => &[0, 4, 8],
+            Self::Sus4 => &[0, 5, 7],
+            Self::Sus2 => &[0, 2, 7],
+        }
+    }
+}
+
+/// Chord tones for `kind` built around middle C (MIDI 60).
+///
+/// `root_pitch_class` is normalized modulo 12, so pitches wrap into the
+/// octave above middle C (e.g. B major is B4, D#5, F#5). Any pitch above
+/// 127 is dropped defensively, though the middle-C voicing cannot reach it.
+fn chord_pitches(root_pitch_class: u8, kind: ChordKind) -> Vec<u8> {
+    let base = 60u16 + u16::from(root_pitch_class % 12);
+    kind.intervals()
+        .iter()
+        .filter_map(|&interval| {
+            let pitch = base + u16::from(interval);
+            (pitch <= 127).then_some(pitch as u8)
+        })
+        .collect()
+}
+
+/// Inserts every tone of the chord at `start_tick` (clip-local), truncated
+/// to the clip end, and returns the new note IDs.
+///
+/// Returns an empty vec without modifying the project when the clip is
+/// missing, `start_tick` is at/past the clip end, or `duration_ticks` is 0.
+/// Frozen tracks are left alone because [`Project::add_note`] goes through
+/// `clip_mut`, which refuses frozen tracks.
+fn insert_chord(
+    project: &mut Project,
+    track_id: u64,
+    clip_id: u64,
+    root_pc: u8,
+    kind: ChordKind,
+    start_tick: u64,
+    duration_ticks: u64,
+) -> Vec<u64> {
+    if duration_ticks == 0 {
+        return Vec::new();
+    }
+    let Some(clip_length) = project
+        .clip(track_id, clip_id)
+        .map(|clip| clip.length_ticks)
+    else {
+        return Vec::new();
+    };
+    if start_tick >= clip_length {
+        return Vec::new();
+    }
+    let duration = duration_ticks.min(clip_length - start_tick);
+    if duration == 0 {
+        return Vec::new();
+    }
+    let mut ids = Vec::new();
+    for pitch in chord_pitches(root_pc, kind) {
+        if let Some(id) = project.add_note(track_id, clip_id, pitch, 100, start_tick, duration) {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
 const KEY_NAMES: [&str; 12] = [
     "C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B",
 ];
@@ -407,6 +523,10 @@ pub struct PianoRollView {
     pub scale: Option<(u8, ScaleKind)>,
     /// Snap created/moved/nudged pitches into the highlighted scale.
     pub scale_lock: bool,
+    /// Root pitch class (0 = C) for the Insert Chord menu.
+    pub chord_root: u8,
+    /// Quality for the Insert Chord menu.
+    pub chord_kind: ChordKind,
     /// DrumKit step mode: single-click toggles hits, vertical drag sets velocity.
     pub drum_step_mode: bool,
     /// Draw notes from other clips that play at the same time as faint outlines.
@@ -448,6 +568,8 @@ impl Default for PianoRollView {
             tool: NoteTool::Edit,
             scale: None,
             scale_lock: false,
+            chord_root: 0,
+            chord_kind: ChordKind::Major,
             drum_step_mode: false,
             show_ghosts: false,
             controller_lane: ControllerLane::Velocity,
@@ -858,6 +980,76 @@ impl PianoRollView {
                         let on = self.scale.is_some_and(|(_, current)| current == option);
                         if ui.selectable_label(on, option.label()).clicked() {
                             self.scale = Some((root, option));
+                        }
+                    }
+                });
+            theme::Dropdown::new("piano_roll_chord", "Insert Chord")
+                .small()
+                .tooltip("Insert a chord at the playhead")
+                .show(ui, |ui| {
+                    ui.set_min_width(220.0);
+                    theme::caption(ui, "Root");
+                    egui::Grid::new("piano_roll_chord_roots")
+                        .spacing([2.0, 2.0])
+                        .show(ui, |ui| {
+                            for (index, name) in KEY_NAMES.iter().enumerate() {
+                                let pitch_class = index as u8;
+                                let on = self.chord_root % 12 == pitch_class;
+                                if ui
+                                    .add_sized([30.0, 22.0], egui::Button::selectable(on, *name))
+                                    .clicked()
+                                {
+                                    self.chord_root = pitch_class;
+                                }
+                                if index == 5 {
+                                    ui.end_row();
+                                }
+                            }
+                        });
+                    ui.separator();
+                    for option in ChordKind::ALL {
+                        let on = self.chord_kind == option;
+                        if ui.selectable_label(on, option.label()).clicked() {
+                            self.chord_kind = option;
+                            let root_pc = self.chord_root % 12;
+                            let local_tick = playhead_tick.saturating_sub(clip_start_tick);
+                            if local_tick >= clip_length_ticks {
+                                out.status =
+                                    Some("Playhead is at or past the clip end".to_owned());
+                            } else {
+                                let start_tick = if self.snap == GridDivision::Off {
+                                    local_tick
+                                } else {
+                                    snap_tick_floor(local_tick, snap_step)
+                                };
+                                let ids = insert_chord(
+                                    project,
+                                    track_id,
+                                    clip_id,
+                                    root_pc,
+                                    option,
+                                    start_tick,
+                                    ticks_per_bar,
+                                );
+                                if ids.is_empty() {
+                                    out.status = Some(
+                                        "Could not insert chord (clip is frozen or missing)"
+                                            .to_owned(),
+                                    );
+                                } else {
+                                    let count = ids.len();
+                                    self.selected_notes = ids;
+                                    out.sequence_dirty = true;
+                                    out.discrete_edited = true;
+                                    out.status = Some(format!(
+                                        "Inserted {} {} ({count} notes)",
+                                        KEY_NAMES[usize::from(root_pc)],
+                                        option.label()
+                                    ));
+                                }
+                            }
+                            *editor_focus = EditorFocus::PianoRoll;
+                            ui.close();
                         }
                     }
                 });
@@ -4541,6 +4733,170 @@ mod tests {
         assert_eq!(scale_degree(0, 0, ScaleKind::Major), Some(true));
         assert_eq!(scale_degree(127, 0, ScaleKind::Major), Some(false)); // G9
         assert_eq!(scale_degree(61, 9, ScaleKind::MinorPentatonic), None); // C# in A minor pent.
+    }
+
+    #[test]
+    fn chord_pitches_for_every_quality_from_c() {
+        let cases: [(ChordKind, &[u8]); 9] = [
+            (ChordKind::Major, &[60, 64, 67]),
+            (ChordKind::Minor, &[60, 63, 67]),
+            (ChordKind::Major7, &[60, 64, 67, 71]),
+            (ChordKind::Minor7, &[60, 63, 67, 70]),
+            (ChordKind::Dominant7, &[60, 64, 67, 70]),
+            (ChordKind::CustomDim, &[60, 63, 66]),
+            (ChordKind::Augmented, &[60, 64, 68]),
+            (ChordKind::Sus4, &[60, 65, 67]),
+            (ChordKind::Sus2, &[60, 62, 67]),
+        ];
+        for (kind, expected) in cases {
+            assert_eq!(chord_pitches(0, kind), expected, "{kind:?} from C");
+            assert_eq!(
+                &chord_pitches(0, kind)[..],
+                kind.intervals()
+                    .iter()
+                    .map(|interval| 60 + interval)
+                    .collect::<Vec<u8>>(),
+                "{kind:?} intervals from C"
+            );
+        }
+        assert_eq!(ChordKind::CustomDim.label(), "Diminished");
+    }
+
+    #[test]
+    fn chord_pitches_wrap_root_pitch_classes() {
+        // B major = B, D#, F# (pitch classes 11, 3, 6).
+        let pitches = chord_pitches(11, ChordKind::Major);
+        assert_eq!(pitches, vec![71, 75, 78]);
+        assert_eq!(
+            pitches.iter().map(|p| p % 12).collect::<Vec<u8>>(),
+            vec![11, 3, 6]
+        );
+        // Root pitch classes are normalized modulo 12.
+        assert_eq!(
+            chord_pitches(12, ChordKind::Major),
+            chord_pitches(0, ChordKind::Major)
+        );
+        assert_eq!(chord_pitches(23, ChordKind::Major), pitches);
+    }
+
+    #[test]
+    fn chord_pitches_are_in_range_and_strictly_ascending() {
+        for root in 0..24u8 {
+            for kind in ChordKind::ALL {
+                let pitches = chord_pitches(root, kind);
+                assert_eq!(
+                    pitches.len(),
+                    kind.intervals().len(),
+                    "{kind:?} root {root}"
+                );
+                assert!(
+                    pitches.iter().all(|&p| (0..=127).contains(&p)),
+                    "{kind:?} root {root}: {pitches:?}"
+                );
+                assert!(
+                    pitches.windows(2).all(|pair| pair[0] < pair[1]),
+                    "{kind:?} root {root} not strictly ascending: {pitches:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn insert_chord_creates_notes_with_expected_pitches_and_duration() {
+        let mut editor = Editor::new();
+        let ids = insert_chord(
+            &mut editor.project,
+            editor.track,
+            editor.clip,
+            0,
+            ChordKind::Major,
+            480,
+            960,
+        );
+        assert_eq!(ids.len(), 3);
+        let clip = editor.project.clip(editor.track, editor.clip).unwrap();
+        assert_eq!(clip.notes.len(), 3);
+        assert_eq!(
+            clip.notes.iter().map(|n| n.pitch).collect::<Vec<u8>>(),
+            vec![60, 64, 67]
+        );
+        assert_eq!(clip.notes.iter().map(|n| n.id).collect::<Vec<u64>>(), ids);
+        for note in &clip.notes {
+            assert_eq!(note.start_tick, 480);
+            assert_eq!(note.duration_ticks, 960);
+            assert_eq!(note.velocity, 100);
+        }
+    }
+
+    #[test]
+    fn insert_chord_truncates_duration_at_clip_end() {
+        let mut editor = Editor::new();
+        // Clip is 3840 ticks; a bar starting 240 ticks before the end keeps 240.
+        let ids = insert_chord(
+            &mut editor.project,
+            editor.track,
+            editor.clip,
+            0,
+            ChordKind::Minor7,
+            3_600,
+            1_920,
+        );
+        assert_eq!(ids.len(), 4);
+        let clip = editor.project.clip(editor.track, editor.clip).unwrap();
+        assert_eq!(clip.notes.len(), 4);
+        for note in &clip.notes {
+            assert_eq!(note.start_tick, 3_600);
+            assert_eq!(note.duration_ticks, 240);
+        }
+    }
+
+    #[test]
+    fn insert_chord_past_clip_end_or_zero_duration_inserts_nothing() {
+        let mut editor = Editor::new();
+        assert!(
+            insert_chord(
+                &mut editor.project,
+                editor.track,
+                editor.clip,
+                0,
+                ChordKind::Major,
+                3_840,
+                480,
+            )
+            .is_empty()
+        );
+        assert!(
+            insert_chord(
+                &mut editor.project,
+                editor.track,
+                editor.clip,
+                0,
+                ChordKind::Major,
+                4_800,
+                480,
+            )
+            .is_empty()
+        );
+        assert!(
+            insert_chord(
+                &mut editor.project,
+                editor.track,
+                editor.clip,
+                0,
+                ChordKind::Major,
+                0,
+                0,
+            )
+            .is_empty()
+        );
+        assert!(
+            editor
+                .project
+                .clip(editor.track, editor.clip)
+                .unwrap()
+                .notes
+                .is_empty()
+        );
     }
 
     #[test]
