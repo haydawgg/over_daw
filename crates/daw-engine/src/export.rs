@@ -439,6 +439,55 @@ pub fn export_project_to_wav_with_options(
     )
 }
 
+/// The audible closure of a render tapped at `taps`: the tapped nodes,
+/// members of tapped groups, senders into any audible return (including
+/// nested returns), and sidechain sources of audible inserts — every
+/// track whose content can affect the tapped render. Muted dependencies
+/// are excluded (they contribute silence in the full mix and must
+/// neither bleed into a bus nor force media/plug-ins to load); directly
+/// tapped tracks are always included. Shared by the stem/track export
+/// path and by callers that must detect edits to any track a tapped
+/// render depended on (e.g. freeze/bounce staleness checks).
+#[must_use]
+pub fn audible_dependency_ids(project: &Project, taps: &[u64]) -> Vec<u64> {
+    let mut audible: Vec<u64> = taps.to_vec();
+    loop {
+        let mut grew = false;
+        for track in &project.tracks {
+            if audible.contains(&track.id) {
+                continue;
+            }
+            if track.muted && !taps.contains(&track.id) {
+                continue;
+            }
+            let member_of_audible_bus = track.output_bus.is_some_and(|bus| audible.contains(&bus));
+            let sends_to_audible_return = track.sends.iter().any(|send| {
+                audible.contains(&send.return_id)
+                    && (send.level > 0.0 || enabled_send_automation(track, send.return_id))
+            }) || track
+                .send_automation
+                .iter()
+                .any(|lane| lane.lane.enabled && audible.contains(&lane.return_id));
+            let sidechain_source_of_audible = project.tracks.iter().any(|consumer| {
+                audible.contains(&consumer.id)
+                    && !consumer.is_frozen()
+                    && consumer
+                        .clap_effects
+                        .iter()
+                        .any(|cfg| !cfg.bypassed && cfg.sidechain_track_id == Some(track.id))
+            });
+            if member_of_audible_bus || sends_to_audible_return || sidechain_source_of_audible {
+                audible.push(track.id);
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    audible
+}
+
 /// Renders selected instrument and audio tracks together to a stereo WAV.
 ///
 /// Selection overrides mute and solo. The render includes the track inserts,
@@ -495,50 +544,7 @@ pub fn export_tracks_to_wav(
         }
     }
 
-    // Audible closure: selected nodes, members of selected groups, senders
-    // into any audible return (including nested returns), and sidechain
-    // sources of audible inserts all have to stay unmuted for the tapped
-    // node to render exactly as in the full mix. Their dry master sum is
-    // irrelevant — the tap replaces it.
-    let mut audible = taps.clone();
-    loop {
-        let mut grew = false;
-        for track in &project.tracks {
-            if audible.contains(&track.id) {
-                continue;
-            }
-            // A muted dependency contributes silence in the full mix. Keep
-            // it out of the render entirely so it neither bleeds into a bus
-            // nor forces its media/plug-ins to load. Selection still
-            // overrides mute for directly tapped tracks.
-            if track.muted && !taps.contains(&track.id) {
-                continue;
-            }
-            let member_of_audible_bus = track.output_bus.is_some_and(|bus| audible.contains(&bus));
-            let sends_to_audible_return = track.sends.iter().any(|send| {
-                audible.contains(&send.return_id)
-                    && (send.level > 0.0 || enabled_send_automation(track, send.return_id))
-            }) || track
-                .send_automation
-                .iter()
-                .any(|lane| lane.lane.enabled && audible.contains(&lane.return_id));
-            let sidechain_source_of_audible = project.tracks.iter().any(|consumer| {
-                audible.contains(&consumer.id)
-                    && !consumer.is_frozen()
-                    && consumer
-                        .clap_effects
-                        .iter()
-                        .any(|cfg| !cfg.bypassed && cfg.sidechain_track_id == Some(track.id))
-            });
-            if member_of_audible_bus || sends_to_audible_return || sidechain_source_of_audible {
-                audible.push(track.id);
-                grew = true;
-            }
-        }
-        if !grew {
-            break;
-        }
-    }
+    let audible = audible_dependency_ids(project, &taps);
 
     render_to_wav(
         project,

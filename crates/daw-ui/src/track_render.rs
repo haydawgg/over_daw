@@ -26,6 +26,10 @@ pub(crate) enum TrackRenderMode {
 
 pub(crate) struct TrackRenderJob {
     source: Track,
+    /// Snapshots of every track in the render's audible closure
+    /// (tapped track plus transitive bus/send/sidechain dependencies),
+    /// so an edit to any of them mid-render discards the stale result.
+    dependencies: Vec<Track>,
     tempo: TempoMap,
     signature: TimeSignature,
     mode: TrackRenderMode,
@@ -120,9 +124,17 @@ impl DawApp {
             format: WavFormat::Float32,
             ..ExportConfig::default()
         };
+        let dependencies: Vec<Track> = daw_engine::export::audible_dependency_ids(
+            &project,
+            &[track_id],
+        )
+        .into_iter()
+        .filter_map(|id| project.track(id).cloned())
+        .collect();
         let (send, result) = mpsc::channel();
         self.track_render = Some(TrackRenderJob {
             source,
+            dependencies,
             tempo: project.tempo_map(),
             signature: project.transport.time_signature,
             mode,
@@ -155,6 +167,10 @@ impl DawApp {
         self.snapshot_clap_states_into_project();
         let track_id = job.source.id;
         if self.project.track(track_id) != Some(&job.source)
+            || job
+                .dependencies
+                .iter()
+                .any(|dependency| self.project.track(dependency.id) != Some(dependency))
             || self.project.tempo_map() != job.tempo
             || self.project.transport.time_signature != job.signature
             || self
@@ -303,6 +319,68 @@ mod tests {
     use super::*;
 
     #[test]
+    fn freeze_result_is_discarded_when_sidechain_source_changes() {
+        // The tapped track's sidechain compressor bakes the source
+        // track's signal into the render. Editing only that source track
+        // while the render runs must discard the stale freeze instead of
+        // applying audio ducked to the pre-edit signal.
+        let mut app = DawApp::new();
+        app.project = Project::demo_4bar();
+        let tapped_id = app.project.tracks[0].id;
+        let sidechain_id = app.project.add_track("Kick").unwrap();
+        app.project.track_mut(tapped_id).unwrap().clap_effects =
+            vec![daw_core::ClapPluginConfig {
+                sidechain_track_id: Some(sidechain_id),
+                ..Default::default()
+            }];
+        let source = daw_core::Track::clone(app.project.track(tapped_id).unwrap());
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = tempfile::NamedTempFile::new_in(dir.path())
+            .unwrap()
+            .into_temp_path();
+        let audio = Arc::new(DecodedAudio {
+            sample_rate: 8_000,
+            left: vec![0.0; 16],
+            right: vec![0.0; 16],
+            peaks: Vec::new(),
+        });
+        let dependencies: Vec<Track> = daw_engine::export::audible_dependency_ids(
+            &app.project,
+            &[tapped_id],
+        )
+        .into_iter()
+        .filter_map(|id| app.project.track(id).cloned())
+        .collect();
+        assert!(
+            dependencies.iter().any(|track| track.id == sidechain_id),
+            "sidechain source is part of the tapped render's closure"
+        );
+        let (sender, result) = mpsc::channel();
+        sender
+            .send(Ok(RenderedTrack { file, audio }))
+            .ok()
+            .unwrap();
+        app.track_render = Some(TrackRenderJob {
+            source,
+            dependencies,
+            tempo: app.project.tempo_map(),
+            signature: app.project.transport.time_signature,
+            mode: TrackRenderMode::Freeze,
+            result,
+        });
+
+        // Edit only the sidechain source while the render is in flight.
+        app.project.track_mut(sidechain_id).unwrap().volume = 0.123;
+        app.poll_track_render(1.0);
+
+        assert!(
+            app.project.track(tapped_id).unwrap().frozen.is_none(),
+            "stale freeze (sidechain source changed) must be discarded"
+        );
+    }
+
+    #[test]
     fn freeze_and_bounce_commit_rendered_media_and_are_undoable() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = DawApp::new();
@@ -330,10 +408,18 @@ mod tests {
             )
             .unwrap();
             let audio = decode_audio_file(&file).unwrap();
+            let dependencies: Vec<Track> = daw_engine::export::audible_dependency_ids(
+                &app.project,
+                &[source.id],
+            )
+            .into_iter()
+            .filter_map(|id| app.project.track(id).cloned())
+            .collect();
             let (sender, result) = mpsc::channel();
             sender.send(Ok(RenderedTrack { file, audio })).ok().unwrap();
             app.track_render = Some(TrackRenderJob {
                 source: source.clone(),
+                dependencies,
                 tempo: app.project.tempo_map(),
                 signature: app.project.transport.time_signature,
                 mode,
