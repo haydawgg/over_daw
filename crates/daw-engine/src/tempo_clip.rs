@@ -229,8 +229,7 @@ impl TempoClipRender {
         // offline render (the caller fills in pitch/mode), mirroring the
         // `!clip.has_pitch_shift()` guard on the non-warp path.
         if spans.is_empty()
-            || (spans.iter().all(|&(input, output)| input == output)
-                && !clip.has_pitch_shift())
+            || (spans.iter().all(|&(input, output)| input == output) && !clip.has_pitch_shift())
         {
             return None;
         }

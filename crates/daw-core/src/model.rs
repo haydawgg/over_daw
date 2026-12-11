@@ -3483,11 +3483,7 @@ impl Project {
                     continue;
                 }
                 let iterations: u128 = if clip.looped {
-                    u128::from(
-                        clip.length_ticks
-                            .div_ceil(clip.loop_cycle_ticks())
-                            .max(1),
-                    )
+                    u128::from(clip.length_ticks.div_ceil(clip.loop_cycle_ticks()).max(1))
                 } else {
                     1
                 };
@@ -4830,11 +4826,7 @@ impl Project {
             return false;
         };
         let cap = if clip.looped {
-            Some(self.audio_loop_length_cap(
-                track_id,
-                clip_id,
-                clip.loop_cycle_ticks(),
-            ))
+            Some(self.audio_loop_length_cap(track_id, clip_id, clip.loop_cycle_ticks()))
         } else {
             None
         };
@@ -10460,7 +10452,10 @@ mod tests {
             "31 notes/cycle cannot afford the full per-clip iteration cap"
         );
         let json = project.to_json_pretty().unwrap();
-        assert!(Project::from_json(&json).is_ok(), "clamped project round-trips");
+        assert!(
+            Project::from_json(&json).is_ok(),
+            "clamped project round-trips"
+        );
 
         // Audio: other clips already schedule 64,000 entries, leaving
         // 1,536 of the 65,536 scheduled-audio budget for the target clip.
