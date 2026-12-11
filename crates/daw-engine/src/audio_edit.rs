@@ -10,7 +10,7 @@ use crate::audio_file::compute_waveform_peaks;
 use crate::graph::{hermite_at, sinc_at_stereo};
 
 // Match the decoder's 512 MiB stereo PCM limit.
-pub(crate) const MAX_CLIP_FRAMES: usize = 64 * 1024 * 1024;
+pub const MAX_CLIP_FRAMES: usize = 64 * 1024 * 1024;
 // The waveform helper multiplies frame counts by up to 1024 bins.
 const MAX_WAVEFORM_FRAMES: usize = usize::MAX / 1024;
 const MIN_ANALYSIS_BLOCK: usize = 16;
@@ -709,6 +709,55 @@ mod tests {
                     .all(|(l, r)| (0.4 * l + r).abs() < 0.01)
             );
             assert!(!output.peaks.is_empty());
+        }
+    }
+
+    #[test]
+    fn time_stretch_at_zero_pitch_preserves_pitch_and_silence() {
+        // Pitch-preserving time-stretch (the clip editor's Stretch): at zero
+        // pitch shift, a different target length must change the duration
+        // without changing frequency, and silence must stay silence.
+        let source = tone(36_000, 440.0);
+        for target in [18_000, 54_000] {
+            let output = process_audio_window(
+                &source,
+                0,
+                source.frame_count(),
+                target,
+                AudioEdit::default(),
+            )
+            .unwrap();
+            assert_eq!(output.sample_rate, SAMPLE_RATE);
+            for channel in [&output.left, &output.right] {
+                assert_eq!(channel.len(), target, "exact output frame count");
+                assert!(channel.iter().all(|sample| sample.is_finite()));
+                let hz = frequency(channel);
+                assert!(
+                    (hz - 440.0).abs() < 8.0,
+                    "target {target}: expected 440 Hz, got {hz} Hz"
+                );
+            }
+        }
+
+        let silence = DecodedAudio {
+            sample_rate: SAMPLE_RATE,
+            left: vec![0.0; 48_000],
+            right: vec![0.0; 48_000],
+            peaks: Vec::new(),
+        };
+        for target in [24_000, 72_000] {
+            let output =
+                process_audio_window(&silence, 0, 48_000, target, AudioEdit::default()).unwrap();
+            assert_eq!(output.left.len(), target);
+            assert_eq!(output.right.len(), target);
+            assert!(
+                output
+                    .left
+                    .iter()
+                    .chain(&output.right)
+                    .all(|sample| sample.abs() < 1e-6),
+                "silence must stay silence at target {target}"
+            );
         }
     }
 

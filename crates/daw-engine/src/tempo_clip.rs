@@ -424,6 +424,59 @@ mod tests {
     }
 
     #[test]
+    fn frozen_follow_clip_stretches_conserving_samples_across_tempo_change() {
+        // Section C: a frozen clip (follow_tempo + source window + baked
+        // Spectral mode, as track_render Freeze creates) must time-stretch
+        // with tempo changes — samples conserved at span boundaries, no
+        // drift/duplicate/drop — and play unstretched at its own tempo via
+        // the combined natural-rate guard.
+        let mut clip = following_clip(&TempoMap::constant(120.0));
+        clip.stretch_mode = StretchMode::Spectral;
+        assert!(clip.follow_tempo);
+        assert_eq!(clip.source_window_secs, Some(2.0));
+        assert!(clip.warp_markers.is_empty());
+        let src = source(2);
+
+        // At its own tempo: natural rate, no render job.
+        let own = TempoMap::constant(120.0);
+        assert!(
+            TempoClipRender::new(&clip, &own, &src).is_none(),
+            "frozen clip plays unstretched at its freeze tempo"
+        );
+
+        // Tempo halving mid-clip: spans split at the change, inputs sum to
+        // the full source window and outputs to the retimed beat span.
+        let tempo = TempoMap::new(
+            120.0,
+            &[TempoPoint {
+                tick: 2 * u64::from(PPQ),
+                bpm: 60.0,
+            }],
+        );
+        let render = TempoClipRender::new(&clip, &tempo, &src).expect("tempo change stretches");
+        assert_eq!(render.stretch_mode, StretchMode::Spectral);
+        assert_eq!(render.spans, vec![(1_000, 1_000), (1_000, 2_000)]);
+        let input_total: usize = render.spans.iter().map(|&(input, _)| input).sum();
+        let output_total: usize = render.spans.iter().map(|&(_, output)| output).sum();
+        assert_eq!(input_total, 2_000, "every source frame exactly once");
+        assert_eq!(
+            output_total,
+            tempo.tick_to_sample(clip.end_tick(), RATE) as usize,
+            "output fills the retimed tick span exactly"
+        );
+        let audio = render.render().unwrap();
+        assert_eq!(audio.left.len(), output_total);
+        assert!(audio.left.iter().all(|frame| frame.is_finite()));
+
+        // Uniform tempo change: the whole frozen window stretches to the
+        // new beat span instead of keeping its seconds (drift).
+        let slow = TempoMap::constant(60.0);
+        let render = TempoClipRender::new(&clip, &slow, &src).expect("uniform change stretches");
+        assert_eq!(render.spans, vec![(2_000, 4_000)]);
+        assert_eq!(render.render().unwrap().left.len(), 4_000);
+    }
+
+    #[test]
     fn looped_follow_clip_renders_later_cycle_at_its_tempo() {
         // Two-cycle looped clip, tempo drops 120 -> 60 BPM at the cycle
         // boundary: cycle 2 must be twice as long as cycle 1.
