@@ -1532,6 +1532,22 @@ fn rebase_warp_markers(clip: &AudioClip, from: u64, to: u64) -> Vec<WarpMarker> 
         .collect()
 }
 
+/// Warp markers for a clip slipped by `delta_secs` of source, computed from
+/// a drag-start snapshot (never by shifting the live markers in place), so
+/// dragging right and back left is lossless: shifting a snapshot by `+d`
+/// and then by `-d` reproduces it exactly. Marker `source_secs` are
+/// absolute in the source file, so a slip moves them by the same delta as
+/// the clip offset, preserving every segment's source span.
+pub fn shifted_warp_markers(snapshot: &[WarpMarker], delta_secs: f64) -> Vec<WarpMarker> {
+    snapshot
+        .iter()
+        .map(|marker| WarpMarker {
+            source_secs: marker.source_secs + delta_secs,
+            ..*marker
+        })
+        .collect()
+}
+
 /// A single instrument/MIDI + audio clip track in a project.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Track {
@@ -10391,6 +10407,32 @@ mod tests {
             Some(0.125),
             "second trim keeps the warped duration"
         );
+    }
+
+    #[test]
+    fn shifted_warp_markers_round_trip_losslessly() {
+        let snapshot = vec![
+            WarpMarker {
+                offset_ticks: 960,
+                source_secs: 0.75,
+            },
+            WarpMarker {
+                offset_ticks: 2_880,
+                source_secs: 1.75,
+            },
+        ];
+        let shifted = shifted_warp_markers(&snapshot, 1.25);
+        assert_eq!(
+            shifted[0].offset_ticks, 960,
+            "tick pins do not move on slip"
+        );
+        assert_eq!(shifted[0].source_secs, 2.0);
+        assert_eq!(shifted[1].source_secs, 3.0);
+        // Dragging back left recomputes from the same snapshot: lossless.
+        let back = shifted_warp_markers(&shifted, -1.25);
+        assert_eq!(back, snapshot);
+        let unchanged = shifted_warp_markers(&snapshot, 0.0);
+        assert_eq!(unchanged, snapshot);
     }
     #[test]
     fn non_finite_floats_never_serialize_as_null() {

@@ -547,4 +547,33 @@ mod tests {
         assert!(!plays_at_natural_rate(48_000, 48_400), "beyond 256 frames");
         assert!(!plays_at_natural_rate(100, 101), "beyond 0.2 %");
     }
+
+    #[test]
+    fn slipped_warped_clip_preserves_all_warp_segments() {
+        let tempo = TempoMap::constant(120.0);
+        let mut clip = following_clip(&tempo); // window 2.0s, length 3840 ticks
+        clip.warp_markers = vec![daw_core::WarpMarker {
+            source_secs: 0.75,
+            offset_ticks: u64::from(PPQ), // tick 960
+        }];
+        // Warp-aware slip by +1.25s of source: the offset and every marker
+        // shift together from the drag-start snapshot, so the curve stays
+        // monotonic and both segments survive.
+        let snapshot = clip.warp_markers.clone();
+        clip.offset_secs = 1.25;
+        clip.warp_markers = daw_core::shifted_warp_markers(&snapshot, 1.25);
+        let render = TempoClipRender::new(&clip, &tempo, &source(2))
+            .expect("slipped warped clip still renders");
+        assert_eq!(
+            render.spans,
+            vec![(750, 500), (1_250, 1_500)],
+            "both warp segments survive a warp-aware slip"
+        );
+        // Dragging back to the start offset restores the snapshot exactly.
+        clip.offset_secs = 0.0;
+        clip.warp_markers = daw_core::shifted_warp_markers(&snapshot, 0.0);
+        assert_eq!(clip.warp_markers, snapshot);
+        let render = TempoClipRender::new(&clip, &tempo, &source(2)).unwrap();
+        assert_eq!(render.spans, vec![(750, 500), (1_250, 1_500)]);
+    }
 }

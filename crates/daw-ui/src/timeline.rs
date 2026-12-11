@@ -577,6 +577,10 @@ pub struct TimelineView {
     pub pixels_per_beat: f32,
     pub snap: GridDivision,
     drag: TimelineDrag,
+    /// Warp markers snapshot at slip-drag start; each frame's markers are
+    /// recomputed from it (see `daw_core::shifted_warp_markers`), so drag
+    /// reversals stay lossless.
+    slip_start_warp_markers: Vec<daw_core::WarpMarker>,
     last_ruler_seek: Option<u64>,
     menu_clip: Option<(u64, SelectedClip)>,
     /// Empty-lane right-click target: `(track_id, snapped tick)`.
@@ -659,6 +663,7 @@ impl Default for TimelineView {
             pixels_per_beat: 48.0,
             snap: GridDivision::Beat,
             drag: TimelineDrag::None,
+            slip_start_warp_markers: Vec::new(),
             last_ruler_seek: None,
             menu_clip: None,
             menu_lane: None,
@@ -2303,6 +2308,16 @@ Double-click or press F2 to rename · right-click for track options"
                                                     - cstart as i64,
                                             },
                                         });
+                                        if let TimelineDrag::Slip {
+                                            track_id: slip_track,
+                                            clip_id: slip_clip,
+                                            ..
+                                        } = self.drag
+                                        {
+                                            self.slip_start_warp_markers = project
+                                                .audio_clip(slip_track, slip_clip)
+                                                .map_or_default(|ac| ac.warp_markers.clone());
+                                        }
                                     } else {
                                         // Empty-lane drag: rubber-band (marquee)
                                         // selection across lanes. Shift/Ctrl
@@ -3845,6 +3860,11 @@ Double-click or press F2 to rename · right-click for track options"
                                                 > f64::EPSILON
                                             {
                                                 ac.offset_secs = new_offset;
+                                                ac.warp_markers =
+                                                    daw_core::shifted_warp_markers(
+                                                        &self.slip_start_warp_markers,
+                                                        new_offset - start_offset_secs,
+                                                    );
                                                 out.audio_clips_dirty = true;
                                             }
                                             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
