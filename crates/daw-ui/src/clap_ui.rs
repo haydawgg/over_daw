@@ -591,6 +591,9 @@ impl DawApp {
         if changed {
             // Parameter lanes follow their plug-ins through the chain.
             self.sync_sequence_to_engine();
+            // Modulators target plug-in slots too; without this they keep
+            // pointing at the pre-reorder slot until an unrelated edit.
+            self.sync_modulators_to_engine();
         }
         if let Some(err) = &self.clap.error {
             ui.colored_label(ui.visuals().error_fg_color, err);
@@ -611,10 +614,103 @@ impl DawApp {
         }
     }
 
+    /// "Load SoundFont…" row for the GM Player, shown in both the device
+    /// chain and the floating Parameters window. Swapping the file keeps
+    /// every other GM setting (program, bank, mix) from the current blob.
+    pub(super) fn draw_gm_soundfont_controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        track_id: u64,
+        role: ClapPluginRole,
+        cfg: &daw_core::ClapPluginConfig,
+        ui_time: f64,
+    ) -> bool {
+        if cfg.plugin_id != daw_plugins::GM_PLAYER_ID {
+            return false;
+        }
+        let mut picked: Option<std::path::PathBuf> = None;
+        ui.horizontal(|ui| {
+            let stored = daw_plugins::gm_soundfont_path(&cfg.state_blob);
+            let label = stored.as_deref().unwrap_or("No SoundFont stored");
+            ui.label(
+                egui::RichText::new(label)
+                    .small()
+                    .color(ui.visuals().weak_text_color()),
+            )
+            .on_hover_text(
+                stored
+                    .as_deref()
+                    .unwrap_or("Automatic discovery will load a SoundFont when one is installed"),
+            );
+            if ui
+                .button("Load SoundFont…")
+                .on_hover_text("Choose a .sf2 file for this GM Player")
+                .clicked()
+            {
+                picked = rfd::FileDialog::new()
+                    .add_filter("SoundFont2", &["sf2"])
+                    .set_title("Load SoundFont")
+                    .pick_file();
+            }
+        });
+        let Some(path) = picked else {
+            return false;
+        };
+        let (program, drum_mode, bank, reverb, chorus, level) =
+            daw_plugins::gm_state_params(&cfg.state_blob);
+        let blob: Vec<u8> = daw_plugins::pack_gm_state(
+            &path.to_string_lossy(),
+            program,
+            drum_mode,
+            bank,
+            reverb,
+            chorus,
+            level,
+        );
+        self.edit(crate::edit::Sync::PLUGINS, |app| {
+            let slot = match role {
+                ClapPluginRole::Instrument => None,
+                ClapPluginRole::Effect(index) => Some(usize::from(index)),
+            };
+            if track_id == daw_core::MASTER_BUS_ID {
+                if let Some(index) = slot
+                    && let Some(master_cfg) = app.project.master_effects.get_mut(index)
+                {
+                    master_cfg.state_blob = blob.clone().into();
+                }
+            } else if let Some(track) = app.project.track_mut(track_id) {
+                match slot {
+                    None => {
+                        if let Some(inst) = &mut track.clap_instrument {
+                            inst.state_blob = blob.clone().into();
+                        }
+                    }
+                    Some(index) => {
+                        if let Some(fx) = track.clap_effects.get_mut(index) {
+                            fx.state_blob = blob.clone().into();
+                        }
+                    }
+                }
+            }
+        });
+        self.set_status(
+            format!("SoundFont loaded: {}", path.display()),
+            false,
+            ui_time,
+        );
+        true
+    }
+
     pub(super) fn draw_clap_editor_window(&mut self, ctx: &egui::Context, ui_time: f64) {
         let Some((track_id, role)) = self.clap.editor_slot else {
             return;
         };
+        // Escape is suppressed globally while this window is open (see
+        // keyboard_input), so the window itself must consume it to close.
+        if crate::modal_focus::escape_closes_dialog(self, ctx) {
+            self.clap.editor_slot = None;
+            return;
+        }
         if self
             .project
             .track(track_id)
@@ -723,6 +819,29 @@ impl DawApp {
             .default_width(380.0)
             .max_height((ctx.input(|i| i.content_rect().height()) - 100.0).max(200.0))
             .show(ctx, |ui| {
+                if plugin_id == daw_plugins::GM_PLAYER_ID {
+                    let gm_cfg = if track_id == daw_core::MASTER_BUS_ID {
+                        match role {
+                            ClapPluginRole::Effect(index) => self
+                                .project
+                                .master_effects
+                                .get(usize::from(index))
+                                .cloned(),
+                            ClapPluginRole::Instrument => None,
+                        }
+                    } else {
+                        self.project.track(track_id).and_then(|track| match role {
+                            ClapPluginRole::Instrument => track.clap_instrument.clone(),
+                            ClapPluginRole::Effect(index) => {
+                                track.clap_effects.get(usize::from(index)).cloned()
+                            }
+                        })
+                    };
+                    if let Some(gm_cfg) = gm_cfg {
+                        self.draw_gm_soundfont_controls(ui, track_id, role, &gm_cfg, ui_time);
+                        ui.separator();
+                    }
+                }
                 // Preset bar: factory + user presets, prev/next, save, and
                 // (for the sampler) loading an audio file as the sample.
                 {
@@ -1095,7 +1214,10 @@ impl DawApp {
             if let Some(blob) = blob {
                 let before = self.project.clone();
                 if let Some(cfg) = project_plugin_slot_mut(&mut self.project, track_id, role) {
-                    cfg.state_blob = blob.into();
+                    // Parameter-only factory presets must not wipe a
+                    // loaded sample: keep the current extra payload.
+                    let merged = daw_plugins::merge_preset_state(&cfg.state_blob, &blob);
+                    cfg.state_blob = merged.into();
                 }
                 self.commit_edit(&before, crate::edit::Sync::CLAP);
             }

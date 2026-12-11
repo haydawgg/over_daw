@@ -75,13 +75,13 @@ impl Default for AudioToMidiPanel {
             api_endpoint: String::new(),
             stem_drums: true,
             stem_bass: true,
-            stem_guitar: true,
+            stem_guitar: false,
             stem_piano: true,
             stem_other: true,
             stem_vocals: true,
-            onset_threshold: 0.5,
-            frame_threshold: 0.3,
-            min_note_secs: 0.08,
+            onset_threshold: 0.38,
+            frame_threshold: 0.25,
+            min_note_secs: 0.05,
             quantize_strength: 0.0,
             align_to_beat: true,
             adopt_bpm: true,
@@ -94,7 +94,7 @@ impl Default for AudioToMidiPanel {
             stage: String::new(),
             progress_fraction: 0.0,
             mode: TranscriptionMode::default(),
-            prune_out_of_key_bleed: true,
+            prune_out_of_key_bleed: false,
             follow_tempo_drift: false,
             include_muted_audio_stems: false,
             soundfont_path: daw_engine::find_available_soundfont(),
@@ -135,6 +135,12 @@ impl AudioToMidiPanel {
 
     pub(crate) fn is_running(&self) -> bool {
         self.job.is_some()
+    }
+
+    /// Whether the one-click SoundFont download is in flight (its
+    /// progress bar needs the same repaint polling as a running job).
+    pub(crate) fn sf_download_active(&self) -> bool {
+        self.sf_download_rx.is_some()
     }
 
     pub(crate) fn abandon(&mut self) {
@@ -321,6 +327,19 @@ impl DawApp {
     }
 
     fn commit_reviewed_import(&mut self, ui_time: f64) {
+        // Replacing every track would strand a live recording and any
+        // parked (unsaved) takes, whose retry would target dead tracks.
+        if self.audio_to_midi.replace_existing
+            && (self.recording.session.is_some() || !self.recording.unsaved_takes.is_empty())
+        {
+            self.set_status(
+                "Finish or discard the current recording before replacing tracks",
+                true,
+                ui_time,
+            );
+            return;
+        }
+        self.flush_midi_learn_gesture();
         let Some(review) = self.audio_to_midi.review.take() else {
             return;
         };
@@ -355,6 +374,9 @@ impl DawApp {
             return;
         }
         self.commit_edit(&before, crate::edit::Sync::NONE);
+        // The import may have pruned track-targeted MIDI mappings on
+        // replace; release their CC ownership to match.
+        self.sync_consumed_midi_ccs();
         self.audio_to_midi.open = false;
         self.audio_to_midi.error = None;
         self.audio_to_midi.replace_initialized = false;
@@ -378,10 +400,11 @@ impl DawApp {
         );
         self.set_status(
             format!(
-                "Imported {}: {} track(s), {note_count} notes, {tempo_note} ({})",
+                "Imported {}: {} track(s), {note_count} notes, {tempo_note} ({}, {})",
                 review.result.title,
                 created.len(),
-                review.result.separator_label
+                review.result.separator_label,
+                review.result.transcriber_label
             ),
             false,
             ui_time,
@@ -488,6 +511,9 @@ impl DawApp {
                             self.audio_to_midi.progress_fraction =
                                 0.65 + frac.clamp(0.0, 1.0) * 0.35;
                         }
+                        PipelineProgress::Warning(warning) => {
+                            self.audio_to_midi.stage = warning.clone();
+                        }
                         PipelineProgress::Ready(_)
                         | PipelineProgress::Cancelled
                         | PipelineProgress::Error(_) => {}
@@ -550,6 +576,10 @@ impl DawApp {
             .map(|s| {
                 if s.kind == MidiStemKind::Drums && s.extracted_drum_kit.is_some() {
                     InstrumentChoice::SampledDrumKit
+                } else if s.kind == MidiStemKind::Vocals && s.audio_stem_path.is_some() {
+                    // A sung vocal as synth MIDI is rarely wanted; keep the
+                    // real voice by default (editable in the review step).
+                    InstrumentChoice::AudioStem
                 } else if sf2_ready {
                     InstrumentChoice::GmSoundFont {
                         program: s.gm_program,
@@ -636,16 +666,24 @@ impl DawApp {
                     .map_or_else(String::new, |k| format!(" · Key: {}", k.label()));
                 ui.label(
                     egui::RichText::new(format!(
-                        "{} · {:.1}s · {} · {}{}",
+                        "{} · {:.1}s · {} · {} · {}{}",
                         review.result.title,
                         review.result.duration_secs,
                         tempo_str,
                         review.result.separator_label,
+                        review.result.transcriber_label,
                         key_str
                     ))
                     .size(11.5)
                     .color(crate::theme::palette::TEXT_MUTED),
                 );
+                for warning in &review.result.warnings {
+                    ui.label(
+                        egui::RichText::new(warning)
+                            .size(11.5)
+                            .color(ui.visuals().error_fg_color),
+                    );
+                }
                 ui.add_space(6.0);
                 // Batch 2: one-click GM SoundFont download when none is cached.
                 if self.audio_to_midi.soundfont_path.is_none() {
@@ -946,7 +984,14 @@ impl DawApp {
             );
             ui.add_space(8.0);
 
-            if !cfg!(feature = "onnx") {
+            if !cfg!(any(
+                feature = "onnx",
+                feature = "cuda",
+                feature = "directml",
+                feature = "coreml",
+                feature = "rocm",
+                feature = "migraphx"
+            )) {
                 egui::Frame::new()
                     .fill(crate::theme::role::DANGER_CONTAINER)
                     .corner_radius(6.0)
@@ -956,7 +1001,7 @@ impl DawApp {
                             egui::RichText::new(
                                 "ONNX neural models are disabled in this build — using basic DSP \
                                  fallback. For studio-quality 6-stem HTDemucs + Basic Pitch, run \
-                                 with: cargo run -p daw-ui --features onnx (or --features cuda)",
+                                 with: cargo run -p daw-ui --features onnx (or cuda/rocm on supported GPUs)",
                             )
                             .size(11.5)
                             .color(crate::theme::role::ON_DANGER_CONTAINER),
@@ -1011,7 +1056,7 @@ impl DawApp {
                                     "6-Stem HTDemucs + Basic Pitch + OaF Drums (MIT/Apache)"
                                 }
                                 TranscriptionMode::MuScriptorMultiInstrument => {
-                                    "MuScriptor Multi-Instrument (up to 35 instruments · CC BY-NC 4.0)"
+                                    "MuScriptor Multi-Instrument — experimental (up to 35 instruments · CC BY-NC 4.0)"
                                 }
                             })
                             .show_ui(ui, |ui| {
@@ -1023,16 +1068,32 @@ impl DawApp {
                                 .on_hover_text(
                                     "Separates 6 clean audio stems (lets you keep real vocal audio & sample the song's drum kit) + pitch bend.",
                                 );
-                                ui.selectable_value(
-                                    &mut self.audio_to_midi.mode,
-                                    TranscriptionMode::MuScriptorMultiInstrument,
-                                    "MuScriptor Multi-Instrument (up to 35 instruments · CC BY-NC 4.0)",
-                                )
-                                .on_hover_text(
-                                    "Kyutai × Mirelo × IRCAM 103M transformer (~412 MB download). Transcribes piano, guitars, bass, strings, brass, reeds, choir, synths & drums directly. Non-commercial weights (CC BY-NC 4.0).",
-                                );
+                                if cfg!(any(
+                                    feature = "onnx",
+                                    feature = "cuda",
+                                    feature = "directml",
+                                    feature = "coreml",
+                                    feature = "rocm",
+                                    feature = "migraphx"
+                                )) {
+                                    ui.selectable_value(
+                                        &mut self.audio_to_midi.mode,
+                                        TranscriptionMode::MuScriptorMultiInstrument,
+                                        "MuScriptor Multi-Instrument — experimental (up to 35 instruments · CC BY-NC 4.0)",
+                                    )
+                                    .on_hover_text(
+                                        "Kyutai × Mirelo × IRCAM 103M transformer (~412 MB download). Transcribes piano, guitars, bass, strings, brass, reeds, choir, synths & drums directly. Non-commercial weights (CC BY-NC 4.0).",
+                                    );
+                                } else {
+                                    ui.label(
+                                        "MuScriptor (requires an ONNX build: --features onnx)",
+                                    );
+                                }
                             });
                         ui.add_space(6.0);
+                        ui.add_enabled_ui(
+                            self.audio_to_midi.mode == TranscriptionMode::SixStemHybrid,
+                            |ui| {
                         ui.label(egui::RichText::new("Stems to extract (6-stem)").strong());
                         ui.horizontal_wrapped(|ui| {
                             ui.checkbox(&mut self.audio_to_midi.stem_drums, "Drums");
@@ -1042,8 +1103,22 @@ impl DawApp {
                             ui.checkbox(&mut self.audio_to_midi.stem_other, "Other / Synth");
                             ui.checkbox(&mut self.audio_to_midi.stem_vocals, "Vocals");
                         });
+                            },
+                        );
+                        if self.audio_to_midi.mode == TranscriptionMode::MuScriptorMultiInstrument {
+                            ui.label(
+                                egui::RichText::new(
+                                    "Stem selection is ignored in MuScriptor mode (it transcribes the full mix).",
+                                )
+                                .small()
+                                .color(crate::theme::palette::TEXT_MUTED),
+                            );
+                        }
                         ui.add_space(4.0);
                         ui.label(egui::RichText::new("Transcription & Mix").strong());
+                        ui.add_enabled_ui(
+                            self.audio_to_midi.mode == TranscriptionMode::SixStemHybrid,
+                            |ui| {
                         ui.add(
                             egui::Slider::new(&mut self.audio_to_midi.onset_threshold, 0.05..=0.95)
                                 .text("Onset threshold"),
@@ -1056,6 +1131,8 @@ impl DawApp {
                         ui.add(
                             egui::Slider::new(&mut self.audio_to_midi.min_note_secs, 0.02..=0.5)
                                 .text(format!("Min note length ({min_ms:.0} ms)")),
+                        );
+                            },
                         );
                         ui.horizontal_wrapped(|ui| {
                             ui.checkbox(
@@ -1354,6 +1431,7 @@ mod tests {
             transcriber_label: "stub".to_owned(),
             detected_key: None,
             tempo_points: Vec::new(),
+            warnings: Vec::new(),
         }
     }
 

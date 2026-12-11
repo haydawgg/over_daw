@@ -311,6 +311,7 @@ impl DawApp {
 
     /// Applies every matching mapping for one hardware event.
     pub(crate) fn apply_midi_mappings(&mut self, event: &TaggedMidiEvent, ui_time: f64) {
+        self.poll_midi_learn_gesture(ui_time);
         if self.project.midi_mappings.is_empty() {
             return;
         }
@@ -346,7 +347,22 @@ impl DawApp {
         if mappings.is_empty() {
             return;
         }
-        let before = self.project.clone();
+        // One undo step per knob sweep, not per CC message: opening the
+        // param gesture records the pre-sweep snapshot through the edit
+        // funnel; later CCs fold into it until flushed (idle timeout, or
+        // explicitly before Undo/Redo/Save/Export/replace). Transport-only
+        // mappings mutate no project state and open no gesture.
+        let mutates_project = mappings.iter().any(|mapping| {
+            !matches!(
+                mapping.target,
+                MidiLearnTarget::TransportPlay
+                    | MidiLearnTarget::TransportStop
+                    | MidiLearnTarget::TransportRecord
+            )
+        });
+        if mutates_project && !self.param_gesture_active(crate::edit::ParamGestureKey::MidiLearn) {
+            self.begin_param_gesture(crate::edit::ParamGestureKey::MidiLearn);
+        }
         let mut changed = false;
         for mapping in mappings {
             let mut norm = mapping.min + (mapping.max - mapping.min) * value;
@@ -355,8 +371,27 @@ impl DawApp {
             }
             changed |= self.apply_midi_target(&mapping.target, norm, rising, ui_time);
         }
-        if changed {
-            self.commit_edit(&before, crate::edit::Sync::NONE);
+        if changed && mutates_project {
+            self.midi_learn_gesture_last = Some(ui_time);
+        }
+    }
+
+    /// Closes an open MIDI Learn CC gesture, keeping its single undo step.
+    /// Called before Undo/Redo, Save, Export, and project replacement so a
+    /// sweep in flight can never be recorded against the wrong project.
+    pub(crate) fn flush_midi_learn_gesture(&mut self) {
+        if self.param_gesture_active(crate::edit::ParamGestureKey::MidiLearn) {
+            self.end_param_gesture(crate::edit::ParamGestureKey::MidiLearn);
+        }
+        self.midi_learn_gesture_last = None;
+    }
+
+    /// Closes the MIDI Learn gesture after about 300 ms without a CC.
+    pub(crate) fn poll_midi_learn_gesture(&mut self, ui_time: f64) {
+        if let Some(last) = self.midi_learn_gesture_last
+            && ui_time - last > 0.3
+        {
+            self.flush_midi_learn_gesture();
         }
     }
 
@@ -372,17 +407,29 @@ impl DawApp {
         match target {
             MidiLearnTarget::TransportPlay => {
                 if rising {
-                    self.project.transport.playing = true;
-                    self.send_command(daw_core::Command::SetPlaying(true));
-                    return true;
+                    // Same path as the transport Play button; transport
+                    // state is runtime state, so no undo step is recorded.
+                    if self.recording.session.is_some() {
+                        self.finish_recording_as_edit(ui_time);
+                    } else {
+                        let cmd_tx = self.channels.as_mut().map(|c| &mut c.cmd_tx);
+                        self.transport
+                            .set_playing(&mut self.project.transport, true, cmd_tx);
+                    }
                 }
                 false
             }
             MidiLearnTarget::TransportStop => {
                 if rising {
-                    self.project.transport.playing = false;
-                    self.send_command(daw_core::Command::SetPlaying(false));
-                    return true;
+                    // Same path as the transport Stop button: finishing a
+                    // recording first keeps the take instead of stranding
+                    // the UI in an active recording session.
+                    if self.recording.session.is_some() {
+                        self.finish_recording_as_edit(ui_time);
+                    }
+                    let cmd_tx = self.channels.as_mut().map(|c| &mut c.cmd_tx);
+                    self.transport
+                        .stop_and_rewind(&mut self.project.transport, cmd_tx);
                 }
                 false
             }
@@ -623,5 +670,42 @@ mod tests {
         assert!((undone.track(track).unwrap().volume - 0.8).abs() < 1e-4);
         let undone = app.history.undo(&undone).unwrap();
         assert!(undone.midi_mappings.is_empty(), "mapping removed too");
+    }
+
+    #[test]
+    fn cc_sweep_is_one_undo_step() {
+        let mut app = DawApp::new();
+        app.midi_learn_mode = true;
+        let track = app.project.tracks[0].id;
+        let original = app.project.track(track).unwrap().volume;
+        app.arm_midi_learn(MidiLearnTarget::TrackVolume { track_id: track }, 0.0);
+        let learn = TaggedMidiEvent {
+            port_index: 0,
+            channel: 0,
+            event: daw_core::LiveMidiEvent::ControlChange { cc: 7, value: 0 },
+        };
+        assert!(app.handle_midi_learn(&learn, 0.0));
+        let steps_after_learn = app.history.undo_len();
+        for (index, value) in [0_u8, 32, 64, 96, 127].into_iter().enumerate() {
+            app.apply_midi_mappings(
+                &TaggedMidiEvent {
+                    port_index: 0,
+                    channel: 0,
+                    event: daw_core::LiveMidiEvent::ControlChange { cc: 7, value },
+                },
+                0.1 + index as f64 * 0.05,
+            );
+        }
+        app.flush_midi_learn_gesture();
+        assert_eq!(
+            app.history.undo_len(),
+            steps_after_learn + 1,
+            "one sweep, one undo step"
+        );
+        let undone = app.history.undo(&app.project).unwrap();
+        assert!(
+            (undone.track(track).unwrap().volume - original).abs() < 1e-4,
+            "undo returns to the pre-sweep volume"
+        );
     }
 }

@@ -342,6 +342,7 @@ impl DawApp {
         dirty: bool,
         ui_time: f64,
     ) {
+        self.flush_midi_learn_gesture();
         self.project_generation = self.project_generation.wrapping_add(1);
         self.clear_recovery();
         self.release_all_live_inputs();
@@ -500,6 +501,7 @@ impl DawApp {
     }
 
     pub(crate) fn save_project_or_pick(&mut self, before_action: bool, ui_time: f64) {
+        self.flush_midi_learn_gesture();
         if let Some(path) = self.current_project_path.clone() {
             self.finish_save(path, true, before_action, ui_time);
         } else {
@@ -508,6 +510,7 @@ impl DawApp {
     }
 
     fn finish_save(&mut self, path: PathBuf, overwrite: bool, before_action: bool, ui_time: f64) {
+        self.flush_midi_learn_gesture();
         let failures = self.snapshot_all_clap_states_into_project();
         if let Some(message) = crate::clap_sync::snapshot_abort_message(&failures) {
             // A plug-in refused to save its state: abort before writing so
@@ -2086,6 +2089,7 @@ impl DawApp {
     }
 
     fn start_wav_export(&mut self, allow_missing_media: bool, ctx: egui::Context) {
+        self.flush_midi_learn_gesture();
         let Some(path) = self.files.export.destination.clone() else {
             return;
         };

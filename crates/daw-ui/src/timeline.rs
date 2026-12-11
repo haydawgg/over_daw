@@ -5676,7 +5676,7 @@ fn draw_arranged_waveform(
     }
 }
 
-fn draw_waveform(
+pub(crate) fn draw_waveform(
     painter: &egui::Painter,
     rect: egui::Rect,
     peaks: &[(f32, f32)],
