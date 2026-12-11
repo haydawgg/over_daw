@@ -13,7 +13,7 @@ use eframe::egui;
 
 use crate::clip_process::ClipProcess;
 use crate::theme::{self, Button, Icon, Kind};
-use crate::timeline::draw_waveform_peaks;
+use crate::timeline::draw_waveform;
 
 /// What one frame of the audio clip editor changed.
 #[derive(Debug, Default)]
@@ -541,26 +541,25 @@ impl AudioClipEditor {
             egui::StrokeKind::Inside,
         );
 
-        let x_of_source = |src: f64| -> f32 {
-            wave_rect.left() + ((src - vis_start) / span) as f32 * wave_rect.width()
+        // The canvas X axis is timeline ticks, not source seconds: warp
+        // markers store a tick position, so plotting in ticks lets a
+        // dragged marker follow the cursor. (Plotting in source seconds
+        // made `x_of_tick(marker)` invariant under `offset_ticks` edits,
+        // freezing the diamond and ratcheting it to the clip edge.) The
+        // view window stays defined in source seconds (`span`/`scroll`
+        // state); its tick edges come from inverting the warp curve.
+        let window_end_tick = if clip.looped {
+            clip.start_tick.saturating_add(clip.loop_cycle_ticks())
+        } else {
+            clip.end_tick()
         };
-        let source_at_x = |x: f32| -> f64 {
-            vis_start + ((x - wave_rect.left()) / wave_rect.width().max(1.0)) as f64 * span
-        };
-        let tick_at_x = |x: f32| -> u64 {
-            let src = source_at_x(x);
-            let end_tick = if clip.looped {
-                clip.start_tick.saturating_add(clip.loop_cycle_ticks())
-            } else {
-                clip.end_tick()
-            };
+        // The warp curve is monotonic in tick: binary-search the first
+        // tick whose source position reaches `src` (the curve inverse).
+        let tick_of_source = |src: f64| -> u64 {
             if src <= clip.source_secs_at_tick(clip.start_tick, &tempo) {
                 return clip.start_tick;
             }
-            // The warp curve is monotonic in tick: binary-search the first
-            // tick whose source position reaches `src` (the curve inverse),
-            // instead of assuming a linear tick/source relationship.
-            let (mut lo, mut hi) = (clip.start_tick, end_tick);
+            let (mut lo, mut hi) = (clip.start_tick, window_end_tick);
             while lo < hi {
                 let mid = lo + (hi - lo) / 2;
                 if clip.source_secs_at_tick(mid, &tempo) < src {
@@ -571,29 +570,41 @@ impl AudioClipEditor {
             }
             lo
         };
+        let vis_tick_start = tick_of_source(vis_start);
+        let vis_tick_end = tick_of_source(vis_start + span);
+        let vis_tick_span = vis_tick_end.saturating_sub(vis_tick_start).max(1);
         let x_of_tick = |tick: u64| -> f32 {
-            let end_tick = if clip.looped {
-                clip.start_tick.saturating_add(clip.loop_cycle_ticks())
-            } else {
-                clip.end_tick()
-            };
-            let src = if tick >= end_tick {
-                clip.offset_secs + window_secs
-            } else {
-                clip.source_secs_at_tick(tick, &tempo)
-            };
-            x_of_source(src)
+            let frac =
+                (i128::from(tick) - i128::from(vis_tick_start)) as f64 / vis_tick_span as f64;
+            wave_rect.left() + frac as f32 * wave_rect.width()
         };
+        let tick_at_x = |x: f32| -> u64 {
+            let frac = ((x - wave_rect.left()) / wave_rect.width().max(1.0)) as f64;
+            let tick = vis_tick_start as f64 + frac * vis_tick_span as f64;
+            (tick.round() as i128).clamp(i128::from(clip.start_tick), i128::from(window_end_tick))
+                as u64
+        };
+        let x_of_source = |src: f64| -> f32 { x_of_tick(tick_of_source(src)) };
+        let source_at_x = |x: f32| -> f64 { clip.source_secs_at_tick(tick_at_x(x), &tempo) };
 
         if let Some(buf) = &buf {
-            draw_waveform_peaks(
+            // Warped waveform: each pixel column maps tick -> source
+            // seconds through the clip's warp curve, so stretched and
+            // compressed segments render at their timeline widths.
+            let wave_inner = wave_rect.shrink(6.0);
+            draw_waveform(
                 &wp,
-                wave_rect.shrink(6.0),
+                wave_inner,
                 &buf.peaks,
-                (vis_start / full_secs).clamp(0.0, 1.0),
-                (span / full_secs).max(0.0),
                 clip.gain,
                 egui::Color32::from_rgb(138, 246, 222),
+                |u| {
+                    let x = wave_inner.left() + u as f32 * wave_inner.width();
+                    let frac = ((x - wave_rect.left()) / wave_rect.width().max(1.0)) as f64;
+                    let tick = vis_tick_start as f64 + frac * vis_tick_span as f64;
+                    let src = clip.source_secs_at_tick(tick.round().max(0.0) as u64, &tempo);
+                    src / full_secs
+                },
             );
         } else {
             wp.text(
@@ -818,7 +829,9 @@ impl AudioClipEditor {
                 && let Some(pos) = wave_resp.interact_pointer_pos()
             {
                 let frac_x = ((pos.x - wave_rect.left()) / wave_rect.width().max(1.0)) as f64;
-                let src_at_pointer = vis_start + frac_x * span;
+                // Anchor on the source position under the cursor so the
+                // tick window follows the warp curve across the zoom.
+                let src_at_pointer = source_at_x(pos.x);
                 let factor = (-delta * 0.15).exp() as f64;
                 let new_span = (span * factor).clamp(0.05, full_secs.max(0.05));
                 self.span_secs = Some(new_span);
@@ -891,9 +904,9 @@ impl AudioClipEditor {
                     out.seek_tick = Some(tick_at_x(pos.x));
                 }
                 AudioEditorDrag::FadeIn | AudioEditorDrag::FadeOut => {
-                    let frac =
-                        ((source_at_x(pos.x) - clip.offset_secs) / window_secs).clamp(0.0, 1.0);
-                    let at_tick = (frac * length as f64).round() as u64;
+                    // Fade lengths are timeline ticks; read the pointer
+                    // on the tick axis directly.
+                    let at_tick = tick_at_x(pos.x).saturating_sub(clip.start_tick).min(length);
                     if let Some(ac) = project.audio_clip_mut(track_id, clip_id) {
                         let before = (ac.fade_in_ticks, ac.fade_out_ticks);
                         if self.drag == AudioEditorDrag::FadeIn {
@@ -912,7 +925,37 @@ impl AudioClipEditor {
                     start_x,
                     start_offset,
                 } => {
-                    let dx_secs = ((pos.x - start_x) / wave_rect.width().max(1.0)) as f64 * span;
+                    // Slip in source seconds, measured through the warp
+                    // curve between the drag-start and current ticks.
+                    // The tick delta is unclamped so dragging past the
+                    // canvas edge keeps slipping to the clamp below.
+                    let frac_now = ((pos.x - wave_rect.left()) / wave_rect.width().max(1.0)) as f64;
+                    let frac_start =
+                        ((start_x - wave_rect.left()) / wave_rect.width().max(1.0)) as f64;
+                    let dtick = (frac_now - frac_start) * vis_tick_span as f64;
+                    let start_tick_at = tick_at_x(start_x);
+                    let raw_target = start_tick_at as f64 + dtick;
+                    let dx_secs = if raw_target < 0.0 || raw_target > window_end_tick as f64 {
+                        // Past either edge the warp curve is extrapolated
+                        // at its local rate so the drag keeps slipping
+                        // until the offset clamp below stops it.
+                        let (lo, hi) = if start_tick_at + 120 <= window_end_tick {
+                            (start_tick_at, start_tick_at + 120)
+                        } else {
+                            (start_tick_at.saturating_sub(120), start_tick_at)
+                        };
+                        let rate = if hi > lo {
+                            (clip.source_secs_at_tick(hi, &tempo)
+                                - clip.source_secs_at_tick(lo, &tempo))
+                                / (hi - lo) as f64
+                        } else {
+                            0.0
+                        };
+                        dtick * rate
+                    } else {
+                        clip.source_secs_at_tick(raw_target as u64, &tempo)
+                            - clip.source_secs_at_tick(start_tick_at, &tempo)
+                    };
                     let max_offset = (full_secs - window_secs).max(0.0);
                     let new_offset = (start_offset - dx_secs).clamp(0.0, max_offset);
                     if let Some(ac) = project.audio_clip_mut(track_id, clip_id)
@@ -1538,7 +1581,7 @@ mod tests {
             .audio_clip_mut(harness.track, harness.clip)
             .unwrap();
         ac.offset_secs = 1.0;
-        ac.source_window_secs = Some(2.0); // window 2 s of a 3 s source: max slip = 1 s
+        ac.source_window_secs = Some(1.0); // window 1 s (1920 ticks at 120 BPM) of a 3 s source: max slip = 2 s
         harness.frame(vec![]);
         let rect = harness.editor.canvas_rect.expect("canvas drawn");
         let center = rect.center();
@@ -1579,7 +1622,7 @@ mod tests {
             "slipping right should decrease offset from 1.0, got {offset}"
         );
 
-        // Drag far left: clamped at max_offset = full - window = 1 s.
+        // Drag far left: clamped at max_offset = full - window = 2 s.
         harness.frame_full(vec![
             egui::Event::ModifiersChanged(alt),
             egui::Event::PointerMoved(center),
@@ -1603,8 +1646,8 @@ mod tests {
             .unwrap()
             .offset_secs;
         assert!(
-            (offset - 1.0).abs() < 1e-9,
-            "slip clamps at max offset 1.0, got {offset}"
+            (offset - 2.0).abs() < 1e-9,
+            "slip clamps at max offset 2.0, got {offset}"
         );
         // The clip never moved on the timeline.
         assert_eq!(

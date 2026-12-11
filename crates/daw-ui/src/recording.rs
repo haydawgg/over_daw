@@ -149,6 +149,9 @@ struct AudioTake {
     /// Crash-safe on-disk mirror of `samples` (Plan 7.1); `None` when the
     /// journal could not be created. Dropping it deletes the file.
     journal: Option<TakeJournal>,
+    /// Why the journal is missing or stopped, surfaced to the status
+    /// line on the next sync instead of failing silent.
+    journal_error: Option<String>,
 }
 
 /// Longest gap (in seconds) one drain pads with silence; anything longer
@@ -166,22 +169,40 @@ impl AudioTake {
         }
     }
 
-    /// Mirrors newly captured samples to the take's journal.
-    fn sync_journal(&mut self) {
-        if let Some(journal) = &mut self.journal {
-            journal.sync(&self.samples);
+    /// Mirrors newly captured samples to the take's journal. Returns a
+    /// pending journal failure (start or writer) exactly once so the
+    /// caller can surface it.
+    fn sync_journal(&mut self) -> Option<String> {
+        if let Some(error) = self.journal_error.take() {
+            return Some(error);
+        }
+        match &mut self.journal {
+            Some(journal) => {
+                journal.sync(&self.samples);
+                journal.poll_error()
+            }
+            None => None,
         }
     }
 }
 
-/// Starts a journal for a take on `track_name`, if the data dir exists.
-fn start_journal(track_name: &str, sample_rate: u32) -> Option<TakeJournal> {
-    // Unit tests never touch the real data dir.
+/// Starts a journal for a take on `track_name`. Returns the journal (or
+/// `None`) plus the failure to surface when creation was attempted and
+/// failed; unit tests never touch the real data dir.
+fn start_journal(track_name: &str, sample_rate: u32) -> (Option<TakeJournal>, Option<String>) {
     if cfg!(test) {
-        return None;
+        return (None, None);
     }
-    let dir = crate::recording_journal::journal_dir()?;
-    TakeJournal::start(&dir, track_name, sample_rate).ok()
+    let Some(dir) = crate::recording_journal::journal_dir() else {
+        return (
+            None,
+            Some("recording journal unavailable: no data directory".to_owned()),
+        );
+    };
+    match TakeJournal::start(&dir, track_name, sample_rate) {
+        Ok(journal) => (Some(journal), None),
+        Err(err) => (None, Some(format!("recording journal: {err}"))),
+    }
 }
 
 /// Applies one raw input drain to a take at finish time: demuxes by the
@@ -209,7 +230,11 @@ fn apply_drained_raw(
         take.dropped_seen = dropped;
         take.started = true;
     }
-    take.sync_journal();
+    // Residual-drain path has no status surface; re-queue any failure
+    // so the next live sync surfaces it.
+    if let Some(error) = take.sync_journal() {
+        take.journal_error = Some(error);
+    }
 }
 
 /// A finished audio take that could not be saved yet. The record session is
@@ -355,17 +380,42 @@ impl DawApp {
                 .map_or(0, |t| t.id);
             ch.armed_track_id.store(monitored, Ordering::Relaxed);
         }
+        // Resolve ports by backend slot, not enabled-list position: after
+        // a disconnect/reconnect the backend keeps holes that the enabled
+        // lists compact away. Without a live host, enabled order matches
+        // fresh-connect slot order, so enumerate it as the fallback.
+        let connected_inputs: Vec<(u8, String)> = self.midi.host.as_ref().map_or_else(
+            || {
+                self.midi
+                    .enabled_ports
+                    .iter()
+                    .enumerate()
+                    .map(|(index, name)| (index as u8, name.clone()))
+                    .collect()
+            },
+            |host| host.connected_ports(),
+        );
+        let connected_outputs: Vec<(u8, String)> = self.midi_output.as_ref().map_or_else(
+            || {
+                self.enabled_midi_output_ports
+                    .iter()
+                    .enumerate()
+                    .map(|(index, name)| (index as u8, name.clone()))
+                    .collect()
+            },
+            |host| host.connected_ports(),
+        );
         let routing: Vec<(u64, bool, u8, Option<u8>, Option<u8>, u8)> = self
             .project
             .tracks
             .iter()
             .map(|track| {
                 let mask = crate::midi_input::in_port_mask(
-                    &self.midi.enabled_ports,
+                    &connected_inputs,
                     track.midi_input_port.as_deref(),
                 );
                 let output = crate::midi_input::out_port_index(
-                    &self.enabled_midi_output_ports,
+                    &connected_outputs,
                     track.midi_output_port.as_deref(),
                 );
                 (
@@ -759,6 +809,7 @@ impl DawApp {
                 .project
                 .track(track_id)
                 .map_or("Take", |track| track.name.as_str());
+            let (journal, journal_error) = start_journal(track_name, sample_rate);
             Some(AudioTake {
                 samples: Vec::new(),
                 started: false,
@@ -767,7 +818,8 @@ impl DawApp {
                 dropped_seen: input.dropped_frames(),
                 errors_at_start: input.error_count(),
                 pass_frames: Vec::new(),
-                journal: start_journal(track_name, sample_rate),
+                journal,
+                journal_error,
             })
         } else {
             None
@@ -788,6 +840,7 @@ impl DawApp {
                         && track.input_source != daw_core::TrackInputSource::Midi
                 })
                 .map(|track| {
+                    let (journal, journal_error) = start_journal(&track.name, sample_rate);
                     (
                         track.id,
                         AudioTake {
@@ -798,7 +851,8 @@ impl DawApp {
                             dropped_seen: dropped_at_start,
                             errors_at_start,
                             pass_frames: Vec::new(),
-                            journal: start_journal(&track.name, sample_rate),
+                            journal,
+                            journal_error,
                         },
                     )
                 })
@@ -1391,6 +1445,7 @@ impl DawApp {
             self.timeline.recording_peaks.clear();
             return;
         };
+        let mut journal_error: Option<String> = None;
         match phase {
             RecordPhase::CountIn { .. } | RecordPhase::PreRoll { .. } => input.discard(),
             // Playback was requested but the engine has not started yet: nothing is being
@@ -1401,7 +1456,7 @@ impl DawApp {
                 let dropped = input.dropped_frames();
                 let mut raw = Vec::new();
                 let raw_channels = input.drain_raw_into(&mut raw);
-                let apply = |take: &mut AudioTake, map: daw_engine::InputChannelMap| {
+                let mut apply = |take: &mut AudioTake, map: daw_engine::InputChannelMap| {
                     let mut fresh = Vec::new();
                     daw_engine::demux_interleaved(&raw, raw_channels, map, &mut fresh);
                     if take.started {
@@ -1420,7 +1475,9 @@ impl DawApp {
                         take.dropped_seen = dropped;
                         take.started = true;
                     }
-                    take.sync_journal();
+                    if journal_error.is_none() {
+                        journal_error = take.sync_journal();
+                    }
                 };
                 apply(take, primary_map);
                 for (index, map) in &extra_maps {
@@ -1439,6 +1496,9 @@ impl DawApp {
             peaks.push(slice.iter().fold(0.0_f32, |peak, s| peak.max(s.abs())));
         }
         self.timeline.recording_sample_rate = take.sample_rate;
+        if let Some(error) = journal_error {
+            self.set_status(error, true, self.last_ui_time);
+        }
     }
 
     /// Moves take journals left by a crashed session to `Recovered Takes`
@@ -1450,11 +1510,7 @@ impl DawApp {
         ) else {
             return;
         };
-        let moved = crate::recording_journal::recover_orphans(
-            &journal,
-            &recovered,
-            std::time::SystemTime::now(),
-        );
+        let moved = crate::recording_journal::recover_orphans(&journal, &recovered);
         if !moved.is_empty() {
             self.set_status(
                 format!(
@@ -2001,6 +2057,7 @@ impl DawApp {
     }
 
     pub(super) fn poll_recording(&mut self, ctx: &egui::Context, ui_time: f64) {
+        self.poll_midi_learn_gesture(ui_time);
         self.update_live_input(ui_time);
         self.enforce_timing_lock(ui_time);
         if self.recording.live_input.is_some() {
@@ -2069,6 +2126,7 @@ impl DawApp {
                     prev_playhead_tick: punch_in_tick,
                     audio_pass_frames: Vec::new(),
                 };
+                self.recording.punch_out_tick = punch_out_tick;
                 let source = if session.audio.is_some() {
                     "audio"
                 } else {
@@ -2113,11 +2171,21 @@ impl DawApp {
                     };
                     self.set_status(format!("Recording {source}…"), false, ui_time);
                 }
-                RecordPhase::Recording { .. }
-                    if self
-                        .recording
-                        .punch_out_tick
-                        .is_some_and(|end| playhead >= end) =>
+                RecordPhase::Recording {
+                    start_tick: rec_start,
+                    loop_len_ticks,
+                    wrap_count,
+                    ..
+                } if self.recording.punch_out_tick.is_some_and(|end| {
+                    // Raw playhead never reaches a punch-out at the loop
+                    // end (the engine wraps first), so also compare the
+                    // cumulative recorded ticks across loop wraps.
+                    playhead >= end
+                        || (loop_len_ticks > 0
+                            && end > rec_start
+                            && wrap_count * loop_len_ticks + playhead.saturating_sub(rec_start)
+                                >= end - rec_start)
+                }) =>
                 {
                     punch_stop = true;
                 }
@@ -2628,6 +2696,7 @@ mod tests {
             },
             audio: Some(AudioTake {
                 journal: None,
+                journal_error: None,
                 samples: vec![0.25; 48_000 * 2],
                 started: true,
                 sample_rate: 48_000,
@@ -2673,6 +2742,7 @@ mod tests {
         app.current_project_path = Some(blocker.join("Song.overdaw.json"));
         let take = |v: f32| AudioTake {
             journal: None,
+            journal_error: None,
             samples: vec![v; 48_000 * 2],
             started: true,
             sample_rate: 48_000,
@@ -2775,6 +2845,7 @@ mod tests {
             },
             audio: Some(AudioTake {
                 journal: None,
+                journal_error: None,
                 samples: vec![0.25; 48_000 * 2],
                 started: true,
                 sample_rate: 48_000,
@@ -3438,6 +3509,7 @@ mod tests {
             },
             audio: Some(AudioTake {
                 journal: None,
+                journal_error: None,
                 samples: vec![0.1; 96_000 * 2],
                 started: true,
                 sample_rate: 48_000,
@@ -3663,6 +3735,7 @@ mod tests {
             },
             audio: Some(AudioTake {
                 journal: None,
+                journal_error: None,
                 samples: vec![0.1; 96_000 * 2],
                 started: true,
                 sample_rate: 48_000,
@@ -3719,6 +3792,7 @@ mod tests {
     fn input_overflow_is_padded_with_silence_to_keep_the_take_aligned() {
         let mut take = AudioTake {
             journal: None,
+            journal_error: None,
             samples: vec![0.5; 8],
             started: true,
             sample_rate: 48_000,
@@ -3795,6 +3869,7 @@ mod tests {
         ];
         let take = |v: f32| AudioTake {
             journal: None,
+            journal_error: None,
             samples: vec![v, v],
             started: true,
             sample_rate: 48_000,
@@ -3841,6 +3916,7 @@ mod tests {
         app.transport.playhead_tick = 0;
         let take = |frames: usize| AudioTake {
             journal: None,
+            journal_error: None,
             samples: vec![0.0; frames * 2],
             started: true,
             sample_rate: 48_000,

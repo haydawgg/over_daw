@@ -384,6 +384,15 @@ impl DawApp {
                                     &mut edited_params,
                                     &mut param_held,
                                 );
+                                if self.draw_gm_soundfont_controls(
+                                    ui,
+                                    track_id,
+                                    ClapPluginRole::Instrument,
+                                    cfg,
+                                    ui_time,
+                                ) {
+                                    discrete_edited = true;
+                                }
                             }
                         }
                     }
@@ -670,7 +679,8 @@ impl DawApp {
                 if let Some(cfg) =
                     crate::clap_ui::project_plugin_slot_mut(&mut self.project, MASTER, role)
                 {
-                    cfg.state_blob = blob.into();
+                    let merged = daw_plugins::merge_preset_state(&cfg.state_blob, &blob);
+                    cfg.state_blob = merged.into();
                 }
                 self.commit_edit(&before, crate::edit::Sync::CLAP);
                 if let Some(instance_id) = self
@@ -2657,7 +2667,10 @@ impl DawApp {
                 if let Some(cfg) =
                     crate::clap_ui::project_plugin_slot_mut(&mut self.project, track_id, role)
                 {
-                    cfg.state_blob = blob.into();
+                    // Same merge as the floating editor: a factory preset
+                    // changes parameters, never the loaded sample.
+                    let merged = daw_plugins::merge_preset_state(&cfg.state_blob, &blob);
+                    cfg.state_blob = merged.into();
                 }
                 self.commit_edit(&before, crate::edit::Sync::CLAP);
                 // Refresh the cached parameter listing for this instance.

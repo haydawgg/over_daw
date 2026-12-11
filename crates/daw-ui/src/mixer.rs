@@ -1192,10 +1192,12 @@ impl MixerView {
                                                 if show_fx {
                                                     ui.separator();
                                                     // A frozen track plays rendered audio; the
-                                                    // engine bypasses its filter and sends.
-                                                    if frozen {
-                                                        ui.disable();
-                                                    }
+                                                    // engine bypasses its filter and utility.
+                                                    // Scope the disabling to this section only:
+                                                    // `ui.disable()` here would also grey out
+                                                    // the output-bus picker and return sends
+                                                    // drawn below in the same `ui`.
+                                                    ui.add_enabled_ui(!frozen, |ui| {
                                                     let mut filter_changed = false;
                                                     if ui
                                                         .add(
@@ -1316,6 +1318,7 @@ impl MixerView {
                                                             },
                                                         );
                                                     }
+                                                    });
                                                 }
                                                 if !returns.is_empty() || !groups.is_empty() {
                                                     let mut routing_changed = false;

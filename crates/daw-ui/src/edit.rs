@@ -218,6 +218,9 @@ pub(crate) enum ParamGestureKey {
     ClapWindow,
     /// The device chain's inline parameter knobs.
     DeviceChain,
+    /// A hardware MIDI Learn CC sweep: every CC of one sweep folds into
+    /// a single undo step instead of one step per message.
+    MidiLearn,
 }
 
 #[cfg(test)]

@@ -410,6 +410,8 @@ impl DawApp {
                     if ui.checkbox(&mut enabled, &port).changed() {
                         self.panic_all_notes();
                         self.midi.set_port_enabled(&port, enabled);
+                        self.save_settings();
+                        self.sync_armed_track();
                     }
                 }
                 crate::theme::caption_fixed(ui, "MIDI outputs");

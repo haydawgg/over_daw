@@ -112,6 +112,7 @@ impl DawApp {
             return false;
         }
 
+        self.flush_midi_learn_gesture();
         self.snapshot_all_clap_states_into_project();
         let project = self.project.clone();
         let source = project.track(track_id).expect("checked track").clone();
@@ -122,6 +123,10 @@ impl DawApp {
                 .as_ref()
                 .map_or(48_000, |host| host.sample_rate),
             format: WavFormat::Float32,
+            // Freeze/bounce must include plug-in tails (a delay at high
+            // feedback reports many seconds); the engine already extends
+            // to the longer of configured and reported tails.
+            auto_plugin_tail: true,
             ..ExportConfig::default()
         };
         let dependencies = render_dependencies(&project, track_id);
@@ -264,7 +269,19 @@ impl DawApp {
                 // The stereo file already contains the source's pan. Compensate for
                 // the center of the new track's equal-power panner.
                 track.volume = std::f32::consts::SQRT_2;
-                track.sends = job.source.sends;
+                track.output_bus = job.source.output_bus;
+                // The bounced file bakes the source fader in, so copied
+                // sends become post-fader taps of the bounced track;
+                // keeping pre-fader would double-apply the fader change.
+                track.sends = job
+                    .source
+                    .sends
+                    .iter()
+                    .map(|send| daw_core::TrackSend {
+                        pre_fader: false,
+                        ..*send
+                    })
+                    .collect();
                 track.solo = job.source.solo;
                 let clip = self
                     .project

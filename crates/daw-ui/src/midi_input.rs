@@ -5,20 +5,32 @@ use daw_core::{MAX_MIDI_IN_PORTS, TaggedMidiEvent};
 use daw_engine::MultiMidiInputHost;
 use rtrb::Producer;
 
-/// Port bitmask for `port_name` within the enabled-ports order (slot index
-/// = position). `None` (all ports) and unknown names yield `0xFF` (omni).
-pub(crate) fn in_port_mask(enabled_ports: &[String], port_name: Option<&str>) -> u8 {
+/// Port bitmask for `port_name` from the backend's actual slot indices
+/// (`connected_ports`): slots are first-free and disconnect leaves holes,
+/// so a port's position in the enabled list is not its slot. `None` (all
+/// ports) and unknown names yield `0xFF` (omni).
+pub(crate) fn in_port_mask(connected_ports: &[(u8, String)], port_name: Option<&str>) -> u8 {
     port_name
-        .and_then(|name| enabled_ports.iter().position(|p| p == name))
-        .and_then(|index| 1_u8.checked_shl(index as u32))
+        .and_then(|name| {
+            connected_ports
+                .iter()
+                .find(|(_, connected)| connected == name)
+                .map(|(slot, _)| *slot)
+        })
+        .and_then(|slot| 1_u8.checked_shl(u32::from(slot)))
         .unwrap_or(0xFF)
 }
 
-/// Output slot index for `port_name` within the enabled-outputs order.
-pub(crate) fn out_port_index(enabled_ports: &[String], port_name: Option<&str>) -> Option<u8> {
-    port_name
-        .and_then(|name| enabled_ports.iter().position(|p| p == name))
-        .and_then(|index| u8::try_from(index).ok())
+/// Output slot index for `port_name` from the backend's actual slots.
+pub(crate) fn out_port_index(
+    connected_ports: &[(u8, String)],
+    port_name: Option<&str>,
+) -> Option<u8> {
+    let name = port_name?;
+    connected_ports
+        .iter()
+        .find(|(_, connected)| connected == name)
+        .map(|(slot, _)| *slot)
 }
 
 #[derive(Default)]
@@ -116,7 +128,7 @@ mod tests {
 
     #[test]
     fn port_helpers_map_enabled_order_and_default_to_omni() {
-        let enabled = vec!["Alpha".to_owned(), "Beta".to_owned()];
+        let enabled = vec![(0_u8, "Alpha".to_owned()), (1, "Beta".to_owned())];
         assert_eq!(in_port_mask(&enabled, None), 0xFF);
         assert_eq!(in_port_mask(&enabled, Some("Alpha")), 0b01);
         assert_eq!(in_port_mask(&enabled, Some("Beta")), 0b10);
@@ -124,5 +136,18 @@ mod tests {
         assert_eq!(out_port_index(&enabled, Some("Beta")), Some(1));
         assert_eq!(out_port_index(&enabled, Some("Missing")), None);
         assert_eq!(out_port_index(&enabled, None), None);
+    }
+
+    #[test]
+    fn port_helpers_use_backend_slots_with_holes() {
+        // Alpha (slot 0) disconnected: Beta stays in slot 1 even though
+        // it is now first in the enabled list. Mask/index must follow
+        // the slot, not the enabled position.
+        let connected = vec![(1_u8, "Beta".to_owned()), (3, "Delta".to_owned())];
+        assert_eq!(in_port_mask(&connected, Some("Beta")), 0b10);
+        assert_eq!(in_port_mask(&connected, Some("Delta")), 0b1000);
+        assert_eq!(in_port_mask(&connected, Some("Alpha")), 0xFF);
+        assert_eq!(out_port_index(&connected, Some("Beta")), Some(1));
+        assert_eq!(out_port_index(&connected, Some("Delta")), Some(3));
     }
 }

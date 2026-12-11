@@ -193,6 +193,8 @@ struct DawApp {
     frame_before: Option<Project>,
     /// The surface owning the current plug-in parameter gesture, if any.
     param_gesture: Option<edit::ParamGestureKey>,
+    /// UI time of the last MIDI Learn CC folded into the open gesture.
+    midi_learn_gesture_last: Option<f64>,
     /// Engine resyncs requested by this frame's widget edits (`edit.rs`).
     frame_sync: edit::Sync,
     current_project_path: Option<PathBuf>,
@@ -359,6 +361,7 @@ impl DawApp {
             gesture_in_progress: false,
             frame_before: None,
             param_gesture: None,
+            midi_learn_gesture_last: None,
             frame_sync: edit::Sync::NONE,
             current_project_path: None,
             project_generation: 0,
@@ -1301,6 +1304,9 @@ impl DawApp {
             self.set_status("Finish the current recording before undoing", true, ui_time);
             return;
         }
+        // A MIDI sweep in flight folds into one undo step first, so Undo
+        // pops the whole sweep instead of abandoning it mid-gesture.
+        self.flush_midi_learn_gesture();
         // A live-write session's `before` snapshot belongs to the pre-undo
         // project; abandon it instead of finishing against the undone one.
         self.auto_session = None;
@@ -1328,6 +1334,7 @@ impl DawApp {
             self.set_status("Finish the current recording before redoing", true, ui_time);
             return;
         }
+        self.flush_midi_learn_gesture();
         self.auto_session = None;
         self.auto_write_request = None;
         self.param_gesture = None;
@@ -1353,6 +1360,7 @@ impl DawApp {
             );
             return;
         }
+        self.flush_midi_learn_gesture();
         self.auto_session = None;
         self.auto_write_request = None;
         self.param_gesture = None;
@@ -1841,6 +1849,7 @@ impl eframe::App for DawApp {
         if self.track_render.is_some()
             || self.clip_process.is_some()
             || self.audio_to_midi.is_running()
+            || self.audio_to_midi.sf_download_active()
         {
             // Worker threads don't wake the UI, so check back for their results.
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
