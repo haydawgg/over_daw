@@ -13,7 +13,9 @@ use daw_core::{
 use daw_engine::clap_host::ClapTrackCommand;
 use eframe::egui;
 
-use crate::recording_journal::{FinishedJournal, TakeJournal};
+use crate::recording_journal::{
+    FinishedJournal, RecordingManifest, TakeJournal, manifest_path_for, write_manifest,
+};
 use crate::{DawApp, SelectedClip, app_settings};
 
 /// One recently played MIDI event kept for retrospective capture.
@@ -255,7 +257,17 @@ impl UnsavedTake {
     /// take was successfully adopted; a normal drop leaves the file for
     /// manual recovery after a crash.
     fn discard(mut self) {
+        // Explicit discard (or successful adoption): the transaction
+        // manifest goes too. `remove_recovery` alone (orphan/park paths)
+        // deliberately keeps it for startup reconciliation.
+        let manifest = self
+            .recovery
+            .as_ref()
+            .map(|journal| manifest_path_for(&journal.path));
         self.remove_recovery();
+        if let Some(manifest) = manifest {
+            let _ = std::fs::remove_file(manifest);
+        }
     }
 
     fn remove_recovery(&mut self) {
@@ -317,12 +329,14 @@ struct RecordingDestination {
     name: String,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct FinalizeSettings {
     start_tick: u64,
     offset_ms: f32,
     loop_span: Option<(u64, u64)>,
     input_counters: Option<(u64, u64)>,
+    /// Project file the take belongs to (for the transaction manifest).
+    project_path: Option<PathBuf>,
 }
 
 struct PublishedTake {
@@ -1126,6 +1140,7 @@ impl DawApp {
                     && region.length_ticks() == loop_len_ticks)
                     .then_some((region.start_tick, loop_len_ticks)),
                 input_counters,
+                project_path: self.current_project_path.clone(),
             };
             self.start_recording_finalization(stopped, settings, ui_time);
             if !self.recording.is_finalizing() {
@@ -1717,13 +1732,14 @@ impl DawApp {
     ) {
         let (start, batches) = mpsc::sync_channel::<Vec<StoppedTake>>(1);
         let (complete, finished) = mpsc::channel();
+        let worker_settings = settings.clone();
         let worker = std::thread::Builder::new()
             .name("recording-finalization".to_owned())
             .spawn(move || {
                 if let Ok(stopped) = batches.recv() {
                     let results = stopped
                         .into_iter()
-                        .filter_map(|take| finalize_take(take, &settings, true))
+                        .filter_map(|take| finalize_take(take, &worker_settings, true))
                         .collect();
                     let _ = complete.send(results);
                 }
@@ -1859,6 +1875,9 @@ impl DawApp {
         let before = self.project.clone();
         let mut warning = None;
         let mut landed = false;
+        // Landed takes keep their journal + manifest until the project
+        // edit is persisted in a recovery snapshot (see below).
+        let mut landed_takes: Vec<UnsavedTake> = Vec::new();
         for FinalizedTake {
             mut take,
             media,
@@ -1880,8 +1899,8 @@ impl DawApp {
                     ui_time,
                 ) {
                     Ok(()) => {
-                        take.discard();
                         landed = true;
+                        landed_takes.push(take);
                         continue;
                     }
                     Err(TakeCommitError::Orphan(path)) => {
@@ -1899,6 +1918,18 @@ impl DawApp {
         if landed {
             self.sync_audio_clips_to_engine();
             self.commit_recorded_edit(&before, crate::edit::Sync::NONE);
+            // Persist before releasing the journal/manifests: a crash from
+            // here on recovers placement from the snapshot instead of
+            // stranding the published WAV. If the snapshot could not be
+            // written, dropping the takes without discarding leaves both
+            // journal and manifest for startup reconciliation.
+            self.write_recovery_now(ui_time);
+            let persisted = self.recovery_snapshot_exists();
+            for take in landed_takes {
+                if persisted {
+                    take.discard();
+                }
+            }
         }
         if !self.recording.unsaved_takes.is_empty() {
             warning.get_or_insert_with(|| {
@@ -2250,8 +2281,9 @@ impl DawApp {
         );
         match result {
             Ok(()) => {
-                take.discard();
                 self.commit_recorded_edit(&before, crate::edit::Sync::NONE);
+                self.write_recovery_now(ui_time);
+                take.discard();
                 Ok(())
             }
             Err(TakeCommitError::Orphan(path)) => {
@@ -2898,6 +2930,26 @@ fn finalize_take(
                     None => err,
                 })
             }
+        }
+    }
+    // Transaction manifest: durable placement metadata for the published
+    // WAV, written before completion reaches the UI and removed only
+    // after the referencing project/snapshot is persisted (see
+    // `land_finalized_recordings`). Skipped without a journal (tests).
+    if let (Some(published), Some(journal)) = (&media, &recovery) {
+        let manifest = RecordingManifest {
+            published_path: published.path.clone(),
+            track_id,
+            start_tick: settings.start_tick,
+            sample_rate,
+            loop_span: settings.loop_span,
+            take_offsets: take_offsets.clone(),
+            project_path: settings.project_path.clone(),
+        };
+        if let Err(err) = write_manifest(&journal.path, &manifest) {
+            warning.get_or_insert_with(|| {
+                format!("Recording saved, but its recovery manifest could not be written: {err}")
+            });
         }
     }
     if stream_errors > 0 {
@@ -3574,6 +3626,7 @@ mod tests {
                 offset_ms: 0.0,
                 loop_span: None,
                 input_counters: None,
+                project_path: None,
             },
             0.0,
         );
