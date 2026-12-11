@@ -17,6 +17,8 @@ use std::sync::atomic::AtomicBool;
 
 use daw_core::{PPQ, clamp_bpm, snap_tick};
 
+use crate::fft::fft_magnitudes;
+
 use super::{AudioBuffer, Result, StemKind, check_cancelled, msg};
 #[cfg(feature = "onnx")]
 use crate::audio_to_midi::stems::ensure_model;
@@ -459,52 +461,6 @@ impl MelodicTranscriber for SpectralMelodicTranscriber {
             LOWEST_PITCH,
             config,
         ))
-    }
-}
-
-/// Iterative radix-2 FFT magnitudes (bins `0..len/2`) of a real signal.
-fn fft_magnitudes(input: &[f32], magnitudes: &mut [f32]) {
-    let n = input.len();
-    assert!(n.is_power_of_two());
-    let mut re: Vec<f32> = input.to_vec();
-    let mut im = vec![0.0_f32; n];
-    // Bit-reversal permutation.
-    let bits = n.trailing_zeros();
-    for i in 0..n {
-        let reversed = (i as u32).reverse_bits() >> (32 - bits);
-        let reversed = reversed as usize;
-        if reversed > i {
-            re.swap(i, reversed);
-            im.swap(i, reversed);
-        }
-    }
-    let mut len = 2_usize;
-    while len <= n {
-        let angle = -2.0 * std::f32::consts::PI / len as f32;
-        let (wlen_re, wlen_im) = (angle.cos(), angle.sin());
-        let mut i = 0;
-        while i < n {
-            let mut w_re = 1.0_f32;
-            let mut w_im = 0.0_f32;
-            for j in 0..len / 2 {
-                let u_re = re[i + j];
-                let u_im = im[i + j];
-                let v_re = re[i + j + len / 2] * w_re - im[i + j + len / 2] * w_im;
-                let v_im = re[i + j + len / 2] * w_im + im[i + j + len / 2] * w_re;
-                re[i + j] = u_re + v_re;
-                im[i + j] = u_im - v_im;
-                re[i + j + len / 2] = u_re - v_re;
-                im[i + j + len / 2] = u_im + v_im;
-                let next_re = w_re * wlen_re - w_im * wlen_im;
-                w_im = w_re * wlen_im + w_im * wlen_re;
-                w_re = next_re;
-            }
-            i += len;
-        }
-        len *= 2;
-    }
-    for (bin, slot) in magnitudes.iter_mut().enumerate() {
-        *slot = (re[bin] * re[bin] + im[bin] * im[bin]).sqrt();
     }
 }
 
@@ -1126,6 +1082,14 @@ mod tests {
         let pitches: Vec<u8> = notes.iter().map(|n| n.pitch).collect();
         assert!(pitches.contains(&69), "A4 transcribed, got {notes:?}");
         assert!(pitches.contains(&72), "C5 transcribed, got {notes:?}");
+        // Nothing far from the melody: a broken spectrum (e.g. a wrong FFT
+        // butterfly) still "finds" both pitches amid dozens of junk notes.
+        assert!(
+            pitches
+                .iter()
+                .all(|&p| p.abs_diff(69) <= 1 || p.abs_diff(72) <= 1),
+            "only the melody (±1 semitone) is transcribed, got {pitches:?}"
+        );
         let a4 = notes.iter().find(|n| n.pitch == 69).unwrap();
         assert!(a4.start_secs < 0.15, "A4 starts early: {}", a4.start_secs);
     }
