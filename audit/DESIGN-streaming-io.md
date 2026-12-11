@@ -3,6 +3,17 @@
 Status: proposed (2026-12-10). Each part ships on its own; 7.1 has the most
 user impact (a crash mid-take currently loses the whole take).
 
+**Update 2026-12-11 (pass 4):** stop is now asynchronous for audio. A named
+`recording-finalization` worker finishes the journal, applies the record
+offset, publishes the WAV and builds the decoded buffer; the UI polls a
+completion channel and shows “Finalizing recording…”. Project switching,
+save/close guards and tempo/loop locking cover the in-flight take. Published
+takes are parked rather than dropped if the project changed, and the worker
+never touches the live input ring. The full `AudioTake.samples` buffer still
+exists while recording, and committed clips are still decoded whole into
+`AudioBufferCache`; ownership by the disk writer and streamed playback remain
+open. See `REMEDIATION-2026-12-11-pass4.md`.
+
 **Update 2026-12-11 (pass 3):** a finished take's journal is now adopted
 into project media by moving the WAV instead of re-encoding it
 (`TakeJournal::finish_keep` flushes the unsent tail, finalizes the header,

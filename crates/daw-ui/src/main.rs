@@ -973,10 +973,12 @@ impl DawApp {
             Command::RemoveTrack { track_id } => self.engine_track_ids.retain(|&id| id != track_id),
             _ => {}
         }
-        // While a take records, loop/tempo commands carry the values locked
-        // at record start (see `recording::TimingLock`).
+        // While a take records or finalizes, loop/tempo commands carry the
+        // values locked at record start (see `recording::TimingLock`).
         let cmd = match &self.recording.timing_lock {
-            Some(lock) if self.recording.session.is_some() => lock.pin(cmd),
+            Some(lock) if self.recording.session.is_some() || self.recording.is_finalizing() => {
+                lock.pin(cmd)
+            }
             _ => cmd,
         };
         let mut overflowed = false;
@@ -1854,6 +1856,10 @@ impl eframe::App for DawApp {
         let ui_time = ctx.input(|i| i.time);
         self.last_ui_time = ui_time;
         self.drain_engine_queues(dt);
+        self.poll_recording_finalization(ui_time);
+        if self.recording.is_finalizing() {
+            ctx.request_repaint_after(Duration::from_millis(33));
+        }
         if self.clap.sync_pending {
             self.sync_clap_plugins_to_engine(None);
         } else if self.clap.mount_backlog {

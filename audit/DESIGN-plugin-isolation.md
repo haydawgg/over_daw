@@ -3,6 +3,20 @@
 Status: proposed (2026-12-10). Interim probe first; out-of-process hosting
 is the end state and a separate project.
 
+**Update 2026-12-11 (pass 4):** the in-process transport was corrected
+before it is considered for integration. It now moves preallocated blocks
+through two bounded SPSC rings (capture → host request → host result →
+client), so no `UnsafeCell` or `&mut Slot` aliasing remains. The client uses
+a fixed processing quantum and reports two quanta of latency; variable
+callback slices are buffered across quanta, late results are recycled,
+missed deadlines are zero-filled and counted, and the host wake is a sticky
+`Thread::unpark` token rather than a condition variable. Releases reserve
+16 of the 64 event slots and an unrepresentable release burst becomes one
+global reset. The crash test waits on the host-exit channel with a bounded
+deadline, not sleeps. This is still a **test transport with a Rust host
+thread**, not crash protection: the child process and shared-memory
+milestones below remain open.
+
 ## Problem
 
 Third-party CLAP plug-ins load, activate, process and draw inside the DAW
@@ -49,15 +63,14 @@ destroy. The parent waits with a timeout (10 s) and records the result.
 One **host process per plug-in instance** (option: per vendor, to share
 memory) running the existing `clap_host` code without eframe.
 
-- **Audio:** a shared-memory region per instance holding input/output
-  buffers for one block plus a header (frames, steady time, transport, event
-  count, event payload area). The audio thread writes inputs and events,
-  signals the host (Windows: auto-reset event; Linux: futex; macOS:
-  semaphore), and waits for completion with a **deadline** of a fraction of
-  the block period. On deadline miss it outputs silence for that node,
-  counts an overrun, and keeps going: a slow plug-in degrades only itself.
-  This adds one block of latency per out-of-process node, reported as plug-in
-  latency so PDC (and the RoutingPlan, 5.1) compensates it.
+- **Audio:** a shared-memory region per instance holding three preallocated
+  block slots plus a pointer-free header (frames, steady time, transport,
+  event count, event payload area). The audio thread writes input block *N*
+  and reads output block *N−2*; it posts a wake token and never waits. The
+  host processes queued blocks and returns them. Missing deadlines output
+  silence for that node, count an overrun, and keep going: a slow plug-in
+  degrades only itself. This adds two processing quanta of latency per
+  out-of-process node, reported to PDC (and the RoutingPlan, 5.1).
 - **Control:** parameters, state save/load, latency/tail changes and GUI
   open/close travel over the 7.3 JSON-lines channel. Parameter changes from
   automation use the shared-memory event area so they stay sample-accurate.
@@ -97,20 +110,23 @@ can be built in independently testable milestones.
 The "signal and wait with a deadline" sketch above still blocks the audio
 callback for up to the deadline. Prefer a **pipelined** exchange instead:
 
-- Each out-of-process node owns a shared-memory ring of **two** block slots
-  (`[Slot; 2]`, each: header + input/output planes for `MAX_BLOCK_FRAMES`
-  per port + a fixed event area). Block *N* writes inputs into slot
-  `N % 2` and **reads outputs of block N−1** from the other slot; it never
-  waits. The host process processes slot *N* while the DAW renders *N+1*.
-- Cost: exactly one block of extra latency per isolated node, reported to
-  PDC as plug-in latency (so it composes with the routing plan, 5.1).
-  Block size changes re-negotiate the slot layout off the audio thread.
-- Wake-up: the audio thread only posts (Windows `SetEvent` / Linux futex
-  wake / macOS `semaphore_signal`) — non-blocking calls. The host thread
-  blocks on its side.
-- If slot N−1 is not marked complete when needed (host late or dead): output
-  silence (or dry pass-through for effects), bump an overrun counter in
-  telemetry, never block. Three consecutive misses mark the node *stalled*.
+- The corrected in-process prototype uses a **fixed processing quantum**
+  and three owned blocks: one capture block, one in the request ring, one
+  in the result/playback path. Variable host callback slices are buffered
+  into and out of quanta. The host gets a full quantum of scheduling time
+  after capture; the client reads block *N* two quanta after it was
+  captured. A shared-memory child should keep this same protocol.
+- Cost: two quanta of extra latency per isolated node, reported to PDC as
+  plug-in latency (so it composes with the routing plan, 5.1). Use a
+  128–512-frame quantum; the client never changes allocation size on the
+  audio thread.
+- Wake-up: the audio thread only posts a sticky wake token (`Thread::unpark`
+  in the prototype; Windows `SetEvent` / Linux futex wake / macOS
+  `semaphore_signal` for the child) — non-blocking, no mutex.
+- If the result for a playback quantum is missing (host late or dead):
+  output silence (or dry pass-through for effects), bump an overrun counter
+  in telemetry, never block. Three consecutive misses mark the node
+  *stalled*; priming is not a miss.
 - Events: fixed-capacity event area per slot (same reserve rule as
   `RELEASE_RESERVE`); overflow drops non-release events and counts them.
 - No allocation, lock or syscall other than the post on the audio path;
@@ -139,9 +155,9 @@ thread with timeouts, exactly where the in-process equivalents run today.
 
 | Cost | Expectation | Gate |
 |---|---|---|
-| Extra latency | 1 block (e.g. 128–512 frames) per isolated node | reported via PDC |
+| Extra latency | 2 quanta (e.g. 256–1024 frames) per isolated node | reported via PDC |
 | CPU per node | context switch + 2 copies of the block | < 3 % of one core at 128 frames, 48 kHz |
-| Memory per node | process (~10–40 MB) + 2 slots | per-vendor process option if needed |
+| Memory per node | process (~10–40 MB) + 3 slots | per-vendor process option if needed |
 | Glitch on crash | ≤ 2 blocks of silence on that node only | test plug-in |
 
 ### Compatibility risks
@@ -167,15 +183,16 @@ thread with timeouts, exactly where the in-process equivalents run today.
    behind the `test-plugins` feature; `overdaw-clap` forwards the feature
    (`cargo build -p overdaw-clap --features test-plugins`). Never enabled by
    the DAW build. A factory test checks the ids.
-2. **Client ring + fake host thread** — **landed (transport level)**:
-   `daw-engine/src/plugin_isolation.rs` implements the two-slot pipelined
-   exchange (fixed audio planes + fixed event area + state/sequence
-   atomics), an in-process host thread, one-block latency reporting,
-   overrun/stall counters, and event overflow accounting. Tests cover a
-   bit-identical Chorus render through the ring, exact one-block delay,
-   event round trip/overflow, a slow host (client never waits) and a
-   panicking host (silence + stalled, caller survives). Not yet wired into
-   `graph.rs`; that is the first half of milestone 3.
+2. **Client ring + fake host thread** — **landed and corrected (pass 4)**:
+   `daw-engine/src/plugin_isolation.rs` implements three owned blocks moving
+   through two bounded SPSC rings, a fixed processing quantum, an in-process
+   host thread, two-quantum latency reporting, overrun/stall counters, and
+   release-reserved event overflow accounting. There is no `UnsafeCell` and
+   no custom `unsafe`. Tests cover a bit-identical Chorus render through the
+   ring across irregular callback sizes, exact latency, event order/overflow,
+   a slow host (client never waits), a panicking host (silence + stalled,
+   caller survives), repeated start/stop, and a host-exit wait with no sleeps.
+   Not yet wired into `graph.rs`; the child process remains milestone 3.
 3. **`overdaw-plugin-host` child** using the same ring over real shared
    memory; JSON-lines control plane; opt-in per plug-in toggle.
 4. Crash/hang handling + Reload UI; probe failures default to isolated.

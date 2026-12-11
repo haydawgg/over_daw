@@ -1,12 +1,15 @@
 # Design — Compiled Routing Plan (Plan 5.1)
 
-Status: **latency model live (2026-12-11, pass 2).** The mixer computes the
-path model below every block (`graph.rs::path_latencies`) and applies
-per-node output-edge and per-send-edge compensation; the stage maxima are
-gone. `routing_plan.rs` remains the off-thread compiler and is
-cross-checked against the live table in tests. Still open from this design:
-walking a precompiled flat plan instead of the per-block bitmask sort, and
-post-compensation master sidechain taps.
+Status: **latency model live; master sidechain aligned (pass 4).** The mixer
+computes the path model below every block (`graph.rs::path_latencies`) and
+applies per-node output-edge and per-send-edge compensation; the stage maxima
+are gone. `routing_plan.rs` remains the off-thread compiler and is
+cross-checked against the live table in tests. Master-insert sidechain taps
+are now re-timed from the source's output to each insert's input, including
+earlier master insert latency. Still open from this design: walking a
+precompiled flat plan instead of the per-block bitmask sort, and a sample-level
+audit of every track/group/return sidechain tap (the master path is covered by
+`master_sidechain_tap_is_retimed_to_the_master_arrival`).
 
 ## Goal
 

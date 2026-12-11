@@ -840,9 +840,19 @@ impl AudioBufferCache {
         let tempo = project.tempo_map();
 
         for track in project.tracks.iter().take(MAX_TRACKS) {
+            if clips.len() >= daw_core::MAX_SCHEDULED_AUDIO_CLIPS {
+                break;
+            }
             for clip in track.playback_audio_clips() {
                 if clip.muted || !include(track, clip) {
                     continue;
+                }
+                // Do not build a per-clip request list larger than the
+                // remaining global schedule budget: an oversized (recovered)
+                // project must fail soft, never allocate an unbounded Vec.
+                let remaining = daw_core::MAX_SCHEDULED_AUDIO_CLIPS.saturating_sub(clips.len());
+                if remaining == 0 {
+                    break;
                 }
                 let path = Path::new(&clip.file_path);
                 let source = if let Some(source) = self.entries.get(path) {
@@ -875,6 +885,7 @@ impl AudioBufferCache {
                             clip.length_ticks
                                 .div_ceil(cycle)
                                 .clamp(1, daw_core::MAX_LOOP_ITERATIONS_PER_CLIP)
+                                .min(remaining as u64)
                         } else {
                             1
                         };

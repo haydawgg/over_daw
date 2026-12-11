@@ -507,6 +507,14 @@ struct TrackMixer {
     /// Frames accumulated into the channels' `master_sc_*` buffers for the
     /// current outer chunk (see `begin_master_sidechain_chunk`).
     master_sc_frames: usize,
+    /// One re-timing line per master insert. A master sidechain tap is
+    /// captured at the source's output time; these lines delay it to the
+    /// insert's input (master arrival plus every earlier master insert's
+    /// latency), so a ducking trigger hears the same audio it affects.
+    master_sc_delays: [CompensationDelay; daw_core::MAX_TRACK_EFFECTS],
+    /// Source track selected for each master delay line. A routing change
+    /// resets the line so samples from the previous source cannot bleed in.
+    master_sc_sources: [u64; daw_core::MAX_TRACK_EFFECTS],
     clap_rack: ClapPluginRack,
     audio_clips: AudioClips,
     scratch_l: Vec<f32>,
@@ -591,6 +599,12 @@ impl TrackMixer {
             send_scratch_r: vec![0.0; MAX_BLOCK_FRAMES],
             sc_scratch_r: vec![0.0; MAX_BLOCK_FRAMES],
             master_sc_frames: 0,
+            // Sized for the longest path plus the whole master insert rack;
+            // allocated with the engine, never on the audio callback.
+            master_sc_delays: std::array::from_fn(|_| {
+                CompensationDelay::new(MAX_PATH_LATENCY + MAX_CHAIN_LATENCY)
+            }),
+            master_sc_sources: [0; daw_core::MAX_TRACK_EFFECTS],
             clap_rack: ClapPluginRack::new(MAX_BLOCK_FRAMES),
             audio_clips: AudioClips::Prepared(Box::default()),
             scratch_l: vec![0.0; MAX_BLOCK_FRAMES],
@@ -1305,6 +1319,12 @@ impl TrackMixer {
             self.stem_taps[self.stem_tap_count] = id;
             self.stem_tap_count += 1;
         }
+        // Master inserts (and therefore their sidechain taps) are skipped
+        // during stem renders; do not replay stale taps when they resume.
+        for line in &mut self.master_sc_delays {
+            line.reset();
+        }
+        self.master_sc_sources = [0; daw_core::MAX_TRACK_EFFECTS];
     }
 
     fn stem_taps_active(&self) -> bool {
@@ -1321,6 +1341,10 @@ impl TrackMixer {
         for channel in &mut self.channels {
             channel.reset_delays();
         }
+        for line in &mut self.master_sc_delays {
+            line.reset();
+        }
+        self.master_sc_sources = [0; daw_core::MAX_TRACK_EFFECTS];
         self.metronome.clear_delay();
     }
 
@@ -3047,14 +3071,16 @@ impl AudioEngine {
                 // Master-bus inserts run before the master gain, so the click (mixed in below, delayed
                 // by the full output latency) is never colored by them.
                 // Master inserts get the same sidechain tap treatment as
-                // track inserts: their source track's pre-compensation tap is
-                // copied before the effect consumes it. The tap is the
-                // per-channel accumulation across this chunk's sub-slices
-                // (`master_sc_*`), not `sc_tap_*`, which holds only the last
-                // sub-slice. (The tap is pre-compensation like every track
-                // tap, so with latent stages it triggers ahead of the
-                // compensated master sum by the source's alignment; making
-                // it post-alignment is part of the RoutingPlan work.)
+                // track inserts: their source track's tap is copied before
+                // the effect consumes it. The tap is the per-channel
+                // accumulation across this chunk's sub-slices (`master_sc_*`),
+                // not `sc_tap_*`, which holds only the last sub-slice.
+                //
+                // The tap is captured at the source's output time. Delay it
+                // to this insert's input (the compensated master arrival plus
+                // every earlier master insert) with one line per master slot,
+                // so a compressor's detector hears the same audio it ducks.
+                let master_paths = self.mixer.path_latencies();
                 for fx_index in 0..daw_core::MAX_TRACK_EFFECTS {
                     let source_id = self
                         .mixer
@@ -3068,11 +3094,31 @@ impl AudioEngine {
                     });
                     match src_index.flatten() {
                         Some(src_index) => {
+                            let source_delay = master_paths
+                                .master
+                                .saturating_sub(master_paths.out_time[src_index])
+                                as usize;
+                            let insert_delay = self
+                                .mixer
+                                .clap_rack
+                                .effect_input_latency(daw_core::MASTER_BUS_ID, fx_index);
+                            let align = source_delay.saturating_add(insert_delay);
+                            if self.mixer.master_sc_sources[fx_index] != source_id {
+                                // A routing change must not replay the
+                                // previous source's samples.
+                                self.mixer.master_sc_delays[fx_index].reset();
+                                self.mixer.master_sc_sources[fx_index] = source_id;
+                            }
                             self.mixer.sc_scratch_l[..chunk_frames].copy_from_slice(
                                 &self.mixer.channels[src_index].master_sc_l[..chunk_frames],
                             );
                             self.mixer.sc_scratch_r[..chunk_frames].copy_from_slice(
                                 &self.mixer.channels[src_index].master_sc_r[..chunk_frames],
+                            );
+                            self.mixer.master_sc_delays[fx_index].process(
+                                align,
+                                &mut self.mixer.sc_scratch_l[..chunk_frames],
+                                &mut self.mixer.sc_scratch_r[..chunk_frames],
                             );
                             self.mixer.clap_rack.process_effect_at(
                                 daw_core::MASTER_BUS_ID,
@@ -3087,15 +3133,24 @@ impl AudioEngine {
                                 )),
                             );
                         }
-                        None => self.mixer.clap_rack.process_effect_at(
-                            daw_core::MASTER_BUS_ID,
-                            fx_index,
-                            &mut self.scratch_left,
-                            &mut self.scratch_right,
-                            chunk_frames,
-                            Some(&master_transport),
-                            None,
-                        ),
+                        None => {
+                            // Do not replay an old source's delayed samples
+                            // after the sidechain is cleared or its track is
+                            // removed.
+                            if self.mixer.master_sc_sources[fx_index] != 0 {
+                                self.mixer.master_sc_delays[fx_index].reset();
+                                self.mixer.master_sc_sources[fx_index] = 0;
+                            }
+                            self.mixer.clap_rack.process_effect_at(
+                                daw_core::MASTER_BUS_ID,
+                                fx_index,
+                                &mut self.scratch_left,
+                                &mut self.scratch_right,
+                                chunk_frames,
+                                Some(&master_transport),
+                                None,
+                            )
+                        }
                     }
                 }
                 let latency = self.output_latency_frames();
@@ -7280,6 +7335,125 @@ mod tests {
             peak_range(&leaked, 0, 48_000) < 0.01,
             "sidechain signal leaked into the pad output"
         );
+    }
+
+    #[test]
+    fn master_sidechain_tap_is_retimed_to_the_master_arrival() {
+        use crate::clap_host::LoadedClapPlugin;
+
+        let mut project = Project::demo_4bar();
+        project.transport.loop_region.enabled = false;
+        project.master_volume = 1.0;
+        let source = project.tracks[0].id;
+        let nested = project.add_track("Nested").unwrap();
+        let inner = project.add_group_track("Inner").unwrap();
+        let outer = project.add_group_track("Outer").unwrap();
+        assert!(project.set_output_bus(nested, Some(inner)));
+        assert!(project.set_output_bus(inner, Some(outer)));
+
+        let entry = crate::clap_host::tests::load_latency_entry();
+        let mut loaded = Vec::new();
+        let mut nodes = Vec::new();
+        for group in [inner, outer] {
+            let (plugin, node) = LoadedClapPlugin::load_from_entry(
+                &entry,
+                "/virtual/latency.clap",
+                "org.overdaw.test.latency",
+                "Test Delay",
+                ClapPluginRole::Effect(0),
+                48_000,
+                MAX_BLOCK_FRAMES,
+                None,
+            )
+            .unwrap();
+            loaded.push(plugin);
+            nodes.push((group, node));
+        }
+        let (master_latency_plugin, master_latency_node) = LoadedClapPlugin::load_from_entry(
+            &entry,
+            "/virtual/latency.clap",
+            "org.overdaw.test.latency",
+            "Test Delay",
+            ClapPluginRole::Effect(0),
+            48_000,
+            MAX_BLOCK_FRAMES,
+            None,
+        )
+        .unwrap();
+        let (master_plugin, master_node) = LoadedClapPlugin::load_from_path(
+            std::path::Path::new(crate::clap_host::BUILTIN_BUNDLE_PATH),
+            "org.overdaw.compressor",
+            "",
+            ClapPluginRole::Effect(1),
+            48_000,
+            MAX_BLOCK_FRAMES,
+            None,
+        )
+        .unwrap();
+        loaded.push(master_latency_plugin);
+        loaded.push(master_plugin);
+
+        let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+        for (track_id, node) in nodes {
+            channels
+                .clap_cmd_tx
+                .push(ClapTrackCommand::SetNode {
+                    track_id,
+                    role: ClapPluginRole::Effect(0),
+                    node: Some(node),
+                })
+                .unwrap();
+        }
+        channels
+            .clap_cmd_tx
+            .push(ClapTrackCommand::SetNode {
+                track_id: daw_core::MASTER_BUS_ID,
+                role: ClapPluginRole::Effect(0),
+                node: Some(master_latency_node),
+            })
+            .unwrap();
+        channels
+            .clap_cmd_tx
+            .push(ClapTrackCommand::SetNode {
+                track_id: daw_core::MASTER_BUS_ID,
+                role: ClapPluginRole::Effect(1),
+                node: Some(master_node),
+            })
+            .unwrap();
+        channels
+            .clap_cmd_tx
+            .push(ClapTrackCommand::SetSidechain {
+                track_id: daw_core::MASTER_BUS_ID,
+                role: ClapPluginRole::Effect(1),
+                source_track_id: Some(source),
+            })
+            .unwrap();
+        channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+        let mut output = vec![0.0_f32; MAX_BLOCK_FRAMES * 2];
+        engine.render_interleaved_f32(&mut output, 2);
+        assert_eq!(engine.output_latency_frames(), 74 + 37);
+        assert_eq!(
+            engine.mixer.master_sc_delays[1].delay_frames(),
+            74 + 37,
+            "the tap lands at the second insert's input, behind the first insert"
+        );
+        channels
+            .clap_cmd_tx
+            .push(ClapTrackCommand::SetSidechain {
+                track_id: daw_core::MASTER_BUS_ID,
+                role: ClapPluginRole::Effect(1),
+                source_track_id: None,
+            })
+            .unwrap();
+        let mut output = vec![0.0_f32; MAX_BLOCK_FRAMES * 2];
+        engine.render_interleaved_f32(&mut output, 2);
+        assert_eq!(
+            engine.mixer.master_sc_delays[1].delay_frames(),
+            0,
+            "clearing the sidechain must discard the old source's delay history"
+        );
+        drop(engine);
+        drop(loaded);
     }
 
     #[test]
