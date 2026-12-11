@@ -244,6 +244,18 @@ impl DawApp {
                 stale += 1;
                 continue;
             }
+            // Applicability first: a track frozen (or clip removed) while
+            // the worker rendered makes `audio_clip_mut` refuse. Dropping
+            // `output` here deletes its temp file, so stale completions
+            // never orphan a kept WAV in the Recordings folder.
+            if self
+                .project
+                .audio_clip_mut(output.track_id, output.clip.id)
+                .is_none()
+            {
+                stale += 1;
+                continue;
+            }
             let path = match output.file.keep() {
                 Ok(path) => path,
                 Err(error) => {
@@ -259,10 +271,20 @@ impl DawApp {
                 stale += 1;
                 continue;
             };
+            let old_offset_secs = clip.offset_secs;
             clip.file_path = path.to_string_lossy().into_owned();
             clip.offset_secs = 0.0;
             clip.source_window_secs = Some(duration);
-            if matches!(
+            if matches!(process, ClipProcess::Normalize) {
+                // Markers pin absolute source positions in the OLD file;
+                // rebase them into the normalized file (which starts at 0)
+                // and prune any that fall outside it.
+                for marker in &mut clip.warp_markers {
+                    marker.source_secs -= old_offset_secs;
+                }
+                clip.warp_markers
+                    .retain(|marker| marker.source_secs > 0.0 && marker.source_secs < duration);
+            } else if matches!(
                 process,
                 ClipProcess::Reverse | ClipProcess::Pitch(_) | ClipProcess::Stretch(_)
             ) {
@@ -494,5 +516,113 @@ mod tests {
             .find(|c| c.id == id)
             .unwrap();
         assert_eq!(clip.file_path, "take.wav", "frozen clip untouched");
+    }
+
+    #[test]
+    fn normalize_rebases_warp_markers_into_new_file_coords() {
+        let mut app = crate::DawApp::new();
+        let track = app.project.tracks[0].id;
+        let id = app
+            .project
+            .add_audio_clip(track, "Take", "take.wav", 0, 960)
+            .unwrap();
+        app.audio_cache.insert("take.wav", source(2_000));
+        {
+            let clip = app.project.audio_clip_mut(track, id).unwrap();
+            clip.offset_secs = 0.5;
+            clip.source_window_secs = Some(1.0);
+            clip.warp_markers = vec![
+                daw_core::WarpMarker {
+                    source_secs: 0.4, // before the window: pruned
+                    offset_ticks: 240,
+                },
+                daw_core::WarpMarker {
+                    source_secs: 1.0, // inside: rebased to 0.5
+                    offset_ticks: 480,
+                },
+                daw_core::WarpMarker {
+                    source_secs: 1.75, // after the window: pruned
+                    offset_ticks: 720,
+                },
+            ];
+        }
+        app.request_clip_process(ClipProcess::Normalize, &[(track, id)], 0.0);
+        assert!(app.clip_process.is_some(), "job queued");
+        for _ in 0..300 {
+            app.poll_clip_process(0.1);
+            if app.clip_process.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.clip_process.is_none(), "job completed");
+        let clip = app.project.audio_clip(track, id).unwrap();
+        assert_eq!(clip.offset_secs, 0.0);
+        assert_eq!(clip.source_window_secs, Some(1.0));
+        assert_eq!(
+            clip.warp_markers.len(),
+            1,
+            "out-of-window markers pruned, got {:?}",
+            clip.warp_markers
+        );
+        assert!(
+            (clip.warp_markers[0].source_secs - 0.5).abs() < 1e-9,
+            "marker rebased by -old_offset (1.0 -> 0.5), got {}",
+            clip.warp_markers[0].source_secs
+        );
+        assert_eq!(clip.warp_markers[0].offset_ticks, 480);
+    }
+
+    #[test]
+    fn frozen_stale_completion_deletes_rendered_file() {
+        let mut app = crate::DawApp::new();
+        let track = app.project.tracks[0].id;
+        let id = app
+            .project
+            .add_audio_clip(track, "Take", "take.wav", 0, 960)
+            .unwrap();
+        app.audio_cache.insert("take.wav", source(2_000));
+        let dir = crate::recording::recordings_dir(None);
+        let wav_names = |dir: &std::path::Path| {
+            let mut names = std::collections::HashSet::new();
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.extension().is_some_and(|ext| ext == "wav") {
+                        names.insert(path);
+                    }
+                }
+            }
+            names
+        };
+        let before = wav_names(&dir);
+        app.request_clip_process(ClipProcess::Reverse, &[(track, id)], 0.0);
+        assert!(app.clip_process.is_some(), "job queued");
+        // Wait for the worker's rendered file to appear.
+        let mut rendered_path = None;
+        for _ in 0..200 {
+            if let Some(path) = wav_names(&dir).difference(&before).next() {
+                rendered_path = Some(path.clone());
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let rendered_path = rendered_path.expect("worker wrote its render file");
+        // Freeze while the result is in flight, then poll it in.
+        let rendered_clip = app.project.audio_clip(track, id).unwrap().clone();
+        app.project.track_mut(track).unwrap().frozen = Some(rendered_clip);
+        for _ in 0..300 {
+            app.poll_clip_process(0.1);
+            if app.clip_process.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.clip_process.is_none(), "job completed");
+        assert!(
+            !rendered_path.exists(),
+            "stale frozen completion must delete its render, not keep it: {rendered_path:?}"
+        );
+        let _ = std::fs::remove_file(&rendered_path);
     }
 }
