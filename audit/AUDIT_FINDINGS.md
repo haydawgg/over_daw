@@ -38,6 +38,9 @@
   - Audio ports are mapped once at activation: the `IS_MAIN` port is main wherever it sits, two
     unflagged leading mono ports are read as split stereo, and the sidechain is the first other input.
   - The export dialog exposes the opt-in plug-in auto-tail toggle (off by default).
+- **2026-12-10:** Release assets GitHub publishes no digest for (Surge XT, Odin 2, ChowKick,
+  clap-info) have SHA-256 pins in `plugins/free-clap-plugins.json`; the installer verifies against
+  every available checksum (GitHub and pinned) and only warns for assets with neither.
 
 ## Still open
 
@@ -46,7 +49,3 @@ Load, activate, `process()`, GUI and teardown of third-party plug-ins run inside
 and on its audio callback. A crashing or hanging plug-in takes down or wedges the app.
 Fix: out-of-process hosting. Deferred by decision; built-ins are unaffected.
 
-### P2 — Plug-in installer cannot verify older release assets
-GitHub publishes asset digests only for newer uploads. The installer warns and installs
-unverified when no digest exists. Fix: pin per-release checksums in `plugins/free-clap-plugins.json`. Needs the real
-release files to hash, so it is left for a pass with network access.
