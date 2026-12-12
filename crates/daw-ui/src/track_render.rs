@@ -266,13 +266,35 @@ impl DawApp {
                 // The bounced file bakes the source fader in, so copied
                 // sends become post-fader taps of the bounced track;
                 // keeping pre-fader would double-apply the fader change.
+                // Level parity at the bounce instant: the file carries
+                // the source's volume × equal-power pan gains, while an
+                // original pre-fader tap carried neither — divide those
+                // sends by the baked gain (average pan law; a single
+                // level cannot match both channels of a panned source,
+                // and unity at center pan is exact) so the return hears
+                // the same level it did before the bounce. Post-fader
+                // sends already match the baked signal 1:1.
+                let pan_avg_gain = {
+                    let angle =
+                        (job.source.pan.clamp(-1.0, 1.0) + 1.0) * 0.5 * std::f32::consts::FRAC_PI_2;
+                    0.5 * (angle.cos() + angle.sin())
+                };
+                let baked_gain = job.source.volume * pan_avg_gain;
                 track.sends = job
                     .source
                     .sends
                     .iter()
-                    .map(|send| daw_core::TrackSend {
-                        pre_fader: false,
-                        ..*send
+                    .map(|send| {
+                        let level = if send.pre_fader && baked_gain > 1e-6 {
+                            (send.level / baked_gain).clamp(0.0, 1.0)
+                        } else {
+                            send.level
+                        };
+                        daw_core::TrackSend {
+                            pre_fader: false,
+                            level,
+                            ..*send
+                        }
                     })
                     .collect();
                 track.solo = job.source.solo;
@@ -400,6 +422,76 @@ mod tests {
             app.project.track(tapped_id).unwrap().frozen.is_none(),
             "stale freeze (sidechain source changed) must be discarded"
         );
+    }
+
+    #[test]
+    fn bounce_converts_pre_fader_sends_at_source_level() {
+        // The bounced file bakes the source fader+pan in, so a copied
+        // pre-fader send (which originally heard the unscaled signal)
+        // must be re-leveled by the baked gain to keep parity at the
+        // bounce instant; post-fader sends pass through unchanged.
+        let mut app = DawApp::new();
+        app.project = Project::demo_4bar();
+        let source_id = app.project.tracks[0].id;
+        let ret = app.project.add_return_track("Verb").unwrap();
+        {
+            let track = app.project.track_mut(source_id).unwrap();
+            track.volume = 0.8;
+            track.pan = 0.0;
+            track.sends = vec![
+                daw_core::TrackSend {
+                    return_id: ret,
+                    level: 0.4,
+                    pre_fader: true,
+                },
+                daw_core::TrackSend {
+                    return_id: ret,
+                    level: 0.3,
+                    pre_fader: false,
+                },
+            ];
+        }
+        let source = daw_core::Track::clone(app.project.track(source_id).unwrap());
+        let dependencies = render_dependencies(&app.project, source_id);
+        let dir = tempfile::tempdir().unwrap();
+        let file = tempfile::NamedTempFile::new_in(dir.path())
+            .unwrap()
+            .into_temp_path();
+        let audio = Arc::new(DecodedAudio::from_channels(
+            8_000,
+            vec![0.0; 16],
+            vec![0.0; 16],
+            Vec::new(),
+        ));
+        let (sender, result) = mpsc::channel();
+        sender.send(Ok(RenderedTrack { file, audio })).ok().unwrap();
+        app.track_render = Some(TrackRenderJob {
+            source,
+            dependencies,
+            tempo: app.project.tempo_map(),
+            signature: app.project.transport.time_signature,
+            mode: TrackRenderMode::Bounce,
+            result,
+        });
+        app.poll_track_render(1.0);
+        let bounced = app
+            .project
+            .tracks
+            .iter()
+            .find(|t| t.id != source_id && t.sends.len() == 2)
+            .expect("bounced track exists");
+        assert_eq!(bounced.sends.len(), 2);
+        // Center pan law is √2/2 per channel; baked gain = 0.8 × √2/2.
+        let expected = 0.4_f32 / (0.8 * std::f32::consts::FRAC_1_SQRT_2);
+        let pre = bounced.sends[0];
+        assert!(!pre.pre_fader, "copied sends are post-fader taps");
+        assert!(
+            (pre.level - expected).abs() < 1e-6,
+            "pre-fader send re-leveled to parity: {} vs {expected}",
+            pre.level
+        );
+        assert_eq!(bounced.sends[1].level, 0.3, "post-fader send unchanged");
+        assert!(!bounced.sends[1].pre_fader);
     }
 
     /// Rendered-audio check: a delay tail longer than the fixed 1.5 s

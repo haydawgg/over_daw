@@ -375,6 +375,20 @@ impl Kernel for Drums {
         (mask as f32).to_bits()
     }
 
+    fn tail_frames(&self, params: &[f32]) -> u32 {
+        // Longest voice decay among the pieces (all calibrated to
+        // −60 dB over their decay time): crash is fixed at 1.8 s and
+        // dominates unless kick/hat decays are dialed past it.
+        let secs = params
+            .get(KICK_DECAY)
+            .copied()
+            .unwrap_or(0.45)
+            .max(params.get(SNARE_DECAY).copied().unwrap_or(0.2))
+            .max(params.get(HAT_DECAY).copied().unwrap_or(0.45))
+            .max(1.8);
+        (secs * self.sample_rate).ceil() as u32
+    }
+
     fn render(&mut self, params: &[f32], left: &mut [f32], right: &mut [f32]) {
         self.params.copy_from_slice(&params[..PARAMS.len()]);
         let p = self.params;

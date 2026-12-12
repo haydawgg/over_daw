@@ -173,6 +173,14 @@ impl Kernel for FmKeys {
         self.bend = semitones;
     }
 
+    fn tail_frames(&self, params: &[f32]) -> u32 {
+        // Release is an exponential decay calibrated to -60 dB over the
+        // Release parameter (see `decay_coefficient`), so voices rung
+        // out at song end need exactly that many frames of tail.
+        let release_secs = params.get(RELEASE).copied().unwrap_or(0.38) * 0.001;
+        (release_secs * self.sample_rate).ceil() as u32
+    }
+
     fn render(&mut self, params: &[f32], left: &mut [f32], right: &mut [f32]) {
         let sr = self.sample_rate;
         let ratio = params[RATIO].round().max(1.0);

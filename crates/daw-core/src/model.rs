@@ -5086,8 +5086,36 @@ impl Project {
                         note.duration_ticks,
                     );
                 }
+                // Bulk-insert control points: `add_control_point` per
+                // point re-sorts the whole lane every time (O(N^2 log N)
+                // on CC-dense files). Collect persistable points, sort
+                // once, and dedup by (kind, tick) keeping the last value
+                // (matching add_control_point's replace semantics).
+                let mut pending: Vec<MidiControlPoint> = Vec::new();
                 for point in imp_track.control_events {
-                    let _ = self.add_control_point(tid, cid, point.kind, point.tick, point.value);
+                    if !point.kind.is_persistable() {
+                        continue;
+                    }
+                    pending.push(MidiControlPoint {
+                        id: self.allocate_id(),
+                        tick: point.tick,
+                        kind: point.kind,
+                        value: point.kind.clamp_value(point.value),
+                    });
+                }
+                pending.sort_by_key(|p| (p.tick, p.kind.order_key()));
+                pending.dedup_by(|later, kept| {
+                    if later.kind == kept.kind && later.tick == kept.tick {
+                        kept.value = later.value;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if let Some(clip) = self.clip_mut(tid, cid) {
+                    clip.control_events.extend(pending);
+                    clip.control_events
+                        .sort_by_key(|p| (p.tick, p.kind.order_key()));
                 }
             }
             created_tracks.push(tid);

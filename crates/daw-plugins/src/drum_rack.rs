@@ -885,6 +885,32 @@ impl Kernel for DrumRack {
         }
     }
 
+    fn tail_frames(&self, _params: &[f32]) -> u32 {
+        // Longest voice a pad can still be ringing at song end: its
+        // sample region (rate/pitch-adjusted) or its exponential decay
+        // to −80 dB (decay_coefficient is calibrated to −60 dB over
+        // decay_secs, and voices idle at env < 1e-4), whichever the
+        // voice would actually reach first is bounded by the larger —
+        // reporting the max only ever extends the tail with silence.
+        let mut tail = 0.0_f32;
+        for pad in &self.pads {
+            if pad.muted || pad.frames() == 0 {
+                continue;
+            }
+            let step =
+                (pad.pitch / 12.0).exp2() * (pad.sample_rate as f32 / self.sample_rate.max(1.0));
+            let sample_frames =
+                (pad.end_frame.saturating_sub(pad.start_frame)) as f32 / step.max(1e-6);
+            let decay_frames = if pad.decay_secs > 0.0 {
+                pad.decay_secs * self.sample_rate * 1.34
+            } else {
+                0.0
+            };
+            tail = tail.max(sample_frames.max(decay_frames));
+        }
+        tail.ceil() as u32
+    }
+
     fn render(&mut self, params: &[f32], left: &mut [f32], right: &mut [f32]) {
         let frames = left.len().min(right.len());
         if frames == 0 {

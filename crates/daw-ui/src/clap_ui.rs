@@ -1472,6 +1472,24 @@ fn user_preset_dir(plugin_id: &str) -> Option<std::path::PathBuf> {
         .into()
 }
 
+/// Short stable hash of a preset name (FNV-1a), used only to
+/// disambiguate sanitized filenames that collide between distinct names.
+fn preset_name_hash(name: &str) -> u32 {
+    let mut hash = 0x811c_9dc5_u32;
+    for byte in name.as_bytes() {
+        hash ^= u32::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
+}
+
+/// The name stored in an existing preset file at `path`, if readable.
+fn stored_preset_name(path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    value.get("name")?.as_str().map(str::to_owned)
+}
+
 /// Saves a user preset JSON (`{name, plugin_id, state}`) under `dir`.
 fn save_user_preset_at(
     dir: &Path,
@@ -1480,7 +1498,21 @@ fn save_user_preset_at(
     state: &[u8],
 ) -> std::io::Result<std::path::PathBuf> {
     std::fs::create_dir_all(dir)?;
-    let path = dir.join(format!("{}.json", preset_component(name)));
+    // Distinct names can sanitize to the same filename ("Lead/1" and
+    // "Lead:1" both become "Lead_1"): never clobber another preset's
+    // file — disambiguate with a hash suffix when the file at the
+    // sanitized path already stores a different name.
+    let sanitized = preset_component(name);
+    let mut path = dir.join(format!("{sanitized}.json"));
+    if path.exists() && stored_preset_name(&path).as_deref() != Some(name) {
+        let hash = preset_name_hash(name);
+        path = dir.join(format!("{sanitized}-{hash:08x}.json"));
+        let mut suffix = 2_u32;
+        while path.exists() && stored_preset_name(&path).as_deref() != Some(name) {
+            path = dir.join(format!("{sanitized}-{hash:08x} ({suffix}).json"));
+            suffix += 1;
+        }
+    }
     let json = serde_json::json!({
         "name": name,
         "plugin_id": plugin_id,
@@ -1677,6 +1709,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(preset_component("..."), "preset");
         assert_eq!(preset_component("  "), "preset");
+    }
+
+    #[test]
+    fn preset_names_that_sanitize_to_the_same_file_do_not_clobber() {
+        // "Lead/1" and "Lead:1" both sanitize to "Lead_1.json": the
+        // second save must land in a disambiguated file instead of
+        // overwriting the first preset, and re-saving a name must
+        // still overwrite its own file.
+        let dir = tempfile::tempdir().unwrap();
+        let first = save_user_preset_at(dir.path(), "org.overdaw.compressor", "Lead/1", &[1])
+            .expect("save first");
+        let second = save_user_preset_at(dir.path(), "org.overdaw.compressor", "Lead:1", &[2])
+            .expect("save second");
+        assert_ne!(first, second, "colliding names get distinct files");
+        let loaded = load_user_presets_at(dir.path());
+        assert!(
+            loaded.contains(&("Lead/1".to_owned(), vec![1_u8])),
+            "first preset intact: {loaded:?}"
+        );
+        assert!(
+            loaded.contains(&("Lead:1".to_owned(), vec![2_u8])),
+            "second preset intact: {loaded:?}"
+        );
+        let again = save_user_preset_at(dir.path(), "org.overdaw.compressor", "Lead/1", &[3])
+            .expect("re-save first");
+        assert_eq!(again, first, "re-saving a name overwrites its own file");
+        let loaded = load_user_presets_at(dir.path());
+        assert!(loaded.contains(&("Lead/1".to_owned(), vec![3_u8])));
+        assert!(loaded.contains(&("Lead:1".to_owned(), vec![2_u8])));
     }
 
     #[test]

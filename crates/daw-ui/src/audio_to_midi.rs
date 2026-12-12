@@ -564,13 +564,12 @@ impl DawApp {
                     self.audio_to_midi.soundfont_path = Some(path);
                     if let Some(review) = &mut self.audio_to_midi.review {
                         for (idx, stem) in review.result.stems.iter().enumerate() {
-                            let current = &review.choices[idx];
-                            if matches!(
-                                current,
-                                InstrumentChoice::Skip
-                                    | InstrumentChoice::SampledDrumKit
-                                    | InstrumentChoice::AudioStem
-                            ) {
+                            // Only upgrade untouched built-in defaults: an
+                            // explicit CLAP choice (the user's pick, or an
+                            // auto-match) must survive a background
+                            // SoundFont download finishing, as must
+                            // Skip/Sampled/AudioStem.
+                            if !matches!(review.choices[idx], InstrumentChoice::BuiltIn(_)) {
                                 continue;
                             }
                             review.choices[idx] = InstrumentChoice::GmSoundFont {
