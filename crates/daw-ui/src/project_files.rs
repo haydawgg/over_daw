@@ -36,6 +36,8 @@ pub(crate) enum FilePicker {
     LoadSampleAudio(u64, daw_engine::clap_host::ClapPluginRole),
     /// Load an audio file onto a drum-rack pad `(track, pad_index)`.
     LoadDrumPadSample(u64, usize),
+    /// Pick a SoundFont file for a GM Player `(track, role)`.
+    LoadGmSoundFont(u64, daw_engine::clap_host::ClapPluginRole),
     /// Add a folder to the docked sample browser.
     SampleBrowserFolder,
 }
@@ -1415,6 +1417,12 @@ impl DawApp {
                     AUDIO_EXTENSIONS,
                     None,
                 ),
+                LoadGmSoundFont(..) => (
+                    "Load SoundFont".to_owned(),
+                    "SoundFont2",
+                    &["sf2"][..],
+                    None,
+                ),
             };
             let dialog = dialog.set_title(title);
             let is_folder = matches!(request, ExportStemsFolder | SampleBrowserFolder);
@@ -1553,6 +1561,9 @@ impl DawApp {
                 // Decoded on the media thread (cache hits apply at once), so
                 // a long sample never freezes the window.
                 self.load_sample_into_sampler(track_id, role, path, ui_time);
+            }
+            LoadGmSoundFont(track_id, role) => {
+                self.load_gm_soundfont(track_id, role, &path, ui_time);
             }
             SampleBrowserFolder => {
                 self.samples.add_folder(path.clone());
