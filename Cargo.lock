@@ -1170,6 +1170,7 @@ dependencies = [
  "hound",
  "rfd",
  "rtrb",
+ "same-file",
  "serde",
  "serde_json",
  "tempfile",

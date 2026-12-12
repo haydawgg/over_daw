@@ -1129,7 +1129,9 @@ impl DawApp {
     /// Saves `id`'s sound (instrument, effects with current plug-in state,
     /// mix settings) as a track template file.
     fn save_track_template(&mut self, id: u64, ui_time: f64) {
-        self.snapshot_all_clap_states_into_project();
+        if !self.capture_track_states(&[id]) {
+            return;
+        }
         let Some(template) = self.project.track_template(id) else {
             return;
         };
@@ -1197,7 +1199,9 @@ impl DawApp {
 
     /// Copies a track (clips, notes, plug-ins) below itself and selects the copy.
     fn duplicate_track(&mut self, id: u64, ui_time: f64) {
-        self.snapshot_all_clap_states_into_project();
+        if !self.capture_track_states(&[id]) {
+            return;
+        }
         let name = self
             .project
             .track(id)
@@ -1994,7 +1998,7 @@ impl DawApp {
     /// Finishes the active recording (keeping the take) as one undoable edit.
     pub(crate) fn finish_recording_as_edit(&mut self, ui_time: f64) -> bool {
         let before = self.project.clone();
-        self.finish_recording(ui_time, true) && self.commit_edit(&before, edit::Sync::NONE)
+        self.finish_recording(ui_time, true) && self.commit_recorded_edit(&before, edit::Sync::NONE)
     }
 
     /// Space / Play-Pause: ends an active recording (keeping the take), else toggles play.
@@ -2795,9 +2799,7 @@ impl eframe::App for DawApp {
                 }
                 if transport_out.record_toggled {
                     if self.recording.session.is_some() {
-                        if self.finish_recording(ui_time, true) {
-                            frame_discrete_edited = true;
-                        }
+                        self.finish_recording_as_edit(ui_time);
                     } else {
                         self.start_recording(ui_time);
                     }
@@ -2817,8 +2819,8 @@ impl eframe::App for DawApp {
                     self.arm_midi_learn(target, ui_time);
                 }
                 if transport_out.stopped {
-                    if self.recording.session.is_some() && self.finish_recording(ui_time, true) {
-                        frame_discrete_edited = true;
+                    if self.recording.session.is_some() {
+                        self.finish_recording_as_edit(ui_time);
                     }
                     self.transport.stop_and_rewind(
                         &mut self.project.transport,

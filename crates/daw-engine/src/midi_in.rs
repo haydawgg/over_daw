@@ -94,6 +94,22 @@ pub fn parse_midi_bytes_with_channel(data: &[u8]) -> Option<(u8, LiveMidiEvent)>
     Some((channel, event))
 }
 
+/// System Reset belongs to the entire input port. CC 120 and CC 123
+/// only release the originating channel, even on an omni track.
+fn port_events(port_index: u8, bytes: &[u8]) -> impl Iterator<Item = TaggedMidiEvent> {
+    let reset = bytes.first() == Some(&0xff);
+    parse_midi_bytes_with_channel(bytes)
+        .into_iter()
+        .flat_map(move |(channel, event)| {
+            let channels = if reset { 0..=15 } else { channel..=channel };
+            channels.map(move |channel| TaggedMidiEvent {
+                port_index,
+                channel,
+                event,
+            })
+        })
+}
+
 /// Lists all currently available OS MIDI input port names.
 pub fn list_midi_input_ports() -> Result<Vec<String>, MidiInputError> {
     let midi_in = MidiInput::new(CLIENT_NAME)?;
@@ -286,27 +302,22 @@ impl MultiMidiInputHost {
                 {
                     state.record_tx = guard.take();
                 }
-                let Some((channel, event)) = parse_midi_bytes_with_channel(bytes) else {
-                    return;
-                };
-                let tagged = TaggedMidiEvent {
-                    port_index: state.port_index,
-                    channel,
-                    event,
-                };
-                let mut dropped = false;
-                if let Some(record) = state.record_tx.as_mut() {
-                    dropped |= record.push((tagged, monotonic_ns())).is_err();
-                }
-                if let Some(tx) = state.tx.as_mut() {
-                    if tx.push(tagged).is_ok() {
-                        state.activity_count.fetch_add(1, Ordering::Relaxed);
-                    } else {
-                        dropped = true;
+                let at_ns = monotonic_ns();
+                for tagged in port_events(state.port_index, bytes) {
+                    let mut dropped = false;
+                    if let Some(record) = state.record_tx.as_mut() {
+                        dropped |= record.push((tagged, at_ns)).is_err();
                     }
-                }
-                if dropped {
-                    state.dropped_count.fetch_add(1, Ordering::Relaxed);
+                    if let Some(tx) = state.tx.as_mut() {
+                        if tx.push(tagged).is_ok() {
+                            state.activity_count.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            dropped = true;
+                        }
+                    }
+                    if dropped {
+                        state.dropped_count.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
             },
             state,
@@ -378,6 +389,22 @@ impl Drop for MultiMidiInputHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn system_reset_releases_only_the_sending_port_across_all_channels() {
+        let reset: Vec<_> = port_events(2, &[0xff]).collect();
+        assert_eq!(reset.len(), 16);
+        for (i, tagged) in reset.iter().enumerate() {
+            assert_eq!((tagged.port_index, tagged.channel), (2, i as u8));
+            assert_eq!(tagged.event, LiveMidiEvent::AllNotesOff);
+        }
+        assert_eq!(
+            port_events(2, &[0xb4, 123, 0])
+                .map(|e| e.channel)
+                .collect::<Vec<_>>(),
+            [4]
+        );
+    }
 
     #[test]
     fn parse_midi_bytes_preserves_every_channel() {

@@ -571,16 +571,38 @@ fn commit_staged_stems(
     stems: &[(u64, PathBuf)],
     overwrite: bool,
 ) -> Result<(), ExportError> {
-    // Without overwrite consent, refuse to touch any destination that
-    // exists at commit time — the pre-render collision check cannot see
-    // files created while the (potentially long) render was running.
-    if !overwrite
-        && stems
-            .iter()
-            .any(|(_, destination)| destination.try_exists().unwrap_or(false))
-    {
-        cleanup_staged_files(staged_paths);
-        return Err(ExportError::DestinationExists);
+    if !overwrite {
+        // The render preflight is only an optimization. Publish each file
+        // exclusively, keeping its identity in case a later stem fails.
+        let mut placed = Vec::new();
+        for (staged, (_, destination)) in staged_paths.iter().zip(stems) {
+            let publish = || -> io::Result<same_file::Handle> {
+                let identity = same_file::Handle::from_path(staged)?;
+                tempfile::TempPath::try_from_path(staged)?
+                    .persist_noclobber(destination)
+                    .map_err(|err| err.error)?;
+                Ok(identity)
+            };
+            match publish() {
+                Ok(identity) => placed.push((destination, identity)),
+                Err(err) => {
+                    for (path, identity) in placed {
+                        if same_file::Handle::from_path(path)
+                            .is_ok_and(|current| current == identity)
+                        {
+                            let _ = fs::remove_file(path);
+                        }
+                    }
+                    cleanup_staged_files(staged_paths);
+                    return Err(if err.kind() == io::ErrorKind::AlreadyExists {
+                        ExportError::DestinationExists
+                    } else {
+                        ExportError::Io(err)
+                    });
+                }
+            }
+        }
+        return Ok(());
     }
     // Phase 1: move existing destinations aside.
     let mut backups: Vec<(PathBuf, PathBuf)> = Vec::new();
@@ -1067,6 +1089,53 @@ mod tests {
             "late-arriving destination preserved byte-for-byte"
         );
         assert!(!staged.exists(), "staged file cleaned up on refusal");
+    }
+
+    #[test]
+    fn no_replace_collision_rolls_back_only_this_jobs_stems() {
+        let dir = tempfile::tempdir().unwrap();
+        let stems = [(1, dir.path().join("a.wav")), (2, dir.path().join("b.wav"))];
+        let staged = [dir.path().join("a.tmp"), dir.path().join("b.tmp")];
+        for file in &staged {
+            fs::write(file, b"ours").unwrap();
+        }
+        fs::write(&stems[1].1, b"theirs").unwrap();
+        assert!(matches!(
+            commit_staged_stems(&staged, &stems, false),
+            Err(ExportError::DestinationExists)
+        ));
+        assert!(!stems[0].1.exists());
+        assert_eq!(fs::read(&stems[1].1).unwrap(), b"theirs");
+        assert!(staged.iter().all(|file| !file.exists()));
+    }
+
+    #[test]
+    fn competing_stem_exports_have_one_winner() {
+        let dir = tempfile::tempdir().unwrap();
+        let stems = [(1, dir.path().join("a.wav")), (2, dir.path().join("b.wav"))];
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let run = |tag: u8| {
+                let staged = stems
+                    .each_ref()
+                    .map(|(id, _)| dir.path().join(format!("{tag}-{id}.tmp")));
+                for file in &staged {
+                    fs::write(file, [tag]).unwrap();
+                }
+                start.wait();
+                match commit_staged_stems(&staged, &stems, false) {
+                    Ok(()) => Some(tag),
+                    Err(ExportError::DestinationExists) => None,
+                    Err(err) => panic!("{err}"),
+                }
+            };
+            let left = scope.spawn(move || run(1));
+            let right = run(2);
+            let winner = left.join().unwrap().xor(right).expect("exactly one winner");
+            for (_, path) in &stems {
+                assert_eq!(fs::read(path).unwrap(), [winner]);
+            }
+        });
     }
 
     #[test]

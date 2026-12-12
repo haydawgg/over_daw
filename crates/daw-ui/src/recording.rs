@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use daw_core::{
     Command, LiveMidiEvent, MidiControlKind, MidiControlPoint, MidiNote, MidiTake, Project,
-    TelemetrySnapshot, TempoMap, monotonic_ns,
+    TaggedMidiEvent, TelemetrySnapshot, TempoMap, monotonic_ns,
 };
 use daw_engine::clap_host::ClapTrackCommand;
 use eframe::egui;
@@ -96,6 +96,14 @@ impl RetrospectiveMidiBuffer {
     }
 }
 
+/// Hardware notes from different sources may share a pitch. Local keys
+/// (computer and on-screen) have no hardware port or channel.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum MidiSource {
+    Local,
+    Hardware { port: u8, channel: u8 },
+}
+
 enum RecordPhase {
     /// Context playback before a punch-in; captured input is discarded.
     PreRoll {
@@ -113,7 +121,7 @@ enum RecordPhase {
     },
     Recording {
         start_tick: u64,
-        active_notes: HashMap<u8, (u64, u8)>,
+        active_notes: HashMap<(MidiSource, u8), (u64, u8)>,
         notes: Vec<MidiNote>,
         control_events: Vec<MidiControlPoint>,
         /// Loop length in ticks when loop recording is armed (0 = off).
@@ -522,23 +530,19 @@ impl RecordingState {
     }
 }
 
+/// Monitoring controls only the live instrument path. A silent armed
+/// track must still receive the separate timestamped recording queue.
+fn monitors_live_midi(track: &daw_core::Track) -> bool {
+    track.armed && track.monitor_input && track.accepts_clips()
+}
+
 impl DawApp {
-    #[allow(clippy::type_complexity)]
-    pub(super) fn sync_armed_track(&mut self) {
-        if let Some(ch) = &self.channels {
-            let monitored = self
-                .project
-                .tracks
-                .iter()
-                .find(|t| t.armed && t.monitor_input && t.accepts_clips())
-                .map_or(0, |t| t.id);
-            ch.armed_track_id.store(monitored, Ordering::Relaxed);
-        }
+    fn connected_midi_inputs(&self) -> Vec<(u8, String)> {
         // Resolve ports by backend slot, not enabled-list position: after
         // a disconnect/reconnect the backend keeps holes that the enabled
         // lists compact away. Without a live host, enabled order matches
         // fresh-connect slot order, so enumerate it as the fallback.
-        let connected_inputs: Vec<(u8, String)> = self.midi.host.as_ref().map_or_else(
+        self.midi.host.as_ref().map_or_else(
             || {
                 self.midi
                     .enabled_ports
@@ -548,7 +552,21 @@ impl DawApp {
                     .collect()
             },
             |host| host.connected_ports(),
-        );
+        )
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub(super) fn sync_armed_track(&mut self) {
+        if let Some(ch) = &self.channels {
+            let monitored = self
+                .project
+                .tracks
+                .iter()
+                .find(|t| monitors_live_midi(t))
+                .map_or(0, |t| t.id);
+            ch.armed_track_id.store(monitored, Ordering::Relaxed);
+        }
+        let connected_inputs = self.connected_midi_inputs();
         let connected_outputs: Vec<(u8, String)> = self.midi_output.as_ref().map_or_else(
             || {
                 self.enabled_midi_output_ports
@@ -574,7 +592,7 @@ impl DawApp {
                 );
                 (
                     track.id,
-                    track.armed && track.accepts_clips(),
+                    monitors_live_midi(track),
                     mask,
                     track.midi_input_channel,
                     output,
@@ -803,91 +821,93 @@ impl DawApp {
     }
 
     pub(super) fn record_note_on(&mut self, pitch: u8, velocity: u8, at_ns: u64) {
-        if self.recording.session.is_none() {
-            self.retro.push(
-                LiveMidiEvent::NoteOn { pitch, velocity },
-                at_ns,
-                self.retro_song_tick(),
-            );
-        }
-        let rel = self.record_rel_tick(at_ns);
-        if let Some(session) = &mut self.recording.session
-            && let RecordPhase::Recording {
-                active_notes,
-                notes,
-                ..
-            } = &mut session.phase
-            && let Some((prev_start, prev_vel)) = active_notes.insert(pitch, (rel, velocity))
-        {
-            notes.push(MidiNote {
-                id: 0,
-                pitch,
-                velocity: prev_vel.clamp(1, 127),
-                start_tick: prev_start,
-                duration_ticks: rel.saturating_sub(prev_start).max(60),
-            });
-        }
+        self.record_local_event(LiveMidiEvent::NoteOn { pitch, velocity }, at_ns);
     }
 
     pub(super) fn record_note_off(&mut self, pitch: u8, at_ns: u64) {
+        self.record_local_event(LiveMidiEvent::NoteOff { pitch }, at_ns);
+    }
+
+    fn record_local_event(&mut self, event: LiveMidiEvent, at_ns: u64) {
         if self.recording.session.is_none() {
-            self.retro.push(
-                LiveMidiEvent::NoteOff { pitch },
-                at_ns,
-                self.retro_song_tick(),
-            );
+            self.retro.push(event, at_ns, self.retro_song_tick());
+            return;
         }
         let rel = self.record_rel_tick(at_ns);
-        if let Some(session) = &mut self.recording.session
-            && let RecordPhase::Recording {
-                active_notes,
-                notes,
-                ..
-            } = &mut session.phase
-            && let Some((note_start, velocity)) = active_notes.remove(&pitch)
+        self.record_midi_event(MidiSource::Local, event, rel);
+    }
+
+    fn record_midi_event(&mut self, source: MidiSource, event: LiveMidiEvent, rel: u64) {
+        let Some(RecordSession {
+            audio: None,
+            phase:
+                RecordPhase::Recording {
+                    start_tick,
+                    active_notes,
+                    notes,
+                    control_events,
+                    ..
+                },
+            ..
+        }) = self.recording.session.as_mut()
+        else {
+            return;
+        };
+        if self
+            .recording
+            .punch_out_tick
+            .is_some_and(|end| rel >= end.saturating_sub(*start_tick))
         {
+            return;
+        }
+        let mut finish_note = |pitch, (start, velocity): (u64, u8)| {
             notes.push(MidiNote {
                 id: 0,
                 pitch,
                 velocity: velocity.clamp(1, 127),
-                start_tick: note_start,
-                duration_ticks: rel.saturating_sub(note_start).max(60),
+                start_tick: start,
+                duration_ticks: rel.saturating_sub(start).max(60),
             });
-        }
-    }
-
-    /// Timestamps a live CC/bend exactly like notes so recorded expression
-    /// lands on the same tick grid. Channel-mode CCs (120+) are not persisted.
-    pub(super) fn record_control(&mut self, kind: MidiControlKind, value: i16, at_ns: u64) {
-        if !kind.is_persistable() {
-            return;
-        }
-        if self.recording.session.is_none() {
-            let event = match kind {
-                MidiControlKind::PitchBend => LiveMidiEvent::PitchBend(value),
-                MidiControlKind::ControlChange(cc) => LiveMidiEvent::ControlChange {
-                    cc,
-                    value: value.clamp(0, 127) as u8,
-                },
-            };
-            self.retro.push(event, at_ns, self.retro_song_tick());
-        }
-        let rel = self.record_rel_tick(at_ns);
-        if let Some(session) = &mut self.recording.session
-            && let RecordPhase::Recording { control_events, .. } = &mut session.phase
-        {
-            control_events.push(MidiControlPoint {
-                id: 0,
-                tick: rel,
-                kind,
-                value: kind.clamp_value(value),
-            });
+        };
+        let mut control = |kind: MidiControlKind, value| {
+            if kind.is_persistable() {
+                control_events.push(MidiControlPoint {
+                    id: 0,
+                    tick: rel,
+                    kind,
+                    value: kind.clamp_value(value),
+                });
+            }
+        };
+        match event {
+            LiveMidiEvent::NoteOn { pitch, velocity } => {
+                if let Some(previous) = active_notes.insert((source, pitch), (rel, velocity)) {
+                    finish_note(pitch, previous);
+                }
+            }
+            LiveMidiEvent::NoteOff { pitch } => {
+                if let Some(previous) = active_notes.remove(&(source, pitch)) {
+                    finish_note(pitch, previous);
+                }
+            }
+            LiveMidiEvent::AllNotesOff => {
+                active_notes.retain(|&(owner, pitch), &mut previous| {
+                    if owner == source {
+                        finish_note(pitch, previous);
+                    }
+                    owner != source
+                });
+            }
+            LiveMidiEvent::ControlChange { cc, value } => {
+                control(MidiControlKind::ControlChange(cc), i16::from(value))
+            }
+            LiveMidiEvent::PitchBend(value) => control(MidiControlKind::PitchBend, value),
         }
     }
 
     pub(super) fn start_recording(&mut self, ui_time: f64) {
         if self.recording.is_finalizing() {
-            self.set_status("Finalizing recordingÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦", false, ui_time);
+            self.set_status("Finalizing recording…", false, ui_time);
             return;
         }
         // A parked take must be retried/saved/discarded first: recording over
@@ -1074,10 +1094,7 @@ impl DawApp {
                 },
             });
             self.set_status(
-                format!(
-                    "Count-in ({} bar)ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦",
-                    self.recording.count_in_bars
-                ),
+                format!("Count-in ({} bar)…", self.recording.count_in_bars),
                 false,
                 ui_time,
             );
@@ -1096,7 +1113,7 @@ impl DawApp {
                     punch_out_tick,
                 },
             });
-            self.set_status("Pre-rollÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦", false, ui_time);
+            self.set_status("Pre-roll…", false, ui_time);
         } else {
             let start_tick = self.transport.playhead_tick;
             let cmd_tx = self.channels.as_mut().map(|c| &mut c.cmd_tx);
@@ -1118,16 +1135,17 @@ impl DawApp {
                     audio_pass_frames: Vec::new(),
                 },
             });
-            self.set_status(format!("Recording {source}ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦"), false, ui_time);
+            self.set_status(format!("Recording {source}…"), false, ui_time);
         }
     }
 
     pub(super) fn finish_recording(&mut self, ui_time: f64, commit: bool) -> bool {
         let cum_rel_end = self.record_rel_tick(monotonic_ns());
+        let reached_punch_out = self.reached_punch_out();
         let Some(session) = self.recording.session.take() else {
             return false;
         };
-        self.recording.punch_out_tick = None;
+        let punch_out = self.recording.punch_out_tick.take();
         self.recording.pending_punch = None;
         let cmd_tx = self.channels.as_mut().map(|c| &mut c.cmd_tx);
         self.transport
@@ -1205,8 +1223,13 @@ impl DawApp {
         self.recording.timing_lock = None;
         self.recording.extra_audio.clear();
 
-        let rel_end = cum_rel_end;
-        for (pitch, (note_start, velocity)) in active_notes {
+        let punch_limit = punch_out.map(|end| end.saturating_sub(start_tick));
+        let rel_end = match punch_limit {
+            Some(limit) if reached_punch_out => limit,
+            Some(limit) => cum_rel_end.min(limit),
+            None => cum_rel_end,
+        };
+        for ((_, pitch), (note_start, velocity)) in active_notes {
             notes.push(MidiNote {
                 id: 0,
                 pitch,
@@ -1214,6 +1237,17 @@ impl DawApp {
                 start_tick: note_start,
                 duration_ticks: rel_end.saturating_sub(note_start).max(60),
             });
+        }
+        // The usual minimum note length must not extend a last-moment
+        // attack past punch-out (or manufacture a new, empty loop pass).
+        if let Some(limit) = punch_limit {
+            notes.retain_mut(|note| {
+                note.duration_ticks = note
+                    .duration_ticks
+                    .min(limit.saturating_sub(note.start_tick));
+                note.duration_ticks > 0
+            });
+            control_events.retain(|point| point.tick < limit);
         }
         if notes.is_empty() && control_events.is_empty() {
             self.set_status("Recording stopped (no MIDI notes captured)", false, ui_time);
@@ -1247,7 +1281,7 @@ impl DawApp {
                     .add_clip(track_id, "Recorded MIDI", region.start_tick, loop_len)
             else {
                 self.set_status(
-                    "Recording target can no longer accept clips ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â the take could not be placed",
+                    "Recording target can no longer accept clips — the take could not be placed",
                     true,
                     ui_time,
                 );
@@ -1355,12 +1389,23 @@ impl DawApp {
         // (committed at take end) instead of creating an overlapping duplicate.
         if self.recording.midi_overdub {
             let take_end = clip_start.saturating_add(clip_len);
+            // The bar-rounded take may overlap a clip that starts after
+            // some of the performance. Keep the whole take in a new clip
+            // when merging would lose a leading note or controller.
+            let first_event = notes
+                .iter()
+                .map(|n| n.start_tick)
+                .chain(control_events.iter().map(|p| p.tick))
+                .min()
+                .unwrap_or(0);
+            let first_tick = clip_start.saturating_add(first_event);
             let existing = self.project.track(track_id).and_then(|track| {
                 track
                     .clips
                     .iter()
                     .filter(|clip| {
-                        clip.start_tick < take_end
+                        clip.start_tick <= first_tick
+                            && clip.start_tick < take_end
                             && clip.start_tick.saturating_add(clip.length_ticks) > clip_start
                     })
                     .min_by_key(|clip| clip.start_tick)
@@ -1373,38 +1418,25 @@ impl DawApp {
                     })
             });
             if let Some((existing_id, existing_start, existing_end)) = existing {
-                let delta = i64::try_from(clip_start).unwrap_or(0)
-                    - i64::try_from(existing_start).unwrap_or(0);
-                let mut merged = 0_usize;
+                let local = |tick: u64| clip_start.saturating_add(tick) - existing_start;
                 for note in &notes {
-                    let local = i64::try_from(note.start_tick).unwrap_or(0) + delta;
-                    if local >= 0
-                        && self
-                            .project
-                            .add_note(
-                                track_id,
-                                existing_id,
-                                note.pitch,
-                                note.velocity,
-                                local as u64,
-                                note.duration_ticks,
-                            )
-                            .is_some()
-                    {
-                        merged += 1;
-                    }
+                    self.project.add_note(
+                        track_id,
+                        existing_id,
+                        note.pitch,
+                        note.velocity,
+                        local(note.start_tick),
+                        note.duration_ticks,
+                    );
                 }
                 for point in &control_events {
-                    let local = i64::try_from(point.tick).unwrap_or(0) + delta;
-                    if local >= 0 {
-                        let _ = self.project.add_control_point(
-                            track_id,
-                            existing_id,
-                            point.kind,
-                            local as u64,
-                            point.value,
-                        );
-                    }
+                    self.project.add_control_point(
+                        track_id,
+                        existing_id,
+                        point.kind,
+                        local(point.tick),
+                        point.value,
+                    );
                 }
                 let needed_end = existing_end.max(take_end);
                 if needed_end > existing_end {
@@ -1421,7 +1453,7 @@ impl DawApp {
                 self.selected_clip = Some(SelectedClip::Midi(existing_id));
                 self.sync_sequence_to_engine();
                 self.set_status(
-                    format!("Overdubbed {merged} MIDI note(s) into clip"),
+                    format!("Overdubbed {note_count} MIDI note(s) into clip"),
                     false,
                     ui_time,
                 );
@@ -1462,7 +1494,7 @@ impl DawApp {
             return true;
         }
         self.set_status(
-            "Recording target can no longer accept clips ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â the take could not be placed",
+            "Recording target can no longer accept clips — the take could not be placed",
             true,
             ui_time,
         );
@@ -1671,7 +1703,7 @@ impl DawApp {
         self.timeline.recording_sample_rate = take.sample_rate;
         for error in journal_errors {
             self.set_status(
-                format!("{error} ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â this take is no longer crash-protected"),
+                format!("{error} — this take is no longer crash-protected"),
                 true,
                 self.last_ui_time,
             );
@@ -2053,7 +2085,7 @@ impl DawApp {
         // Validate placement before writing any WAV: the target track may
         // have been deleted/frozen while recording (the delete/freeze
         // guards only cover the primary session track). Callers park the
-        // samples in memory on failure, so nothing is lost ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â but a WAV
+        // samples in memory on failure, so nothing is lost — but a WAV
         // written here first would be orphaned by every failed retry.
         if !self
             .project
@@ -2061,7 +2093,7 @@ impl DawApp {
             .is_some_and(|track| track.accepts_clips())
         {
             self.set_status(
-                "Recording couldn't be saved ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â its track no longer accepts clips",
+                "Recording couldn't be saved — its track no longer accepts clips",
                 true,
                 ui_time,
             );
@@ -2156,7 +2188,7 @@ impl DawApp {
             // The take file exists but the clip could not be placed: hand it
             // back so the caller can park the file instead of leaking it.
             self.set_status(
-                "Recording couldn't be placed ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â the take is parked in the banner above",
+                "Recording couldn't be placed — the take is parked in the banner above",
                 true,
                 ui_time,
             );
@@ -2190,9 +2222,7 @@ impl DawApp {
             );
         } else {
             self.set_status(
-                format!(
-                    "Recorded {secs:.1} s of audio onto ÃƒÂ¢Ã¢â€šÂ¬Ã…â€œ{track_name}ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â"
-                ),
+                format!("Recorded {secs:.1} s of audio onto “{track_name}”"),
                 false,
                 ui_time,
             );
@@ -2256,7 +2286,7 @@ impl DawApp {
                 Err(take) => {
                     self.recording.unsaved_takes.insert(0, *take);
                     self.set_status(
-                        "Still couldn't save the recording ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â Retry, Save Take AsÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦, or Discard",
+                        "Still couldn't save the recording — Retry, Save Take As…, or Discard",
                         true,
                         ui_time,
                     );
@@ -2281,7 +2311,7 @@ impl DawApp {
         self.recording.unsaved_takes = remaining;
         if !all_ok {
             self.set_status(
-                "Still couldn't save the recording ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â Retry, Save Take AsÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦, or Discard",
+                "Still couldn't save the recording — Retry, Save Take As…, or Discard",
                 true,
                 ui_time,
             );
@@ -2393,10 +2423,7 @@ impl DawApp {
                     if ui.add(Button::primary("Retry").small()).clicked() {
                         self.retry_unsaved_take(ui_time);
                     }
-                    if ui
-                        .add(Button::new("Save Take AsÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦").small())
-                        .clicked()
-                    {
+                    if ui.add(Button::new("Save Take As…").small()).clicked() {
                         self.files.picker = Some(crate::project_files::FilePicker::SaveTakeAs);
                     }
                     if ui.add(Button::danger("Discard").small()).clicked() {
@@ -2419,7 +2446,7 @@ impl DawApp {
     /// Keeps loop and tempo at their record-start values while a take is in
     /// progress or its asynchronous finalization is still placing the file.
     /// Engine commands are already pinned in `send_command`; this restores
-    /// the model if any editor (ruler drag, Ctrl+L, tempo lane, ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦) changed
+    /// the model if any editor (ruler drag, Ctrl+L, tempo lane, …) changed
     /// it, so the take is never measured against a moved loop or a different
     /// tempo, and the UI shows what the engine plays.
     pub(super) fn enforce_timing_lock(&mut self, ui_time: f64) {
@@ -2458,7 +2485,7 @@ impl DawApp {
         if let Some(output) = &mut self.midi_output {
             output.poll();
         }
-        let mut hw_events: Vec<(daw_core::TaggedMidiEvent, u64)> = Vec::new();
+        let mut hw_events = Vec::new();
         if let Some(midi_host) = &mut self.midi.host {
             midi_host.drain_recorded_events(&mut hw_events);
         }
@@ -2504,7 +2531,7 @@ impl DawApp {
                     punch_in_tick,
                     punch_out_tick,
                 };
-                self.set_status("Pre-rollÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦", false, ui_time);
+                self.set_status("Pre-roll…", false, ui_time);
             } else {
                 session.phase = RecordPhase::Recording {
                     start_tick: punch_in_tick,
@@ -2523,135 +2550,167 @@ impl DawApp {
                 } else {
                     "MIDI"
                 };
-                self.set_status(format!("Recording {source}ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦"), false, ui_time);
+                self.set_status(format!("Recording {source}…"), false, ui_time);
             }
         }
         // Pre-roll ends exactly at the punch-in tick; punch-out stops the take.
         let playhead = self.transport.playhead_tick;
-        let mut punch_stop = false;
-        if let Some(session) = &mut self.recording.session {
-            match session.phase {
-                RecordPhase::PreRoll {
-                    punch_in_tick,
-                    punch_out_tick,
-                } if playhead >= punch_in_tick => {
-                    let loop_len_ticks = {
-                        let region = self.project.transport.loop_region;
-                        if region.enabled && region.is_valid() {
-                            region.length_ticks()
-                        } else {
-                            0
-                        }
-                    };
-                    session.phase = RecordPhase::Recording {
-                        start_tick: punch_in_tick,
-                        active_notes: HashMap::new(),
-                        notes: Vec::new(),
-                        control_events: Vec::new(),
-                        loop_len_ticks,
-                        wrap_count: 0,
-                        last_raw_tick: punch_in_tick,
-                        prev_playhead_tick: punch_in_tick,
-                        audio_pass_frames: Vec::new(),
-                    };
-                    self.recording.punch_out_tick = punch_out_tick;
-                    let source = if session.audio.is_some() {
-                        "audio"
-                    } else {
-                        "MIDI"
-                    };
-                    self.set_status(format!("Recording {source}ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦"), false, ui_time);
+        if let Some(session) = &mut self.recording.session
+            && let RecordPhase::PreRoll {
+                punch_in_tick,
+                punch_out_tick,
+            } = session.phase
+            && playhead >= punch_in_tick
+        {
+            let loop_len_ticks = {
+                let region = self.project.transport.loop_region;
+                if region.enabled && region.is_valid() {
+                    region.length_ticks()
+                } else {
+                    0
                 }
-                RecordPhase::Recording {
-                    start_tick: rec_start,
-                    loop_len_ticks,
-                    wrap_count,
-                    ..
-                } if self.recording.punch_out_tick.is_some_and(|end| {
-                    // Raw playhead never reaches a punch-out at the loop
-                    // end (the engine wraps first), so also compare the
-                    // cumulative recorded ticks across loop wraps.
-                    playhead >= end
-                        || (loop_len_ticks > 0
-                            && end > rec_start
-                            && wrap_count * loop_len_ticks + playhead.saturating_sub(rec_start)
-                                >= end - rec_start)
-                }) =>
-                {
-                    punch_stop = true;
-                }
-                _ => {}
-            }
-        }
-        if punch_stop {
-            // Auto-stop is still a recording finish: commit it as one
-            // undoable edit like a manual stop, not a bare dirty flag.
-            self.finish_recording_as_edit(ui_time);
-            let cmd_tx = self.channels.as_mut().map(|c| &mut c.cmd_tx);
-            self.transport
-                .set_playing(&mut self.project.transport, false, cmd_tx);
-            return;
+            };
+            session.phase = RecordPhase::Recording {
+                start_tick: punch_in_tick,
+                active_notes: HashMap::new(),
+                notes: Vec::new(),
+                control_events: Vec::new(),
+                loop_len_ticks,
+                wrap_count: 0,
+                last_raw_tick: punch_in_tick,
+                prev_playhead_tick: punch_in_tick,
+                audio_pass_frames: Vec::new(),
+            };
+            self.recording.punch_out_tick = punch_out_tick;
+            let source = if session.audio.is_some() {
+                "audio"
+            } else {
+                "MIDI"
+            };
+            self.set_status(format!("Recording {source}…"), false, ui_time);
         }
         self.capture_audio_input();
+        self.process_recording_batch(&mut hw_events, ui_time);
+    }
 
-        // Loop wraps are counted from per-frame playhead polling (MIDI and
-        // audio passes alike); this also stamps audio pass frames.
+    /// Each port drains into its own run. Process in time order, including
+    /// any events just before a punch-out or a learned transport command.
+    fn process_recording_batch(&mut self, events: &mut [(TaggedMidiEvent, u64)], ui_time: f64) {
         self.poll_loop_wraps();
-
-        for (tagged, _) in &hw_events {
-            if !self.handle_midi_learn(tagged, ui_time) {
-                self.apply_midi_mappings(tagged, ui_time);
-            }
-        }
-        if self.is_recording() {
-            for (tagged, at_ns) in hw_events {
-                let ev = tagged.event;
-                match ev {
-                    LiveMidiEvent::NoteOn { pitch, velocity } => {
-                        self.record_note_on(pitch, velocity, at_ns);
-                    }
-                    LiveMidiEvent::NoteOff { pitch } => {
-                        self.record_note_off(pitch, at_ns);
-                    }
-                    LiveMidiEvent::ControlChange { cc, value } => {
-                        self.record_control(
-                            MidiControlKind::ControlChange(cc),
-                            i16::from(value),
-                            at_ns,
-                        );
-                    }
-                    LiveMidiEvent::PitchBend(bend) => {
-                        self.record_control(MidiControlKind::PitchBend, bend, at_ns);
-                    }
-                    LiveMidiEvent::AllNotesOff => {
-                        let rel = self.record_rel_tick(at_ns);
-                        if let Some(session) = &mut self.recording.session
-                            && let RecordPhase::Recording {
-                                active_notes,
-                                notes,
-                                ..
-                            } = &mut session.phase
-                        {
-                            for (pitch, (note_start, velocity)) in active_notes.drain() {
-                                notes.push(MidiNote {
-                                    id: 0,
-                                    pitch,
-                                    velocity: velocity.clamp(1, 127),
-                                    start_tick: note_start,
-                                    duration_ticks: rel.saturating_sub(note_start).max(60),
-                                });
-                            }
-                        }
-                    }
+        if !events.is_empty() {
+            events.sort_by_key(|&(_, at_ns)| at_ns);
+            let connected = self.connected_midi_inputs();
+            let tempo = self.project.tempo_map();
+            for &(tagged, at_ns) in events.iter() {
+                if !self.handle_midi_learn(&tagged, ui_time) {
+                    self.apply_midi_mappings(&tagged, ui_time);
+                }
+                let Some(RecordSession {
+                    track_id,
+                    phase:
+                        RecordPhase::Recording {
+                            start_tick,
+                            wrap_count,
+                            loop_len_ticks,
+                            ..
+                        },
+                    audio,
+                }) = self.recording.session.as_ref()
+                else {
+                    self.retro.push(tagged.event, at_ns, self.retro_song_tick());
+                    continue;
+                };
+                if audio.is_some() {
+                    continue;
+                }
+                let Some(track) = self.project.track(*track_id) else {
+                    continue;
+                };
+                let mask =
+                    crate::midi_input::in_port_mask(&connected, track.midi_input_port.as_deref());
+                let bit = 1_u8.checked_shl(u32::from(tagged.port_index)).unwrap_or(0);
+                if mask & bit == 0
+                    || track
+                        .midi_input_channel
+                        .is_some_and(|ch| ch != tagged.channel)
+                {
+                    continue;
+                }
+                let tick = self.hardware_midi_tick(at_ns, &tempo, *wrap_count, *loop_len_ticks);
+                if let Some(rel) = tick.checked_sub(*start_tick) {
+                    let source = MidiSource::Hardware {
+                        port: tagged.port_index,
+                        channel: tagged.channel,
+                    };
+                    self.record_midi_event(source, tagged.event, rel);
                 }
             }
-        } else {
-            // Not recording: keep the phrase for retrospective capture.
-            for (tagged, at_ns) in hw_events {
-                let song_tick = self.retro_song_tick();
-                self.retro.push(tagged.event, at_ns, song_tick);
-            }
         }
+        if self.reached_punch_out() {
+            self.finish_recording_as_edit(ui_time);
+        }
+    }
+
+    fn reached_punch_out(&self) -> bool {
+        let Some(end) = self.recording.punch_out_tick else {
+            return false;
+        };
+        let Some(RecordPhase::Recording {
+            wrap_count,
+            loop_len_ticks,
+            ..
+        }) = self
+            .recording
+            .session
+            .as_ref()
+            .map(|session| &session.phase)
+        else {
+            return false;
+        };
+        self.transport
+            .playhead_tick
+            .saturating_add(wrap_count.saturating_mul(*loop_len_ticks))
+            >= end
+    }
+
+    /// Extrapolate backwards on the *previous* pass if the engine wrapped
+    /// during this UI frame. Convert to ticks only after restoring the
+    /// sample position so tempo changes inside the loop remain accurate.
+    fn hardware_midi_tick(
+        &self,
+        at_ns: u64,
+        tempo: &TempoMap,
+        mut pass: u64,
+        loop_len: u64,
+    ) -> u64 {
+        let raw = if let Some(t) = self.latest_telemetry
+            && let Some(mut sample) = heard_sample(&t, at_ns)
+        {
+            if pass > 0 {
+                let region = self.project.transport.loop_region;
+                let start = tempo.tick_to_sample(region.start_tick, t.sample_rate) as f64;
+                let span = tempo.tick_to_sample(region.end_tick, t.sample_rate) as f64 - start;
+                if sample < start && span > 0.0 {
+                    let back = (((start - sample) / span).ceil() as u64).min(pass);
+                    sample += back as f64 * span;
+                    pass -= back;
+                }
+            }
+            let sample = sample.max(0.0) as u64;
+            let nearest = tempo.sample_to_tick(sample, t.sample_rate);
+            // Preserve normal nearest-tick timing, but don't round a
+            // just-inside event out of the half-open punch interval.
+            if self.recording.punch_out_tick
+                == Some(nearest.saturating_add(pass.saturating_mul(loop_len)))
+            {
+                tempo.sample_to_tick_floor(sample, t.sample_rate)
+            } else {
+                nearest
+            }
+        } else {
+            self.transport.playhead_tick
+        };
+        raw.saturating_add(pass.saturating_mul(loop_len))
     }
 
     /// Turns the most recent played-but-not-recorded phrase into a MIDI clip
@@ -3042,7 +3101,7 @@ fn finalize_take(
     } else if let Some(journal) = &recovery {
         // Parked as the journal file (durable prefix; on a stalled-disk
         // timeout the unsent tail beyond the writer queue is the part
-        // that cannot be recovered Ã¢â‚¬â€ the warning above says so).
+        // that cannot be recovered — the warning above says so).
         ParkedSamples::File {
             path: journal
                 .parts
@@ -3375,6 +3434,11 @@ pub(super) fn reserve_render_path(
 /// Maps a [`monotonic_ns`] timestamp to the song tick heard at that moment, or `None`
 /// when the transport isn't playing.
 fn heard_tick(t: &TelemetrySnapshot, at_ns: u64, tempo: &TempoMap) -> Option<u64> {
+    let heard = heard_sample(t, at_ns)?;
+    Some(tempo.sample_to_tick(heard.max(0.0) as u64, t.sample_rate))
+}
+
+fn heard_sample(t: &TelemetrySnapshot, at_ns: u64) -> Option<f64> {
     if !t.playing || t.published_at_ns == 0 {
         return None;
     }
@@ -3385,7 +3449,7 @@ fn heard_tick(t: &TelemetrySnapshot, at_ns: u64, tempo: &TempoMap) -> Option<u64
     let heard = t.playhead_sample as f64 + elapsed_secs * rate
         - f64::from(t.block_frames)
         - f64::from(t.output_latency_frames);
-    Some(tempo.sample_to_tick(heard.max(0.0) as u64, t.sample_rate))
+    Some(heard)
 }
 
 #[cfg(test)]
@@ -3651,6 +3715,37 @@ mod tests {
             locked_bpm / 2.0,
             "the lock is released after finalization"
         );
+    }
+
+    #[test]
+    fn secondary_take_is_an_edit_even_when_primary_cannot_land() {
+        let mut app = DawApp::new();
+        let dir = tempfile::tempdir().unwrap();
+        app.current_project_path = Some(dir.path().join("Song.overdaw.json"));
+        let primary = app.project.tracks[0].id;
+        let secondary = app.project.add_track("Extra").unwrap();
+        let take = || AudioTake {
+            samples: vec![0.25; 9600],
+            started: true,
+            sample_rate: 48_000,
+            ..Default::default()
+        };
+        let mut session = midi_recording_session(primary);
+        session.audio = Some(take());
+        app.recording.session = Some(session);
+        app.recording.extra_audio = vec![(secondary, take())];
+        app.finish_recording_as_edit(0.0);
+        // Simulate the primary destination disappearing before placement.
+        assert!(app.project.delete_track(primary));
+        app.saved_project = Some(app.project.clone());
+        app.is_dirty = false;
+        let before = app.history.undo_len();
+        wait_for_recording(&mut app);
+        assert_eq!(app.recording.unsaved_takes.len(), 1);
+        assert_eq!(app.recording.unsaved_takes[0].track_id, primary);
+        assert_eq!(app.project.track(secondary).unwrap().audio_clips.len(), 1);
+        assert!(app.is_dirty);
+        assert_eq!(app.history.undo_len(), before + 1);
     }
 
     #[test]
@@ -4348,6 +4443,276 @@ mod tests {
                 audio_pass_frames: Vec::new(),
             },
             audio: None,
+        }
+    }
+
+    fn midi_test_app() -> (DawApp, u64) {
+        let mut app = DawApp::new();
+        app.project.transport.bpm = 120.0;
+        app.recording.midi_overdub = false;
+        app.midi.host = None; // Test fixtures use enabled-list slots without opening hardware.
+        let id = app.project.tracks[0].id;
+        let mut session = midi_recording_session(id);
+        if let RecordPhase::Recording { notes, .. } = &mut session.phase {
+            notes.clear();
+        }
+        app.recording.session = Some(session);
+        (app, id)
+    }
+
+    fn tagged(port_index: u8, channel: u8, event: LiveMidiEvent) -> TaggedMidiEvent {
+        TaggedMidiEvent {
+            port_index,
+            channel,
+            event,
+        }
+    }
+
+    fn set_midi_clock(app: &mut DawApp, tick: u64) {
+        let mut t = SharedTelemetry::new(48_000, 120.0, false).read_and_reset_peaks();
+        t.playing = true;
+        t.published_at_ns = 1_000_000_000;
+        t.block_frames = 0;
+        t.playhead_sample = app.project.tempo_map().tick_to_sample(tick, t.sample_rate);
+        app.latest_telemetry = Some(t);
+        app.transport.playhead_tick = tick;
+    }
+
+    #[test]
+    fn learned_record_stop_commits_the_preceding_midi_and_guards_new() {
+        let (mut app, id) = midi_test_app();
+        let stop = tagged(0, 0, LiveMidiEvent::ControlChange { cc: 24, value: 127 });
+        app.midi_learn_mode = true;
+        app.arm_midi_learn(daw_core::MidiLearnTarget::TransportRecord, 0.0);
+        assert!(app.handle_midi_learn(&stop, 0.0));
+        app.midi_learn_mode = false;
+        app.history.clear();
+        app.saved_project = Some(app.project.clone());
+        app.update_dirty_state();
+        assert!(!app.is_dirty);
+        let note = tagged(
+            0,
+            0,
+            LiveMidiEvent::NoteOn {
+                pitch: 55,
+                velocity: 101,
+            },
+        );
+        app.process_recording_batch(&mut [(note, 100), (stop, 150)], 1.0);
+        assert!(app.recording.session.is_none());
+        assert_eq!(app.history.undo_len(), 1);
+        assert!(app.is_dirty);
+        assert_eq!(app.project.track(id).unwrap().clips[0].notes[0].pitch, 55);
+        app.request_project_action(crate::project_files::ProjectAction::New, 2.0);
+        assert!(matches!(
+            app.files.pending_action,
+            Some(crate::project_files::ProjectAction::New)
+        ));
+        assert!(
+            app.history
+                .undo(&app.project)
+                .unwrap()
+                .track(id)
+                .unwrap()
+                .clips
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn overdub_keeps_early_events_and_the_original_clip_through_reload() {
+        for early_note in [true, false] {
+            let (mut app, id) = midi_test_app();
+            let old_id = app.project.add_clip(id, "Verse", 960, 1_920).unwrap();
+            app.project.add_note(id, old_id, 55, 100, 120, 60).unwrap();
+            let old = app.project.clip(id, old_id).unwrap().clone();
+            app.recording.midi_overdub = true;
+            if early_note {
+                app.transport.playhead_tick = 240;
+                app.record_note_on(60, 90, 0);
+                app.transport.playhead_tick = 360;
+                app.record_note_off(60, 0);
+            }
+            app.record_midi_event(
+                MidiSource::Local,
+                LiveMidiEvent::ControlChange { cc: 64, value: 127 },
+                480,
+            );
+            app.record_midi_event(MidiSource::Local, LiveMidiEvent::PitchBend(-512), 600);
+            app.transport.playhead_tick = 1_200;
+            app.record_note_on(62, 90, 0);
+            app.transport.playhead_tick = 1_320;
+            app.record_note_off(62, 0);
+            assert!(app.finish_recording_as_edit(1.0));
+            let loaded = Project::from_json(&app.project.to_json_pretty().unwrap()).unwrap();
+            assert_eq!(loaded.clip(id, old_id).unwrap(), &old);
+            let take = loaded
+                .track(id)
+                .unwrap()
+                .clips
+                .iter()
+                .find(|c| c.id != old_id)
+                .unwrap();
+            assert_eq!(take.start_tick, 0);
+            let expected = if early_note {
+                vec![240, 1200]
+            } else {
+                vec![1200]
+            };
+            assert_eq!(
+                take.notes.iter().map(|n| n.start_tick).collect::<Vec<_>>(),
+                expected
+            );
+            assert_eq!(
+                take.control_events
+                    .iter()
+                    .map(|p| (p.tick, p.kind, p.value))
+                    .collect::<Vec<_>>(),
+                vec![
+                    (480, MidiControlKind::ControlChange(64), 127),
+                    (600, MidiControlKind::PitchBend, -512)
+                ]
+            );
+            let undone = app.history.undo(&app.project).unwrap();
+            assert_eq!(undone.track(id).unwrap().clips, vec![old]);
+        }
+    }
+
+    #[test]
+    fn monitor_off_still_records_only_the_session_port_and_channel() {
+        let (mut app, id) = midi_test_app();
+        app.midi.enabled_ports = vec!["Other".into(), "Keys".into()];
+        let track = app.project.track_mut(id).unwrap();
+        track.armed = true;
+        track.monitor_input = false;
+        track.midi_input_port = Some("Keys".into());
+        track.midi_input_channel = Some(2);
+        assert!(!monitors_live_midi(track));
+        let on = LiveMidiEvent::NoteOn {
+            pitch: 64,
+            velocity: 100,
+        };
+        let off = LiveMidiEvent::NoteOff { pitch: 64 };
+        let cc = LiveMidiEvent::ControlChange { cc: 1, value: 31 };
+        let mut events = vec![(tagged(1, 2, on), 500_000_000)];
+        for (port, channel) in [(0, 2), (1, 0)] {
+            for event in [
+                on,
+                off,
+                cc,
+                LiveMidiEvent::PitchBend(321),
+                LiveMidiEvent::AllNotesOff,
+            ] {
+                events.push((tagged(port, channel, event), 600_000_000));
+            }
+        }
+        events.push((tagged(1, 2, off), 750_000_000));
+        set_midi_clock(&mut app, 960);
+        app.process_recording_batch(&mut events, 0.1);
+        assert!(app.finish_recording_as_edit(0.2));
+        let clip = &app.project.track(id).unwrap().clips[0];
+        assert_eq!(clip.notes.len(), 1);
+        assert_eq!(clip.notes[0].duration_ticks, 480);
+        assert!(clip.control_events.is_empty());
+        app.project.track_mut(id).unwrap().monitor_input = true;
+        assert!(monitors_live_midi(app.project.track(id).unwrap()));
+    }
+
+    #[test]
+    fn omni_recording_merges_by_timestamp_and_keeps_same_pitch_owners() {
+        let (mut app, id) = midi_test_app();
+        let on = LiveMidiEvent::NoteOn {
+            pitch: 60,
+            velocity: 90,
+        };
+        let cc = |value| LiveMidiEvent::ControlChange { cc: 7, value };
+        set_midi_clock(&mut app, 960);
+        // Port queues drain separately. The later CC must win on a shared tick.
+        app.process_recording_batch(
+            &mut [
+                (tagged(0, 0, on), 500_000_000),
+                (tagged(0, 0, cc(60)), 625_100_000),
+                (
+                    tagged(0, 0, LiveMidiEvent::NoteOff { pitch: 60 }),
+                    1_000_000_000,
+                ),
+                (tagged(1, 0, on), 562_500_000),
+                (tagged(1, 0, cc(20)), 625_000_000),
+                (tagged(1, 0, LiveMidiEvent::AllNotesOff), 750_000_000),
+            ],
+            0.1,
+        );
+        assert!(app.finish_recording_as_edit(0.2));
+        let clip = &app.project.track(id).unwrap().clips[0];
+        let mut notes = clip
+            .notes
+            .iter()
+            .map(|n| (n.start_tick, n.duration_ticks))
+            .collect::<Vec<_>>();
+        notes.sort_unstable();
+        assert_eq!(notes, [(0, 960), (120, 360)]);
+        assert_eq!(clip.control_events[0].value, 60);
+    }
+
+    #[test]
+    fn punch_out_keeps_only_events_before_the_boundary_including_a_wrap() {
+        for wrapped in [false, true] {
+            let (mut app, id) = midi_test_app();
+            let end = 3_840;
+            app.recording.punch_out_tick = Some(end);
+            if wrapped {
+                app.project.transport.loop_region =
+                    daw_core::LoopRegion::bars(0, 1, daw_core::TimeSignature::FOUR_FOUR, true);
+                if let RecordPhase::Recording {
+                    loop_len_ticks,
+                    last_raw_tick,
+                    ..
+                } = &mut app.recording.session.as_mut().unwrap().phase
+                {
+                    *loop_len_ticks = end;
+                    *last_raw_tick = end - 120;
+                }
+            }
+            set_midi_clock(&mut app, if wrapped { 48 } else { end + 48 });
+            let on = |pitch| {
+                tagged(
+                    0,
+                    0,
+                    LiveMidiEvent::NoteOn {
+                        pitch,
+                        velocity: 100,
+                    },
+                )
+            };
+            let cc = |value| tagged(0, 0, LiveMidiEvent::ControlChange { cc: 7, value });
+            app.process_recording_batch(
+                &mut [
+                    (on(60), 900_000_000),
+                    (
+                        tagged(0, 0, LiveMidiEvent::NoteOff { pitch: 60 }),
+                        950_000_000,
+                    ),
+                    (on(62), 962_500_000),
+                    (cc(64), 962_500_000),
+                    (tagged(0, 0, LiveMidiEvent::PitchBend(-50)), 974_900_000),
+                    (cc(65), 975_000_000),
+                    (on(64), 1_000_000_000),
+                ],
+                0.1,
+            );
+            assert!(app.recording.session.is_none());
+            assert_eq!(app.history.undo_len(), 1);
+            let clip = &app.project.track(id).unwrap().clips[0];
+            assert_eq!(clip.notes.len(), 2);
+            assert_eq!(clip.notes[0].duration_ticks, 96);
+            assert_eq!(clip.notes[1].pitch, 62);
+            assert_eq!(clip.notes[1].start_tick, end - 24);
+            assert_eq!(clip.notes[1].duration_ticks, 24);
+            assert_eq!(clip.control_events.len(), 2);
+            assert_eq!(clip.control_events[0].value, 64);
+            assert_eq!(clip.control_events[1].tick, end - 1);
+            assert_eq!(clip.control_events[1].value, -50);
+            assert_eq!(clip.takes.len(), usize::from(wrapped));
         }
     }
 
