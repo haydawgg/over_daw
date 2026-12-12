@@ -635,12 +635,30 @@ impl DawApp {
                         if let Err(err) =
                             node.isolate(Path::new(&cfg.bundle_path), host.sample_rate, child_state)
                         {
+                            // Isolation was explicitly requested for this
+                            // plug-in: fail closed. Silently running it
+                            // in-process would put untrusted native code
+                            // back on the audio thread — the exact crash
+                            // isolation exists to prevent — so record the
+                            // failure like a load failure and mount nothing.
+                            self.clap
+                                .failed_mounts
+                                .insert(key, (cfg.bundle_path.clone(), cfg.plugin_id.clone()));
                             first_err.get_or_insert_with(|| {
                                 format!(
-                                    "{}: isolation unavailable ({err}); running in-process",
+                                    "{}: isolation unavailable ({err}); \
+                                     plug-in not mounted",
                                     cfg.plugin_name
                                 )
                             });
+                            if self.clap.mounted.remove(&key).is_some() {
+                                send(ClapTrackCommand::SetNode {
+                                    track_id,
+                                    role,
+                                    node: None,
+                                });
+                            }
+                            continue;
                         }
                     }
                     let instance_id = loaded.instance_id();

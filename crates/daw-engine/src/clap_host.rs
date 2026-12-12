@@ -1614,6 +1614,10 @@ pub struct ClapAudioNode {
     /// copied into the output ports (sized `max_frames` at activation).
     iso_scratch_l: Vec<f32>,
     iso_scratch_r: Vec<f32>,
+    /// Always-zero input fed to the isolation client for plug-ins with no
+    /// audio input port (instruments): their blocks are silence in, notes
+    /// in the event stream, audio out.
+    iso_silence: Vec<f32>,
 }
 
 /// Notes a CLAP-dialect instrument can hold with a stable note id. Sustain
@@ -1743,6 +1747,7 @@ impl ClapAudioNode {
             iso_events: crate::plugin_isolation::Events::new(),
             iso_scratch_l: vec![0.0; max_frames],
             iso_scratch_r: vec![0.0; max_frames],
+            iso_silence: vec![0.0; max_frames],
         })
     }
 
@@ -1823,6 +1828,11 @@ impl ClapAudioNode {
         };
         let backend = crate::child_host::spawn_isolated_node(&init, 256)?;
         self.isolated = Some(backend);
+        // The child starts unbypassed; sync an already-bypassed node so
+        // its first forwarded block starts from the same state.
+        if self.bypassed {
+            self.mirror_isolation_event(crate::plugin_isolation::EVENT_BYPASS, 0, 1, 0, 0.0, None);
+        }
         Ok(())
     }
 
@@ -1838,9 +1848,10 @@ impl ClapAudioNode {
         &mut self,
         kind: u32,
         sample_offset: u32,
-        a: i32,
-        b: i32,
-        value: f32,
+        a: u32,
+        b: u32,
+        value: f64,
+        note_id: Option<u64>,
     ) {
         if self.isolated.is_some() {
             self.iso_events
@@ -1850,6 +1861,7 @@ impl ClapAudioNode {
                     a,
                     b,
                     value,
+                    note_id,
                 });
         }
     }
@@ -1890,8 +1902,23 @@ impl ClapAudioNode {
         }
     }
 
-    pub const fn set_bypassed(&mut self, bypassed: bool) {
+    pub fn set_bypassed(&mut self, bypassed: bool) {
         self.bypassed = bypassed;
+        // Lifecycle sync for an isolated child: drop every mirrored event
+        // queued so far (they describe the pre-toggle world) and tell the
+        // child about the toggle. Without this, events captured before
+        // the switch would replay after unbypassing — including note-ons
+        // whose note-offs were swallowed while bypassed, which would
+        // stick forever.
+        self.iso_events.clear();
+        self.mirror_isolation_event(
+            crate::plugin_isolation::EVENT_BYPASS,
+            0,
+            u32::from(bypassed),
+            0,
+            0.0,
+            None,
+        );
     }
 
     /// Queues a real-time allocation-free parameter value change for the next `process_block`.
@@ -1940,9 +1967,10 @@ impl ClapAudioNode {
         self.mirror_isolation_event(
             crate::plugin_isolation::EVENT_PARAM,
             0,
-            param_id.min(i32::MAX as u32) as i32,
+            param_id,
             0,
-            value as f32,
+            value,
+            None,
         );
         true
     }
@@ -1966,9 +1994,10 @@ impl ClapAudioNode {
         self.mirror_isolation_event(
             crate::plugin_isolation::EVENT_PARAM_MOD,
             0,
-            param_id.min(i32::MAX as u32) as i32,
+            param_id,
             0,
-            amount as f32,
+            amount,
+            None,
         );
         true
     }
@@ -2044,9 +2073,10 @@ impl ClapAudioNode {
         self.mirror_isolation_event(
             crate::plugin_isolation::EVENT_NOTE_ON,
             sample_offset,
-            i32::from(pitch),
-            i32::from(vel_byte),
+            u32::from(pitch),
+            u32::from(vel_byte),
             0.0,
+            note_id,
         );
     }
 
@@ -2078,7 +2108,7 @@ impl ClapAudioNode {
             }
             None => (Some(0x4000_0000 + u32::from(pitch)), self.midi_channel),
         };
-        self.push_note_off(sample_offset, pitch, clap_match, channel);
+        self.push_note_off(sample_offset, pitch, clap_match, channel, note_id);
     }
 
     /// Pushes a note-off in the plug-in's dialect. `clap_id` is the CLAP
@@ -2086,7 +2116,14 @@ impl ClapAudioNode {
     /// (held-note table full) and never started, so nothing is pushed in
     /// either dialect — a MIDI note-off would cut an earlier held voice on
     /// the same pitch. `channel` is the channel the matching note-on used.
-    fn push_note_off(&mut self, sample_offset: u32, pitch: u8, clap_id: Option<u32>, channel: u8) {
+    fn push_note_off(
+        &mut self,
+        sample_offset: u32,
+        pitch: u8,
+        clap_id: Option<u32>,
+        channel: u8,
+        note_id: Option<u64>,
+    ) {
         if !self.has_release_room() {
             self.queue_all_notes_off();
             return;
@@ -2116,9 +2153,10 @@ impl ClapAudioNode {
             self.mirror_isolation_event(
                 crate::plugin_isolation::EVENT_NOTE_OFF,
                 sample_offset,
-                i32::from(pitch),
+                u32::from(pitch),
                 0,
                 0.0,
+                note_id,
             );
         }
     }
@@ -2142,9 +2180,10 @@ impl ClapAudioNode {
         self.mirror_isolation_event(
             crate::plugin_isolation::EVENT_CC,
             sample_offset,
-            i32::from(cc.min(127)),
-            i32::from(value.min(127)),
+            u32::from(cc.min(127)),
+            u32::from(value.min(127)),
             0.0,
+            None,
         );
     }
 
@@ -2170,9 +2209,10 @@ impl ClapAudioNode {
         self.mirror_isolation_event(
             crate::plugin_isolation::EVENT_PITCH_BEND,
             sample_offset,
-            i32::from(bend.clamp(-8192, 8191)),
+            bend.clamp(-8192, 8191) as u32,
             0,
             0.0,
+            None,
         );
     }
 
@@ -2180,7 +2220,13 @@ impl ClapAudioNode {
     pub fn release_sequencer_notes(&mut self) {
         for i in 0..self.held_seq_notes.len() {
             if let Some(held) = self.held_seq_notes[i].take() {
-                self.push_note_off(0, held.pitch, Some(held.clap_id), held.channel);
+                self.push_note_off(
+                    0,
+                    held.pitch,
+                    Some(held.clap_id),
+                    held.channel,
+                    Some(held.note_id),
+                );
             }
         }
         // Never leave a sequencer pedal or bend latched across a stop/wrap.
@@ -2199,7 +2245,13 @@ impl ClapAudioNode {
                 && !keep(track_id, held.note_id, held.pitch)
             {
                 self.held_seq_notes[i] = None;
-                self.push_note_off(0, held.pitch, Some(held.clap_id), held.channel);
+                self.push_note_off(
+                    0,
+                    held.pitch,
+                    Some(held.clap_id),
+                    held.channel,
+                    Some(held.note_id),
+                );
             }
         }
     }
@@ -2207,7 +2259,7 @@ impl ClapAudioNode {
     /// Queues an all-notes choke / MIDI all-notes-off event (allocation-free).
     pub fn queue_all_notes_off(&mut self) {
         if self.supports_clap_notes || self.supports_midi_notes {
-            self.mirror_isolation_event(crate::plugin_isolation::EVENT_CHOKE, 0, 0, 0, 0.0);
+            self.mirror_isolation_event(crate::plugin_isolation::EVENT_CHOKE, 0, 0, 0, 0.0, None);
         }
         self.held_seq_notes.fill(None);
         // Keep queued parameter changes; only make room when the buffer is saturated, since a
@@ -2245,22 +2297,38 @@ impl ClapAudioNode {
     /// never runs. Returns true when a backend exists (the client fills
     /// silence on a missed quantum, like a dead plug-in).
     fn process_isolated(&mut self, frames: usize, sidechain_connected: bool) -> bool {
-        let (Some(in_main), Some(out_main)) = (self.in_map.main, self.out_map.main) else {
+        let Some(out_main) = self.out_map.main else {
             self.iso_events.clear();
             return false;
         };
+        // No audio input port (instruments): feed silence and still
+        // forward the block — returning `false` here silenced every
+        // isolated instrument. The dedicated silence buffer is never
+        // written, so both channels can borrow it.
+        let in_main = self.in_map.main;
         let in_right = self.in_map.right;
         let out_right = self.out_map.right;
         let sc_port = self.in_map.sidechain;
         let events = self.iso_events.as_slice();
         let param_output = {
-            let (in_l, in_r): (&[f32], &[f32]) = {
-                let left = &self.in_bufs[in_main][0][..frames];
-                let right = match in_right {
-                    Some(port) => &self.in_bufs[port][0][..frames],
-                    None => left,
-                };
-                (left, right)
+            let (in_l, in_r): (&[f32], &[f32]) = match in_main {
+                Some(main) => {
+                    let left = &self.in_bufs[main][0][..frames];
+                    let right = match in_right {
+                        // Stereo split across two mono ports.
+                        Some(port) => &self.in_bufs[port][0][..frames],
+                        // One stereo port: channel 1 is the right side
+                        // (feeding L into both would collapse the image).
+                        // A mono port falls back to channel 0 for both.
+                        None if self.in_bufs[main].len() > 1 => &self.in_bufs[main][1][..frames],
+                        None => left,
+                    };
+                    (left, right)
+                }
+                None => {
+                    let silence = &self.iso_silence[..frames];
+                    (silence, silence)
+                }
             };
             let sidechain = if sidechain_connected {
                 sc_port.map(|port| {
@@ -2296,12 +2364,19 @@ impl ClapAudioNode {
             let param_output = backend.take_param_output();
             self.out_bufs[out_main][0][..frames].copy_from_slice(&self.iso_scratch_l[..frames]);
             match out_right.filter(|&port| port != out_main) {
+                // Stereo split across two mono ports.
                 Some(port) => {
                     self.out_bufs[port][0][..frames].copy_from_slice(&self.iso_scratch_r[..frames]);
                 }
+                // One stereo port: channel 1 takes the right side. (The
+                // old code wrote it into channel 0, overwriting the left
+                // and leaving the right silent.) A mono port keeps only
+                // the left result; the caller duplicates it to both sides.
                 None => {
-                    self.out_bufs[out_main][0][..frames]
-                        .copy_from_slice(&self.iso_scratch_r[..frames]);
+                    if self.out_bufs[out_main].len() > 1 {
+                        self.out_bufs[out_main][1][..frames]
+                            .copy_from_slice(&self.iso_scratch_r[..frames]);
+                    }
                 }
             }
             param_output
@@ -2335,6 +2410,11 @@ impl ClapAudioNode {
         self.input_events.clear();
         self.held_seq_notes.fill(None);
         self.processor.reset();
+        // Same lifecycle sync as bypass toggling: pending mirrored events
+        // belong to the pre-reset world, and the child must reset too or
+        // its held notes/stale events survive ours.
+        self.iso_events.clear();
+        self.mirror_isolation_event(crate::plugin_isolation::EVENT_RESET, 0, 0, 0, 0.0, None);
     }
 
     /// Processes `frames` stereo samples through the CLAP plugin without allocating.
@@ -3234,30 +3314,34 @@ impl ClapPluginRack {
                 0x90 if bytes[2] > 0 => inst.mirror_isolation_event(
                     crate::plugin_isolation::EVENT_NOTE_ON,
                     0,
-                    i32::from(bytes[1]),
-                    i32::from(bytes[2]),
+                    u32::from(bytes[1]),
+                    u32::from(bytes[2]),
                     0.0,
+                    None,
                 ),
                 0x80 | 0x90 => inst.mirror_isolation_event(
                     crate::plugin_isolation::EVENT_NOTE_OFF,
                     0,
-                    i32::from(bytes[1]),
+                    u32::from(bytes[1]),
                     0,
                     0.0,
+                    None,
                 ),
                 0xB0 => inst.mirror_isolation_event(
                     crate::plugin_isolation::EVENT_CC,
                     0,
-                    i32::from(bytes[1]),
-                    i32::from(bytes[2]),
+                    u32::from(bytes[1]),
+                    u32::from(bytes[2]),
                     0.0,
+                    None,
                 ),
                 0xE0 => inst.mirror_isolation_event(
                     crate::plugin_isolation::EVENT_PITCH_BEND,
                     0,
-                    ((i32::from(bytes[2]) << 7) | i32::from(bytes[1])) - 8192,
+                    (((i32::from(bytes[2]) << 7) | i32::from(bytes[1])) - 8192) as u32,
                     0,
                     0.0,
+                    None,
                 ),
                 _ => {}
             }
@@ -4472,6 +4556,25 @@ pub(crate) mod tests {
         loaded.deactivate_node(node);
     }
 
+    /// Paces an isolated-node test: waits until the child host has
+    /// completed `quanta` submitted 256-frame quanta. Without this, a
+    /// tight feeding loop outruns the host thread and the transport
+    /// misses every playback deadline (all-silence), failing even a
+    /// correct implementation — the in-process transport tests pace
+    /// the same way (`wait_for_host` in `plugin_isolation`).
+    fn wait_for_iso_quanta(iso: &ClapAudioNode, quanta: u64) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let backend = iso.isolated.as_ref().expect("isolated backend");
+        while backend.host_blocks() < quanta {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "child host did not complete quantum {quanta} (crashed={})",
+                backend.crashed()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
     #[test]
     fn isolated_node_matches_direct_and_survives_child_kill() {
         use crate::MAX_BLOCK_FRAMES;
@@ -4491,13 +4594,16 @@ pub(crate) mod tests {
         };
         let (loaded_direct, mut direct) = load();
         let (loaded_iso, mut iso) = load();
-        if let Err(err) = iso.isolate(Path::new(BUILTIN_BUNDLE_PATH), 48_000, None) {
-            // Host binary not built in this invocation (e.g. lib-only
-            // test run): the transport-level tests still cover the
-            // protocol machinery.
-            eprintln!("skipping isolation e2e: {err}");
-            return;
-        }
+        // Mandatory, not skippable: CI builds `overdaw-plugin-host`
+        // before the test suite. A missing/unusable host binary must
+        // fail loudly here instead of letting the isolation path rot
+        // behind a silent skip (which is how the stereo bugs this test
+        // catches shipped).
+        iso.isolate(Path::new(BUILTIN_BUNDLE_PATH), 48_000, None)
+            .expect(
+                "isolation e2e requires the overdaw-plugin-host binary \
+                     (cargo build -p daw-engine --bin overdaw-plugin-host)",
+            );
         assert!(iso.is_isolated());
         assert_eq!(
             iso.latency(),
@@ -4514,7 +4620,7 @@ pub(crate) mod tests {
         let blocks = 200_usize;
         let mut direct_out = Vec::new();
         let mut iso_out = Vec::new();
-        for _ in 0..blocks {
+        for blk in 0..blocks {
             let mut in_l = [0.0_f32; 64];
             let mut in_r = [0.0_f32; 64];
             for i in 0..64 {
@@ -4530,6 +4636,11 @@ pub(crate) mod tests {
             iso.process_block(&in_l, &in_r, &mut il, &mut ir, 64, None);
             iso_out.extend_from_slice(&il);
             iso_out.extend_from_slice(&ir);
+            // Every 4 blocks completes one submitted 256-frame quantum;
+            // let the child finish it before its playback deadline.
+            if blk % 4 == 3 {
+                wait_for_iso_quanta(&iso, (blk / 4 + 1) as u64);
+            }
         }
         // Interleaved streams: isolated output equals direct output
         // delayed by the 512-frame transport latency.
@@ -4554,6 +4665,76 @@ pub(crate) mod tests {
         assert!(
             out_l.iter().chain(&out_r).all(|s| s.abs() < 1e-6),
             "dead child yields silence, not stale audio"
+        );
+        drop(iso);
+        drop(direct);
+        drop(loaded_iso);
+        drop(loaded_direct);
+    }
+
+    #[test]
+    fn isolated_instrument_produces_audio_and_matches_direct() {
+        // Instruments have no audio input port: the isolated path used to
+        // bail out (`in_map.main == None`) and stay silent. Feed silence,
+        // trigger one sequenced note (its note ID must reach the child),
+        // and require the same render as the direct node, delayed by the
+        // 512-frame transport latency.
+        use crate::MAX_BLOCK_FRAMES;
+        use std::path::Path;
+
+        let load = || {
+            LoadedClapPlugin::load_from_path(
+                Path::new(BUILTIN_BUNDLE_PATH),
+                "org.overdaw.fm-keys",
+                "",
+                ClapPluginRole::Instrument,
+                48_000,
+                MAX_BLOCK_FRAMES,
+                None,
+            )
+            .unwrap()
+        };
+        let (loaded_direct, mut direct) = load();
+        let (loaded_iso, mut iso) = load();
+        iso.isolate(Path::new(BUILTIN_BUNDLE_PATH), 48_000, None)
+            .expect(
+                "isolation e2e requires the overdaw-plugin-host binary \
+                     (cargo build -p daw-engine --bin overdaw-plugin-host)",
+            );
+
+        direct.queue_note_on(0, 60, 100, Some(7));
+        iso.queue_note_on(0, 60, 100, Some(7));
+        let mut direct_out = Vec::new();
+        let mut iso_out = Vec::new();
+        for blk in 0..200 {
+            let (mut dl, mut dr) = ([0.0_f32; 64], [0.0_f32; 64]);
+            direct.process_block(&[0.0; 64], &[0.0; 64], &mut dl, &mut dr, 64, None);
+            direct_out.extend_from_slice(&dl);
+            direct_out.extend_from_slice(&dr);
+            let (mut il, mut ir) = ([0.0_f32; 64], [0.0_f32; 64]);
+            iso.process_block(&[0.0; 64], &[0.0; 64], &mut il, &mut ir, 64, None);
+            iso_out.extend_from_slice(&il);
+            iso_out.extend_from_slice(&ir);
+            if blk % 4 == 3 {
+                wait_for_iso_quanta(&iso, (blk / 4 + 1) as u64);
+            }
+        }
+        assert!(
+            direct_out.iter().any(|s| s.abs() > 1e-3),
+            "direct instrument render must be audible (test premise)"
+        );
+        let delayed = 512 * 2;
+        let mut max_diff = 0.0_f32;
+        for i in delayed..direct_out.len().min(iso_out.len()) {
+            max_diff = max_diff.max((iso_out[i] - direct_out[i - delayed]).abs());
+        }
+        assert!(
+            max_diff < 1e-4,
+            "isolated instrument diverges from direct by {max_diff}"
+        );
+        assert!(
+            iso_out[delayed..].iter().any(|s| s.abs() > 1e-3),
+            "isolated instrument must actually sound, not just match silence"
         );
         drop(iso);
         drop(direct);

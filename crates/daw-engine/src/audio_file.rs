@@ -194,7 +194,7 @@ fn mapped_temp_paths() -> Result<(PathBuf, PathBuf), AudioDecodeError> {
     std::fs::create_dir_all(&dir)?;
     let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let make = |side: &str| -> Result<PathBuf, AudioDecodeError> {
-        Ok(tempfile::Builder::new()
+        tempfile::Builder::new()
             .prefix(&format!(
                 "overdaw-{}-{sequence}-{side}-",
                 std::process::id()
@@ -203,7 +203,7 @@ fn mapped_temp_paths() -> Result<(PathBuf, PathBuf), AudioDecodeError> {
             .tempfile_in(&dir)?
             .into_temp_path()
             .keep()
-            .map_err(|err| AudioDecodeError::Io(err.error))?)
+            .map_err(|err| AudioDecodeError::Io(err.error))
     };
     let left = make("l")?;
     let right = match make("r") {

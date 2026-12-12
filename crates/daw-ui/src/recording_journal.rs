@@ -983,6 +983,9 @@ fn repair_wav_header_from_file_len(path: &Path) -> std::io::Result<u64> {
 /// and returns the recovered files. A journal whose `.lock` sidecar is
 /// held by a live process is left alone; an unlocked journal is repaired
 /// (torn headers included) and moved, or deleted when it holds no audio.
+/// Production startup uses [`recover_orphans_with_persisted`]; this plain
+/// form remains for tests.
+#[cfg(test)]
 pub(crate) fn recover_orphans(journal: &Path, recovered: &Path) -> Vec<PathBuf> {
     recover_orphans_inner(journal, recovered, &[])
 }
@@ -1428,7 +1431,11 @@ mod tests {
         let (journal_dir, published, parts) = published_take_fixture(dir.path());
         let recovered = dir.path().join("recovered");
 
-        let moved = recover_orphans_with_persisted(&journal_dir, &recovered, &[published.clone()]);
+        let moved = recover_orphans_with_persisted(
+            &journal_dir,
+            &recovered,
+            std::slice::from_ref(&published),
+        );
         assert!(moved.is_empty(), "nothing is recovered: {moved:?}");
         assert!(published.exists(), "published file stays in place");
         assert!(

@@ -2416,6 +2416,7 @@ fn extension_is(path: &Path, extensions: &[&str]) -> bool {
 /// references still point at missing files. Copies are staged beside the
 /// destination and published by rename ([`daw_core::file_io::AtomicFile`]),
 /// never written directly to the destination path.
+#[allow(clippy::type_complexity)]
 fn collect_media_files(
     project_dir: &Path,
     sources: &[PathBuf],
@@ -2713,6 +2714,7 @@ mod tests {
         let lock_file = |name: &str| {
             std::fs::OpenOptions::new()
                 .create(true)
+                .truncate(false)
                 .write(true)
                 .read(true)
                 .open(dir.join(name))

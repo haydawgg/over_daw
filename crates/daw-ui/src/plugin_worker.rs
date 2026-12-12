@@ -809,6 +809,13 @@ fn run_probe(job: &ProbeJob) -> Result<(), String> {
         }
         node.process_block(&in_l, &in_r, &mut out_l, &mut out_r, frames, None);
     }
+    // A plug-in whose `start_processing` failed passes audio through (or
+    // stays silent) without ever processing: the blocks above "succeeded"
+    // only in the sense that nothing crashed. That must not pass the
+    // safety check — the live mount would run a dead node.
+    if node.processing_failed() {
+        return Err("plug-in failed to start processing during the safety check".to_owned());
+    }
     let state = loaded.save_state().map_err(|err| err.to_string())?;
     if !state.is_empty() {
         loaded.load_state(&state).map_err(|err| err.to_string())?;
