@@ -1,6 +1,131 @@
+# OverDAW is a public repository: keep local, generated, and
+# secret-bearing files out of git.
+# Note: .gitignore only affects untracked files. If a pattern below ever
+# matches a fixture that genuinely belongs in the repo, force-add that
+# one file with `git add -f <path>` so the decision is explicit.
+
+# --- Build output (Rust) ---
 /target/
 **/*.rs.bk
+*.pdb
+*.dwp
+/*.exe
+/*.dll
+/*.so
+/*.dylib
+
+# --- Secrets and credentials (never commit) ---
+.env
+.env.*
+!.env.example
+.envrc.local
+*.pem
+*.key
+*.p12
+*.pfx
+*.keystore
+*.jks
+*.kdbx
+id_rsa
+id_rsa.*
+id_ed25519
+id_ed25519.*
+id_ecdsa
+id_ecdsa.*
+id_dsa
+id_dsa.*
+.netrc
+.npmrc
+.aws/
+.gnupg/
+credentials
+credentials.*
+secrets.json
+secrets.*
+auth.json
+
+# --- Generated AI/handoff packs: local use only ---
+# (Same treatment as ai-studio/ below: full-codebase dumps, digests and
+#  patch bundles duplicate the source at a point in time and must not be
+#  published; regenerate locally instead of committing them.)
+ai-studio/
+/diffs/
+/*.diff
+/*.patch
+/*.bundle
+/over_daw_*.md
+/*-digest*.md
+/DEEP_ANALYSIS.md
+
+# --- Internal docs and local tooling (kept on disk, not published) ---
+/AGENTS.md
+/CODEX_REVIEW.md
+/audit/
+/.opencode/
+
+# --- Local tool state ---
+.claude/settings.local.json
+CLAUDE.local.md
+.aider.chat.history.md
+.aider.input.history
+
+# --- Editors and IDEs ---
+.vscode/
+.idea/
+*.iml
+*.code-workspace
+*.swp
+*.swo
+*~
+.#*
+#*#
+.~lock.*#
+
+# --- Operating-system junk ---
 .DS_Store
 Thumbs.db
+ehthumbs.db
+ehthumbs_vista.db
+desktop.ini
+.Spotlight-V100
+.Trashes
+.fseventsd
 
-ai-studio/
+# --- Logs, temporary files and backups ---
+*.log
+*.tmp
+*.bak
+*.orig
+*.rej
+*.part
+*.dmp
+
+# --- User content created while running the app from the repo ---
+# Projects, track templates, recording-journal manifests, exports,
+# renders, screenshots/captures, downloaded soundfonts/models and
+# locally installed CLAP plug-in bundles are local data, not source.
+*.overdaw.json
+*.overdaw-track.json
+*.manifest.json
+*.wav
+*.mp3
+*.flac
+*.ogg
+*.aif
+*.aiff
+*.m4a
+*.mid
+*.midi
+*.sf2
+*.onnx
+*.clap
+/*.png
+# Deliberately committed media fixtures under tests/ are still allowed.
+!crates/*/tests/**/*.wav
+!crates/*/tests/**/*.mp3
+!crates/*/tests/**/*.flac
+!crates/*/tests/**/*.ogg
+!crates/*/tests/**/*.aif
+!crates/*/tests/**/*.aiff
+!crates/*/tests/**/*.mid
+!crates/*/tests/**/*.midi
