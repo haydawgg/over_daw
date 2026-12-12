@@ -623,12 +623,12 @@ impl DawApp {
         track_id: u64,
         role: ClapPluginRole,
         cfg: &daw_core::ClapPluginConfig,
-        ui_time: f64,
+        _ui_time: f64,
     ) -> bool {
         if cfg.plugin_id != daw_plugins::GM_PLAYER_ID {
             return false;
         }
-        let mut picked: Option<std::path::PathBuf> = None;
+        let mut pick_requested = false;
         ui.horizontal(|ui| {
             let stored = daw_plugins::gm_soundfont_path(&cfg.state_blob);
             let label = stored.as_deref().unwrap_or("No SoundFont stored");
@@ -647,17 +647,65 @@ impl DawApp {
                 .on_hover_text("Choose a .sf2 file for this GM Player")
                 .clicked()
             {
-                picked = rfd::FileDialog::new()
-                    .add_filter("SoundFont2", &["sf2"])
-                    .set_title("Load SoundFont")
-                    .pick_file();
+                // Non-blocking: the synchronous dialog froze the UI
+                // (and the audio thread's UI-state updates) until it
+                // closed. The async picker applies via
+                // `load_gm_soundfont` when it returns.
+                pick_requested = true;
             }
         });
-        let Some(path) = picked else {
-            return false;
+        if pick_requested {
+            self.files.picker = Some(crate::project_files::FilePicker::LoadGmSoundFont(
+                track_id, role,
+            ));
+        }
+        false
+    }
+
+    /// Applies a SoundFont picked asynchronously for the GM Player at
+    /// (`track_id`, `role`): preserves the slot's current GM settings
+    /// from its live blob (re-read here, since the picker may have been
+    /// open while the slot changed) and swaps only the file path.
+    pub(super) fn load_gm_soundfont(
+        &mut self,
+        track_id: u64,
+        role: ClapPluginRole,
+        path: &std::path::Path,
+        ui_time: f64,
+    ) {
+        let slot = match role {
+            ClapPluginRole::Instrument => None,
+            ClapPluginRole::Effect(index) => Some(usize::from(index)),
+        };
+        let current_blob: Option<std::sync::Arc<[u8]>> = if track_id == daw_core::MASTER_BUS_ID {
+            slot.and_then(|index| self.project.master_effects.get(index))
+                .filter(|cfg| cfg.plugin_id == daw_plugins::GM_PLAYER_ID)
+                .map(|cfg| cfg.state_blob.clone())
+        } else {
+            self.project.track(track_id).and_then(|track| match slot {
+                None => track
+                    .clap_instrument
+                    .as_ref()
+                    .filter(|cfg| cfg.plugin_id == daw_plugins::GM_PLAYER_ID)
+                    .map(|cfg| cfg.state_blob.clone()),
+                Some(index) => track
+                    .clap_effects
+                    .get(index)
+                    .filter(|cfg| cfg.plugin_id == daw_plugins::GM_PLAYER_ID)
+                    .map(|cfg| cfg.state_blob.clone()),
+            })
+        };
+        let Some(current_blob) = current_blob else {
+            self.set_status(
+                "SoundFont not loaded: the GM Player slot changed while the \
+                 picker was open",
+                true,
+                ui_time,
+            );
+            return;
         };
         let (program, drum_mode, bank, reverb, chorus, level) =
-            daw_plugins::gm_state_params(&cfg.state_blob);
+            daw_plugins::gm_state_params(&current_blob);
         let blob: Vec<u8> = daw_plugins::pack_gm_state(
             &path.to_string_lossy(),
             program,
@@ -698,7 +746,6 @@ impl DawApp {
             false,
             ui_time,
         );
-        true
     }
 
     pub(super) fn draw_clap_editor_window(&mut self, ctx: &egui::Context, ui_time: f64) {

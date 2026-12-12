@@ -249,6 +249,13 @@ impl TempoClipRender {
         self.source_start
     }
 
+    /// Whether both requests render from the very same decoded source
+    /// buffer (identity, not just content): a re-decoded or replaced
+    /// take is a different source even at the same path.
+    pub(crate) fn shares_source_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.source, &other.source)
+    }
+
     pub(crate) fn matches(&self, other: &Self) -> bool {
         self.clip_id == other.clip_id
             && self.iter_index == other.iter_index

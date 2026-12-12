@@ -890,12 +890,19 @@ impl AudioBufferCache {
 
     /// Any cached result for a clip (the stale-stretch fallback while a
     /// new render is in flight), preferring the requested iteration.
+    /// The cross-iteration fallback must come from the *same* decoded
+    /// source buffer as the request: if the clip's media was replaced
+    /// or re-decoded since iteration 0 rendered, its stretch is stale
+    /// audio from the old take and must not be played.
     fn any_cached_tempo_audio(
         &self,
         request: &crate::TempoClipRender,
     ) -> Option<&Result<Arc<DecodedAudio>, String>> {
         self.cached_tempo_audio(request).or_else(|| {
-            let entry = self.tempo_audio.get(&(request.clip_id, 0))?;
+            let entry = self
+                .tempo_audio
+                .get(&(request.clip_id, 0))
+                .filter(|entry| entry.request.shares_source_with(request))?;
             self.touch(&entry.last_used);
             Some(&entry.result)
         })
@@ -1441,6 +1448,44 @@ mod tests {
             warnings.iter().any(|w| w.path == path.to_string_lossy()
                 && w.reason.contains("simulated stretch failure")),
             "partial failure must surface as a warning: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn stale_stretch_from_a_replaced_source_is_not_played() {
+        // The (clip_id, 0) fallback must verify the cached stretch came
+        // from the clip's *current* decoded source: after the media is
+        // replaced/re-decoded (a new buffer Arc at the same path), the
+        // old stretch is stale take audio and must not be scheduled.
+        let path =
+            std::env::temp_dir().join(format!("overdaw_stale_src_{}.wav", std::process::id()));
+        std::fs::write(&path, make_test_wav_bytes(8_000, 8_000)).unwrap();
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let clip = project
+            .add_audio_clip(track, "clip", path.to_string_lossy(), 0, 1_920)
+            .unwrap();
+        let tempo = project.tempo_map();
+        project
+            .audio_clip_mut(track, clip)
+            .unwrap()
+            .set_follow_tempo(true, &tempo);
+        project.transport.bpm += 10.0;
+        let mut cache = AudioBufferCache::default();
+        let (first, _) = cache.build_schedule(&project);
+        assert_eq!(first.clips.len(), 1, "initial stretch renders");
+        // Replace the cached source with a fresh decode (new Arc, same
+        // content — as after media replacement) and change tempo so the
+        // request no longer matches the cached iteration-0 entry.
+        let redecode = decode_audio_file(&path).unwrap();
+        cache.insert(&path, redecode);
+        project.transport.bpm += 20.0;
+        let (during, _) = cache.build_cached_schedule(&project);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            during.clips.len(),
+            0,
+            "stale stretch from the previous source must not be scheduled"
         );
     }
 

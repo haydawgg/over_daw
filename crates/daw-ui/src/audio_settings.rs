@@ -595,6 +595,22 @@ impl DawApp {
                     let errors = self.audio_host.as_ref().map_or(0, |host| host.error_count.load(Ordering::Relaxed));
                     let leaks = self.latest_telemetry.map_or(0, |snapshot| snapshot.leaked_garbage_count);
                     ui.monospace(format!("Output errors     {errors}\nRetired snapshots {}\nDropped snapshots {leaks}", self.retired_garbage_count));
+                    if let Some(detail) = self
+                        .audio_host
+                        .as_ref()
+                        .and_then(|host| host.last_stream_error())
+                    {
+                        ui.label(format!("Last stream error: {detail}"));
+                    }
+                    if errors > 0
+                        && ui
+                            .add(crate::theme::Button::new("Reconnect output device").small())
+                            .clicked()
+                    {
+                        let host_id = self.selected_host_id;
+                        let device = self.selected_device.clone();
+                        self.start_audio_device(host_id, device.as_deref());
+                    }
                 });
                 });
             });
