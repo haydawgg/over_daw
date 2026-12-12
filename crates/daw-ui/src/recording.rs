@@ -1687,7 +1687,17 @@ impl DawApp {
         ) else {
             return;
         };
-        let moved = crate::recording_journal::recover_orphans(&journal, &recovered);
+        // A published take the latest recovery snapshot already references
+        // must stay where the restored project expects it (the snapshot
+        // is discovered before this runs); only unreferenced takes move.
+        let persisted: Vec<std::path::PathBuf> = self
+            .files
+            .recovery
+            .as_ref()
+            .map_or_else(Vec::new, |recovery| recovery.previous_media_paths());
+        let moved = crate::recording_journal::recover_orphans_with_persisted(
+            &journal, &recovered, &persisted,
+        );
         if !moved.is_empty() {
             self.set_status(
                 format!(
@@ -1970,8 +1980,10 @@ impl DawApp {
             // stranding the published WAV. If the snapshot could not be
             // written, dropping the takes without discarding leaves both
             // journal and manifest for startup reconciliation.
-            self.write_recovery_now(ui_time);
-            let persisted = self.recovery_snapshot_exists();
+            // Only the synchronous write's own confirmation counts: a
+            // snapshot file left by an older state must not release these
+            // manifests before the landed placement is durable.
+            let persisted = self.write_recovery_now(ui_time);
             for take in landed_takes {
                 if persisted {
                     take.discard();
@@ -2331,8 +2343,13 @@ impl DawApp {
         match result {
             Ok(()) => {
                 self.commit_recorded_edit(&before, crate::edit::Sync::NONE);
-                self.write_recovery_now(ui_time);
-                take.discard();
+                // Release the journal/manifest only once the placement is
+                // confirmed in a recovery snapshot. On failure the take is
+                // dropped without discarding: its manifest stays for
+                // startup reconciliation and the next snapshot retries.
+                if self.write_recovery_now(ui_time) {
+                    take.discard();
+                }
                 Ok(())
             }
             Err(TakeCommitError::Orphan(path)) => {
@@ -3056,9 +3073,10 @@ fn finalize_take(
 /// Publishes a completed journal into the project media folder: adopts
 /// the single-part journal by moving it when no offset applies, else
 /// stream-splices the parts (skipping/prepending record-offset frames)
-/// into a fresh WAV with bounded memory. The decoded buffer is read back
-/// from the published file ( finalization-time spike; streamed playback
-/// in a later phase removes it).
+/// into a fresh WAV with bounded memory. The decoded buffer comes from
+/// decoding the published file through the normal file decoder, so a
+/// long take is memory-mapped from its temp decode instead of being
+/// loaded back into heap RAM at stop time.
 fn publish_journal_take(
     destination: &RecordingDestination,
     journal: &FinishedJournal,
@@ -3066,10 +3084,10 @@ fn publish_journal_take(
     offset_frames: i64,
 ) -> Result<(PublishedTake, Option<String>), String> {
     let make_media = |path: PathBuf| -> Result<PublishedTake, String> {
-        let samples = read_parked_take(&path)?;
+        let decoded = daw_engine::decode_audio_file(&path).map_err(|err| err.to_string())?;
         Ok(PublishedTake {
-            frames: samples.len() / 2,
-            decoded: daw_engine::recording_to_decoded(sample_rate, &samples),
+            frames: decoded.frame_count(),
+            decoded,
             path,
         })
     };
@@ -3223,7 +3241,21 @@ fn publish_take(
                 journal.display()
             )
         });
-        return Ok((make_media(published.path), warning));
+        // Adopted by move: decode the published file (memory-mapped for
+        // long takes) instead of copying the in-RAM samples again. The
+        // samples were already read from this WAV by the caller, so on
+        // the unexpected decode failure they remain a sound fallback.
+        let decoded = daw_engine::decode_audio_file(&published.path)
+            .unwrap_or_else(|_| daw_engine::recording_to_decoded(sample_rate, samples));
+        let frames = decoded.frame_count();
+        return Ok((
+            PublishedTake {
+                path: published.path,
+                decoded,
+                frames,
+            },
+            warning,
+        ));
     }
     for _ in 0..16 {
         let path = forced_path.map_or_else(
@@ -3890,7 +3922,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         app.current_project_path = Some(dir.path().join("Song.overdaw.json"));
         let track_id = app.project.tracks[0].id;
-        let samples: Vec<f32> = (0..24_000 * 2).map(|i| i as f32).collect();
+        // Realistic levels: publication decodes the published WAV through
+        // the standard decoder (which sanitizes to ±16, exactly as a
+        // reopened project would), so fixture values stay in range.
+        let samples: Vec<f32> = (0..24_000 * 2).map(|i| i as f32 * 0.001).collect();
         let journal = TakeJournal::start(dir.path(), "Take", 48_000).unwrap();
         let mut take = AudioTake {
             samples: samples.clone(),
@@ -3939,10 +3974,10 @@ mod tests {
             .get_cached(std::path::Path::new(&clip.file_path))
             .expect("the spliced take is playable");
         assert_eq!(cached.left_slice().len(), 24_000 - 480);
-        assert_eq!(
-            cached.left_slice()[0],
-            960.0,
-            "10 ms offset spliced off the front"
+        assert!(
+            (cached.left_slice()[0] - 0.96).abs() < 1e-6,
+            "10 ms offset spliced off the front, got {}",
+            cached.left_slice()[0]
         );
         let _ = std::fs::remove_dir_all(dir);
     }
