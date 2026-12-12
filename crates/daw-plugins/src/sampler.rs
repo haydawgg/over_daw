@@ -211,7 +211,9 @@ impl Voice {
 fn fallback_pcm(sample_rate: f32) -> (u32, Box<[f32]>) {
     let frames = (sample_rate as usize).max(1);
     let mut pcm = vec![0.0_f32; frames * 2];
-    let root = 55.0_f32; // A1
+    // C4 (MIDI 60), matching the default Root Key parameter: the
+    // fallback plays in tune with the keyboard as inserted.
+    let root = 261.63_f32;
     for frame in 0..frames {
         let t = frame as f32 / sample_rate;
         let decay = (-3.0 * t).exp();
@@ -427,6 +429,23 @@ impl Kernel for Sampler {
 
     fn pitch_bend(&mut self, semitones: f32) {
         self.bend_semitones = semitones.clamp(-12.0, 12.0);
+    }
+
+    fn tail_frames(&self, params: &[f32]) -> u32 {
+        // Held voices ring out over the linear Release ramp; one-shot
+        // voices additionally keep playing to the end of the sample
+        // region. Report the longer of the two so auto-tail
+        // freeze/export never clips either.
+        let release_secs = params.get(RELEASE).copied().unwrap_or(0.25).max(0.001);
+        let mut tail = release_secs * self.sample_rate;
+        if params.get(ONE_SHOT).copied().unwrap_or(0.0) > 0.5 {
+            let frames = self.frame_count() as f32;
+            let start = params.get(START).copied().unwrap_or(0.0).clamp(0.0, 1.0) * frames;
+            let end = params.get(END).copied().unwrap_or(1.0).clamp(0.0, 1.0) * frames;
+            let rate_ratio = self.sample_rate / self.pcm_rate.max(1) as f32;
+            tail = tail.max((end - start).max(0.0) * rate_ratio);
+        }
+        tail.ceil() as u32
     }
 
     fn render(&mut self, params: &[f32], left: &mut [f32], right: &mut [f32]) {

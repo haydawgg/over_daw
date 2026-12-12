@@ -271,12 +271,17 @@ pub fn notes_to_midi_notes_aligned(
                 && n.start_secs >= 0.0
         })
         .collect();
-    // Shift by the full beat phase for every stem, and clamp pre-beat-1
-    // pickups at tick 0. Audio stems, pitch bends, and the tempo map all
-    // take the same `-shift`, so nothing may pad its own stem here or the
-    // stems import out of sync with each other.
+    // Shift by the full beat phase for every stem. Audio stems, pitch
+    // bends, and the tempo map all take the same `-shift`, so nothing
+    // may pad its own stem here or the stems import out of sync with
+    // each other. Notes lying wholly before beat 1 are dropped (their
+    // shifted end is at/past tick 0); partially pre-beat notes are
+    // clamped to start at tick 0.
     let mut out: Vec<(u8, u8, u64, u64)> = Vec::with_capacity(valid.len());
     for note in valid {
+        if note.end_secs - shift <= 0.0 {
+            continue;
+        }
         let raw_start = (note.start_secs - shift).max(0.0);
         let raw_end = (note.end_secs - shift).max(raw_start);
         let orig_start = tempo.seconds_to_tick(raw_start);
@@ -2467,13 +2472,22 @@ mod tests {
     #[test]
     fn aligned_notes_shift_by_full_phase_and_clamp_pickups() {
         // Beat 1 at 0.40 s, 120 BPM (0.5 s per beat, 960 ticks). A stem
-        // whose earliest note is a 0.05 s pickup must take the same full
-        // shift as a later-entering stem: pickup clamps to tick 0, and
-        // the 1.20 s note lands at 0.80 s = 1536 ticks in both stems.
+        // whose earliest notes are pickups must take the same full
+        // shift as a later-entering stem: a pickup crossing beat 1
+        // clamps to tick 0, a pickup lying wholly before beat 1 is
+        // dropped (no 1-tick phantom at tick 0), and the 1.20 s note
+        // lands at 0.80 s = 1536 ticks in both stems.
         let tempo = daw_core::TempoMap::constant(120.0);
         let stem_a = vec![
             TranscribedNote {
                 pitch: 60,
+                velocity: 100,
+                start_secs: 0.05,
+                end_secs: 0.55,
+                pitch_bend: None,
+            },
+            TranscribedNote {
+                pitch: 62,
                 velocity: 100,
                 start_secs: 0.05,
                 end_secs: 0.30,
@@ -2496,7 +2510,15 @@ mod tests {
         }];
         let notes_a = notes_to_midi_notes_aligned(&stem_a, &tempo, 0.40, 0.0);
         let notes_b = notes_to_midi_notes_aligned(&stem_b, &tempo, 0.40, 0.0);
-        assert_eq!(notes_a[0].2, 0, "pickup clamps to tick 0, not padded");
+        assert!(
+            notes_a.iter().all(|n| n.0 != 62),
+            "wholly pre-beat pickup is dropped, not clamped to a phantom: {notes_a:?}"
+        );
+        assert_eq!(notes_a[0].0, 60);
+        assert_eq!(
+            notes_a[0].2, 0,
+            "partial pickup clamps to tick 0, not padded"
+        );
         assert_eq!(notes_a[1].2, 1536);
         assert_eq!(notes_b[0].2, 1536, "both stems share one global shift");
     }
