@@ -270,6 +270,54 @@ impl Recovery {
             last_written: None,
         })
     }
+
+    /// Media files the previous session's snapshot already references
+    /// (clip/take paths and sampler/drum-rack samples, relative ones
+    /// resolved against the snapshot's origin project folder). Startup
+    /// recording recovery uses this to avoid moving a published take out
+    /// from underneath the snapshot it is about to offer for restore.
+    pub(crate) fn previous_media_paths(&self) -> Vec<PathBuf> {
+        let Some(previous) = self.previous.as_deref() else {
+            return Vec::new();
+        };
+        let Ok(bytes) = std::fs::read(previous) else {
+            return Vec::new();
+        };
+        let Ok(snapshot) = serde_json::from_slice::<RecoverySnapshot>(&bytes) else {
+            return Vec::new();
+        };
+        let folder = snapshot
+            .origin
+            .as_deref()
+            .and_then(|origin| origin.parent())
+            .map(Path::to_path_buf);
+        let mut paths: Vec<PathBuf> = Vec::new();
+        let mut push = |reference: &str| {
+            let path = Path::new(reference);
+            let resolved = if path.is_relative() {
+                folder
+                    .as_ref()
+                    .map_or_else(|| path.to_path_buf(), |folder| folder.join(path))
+            } else {
+                path.to_path_buf()
+            };
+            if !paths.contains(&resolved) {
+                paths.push(resolved);
+            }
+        };
+        for track in &snapshot.project.tracks {
+            for clip in track.media_clips() {
+                push(&clip.file_path);
+                for take in &clip.takes {
+                    push(&take.file_path);
+                }
+            }
+        }
+        for sample in daw_engine::sample_refs::project_sample_paths(&snapshot.project) {
+            push(&sample);
+        }
+        paths
+    }
 }
 
 impl DawApp {
@@ -605,8 +653,8 @@ impl DawApp {
             self.set_status("This project references no audio files", false, ui_time);
             return;
         }
-        let mapping = match collect_media_files(&project_dir, &sources) {
-            Ok(mapping) => mapping,
+        let (mapping, missing) = match collect_media_files(&project_dir, &sources) {
+            Ok(result) => result,
             Err(err) => {
                 self.set_status(format!("Collect All failed: {err}"), true, ui_time);
                 return;
@@ -646,11 +694,25 @@ impl DawApp {
         self.sync_audio_clips_to_engine();
         self.finish_save(project_path, true, false, ui_time);
         if !self.is_dirty {
-            self.set_status(
-                format!("Collected {} media file(s) into Media/", mapping.len()),
-                false,
-                ui_time,
-            );
+            if missing.is_empty() {
+                self.set_status(
+                    format!("Collected {} media file(s) into Media/", mapping.len()),
+                    false,
+                    ui_time,
+                );
+            } else {
+                self.set_status(
+                    format!(
+                        "Collected {} media file(s) into Media/, but {} referenced \
+                         file(s) are missing (first: {})",
+                        mapping.len(),
+                        missing.len(),
+                        missing[0].display()
+                    ),
+                    true,
+                    ui_time,
+                );
+            }
         }
     }
 
@@ -762,30 +824,56 @@ impl DawApp {
     /// Starts a recovery snapshot when one is due. The plugin state is captured here (it
     /// needs the UI thread); serializing and writing happen on a worker thread. `wait`
     /// blocks until the file is written.
-    fn write_recovery(&mut self, ui_time: f64, wait: bool) {
+    ///
+    /// Returns whether the snapshot file on disk now holds the *current*
+    /// project state: the synchronous worker joined with `Ok(())`, or
+    /// `last_written` already matched the live project and its file is
+    /// still there. A merely-started (async) or skipped write returns
+    /// `false` — callers releasing recording journals rely on this instead
+    /// of guessing from the mere existence of some snapshot file.
+    fn write_recovery(&mut self, ui_time: f64, wait: bool) -> bool {
         self.reap_recovery_writer(false, ui_time);
+        // A writer may still be running with an older capture. Joined
+        // synchronously when forced; otherwise the caller cannot treat
+        // the current state as persisted yet.
+        let writer_running = self
+            .files
+            .recovery
+            .as_ref()
+            .is_some_and(|recovery| recovery.writer.is_some());
+        if writer_running {
+            if !wait {
+                return false;
+            }
+            if !self.reap_recovery_writer(true, ui_time) {
+                return false;
+            }
+            // The reaped writer may have captured an older project; fall
+            // through and write the current state if it differs.
+        }
         let Some(recovery) = self.files.recovery.as_mut() else {
-            return;
+            return false;
         };
-        if recovery.writer.is_some()
-            || !self.is_dirty
-            || recovery.previous.is_some()
-            || ui_time < recovery.next_save
-        {
-            return;
+        if recovery.previous.is_some() || (!wait && ui_time < recovery.next_save) {
+            return self.recovery_snapshot_matches_current();
+        }
+        if !self.is_dirty {
+            return self.recovery_snapshot_matches_current();
         }
         recovery.next_save = ui_time + 10.0;
         let path = recovery.path.clone();
         self.snapshot_clap_states_into_project();
         let Some(recovery) = self.files.recovery.as_mut() else {
-            return;
+            return false;
         };
         if recovery
             .last_written
             .as_ref()
             .is_some_and(|last| !crate::projects_differ_ignoring_runtime(last, &self.project))
         {
-            return;
+            // Already on disk exactly as captured: confirmed persisted
+            // (provided the file is still there).
+            return recovery.path.exists();
         }
         recovery.last_written = Some(self.project.clone());
         let mut backup_project = self.project.clone();
@@ -808,7 +896,10 @@ impl DawApp {
                     recovery.writer = Some(handle);
                 }
                 if wait {
-                    self.reap_recovery_writer(true, ui_time);
+                    self.reap_recovery_writer(true, ui_time)
+                } else {
+                    // Started, but not yet confirmed on disk.
+                    false
                 }
             }
             Err(err) => {
@@ -818,38 +909,53 @@ impl DawApp {
                     recovery.last_written = None;
                 }
                 self.set_status(format!("Recovery snapshot failed: {err}"), true, ui_time);
+                false
             }
         }
+    }
+
+    /// Whether the recovery snapshot file on disk holds exactly the live
+    /// project (`last_written` matches and the file still exists).
+    fn recovery_snapshot_matches_current(&self) -> bool {
+        let Some(recovery) = self.files.recovery.as_ref() else {
+            return false;
+        };
+        recovery.path.exists()
+            && recovery
+                .last_written
+                .as_ref()
+                .is_some_and(|last| !crate::projects_differ_ignoring_runtime(last, &self.project))
     }
 
     /// Forces a recovery snapshot of the current project now (bypassing
     /// the 10 s poll gate) and waits for it. Used after a recording lands
     /// so its journal/manifest can be released with placement durable.
-    /// Whether a recovery snapshot file currently exists.
-    pub(crate) fn recovery_snapshot_exists(&self) -> bool {
-        self.files
-            .recovery
-            .as_ref()
-            .is_some_and(|recovery| recovery.path.exists())
-    }
-
-    pub(crate) fn write_recovery_now(&mut self, ui_time: f64) {
-        self.reap_recovery_writer(true, ui_time);
+    ///
+    /// Returns whether the current project state is confirmed in the
+    /// snapshot file: the synchronous worker wrote it with `Ok(())`, or
+    /// `last_written` already matched the live project on disk. Callers
+    /// must release transaction records only on `true` — a snapshot file
+    /// merely *existing* (written for an older state) proves nothing
+    /// about the take that just landed.
+    pub(crate) fn write_recovery_now(&mut self, ui_time: f64) -> bool {
         if let Some(recovery) = self.files.recovery.as_mut() {
             recovery.next_save = 0.0;
         }
-        self.write_recovery(ui_time, true);
+        self.write_recovery(ui_time, true)
     }
 
     /// Collects a finished recovery write (or waits for it when `block`), reporting errors.
-    fn reap_recovery_writer(&mut self, block: bool, ui_time: f64) {
+    /// Returns `false` only when a collected writer failed or panicked;
+    /// no-in-flight-writer is `true` (callers that need an in-flight write
+    /// confirmed call with `block`, which always collects it).
+    fn reap_recovery_writer(&mut self, block: bool, ui_time: f64) -> bool {
         let Some(handle) = self
             .files
             .recovery
             .as_mut()
             .and_then(|recovery| recovery.writer.take_if(|h| block || h.is_finished()))
         else {
-            return;
+            return true;
         };
         let result = handle
             .join()
@@ -860,6 +966,9 @@ impl DawApp {
                 recovery.last_written = None;
             }
             self.set_status(format!("Recovery snapshot failed: {err}"), true, ui_time);
+            false
+        } else {
+            true
         }
     }
 
@@ -1125,58 +1234,89 @@ impl DawApp {
             // succeeded (or the user Discards): a failed read must keep
             // the prompt (and the snapshot file) available for retry.
             if restore {
-                let result = std::fs::read(&path).and_then(|data| {
-                    serde_json::from_slice::<RecoverySnapshot>(&data).map_err(std::io::Error::other)
-                });
-                match result {
-                    Ok(snapshot) => {
-                        if snapshot.project.format_version > daw_core::CURRENT_FORMAT_VERSION {
-                            self.set_status(
-                                format!(
-                                    "Recovery snapshot requires a newer version of OverDAW \
-                                     (format_version {}, current {})",
-                                    snapshot.project.format_version,
-                                    daw_core::CURRENT_FORMAT_VERSION
-                                ),
-                                true,
-                                ui_time,
-                            );
-                            return;
-                        }
-                        let (sanitized, repair_notes) = snapshot.project.sanitized_with_report();
-                        // Over-budget snapshots restore too: replace_project
-                        // lands them in safe mode (editing/saving work,
-                        // playback preparation is withheld).
-                        let recovered_with_repairs = !repair_notes.is_empty();
-                        self.replace_project(sanitized, snapshot.origin, true, ui_time);
-                        // Written synchronously: the old file is only removed once this exists.
-                        self.write_recovery(ui_time, true);
-                        if self
-                            .files
-                            .recovery
-                            .as_ref()
-                            .is_some_and(|state| state.path.exists())
-                        {
-                            let _ = std::fs::remove_file(path);
-                        }
-                        if recovered_with_repairs {
-                            self.set_status(repair_warning_message(&repair_notes), true, ui_time);
-                        } else {
-                            self.set_status("Recovered unsaved edits", false, ui_time);
-                        }
-                    }
-                    Err(err) => self.set_status(
-                        format!("Could not read recovery snapshot: {err}"),
-                        true,
-                        ui_time,
-                    ),
-                }
+                self.restore_recovery_snapshot(&path, ui_time);
             } else {
                 if let Some(recovery) = &mut self.files.recovery {
                     recovery.previous = None;
                 }
                 let _ = std::fs::remove_file(path);
             }
+        }
+    }
+
+    /// Applies the recovery dialog's Recover choice for the snapshot at
+    /// `path`. On success the dialog closes exactly once: `previous` is
+    /// cleared immediately after the project is replaced (before the new
+    /// snapshot is written, whose writer refuses to run while a previous
+    /// snapshot is still pending) so the modal cannot loop. The old
+    /// snapshot file and its lock are released only once the new current
+    /// state is confirmed in this session's snapshot file; if that write
+    /// fails the old file stays on disk for the next launch and the user
+    /// is warned, without the modal reopening.
+    fn restore_recovery_snapshot(&mut self, path: &Path, ui_time: f64) {
+        let result = std::fs::read(path).and_then(|data| {
+            serde_json::from_slice::<RecoverySnapshot>(&data).map_err(std::io::Error::other)
+        });
+        let snapshot = match result {
+            Ok(snapshot) => snapshot,
+            Err(err) => {
+                self.set_status(
+                    format!("Could not read recovery snapshot: {err}"),
+                    true,
+                    ui_time,
+                );
+                return;
+            }
+        };
+        if snapshot.project.format_version > daw_core::CURRENT_FORMAT_VERSION {
+            self.set_status(
+                format!(
+                    "Recovery snapshot requires a newer version of OverDAW \
+                     (format_version {}, current {})",
+                    snapshot.project.format_version,
+                    daw_core::CURRENT_FORMAT_VERSION
+                ),
+                true,
+                ui_time,
+            );
+            return;
+        }
+        let (sanitized, repair_notes) = snapshot.project.sanitized_with_report();
+        // Over-budget snapshots restore too: replace_project
+        // lands them in safe mode (editing/saving work,
+        // playback preparation is withheld).
+        let recovered_with_repairs = !repair_notes.is_empty();
+        self.replace_project(sanitized, snapshot.origin, true, ui_time);
+        // Clear `previous` *now*: `write_recovery` early-returns while a
+        // previous snapshot is pending, and leaving it set would redraw
+        // this modal every frame (an infinite loop). The local `path`
+        // still names the old file for the cleanup below.
+        if let Some(recovery) = &mut self.files.recovery {
+            recovery.previous = None;
+        }
+        // Written synchronously: the old file is only removed once the
+        // new snapshot is confirmed to hold the recovered state.
+        let persisted = self.write_recovery_now(ui_time);
+        if persisted {
+            let _ = std::fs::remove_file(path);
+            if let Some(recovery) = &mut self.files.recovery {
+                recovery.previous_lock.take();
+            }
+            if recovered_with_repairs {
+                self.set_status(repair_warning_message(&repair_notes), true, ui_time);
+            } else {
+                self.set_status("Recovered unsaved edits", false, ui_time);
+            }
+        } else {
+            self.set_status(
+                format!(
+                    "Recovered unsaved edits, but the new recovery snapshot could \
+                     not be written; the previous snapshot was kept at {}",
+                    path.display()
+                ),
+                true,
+                ui_time,
+            );
         }
     }
 
@@ -2270,19 +2410,31 @@ fn extension_is(path: &Path, extensions: &[&str]) -> bool {
 
 /// Copies each existing source into `<project_dir>/Media/`, de-duplicating
 /// by file name (`kick.wav`, then `kick (2).wav`, …). Sources already inside
-/// Media map to themselves. Returns `(source, destination)` pairs in input
-/// order; missing sources are skipped.
+/// Media map to themselves. Returns the `(source, destination)` pairs in
+/// input order plus every source that does not exist on disk, so the
+/// caller can warn instead of reporting a clean collection while
+/// references still point at missing files. Copies are staged beside the
+/// destination and published by rename ([`daw_core::file_io::AtomicFile`]),
+/// never written directly to the destination path.
+#[allow(clippy::type_complexity)]
 fn collect_media_files(
     project_dir: &Path,
     sources: &[PathBuf],
-) -> std::io::Result<Vec<(PathBuf, PathBuf)>> {
+) -> std::io::Result<(Vec<(PathBuf, PathBuf)>, Vec<PathBuf>)> {
     let media_dir = project_dir.join("Media");
     std::fs::create_dir_all(&media_dir)?;
     let media_absolute = std::path::absolute(&media_dir)?;
     let mut mapping: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut missing: Vec<PathBuf> = Vec::new();
     let mut used_names: std::collections::HashSet<String> = std::collections::HashSet::new();
     for source in sources {
-        if mapping.iter().any(|(existing, _)| existing == source) || !source.is_file() {
+        if mapping.iter().any(|(existing, _)| existing == source) {
+            continue;
+        }
+        if !source.is_file() {
+            if !missing.contains(source) {
+                missing.push(source.clone());
+            }
             continue;
         }
         let Some(file_name) = source
@@ -2320,11 +2472,17 @@ fn collect_media_files(
         let same_file = destination.is_file()
             && daw_core::file_io::paths_refer_to_same_file(&destination, source)?;
         if !same_file {
-            std::fs::copy(source, &destination)?;
+            // Stage beside the destination and publish by rename, so an
+            // interrupted copy never leaves a truncated media file that
+            // looks collected (and a racing destination is never clobbered).
+            let mut staged = daw_core::file_io::AtomicFile::create(&destination)?;
+            let mut input = std::fs::File::open(source)?;
+            std::io::copy(&mut input, staged.file_mut())?;
+            staged.commit(false)?;
         }
         mapping.push((source.clone(), destination));
     }
-    Ok(mapping)
+    Ok((mapping, missing))
 }
 
 /// One-line summary shown when a loaded project needed automatic repairs.
@@ -2450,8 +2608,13 @@ pub(crate) fn check_destination(
     destination: &Path,
     project_path: Option<&Path>,
 ) -> std::io::Result<()> {
+    // Sampler / drum rack (and GM soundfont) sample files are project
+    // media too: overwriting one would corrupt the instrument that
+    // references it, exactly like overwriting a clip.
+    let sample_paths = daw_engine::sample_refs::project_sample_paths(project);
     let inputs = project_path
         .into_iter()
+        .chain(sample_paths.iter().map(|path| Path::new(path.as_str())))
         .chain(project.tracks.iter().flat_map(|track| {
             track.all_media_paths().map(Path::new).chain(
                 track
@@ -2514,17 +2677,18 @@ mod tests {
         std::fs::write(&kick_b, b"two").unwrap();
         std::fs::write(&snare, b"snare").unwrap();
 
-        let mapping = collect_media_files(
+        let (mapping, missing) = collect_media_files(
             &project_dir,
             &[
                 kick_a.clone(),
                 kick_b.clone(),
                 snare.clone(),
                 kick_a.clone(),           // duplicate source deduped
-                root.join("missing.wav"), // missing source skipped
+                root.join("missing.wav"), // missing source reported, not skipped silently
             ],
         )
         .unwrap();
+        assert_eq!(missing, vec![root.join("missing.wav")]);
         assert_eq!(mapping.len(), 3);
         let mut names: Vec<String> = mapping
             .iter()
@@ -2536,10 +2700,179 @@ mod tests {
         assert_eq!(std::fs::read(&mapping[1].1).unwrap(), b"two");
 
         // A second run over the collected file maps it to itself.
-        let again = collect_media_files(&project_dir, &[mapping[0].1.clone()]).unwrap();
+        let (again, again_missing) =
+            collect_media_files(&project_dir, &[mapping[0].1.clone()]).unwrap();
         assert_eq!(again, vec![(mapping[0].1.clone(), mapping[0].1.clone())]);
+        assert!(again_missing.is_empty());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A `Recovery` wired to `new_path` (this session) with `old_path` as
+    /// the pending previous snapshot; lock handles are plain temp files.
+    fn recovery_with_previous(dir: &Path, new_path: PathBuf, old_path: PathBuf) -> Recovery {
+        let lock_file = |name: &str| {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .read(true)
+                .open(dir.join(name))
+                .unwrap()
+        };
+        Recovery {
+            path: new_path,
+            previous: Some(old_path),
+            previous_name: None,
+            previous_saved_at: None,
+            _session_lock: lock_file("session.lock"),
+            previous_lock: Some(lock_file("previous.lock")),
+            next_save: 0.0,
+            writer: None,
+            last_written: None,
+        }
+    }
+
+    fn write_snapshot(path: &Path, project: Project) {
+        let snapshot = RecoverySnapshot {
+            origin: None,
+            project,
+        };
+        std::fs::write(path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn recovery_restore_writes_new_snapshot_and_deletes_old_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let old_path = dir.path().join("session-old.json");
+        let new_path = dir.path().join("session-new.json");
+        let mut recovered = Project::demo_4bar();
+        recovered.name = "Recovered song".to_owned();
+        write_snapshot(&old_path, recovered);
+
+        let mut app = DawApp::new();
+        app.files.recovery = Some(recovery_with_previous(
+            dir.path(),
+            new_path.clone(),
+            old_path.clone(),
+        ));
+        app.restore_recovery_snapshot(&old_path, 0.0);
+
+        assert_eq!(app.project.name, "Recovered song");
+        let recovery = app.files.recovery.as_ref().unwrap();
+        assert!(
+            recovery.previous.is_none(),
+            "previous cleared: the dialog cannot loop"
+        );
+        assert!(recovery.previous_lock.is_none(), "lock released on success");
+        assert!(!old_path.exists(), "old snapshot deleted once replaced");
+        let new_snapshot: RecoverySnapshot =
+            serde_json::from_slice(&std::fs::read(&new_path).unwrap()).unwrap();
+        assert_eq!(new_snapshot.project.name, "Recovered song");
+    }
+
+    #[test]
+    fn recovery_restore_keeps_old_snapshot_when_the_new_write_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let old_path = dir.path().join("session-old.json");
+        // The new snapshot's parent is a regular file: its write must fail.
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, b"x").unwrap();
+        let new_path = blocker.join("session-new.json");
+        let mut recovered = Project::demo_4bar();
+        recovered.name = "Recovered song".to_owned();
+        write_snapshot(&old_path, recovered);
+
+        let mut app = DawApp::new();
+        app.files.recovery = Some(recovery_with_previous(
+            dir.path(),
+            new_path,
+            old_path.clone(),
+        ));
+        app.restore_recovery_snapshot(&old_path, 0.0);
+
+        assert_eq!(
+            app.project.name, "Recovered song",
+            "the edits are still restored live"
+        );
+        assert!(
+            app.files.recovery.as_ref().unwrap().previous.is_none(),
+            "the modal does not reopen"
+        );
+        assert!(
+            old_path.exists(),
+            "old snapshot kept when the new write fails"
+        );
+        assert!(
+            app.status_messages_for_test()
+                .iter()
+                .any(|msg| msg.contains("previous snapshot was kept")),
+            "user is warned: {:?}",
+            app.status_messages_for_test()
+        );
+    }
+
+    #[test]
+    fn previous_snapshot_media_paths_resolve_against_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let project_dir = dir.path().join("proj");
+        std::fs::create_dir_all(project_dir.join("Recordings")).unwrap();
+        let published = project_dir.join("Recordings").join("take.wav");
+        std::fs::write(&published, b"take").unwrap();
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        project
+            .add_audio_clip(
+                track,
+                "Take",
+                published.to_string_lossy().into_owned(),
+                0,
+                1_920,
+            )
+            .unwrap();
+        project
+            .add_audio_clip(track, "Rel", "Media/rel.wav".to_owned(), 1_920, 1_920)
+            .unwrap();
+        let old_path = dir.path().join("session-old.json");
+        let snapshot = RecoverySnapshot {
+            origin: Some(project_dir.join("song.overdaw.json")),
+            project,
+        };
+        std::fs::write(&old_path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+
+        let recovery =
+            recovery_with_previous(dir.path(), dir.path().join("session-new.json"), old_path);
+        let paths = recovery.previous_media_paths();
+        assert!(paths.contains(&published), "{paths:?}");
+        assert!(
+            paths.contains(&project_dir.join("Media/rel.wav")),
+            "{paths:?}"
+        );
+    }
+
+    #[test]
+    fn check_destination_rejects_sampler_sample_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let kick = dir.path().join("kick.wav");
+        std::fs::write(&kick, b"kick").unwrap();
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        project.track_mut(track).unwrap().clap_instrument = Some(daw_core::ClapPluginConfig {
+            bundle_path: daw_engine::clap_host::BUILTIN_BUNDLE_PATH.to_owned(),
+            plugin_id: daw_plugins::SAMPLER_ID.to_owned(),
+            state_blob: daw_engine::sample_refs::pack_sampler_ref_state(
+                &[],
+                &daw_engine::sample_refs::SampleRef::whole(kick.to_string_lossy()),
+                None,
+            )
+            .into(),
+            ..Default::default()
+        });
+        assert!(
+            check_destination(&project, &kick, None).is_err(),
+            "a sampler sample file must never be an overwrite destination"
+        );
+        assert!(check_destination(&project, &dir.path().join("other.wav"), None).is_ok());
     }
 
     #[test]
