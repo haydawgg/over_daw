@@ -98,13 +98,41 @@ impl DawApp {
                 origin,
             });
         }
+        // A backward playhead jump (loop wrap or seek) closes the current
+        // write span cleanly: the finished span is thinned in place below
+        // and a new span starts at the jump target, instead of one
+        // segment stretching across the discontinuity.
+        let mut split_span: Option<(u64, u64)> = None;
         let (from, to) = {
             let session = self.auto_session.as_mut().expect("session just set");
             if tick < session.last_write_tick {
-                // Loop wrapped under the gesture: restart the segment here.
+                split_span = Some((session.start_tick, session.last_write_tick));
                 session.start_tick = tick;
             }
             (session.last_write_tick.min(tick), tick)
+        };
+        // Pre-write boundary anchor: when a span begins (fresh session or
+        // after a backward jump), pin the tick just before it to the
+        // underlying (pre-gesture) value, so the span before the gesture
+        // keeps sounding exactly as it did — on an existing lane, and
+        // just as much on a disabled lane whose stale points are about
+        // to be cleared. Without it the first written value would play
+        // from the last earlier point (or the song start) instead.
+        let pre_anchor = if (restart || split_span.is_some()) && tick > 0 {
+            let session = self.auto_session.as_ref().expect("session just set");
+            Some((
+                tick - 1,
+                Self::auto_underlying_value(
+                    &session.before,
+                    track_id,
+                    &kind,
+                    session.origin,
+                    tick - 1,
+                    value,
+                ),
+            ))
+        } else {
+            None
         };
         if let Some(lane) = Self::auto_lane_mut(&mut self.project, track_id, &kind) {
             if restart && !lane.enabled {
@@ -113,6 +141,12 @@ impl DawApp {
                 // silently re-enabling stale points around the new ones
                 // (undoable: the session's `before` keeps them).
                 lane.points.clear();
+            }
+            if let Some((lo, hi)) = split_span {
+                Self::thin_auto_segment(lane, lo, hi);
+            }
+            if let Some((at, anchor_value)) = pre_anchor {
+                lane.insert_point(at, anchor_value);
             }
             lane.enabled = true;
             lane.points.retain(|p| p.tick <= from || p.tick > to);
@@ -227,28 +261,14 @@ impl DawApp {
             // return lands (evaluated on the session's `before` snapshot,
             // so written points never pollute the ramp target), or the
             // control's pre-gesture value when there was no automation.
-            let underlying = daw_core::automation_value(&before_lane_points, return_tick)
-                .unwrap_or_else(|| match &session.kind {
-                    AutoLaneKind::Volume if session.track_id == daw_core::MASTER_BUS_ID => {
-                        session.before.master_volume
-                    }
-                    AutoLaneKind::Volume => session
-                        .before
-                        .track(session.track_id)
-                        .map_or(0.8, |t| t.volume),
-                    AutoLaneKind::Pan => session
-                        .before
-                        .track(session.track_id)
-                        .map_or(0.0, |t| t.pan),
-                    AutoLaneKind::Send { return_id } => session
-                        .before
-                        .track(session.track_id)
-                        .map_or(0.0, |t| t.send_level(*return_id)),
-                    // Plug-in parameters: back to where the knob was before
-                    // it was touched. Only when that is unknown does Touch
-                    // fall back to holding the last value.
-                    AutoLaneKind::Param { .. } => session.origin.unwrap_or(session.last_value),
-                });
+            let underlying = Self::auto_underlying_value(
+                &session.before,
+                session.track_id,
+                &session.kind,
+                session.origin,
+                return_tick,
+                session.last_value,
+            );
             if let Some(lane) =
                 Self::auto_lane_mut(&mut self.project, session.track_id, &session.kind)
             {
@@ -268,33 +288,10 @@ impl DawApp {
         else {
             return;
         };
-        // Thin the written segment in place.
-        let seg_lo = session.start_tick;
         // Thin only what was written: the last held value is the
         // segment's endpoint, so the Touch return (outside it) can never
         // thin it away and turn the hold into an early ramp.
-        let seg_hi = session.last_write_tick;
-        let mut segment: Vec<daw_core::AutomationPoint> = lane
-            .points
-            .iter()
-            .filter(|p| (seg_lo..=seg_hi).contains(&p.tick))
-            .copied()
-            .collect();
-        let outside: Vec<daw_core::AutomationPoint> = lane
-            .points
-            .iter()
-            .filter(|p| !(seg_lo..=seg_hi).contains(&p.tick))
-            .copied()
-            .collect();
-        daw_core::thin_automation_points(&mut segment, 20, 0.01);
-        lane.points = outside;
-        for point in segment {
-            lane.insert_point(point.tick, point.value);
-            if let Some(at) = lane.points.iter_mut().find(|p| p.tick == point.tick) {
-                at.curve = point.curve;
-            }
-        }
-        lane.points.sort_by_key(|p| p.tick);
+        Self::thin_auto_segment(lane, session.start_tick, session.last_write_tick);
         // One undo step + dirty tracking for the whole gesture, when the
         // lane actually changed (points and/or enabled state).
         let before_lane = Self::auto_lane_ref(&session.before, session.track_id, &session.kind);
@@ -319,6 +316,66 @@ impl DawApp {
         } else {
             self.sync_sequence_to_engine();
         }
+    }
+
+    /// The value a lane sounded at `at_tick` before a write gesture: the
+    /// pre-gesture lane's value there when it was enabled, otherwise the
+    /// control's static pre-gesture value (plug-in parameters: the
+    /// queued origin, falling back to `fallback` when unknown).
+    fn auto_underlying_value(
+        before: &Project,
+        track_id: u64,
+        kind: &AutoLaneKind,
+        origin: Option<f32>,
+        at_tick: u64,
+        fallback: f32,
+    ) -> f32 {
+        let before_points: Vec<daw_core::AutomationPoint> =
+            Self::auto_lane_ref(before, track_id, kind)
+                .filter(|lane| lane.enabled)
+                .map(|lane| lane.points.clone())
+                .unwrap_or_default();
+        if let Some(value) = daw_core::automation_value(&before_points, at_tick) {
+            return value;
+        }
+        match kind {
+            AutoLaneKind::Volume if track_id == daw_core::MASTER_BUS_ID => before.master_volume,
+            AutoLaneKind::Volume => before.track(track_id).map_or(0.8, |t| t.volume),
+            AutoLaneKind::Pan => before.track(track_id).map_or(0.0, |t| t.pan),
+            AutoLaneKind::Send { return_id } => before
+                .track(track_id)
+                .map_or(0.0, |t| t.send_level(*return_id)),
+            // Plug-in parameters: back to where the knob was before it
+            // was touched. Only when that is unknown does Touch fall
+            // back to holding the last value.
+            AutoLaneKind::Param { .. } => origin.unwrap_or(fallback),
+        }
+    }
+
+    /// Thins the written segment `[lo, hi]` of `lane` in place (points
+    /// outside it are untouched), keeping the segment's endpoints.
+    fn thin_auto_segment(lane: &mut AutomationLane, lo: u64, hi: u64) {
+        let mut segment: Vec<daw_core::AutomationPoint> = lane
+            .points
+            .iter()
+            .filter(|p| (lo..=hi).contains(&p.tick))
+            .copied()
+            .collect();
+        let outside: Vec<daw_core::AutomationPoint> = lane
+            .points
+            .iter()
+            .filter(|p| !(lo..=hi).contains(&p.tick))
+            .copied()
+            .collect();
+        daw_core::thin_automation_points(&mut segment, 20, 0.01);
+        lane.points = outside;
+        for point in segment {
+            lane.insert_point(point.tick, point.value);
+            if let Some(at) = lane.points.iter_mut().find(|p| p.tick == point.tick) {
+                at.curve = point.curve;
+            }
+        }
+        lane.points.sort_by_key(|p| p.tick);
     }
 
     /// Read-only lane lookup (never creates a lane, unlike `auto_lane_mut`).
@@ -723,5 +780,100 @@ mod tests {
         let undone = app.history.undo(&app.project).unwrap();
         let lane = &undone.track(track).unwrap().volume_automation;
         assert!(!lane.enabled && lane.points.len() == 2);
+    }
+
+    #[test]
+    fn touch_on_existing_lane_inserts_a_pre_write_anchor() {
+        // Writing into an enabled lane mid-song must pin the tick just
+        // before the gesture to the lane's pre-gesture value, so the
+        // span before the touch keeps sounding as it did (instead of
+        // the first written value bleeding backwards to the last point).
+        let (mut app, track) = playing_app(AutoWriteMode::Touch);
+        {
+            let lane = &mut app.project.track_mut(track).unwrap().volume_automation;
+            lane.enabled = true;
+            lane.insert_point(0, 0.1);
+            lane.insert_point(10_000, 0.1);
+        }
+        app.transport.playhead_tick = 960;
+        app.note_auto_write(track, AutoLaneKind::Volume, 0.5, 0.0);
+        let lane = &app.project.track(track).unwrap().volume_automation;
+        assert_eq!(
+            daw_core::automation_value(&lane.points, 959),
+            Some(0.1),
+            "anchor at the tick before the gesture: {:?}",
+            lane.points
+        );
+        assert_eq!(daw_core::automation_value(&lane.points, 480), Some(0.1));
+        assert_eq!(daw_core::automation_value(&lane.points, 960), Some(0.5));
+    }
+
+    #[test]
+    fn latch_into_disabled_lane_anchors_the_static_value() {
+        // Latch finishes plainly (no Touch return ramp): the pre-write
+        // anchor must still be there after finish, pinning everything
+        // before the gesture to the static control value.
+        let (mut app, track) = playing_app(AutoWriteMode::Latch);
+        let static_volume = app.project.track(track).unwrap().volume;
+        {
+            let lane = &mut app.project.track_mut(track).unwrap().volume_automation;
+            lane.insert_point(0, 0.1);
+            lane.insert_point(10_000, 0.1);
+            lane.enabled = false;
+        }
+        app.transport.playhead_tick = 960;
+        app.note_auto_write(track, AutoLaneKind::Volume, 0.5, 0.0);
+        app.transport.playhead_tick = 1_440;
+        app.note_auto_write(track, AutoLaneKind::Volume, 0.6, 0.01);
+        app.project.transport.playing = false;
+        app.poll_auto_write(0.2, false);
+        assert!(app.auto_session.is_none());
+        let lane = &app.project.track(track).unwrap().volume_automation;
+        assert_eq!(
+            daw_core::automation_value(&lane.points, 0),
+            Some(static_volume),
+            "pre-gesture span keeps the static value: {:?}",
+            lane.points
+        );
+        assert_eq!(
+            daw_core::automation_value(&lane.points, 959),
+            Some(static_volume)
+        );
+        assert_eq!(daw_core::automation_value(&lane.points, 1_440), Some(0.6));
+    }
+
+    #[test]
+    fn backward_seek_splits_the_write_span_cleanly() {
+        // Playhead jumps backwards mid-gesture (loop wrap / seek): the
+        // previous span closes at its last written point and a new span
+        // starts at the jump target with a boundary anchor, instead of
+        // one segment stretching across the discontinuity.
+        let (mut app, track) = playing_app(AutoWriteMode::Touch);
+        let static_volume = app.project.track(track).unwrap().volume;
+        app.transport.playhead_tick = 480;
+        app.note_auto_write(track, AutoLaneKind::Volume, 0.5, 0.0);
+        app.transport.playhead_tick = 960;
+        app.note_auto_write(track, AutoLaneKind::Volume, 0.6, 0.01);
+        // Seek back and keep writing.
+        app.transport.playhead_tick = 240;
+        app.note_auto_write(track, AutoLaneKind::Volume, 0.7, 0.02);
+        assert_eq!(
+            app.auto_session.as_ref().unwrap().start_tick,
+            240,
+            "a new span starts at the jump target"
+        );
+        let lane = &app.project.track(track).unwrap().volume_automation;
+        assert_eq!(
+            daw_core::automation_value(&lane.points, 239),
+            Some(static_volume),
+            "boundary anchor before the new span: {:?}",
+            lane.points
+        );
+        assert_eq!(
+            daw_core::automation_value(&lane.points, 960),
+            Some(0.6),
+            "the closed previous span keeps its endpoint"
+        );
+        assert_eq!(daw_core::automation_value(&lane.points, 240), Some(0.7));
     }
 }

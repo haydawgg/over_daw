@@ -4337,12 +4337,21 @@ impl Project {
             span_end,
             &mut new_lanes,
         );
+        let mut new_send_lanes = std::collections::HashMap::new();
+        let allowed_sends = self.transferable_send_ids(
+            from_track,
+            to_track,
+            span_start,
+            span_end,
+            &mut new_send_lanes,
+        );
         let moved = self.take_automation_in_span_filtered(
             from_track,
             span_start,
             span_end,
             delta_ticks,
             (from_track != to_track).then_some(&allowed),
+            (from_track != to_track).then_some(&allowed_sends),
         );
         self.insert_automation_points(to_track, moved);
     }
@@ -4406,6 +4415,68 @@ impl Project {
         allowed
     }
 
+    /// Send-lane return IDs that may move `from_track -> to_track` for
+    /// points inside the span. Mirrors the destination checks in
+    /// [`Self::insert_automation_points`] (return-track destinations and
+    /// routing cycles reject; new lanes must fit `MAX_RETURNS` after
+    /// accounting for lanes allocated earlier in the batch) so rejected
+    /// points are never drained from the source in the first place.
+    fn transferable_send_ids(
+        &self,
+        from_track: u64,
+        to_track: u64,
+        span_start: u64,
+        span_end: u64,
+        new_lanes: &mut std::collections::HashMap<u64, HashSet<u64>>,
+    ) -> HashSet<u64> {
+        let mut allowed = HashSet::new();
+        let Some(src) = self.track(from_track) else {
+            return allowed;
+        };
+        if from_track == to_track {
+            return src
+                .send_automation
+                .iter()
+                .map(|send| send.return_id)
+                .collect();
+        }
+        let Some(dst) = self.track(to_track) else {
+            return allowed;
+        };
+        if dst.is_return() {
+            return allowed;
+        }
+        let projected = new_lanes.entry(to_track).or_default();
+        for send in &src.send_automation {
+            if !send
+                .lane
+                .points
+                .iter()
+                .any(|point| (span_start..span_end).contains(&point.tick))
+            {
+                continue;
+            }
+            let return_id = send.return_id;
+            if self.routing_reaches(return_id, to_track) {
+                continue;
+            }
+            if dst
+                .send_automation
+                .iter()
+                .any(|existing| existing.return_id == return_id)
+            {
+                allowed.insert(return_id);
+                continue;
+            }
+            if dst.send_automation.len() + projected.len() >= MAX_RETURNS {
+                continue;
+            }
+            projected.insert(return_id);
+            allowed.insert(return_id);
+        }
+        allowed
+    }
+
     /// Moves automation for several clip moves at once
     /// (`(from_track, to_track, span_start, span_end, delta_ticks)` each):
     /// every source span is extracted first, then all destination points
@@ -4416,6 +4487,8 @@ impl Project {
     pub fn carry_automation_batch(&mut self, moves: &[(u64, u64, u64, u64, i64)]) {
         let mut new_lanes: std::collections::HashMap<u64, HashSet<(u8, u32)>> =
             std::collections::HashMap::new();
+        let mut new_send_lanes: std::collections::HashMap<u64, HashSet<u64>> =
+            std::collections::HashMap::new();
         let mut staged: Vec<(u64, Vec<AutomationTransfer>)> = Vec::new();
         for &(from_track, to_track, span_start, span_end, delta_ticks) in moves {
             let allowed = self.transferable_param_keys(
@@ -4425,12 +4498,20 @@ impl Project {
                 span_end,
                 &mut new_lanes,
             );
+            let allowed_sends = self.transferable_send_ids(
+                from_track,
+                to_track,
+                span_start,
+                span_end,
+                &mut new_send_lanes,
+            );
             let points = self.take_automation_in_span_filtered(
                 from_track,
                 span_start,
                 span_end,
                 delta_ticks,
                 (from_track != to_track).then_some(&allowed),
+                (from_track != to_track).then_some(&allowed_sends),
             );
             staged.push((to_track, points));
         }
@@ -4511,7 +4592,14 @@ impl Project {
         span_end: u64,
         delta_ticks: i64,
     ) -> Vec<AutomationTransfer> {
-        self.take_automation_in_span_filtered(from_track, span_start, span_end, delta_ticks, None)
+        self.take_automation_in_span_filtered(
+            from_track,
+            span_start,
+            span_end,
+            delta_ticks,
+            None,
+            None,
+        )
     }
 
     fn take_automation_in_span_filtered(
@@ -4521,6 +4609,7 @@ impl Project {
         span_end: u64,
         delta_ticks: i64,
         allowed_params: Option<&HashSet<(u8, u32)>>,
+        allowed_sends: Option<&HashSet<u64>>,
     ) -> Vec<AutomationTransfer> {
         let mut moved = Vec::new();
         let Some(track) = self.track_mut(from_track) else {
@@ -4578,6 +4667,15 @@ impl Project {
             &mut moved,
         );
         for send in &mut track.send_automation {
+            // Send lanes the destination cannot accept (return target,
+            // routing cycle, or lane capacity — preflighted by
+            // `transferable_send_ids`) stay on the source instead of
+            // being drained and then dropped by the insert.
+            if let Some(allowed) = allowed_sends
+                && !allowed.contains(&send.return_id)
+            {
+                continue;
+            }
             take(
                 &mut send.lane,
                 AutoLaneKey::Send {
@@ -10949,6 +11047,59 @@ mod tests {
         let dest = project.track(dest_id).unwrap();
         assert_eq!(dest.param_automation.len(), MAX_PARAM_LANES);
         assert_eq!(dest.volume_automation.points[0].tick, 960);
+    }
+
+    #[test]
+    fn carry_move_to_return_track_keeps_source_send_points() {
+        // Destination rejects send automation (a return track cannot
+        // have sends): the preflight must keep the points on the source
+        // instead of draining them and dropping them at insert.
+        let mut project = Project::demo_4bar();
+        let src = project.tracks[0].id;
+        let ret = project.add_return_track("Verb").unwrap();
+        let dest = project.add_return_track("DestReturn").unwrap();
+        let mut lane = AutomationLane {
+            enabled: true,
+            ..Default::default()
+        };
+        lane.insert_point(100, 0.6);
+        project
+            .track_mut(src)
+            .unwrap()
+            .send_automation
+            .push(SendLane {
+                return_id: ret,
+                lane,
+            });
+
+        project.carry_automation_on_move(src, dest, 0, 960, 960);
+
+        let src_track = project.track(src).unwrap();
+        assert_eq!(
+            src_track.send_automation[0].lane.points.len(),
+            1,
+            "rejected send points stay on the source"
+        );
+        assert_eq!(src_track.send_automation[0].lane.points[0].tick, 100);
+        assert!(
+            project.track(dest).unwrap().send_automation.is_empty(),
+            "nothing lands on the return destination"
+        );
+
+        // A normal instrument destination still receives the points.
+        let normal = project.add_track("Normal").unwrap();
+        project.carry_automation_on_move(src, normal, 0, 960, 960);
+        let dest_track = project.track(normal).unwrap();
+        assert_eq!(dest_track.send_automation.len(), 1);
+        assert_eq!(dest_track.send_automation[0].return_id, ret);
+        assert_eq!(dest_track.send_automation[0].lane.points[0].tick, 1060);
+        assert!(
+            project.track(src).unwrap().send_automation[0]
+                .lane
+                .points
+                .is_empty(),
+            "accepted points leave the source"
+        );
     }
 
     #[test]

@@ -512,12 +512,6 @@ impl DawApp {
         // Parameter edits: one undo step per drag gesture, like the editor
         // window; keyboard (arrow-key) edits snapshot too, not just drags.
         self.apply_device_param_edits(track_id, &edited_params, param_held);
-        // Gesture finished: fold the final plug-in state into the project
-        // WITHOUT a second undo step, so a later unrelated Undo cannot
-        // revert this parameter edit.
-        if !param_held {
-            self.end_param_gesture(crate::edit::ParamGestureKey::DeviceChain);
-        }
         // Reflect edits in the cached listings immediately so the next
         // frame's sliders show the dragged value, not the engine's stale one.
         for (role_slot, param_id, value) in &edited_params {
@@ -540,6 +534,14 @@ impl DawApp {
                 }
             }
             self.is_dirty = true;
+        }
+        // Gesture finished: fold the final plug-in state into the project
+        // WITHOUT a second undo step, so a later unrelated Undo cannot
+        // revert this parameter edit. This must run after the SetParam
+        // sends (matching the floating editor window): ending the
+        // gesture first snapshots the plug-in's pre-edit state.
+        if !param_held {
+            self.end_param_gesture(crate::edit::ParamGestureKey::DeviceChain);
         }
 
         if let Some(req) = request {
@@ -630,11 +632,9 @@ impl DawApp {
             });
 
         // Same parameter-edit tail as the track chain (gesture snapshot,
-        // cache reflection, SetParam sends), keyed on the master bus.
+        // cache reflection, SetParam sends, then gesture end), keyed on
+        // the master bus.
         self.apply_device_param_edits(track_id, &edited_params, param_held);
-        if !param_held {
-            self.end_param_gesture(crate::edit::ParamGestureKey::DeviceChain);
-        }
         for (role_slot, param_id, value) in &edited_params {
             if let Some(rec) = self.clap.mounted.get(&(track_id, *role_slot))
                 && let Some((_, params)) = self.device_chain.param_cache.get_mut(&rec.instance_id)
@@ -655,6 +655,11 @@ impl DawApp {
                 }
             }
             self.is_dirty = true;
+        }
+        // After the SetParam sends, matching the track chain and the
+        // floating editor window (see `draw_device_chain`).
+        if !param_held {
+            self.end_param_gesture(crate::edit::ParamGestureKey::DeviceChain);
         }
         if let Some(req) = request {
             self.apply_master_chain_request(req, ui_time);

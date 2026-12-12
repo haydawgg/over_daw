@@ -395,6 +395,18 @@ fn chord_pitches(root_pitch_class: u8, kind: ChordKind) -> Vec<u8> {
         .collect()
 }
 
+/// The editable tick bound of a clip: for a looped clip, only its first
+/// loop cycle is editable — later repeats are playback copies, and notes
+/// authored there would never sound (compilation expands only the first
+/// cycle). Unlooped clips edit across their full length.
+fn editable_clip_ticks(clip: &daw_core::Clip) -> u64 {
+    if clip.looped {
+        clip.loop_cycle_ticks().min(clip.length_ticks.max(1))
+    } else {
+        clip.length_ticks
+    }
+}
+
 /// Inserts every tone of the chord at `start_tick` (clip-local), truncated
 /// to the clip end, and returns the new note IDs.
 ///
@@ -414,10 +426,7 @@ fn insert_chord(
     if duration_ticks == 0 {
         return Vec::new();
     }
-    let Some(clip_length) = project
-        .clip(track_id, clip_id)
-        .map(|clip| clip.length_ticks)
-    else {
+    let Some(clip_length) = project.clip(track_id, clip_id).map(editable_clip_ticks) else {
         return Vec::new();
     };
     if start_tick >= clip_length {
@@ -831,12 +840,13 @@ impl PianoRollView {
         let Some(track_name) = project.track(track_id).map(|t| t.name.clone()) else {
             return out;
         };
-        let Some((clip_name, clip_start_tick, clip_length_ticks, _has_notes)) =
+        let Some((clip_name, clip_start_tick, clip_length_ticks, clip_editable_ticks, _has_notes)) =
             project.clip(track_id, clip_id).map(|c| {
                 (
                     c.name.clone(),
                     c.start_tick,
                     c.length_ticks,
+                    editable_clip_ticks(c),
                     !c.notes.is_empty(),
                 )
             })
@@ -1053,9 +1063,11 @@ impl PianoRollView {
                             self.chord_kind = option;
                             let root_pc = self.chord_root % 12;
                             let local_tick = playhead_tick.saturating_sub(clip_start_tick);
-                            if local_tick >= clip_length_ticks {
-                                out.status =
-                                    Some("Playhead is at or past the clip end".to_owned());
+                            if local_tick >= clip_editable_ticks {
+                                out.status = Some(
+                                    "Playhead is past the editable area (loop cycle)"
+                                        .to_owned(),
+                                );
                             } else {
                                 let start_tick = if self.snap == GridDivision::Off {
                                     local_tick
@@ -1483,6 +1495,7 @@ impl PianoRollView {
                 && let Some(clip) = project.clip_mut(track_id, clip_id)
             {
                 self.flush_pending_click_audition(&mut out);
+                let editable_len = editable_clip_ticks(clip);
                 let mut preview = None;
                 for note in clip
                     .notes
@@ -1520,12 +1533,13 @@ impl PianoRollView {
                             note.start_tick = note.start_tick.saturating_sub(snap_step.max(1))
                         }
                         _ => {
-                            // Notes at least as long as the clip clamp to the
-                            // last tick instead of jumping back to 0.
-                            let limit = if note.duration_ticks >= clip.length_ticks {
-                                clip.length_ticks.saturating_sub(1)
+                            // Notes at least as long as the editable area
+                            // (the loop cycle for looped clips) clamp to
+                            // the last tick instead of jumping back to 0.
+                            let limit = if note.duration_ticks >= editable_len {
+                                editable_len.saturating_sub(1)
                             } else {
-                                clip.length_ticks.saturating_sub(note.duration_ticks)
+                                editable_len.saturating_sub(note.duration_ticks)
                             };
                             let before = note.start_tick;
                             note.start_tick = before
@@ -1573,8 +1587,12 @@ impl PianoRollView {
                 edit.paste.map(NoteAction::Paste)
             };
             if let Some(action) = action {
-                let paste_at =
-                    paste_anchor(playhead_tick, clip_start_tick, clip_length_ticks, snap_step);
+                let paste_at = paste_anchor(
+                    playhead_tick,
+                    clip_start_tick,
+                    clip_editable_ticks,
+                    snap_step,
+                );
                 self.apply_note_action(
                     ui.ctx(),
                     project,
@@ -1619,7 +1637,9 @@ impl PianoRollView {
         let Some(clip) = project.clip(track_id, clip_id) else {
             return;
         };
-        let length = clip.length_ticks;
+        // Edits clamp to the loop cycle on looped clips (see
+        // `editable_clip_ticks`): positions/lengths past it never sound.
+        let length = editable_clip_ticks(clip);
         let mut index = clip
             .notes
             .iter()
@@ -1911,9 +1931,9 @@ impl PianoRollView {
         snap_step: u64,
         out: &mut PianoRollOutput,
     ) {
-        let (clip_start_tick, clip_length_ticks, has_notes) =
+        let (clip_start_tick, clip_editable_ticks, has_notes) =
             project.clip(track_id, clip_id).map_or((0, 0, false), |c| {
-                (c.start_tick, c.length_ticks, !c.notes.is_empty())
+                (c.start_tick, editable_clip_ticks(c), !c.notes.is_empty())
             });
         ui.set_min_width(240.0);
         let has_selection = !self.selected_notes.is_empty();
@@ -2079,8 +2099,12 @@ impl PianoRollView {
                         None => continue,
                     },
                 };
-                let paste_at =
-                    paste_anchor(playhead_tick, clip_start_tick, clip_length_ticks, snap_step);
+                let paste_at = paste_anchor(
+                    playhead_tick,
+                    clip_start_tick,
+                    clip_editable_ticks,
+                    snap_step,
+                );
                 self.apply_note_action(
                     &ctx, project, track_id, clip_id, action, paste_at, snap_step, out,
                 );
@@ -2402,9 +2426,11 @@ impl PianoRollView {
         out: &mut PianoRollOutput,
     ) {
         let min_note_len = snap_step.max(60);
+        // All creation/move/resize clamps below use the editable bound:
+        // on looped clips that is the first cycle, not the full length.
         let clip_len = project
             .clip(track_id, clip_id)
-            .map_or(0, |clip| clip.length_ticks);
+            .map_or(0, editable_clip_ticks);
 
         // Hover feedback: the tool's cursor, and the note's name and velocity after a short rest.
         if let Some(hover_pos) = grid_resp.hover_pos()
@@ -3299,6 +3325,16 @@ impl PianoRollView {
         let snap_step = self.snap.ticks(sig);
         let ticks_per_beat = sig.ticks_per_beat().max(1);
         let ticks_per_bar = sig.ticks_per_bar().max(1);
+        // Looped clips: only the first cycle is editable/sounding; the
+        // repeats past it are shaded below and notes there are tinted
+        // out-of-bounds.
+        let (editable_ticks, loop_cycle) =
+            project
+                .clip(track_id, clip_id)
+                .map_or((clip_length_ticks, None), |c| {
+                    let editable = editable_clip_ticks(c);
+                    (editable, c.looped.then_some(editable))
+                });
 
         // Viewport-culled visible rows (piano / folded / drum kit).
         let row_count = self.visible_pitches.len();
@@ -3417,6 +3453,40 @@ impl PianoRollView {
             }
         }
 
+        // Shade the looped-repeat zone (first cycle .. clip end): those
+        // ticks are playback copies of the editable cycle, so authoring
+        // there would create notes that never sound.
+        if let Some(cycle) = loop_cycle
+            && cycle < clip_length_ticks
+        {
+            let cycle_x = grid_rect.left() + (cycle as f32) * px_per_tick;
+            let repeat_rect = egui::Rect::from_min_max(
+                egui::pos2(cycle_x.max(vis.left()), vis.top()),
+                egui::pos2(clip_end_x.min(vis.right()), vis.bottom()),
+            );
+            if repeat_rect.is_positive() {
+                painter.rect_filled(
+                    repeat_rect,
+                    0.0,
+                    egui::Color32::from_rgba_unmultiplied(200, 120, 80, 36),
+                );
+                let mut boundary = cycle;
+                while boundary < clip_length_ticks {
+                    let x = grid_rect.left() + boundary as f32 * px_per_tick;
+                    if x >= vis.left() && x <= vis.right() {
+                        painter.line_segment(
+                            [egui::pos2(x, vis.top()), egui::pos2(x, vis.bottom())],
+                            egui::Stroke::new(
+                                1.0,
+                                egui::Color32::from_rgba_unmultiplied(200, 120, 80, 120),
+                            ),
+                        );
+                    }
+                    boundary = boundary.saturating_add(cycle);
+                }
+            }
+        }
+
         if self.show_ghosts {
             paint_ghost_notes(
                 &painter,
@@ -3499,7 +3569,7 @@ impl PianoRollView {
                 ui.ctx().accesskit_node_builder(id, |node| {
                     node.add_action(egui::accesskit::Action::Click)
                 });
-                let out_of_bounds = note.start_tick >= clip_length_ticks;
+                let out_of_bounds = note.start_tick >= editable_ticks;
 
                 let vel_t = (f32::from(note.velocity) / 127.0).clamp(0.15, 1.0);
                 let fill = if out_of_bounds {
@@ -4931,6 +5001,73 @@ mod tests {
             assert_eq!(note.start_tick, 3_600);
             assert_eq!(note.duration_ticks, 240);
         }
+    }
+
+    #[test]
+    fn insert_chord_on_looped_clip_clamps_to_the_loop_cycle() {
+        // A looped clip (3840 ticks, 1920-tick cycle) edits only its
+        // first cycle: notes must truncate at the cycle end and never
+        // be created in the repeat zone.
+        let mut editor = Editor::new();
+        {
+            let clip = editor.project.clip_mut(editor.track, editor.clip).unwrap();
+            clip.looped = true;
+            clip.loop_length_ticks = Some(1_920);
+        }
+        assert_eq!(
+            editable_clip_ticks(editor.project.clip(editor.track, editor.clip).unwrap()),
+            1_920
+        );
+        let ids = insert_chord(
+            &mut editor.project,
+            editor.track,
+            editor.clip,
+            0,
+            ChordKind::Major,
+            1_800,
+            960,
+        );
+        assert_eq!(ids.len(), 3);
+        let clip = editor.project.clip(editor.track, editor.clip).unwrap();
+        for note in &clip.notes {
+            assert_eq!(note.start_tick, 1_800);
+            assert_eq!(note.duration_ticks, 120, "truncated at the loop cycle");
+        }
+        assert!(
+            insert_chord(
+                &mut editor.project,
+                editor.track,
+                editor.clip,
+                0,
+                ChordKind::Major,
+                1_920,
+                480,
+            )
+            .is_empty(),
+            "no creation at the cycle boundary"
+        );
+        assert!(
+            insert_chord(
+                &mut editor.project,
+                editor.track,
+                editor.clip,
+                0,
+                ChordKind::Major,
+                2_400,
+                480,
+            )
+            .is_empty(),
+            "no creation in the repeat zone"
+        );
+        assert_eq!(
+            editor
+                .project
+                .clip(editor.track, editor.clip)
+                .unwrap()
+                .notes
+                .len(),
+            3
+        );
     }
 
     #[test]
