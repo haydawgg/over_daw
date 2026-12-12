@@ -429,6 +429,15 @@ fn resolve_host_executable() -> Option<PathBuf> {
         "overdaw-plugin-host"
     };
     let dir = exe.parent()?;
+    // Cargo also runs unit tests from <profile>/build/daw-engine/<hash>/out.
+    // Only test binaries should look this far up for a sibling host.
+    #[cfg(test)]
+    if dir.ends_with("out")
+        && let Some(build) = dir.ancestors().nth(3)
+        && build.ends_with("build")
+    {
+        return Some(build.parent()?.join(name)).filter(|path| path.is_file());
+    }
     [dir.join(name), dir.parent()?.join(name)]
         .into_iter()
         .find(|candidate| candidate.exists())
