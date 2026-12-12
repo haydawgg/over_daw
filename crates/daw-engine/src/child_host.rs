@@ -72,6 +72,50 @@ fn read_u64(input: &mut impl Read) -> std::io::Result<u64> {
     Ok(u64::from_le_bytes(buf))
 }
 
+/// Serializes one [`IsolationEvent`] for the BLOCK message: offset, kind,
+/// `a`, `b` (full `u32`s), the `f64` value, then the note-id presence byte
+/// and the `u64` note id when present. Parent and child are the same
+/// build, so the format only has to round-trip losslessly — parameter IDs
+/// above `i32::MAX`, `f64` precision, and sequenced note IDs included.
+fn write_isolation_event(out: &mut impl Write, event: &IsolationEvent) -> std::io::Result<()> {
+    write_u32(out, event.sample_offset)?;
+    write_u32(out, event.kind)?;
+    write_u32(out, event.a)?;
+    write_u32(out, event.b)?;
+    out.write_all(&event.value.to_le_bytes())?;
+    out.write_all(&[u8::from(event.note_id.is_some())])?;
+    if let Some(note_id) = event.note_id {
+        write_u64(out, note_id)?;
+    }
+    Ok(())
+}
+
+/// Inverse of [`write_isolation_event`].
+fn read_isolation_event(input: &mut impl Read) -> std::io::Result<IsolationEvent> {
+    let sample_offset = read_u32(input)?;
+    let kind = read_u32(input)?;
+    let a = read_u32(input)?;
+    let b = read_u32(input)?;
+    let mut raw = [0_u8; 8];
+    input.read_exact(&mut raw)?;
+    let value = f64::from_le_bytes(raw);
+    let mut flag = [0_u8; 1];
+    input.read_exact(&mut flag)?;
+    let note_id = if flag[0] != 0 {
+        Some(read_u64(input)?)
+    } else {
+        None
+    };
+    Ok(IsolationEvent {
+        sample_offset,
+        kind,
+        a,
+        b,
+        value,
+        note_id,
+    })
+}
+
 fn read_len_prefixed(input: &mut impl Read, max: usize) -> std::io::Result<Vec<u8>> {
     let len = read_u32(input)? as usize;
     if len > max {
@@ -156,6 +200,16 @@ impl IsolatedBackend {
     #[must_use]
     pub fn crashed(&self) -> bool {
         self.crashed.load(Ordering::Acquire)
+    }
+
+    /// Quanta the child host has completed so far. Tests pace feeding
+    /// against this: the transport plays each quantum at a fixed
+    /// deadline, so an unpaced tight loop outruns the host thread and
+    /// misses every deadline regardless of correctness.
+    #[must_use]
+    #[cfg(test)]
+    pub(crate) fn host_blocks(&self) -> u64 {
+        self.client.host_blocks()
     }
 
     pub(crate) fn take_param_output(&self) -> bool {
@@ -318,11 +372,7 @@ impl HostProcessor for PipeHostProcessor {
             self.writer.write_all(&f32s_to_bytes(sidechain_r))?;
             write_u32(&mut self.writer, events.len() as u32)?;
             for event in events {
-                write_u32(&mut self.writer, event.sample_offset)?;
-                write_u32(&mut self.writer, event.kind)?;
-                self.writer.write_all(&event.a.to_le_bytes())?;
-                self.writer.write_all(&event.b.to_le_bytes())?;
-                self.writer.write_all(&event.value.to_le_bytes())?;
+                write_isolation_event(&mut self.writer, event)?;
             }
             self.writer.flush()
         })();
@@ -379,6 +429,15 @@ fn resolve_host_executable() -> Option<PathBuf> {
         "overdaw-plugin-host"
     };
     let dir = exe.parent()?;
+    // Cargo also runs unit tests from <profile>/build/daw-engine/<hash>/out.
+    // Only test binaries should look this far up for a sibling host.
+    #[cfg(test)]
+    if dir.ends_with("out")
+        && let Some(build) = dir.ancestors().nth(3)
+        && build.ends_with("build")
+    {
+        return Some(build.parent()?.join(name)).filter(|path| path.is_file());
+    }
     [dir.join(name), dir.parent()?.join(name)]
         .into_iter()
         .find(|candidate| candidate.exists())
@@ -488,37 +547,52 @@ pub fn spawn_isolated_node(init: &ChildInit, quantum: usize) -> Result<IsolatedB
     })
 }
 
-/// Applies one transported event to a child-side node.
+/// Applies one transported event to a child-side node. Parameter IDs and
+/// values arrive at full `u32`/`f64` precision, and sequenced notes carry
+/// the parent's note ID so the child allocates, holds, and releases the
+/// same voices (dropping it here made every note-off a live-key release).
 fn apply_event(node: &mut ClapAudioNode, event: &IsolationEvent) {
     use crate::plugin_isolation::{
-        EVENT_CC, EVENT_CHOKE, EVENT_NOTE_OFF, EVENT_NOTE_ON, EVENT_PARAM, EVENT_PARAM_MOD,
-        EVENT_PITCH_BEND, EVENT_RESET,
+        EVENT_BYPASS, EVENT_CC, EVENT_CHOKE, EVENT_NOTE_OFF, EVENT_NOTE_ON, EVENT_PARAM,
+        EVENT_PARAM_MOD, EVENT_PITCH_BEND, EVENT_RESET,
     };
     match event.kind {
         EVENT_NOTE_ON => node.queue_note_on(
             event.sample_offset,
-            event.a.clamp(0, 127) as u8,
-            event.b.clamp(0, 127) as u8,
-            None,
+            event.a.min(127) as u8,
+            event.b.min(127) as u8,
+            event.note_id,
         ),
         EVENT_NOTE_OFF => {
-            node.queue_note_off(event.sample_offset, event.a.clamp(0, 127) as u8, None)
+            node.queue_note_off(event.sample_offset, event.a.min(127) as u8, event.note_id)
         }
         EVENT_PARAM => {
-            node.queue_automation_value(event.a.max(0) as u32, f64::from(event.value));
+            node.queue_automation_value(event.a, event.value);
         }
         EVENT_PARAM_MOD => {
-            node.queue_param_mod(event.a.max(0) as u32, f64::from(event.value));
+            node.queue_param_mod(event.a, event.value);
         }
         EVENT_CC => node.queue_control_change(
             event.sample_offset,
-            event.a.clamp(0, 127) as u8,
-            event.b.clamp(0, 127) as u8,
+            event.a.min(127) as u8,
+            event.b.min(127) as u8,
         ),
-        EVENT_PITCH_BEND => {
-            node.queue_pitch_bend(event.sample_offset, event.a.clamp(-8192, 8191) as i16)
+        // Pitch bend rides in `a` as its `i32` bit pattern.
+        EVENT_PITCH_BEND => node.queue_pitch_bend(
+            event.sample_offset,
+            (event.a as i32).clamp(-8192, 8191) as i16,
+        ),
+        EVENT_BYPASS => {
+            node.set_bypassed(event.a != 0);
+            // Notes must not stick across the toggle: offs queued while
+            // the parent was bypassed never reached the child.
+            node.queue_all_notes_off();
         }
-        EVENT_CHOKE | EVENT_RESET => node.queue_all_notes_off(),
+        EVENT_RESET => {
+            node.reset();
+            node.queue_all_notes_off();
+        }
+        EVENT_CHOKE => node.queue_all_notes_off(),
         _ => {}
     }
 }
@@ -631,22 +705,11 @@ pub fn run_child_host() -> i32 {
                 let count = read_u32(&mut input).unwrap_or(0) as usize;
                 let mut events = Vec::with_capacity(count.min(1024));
                 for _ in 0..count {
-                    let offset = read_u32(&mut input).unwrap_or(0);
-                    let kind = read_u32(&mut input).unwrap_or(0);
-                    let a = read_u32(&mut input).map(|v| v as i32).unwrap_or(0);
-                    let b = read_u32(&mut input).map(|v| v as i32).unwrap_or(0);
-                    let raw = read_exact_vec(&mut input, 4).unwrap_or_default();
-                    let value = raw
-                        .first_chunk::<4>()
-                        .map(|bytes| f32::from_le_bytes(*bytes))
-                        .unwrap_or(0.0);
-                    events.push(IsolationEvent {
-                        sample_offset: offset,
-                        kind,
-                        a,
-                        b,
-                        value,
-                    });
+                    match read_isolation_event(&mut input) {
+                        Ok(event) => events.push(event),
+                        // Truncated stream: the parent is gone.
+                        Err(_) => return 0,
+                    }
                 }
                 for event in &events {
                     apply_event(node, event);
@@ -710,5 +773,97 @@ pub fn run_child_host() -> i32 {
             MSG_SHUTDOWN => return 0,
             _ => return 1,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plugin_isolation::{
+        EVENT_BYPASS, EVENT_NOTE_ON, EVENT_PARAM, EVENT_PARAM_MOD, EVENT_PITCH_BEND,
+    };
+
+    #[test]
+    fn event_wire_round_trips_high_bit_param_ids_f64_values_and_note_ids() {
+        // The old i32/f32 wire format clamped parameter IDs at i32::MAX
+        // and downcast values; both must now survive bit-exactly, along
+        // with sequenced note IDs.
+        let events = vec![
+            IsolationEvent {
+                sample_offset: 3,
+                kind: EVENT_PARAM,
+                a: 0x8000_0001,
+                b: 0,
+                value: 0.123_456_789_012_345_67,
+                note_id: None,
+            },
+            IsolationEvent {
+                sample_offset: 0,
+                kind: EVENT_PARAM_MOD,
+                a: u32::MAX,
+                b: 0,
+                value: -1.0 / 3.0,
+                note_id: None,
+            },
+            IsolationEvent {
+                sample_offset: 17,
+                kind: EVENT_NOTE_ON,
+                a: 60,
+                b: 100,
+                value: 0.0,
+                note_id: Some(0x01FF_FFFF_FFFF_FFFF),
+            },
+            IsolationEvent {
+                sample_offset: 0,
+                kind: EVENT_PITCH_BEND,
+                a: (-8192_i32) as u32,
+                b: 0,
+                value: 0.0,
+                note_id: None,
+            },
+        ];
+        let mut buf = Vec::new();
+        for event in &events {
+            write_isolation_event(&mut buf, event).unwrap();
+        }
+        let mut cursor = std::io::Cursor::new(buf);
+        let decoded: Vec<_> = events
+            .iter()
+            .map(|_| read_isolation_event(&mut cursor).unwrap())
+            .collect();
+        assert_eq!(decoded, events);
+    }
+
+    #[test]
+    fn apply_event_bypass_toggles_the_child_node() {
+        let (_loaded, mut node) = LoadedClapPlugin::load_from_path(
+            Path::new(crate::clap_host::BUILTIN_BUNDLE_PATH),
+            "org.overdaw.chorus",
+            "OverDAW Chorus",
+            ClapPluginRole::Effect(0),
+            48_000,
+            256,
+            None,
+        )
+        .unwrap();
+        assert!(!node.is_bypassed());
+        apply_event(
+            &mut node,
+            &IsolationEvent {
+                kind: EVENT_BYPASS,
+                a: 1,
+                ..IsolationEvent::default()
+            },
+        );
+        assert!(node.is_bypassed());
+        apply_event(
+            &mut node,
+            &IsolationEvent {
+                kind: EVENT_BYPASS,
+                a: 0,
+                ..IsolationEvent::default()
+            },
+        );
+        assert!(!node.is_bypassed());
     }
 }
