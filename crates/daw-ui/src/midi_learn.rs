@@ -436,7 +436,7 @@ impl DawApp {
             MidiLearnTarget::TransportRecord => {
                 if rising {
                     if self.recording.session.is_some() {
-                        self.finish_recording(ui_time, true);
+                        self.finish_recording_as_edit(ui_time);
                     } else {
                         self.start_recording(ui_time);
                     }
