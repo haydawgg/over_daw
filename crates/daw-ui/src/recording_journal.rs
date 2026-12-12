@@ -133,6 +133,10 @@ struct Shared {
     close: std::sync::atomic::AtomicU8,
     /// Journal WAV parts in order (part 1 first), as rolled by the writer.
     parts: std::sync::Mutex<Vec<PathBuf>>,
+    /// Liveness lease of every part, including rolled parts. Shared with
+    /// the finished journal so a part rolled after a timeout detach stays
+    /// locked against another session's recovery until the owner lets go.
+    leases: Arc<std::sync::Mutex<Vec<Arc<JournalLease>>>>,
 }
 
 /// The on-disk WAV left by [`TakeJournal::finish_keep`]. `error` is set when
@@ -148,14 +152,21 @@ pub(crate) struct FinishedJournal {
     /// Every captured sample is covered by a flushed header and file sync.
     pub(crate) complete: bool,
     pub(crate) error: Option<String>,
-    _lease: Option<Arc<JournalLease>>,
+    /// Leases for every part (shared with the writer): dropping this
+    /// finished journal is what unlocks the parts for recovery.
+    _leases: Arc<std::sync::Mutex<Vec<Arc<JournalLease>>>>,
 }
 
 impl FinishedJournal {
     /// Only after permanent publication or explicit discard. If removal
     /// fails, the journal stays available to recovery.
     pub(crate) fn remove(self) {
-        let _ = std::fs::remove_file(&self.path);
+        for part in &self.parts {
+            let _ = std::fs::remove_file(part);
+        }
+        if !self.parts.contains(&self.path) {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -187,8 +198,21 @@ pub(crate) fn manifest_path_for(journal_path: &Path) -> PathBuf {
 }
 
 /// The journal WAV a manifest path belongs to (`*.manifest.json` → `*.wav`).
+///
+/// `with_extension("wav")` would only replace the final `.json`, yielding
+/// `take.manifest.wav`; strip the whole `.manifest.json` suffix instead.
 fn journal_path_for_manifest(manifest_path: &Path) -> PathBuf {
-    manifest_path.with_extension("wav")
+    let Some(name) = manifest_path.file_name().and_then(|name| name.to_str()) else {
+        return manifest_path.with_extension("wav");
+    };
+    let Some(stem) = name.strip_suffix(".manifest.json") else {
+        return manifest_path.with_extension("wav");
+    };
+    let wav_name = format!("{stem}.wav");
+    match manifest_path.parent() {
+        Some(dir) => dir.join(wav_name),
+        None => PathBuf::from(wav_name),
+    }
 }
 
 /// Whether `path` is named like a manifest written by [`write_manifest`].
@@ -224,7 +248,6 @@ pub(crate) struct TakeJournal {
     writer: Option<std::thread::JoinHandle<()>>,
     shared: std::sync::Arc<Shared>,
     path: PathBuf,
-    lease: Option<Arc<JournalLease>>,
     /// Interleaved samples accepted by the queue (only advanced by a
     /// successful send, so backpressure never skips audio).
     sent: usize,
@@ -272,6 +295,14 @@ fn journal_lock(path: &Path) -> Option<JournalLease> {
         file: Some(file),
         path: path.to_owned(),
     })
+}
+
+/// Liveness lease for a rolled journal part, taken *before* the part file
+/// is created (part 1 is locked the same way in [`TakeJournal::start`]).
+/// Without it, a rolled part would look like crash debris to another
+/// session's recovery while this take is still capturing.
+fn acquire_part_lease(path: &Path) -> Option<Arc<JournalLease>> {
+    journal_lock(path).map(Arc::new)
 }
 
 impl std::fmt::Debug for TakeJournal {
@@ -349,13 +380,16 @@ impl TakeJournal {
             .lock()
             .expect("journal parts lock")
             .push(path.clone());
+        shared
+            .leases
+            .lock()
+            .expect("journal leases lock")
+            .push(Arc::clone(&lease));
         let writer_shared = std::sync::Arc::clone(&shared);
         let writer_path = path.clone();
-        let writer_lease = Arc::clone(&lease);
         let writer = std::thread::Builder::new()
             .name("take-journal".to_owned())
             .spawn(move || {
-                let _lease = writer_lease;
                 let shared = writer_shared;
                 let mut file = file;
                 let initial_path = writer_path.clone();
@@ -444,25 +478,41 @@ impl TakeJournal {
                             }
                             part_index += 1;
                             let next_path = journal_part_path(&initial_path, part_index);
-                            let opened = std::fs::OpenOptions::new()
-                                .write(true)
-                                .create_new(true)
-                                .open(&next_path)
-                                .and_then(|new_file| {
-                                    let sync_file = new_file.try_clone()?;
-                                    let mut new_wav = hound::WavWriter::new(
-                                        std::io::BufWriter::new(new_file),
-                                        roll_spec,
-                                    )
-                                    .map_err(std::io::Error::other)?;
-                                    new_wav.flush().map_err(std::io::Error::other)?;
-                                    Ok((new_wav, sync_file))
-                                });
+                            // Lock the rolled part before creating it, so it
+                            // never appears unlocked while this take is live.
+                            let part_lease = acquire_part_lease(&next_path);
+                            let opened = match &part_lease {
+                                Some(_) => std::fs::OpenOptions::new()
+                                    .write(true)
+                                    .create_new(true)
+                                    .open(&next_path)
+                                    .and_then(|new_file| {
+                                        let sync_file = new_file.try_clone()?;
+                                        let mut new_wav = hound::WavWriter::new(
+                                            std::io::BufWriter::new(new_file),
+                                            roll_spec,
+                                        )
+                                        .map_err(std::io::Error::other)?;
+                                        new_wav.flush().map_err(std::io::Error::other)?;
+                                        Ok((new_wav, sync_file))
+                                    }),
+                                None => Err(std::io::Error::other(format!(
+                                    "{} is locked by another session",
+                                    next_path.display()
+                                ))),
+                            };
                             match opened {
                                 Ok((new_wav, new_file)) => {
                                     wav = Some(new_wav);
                                     file = new_file;
                                     part_samples = 0;
+                                    if let Some(lease) = part_lease {
+                                        shared
+                                            .leases
+                                            .lock()
+                                            .expect("journal leases lock")
+                                            .push(lease);
+                                    }
                                     shared
                                         .parts
                                         .lock()
@@ -520,7 +570,6 @@ impl TakeJournal {
             writer: Some(writer),
             shared,
             path,
-            lease: Some(lease),
             sent: 0,
             captured: 0,
             dead: false,
@@ -747,7 +796,7 @@ impl TakeJournal {
                 durable_samples: self.shared.durable.load(Ordering::Acquire),
                 complete: false,
                 error,
-                _lease: self.lease.take(),
+                _leases: Arc::clone(&self.shared.leases),
             };
         }
         if let Some(writer) = self.writer.take() {
@@ -773,7 +822,7 @@ impl TakeJournal {
                     durable_samples: self.shared.durable.load(Ordering::Acquire),
                     complete: false,
                     error,
-                    _lease: self.lease.take(),
+                    _leases: Arc::clone(&self.shared.leases),
                 };
             }
             if writer.join().is_err() {
@@ -794,7 +843,7 @@ impl TakeJournal {
             durable_samples: self.shared.durable.load(Ordering::Acquire),
             complete,
             error,
-            _lease: self.lease.take(),
+            _leases: Arc::clone(&self.shared.leases),
         }
     }
 
@@ -810,7 +859,7 @@ impl TakeJournal {
             durable_samples: self.shared.durable.load(Ordering::Acquire),
             complete: false,
             error: self.err_rx.try_recv().ok(),
-            _lease: self.lease.take(),
+            _leases: Arc::clone(&self.shared.leases),
         }
     }
 
@@ -935,6 +984,25 @@ fn repair_wav_header_from_file_len(path: &Path) -> std::io::Result<u64> {
 /// held by a live process is left alone; an unlocked journal is repaired
 /// (torn headers included) and moved, or deleted when it holds no audio.
 pub(crate) fn recover_orphans(journal: &Path, recovered: &Path) -> Vec<PathBuf> {
+    recover_orphans_inner(journal, recovered, &[])
+}
+
+/// Like [`recover_orphans`], but a manifest whose published WAV is already
+/// referenced by a persisted project (the latest recovery snapshot) is
+/// *not* moved into Recovered Takes: the file is exactly where the
+/// recovered project points, so instead the now-redundant manifest and
+/// journal parts are cleaned up (the same release a landed take performs
+/// after its snapshot persists). Moving it would strand the clip the
+/// snapshot restores.
+pub(crate) fn recover_orphans_with_persisted(
+    journal: &Path,
+    recovered: &Path,
+    persisted: &[PathBuf],
+) -> Vec<PathBuf> {
+    recover_orphans_inner(journal, recovered, persisted)
+}
+
+fn recover_orphans_inner(journal: &Path, recovered: &Path, persisted: &[PathBuf]) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(journal) else {
         return Vec::new();
     };
@@ -955,8 +1023,42 @@ pub(crate) fn recover_orphans(journal: &Path, recovered: &Path) -> Vec<PathBuf> 
             continue;
         }
         let journal_path = journal_path_for_manifest(manifest_path);
-        if journal_path.exists() && journal_lock(&journal_path).is_none() {
+        // Every journal part (rolled parts included, and part 1's lock
+        // sidecar even after the WAV itself moved to its published name)
+        // must be unlocked before touching the published file: a held
+        // lease means a live session still owns this take. The probe
+        // leases are held until this manifest is fully handled.
+        let mut check_parts = manifest.parts.clone();
+        if !check_parts.contains(&journal_path) {
+            check_parts.push(journal_path.clone());
+        }
+        let mut probe_leases: Vec<JournalLease> = Vec::new();
+        let mut live_owned = false;
+        for part in &check_parts {
+            match journal_lock(part) {
+                Some(lease) => probe_leases.push(lease),
+                None => {
+                    live_owned = true;
+                    break;
+                }
+            }
+        }
+        if live_owned {
             continue; // a live session owns this take
+        }
+        // Already referenced by a persisted project/snapshot: leave the
+        // published file where the restored project expects it and just
+        // release the transaction record and journal copies.
+        let already_persisted = persisted.iter().any(|path| {
+            daw_core::file_io::paths_refer_to_same_file(&manifest.published_path, path)
+                .unwrap_or(false)
+        });
+        if already_persisted {
+            let _ = std::fs::remove_file(manifest_path);
+            for part in &check_parts {
+                let _ = std::fs::remove_file(part);
+            }
+            continue;
         }
         let Some(name) = manifest
             .published_path
@@ -976,9 +1078,9 @@ pub(crate) fn recover_orphans(journal: &Path, recovered: &Path) -> Vec<PathBuf> 
                 );
             }
             let _ = std::fs::remove_file(manifest_path);
-            if journal_path.exists() {
-                let _ = std::fs::remove_file(&journal_path);
-                let _ = std::fs::remove_file(journal_path.with_extension("lock"));
+            for part in &check_parts {
+                let _ = std::fs::remove_file(part);
+                let _ = std::fs::remove_file(part.with_extension("lock"));
             }
             moved.push(target.path);
         }
@@ -1255,6 +1357,116 @@ mod tests {
     }
 
     #[test]
+    fn manifest_path_derivation_round_trips() {
+        // `take.manifest.json` must map back to `take.wav`, not
+        // `take.manifest.wav` (what a plain `with_extension("wav")` yields).
+        assert_eq!(
+            journal_path_for_manifest(Path::new("take.manifest.json")),
+            PathBuf::from("take.wav")
+        );
+        assert_eq!(
+            journal_path_for_manifest(Path::new("/tmp/journal/take.manifest.json")),
+            PathBuf::from("/tmp/journal/take.wav")
+        );
+        let journal = Path::new("Vox 1-2-3.part2.wav");
+        let manifest = manifest_path_for(journal);
+        assert_eq!(manifest, PathBuf::from("Vox 1-2-3.part2.manifest.json"));
+        assert_eq!(journal_path_for_manifest(&manifest), journal);
+    }
+
+    #[test]
+    fn rolled_part_lease_excludes_other_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("take.part2.wav");
+        let lease = acquire_part_lease(&part).expect("first lease is taken");
+        assert!(
+            acquire_part_lease(&part).is_none(),
+            "a held rolled-part lease blocks a second session"
+        );
+        std::fs::write(&part, b"audio").unwrap();
+        drop(lease);
+        assert!(
+            acquire_part_lease(&part).is_some(),
+            "dropping the lease frees the part (the file exists, so its lock sidecar stays)"
+        );
+    }
+
+    /// A published take plus journal parts and a manifest, ready for
+    /// `recover_orphans` variants. Returns the paths that matter.
+    fn published_take_fixture(dir: &Path) -> (PathBuf, PathBuf, Vec<PathBuf>) {
+        let journal_dir = dir.join("journal");
+        let recordings = dir.join("Recordings");
+        std::fs::create_dir_all(&journal_dir).unwrap();
+        std::fs::create_dir_all(&recordings).unwrap();
+        let published = recordings.join("Vox 123.wav");
+        std::fs::write(&published, b"published").unwrap();
+        let part1 = journal_dir.join("Vox 999-1-0.wav");
+        let part2 = journal_dir.join("Vox 999-1-0.part2.wav");
+        std::fs::write(&part1, b"part one").unwrap();
+        std::fs::write(&part2, b"part two").unwrap();
+        let manifest = RecordingManifest {
+            published_path: published.clone(),
+            track_id: 42,
+            start_tick: 1920,
+            sample_rate: 8_000,
+            loop_span: None,
+            take_offsets: vec![0.0],
+            project_path: None,
+            parts: vec![part1.clone(), part2.clone()],
+        };
+        write_manifest(&part1, &manifest).unwrap();
+        (journal_dir, published, vec![part1, part2])
+    }
+
+    #[test]
+    fn recovery_leaves_a_published_take_already_in_the_snapshot() {
+        // The latest recovery snapshot already references the published
+        // WAV: startup recovery must not move it to Recovered Takes from
+        // underneath the project that snapshot is about to restore. The
+        // redundant manifest/journal copies are released instead.
+        let dir = tempfile::tempdir().unwrap();
+        let (journal_dir, published, parts) = published_take_fixture(dir.path());
+        let recovered = dir.path().join("recovered");
+
+        let moved = recover_orphans_with_persisted(&journal_dir, &recovered, &[published.clone()]);
+        assert!(moved.is_empty(), "nothing is recovered: {moved:?}");
+        assert!(published.exists(), "published file stays in place");
+        assert!(
+            !manifest_path_for(&parts[0]).exists(),
+            "consumed manifest removed"
+        );
+        for part in &parts {
+            assert!(!part.exists(), "journal copy {} released", part.display());
+        }
+    }
+
+    #[test]
+    fn recovery_skips_a_manifest_whose_rolled_part_is_live() {
+        // While any journal part's lease is held by a live session, the
+        // published take must not be moved out from under it.
+        let dir = tempfile::tempdir().unwrap();
+        let (journal_dir, published, parts) = published_take_fixture(dir.path());
+        let recovered = dir.path().join("recovered");
+        let lease = acquire_part_lease(&parts[1]).expect("rolled part lease");
+
+        let moved = recover_orphans(&journal_dir, &recovered);
+        assert!(
+            moved.is_empty(),
+            "live-owned take is not recovered: {moved:?}"
+        );
+        assert!(published.exists(), "published file left alone");
+        assert!(manifest_path_for(&parts[0]).exists(), "manifest kept");
+
+        drop(lease);
+        let moved = recover_orphans(&journal_dir, &recovered);
+        assert_eq!(moved.len(), 1, "once released, the take is recovered");
+        assert!(!published.exists(), "published file moved");
+        for part in &parts {
+            assert!(!part.exists(), "journal part {} consumed", part.display());
+        }
+    }
+
+    #[test]
     fn recovery_moves_old_journals_and_skips_live_or_empty_ones() {
         let dir = tempfile::tempdir().unwrap();
         let journal_dir = dir.path().join("journal");
@@ -1425,7 +1637,6 @@ mod tests {
             writer: None,
             shared: std::sync::Arc::new(Shared::default()),
             path: dir.join("q.wav"),
-            lease: None,
             sent: 0,
             captured: 0,
             dead: false,

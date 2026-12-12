@@ -59,7 +59,7 @@ pub fn decode_audio_file(path: &Path) -> Result<Arc<DecodedAudio>, AudioDecodeEr
     let file = std::fs::File::open(path)?;
     let mss = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
     let ext = path.extension().and_then(|s| s.to_str());
-    decode_media_source(mss, ext, Some(path))
+    decode_media_source(mss, ext)
 }
 
 /// Decodes raw audio bytes in memory (WAV, FLAC, MP3, OGG Vorbis) into an immutable stereo buffer.
@@ -70,7 +70,7 @@ pub fn decode_audio_bytes(
     let cursor = Cursor::new(bytes);
     let source: Box<dyn MediaSource> = Box::new(cursor);
     let mss = MediaSourceStream::new(source, MediaSourceStreamOptions::default());
-    decode_media_source(mss, extension_hint, None)
+    decode_media_source(mss, extension_hint)
 }
 
 /// How far short of the container's declared frame count an EOF may fall
@@ -179,33 +179,41 @@ impl Drop for MappedFileChannels {
     }
 }
 
-/// Temp paths for a mapped decode, keyed by the source file's identity
-/// (so re-decoding an unchanged long file reuses the mapping).
-fn mapped_temp_paths(source: Option<&Path>) -> (PathBuf, PathBuf) {
-    use std::hash::{Hash, Hasher};
+/// Temp paths for a mapped decode, unique to this one decode.
+///
+/// Every decode gets its own freshly created pair of files: two handles
+/// decoding the same long clip (UI cache + offline export, say) must never
+/// share a path. A shared deterministic path could be truncated by the
+/// second decode while the first handle still has it mapped (corrupt
+/// audio or SIGBUS), and dropping one handle would unlink the files from
+/// underneath the other. The cost is re-decoding instead of reusing a
+/// previous decode's temp files.
+fn mapped_temp_paths() -> Result<(PathBuf, PathBuf), AudioDecodeError> {
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    match source {
-        Some(path) => {
-            path.hash(&mut hasher);
-            if let Ok(metadata) = std::fs::metadata(path) {
-                metadata.len().hash(&mut hasher);
-                if let Ok(modified) = metadata.modified() {
-                    modified.hash(&mut hasher);
-                }
-            }
-        }
-        None => {
-            std::process::id().hash(&mut hasher);
-            SEQUENCE.fetch_add(1, Ordering::Relaxed).hash(&mut hasher);
-        }
-    }
-    let key = hasher.finish();
     let dir = std::env::temp_dir().join("overdaw-decoded-cache");
-    (
-        dir.join(format!("{key:016x}.l.raw")),
-        dir.join(format!("{key:016x}.r.raw")),
-    )
+    std::fs::create_dir_all(&dir)?;
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let make = |side: &str| -> Result<PathBuf, AudioDecodeError> {
+        Ok(tempfile::Builder::new()
+            .prefix(&format!(
+                "overdaw-{}-{sequence}-{side}-",
+                std::process::id()
+            ))
+            .suffix(".raw")
+            .tempfile_in(&dir)?
+            .into_temp_path()
+            .keep()
+            .map_err(|err| AudioDecodeError::Io(err.error))?)
+    };
+    let left = make("l")?;
+    let right = match make("r") {
+        Ok(right) => right,
+        Err(err) => {
+            let _ = std::fs::remove_file(&left);
+            return Err(err);
+        }
+    };
+    Ok((left, right))
 }
 
 /// Destination for decoded frames: heap vectors (bounded by
@@ -269,7 +277,6 @@ impl DecodeSink {
 fn decode_media_source(
     mss: MediaSourceStream,
     extension_hint: Option<&str>,
-    source_path: Option<&Path>,
 ) -> Result<Arc<DecodedAudio>, AudioDecodeError> {
     let mut hint = Hint::new();
     if let Some(ext) = extension_hint {
@@ -300,28 +307,13 @@ fn decode_media_source(
     // cap, and playback pages in only what it touches.
     let expected_frames = codec_params.n_frames.unwrap_or(0);
     let use_mapped = expected_frames > MAPPED_DECODE_THRESHOLD_FRAMES;
-    let mapped_paths = use_mapped.then(|| mapped_temp_paths(source_path));
-    if let (Some((left_path, right_path)), Some(rate)) =
-        (&mapped_paths, (sample_rate != 0).then_some(sample_rate))
-    {
-        let expected_bytes = (expected_frames * 4) as usize;
-        let reusable = [left_path, right_path].iter().all(|path| {
-            std::fs::metadata(path).is_ok_and(|meta| meta.len() == expected_bytes as u64)
-        });
-        if reusable {
-            let channels = MappedFileChannels::open(
-                left_path.clone(),
-                right_path.clone(),
-                expected_frames as usize,
-            )?;
-            let peaks = compute_waveform_peaks(channels.left(), channels.right());
-            return Ok(Arc::new(DecodedAudio::from_mapped(
-                rate,
-                peaks,
-                Arc::new(channels),
-            )));
-        }
-    }
+    // Unique per decode (never shared with another handle): see
+    // `mapped_temp_paths`.
+    let mapped_paths = if use_mapped {
+        Some(mapped_temp_paths()?)
+    } else {
+        None
+    };
     let mut sink = match &mapped_paths {
         Some((left_path, right_path)) => {
             let dir = left_path.parent().expect("temp path has a parent");
@@ -1584,6 +1576,19 @@ mod tests {
     }
 
     #[test]
+    fn mapped_temp_paths_are_unique_per_decode() {
+        let (left_a, right_a) = mapped_temp_paths().unwrap();
+        let (left_b, right_b) = mapped_temp_paths().unwrap();
+        assert_ne!(left_a, left_b);
+        assert_ne!(right_a, right_b);
+        assert_ne!(left_a, right_a);
+        for path in [&left_a, &right_a, &left_b, &right_b] {
+            assert!(path.exists(), "{} should be created", path.display());
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[test]
     fn long_file_decodes_memory_mapped_and_small_file_stays_heap() {
         let sr = 8_000_u32;
         let frames = 9_000_000_usize; // > mapped threshold, ~72 MiB decoded
@@ -1609,12 +1614,21 @@ mod tests {
             );
         }
         assert!(!decoded.peaks.is_empty());
-        drop(decoded);
 
-        // Second decode reuses the mapped temp files under the same key.
+        // A second handle decoding the same long file gets its own temp
+        // files: dropping the first must not unlink or truncate the
+        // second handle's mapping.
         let again = decode_audio_file(&path).unwrap();
         assert!(again.is_mapped());
         assert_eq!(again.frame_count(), frames);
+        drop(decoded);
+        let last = frames - 1;
+        let expected = ((last as f32) * 440.0 / (sr as f32) * TAU).sin() * 0.5;
+        let got = again.left_slice()[last];
+        assert!(
+            (got - expected).abs() < 0.01,
+            "surviving handle corrupted after the other dropped: got {got}, expected ~{expected}"
+        );
         drop(again);
         let _ = std::fs::remove_file(&path);
 
