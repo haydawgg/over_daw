@@ -539,80 +539,63 @@ mod tests {
     }
 
     #[test]
-    fn next_loop_segment_splits_buffer_at_exact_boundary() {
-        // Buffer of 512 frames starting 200 frames before loop end (384_000).
-        let step1 = next_loop_segment(383_800, 512, 0, 384_000, true);
-        assert_eq!(
-            step1,
-            SegmentStep {
-                seg_start_sample: 383_800,
-                frames: 200,
-                next_cursor_sample: 0,
-                hit_loop_end: true,
+    fn next_loop_segment_splits_buffers_at_loop_boundaries() {
+        // Compare (start, frames, next cursor, wrapped) for the whole callback.
+        fn segments(
+            mut cursor: u64,
+            mut remaining: u64,
+            region: std::ops::Range<u64>,
+            enabled: bool,
+        ) -> Vec<(u64, u64, u64, bool)> {
+            let mut result = Vec::new();
+            while remaining > 0 {
+                let step = next_loop_segment(cursor, remaining, region.start, region.end, enabled);
+                assert!(
+                    (1..=remaining).contains(&step.frames),
+                    "invalid progress: {step:?}"
+                );
+                cursor = step.next_cursor_sample;
+                remaining -= step.frames;
+                result.push((
+                    step.seg_start_sample,
+                    step.frames,
+                    cursor,
+                    step.hit_loop_end,
+                ));
             }
-        );
-
-        let step2 = next_loop_segment(
-            step1.next_cursor_sample,
-            512 - step1.frames,
-            0,
-            384_000,
-            true,
-        );
-        assert_eq!(
-            step2,
-            SegmentStep {
-                seg_start_sample: 0,
-                frames: 312,
-                next_cursor_sample: 312,
-                hit_loop_end: false,
-            }
-        );
-    }
-
-    #[test]
-    fn next_loop_segment_handles_exact_end_and_multiple_wraps() {
-        // Buffer lands directly on loop end.
-        let exact = next_loop_segment(383_488, 512, 0, 384_000, true);
-        assert_eq!(exact.frames, 512);
-        assert!(exact.hit_loop_end);
-        assert_eq!(exact.next_cursor_sample, 0);
-
-        // Buffer larger than loop length [100, 200) wraps cleanly multiple times.
-        let mut cursor = 150;
-        let mut remaining = 260;
-        let mut segments = Vec::new();
-        while remaining > 0 {
-            let step = next_loop_segment(cursor, remaining, 100, 200, true);
-            segments.push(step);
-            remaining -= step.frames;
-            cursor = step.next_cursor_sample;
+            result
         }
-        assert_eq!(segments.len(), 4);
-        assert_eq!(segments[0].frames, 50); // [150, 200)
-        assert!(segments[0].hit_loop_end);
-        assert_eq!(segments[1].frames, 100); // [100, 200)
-        assert!(segments[1].hit_loop_end);
-        assert_eq!(segments[2].frames, 100); // [100, 200)
-        assert!(segments[2].hit_loop_end);
-        assert_eq!(segments[3].frames, 10); // [100, 110)
-        assert!(!segments[3].hit_loop_end);
-        assert_eq!(cursor, 110);
-    }
 
-    #[test]
-    fn next_loop_segment_handles_cursor_past_loop_end_and_disabled_loop() {
-        let wrapped = next_loop_segment(400_000, 256, 0, 384_000, true);
-        assert_eq!(wrapped.seg_start_sample, 16_000);
-        assert_eq!(wrapped.frames, 256);
-        assert_eq!(wrapped.next_cursor_sample, 16_256);
-        assert!(!wrapped.hit_loop_end);
-
-        let linear = next_loop_segment(383_800, 512, 0, 384_000, false);
-        assert_eq!(linear.seg_start_sample, 383_800);
-        assert_eq!(linear.frames, 512);
-        assert_eq!(linear.next_cursor_sample, 384_312);
-        assert!(!linear.hit_loop_end);
+        assert_eq!(
+            segments(383_800, 512, 0..384_000, true),
+            [(383_800, 200, 0, true), (0, 312, 312, false)],
+            "split"
+        );
+        assert_eq!(
+            segments(383_488, 512, 0..384_000, true),
+            [(383_488, 512, 0, true)],
+            "exact end"
+        );
+        assert_eq!(
+            segments(150, 260, 100..200, true),
+            [
+                (150, 50, 100, true),
+                (100, 100, 100, true),
+                (100, 100, 100, true),
+                (100, 10, 110, false)
+            ],
+            "multiple wraps"
+        );
+        assert_eq!(
+            segments(400_000, 256, 0..384_000, true),
+            [(16_000, 256, 16_256, false)],
+            "past end"
+        );
+        assert_eq!(
+            segments(383_800, 512, 0..384_000, false),
+            [(383_800, 512, 384_312, false)],
+            "disabled"
+        );
     }
 
     #[test]

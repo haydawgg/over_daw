@@ -471,17 +471,9 @@ fn dsp_meter(ui: &mut egui::Ui, load: f32, overloads: u64, flash: bool) -> egui:
 mod tests {
     use super::*;
 
-    fn app_with_clean_status() -> DawApp {
-        let mut app = DawApp::new();
-        // A headless runner can start with an audio error that takes
-        // precedence over every info toast until dismissed.
-        app.status_bar = StatusBar::default();
-        app
-    }
-
     #[test]
     fn device_error_takes_priority_over_undoable_info() {
-        let mut app = app_with_clean_status();
+        let mut app = DawApp::new();
         app.set_status("Audio device failed to start", true, 0.0);
         app.set_undoable_status("Deleted clip", 1.0);
         assert_eq!(
@@ -492,7 +484,7 @@ mod tests {
 
     #[test]
     fn undoable_toast_offers_undo_and_perform_undo_restores() {
-        let mut app = app_with_clean_status();
+        let mut app = DawApp::new();
         let before = app.project.clone();
         let original_name = app.project.tracks[0].name.clone();
         app.project.tracks[0].name = "Changed".to_owned();
@@ -516,7 +508,7 @@ mod tests {
 
     #[test]
     fn plain_status_never_allows_toast_undo() {
-        let mut app = app_with_clean_status();
+        let mut app = DawApp::new();
         app.set_status("Just so you know", false, 1.0);
         let (message, allow_undo) = app.toast_state();
         assert_eq!(message.as_deref(), Some("Just so you know"));

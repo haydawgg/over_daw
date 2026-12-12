@@ -468,23 +468,37 @@ pub(crate) mod tests {
     /// snapshots and frame rebasing again.
     #[test]
     fn undo_steps_are_only_recorded_through_the_funnel() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut dirs = vec![root.clone()];
         let mut offenders = Vec::new();
-        for entry in std::fs::read_dir(&dir).unwrap() {
-            let path = entry.unwrap().path();
-            let name = path.file_name().unwrap().to_string_lossy().into_owned();
-            if name == "edit.rs" || path.extension().is_none_or(|e| e != "rs") {
-                continue;
-            }
-            let text = std::fs::read_to_string(&path)
-                .unwrap()
-                .replace("\r\n", "\n");
-            let production = text.split("#[cfg(test)]\nmod tests").next().unwrap_or("");
-            for (line_no, line) in production.lines().enumerate() {
-                if line.contains("self.history.record_snapshot(")
-                    || line.contains("self.history.begin_gesture(")
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                if entry.file_type().unwrap().is_dir() {
+                    dirs.push(path);
+                    continue;
+                }
+                let name = path.strip_prefix(&root).unwrap();
+                if name == std::path::Path::new("edit.rs")
+                    || path.extension().is_none_or(|e| e != "rs")
                 {
-                    offenders.push(format!("{name}:{}: {}", line_no + 1, line.trim()));
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                // Match rustfmt line breaks as well as single-line calls.
+                let compact: String = text
+                    .lines()
+                    .map(|line| line.split("//").next().unwrap())
+                    .flat_map(str::split_whitespace)
+                    .collect();
+                for call in [
+                    "self.history.record_snapshot(",
+                    "self.history.begin_gesture(",
+                ] {
+                    if compact.contains(call) {
+                        offenders.push(format!("{}: {call}", name.display()));
+                    }
                 }
             }
         }

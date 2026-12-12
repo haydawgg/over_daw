@@ -169,7 +169,7 @@ fn main() -> eframe::Result {
             // Start the shared clock on the UI thread before audio or MIDI threads read it.
             let _ = monotonic_ns();
             theme::install(&cc.egui_ctx);
-            let mut app = DawApp::new();
+            let mut app = DawApp::desktop();
             if let Some(capture) = capture {
                 app.apply_capture_scenario(capture.scenario);
                 app.capture = Some(capture);
@@ -349,7 +349,34 @@ impl Drop for DawApp {
 }
 
 impl DawApp {
+    // Unit tests start with clean preferences and no host or MIDI connections.
+    #[cfg(test)]
     fn new() -> Self {
+        Self::from_settings(Default::default(), Vec::new())
+    }
+
+    fn desktop() -> Self {
+        let available_hosts = list_available_hosts();
+        let default_host_id = available_hosts.iter().find(|h| h.is_default).map(|h| h.id);
+        let available_devices = list_output_devices(default_host_id).unwrap_or_default();
+        let available_midi_ports = list_midi_input_ports().unwrap_or_default();
+
+        let mut app = Self::from_settings(app_settings::AppSettings::load(), available_midi_ports);
+        app.available_hosts = available_hosts;
+        app.selected_host_id = default_host_id;
+        app.available_devices = available_devices;
+        app.available_midi_output_ports = daw_engine::list_midi_output_ports().unwrap_or_default();
+        if let Err(err) = app.start_audio_device(app.requested_output.clone()) {
+            app.audio_error = Some(err.clone());
+            app.set_status(err, true, 0.);
+        }
+        app
+    }
+
+    fn from_settings(
+        settings: app_settings::AppSettings,
+        available_midi_ports: Vec<String>,
+    ) -> Self {
         let mut project = empty_project();
         project.ensure_valid_next_id();
         let selected_track_id = project.tracks.first().map(|t| t.id);
@@ -360,13 +387,7 @@ impl DawApp {
         let has_selected_clip = selected_clip.is_some();
         let engine_track_ids = project.tracks.iter().map(|t| t.id).collect();
 
-        let available_hosts = list_available_hosts();
-        let default_host_id = available_hosts.iter().find(|h| h.is_default).map(|h| h.id);
-        let available_devices = list_output_devices(default_host_id).unwrap_or_default();
-        let available_midi_ports = list_midi_input_ports().unwrap_or_default();
-
-        let settings = app_settings::AppSettings::load();
-        let mut app = Self {
+        Self {
             saved_project: Some(project.clone()),
             project,
             audio_cache: AudioBufferCache::default(),
@@ -410,9 +431,9 @@ impl DawApp {
             bottom_tab: BottomTab::PianoRoll,
             audio_host: None,
             channels: None,
-            available_hosts,
-            selected_host_id: default_host_id,
-            available_devices,
+            available_hosts: Vec::new(),
+            selected_host_id: None,
+            available_devices: Vec::new(),
             audio_setup_complete: settings.audio_setup_complete,
             audio_draft: None,
             requested_output: audio_settings::Output::from_settings(&settings),
@@ -426,7 +447,7 @@ impl DawApp {
                 midi
             },
             midi_output: None,
-            available_midi_output_ports: daw_engine::list_midi_output_ports().unwrap_or_default(),
+            available_midi_output_ports: Vec::new(),
             enabled_midi_output_ports: settings.midi_output_ports.clone(),
             midi_learn_mode: false,
             midi_learn_target: None,
@@ -474,13 +495,7 @@ impl DawApp {
             base_octave: 4,
             qwerty_held: HashMap::new(),
             mouse_held_note: None,
-        };
-
-        if let Err(err) = app.start_audio_device(app.requested_output.clone()) {
-            app.audio_error = Some(err.clone());
-            app.set_status(err, true, 0.);
         }
-        app
     }
 
     /// Sets up the starting state for a developer screenshot.

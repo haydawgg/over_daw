@@ -5102,52 +5102,51 @@ mod tests {
 
     #[test]
     fn audio_loop_take_offsets_follow_record_latency() {
-        let dir = std::env::temp_dir().join(format!("overdaw-loop-offset-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let mut app = DawApp::new();
-        app.current_project_path = Some(dir.join("Song.overdaw.json"));
-        app.recording.offset_ms = 500.0;
-        let track_id = app.project.tracks[0].id;
-        let sig = app.project.transport.time_signature;
-        app.project.transport.loop_region = daw_core::LoopRegion::bars(0, 1, sig, true);
-        app.recording.session = Some(RecordSession {
-            track_id,
-            phase: RecordPhase::Recording {
-                start_tick: 0,
-                active_notes: HashMap::new(),
-                notes: Vec::new(),
-                control_events: Vec::new(),
-                loop_len_ticks: 3_840,
-                wrap_count: 1,
-                last_raw_tick: 0,
-                prev_playhead_tick: 0,
-                audio_pass_frames: vec![48_000],
-            },
-            audio: Some(AudioTake {
-                journal: None,
-                journal_error: None,
-                samples: vec![0.1; 96_000 * 2],
-                started: true,
-                sample_rate: 48_000,
-                dropped_at_start: 0,
-                dropped_seen: 0,
-                errors_at_start: 0,
-                pass_frames: Vec::new(),
-                ..Default::default()
-            }),
-        });
+        for (offset_ms, expected) in [(500.0, 0.5), (-500.0, 1.5)] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut app = DawApp::new();
+            app.current_project_path = Some(dir.path().join("Song.overdaw.json"));
+            app.recording.offset_ms = offset_ms;
+            let track_id = app.project.tracks[0].id;
+            let sig = app.project.transport.time_signature;
+            app.project.transport.loop_region = daw_core::LoopRegion::bars(0, 1, sig, true);
+            app.recording.session = Some(RecordSession {
+                track_id,
+                phase: RecordPhase::Recording {
+                    start_tick: 0,
+                    active_notes: HashMap::new(),
+                    notes: Vec::new(),
+                    control_events: Vec::new(),
+                    loop_len_ticks: 3_840,
+                    wrap_count: 1,
+                    last_raw_tick: 0,
+                    prev_playhead_tick: 0,
+                    audio_pass_frames: vec![48_000],
+                },
+                audio: Some(AudioTake {
+                    journal: None,
+                    journal_error: None,
+                    samples: vec![0.1; 96_000 * 2],
+                    started: true,
+                    sample_rate: 48_000,
+                    dropped_at_start: 0,
+                    dropped_seen: 0,
+                    errors_at_start: 0,
+                    pass_frames: Vec::new(),
+                    ..Default::default()
+                }),
+            });
 
-        assert!(!app.finish_recording(0.0, true));
-        wait_for_recording(&mut app);
-        let clip = &app.project.track(track_id).unwrap().audio_clips[0];
-        let offsets: Vec<f64> = clip.takes.iter().map(|take| take.offset_secs).collect();
-        assert_eq!(offsets.len(), 2);
-        assert!(
-            (offsets[1] - 0.5).abs() < 1e-9,
-            "500 ms trim shifts pass 2, got {offsets:?}"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
+            assert!(!app.finish_recording(0.0, true));
+            wait_for_recording(&mut app);
+            let clip = &app.project.track(track_id).unwrap().audio_clips[0];
+            let offsets: Vec<f64> = clip.takes.iter().map(|take| take.offset_secs).collect();
+            assert_eq!(offsets.len(), 2, "latency {offset_ms} ms");
+            assert!(
+                (offsets[1] - expected).abs() < 1e-9,
+                "{offset_ms} ms latency should shift pass 2 to {expected} s, got {offsets:?}"
+            );
+        }
     }
 
     #[test]
@@ -5336,56 +5335,6 @@ mod tests {
         assert!(app.project.track(second).unwrap().armed);
     }
 
-    #[test]
-    fn audio_loop_take_offsets_follow_negative_record_latency() {
-        let dir =
-            std::env::temp_dir().join(format!("overdaw-loop-neg-offset-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let mut app = DawApp::new();
-        app.current_project_path = Some(dir.join("Song.overdaw.json"));
-        app.recording.offset_ms = -500.0;
-        let track_id = app.project.tracks[0].id;
-        let sig = app.project.transport.time_signature;
-        app.project.transport.loop_region = daw_core::LoopRegion::bars(0, 1, sig, true);
-        app.recording.session = Some(RecordSession {
-            track_id,
-            phase: RecordPhase::Recording {
-                start_tick: 0,
-                active_notes: HashMap::new(),
-                notes: Vec::new(),
-                control_events: Vec::new(),
-                loop_len_ticks: 3_840,
-                wrap_count: 1,
-                last_raw_tick: 0,
-                prev_playhead_tick: 0,
-                audio_pass_frames: vec![48_000],
-            },
-            audio: Some(AudioTake {
-                journal: None,
-                journal_error: None,
-                samples: vec![0.1; 96_000 * 2],
-                started: true,
-                sample_rate: 48_000,
-                dropped_at_start: 0,
-                dropped_seen: 0,
-                errors_at_start: 0,
-                pass_frames: Vec::new(),
-                ..Default::default()
-            }),
-        });
-
-        assert!(!app.finish_recording(0.0, true));
-        wait_for_recording(&mut app);
-        let clip = &app.project.track(track_id).unwrap().audio_clips[0];
-        let offsets: Vec<f64> = clip.takes.iter().map(|take| take.offset_secs).collect();
-        assert_eq!(offsets.len(), 2);
-        assert!(
-            (offsets[1] - 1.5).abs() < 1e-9,
-            "500 ms pad shifts pass 2 later, got {offsets:?}"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
     #[test]
     fn escape_with_clap_editor_open_leaves_recording_alone() {
         let ctx = egui::Context::default();

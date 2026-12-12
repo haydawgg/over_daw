@@ -36,12 +36,6 @@ fn builtin(plugin_id: &str) -> ClapPluginConfig {
     }
 }
 
-fn scratch_dir() -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("overdaw_golden_{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
 fn tone(frames: usize, rate: u32, hz: f32, amp: f32) -> Vec<f32> {
     (0..frames)
         .map(|i| (std::f32::consts::TAU * hz * i as f32 / rate as f32).sin() * amp)
@@ -271,11 +265,12 @@ fn decode(text: &str) -> Vec<(f64, f64)> {
 
 #[test]
 fn golden_renders_match_the_corpus() {
-    let dir = scratch_dir();
-    let bless = std::env::var_os("OVERDAW_BLESS_GOLDEN").is_some();
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path();
+    let bless = std::env::var("OVERDAW_BLESS_GOLDEN").as_deref() == Ok("1");
     let mut failures = Vec::new();
     for name in FIXTURES {
-        let project = fixture(name, &dir);
+        let project = fixture(name, dir);
         let samples = render(&project, &dir.join(format!("{name}.wav")));
         assert!(samples.iter().all(|s| s.is_finite()), "{name}: non-finite");
         let fp = fingerprint(&samples);
@@ -284,12 +279,18 @@ fn golden_renders_match_the_corpus() {
             "{name}: fixture rendered silence"
         );
         let path = golden_path(name);
-        if bless || !path.exists() {
+        if bless {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, encode(&fp)).unwrap();
             continue;
         }
-        let expected = decode(&std::fs::read_to_string(&path).unwrap());
+        let expected = match std::fs::read_to_string(&path) {
+            Ok(text) => decode(&text),
+            Err(err) => {
+                failures.push(format!("{}: {err}", path.display()));
+                continue;
+            }
+        };
         if expected.len() != fp.len() {
             failures.push(format!(
                 "{name}: {} windows, expected {}",
@@ -311,7 +312,6 @@ fn golden_renders_match_the_corpus() {
             ));
         }
     }
-    let _ = std::fs::remove_dir_all(&dir);
     assert!(
         failures.is_empty(),
         "golden mismatches:\n{}",
@@ -336,11 +336,10 @@ pub fn null_diff_dbfs(a: &[f32], b: &[f32]) -> f64 {
 
 #[test]
 fn renders_are_deterministic() {
-    let dir = scratch_dir().join("det");
-    std::fs::create_dir_all(&dir).unwrap();
-    let project = fixture("fx_chain", &dir);
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path();
+    let project = fixture("fx_chain", dir);
     let a = render(&project, &dir.join("a.wav"));
     let b = render(&project, &dir.join("b.wav"));
-    let _ = std::fs::remove_dir_all(&dir);
     assert!(null_diff_dbfs(&a, &b) < -140.0);
 }

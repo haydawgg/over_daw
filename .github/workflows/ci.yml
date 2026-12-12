@@ -33,7 +33,11 @@ jobs:
       # when it is missing, so build it explicitly before the suite.
       - name: Build the out-of-process CLAP host
         run: cargo build -p daw-engine --bin overdaw-plugin-host
-      - run: cargo test --workspace
+      # Avoid competing with parallel renders during the two wall-clock checks.
+      - name: Run workspace tests
+        run: cargo test --workspace -- --skip chase_index_cost_is_bounded_by_one_checkpoint_span --skip path_latency_computation_is_cheap_at_the_track_limit
+      - name: Check chase and routing time budgets serially
+        run: cargo test --workspace -- chase_index_cost_is_bounded_by_one_checkpoint_span path_latency_computation_is_cheap_at_the_track_limit --test-threads=1
       - name: Check the CLAP bundle crate
         run: cargo check -p overdaw-clap
       # The ONNX Runtime audio-to-MIDI backends are feature-gated, so the

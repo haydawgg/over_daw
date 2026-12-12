@@ -519,12 +519,18 @@ pub fn expand_sample_refs(
     load: impl FnMut(&str) -> Result<Arc<DecodedAudio>, String>,
 ) -> Result<Option<Vec<u8>>, SampleRefError> {
     let expanded = expand_sample_refs_reporting(plugin_id, blob, load)?;
-    if let Some(warning) = expanded.warnings.into_iter().next() {
-        // Strict callers (offline export) must not silently render a rack
-        // with a missing pad sample.
-        return Err(SampleRefError(warning));
+    expanded.into_strict_state()
+}
+
+impl ExpandedSampleRefs {
+    fn into_strict_state(self) -> Result<Option<Vec<u8>>, SampleRefError> {
+        if let Some(warning) = self.warnings.into_iter().next() {
+            // Strict callers (offline export) must not silently render a rack
+            // with a missing pad sample.
+            return Err(SampleRefError(warning));
+        }
+        Ok(self.state)
     }
-    Ok(expanded.state)
 }
 
 /// Re-attaches the reference extra of `reference_blob` (the reference-form
@@ -847,12 +853,14 @@ mod tests {
             expanded.warnings
         );
         assert!(expanded.warnings[0].contains("sample budget"));
+        // Exercise the same strict conversion as offline export without
+        // rebuilding almost four million frames of packed rack state.
         assert!(
-            expand_sample_refs(daw_plugins::DRUM_RACK_ID, &state, |_| Ok(Arc::clone(
-                &audio
-            )))
-            .is_err(),
-            "strict expansion refuses the overflow"
+            expanded
+                .into_strict_state()
+                .unwrap_err()
+                .0
+                .contains("sample budget")
         );
     }
 
@@ -898,14 +906,21 @@ mod tests {
         let meta = daw_plugins::DrumPadMeta::default();
         let mut state = set_pad_sample_ref(&[], 0, &meta, SampleRef::whole("kick.wav"));
         state = set_pad_sample_ref(&state, 1, &meta, SampleRef::whole("missing.wav"));
-        let expanded = expand_sample_refs_reporting(daw_plugins::DRUM_RACK_ID, &state, |path| {
+        let load = |path: &str| {
             if path == "kick.wav" {
                 Ok(audio(1_000))
             } else {
                 Err("file not found".to_owned())
             }
-        })
-        .unwrap();
+        };
+        assert!(
+            expand_sample_refs(daw_plugins::DRUM_RACK_ID, &state, load)
+                .unwrap_err()
+                .0
+                .contains("missing.wav")
+        );
+        let expanded =
+            expand_sample_refs_reporting(daw_plugins::DRUM_RACK_ID, &state, load).unwrap();
         assert_eq!(expanded.warnings.len(), 1);
         assert!(expanded.warnings[0].contains("missing.wav"));
         let frames = pad_sample_frames(&expanded.state.unwrap());

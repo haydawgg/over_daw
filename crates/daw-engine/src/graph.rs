@@ -9360,15 +9360,13 @@ mod tests {
         );
     }
 
-    #[test]
-    fn effect_chain_longer_than_the_compensation_buffers_is_clamped() {
+    // Keep the returned plugin owners alive until after the engine is dropped.
+    fn mount_overlong_chain(
+        channels: &mut EngineChannels,
+        track: u64,
+    ) -> Vec<crate::clap_host::LoadedClapPlugin> {
         use crate::clap_host::LoadedClapPlugin;
-
-        let mut project = Project::demo_4bar();
-        let track = project.tracks[0].id;
-        project.add_track("Plain").unwrap();
         let entry = crate::clap_host::tests::load_long_latency_entry();
-        let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
         let mut loaded = Vec::new();
         for slot in 0..crate::clap_host::MAX_TRACK_EFFECTS as u8 {
             let (plugin, node) = LoadedClapPlugin::load_from_entry(
@@ -9393,6 +9391,16 @@ mod tests {
                 .unwrap();
         }
         channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+        loaded
+    }
+
+    #[test]
+    fn effect_chain_longer_than_the_compensation_buffers_is_clamped() {
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        project.add_track("Plain").unwrap();
+        let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+        let loaded = mount_overlong_chain(&mut channels, track);
         let mut output = vec![0.0; 1024];
         for block in output.chunks_mut(256) {
             engine.render_interleaved_f32(block, 2);
@@ -10791,36 +10799,9 @@ mod tests {
     }
     #[test]
     fn latency_capped_helper_reports_overlong_chain() {
-        use crate::clap_host::LoadedClapPlugin;
-
         let project = Project::demo_4bar();
-        let track = project.tracks[0].id;
-        let entry = crate::clap_host::tests::load_long_latency_entry();
         let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
-        let mut loaded = Vec::new();
-        for slot in 0..crate::clap_host::MAX_TRACK_EFFECTS as u8 {
-            let (plugin, node) = LoadedClapPlugin::load_from_entry(
-                &entry,
-                "/virtual/long-latency.clap",
-                "org.overdaw.test.latency",
-                "Long Delay",
-                ClapPluginRole::Effect(slot),
-                48_000,
-                MAX_BLOCK_FRAMES,
-                None,
-            )
-            .unwrap();
-            loaded.push(plugin);
-            channels
-                .clap_cmd_tx
-                .push(ClapTrackCommand::SetNode {
-                    track_id: track,
-                    role: ClapPluginRole::Effect(slot),
-                    node: Some(node),
-                })
-                .unwrap();
-        }
-        channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+        let loaded = mount_overlong_chain(&mut channels, project.tracks[0].id);
         let mut output = vec![0.0; 512];
         engine.render_interleaved_f32(&mut output, 2);
         assert!(engine.latency_capped(), "overlong chain reports capped");

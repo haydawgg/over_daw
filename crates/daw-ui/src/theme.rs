@@ -2926,6 +2926,13 @@ mod tests {
                 Size::Medium,
             );
         });
+        for label in ["Monitor", "Option A", "Arrange", "Mixer"] {
+            assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Text(t) if t.galley.text() == label && t.visual_bounding_rect().is_positive()
+            )), "missing widget label {label}");
+        }
+        assert!(on);
+        assert_eq!(choice, 0);
         output.textures_delta.clear();
     }
 

@@ -1503,6 +1503,46 @@ mod tests {
         daw_engine::write_recording_wav(path, 44_100, &interleaved).unwrap();
     }
 
+    fn wait_for_pipeline(app: &mut DawApp, seconds: u64) {
+        use std::time::{Duration, Instant};
+        let deadline = Instant::now() + Duration::from_secs(seconds);
+        loop {
+            app.poll_audio_to_midi(0.1);
+            if !app.audio_to_midi.is_running() {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "pipeline timed out at {:?}",
+                app.audio_to_midi.stage
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[cfg(not(feature = "onnx"))]
+    fn start_panel_import(app: &mut DawApp, path: PathBuf) {
+        app.audio_to_midi.set_file_path(path);
+        app.audio_to_midi.stem_bass = false;
+        app.audio_to_midi.stem_guitar = false;
+        app.audio_to_midi.stem_piano = false;
+        app.audio_to_midi.stem_vocals = false;
+        app.audio_to_midi.replace_existing = false;
+        app.start_audio_to_midi_import(0.0);
+        assert!(app.audio_to_midi.is_running(), "worker started");
+    }
+
+    #[cfg(not(feature = "onnx"))]
+    fn wait_for_review(app: &mut DawApp) {
+        wait_for_pipeline(app, 15);
+        assert!(
+            app.audio_to_midi.error.is_none(),
+            "panel error: {:?}",
+            app.audio_to_midi.error
+        );
+        assert!(app.audio_to_midi.review.is_some(), "review pending");
+    }
+
     // The panel's local backend is the real pipeline; under `--features onnx`
     // that would download ~258 MB of models during `cargo test`. The engine
     // layer covers the ONNX path with its own ignored smoke tests.
@@ -1518,14 +1558,7 @@ mod tests {
         // user's data folder.
         app.current_project_path = Some(dir.path().join("Song.overdaw"));
         let track_count_before = app.project.tracks.len();
-        app.audio_to_midi.set_file_path(path);
-        app.audio_to_midi.stem_bass = false;
-        app.audio_to_midi.stem_guitar = false;
-        app.audio_to_midi.stem_piano = false;
-        app.audio_to_midi.stem_vocals = false;
-        app.audio_to_midi.replace_existing = false;
-        app.start_audio_to_midi_import(0.0);
-        assert!(app.audio_to_midi.is_running(), "worker started");
+        start_panel_import(&mut app, path);
         let staging = app
             .audio_to_midi
             .job
@@ -1538,22 +1571,7 @@ mod tests {
             "never in the OS model cache"
         );
 
-        for _ in 0..600 {
-            app.poll_audio_to_midi(0.1);
-            if !app.audio_to_midi.is_running() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(25));
-        }
-        assert!(!app.audio_to_midi.is_running(), "worker finished");
-        assert!(
-            app.audio_to_midi.error.is_none(),
-            "no panel error: {:?}",
-            app.audio_to_midi.error
-        );
-        // Batch 1 parks the result in the review step; committing it applies
-        // the import as one undo step.
-        assert!(app.audio_to_midi.review.is_some(), "review pending");
+        wait_for_review(&mut app);
         app.commit_reviewed_import(0.1);
         // Drums + Other (Melody) tracks were added with notes at bar 1.
         assert_eq!(app.project.tracks.len(), track_count_before + 2);
@@ -1622,27 +1640,8 @@ mod tests {
 
         let mut app = DawApp::new();
         let before = app.project.clone();
-        app.audio_to_midi.set_file_path(path);
-        app.audio_to_midi.stem_bass = false;
-        app.audio_to_midi.stem_guitar = false;
-        app.audio_to_midi.stem_piano = false;
-        app.audio_to_midi.stem_vocals = false;
-        app.audio_to_midi.replace_existing = false;
-        app.start_audio_to_midi_import(0.0);
-        for _ in 0..600 {
-            app.poll_audio_to_midi(0.1);
-            if !app.audio_to_midi.is_running() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(25));
-        }
-        assert!(!app.audio_to_midi.is_running(), "worker finished");
-        assert!(
-            app.audio_to_midi.error.is_none(),
-            "{:?}",
-            app.audio_to_midi.error
-        );
-        assert!(app.audio_to_midi.review.is_some(), "review pending");
+        start_panel_import(&mut app, path);
+        wait_for_review(&mut app);
         app.commit_reviewed_import(0.1);
         let generated_ids: Vec<u64> = app
             .project
@@ -1863,14 +1862,7 @@ mod tests {
         app.audio_to_midi.open = true;
         app.audio_to_midi.url = "ftp://example.com/x".to_owned();
         app.start_audio_to_midi_import(0.0);
-        for _ in 0..100 {
-            app.poll_audio_to_midi(0.1);
-            if !app.audio_to_midi.is_running() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        assert!(!app.audio_to_midi.is_running());
+        wait_for_pipeline(&mut app, 2);
         let error = app.audio_to_midi.error.clone().expect("panel error");
         assert!(error.contains("not a URL"), "{error}");
     }
@@ -1886,14 +1878,7 @@ mod tests {
         app.audio_to_midi.open = true;
         app.audio_to_midi.url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_owned();
         app.start_audio_to_midi_import(0.0);
-        for _ in 0..200 {
-            app.poll_audio_to_midi(0.1);
-            if !app.audio_to_midi.is_running() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(25));
-        }
-        assert!(!app.audio_to_midi.is_running());
+        wait_for_pipeline(&mut app, 5);
         let error = app
             .audio_to_midi
             .error

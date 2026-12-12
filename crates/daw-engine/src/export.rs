@@ -2266,6 +2266,7 @@ mod tests {
         };
         let f32_summary =
             export_project_to_wav(&project, &f32_path, f32_cfg).expect("Float32 export failed");
+        assert!(!f32_summary.latency_capped, "normal project is not capped");
         assert_eq!(f32_summary.frames_written, 384_000 + 24_000);
         assert!(f32_summary.peak_amplitude > 0.05);
 
@@ -3437,24 +3438,6 @@ mod tests {
             peak(&plain)
         );
     }
-    #[test]
-    fn normal_export_reports_latency_not_capped() {
-        let project = Project::demo_4bar();
-        let path = temp_wav_path("export_latency_ok");
-        let summary = export_project_to_wav_with_options(
-            &project,
-            &path,
-            ExportConfig::default(),
-            ExportOptions {
-                overwrite: true,
-                ..ExportOptions::default()
-            },
-        )
-        .unwrap();
-        let _ = std::fs::remove_file(&path);
-        assert!(!summary.latency_capped, "normal project is not capped");
-    }
-
     #[test]
     fn flac_16_and_24_export_round_trip_through_the_decoder() {
         let project = Project::demo_4bar();

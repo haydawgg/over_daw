@@ -959,7 +959,7 @@ mod tests {
 
     #[test]
     fn unavailable_devices_do_not_change_preferences_or_restart_audio() {
-        let mut app = DawApp::new();
+        let mut app = DawApp::desktop();
         let old = app.current_settings();
         let telemetry = app.channels.as_ref().map(|ch| ch.telemetry.clone());
         for kind in ["backend", "output", "input"] {
@@ -983,7 +983,7 @@ mod tests {
 
     #[test]
     fn apply_preserves_unavailable_named_input_and_captures_requested_defaults() {
-        let mut app = DawApp::new();
+        let mut app = DawApp::desktop();
         app.recording.input_device = Some("Disconnected microphone".into());
         let mut d = Draft::new(&app);
         d.choices.offset_ms = 31.5;

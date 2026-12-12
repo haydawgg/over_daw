@@ -445,13 +445,7 @@ mod tests {
         assert_eq!(step(&plan, 1).send_count, 0);
     }
 
-    #[test]
-    fn compensation_cap_matches_the_live_path_model() {
-        assert_eq!(
-            MAX_COMPENSATION_DELAY as usize,
-            crate::graph::MAX_PATH_LATENCY
-        );
-    }
+    const _: () = assert!(MAX_COMPENSATION_DELAY as usize == crate::graph::MAX_PATH_LATENCY);
 
     #[test]
     fn oversized_parallel_path_clamps_and_flags() {
