@@ -38,6 +38,10 @@ enum RenderResult {
     Finished(ExportSummary),
     Missing(Vec<daw_engine::MissingMedia>),
     Failed(String),
+    /// Cooperative cancellation: the worker exited through the normal
+    /// cancel path, which the parent must show as a cancellation (not a
+    /// red failure toast).
+    Cancelled,
 }
 
 /// How long a plug-in bundle may take to be scanned before it counts as hung.
@@ -487,6 +491,7 @@ pub fn run_requested() -> Option<io::Result<()>> {
             }
             let result = match rendered {
                 Ok(summary) => RenderResult::Finished(summary),
+                Err(ExportError::Cancelled) => RenderResult::Cancelled,
                 Err(ExportError::MissingMedia(paths)) => RenderResult::Missing(paths),
                 Err(error) => RenderResult::Failed(error.to_string()),
             };
@@ -720,9 +725,20 @@ fn run_render(
         cancel,
         job.cancel_path.as_deref(),
     )?;
-    match serde_json::from_reader(fs::File::open(output)?).map_err(io::Error::other)? {
+    render_outcome(serde_json::from_reader(fs::File::open(output)?).map_err(io::Error::other)?)
+}
+
+/// Maps a worker's [`RenderResult`] back to the export result. A
+/// cooperative cancellation becomes an `Interrupted` I/O error so the
+/// UI's export polling shows "Export cancelled" instead of a failure.
+fn render_outcome(result: RenderResult) -> Result<ExportSummary, ExportError> {
+    match result {
         RenderResult::Finished(summary) => Ok(summary),
         RenderResult::Missing(paths) => Err(ExportError::MissingMedia(paths)),
+        RenderResult::Cancelled => Err(ExportError::Io(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "export cancelled",
+        ))),
         RenderResult::Failed(message) => Err(ExportError::Io(io::Error::other(message))),
     }
 }
@@ -1082,6 +1098,27 @@ mod tests {
                 .all(|name| name == "stemA.wav" || name == "stemB.wav"),
             ".bak files deleted after success, dir holds {names:?}"
         );
+    }
+
+    #[test]
+    fn cancelled_render_maps_back_to_interrupted() {
+        // A cooperative cancel in the worker must come back as an
+        // Interrupted I/O error so the UI shows "Export cancelled"
+        // instead of a red failure toast with the worker's message.
+        let err = render_outcome(RenderResult::Cancelled).unwrap_err();
+        match err {
+            ExportError::Io(io_err) => {
+                assert_eq!(io_err.kind(), io::ErrorKind::Interrupted);
+                assert!(io_err.to_string().contains("export cancelled"));
+            }
+            other => panic!("expected Interrupted Io error, got {other:?}"),
+        }
+        // And the variant survives the worker's JSON round-trip.
+        let wire = serde_json::to_vec(&RenderResult::Cancelled).unwrap();
+        assert!(matches!(
+            serde_json::from_slice::<RenderResult>(&wire).unwrap(),
+            RenderResult::Cancelled
+        ));
     }
 
     #[test]

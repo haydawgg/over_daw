@@ -313,6 +313,9 @@ pub struct ExportOptions<'a> {
 pub enum ExportError {
     EmptyRange,
     RangeTooLarge,
+    /// The project expands past the loop budgets (safe-mode projects):
+    /// rendering it would truncate loops silently, so export refuses.
+    LoopBudgetExceeded(String),
     ProtectedDestination,
     DestinationExists,
     MissingMedia(Vec<crate::MissingMedia>),
@@ -337,6 +340,9 @@ impl fmt::Display for ExportError {
         match self {
             Self::EmptyRange => write!(f, "nothing to export (range length is zero)"),
             Self::RangeTooLarge => write!(f, "the selected range exceeds the WAV file size limit"),
+            Self::LoopBudgetExceeded(msg) => {
+                write!(f, "project too large to export ({msg})")
+            }
             Self::ProtectedDestination => write!(
                 f,
                 "choose a destination outside the project files and source media"
@@ -603,6 +609,12 @@ fn render_to_wav(
     preserve_headroom: bool,
     track_flags: TrackRenderFlags<'_>,
 ) -> Result<ExportSummary, ExportError> {
+    // Safe-mode (over loop-budget) projects must never render: sequence
+    // and schedule preparation would silently truncate loops. Fail with
+    // the budget reason instead of writing corrupted audio.
+    render_project
+        .validate_loop_budgets()
+        .map_err(ExportError::LoopBudgetExceeded)?;
     let format = config.effective_format();
     if format.requires_ffmpeg() {
         if crate::ext_tools::find_executable("ffmpeg").is_none() {
@@ -1253,6 +1265,9 @@ fn render_to_wav_inner(
             poll_offline_plugins(&mut engine, &mut channels, &mut mounted_claps, sample_rate)?;
             latency_capped = engine.latency_capped();
             let output_latency = engine.output_latency_frames() as u64;
+            // Partition-independent plug-in latency for the mid-render
+            // change check below (see `AudioEngine::stable_plugin_latency`).
+            let stable_latency = engine.stable_plugin_latency();
 
             // Media and plug-ins are set up: publish totals now so a progress consumer
             // sees its first pulse after setup, not only once rendering starts.
@@ -1289,7 +1304,25 @@ fn render_to_wav_inner(
                             &mut mounted_claps,
                             sample_rate,
                         )?;
-                        if engine.output_latency_frames() as u64 != output_latency {
+                        // A plug-in that failed to start or errored from
+                        // `process` passes audio through (or silence)
+                        // without failing the render itself: fail the
+                        // export instead of writing that corrupted result.
+                        if let Some((track_id, plugin_id)) = engine.failed_plugin() {
+                            return Err(ExportError::Clap {
+                                track_id,
+                                plugin_id,
+                                source: ClapHostError::ProcessingFailed(
+                                    "plug-in failed while rendering the export".to_owned(),
+                                ),
+                            });
+                        }
+                        // Compare the partition-independent measure:
+                        // cross-pass sidechain re-timing legitimately
+                        // varies the reported path latency with
+                        // sub-slice lengths, which is not a plug-in
+                        // changing latency mid-render.
+                        if engine.stable_plugin_latency() != stable_latency {
                             return Err(ExportError::LatencyChanged);
                         }
                         Ok(())
@@ -1665,6 +1698,40 @@ mod tests {
             .unwrap_or_default()
             .as_nanos();
         std::env::temp_dir().join(format!("over_daw_export_{tag}_{nanos}.wav"))
+    }
+
+    #[test]
+    fn over_budget_project_export_is_refused_not_truncated() {
+        // Safe-mode projects (loop expansions past the budgets) must
+        // fail export with a clear reason; rendering them would
+        // silently truncate loops.
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let extreme = project.add_clip(track, "Extreme", 0, u64::MAX).unwrap();
+        project.add_note(track, extreme, 60, 100, 0, 1).unwrap();
+        {
+            let clip = project.clip_mut(track, extreme).unwrap();
+            clip.looped = true;
+            clip.loop_length_ticks = Some(1);
+        }
+        assert!(project.validate_loop_budgets().is_err());
+        let destination = temp_wav_path("over_budget");
+        let config = ExportConfig {
+            sample_rate: 8_000,
+            format: WavFormat::Float32,
+            range: ExportRange::FullSong,
+            tail_secs: 0.0,
+            ..Default::default()
+        };
+        let err = export_project_to_wav(&project, &destination, config).unwrap_err();
+        assert!(
+            matches!(err, ExportError::LoopBudgetExceeded(_)),
+            "expected LoopBudgetExceeded, got {err:?}"
+        );
+        assert!(
+            !destination.exists(),
+            "a refused export must not write a partial file"
+        );
     }
 
     #[test]
