@@ -1,24 +1,24 @@
 # OverDAW AI Studio context - daw-ui: project files, CLAP UI, plugin workers and media
 
-Generated: 2026-12-11 14:38
+Generated: 2026-12-11 21:56
 Repository: https://github.com/haydawgg/over_daw.git
-Commit: 587a62c (main)
-Working tree: clean tracked tree (untracked files ignored)
+Commit: 1fd465d (main)
+Working tree: modified tracked files (packs contain the working tree)
 
 Contents (7 files):
-- `crates/daw-ui/src/project_files.rs` (2909 lines, 123.6 KB)
+- `crates/daw-ui/src/project_files.rs` (2922 lines, 124.3 KB)
 - `crates/daw-ui/src/audio_to_midi.rs` (1916 lines, 82.8 KB)
 - `crates/daw-ui/src/clap_ui.rs` (1782 lines, 80.2 KB)
 - `crates/daw-ui/src/plugin_worker.rs` (1126 lines, 44.3 KB)
-- `crates/daw-ui/src/clap_sync.rs` (892 lines, 35.4 KB)
+- `crates/daw-ui/src/clap_sync.rs` (909 lines, 36.2 KB)
 - `crates/daw-ui/src/plugin_probe.rs` (270 lines, 9.2 KB)
-- `crates/daw-ui/src/media.rs` (671 lines, 26.3 KB)
+- `crates/daw-ui/src/media.rs` (677 lines, 26.5 KB)
 
 Every file is verbatim. It starts after a `### FILE` heading and a four-backtick fence, and ends at the matching fence.
 
 ---
 
-### FILE `crates/daw-ui/src/project_files.rs` (2909 lines, 123.6 KB)
+### FILE `crates/daw-ui/src/project_files.rs` (2922 lines, 124.3 KB)
 
 ````rust
 use std::path::{Path, PathBuf};
@@ -477,12 +477,12 @@ impl DawApp {
         decoded: &daw_core::DecodedAudio,
         ui_time: f64,
     ) {
-        if decoded.left.len() > daw_plugins::sampler::MAX_SAMPLE_FRAMES {
+        if decoded.left_slice().len() > daw_plugins::sampler::MAX_SAMPLE_FRAMES {
             self.set_status(
                 format!(
                     "Sample {} is too long for the sampler ({} frames, max {})",
                     media_name(path),
-                    decoded.left.len(),
+                    decoded.left_slice().len(),
                     daw_plugins::sampler::MAX_SAMPLE_FRAMES
                 ),
                 true,
@@ -845,6 +845,25 @@ impl DawApp {
         }
     }
 
+    /// Forces a recovery snapshot of the current project now (bypassing
+    /// the 10 s poll gate) and waits for it. Used after a recording lands
+    /// so its journal/manifest can be released with placement durable.
+    /// Whether a recovery snapshot file currently exists.
+    pub(crate) fn recovery_snapshot_exists(&self) -> bool {
+        self.files
+            .recovery
+            .as_ref()
+            .is_some_and(|recovery| recovery.path.exists())
+    }
+
+    pub(crate) fn write_recovery_now(&mut self, ui_time: f64) {
+        self.reap_recovery_writer(true, ui_time);
+        if let Some(recovery) = self.files.recovery.as_mut() {
+            recovery.next_save = 0.0;
+        }
+        self.write_recovery(ui_time, true);
+    }
+
     /// Collects a finished recovery write (or waits for it when `block`), reporting errors.
     fn reap_recovery_writer(&mut self, block: bool, ui_time: f64) {
         let Some(handle) = self
@@ -1125,9 +1144,9 @@ impl DawApp {
             });
         });
         if let Some(restore) = restore {
-            if let Some(recovery) = &mut self.files.recovery {
-                recovery.previous = None;
-            }
+            // `recovery.previous` is cleared only once the restore has
+            // succeeded (or the user Discards): a failed read must keep
+            // the prompt (and the snapshot file) available for retry.
             if restore {
                 let result = std::fs::read(&path).and_then(|data| {
                     serde_json::from_slice::<RecoverySnapshot>(&data).map_err(std::io::Error::other)
@@ -1148,14 +1167,9 @@ impl DawApp {
                             return;
                         }
                         let (sanitized, repair_notes) = snapshot.project.sanitized_with_report();
-                        if let Err(err) = sanitized.validate_loop_budgets() {
-                            self.set_status(
-                                format!("Recovery snapshot is invalid: {err}"),
-                                true,
-                                ui_time,
-                            );
-                            return;
-                        }
+                        // Over-budget snapshots restore too: replace_project
+                        // lands them in safe mode (editing/saving work,
+                        // playback preparation is withheld).
                         let recovered_with_repairs = !repair_notes.is_empty();
                         self.replace_project(sanitized, snapshot.origin, true, ui_time);
                         // Written synchronously: the old file is only removed once this exists.
@@ -1181,6 +1195,9 @@ impl DawApp {
                     ),
                 }
             } else {
+                if let Some(recovery) = &mut self.files.recovery {
+                    recovery.previous = None;
+                }
                 let _ = std::fs::remove_file(path);
             }
         }
@@ -2874,12 +2891,8 @@ mod tests {
     fn sample_drop_does_not_overwrite_a_replaced_plug_in_slot() {
         let mut app = DawApp::new();
         let track = app.project.tracks[0].id;
-        let decoder = daw_core::DecodedAudio {
-            sample_rate: 8_000,
-            left: vec![0.1; 16],
-            right: vec![0.1; 16],
-            peaks: Vec::new(),
-        };
+        let decoder =
+            daw_core::DecodedAudio::from_channels(8_000, vec![0.1; 16], vec![0.1; 16], Vec::new());
 
         // The user swapped the Sampler for a Drum Rack while the decode ran.
         app.project.track_mut(track).unwrap().clap_instrument = Some(daw_core::ClapPluginConfig {
@@ -7771,7 +7784,7 @@ mod tests {
 }
 ````
 
-### FILE `crates/daw-ui/src/clap_sync.rs` (892 lines, 35.4 KB)
+### FILE `crates/daw-ui/src/clap_sync.rs` (909 lines, 36.2 KB)
 
 ````rust
 //! CLAP plug-in lifecycle: mounting the project's plug-ins on the engine, servicing
@@ -8171,6 +8184,9 @@ impl DawApp {
     }
 
     pub(crate) fn sync_clap_plugins_to_engine(&mut self, ui_time: Option<f64>) {
+        if self.playback_blocked_over_budget() {
+            return;
+        }
         self.clap.failed_mounts.clear();
         self.sync_clap_plugins(ui_time, false);
     }
@@ -8263,6 +8279,7 @@ impl DawApp {
             if let Some(rec) = self.clap.mounted.get_mut(&key)
                 && rec.config.bundle_path == cfg.bundle_path
                 && rec.config.plugin_id == cfg.plugin_id
+                && rec.config.isolated == cfg.isolated
                 && (rec.config.state_blob == cfg.state_blob || {
                     if cfg.state_blob.is_empty() && !rec.config.state_blob.is_empty() {
                         // Undo restored "no state" (e.g. a sampler back to
@@ -8402,6 +8419,19 @@ impl DawApp {
             ) {
                 Ok((mut loaded, mut node)) => {
                     node.set_bypassed(cfg.bypassed);
+                    if cfg.isolated {
+                        let child_state = loaded.save_state().ok();
+                        if let Err(err) =
+                            node.isolate(Path::new(&cfg.bundle_path), host.sample_rate, child_state)
+                        {
+                            first_err.get_or_insert_with(|| {
+                                format!(
+                                    "{}: isolation unavailable ({err}); running in-process",
+                                    cfg.plugin_name
+                                )
+                            });
+                        }
+                    }
                     let instance_id = loaded.instance_id();
                     let initial_state = loaded
                         .save_state()
@@ -8943,7 +8973,7 @@ mod tests {
 }
 ````
 
-### FILE `crates/daw-ui/src/media.rs` (671 lines, 26.3 KB)
+### FILE `crates/daw-ui/src/media.rs` (677 lines, 26.5 KB)
 
 ````rust
 use std::collections::HashSet;
@@ -9067,7 +9097,13 @@ impl MediaLoader {
 
 impl DawApp {
     pub(crate) fn sync_audio_clips_to_engine(&mut self) {
-        self.audio_cache.retain_project_media(&self.project);
+        if self.playback_blocked_over_budget() {
+            return;
+        }
+        self.audio_cache.retain_project_media_in(
+            &self.project,
+            self.current_project_path.as_deref().and_then(Path::parent),
+        );
         for clip in self.project.tracks.iter().flat_map(|t| t.media_clips()) {
             let path = Path::new(&clip.file_path);
             if self.audio_cache.get_cached(path).is_none()

@@ -1,17 +1,17 @@
 # OverDAW AI Studio context - daw-ui: editing, piano roll, clipboard and commands
 
-Generated: 2026-12-11 14:38
+Generated: 2026-12-11 21:56
 Repository: https://github.com/haydawgg/over_daw.git
-Commit: 587a62c (main)
-Working tree: clean tracked tree (untracked files ignored)
+Commit: 1fd465d (main)
+Working tree: modified tracked files (packs contain the working tree)
 
 Contents (15 files):
 - `crates/daw-ui/src/piano_roll.rs` (6002 lines, 234.7 KB)
 - `crates/daw-ui/src/audio_clip_editor.rs` (1720 lines, 67.6 KB)
-- `crates/daw-ui/src/clip_edit.rs` (453 lines, 16.9 KB)
-- `crates/daw-ui/src/clip_process.rs` (700 lines, 26.6 KB)
+- `crates/daw-ui/src/clip_edit.rs` (451 lines, 16.8 KB)
+- `crates/daw-ui/src/clip_process.rs` (699 lines, 26.7 KB)
 - `crates/daw-ui/src/clipboard.rs` (793 lines, 29.3 KB)
-- `crates/daw-ui/src/edit.rs` (782 lines, 30.6 KB)
+- `crates/daw-ui/src/edit.rs` (813 lines, 32.2 KB)
 - `crates/daw-ui/src/auto_write.rs` (727 lines, 30.1 KB)
 - `crates/daw-ui/src/keyboard_input.rs` (485 lines, 18.2 KB)
 - `crates/daw-ui/src/command_palette.rs` (677 lines, 28.7 KB)
@@ -20,7 +20,7 @@ Contents (15 files):
 - `crates/daw-ui/src/tempo_lane.rs` (276 lines, 9.2 KB)
 - `crates/daw-ui/src/track_templates.rs` (184 lines, 6.4 KB)
 - `crates/daw-ui/src/clap_matcher.rs` (253 lines, 9.6 KB)
-- `crates/daw-ui/src/track_render.rs` (562 lines, 21.9 KB)
+- `crates/daw-ui/src/track_render.rs` (562 lines, 21.8 KB)
 
 Every file is verbatim. It starts after a `### FILE` heading and a four-backtick fence, and ends at the matching fence.
 
@@ -7248,9 +7248,9 @@ impl crate::DawApp {
         // Slice the buffer to the clip window first: packed audio and
         // slice frames are rebased to the window (last slice capped at
         // the window length instead of running to the file end).
-        let window_start_frame = ((window_start * sr).round() as usize).min(buf.left.len());
+        let window_start_frame = ((window_start * sr).round() as usize).min(buf.left_slice().len());
         let window_end_frame = ((window_end * sr).round() as usize)
-            .min(buf.left.len())
+            .min(buf.left_slice().len())
             .max(window_start_frame);
         let win_len = window_end_frame - window_start_frame;
         if win_len > daw_plugins::sampler::MAX_SAMPLE_FRAMES {
@@ -7607,12 +7607,12 @@ mod tests {
         let mut harness = Harness::new();
         harness.cache.insert(
             std::path::PathBuf::from("take.wav"),
-            std::sync::Arc::new(daw_core::DecodedAudio {
-                sample_rate: 48_000,
-                left: vec![0.0; 144_000],
-                right: vec![0.0; 144_000],
-                peaks: vec![(0.0, 0.5); 200],
-            }),
+            std::sync::Arc::new(daw_core::DecodedAudio::from_channels(
+                48_000,
+                vec![0.0; 144_000],
+                vec![0.0; 144_000],
+                vec![(0.0, 0.5); 200],
+            )),
         );
         let ac = harness
             .project
@@ -7758,7 +7758,7 @@ mod tests {
 }
 ````
 
-### FILE `crates/daw-ui/src/clip_edit.rs` (453 lines, 16.9 KB)
+### FILE `crates/daw-ui/src/clip_edit.rs` (451 lines, 16.8 KB)
 
 ````rust
 use daw_core::Project;
@@ -7889,12 +7889,10 @@ impl SelectedClip {
         let new_len = start.saturating_add(length).saturating_sub(next).max(1);
         match self {
             Self::Midi(id) => {
-                let was_looped = project.clip(track, id).is_some_and(|c| c.looped);
-                project.clip_mut(track, id).unwrap().trim_left(next);
-                if was_looped {
-                    // Materialised repeat IDs came from a clip-local counter;
-                    // resync the project allocator so they cannot be reused.
-                    project.ensure_valid_next_id();
+                // Materialised loop-repeat IDs come from the project counter,
+                // so they can never collide with IDs on other tracks.
+                if !project.trim_clip_left(track, id, next) {
+                    return false;
                 }
             }
             Self::Audio(id) => {
@@ -8216,7 +8214,7 @@ mod tests {
 }
 ````
 
-### FILE `crates/daw-ui/src/clip_process.rs` (700 lines, 26.6 KB)
+### FILE `crates/daw-ui/src/clip_process.rs` (699 lines, 26.7 KB)
 
 ````rust
 //! Offline audio clip processing: reverse, normalize, pitch shift, and
@@ -8370,9 +8368,9 @@ fn process_clip(
     let file = reserve_render_path(origin, &input.clip.name, &process.file_tag())
         .map_err(|error| error.to_string())?;
     let interleaved: Vec<f32> = audio
-        .left
+        .left_slice()
         .iter()
-        .zip(&audio.right)
+        .zip(audio.right_slice())
         .flat_map(|(&l, &r)| [l, r])
         .collect();
     write_recording_wav(&file, audio.sample_rate, &interleaved)
@@ -8595,12 +8593,7 @@ mod tests {
             .map(|i| i as f32 / frames as f32 * 0.5)
             .collect();
         let right = left.iter().map(|s| -s).collect();
-        Arc::new(DecodedAudio {
-            sample_rate: 1_000,
-            left,
-            right,
-            peaks: Vec::new(),
-        })
+        Arc::new(DecodedAudio::from_channels(1_000, left, right, Vec::new()))
     }
 
     fn clip(offset_secs: f64, duration_secs: f64) -> AudioClip {
@@ -8635,20 +8628,20 @@ mod tests {
         };
         let reversed =
             process_clip(input(&clip), ClipProcess::Reverse, Some(&project_path)).unwrap();
-        assert_eq!(reversed.audio.left.len(), 1_000);
-        assert_eq!(reversed.audio.left[0], source.left[1_499]);
-        assert_eq!(reversed.audio.right[999], source.right[500]);
+        assert_eq!(reversed.audio.left_slice().len(), 1_000);
+        assert_eq!(reversed.audio.left_slice()[0], source.left_slice()[1_499]);
+        assert_eq!(reversed.audio.right_slice()[999], source.right_slice()[500]);
         let decoded = daw_engine::decode_audio_file(&reversed.file).unwrap();
-        assert_eq!(decoded.left.len(), 1_000);
-        assert_eq!(decoded.left[0], source.left[1_499]);
+        assert_eq!(decoded.left_slice().len(), 1_000);
+        assert_eq!(decoded.left_slice()[0], source.left_slice()[1_499]);
 
         let normalized =
             process_clip(input(&clip), ClipProcess::Normalize, Some(&project_path)).unwrap();
         let peak = normalized
             .audio
-            .left
+            .left_slice()
             .iter()
-            .chain(&normalized.audio.right)
+            .chain(normalized.audio.right_slice())
             .fold(0.0_f32, |peak, s| peak.max(s.abs()));
         assert!((peak - 1.0).abs() < 1e-6, "peak {peak}");
     }
@@ -8683,18 +8676,22 @@ mod tests {
 
         let stretched =
             process_clip(input(1_500), ClipProcess::Stretch(150), Some(&project_path)).unwrap();
-        assert_eq!(stretched.audio.left.len(), 1_500);
+        assert_eq!(stretched.audio.left_slice().len(), 1_500);
         assert_eq!(stretched.audio.sample_rate, 1_000);
         assert_eq!(stretched.audio.duration_secs(), 1.5);
         let decoded = daw_engine::decode_audio_file(&stretched.file).unwrap();
-        assert_eq!(decoded.left.len(), 1_500, "WAV holds the stretched length");
+        assert_eq!(
+            decoded.left_slice().len(),
+            1_500,
+            "WAV holds the stretched length"
+        );
 
         let shrunk =
             process_clip(input(500), ClipProcess::Stretch(50), Some(&project_path)).unwrap();
-        assert_eq!(shrunk.audio.left.len(), 500);
+        assert_eq!(shrunk.audio.left_slice().len(), 500);
         assert_eq!(shrunk.audio.duration_secs(), 0.5);
         let decoded = daw_engine::decode_audio_file(&shrunk.file).unwrap();
-        assert_eq!(decoded.left.len(), 500);
+        assert_eq!(decoded.left_slice().len(), 500);
     }
 
     #[test]
@@ -9719,7 +9716,7 @@ mod tests {
 }
 ````
 
-### FILE `crates/daw-ui/src/edit.rs` (782 lines, 30.6 KB)
+### FILE `crates/daw-ui/src/edit.rs` (813 lines, 32.2 KB)
 
 ````rust
 //! The single funnel for undoable project edits (Architecture plan, Phase 2).
@@ -9829,14 +9826,15 @@ impl DawApp {
 
     /// Commits a recorded take. Recording is never rolled back (the take's
     /// audio is already on disk and the performance cannot be repeated),
-    /// so a take that pushes the project past the save budgets is kept
-    /// and the user is told what to remove before saving.
+    /// so a take that pushes the project past the playback budgets is kept
+    /// (the project still saves; playback is disabled in safe mode) and
+    /// the user is told what to remove to re-enable playback.
     pub(crate) fn commit_recorded_edit(&mut self, before: &Project, sync: Sync) -> bool {
         if let Err(err) = self.project.edit_budget_error(before) {
             self.set_status(
                 format!(
-                    "Recording kept, but the project is now too large to save ({err}). \
-                     Delete or shorten clips before saving."
+                    "Recording kept, but the project is now too large for playback ({err}). \
+                     Playback is disabled until you delete or shorten clips; saving still works."
                 ),
                 true,
                 self.last_ui_time,
@@ -9939,6 +9937,12 @@ impl DawApp {
     /// Pushes the engine state named by `sync`.
     pub(crate) fn apply_sync(&mut self, sync: Sync) {
         if sync.is_empty() {
+            return;
+        }
+        if self.playback_over_budget.is_some() || self.project.validate_loop_budgets().is_err() {
+            // Safe mode: a full resync re-evaluates the gate (clearing it
+            // and re-preparing playback once back under budget).
+            self.sync_project_to_engine(false, Some(self.last_ui_time));
             return;
         }
         if sync.contains(Sync::TRACKS) {
@@ -10311,6 +10315,25 @@ pub(crate) mod tests {
         assert!(app.project.validate_loop_budgets().is_ok());
     }
 
+    #[test]
+    fn over_budget_project_saves_and_gates_playback_until_repaired() {
+        let mut app = app();
+        let before = app.project.clone();
+        overfill(&mut app.project);
+        assert!(app.commit_recorded_edit(&before, Sync::NONE));
+        // Safe mode: playback preparation is blocked, but the project
+        // still serializes (lossless save/load round-trip).
+        assert!(app.playback_blocked_over_budget());
+        assert!(app.project.to_json_pretty().is_ok());
+        let json = app.project.to_json_pretty().unwrap();
+        assert!(Project::from_json(&json).is_ok());
+        // Repair under budget; the next full sync clears the gate.
+        app.project.tracks[0].clips[0].notes.truncate(10);
+        assert!(!app.playback_blocked_over_budget());
+        app.sync_project_to_engine(false, None);
+        assert!(app.playback_over_budget.is_none());
+    }
+
     /// Attaches a real (headless) engine to `app`, like `start_audio` does
     /// for a device. Commands are applied when the test renders a block.
     pub(crate) fn attach_engine(app: &mut DawApp) -> daw_engine::AudioEngine {
@@ -10474,7 +10497,12 @@ pub(crate) mod tests {
         let _ = track;
         app.sync_project_to_engine(false, None);
         app.selected_track_id = Some(copy);
-        assert!(engine_ids(&mut engine).contains(&copy));
+        // Safe mode: the over-budget state never reaches the engine at
+        // all (the frame guard below then rolls the project back).
+        assert!(
+            !engine_ids(&mut engine).contains(&copy),
+            "over-budget state must not be prepared for the engine"
+        );
         app.guard_frame_edits(&before);
         assert!(app.last_edit_rejected);
         assert!(
@@ -14131,7 +14159,7 @@ mod tests {
 }
 ````
 
-### FILE `crates/daw-ui/src/track_render.rs` (562 lines, 21.9 KB)
+### FILE `crates/daw-ui/src/track_render.rs` (562 lines, 21.8 KB)
 
 ````rust
 //! Background rendering for bounce and freeze.
@@ -14506,12 +14534,12 @@ mod tests {
         let file = tempfile::NamedTempFile::new_in(dir.path())
             .unwrap()
             .into_temp_path();
-        let audio = Arc::new(DecodedAudio {
-            sample_rate: 8_000,
-            left: vec![0.0; 16],
-            right: vec![0.0; 16],
-            peaks: Vec::new(),
-        });
+        let audio = Arc::new(DecodedAudio::from_channels(
+            8_000,
+            vec![0.0; 16],
+            vec![0.0; 16],
+            Vec::new(),
+        ));
         let dependencies = render_dependencies(&app.project, tapped_id);
         assert!(
             dependencies.iter().any(|track| track.id == sidechain_id),

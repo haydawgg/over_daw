@@ -1,26 +1,26 @@
 # OverDAW AI Studio context - daw-plugins: built-in instruments, effects and framework
 
-Generated: 2026-12-11 14:38
+Generated: 2026-12-11 21:56
 Repository: https://github.com/haydawgg/over_daw.git
-Commit: 587a62c (main)
-Working tree: clean tracked tree (untracked files ignored)
+Commit: 1fd465d (main)
+Working tree: modified tracked files (packs contain the working tree)
 
 Contents (19 files):
-- `crates/daw-plugins/Cargo.toml` (19 lines, 0.5 KB)
+- `crates/daw-plugins/Cargo.toml` (20 lines, 0.5 KB)
 - `crates/daw-plugins/src/lib.rs` (854 lines, 29.9 KB)
-- `crates/daw-plugins/src/framework.rs` (1254 lines, 46.4 KB)
+- `crates/daw-plugins/src/framework.rs` (1267 lines, 47.2 KB)
 - `crates/daw-plugins/src/host_api.rs` (356 lines, 13.3 KB)
 - `crates/daw-plugins/src/presets.rs` (315 lines, 9.4 KB)
 - `crates/daw-plugins/src/dsp.rs` (347 lines, 9.3 KB)
 - `crates/daw-plugins/src/drum_rack.rs` (1193 lines, 40.4 KB)
 - `crates/daw-plugins/src/sampler.rs` (845 lines, 31.6 KB)
-- `crates/daw-plugins/src/gm_player.rs` (600 lines, 19.0 KB)
+- `crates/daw-plugins/src/gm_player.rs` (661 lines, 21.1 KB)
 - `crates/daw-plugins/src/keys.rs` (235 lines, 7.9 KB)
 - `crates/daw-plugins/src/drums.rs` (439 lines, 16.0 KB)
 - `crates/daw-plugins/src/chorus.rs` (113 lines, 4.1 KB)
 - `crates/daw-plugins/src/compressor.rs` (183 lines, 6.6 KB)
 - `crates/daw-plugins/src/delay.rs` (154 lines, 5.4 KB)
-- `crates/daw-plugins/src/eq.rs` (310 lines, 11.1 KB)
+- `crates/daw-plugins/src/eq.rs` (381 lines, 13.2 KB)
 - `crates/daw-plugins/src/limiter.rs` (208 lines, 7.3 KB)
 - `crates/daw-plugins/src/reverb.rs` (228 lines, 7.9 KB)
 - `crates/daw-plugins/src/saturator.rs` (303 lines, 10.9 KB)
@@ -30,7 +30,7 @@ Every file is verbatim. It starts after a `### FILE` heading and a four-backtick
 
 ---
 
-### FILE `crates/daw-plugins/Cargo.toml` (19 lines, 0.5 KB)
+### FILE `crates/daw-plugins/Cargo.toml` (20 lines, 0.5 KB)
 
 ````toml
 [package]
@@ -49,6 +49,7 @@ test-plugins = []
 clack-plugin.workspace = true
 rustysynth.workspace = true
 clack-extensions = { workspace = true, features = ["clack-plugin"] }
+directories.workspace = true
 
 [dev-dependencies]
 assert_no_alloc.workspace = true
@@ -913,7 +914,7 @@ mod tests {
 }
 ````
 
-### FILE `crates/daw-plugins/src/framework.rs` (1254 lines, 46.4 KB)
+### FILE `crates/daw-plugins/src/framework.rs` (1267 lines, 47.2 KB)
 
 ````rust
 //! Generic CLAP glue shared by every built-in plugin.
@@ -1110,6 +1111,15 @@ pub trait Kernel: Send + Sized + 'static {
     fn reset(&mut self);
     fn note_on(&mut self, _key: u8, _velocity: f32) {}
     fn note_off(&mut self, _key: u8) {}
+    /// Whether the kernel interprets sustain pedal (CC 64) itself, so the
+    /// framework must pass it through instead of latching note-offs. Used by
+    /// instruments whose engine (e.g. rustysynth) already tracks the pedal.
+    fn handles_sustain(&self) -> bool {
+        false
+    }
+    /// Raw MIDI controller change from the host (0..=127). Only delivered for
+    /// CC 64 on kernels that opt into [`Self::handles_sustain`].
+    fn control_change(&mut self, _cc: u8, _value: u8) {}
     /// Copies the current effective parameter values into kernel-local
     /// state. Called before the event loop and after every parameter
     /// event, so events handled at sample 0 (and freshly loaded presets)
@@ -1885,7 +1895,7 @@ fn dispatch_note_off<K: Kernel>(
     key: u8,
 ) {
     let key = key.min(127);
-    if *damper {
+    if *damper && !kernel.handles_sustain() {
         sustained[usize::from(key)] = true;
     } else {
         kernel.note_off(key);
@@ -1978,7 +1988,11 @@ fn handle_event<K: Kernel>(
                         kernel.pitch_bend(bend as f32 / 8192.0 * PITCH_BEND_RANGE);
                     }
                     0xB0 if data1 == 64 => {
-                        if data2 >= 64 {
+                        if kernel.handles_sustain() {
+                            // The kernel owns the pedal state; changing it
+                            // here as well would double-latch note-offs.
+                            kernel.control_change(64, data2 & 0x7F);
+                        } else if data2 >= 64 {
                             *damper = true;
                         } else {
                             *damper = false;
@@ -5253,14 +5267,14 @@ mod tests {
 }
 ````
 
-### FILE `crates/daw-plugins/src/gm_player.rs` (600 lines, 19.0 KB)
+### FILE `crates/daw-plugins/src/gm_player.rs` (661 lines, 21.1 KB)
 
 ````rust
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use clack_plugin::plugin::features::{INSTRUMENT, SAMPLER, STEREO, SYNTHESIZER};
 use rustysynth::{SoundFont, Synthesizer, SynthesizerSettings};
@@ -5461,20 +5475,50 @@ pub fn pack_gm_state(
 pub const DEFAULT_SOUNDFONT_FILE: &str = "MuseScore_General.sf2";
 
 /// Cache directory shared with the audio-to-MIDI downloader in
-/// `daw-engine`, whose `model_cache_dir` resolves through the `directories`
-/// crate to the same path on every supported platform. Kept here because
-/// `daw-plugins` cannot depend on `daw-engine`.
+/// `daw-engine`: both resolve `directories::ProjectDirs::from("org",
+/// "overdaw", "OverDAW")` and append `audio-to-midi/models/soundfonts`.
+/// `daw-plugins` cannot depend on `daw-engine`, so the same resolution is
+/// repeated here (and cross-checked by an engine-side test).
 fn soundfont_cache_dir() -> PathBuf {
-    let base = std::env::var_os("XDG_CACHE_HOME")
+    if let Some(dirs) = directories::ProjectDirs::from("org", "overdaw", "OverDAW") {
+        return dirs
+            .cache_dir()
+            .join("audio-to-midi")
+            .join("models")
+            .join("soundfonts");
+    }
+    std::env::temp_dir()
+        .join("overdaw-audio-to-midi-cache")
+        .join("models")
+        .join("soundfonts")
+}
+
+/// Primary and legacy SoundFont cache locations, deduplicated.
+#[must_use]
+pub fn soundfont_cache_dirs() -> Vec<PathBuf> {
+    let mut dirs = vec![soundfont_cache_dir()];
+    // Legacy pre-alignment location (Linux/macOS XDG-style path). Keep
+    // searching it so existing downloads are still found.
+    if let Some(base) = std::env::var_os("XDG_CACHE_HOME")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
-        .unwrap_or_else(std::env::temp_dir);
-    // `directories` uses the lowercase application name on Linux and the
-    // capitalized one elsewhere; discovery checks both spellings below.
-    base.join("overdaw")
-        .join("audio-to-midi")
-        .join("soundfonts")
+    {
+        dirs.push(
+            base.join("overdaw")
+                .join("audio-to-midi")
+                .join("soundfonts"),
+        );
+        dirs.push(
+            base.join("overdaw")
+                .join("OverDAW")
+                .join("audio-to-midi")
+                .join("models")
+                .join("soundfonts"),
+        );
+    }
+    dirs.dedup();
+    dirs
 }
 
 /// Checks the env override, the OverDAW download cache, and common OS
@@ -5489,15 +5533,7 @@ pub fn find_available_soundfont() -> Option<PathBuf> {
             return Some(candidate);
         }
     }
-    let mut cache_dirs = vec![soundfont_cache_dir()];
-    if let Some(capitalized) = soundfont_cache_dir()
-        .parent()
-        .and_then(|dir| dir.parent())
-        .map(|dir| dir.join("OverDAW").join("audio-to-midi").join("soundfonts"))
-    {
-        cache_dirs.push(capitalized);
-    }
-    for dir in &cache_dirs {
+    for dir in soundfont_cache_dirs() {
         let cached = dir.join(DEFAULT_SOUNDFONT_FILE);
         if cached.is_file() && std::fs::metadata(&cached).map_or(0, |m| m.len()) > 1024 {
             return Some(cached);
@@ -5585,24 +5621,35 @@ pub fn parse_soundfont_path(extra: &[u8]) -> Option<String> {
     std::str::from_utf8(slice).ok().map(ToOwned::to_owned)
 }
 
+/// Loaded SoundFonts, weakly held: dropping the last GM Player instance
+/// lets the (possibly ~100 MB) font be freed instead of pinning up to four
+/// forever.
+static SOUNDFONT_CACHE: OnceLock<Mutex<HashMap<PathBuf, Weak<SoundFont>>>> = OnceLock::new();
+
+/// Inserts a weak handle, pruning dead entries and keeping at most four
+/// live values. Generic so the ownership rule is testable without a binary
+/// SoundFont fixture.
+fn remember_weak<T>(cache: &mut HashMap<PathBuf, Weak<T>>, key: PathBuf, value: &Arc<T>) {
+    cache.retain(|_, weak| weak.strong_count() > 0);
+    if cache.len() >= 4 {
+        cache.clear();
+    }
+    cache.insert(key, Arc::downgrade(value));
+}
+
 fn load_soundfont_cached(path: &Path) -> Option<Arc<SoundFont>> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<SoundFont>>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cache = SOUNDFONT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let key = path.to_path_buf();
     if let Ok(guard) = cache.lock()
-        && let Some(existing) = guard.get(&key)
+        && let Some(existing) = guard.get(&key).and_then(Weak::upgrade)
     {
-        return Some(Arc::clone(existing));
+        return Some(existing);
     }
     let file = File::open(path).ok()?;
     let mut reader = BufReader::new(file);
     let sf = Arc::new(SoundFont::new(&mut reader).ok()?);
     if let Ok(mut guard) = cache.lock() {
-        // Keep cache bounded to 4 SoundFonts in memory.
-        if guard.len() >= 4 {
-            guard.clear();
-        }
-        guard.insert(key, Arc::clone(&sf));
+        remember_weak(&mut guard, key, &sf);
     }
     Some(sf)
 }
@@ -5763,6 +5810,17 @@ impl Kernel for GmPlayer {
         }
     }
 
+    fn handles_sustain(&self) -> bool {
+        true
+    }
+
+    fn control_change(&mut self, cc: u8, value: u8) {
+        let ch = self.channel();
+        if let Some(synth) = &mut self.synth {
+            synth.process_midi_message(ch, 0xB0, i32::from(cc.min(127)), i32::from(value.min(127)));
+        }
+    }
+
     fn choke(&mut self) {
         if let Some(synth) = &mut self.synth {
             synth.note_off_all(true);
@@ -5828,6 +5886,23 @@ mod tests {
         assert!((level + 3.0).abs() < 1e-9);
         assert_eq!(gm_soundfont_path(&[]), None);
         assert_eq!(gm_soundfont_path(&blob[..8]), None);
+    }
+
+    #[test]
+    fn weak_soundfont_cache_releases_dropped_fonts() {
+        // Audit #20d: the cache held strong references forever, pinning up to
+        // ~860 MB of SoundFonts after the last player was dropped.
+        let mut cache: HashMap<PathBuf, Weak<u32>> = HashMap::new();
+        let key = PathBuf::from("MuseScore_General.sf2");
+        let font = Arc::new(42_u32);
+        remember_weak(&mut cache, key.clone(), &font);
+        assert_eq!(cache[&key].upgrade().map(|value| *value), Some(42));
+        drop(font);
+        assert!(cache[&key].upgrade().is_none(), "font is freed on drop");
+        // The next insertion prunes the dead entry.
+        let next = Arc::new(7_u32);
+        remember_weak(&mut cache, PathBuf::from("Other.sf2"), &next);
+        assert!(!cache.contains_key(&key));
     }
 
     #[test]
@@ -7007,7 +7082,7 @@ impl Kernel for Delay {
 }
 ````
 
-### FILE `crates/daw-plugins/src/eq.rs` (310 lines, 11.1 KB)
+### FILE `crates/daw-plugins/src/eq.rs` (381 lines, 13.2 KB)
 
 ````rust
 //! OverDAW EQ: a 5-band parametric equalizer (high-pass, two shelves, two
@@ -7199,6 +7274,17 @@ impl Kernel for Eq {
         let sr = self.sample_rate;
         let hp_on = params[HP_ON] >= 0.5;
         let lp_on = params[LP_ON] >= 0.5;
+        // A bypassed band must not keep its delay registers: re-enabling it
+        // would otherwise ring out whatever was in the filter when it was
+        // switched off (audible as a stale tail / DC thump).
+        if !hp_on {
+            self.high_pass.reset();
+            self.high_pass_coeffs = BandCoeffs::EMPTY;
+        }
+        if !lp_on {
+            self.low_pass.reset();
+            self.low_pass_coeffs = BandCoeffs::EMPTY;
+        }
         for (l, r) in left.iter_mut().zip(right.iter_mut()) {
             let hp_freq = Self::clamped_freq(self.hp_freq.next(params[HP_FREQ]), sr);
             if self
@@ -7318,6 +7404,66 @@ impl Kernel for Eq {
             *l = sample.0 * output_gain;
             *r = sample.1 * output_gain;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn defaults() -> Vec<f32> {
+        Eq::INFO
+            .params
+            .iter()
+            .map(|spec| spec.default as f32)
+            .collect()
+    }
+
+    #[test]
+    fn toggling_hpf_resets_its_delay_state() {
+        // Audit #28: a bypassed biquad must not keep ringing when re-enabled.
+        let mut eq = Eq::new(48_000.0, 512);
+        let mut params = defaults();
+        params[HP_ON] = 1.0;
+        let mut left = vec![1.0_f32; 512];
+        let mut right = vec![1.0_f32; 512];
+        eq.render(&params, &mut left, &mut right);
+
+        params[HP_ON] = 0.0;
+        left.fill(0.0);
+        right.fill(0.0);
+        eq.render(&params, &mut left, &mut right);
+
+        params[HP_ON] = 1.0;
+        left.fill(0.0);
+        right.fill(0.0);
+        eq.render(&params, &mut left, &mut right);
+        assert!(
+            left.iter().chain(&right).all(|sample| *sample == 0.0),
+            "HPF re-enabled with stale state: {:?}",
+            &left[..8]
+        );
+    }
+
+    #[test]
+    fn toggling_lpf_resets_its_delay_state() {
+        let mut eq = Eq::new(48_000.0, 512);
+        let mut params = defaults();
+        params[LP_ON] = 1.0;
+        let mut left = vec![1.0_f32; 512];
+        let mut right = vec![1.0_f32; 512];
+        eq.render(&params, &mut left, &mut right);
+
+        params[LP_ON] = 0.0;
+        left.fill(0.0);
+        right.fill(0.0);
+        eq.render(&params, &mut left, &mut right);
+
+        params[LP_ON] = 1.0;
+        left.fill(0.0);
+        right.fill(0.0);
+        eq.render(&params, &mut left, &mut right);
+        assert!(left.iter().chain(&right).all(|sample| *sample == 0.0));
     }
 }
 ````

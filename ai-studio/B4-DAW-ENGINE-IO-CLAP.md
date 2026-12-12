@@ -1,19 +1,21 @@
 # OverDAW AI Studio context - daw-engine: CLAP hosting, audio I/O, sequencer and note FX
 
-Generated: 2026-12-11 14:38
+Generated: 2026-12-11 21:56
 Repository: https://github.com/haydawgg/over_daw.git
-Commit: 587a62c (main)
-Working tree: clean tracked tree (untracked files ignored)
+Commit: 1fd465d (main)
+Working tree: modified tracked files (packs contain the working tree)
 
-Contents (11 files):
-- `crates/daw-engine/src/clap_host.rs` (5232 lines, 186.0 KB)
-- `crates/daw-engine/src/plugin_isolation.rs` (866 lines, 27.2 KB)
-- `crates/daw-engine/src/audio_file.rs` (1657 lines, 66.0 KB)
-- `crates/daw-engine/src/audio_input.rs` (885 lines, 32.9 KB)
-- `crates/daw-engine/src/audio_edit.rs` (889 lines, 30.5 KB)
-- `crates/daw-engine/src/sample_refs.rs` (991 lines, 35.7 KB)
-- `crates/daw-engine/src/sequencer.rs` (1695 lines, 59.6 KB)
-- `crates/daw-engine/src/note_fx.rs` (1171 lines, 41.5 KB)
+Contents (13 files):
+- `crates/daw-engine/src/clap_host.rs` (5557 lines, 198.0 KB)
+- `crates/daw-engine/src/plugin_isolation.rs` (922 lines, 29.2 KB)
+- `crates/daw-engine/src/child_host.rs` (714 lines, 26.3 KB)
+- `crates/daw-engine/src/bin/overdaw-plugin-host.rs` (9 lines, 0.4 KB)
+- `crates/daw-engine/src/audio_file.rs` (2019 lines, 79.3 KB)
+- `crates/daw-engine/src/audio_input.rs` (880 lines, 32.9 KB)
+- `crates/daw-engine/src/audio_edit.rs` (937 lines, 33.3 KB)
+- `crates/daw-engine/src/sample_refs.rs` (1099 lines, 40.0 KB)
+- `crates/daw-engine/src/sequencer.rs` (1809 lines, 64.1 KB)
+- `crates/daw-engine/src/note_fx.rs` (1252 lines, 44.9 KB)
 - `crates/daw-engine/src/midi_in.rs` (455 lines, 15.7 KB)
 - `crates/daw-engine/src/midi_out.rs` (291 lines, 9.8 KB)
 - `crates/daw-engine/src/ext_tools.rs` (87 lines, 2.7 KB)
@@ -22,7 +24,7 @@ Every file is verbatim. It starts after a `### FILE` heading and a four-backtick
 
 ---
 
-### FILE `crates/daw-engine/src/clap_host.rs` (5232 lines, 186.0 KB)
+### FILE `crates/daw-engine/src/clap_host.rs` (5557 lines, 198.0 KB)
 
 ````rust
 //! Real-time safe CLAP plugin discovery, lifecycle management, and DSP hosting
@@ -399,6 +401,7 @@ pub fn builtin_return_effect(delay: bool) -> daw_core::ClapPluginConfig {
         plugin_id: id.to_owned(),
         plugin_name: name.to_owned(),
         bypassed: false,
+        isolated: false,
         state_blob: daw_plugins::fully_wet_state(id).unwrap_or_default().into(),
         sidechain_track_id: None,
     }
@@ -1630,6 +1633,16 @@ pub struct ClapAudioNode {
     /// sent on: the track's MIDI channel setting, so multi-timbral
     /// instruments can be addressed per channel. Built-ins are omni.
     midi_channel: u8,
+    /// Out-of-process backend when this node is isolated (see
+    /// `child_host`); audio processing delegates to the child then.
+    isolated: Option<crate::child_host::IsolatedBackend>,
+    /// Mirror of queued events for the isolated child (fixed-capacity,
+    /// allocation-free like `input_events`).
+    iso_events: crate::plugin_isolation::Events,
+    /// Scratch the isolation client writes into before the result is
+    /// copied into the output ports (sized `max_frames` at activation).
+    iso_scratch_l: Vec<f32>,
+    iso_scratch_r: Vec<f32>,
 }
 
 /// Notes a CLAP-dialect instrument can hold with a stable note id. Sustain
@@ -1755,6 +1768,10 @@ impl ClapAudioNode {
             held_seq_notes: [None; MAX_HELD_SEQ_NOTES],
             next_clap_note_id: 0,
             midi_channel: 0,
+            isolated: None,
+            iso_events: crate::plugin_isolation::Events::new(),
+            iso_scratch_l: vec![0.0; max_frames],
+            iso_scratch_r: vec![0.0; max_frames],
         })
     }
 
@@ -1794,11 +1811,75 @@ impl ClapAudioNode {
     /// whose `start_processing` failed pass audio through undelayed, so
     /// they report none — otherwise every other track would keep being
     /// delayed for a plug-in that no longer processes.
-    fn latency(&self) -> usize {
+    pub(crate) fn latency(&self) -> usize {
         if self.bypassed || self.start_failed {
             0
+        } else if let Some(backend) = &self.isolated {
+            backend.total_latency() as usize
         } else {
             self.latency_samples
+        }
+    }
+
+    /// Whether this node delegates audio to an out-of-process host.
+    #[must_use]
+    pub fn is_isolated(&self) -> bool {
+        self.isolated.is_some()
+    }
+
+    /// Moves audio processing into a child `overdaw-plugin-host` process
+    /// for this instance. The in-process instance stays loaded (shadow)
+    /// for parameter enumeration/GUI; its audio processor never runs.
+    /// Blocking (bounded handshake); call at mount time only.
+    pub fn isolate(
+        &mut self,
+        bundle_path: &Path,
+        sample_rate: u32,
+        initial_state: Option<Vec<u8>>,
+    ) -> Result<(), String> {
+        if self.isolated.is_some() {
+            return Ok(());
+        }
+        let init = crate::child_host::ChildInit {
+            bundle_path: bundle_path.to_string_lossy().into_owned(),
+            plugin_id: self.plugin_id.clone(),
+            plugin_name: self.plugin_name.clone(),
+            role: self.role,
+            sample_rate,
+            max_frames: self.max_frames as u32,
+            midi_channel: self.midi_channel,
+            state: initial_state,
+        };
+        let backend = crate::child_host::spawn_isolated_node(&init, 256)?;
+        self.isolated = Some(backend);
+        Ok(())
+    }
+
+    /// Reads (and clears) the plug-in-emitted-parameter-output flag.
+    /// Used by the child host after each processed block.
+    pub(crate) fn take_plugin_param_output(&mut self) -> bool {
+        std::mem::take(&mut self.plugin_param_output)
+    }
+
+    /// Mirrors one queued event into the isolated child's event stream
+    /// (no-op unless isolated; fixed-capacity, allocation-free).
+    fn mirror_isolation_event(
+        &mut self,
+        kind: u32,
+        sample_offset: u32,
+        a: i32,
+        b: i32,
+        value: f32,
+    ) {
+        if self.isolated.is_some() {
+            self.iso_events
+                .push(crate::plugin_isolation::IsolationEvent {
+                    sample_offset,
+                    kind,
+                    a,
+                    b,
+                    value,
+                });
         }
     }
 
@@ -1885,6 +1966,13 @@ impl ClapAudioNode {
         };
         let ev = ParamValueEvent::new(0, ClapId::new(param_id), Pckn::match_all(), value);
         self.input_events.push(&ev);
+        self.mirror_isolation_event(
+            crate::plugin_isolation::EVENT_PARAM,
+            0,
+            param_id.min(i32::MAX as u32) as i32,
+            0,
+            value as f32,
+        );
         true
     }
 
@@ -1904,6 +1992,13 @@ impl ClapAudioNode {
         }
         let ev = ParamModEvent::new(0, ClapId::new(param_id), Pckn::match_all(), amount);
         self.input_events.push(&ev);
+        self.mirror_isolation_event(
+            crate::plugin_isolation::EVENT_PARAM_MOD,
+            0,
+            param_id.min(i32::MAX as u32) as i32,
+            0,
+            amount as f32,
+        );
         true
     }
 
@@ -1975,6 +2070,13 @@ impl ClapAudioNode {
             );
             self.input_events.push(&ev);
         }
+        self.mirror_isolation_event(
+            crate::plugin_isolation::EVENT_NOTE_ON,
+            sample_offset,
+            i32::from(pitch),
+            i32::from(vel_byte),
+            0.0,
+        );
     }
 
     /// Queues a real-time allocation-free note-off event for the next `process_block` call.
@@ -2018,6 +2120,7 @@ impl ClapAudioNode {
             self.queue_all_notes_off();
             return;
         }
+        let mut pushed = false;
         if self.supports_clap_notes {
             if let Some(id) = clap_id {
                 let ev = NoteOffEvent::new(
@@ -2031,10 +2134,21 @@ impl ClapAudioNode {
                     0.0,
                 );
                 self.input_events.push(&ev);
+                pushed = true;
             }
         } else if self.supports_midi_notes && clap_id.is_some() {
             let ev = MidiEvent::new(sample_offset, 0, [0x80 | channel, pitch, 0]);
             self.input_events.push(&ev);
+            pushed = true;
+        }
+        if pushed {
+            self.mirror_isolation_event(
+                crate::plugin_isolation::EVENT_NOTE_OFF,
+                sample_offset,
+                i32::from(pitch),
+                0,
+                0.0,
+            );
         }
     }
 
@@ -2054,6 +2168,13 @@ impl ClapAudioNode {
             [0xB0 | self.midi_channel, cc.min(127), value.min(127)],
         );
         self.input_events.push(&ev);
+        self.mirror_isolation_event(
+            crate::plugin_isolation::EVENT_CC,
+            sample_offset,
+            i32::from(cc.min(127)),
+            i32::from(value.min(127)),
+            0.0,
+        );
     }
 
     /// Queues a sequenced/live pitch-bend event (allocation-free, `-8192..=8191`).
@@ -2075,6 +2196,13 @@ impl ClapAudioNode {
             ],
         );
         self.input_events.push(&ev);
+        self.mirror_isolation_event(
+            crate::plugin_isolation::EVENT_PITCH_BEND,
+            sample_offset,
+            i32::from(bend.clamp(-8192, 8191)),
+            0,
+            0.0,
+        );
     }
 
     /// Releases all currently held sequencer notes without disturbing live keyboard notes.
@@ -2107,6 +2235,9 @@ impl ClapAudioNode {
 
     /// Queues an all-notes choke / MIDI all-notes-off event (allocation-free).
     pub fn queue_all_notes_off(&mut self) {
+        if self.supports_clap_notes || self.supports_midi_notes {
+            self.mirror_isolation_event(crate::plugin_isolation::EVENT_CHOKE, 0, 0, 0, 0.0);
+        }
         self.held_seq_notes.fill(None);
         // Keep queued parameter changes; only make room when the buffer is saturated, since a
         // choke must always get through to avoid stuck notes.
@@ -2135,6 +2266,78 @@ impl ClapAudioNode {
             self.processor
                 .access_shared_handler(|h| h.params_applied.store(true, Ordering::Release));
         }
+    }
+
+    /// Isolated processing: forwards this block (already port-fed into
+    /// `in_bufs`) through the child host and writes the result into
+    /// `out_bufs`. Mirrored events ride along; the in-process processor
+    /// never runs. Returns true when a backend exists (the client fills
+    /// silence on a missed quantum, like a dead plug-in).
+    fn process_isolated(&mut self, frames: usize, sidechain_connected: bool) -> bool {
+        let (Some(in_main), Some(out_main)) = (self.in_map.main, self.out_map.main) else {
+            self.iso_events.clear();
+            return false;
+        };
+        let in_right = self.in_map.right;
+        let out_right = self.out_map.right;
+        let sc_port = self.in_map.sidechain;
+        let events = self.iso_events.as_slice();
+        let param_output = {
+            let (in_l, in_r): (&[f32], &[f32]) = {
+                let left = &self.in_bufs[in_main][0][..frames];
+                let right = match in_right {
+                    Some(port) => &self.in_bufs[port][0][..frames],
+                    None => left,
+                };
+                (left, right)
+            };
+            let sidechain = if sidechain_connected {
+                sc_port.map(|port| {
+                    let chans = &self.in_bufs[port];
+                    let left: &[f32] = &chans[0][..frames];
+                    let right: &[f32] = if chans.len() > 1 {
+                        &chans[1][..frames]
+                    } else {
+                        left
+                    };
+                    (left, right)
+                })
+            } else {
+                None
+            };
+            let backend = self.isolated.as_mut().expect("isolated backend");
+            if backend.crashed() {
+                self.out_bufs[out_main][0][..frames].fill(0.0);
+                if let Some(port) = out_right.filter(|&port| port != out_main) {
+                    self.out_bufs[port][0][..frames].fill(0.0);
+                }
+                self.iso_events.clear();
+                return true;
+            }
+            backend.process_sc(
+                in_l,
+                in_r,
+                sidechain,
+                &mut self.iso_scratch_l[..frames],
+                &mut self.iso_scratch_r[..frames],
+                events,
+            );
+            let param_output = backend.take_param_output();
+            self.out_bufs[out_main][0][..frames].copy_from_slice(&self.iso_scratch_l[..frames]);
+            match out_right.filter(|&port| port != out_main) {
+                Some(port) => {
+                    self.out_bufs[port][0][..frames].copy_from_slice(&self.iso_scratch_r[..frames]);
+                }
+                None => {
+                    self.out_bufs[out_main][0][..frames]
+                        .copy_from_slice(&self.iso_scratch_r[..frames]);
+                }
+            }
+            param_output
+        };
+        self.plugin_param_output |= param_output;
+        self.iso_events.clear();
+        true
     }
 
     fn flush_bypassed(&mut self) {
@@ -2248,7 +2451,9 @@ impl ClapAudioNode {
         self.input_events.sort();
 
         let mut param_output = ParamOutputDetector::default();
-        let status_ok = {
+        let status_ok = if self.isolated.is_some() {
+            self.process_isolated(frames, sidechain.is_some())
+        } else {
             let input_events = self.input_events.as_input();
             // Neither instrument nor insert slots route plugin-generated events downstream;
             // parameter output only marks the plug-in's state dirty for the host.
@@ -3052,6 +3257,39 @@ impl ClapPluginRack {
             && (inst.has_room() || Self::is_release_message(bytes) && inst.has_release_room())
         {
             inst.input_events.push(&MidiEvent::new(0, 0, bytes));
+            // Mirror for an isolated child (raw live MIDI, offset 0):
+            // note on/off, CC and pitch bend are representable.
+            match bytes[0] & 0xF0 {
+                0x90 if bytes[2] > 0 => inst.mirror_isolation_event(
+                    crate::plugin_isolation::EVENT_NOTE_ON,
+                    0,
+                    i32::from(bytes[1]),
+                    i32::from(bytes[2]),
+                    0.0,
+                ),
+                0x80 | 0x90 => inst.mirror_isolation_event(
+                    crate::plugin_isolation::EVENT_NOTE_OFF,
+                    0,
+                    i32::from(bytes[1]),
+                    0,
+                    0.0,
+                ),
+                0xB0 => inst.mirror_isolation_event(
+                    crate::plugin_isolation::EVENT_CC,
+                    0,
+                    i32::from(bytes[1]),
+                    i32::from(bytes[2]),
+                    0.0,
+                ),
+                0xE0 => inst.mirror_isolation_event(
+                    crate::plugin_isolation::EVENT_PITCH_BEND,
+                    0,
+                    ((i32::from(bytes[2]) << 7) | i32::from(bytes[1])) - 8192,
+                    0,
+                    0.0,
+                ),
+                _ => {}
+            }
         }
     }
 
@@ -4264,6 +4502,95 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn isolated_node_matches_direct_and_survives_child_kill() {
+        use crate::MAX_BLOCK_FRAMES;
+        use std::path::Path;
+
+        let load = || {
+            LoadedClapPlugin::load_from_path(
+                Path::new(BUILTIN_BUNDLE_PATH),
+                "org.overdaw.chorus",
+                "OverDAW Chorus",
+                ClapPluginRole::Effect(0),
+                48_000,
+                MAX_BLOCK_FRAMES,
+                None,
+            )
+            .unwrap()
+        };
+        let (loaded_direct, mut direct) = load();
+        let (loaded_iso, mut iso) = load();
+        if let Err(err) = iso.isolate(Path::new(BUILTIN_BUNDLE_PATH), 48_000, None) {
+            // Host binary not built in this invocation (e.g. lib-only
+            // test run): the transport-level tests still cover the
+            // protocol machinery.
+            eprintln!("skipping isolation e2e: {err}");
+            return;
+        }
+        assert!(iso.is_isolated());
+        assert_eq!(
+            iso.latency(),
+            direct.latency() + 512,
+            "isolated latency = plug-in latency + 2 quanta of 256"
+        );
+
+        // Deterministic stereo noise through identical 64-frame blocks.
+        let mut state = 0x1234_5678_u32;
+        let mut next = move || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((state >> 8) as f32 / (1 << 24) as f32) * 0.5 - 0.25
+        };
+        let blocks = 200_usize;
+        let mut direct_out = Vec::new();
+        let mut iso_out = Vec::new();
+        for _ in 0..blocks {
+            let mut in_l = [0.0_f32; 64];
+            let mut in_r = [0.0_f32; 64];
+            for i in 0..64 {
+                let sample = next();
+                in_l[i] = sample;
+                in_r[i] = -sample;
+            }
+            let (mut dl, mut dr) = (in_l, in_r);
+            direct.process_block(&in_l, &in_r, &mut dl, &mut dr, 64, None);
+            direct_out.extend_from_slice(&dl);
+            direct_out.extend_from_slice(&dr);
+            let (mut il, mut ir) = (in_l, in_r);
+            iso.process_block(&in_l, &in_r, &mut il, &mut ir, 64, None);
+            iso_out.extend_from_slice(&il);
+            iso_out.extend_from_slice(&ir);
+        }
+        // Interleaved streams: isolated output equals direct output
+        // delayed by the 512-frame transport latency.
+        let delayed = 512 * 2;
+        let mut max_diff = 0.0_f32;
+        for i in delayed..direct_out.len().min(iso_out.len()) {
+            max_diff = max_diff.max((iso_out[i] - direct_out[i - delayed]).abs());
+        }
+        assert!(
+            max_diff < 1e-4,
+            "isolated render diverges from direct by {max_diff}"
+        );
+
+        // Killing the child: the DAW-side node keeps answering (silence),
+        // never a crash or hang.
+        iso.isolated.as_ref().expect("backend").kill_child();
+        let mut out_l = [0.5_f32; 64];
+        let mut out_r = [0.5_f32; 64];
+        for _ in 0..40 {
+            iso.process_block(&[0.25; 64], &[0.25; 64], &mut out_l, &mut out_r, 64, None);
+        }
+        assert!(
+            out_l.iter().chain(&out_r).all(|s| s.abs() < 1e-6),
+            "dead child yields silence, not stale audio"
+        );
+        drop(iso);
+        drop(direct);
+        drop(loaded_iso);
+        drop(loaded_direct);
+    }
+
+    #[test]
     fn infinite_plugin_tail_is_normalized_to_the_clap_sentinel() {
         let entry = load_infinite_tail_entry();
         let (mut loaded, node) = LoadedClapPlugin::load_from_entry(
@@ -5259,7 +5586,7 @@ pub(crate) mod tests {
 }
 ````
 
-### FILE `crates/daw-engine/src/plugin_isolation.rs` (866 lines, 27.2 KB)
+### FILE `crates/daw-engine/src/plugin_isolation.rs` (922 lines, 29.2 KB)
 
 ````rust
 //! In-process test transport for plug-in isolation. Each fixed-size quantum
@@ -5305,8 +5632,12 @@ pub const EVENT_PITCH_BEND: u32 = 4;
 pub const EVENT_CHOKE: u32 = 5;
 /// Release all voices across every supported note port and channel.
 pub const EVENT_RESET: u32 = 6;
+/// MIDI control change (`a` = CC number, `b` = value).
+pub const EVENT_CC: u32 = 7;
+/// Non-destructive parameter modulation (`a` = param id, `value` = amount).
+pub const EVENT_PARAM_MOD: u32 = 8;
 
-struct Events {
+pub(crate) struct Events {
     items: [IsolationEvent; MAX_EVENTS],
     len: usize,
     ordinary: usize,
@@ -5315,7 +5646,7 @@ struct Events {
 }
 
 impl Events {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             items: [IsolationEvent::default(); MAX_EVENTS],
             len: 0,
@@ -5326,7 +5657,7 @@ impl Events {
     }
 
     /// Return the number of input events discarded by this insertion.
-    fn push(&mut self, event: IsolationEvent) -> u64 {
+    pub(crate) fn push(&mut self, event: IsolationEvent) -> u64 {
         let release = Self::is_release(event.kind);
         if self.reset_only || (!release && self.ordinary == MAX_EVENTS - RELEASE_RESERVE) {
             return 1;
@@ -5382,7 +5713,11 @@ impl Events {
         self.synthetic_reset = true;
     }
 
-    fn clear(&mut self) {
+    pub(crate) fn as_slice(&self) -> &[IsolationEvent] {
+        &self.items[..self.len]
+    }
+
+    pub(crate) fn clear(&mut self) {
         self.len = 0;
         self.ordinary = 0;
         self.reset_only = false;
@@ -5399,6 +5734,7 @@ fn stereo(frames: usize) -> Stereo {
 struct Block {
     sequence: u64,
     input: Stereo,
+    sidechain: Stereo,
     output: Stereo,
     events: Events,
 }
@@ -5408,6 +5744,7 @@ impl Block {
         Self {
             sequence: 0,
             input: stereo(quantum),
+            sidechain: stereo(quantum),
             output: stereo(quantum),
             events: Events::new(),
         }
@@ -5442,6 +5779,22 @@ pub trait HostProcessor: Send + 'static {
         output_r: &mut [f32],
         events: &[IsolationEvent],
     );
+
+    /// Sidechain-aware variant; the default ignores the sidechain input
+    /// (silence-filled when the client supplied none).
+    #[allow(clippy::too_many_arguments)]
+    fn process_sc(
+        &mut self,
+        input_l: &[f32],
+        input_r: &[f32],
+        _sidechain_l: &[f32],
+        _sidechain_r: &[f32],
+        output_l: &mut [f32],
+        output_r: &mut [f32],
+        events: &[IsolationEvent],
+    ) {
+        self.process(input_l, input_r, output_l, output_r, events);
+    }
 }
 
 pub struct IsolatedClient {
@@ -5540,10 +5893,28 @@ impl IsolatedClient {
         output_r: &mut [f32],
         events: &[IsolationEvent],
     ) -> bool {
+        self.process_sc(input_l, input_r, None, output_l, output_r, events)
+    }
+
+    /// Like [`Self::process`], additionally carrying a stereo sidechain
+    /// input (silence when `None`).
+    pub fn process_sc(
+        &mut self,
+        input_l: &[f32],
+        input_r: &[f32],
+        sidechain: Option<(&[f32], &[f32])>,
+        output_l: &mut [f32],
+        output_r: &mut [f32],
+        events: &[IsolationEvent],
+    ) -> bool {
         let frames = input_l.len();
         assert_eq!(input_r.len(), frames);
         assert_eq!(output_l.len(), frames);
         assert_eq!(output_r.len(), frames);
+        if let Some((sc_l, sc_r)) = sidechain {
+            assert_eq!(sc_l.len(), frames);
+            assert_eq!(sc_r.len(), frames);
+        }
 
         let mut start = 0;
         let mut next_event = 0;
@@ -5557,6 +5928,16 @@ impl IsolatedClient {
             let plane = self.position..self.position + count;
             self.capture.input[0][plane.clone()].copy_from_slice(&input_l[start..end]);
             self.capture.input[1][plane.clone()].copy_from_slice(&input_r[start..end]);
+            match sidechain {
+                Some((sc_l, sc_r)) => {
+                    self.capture.sidechain[0][plane.clone()].copy_from_slice(&sc_l[start..end]);
+                    self.capture.sidechain[1][plane.clone()].copy_from_slice(&sc_r[start..end]);
+                }
+                None => {
+                    self.capture.sidechain[0][plane.clone()].fill(0.0);
+                    self.capture.sidechain[1][plane.clone()].fill(0.0);
+                }
+            }
             while let Some(event) = events.get(next_event).copied() {
                 let offset = event.sample_offset as usize;
                 if offset >= end {
@@ -5735,9 +6116,11 @@ fn run_host<P: HostProcessor>(
         let [left, right] = &mut block.output;
         left.fill(0.0);
         right.fill(0.0);
-        processor.process(
+        processor.process_sc(
             &block.input[0],
             &block.input[1],
+            &block.sidechain[0],
+            &block.sidechain[1],
             left,
             right,
             &block.events.items[..block.events.len],
@@ -6130,7 +6513,740 @@ mod tests {
 }
 ````
 
-### FILE `crates/daw-engine/src/audio_file.rs` (1657 lines, 66.0 KB)
+### FILE `crates/daw-engine/src/child_host.rs` (714 lines, 26.3 KB)
+
+````rust
+//! Out-of-process CLAP hosting (Plan 7.4 Phase B, milestone 3).
+//!
+//! A thin `overdaw-plugin-host` binary (see `src/bin/`) loads one plug-in
+//! instance and processes fixed-quantum audio blocks forwarded from the
+//! DAW over stdin/stdout. The DAW side is the landed ring transport
+//! (`plugin_isolation`): the audio thread talks only to the in-process
+//! rings, a bridge thread (the transport's host processor) forwards
+//! blocks to the child, and the child can crash or hang without taking
+//! the DAW down — its node just hears silence (missed quanta) and is
+//! marked crashed, ready to be reloaded.
+//!
+//! Protocol (little-endian, length-prefixed strings/blobs):
+//! parent → child: `1` INIT, `2` BLOCK, `3` SAVE_STATE, `4` LOAD_STATE,
+//! `5` SHUTDOWN. Child → parent: `101` INIT_OK, `102` BLOCK_OUT,
+//! `103` STATE (u32::MAX length = error), `255` ERROR.
+//!
+//! Known v1 limits (experimental, opt-in): transport/tempo position is
+//! not forwarded (child processes with `transport: None`), plug-in GUIs
+//! stay on the shadow in-process instance, and project state snapshots
+//! read the shadow instance (audio-internal state of the child can
+//! therefore diverge from what a save captures).
+
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
+
+use crate::clap_host::{ClapAudioNode, ClapPluginRole, LoadedClapPlugin};
+use crate::plugin_isolation::{HostProcessor, IsolatedClient, IsolationEvent};
+
+const MSG_INIT: u8 = 1;
+const MSG_BLOCK: u8 = 2;
+const MSG_SAVE_STATE: u8 = 3;
+const MSG_LOAD_STATE: u8 = 4;
+const MSG_SHUTDOWN: u8 = 5;
+const MSG_INIT_OK: u8 = 101;
+const MSG_BLOCK_OUT: u8 = 102;
+const MSG_STATE: u8 = 103;
+const MSG_ERROR: u8 = 255;
+const MAX_STRING_BYTES: usize = 1 << 20;
+const MAX_STATE_BYTES: usize = 1 << 26;
+
+fn write_u32(out: &mut impl Write, value: u32) -> std::io::Result<()> {
+    out.write_all(&value.to_le_bytes())
+}
+
+fn write_u64(out: &mut impl Write, value: u64) -> std::io::Result<()> {
+    out.write_all(&value.to_le_bytes())
+}
+
+fn write_len_prefixed(out: &mut impl Write, bytes: &[u8]) -> std::io::Result<()> {
+    write_u32(out, bytes.len() as u32)?;
+    out.write_all(bytes)
+}
+
+fn read_exact_vec(input: &mut impl Read, len: usize) -> std::io::Result<Vec<u8>> {
+    let mut buf = vec![0_u8; len];
+    input.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+fn read_u32(input: &mut impl Read) -> std::io::Result<u32> {
+    let mut buf = [0_u8; 4];
+    input.read_exact(&mut buf)?;
+    Ok(u32::from_le_bytes(buf))
+}
+
+fn read_u64(input: &mut impl Read) -> std::io::Result<u64> {
+    let mut buf = [0_u8; 8];
+    input.read_exact(&mut buf)?;
+    Ok(u64::from_le_bytes(buf))
+}
+
+fn read_len_prefixed(input: &mut impl Read, max: usize) -> std::io::Result<Vec<u8>> {
+    let len = read_u32(input)? as usize;
+    if len > max {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "child-host message too large",
+        ));
+    }
+    read_exact_vec(input, len)
+}
+
+fn f32s_to_bytes(samples: &[f32]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(samples.len() * 4);
+    for sample in samples {
+        bytes.extend_from_slice(&sample.to_le_bytes());
+    }
+    bytes
+}
+
+fn read_f32s(input: &mut impl Read, frames: usize) -> std::io::Result<Vec<f32>> {
+    read_exact_vec(input, frames * 4).map(|bytes| bytes_to_f32s(&bytes))
+}
+
+fn bytes_to_f32s(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|chunk| f32::from_le_bytes(*chunk))
+        .collect()
+}
+
+/// Everything the child needs to load and activate one instance.
+pub struct ChildInit {
+    pub bundle_path: String,
+    pub plugin_id: String,
+    pub plugin_name: String,
+    pub role: ClapPluginRole,
+    pub sample_rate: u32,
+    pub max_frames: u32,
+    pub midi_channel: u8,
+    pub state: Option<Vec<u8>>,
+}
+
+fn role_to_u8(role: ClapPluginRole) -> u8 {
+    match role {
+        ClapPluginRole::Instrument => 0,
+        ClapPluginRole::Effect(index) => 1 + index.min(126),
+    }
+}
+
+fn role_from_u8(value: u8) -> Option<ClapPluginRole> {
+    match value {
+        0 => Some(ClapPluginRole::Instrument),
+        1..=127 => Some(ClapPluginRole::Effect(value - 1)),
+        _ => None,
+    }
+}
+
+enum ControlRequest {
+    SaveState(mpsc::Sender<Option<Vec<u8>>>),
+    LoadState(Vec<u8>, mpsc::Sender<bool>),
+}
+
+/// Parent-side handle to an isolated node's child process.
+pub struct IsolatedBackend {
+    client: IsolatedClient,
+    control_tx: mpsc::Sender<ControlRequest>,
+    child: Arc<Mutex<Option<std::process::Child>>>,
+    crashed: Arc<AtomicBool>,
+    param_output: Arc<AtomicBool>,
+    total_latency: u32,
+}
+
+impl IsolatedBackend {
+    /// Total PDC latency: plug-in latency plus two transport quanta.
+    #[must_use]
+    pub fn total_latency(&self) -> u32 {
+        self.total_latency
+    }
+
+    #[must_use]
+    pub fn crashed(&self) -> bool {
+        self.crashed.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn take_param_output(&self) -> bool {
+        self.param_output.swap(false, Ordering::AcqRel)
+    }
+
+    /// Delegates one block to the isolation client (audio thread).
+    pub(crate) fn process_sc(
+        &mut self,
+        input_l: &[f32],
+        input_r: &[f32],
+        sidechain: Option<(&[f32], &[f32])>,
+        output_l: &mut [f32],
+        output_r: &mut [f32],
+        events: &[IsolationEvent],
+    ) -> bool {
+        self.client
+            .process_sc(input_l, input_r, sidechain, output_l, output_r, events)
+    }
+
+    /// Asks the child for its current state blob (bounded wait).
+    pub fn save_state(&self, timeout: Duration) -> Option<Vec<u8>> {
+        let (tx, rx) = mpsc::channel();
+        self.control_tx.send(ControlRequest::SaveState(tx)).ok()?;
+        rx.recv_timeout(timeout).ok().flatten()
+    }
+
+    /// Loads a state blob into the child (bounded wait).
+    pub fn load_state(&self, blob: &[u8], timeout: Duration) -> bool {
+        let (tx, rx) = mpsc::channel();
+        if self
+            .control_tx
+            .send(ControlRequest::LoadState(blob.to_vec(), tx))
+            .is_err()
+        {
+            return false;
+        }
+        rx.recv_timeout(timeout).is_ok_and(|ok| ok)
+    }
+
+    /// Kills the child process (hang recovery / teardown).
+    pub fn kill_child(&self) {
+        self.crashed.store(true, Ordering::Release);
+        if let Ok(mut slot) = self.child.lock()
+            && let Some(mut child) = slot.take()
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for IsolatedBackend {
+    fn drop(&mut self) {
+        self.kill_child();
+    }
+}
+
+/// Bridge between the ring transport's host thread and the child pipe.
+/// Runs on the host thread; between block request/response pairs it
+/// services queued control requests (state save/load).
+struct PipeHostProcessor {
+    writer: std::io::BufWriter<std::process::ChildStdin>,
+    reader: std::io::BufReader<std::process::ChildStdout>,
+    control_rx: mpsc::Receiver<ControlRequest>,
+    crashed: Arc<AtomicBool>,
+    param_output: Arc<AtomicBool>,
+}
+
+impl PipeHostProcessor {
+    fn service_control(&mut self) {
+        while let Ok(request) = self.control_rx.try_recv() {
+            match request {
+                ControlRequest::SaveState(reply) => {
+                    let _ = self.writer.write_all(&[MSG_SAVE_STATE]);
+                    let _ = self.writer.flush();
+                    let blob = match self.read_state_reply() {
+                        Ok(Some(blob)) => Some(blob),
+                        _ => None,
+                    };
+                    let _ = reply.send(blob);
+                }
+                ControlRequest::LoadState(blob, reply) => {
+                    let ok = self
+                        .writer
+                        .write_all(&[MSG_LOAD_STATE])
+                        .and_then(|()| write_len_prefixed(&mut self.writer, &blob))
+                        .and_then(|()| self.writer.flush())
+                        .is_ok()
+                        && matches!(self.read_state_reply(), Ok(Some(_)));
+                    let _ = reply.send(ok);
+                }
+            }
+        }
+    }
+
+    fn read_state_reply(&mut self) -> std::io::Result<Option<Vec<u8>>> {
+        let mut tag = [0_u8; 1];
+        self.reader.read_exact(&mut tag)?;
+        if tag[0] != MSG_STATE {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "unexpected child reply",
+            ));
+        }
+        let len = read_u32(&mut self.reader)?;
+        if len == u32::MAX {
+            return Ok(None);
+        }
+        if len as usize > MAX_STATE_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "state blob too large",
+            ));
+        }
+        Ok(Some(read_exact_vec(&mut self.reader, len as usize)?))
+    }
+}
+
+impl HostProcessor for PipeHostProcessor {
+    fn process(
+        &mut self,
+        input_l: &[f32],
+        input_r: &[f32],
+        output_l: &mut [f32],
+        output_r: &mut [f32],
+        events: &[IsolationEvent],
+    ) {
+        let silence = vec![0.0_f32; input_l.len()];
+        self.process_sc(
+            input_l, input_r, &silence, &silence, output_l, output_r, events,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn process_sc(
+        &mut self,
+        input_l: &[f32],
+        input_r: &[f32],
+        sidechain_l: &[f32],
+        sidechain_r: &[f32],
+        output_l: &mut [f32],
+        output_r: &mut [f32],
+        events: &[IsolationEvent],
+    ) {
+        output_l.fill(0.0);
+        output_r.fill(0.0);
+        if self.crashed.load(Ordering::Acquire) {
+            return;
+        }
+        self.service_control();
+        let frames = input_l.len() as u32;
+        let send = (|| -> std::io::Result<()> {
+            self.writer.write_all(&[MSG_BLOCK])?;
+            write_u64(&mut self.writer, 0)?; // sequence (informational)
+            write_u32(&mut self.writer, frames)?;
+            self.writer.write_all(&f32s_to_bytes(input_l))?;
+            self.writer.write_all(&f32s_to_bytes(input_r))?;
+            self.writer.write_all(&f32s_to_bytes(sidechain_l))?;
+            self.writer.write_all(&f32s_to_bytes(sidechain_r))?;
+            write_u32(&mut self.writer, events.len() as u32)?;
+            for event in events {
+                write_u32(&mut self.writer, event.sample_offset)?;
+                write_u32(&mut self.writer, event.kind)?;
+                self.writer.write_all(&event.a.to_le_bytes())?;
+                self.writer.write_all(&event.b.to_le_bytes())?;
+                self.writer.write_all(&event.value.to_le_bytes())?;
+            }
+            self.writer.flush()
+        })();
+        if send.is_err() {
+            self.crashed.store(true, Ordering::Release);
+            return;
+        }
+        // Read BLOCK_OUT: tag, seq, out_l, out_r, param_output byte.
+        let read_back = (|| -> std::io::Result<(Vec<f32>, Vec<f32>, bool)> {
+            let mut tag = [0_u8; 1];
+            self.reader.read_exact(&mut tag)?;
+            if tag[0] != MSG_BLOCK_OUT {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "unexpected child reply",
+                ));
+            }
+            let _seq = read_u64(&mut self.reader)?;
+            let bytes = frames as usize * 4;
+            let out_l = bytes_to_f32s(&read_exact_vec(&mut self.reader, bytes)?);
+            let out_r = bytes_to_f32s(&read_exact_vec(&mut self.reader, bytes)?);
+            let mut flag = [0_u8; 1];
+            self.reader.read_exact(&mut flag)?;
+            Ok((out_l, out_r, flag[0] != 0))
+        })();
+        match read_back {
+            Ok((child_l, child_r, param_output)) => {
+                output_l.copy_from_slice(&child_l);
+                output_r.copy_from_slice(&child_r);
+                if param_output {
+                    self.param_output.store(true, Ordering::Release);
+                }
+            }
+            Err(_) => {
+                self.crashed.store(true, Ordering::Release);
+            }
+        }
+    }
+}
+
+/// Locates the `overdaw-plugin-host` executable: `OVERDAW_PLUGIN_HOST_PATH`
+/// override, else next to the current executable (or its parent, for
+/// test binaries under `target/<profile>/deps/`).
+fn resolve_host_executable() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("OVERDAW_PLUGIN_HOST_PATH")
+        && !path.is_empty()
+    {
+        return Some(PathBuf::from(path));
+    }
+    let exe = std::env::current_exe().ok()?;
+    let name = if cfg!(windows) {
+        "overdaw-plugin-host.exe"
+    } else {
+        "overdaw-plugin-host"
+    };
+    let dir = exe.parent()?;
+    [dir.join(name), dir.parent()?.join(name)]
+        .into_iter()
+        .find(|candidate| candidate.exists())
+}
+
+/// Spawns the child host for one instance, performs the INIT handshake,
+/// and returns the parent-side backend. Blocking (load+activate);
+/// call from mount/setup code, never audio.
+pub fn spawn_isolated_node(init: &ChildInit, quantum: usize) -> Result<IsolatedBackend, String> {
+    let exe = resolve_host_executable()
+        .ok_or_else(|| "overdaw-plugin-host executable not found".to_owned())?;
+    let mut child = std::process::Command::new(&exe)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("could not spawn plug-in host {}: {err}", exe.display()))?;
+    let mut writer = std::io::BufWriter::new(
+        child
+            .stdin
+            .take()
+            .ok_or_else(|| "plug-in host stdin unavailable".to_owned())?,
+    );
+    let mut reader = std::io::BufReader::new(
+        child
+            .stdout
+            .take()
+            .ok_or_else(|| "plug-in host stdout unavailable".to_owned())?,
+    );
+    let child_slot = Arc::new(Mutex::new(Some(child)));
+    let kill_on_error = Arc::clone(&child_slot);
+    let handshake = (|| -> Result<(u32, u32), String> {
+        writer.write_all(&[MSG_INIT]).map_err(|e| e.to_string())?;
+        write_len_prefixed(&mut writer, init.bundle_path.as_bytes()).map_err(|e| e.to_string())?;
+        write_len_prefixed(&mut writer, init.plugin_id.as_bytes()).map_err(|e| e.to_string())?;
+        write_len_prefixed(&mut writer, init.plugin_name.as_bytes()).map_err(|e| e.to_string())?;
+        writer
+            .write_all(&[role_to_u8(init.role)])
+            .map_err(|e| e.to_string())?;
+        write_u32(&mut writer, init.sample_rate).map_err(|e| e.to_string())?;
+        write_u32(&mut writer, init.max_frames).map_err(|e| e.to_string())?;
+        writer
+            .write_all(&[init.midi_channel])
+            .map_err(|e| e.to_string())?;
+        match &init.state {
+            Some(blob) => write_len_prefixed(&mut writer, blob).map_err(|e| e.to_string())?,
+            None => write_u32(&mut writer, u32::MAX).map_err(|e| e.to_string())?,
+        }
+        writer.flush().map_err(|e| e.to_string())?;
+        let (latency, tail) = {
+            let mut tag = [0_u8; 1];
+            reader.read_exact(&mut tag).map_err(|e| e.to_string())?;
+            if tag[0] == MSG_ERROR {
+                let msg = read_len_prefixed(&mut reader, MAX_STRING_BYTES).unwrap_or_default();
+                return Err(format!(
+                    "plug-in host rejected {}: {}",
+                    init.plugin_id,
+                    String::from_utf8_lossy(&msg)
+                ));
+            }
+            if tag[0] != MSG_INIT_OK {
+                return Err("unexpected plug-in host handshake reply".into());
+            }
+            (
+                read_u32(&mut reader).map_err(|e| e.to_string())?,
+                read_u32(&mut reader).map_err(|e| e.to_string())?,
+            )
+        };
+        Ok((latency, tail))
+    })();
+    // NOTE: the handshake read is blocking; a child that hangs during
+    // INIT hangs the caller. Mount already gates on the pre-mount
+    // probe, and INIT is a load+activate (no audio), matching the
+    // probe's own risk profile. Accepted for v1.
+    let (plugin_latency, _tail) = match handshake {
+        Ok(values) => values,
+        Err(err) => {
+            if let Ok(mut slot) = kill_on_error.lock()
+                && let Some(mut child) = slot.take()
+            {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            return Err(err);
+        }
+    };
+    let (control_tx, control_rx) = mpsc::channel();
+    let crashed = Arc::new(AtomicBool::new(false));
+    let param_output = Arc::new(AtomicBool::new(false));
+    let processor = PipeHostProcessor {
+        writer,
+        reader,
+        control_rx,
+        crashed: Arc::clone(&crashed),
+        param_output: Arc::clone(&param_output),
+    };
+    let client =
+        crate::plugin_isolation::spawn_in_process_host(processor, init.sample_rate, quantum)
+            .map_err(|err| format!("could not start isolation transport: {err}"))?;
+    let total_latency = plugin_latency.saturating_add(client.latency_frames());
+    Ok(IsolatedBackend {
+        client,
+        control_tx,
+        child: child_slot,
+        crashed,
+        param_output,
+        total_latency,
+    })
+}
+
+/// Applies one transported event to a child-side node.
+fn apply_event(node: &mut ClapAudioNode, event: &IsolationEvent) {
+    use crate::plugin_isolation::{
+        EVENT_CC, EVENT_CHOKE, EVENT_NOTE_OFF, EVENT_NOTE_ON, EVENT_PARAM, EVENT_PARAM_MOD,
+        EVENT_PITCH_BEND, EVENT_RESET,
+    };
+    match event.kind {
+        EVENT_NOTE_ON => node.queue_note_on(
+            event.sample_offset,
+            event.a.clamp(0, 127) as u8,
+            event.b.clamp(0, 127) as u8,
+            None,
+        ),
+        EVENT_NOTE_OFF => {
+            node.queue_note_off(event.sample_offset, event.a.clamp(0, 127) as u8, None)
+        }
+        EVENT_PARAM => {
+            node.queue_automation_value(event.a.max(0) as u32, f64::from(event.value));
+        }
+        EVENT_PARAM_MOD => {
+            node.queue_param_mod(event.a.max(0) as u32, f64::from(event.value));
+        }
+        EVENT_CC => node.queue_control_change(
+            event.sample_offset,
+            event.a.clamp(0, 127) as u8,
+            event.b.clamp(0, 127) as u8,
+        ),
+        EVENT_PITCH_BEND => {
+            node.queue_pitch_bend(event.sample_offset, event.a.clamp(-8192, 8191) as i16)
+        }
+        EVENT_CHOKE | EVENT_RESET => node.queue_all_notes_off(),
+        _ => {}
+    }
+}
+
+/// Child-process main loop (the `overdaw-plugin-host` binary). Returns
+/// the process exit code.
+pub fn run_child_host() -> i32 {
+    let stdin = std::io::stdin();
+    let mut input = std::io::BufReader::new(stdin.lock());
+    let stdout = std::io::stdout();
+    let mut output = std::io::BufWriter::new(stdout.lock());
+    let mut loaded: Option<LoadedClapPlugin> = None;
+    let mut node: Option<Box<ClapAudioNode>> = None;
+    loop {
+        let mut tag = [0_u8; 1];
+        match input.read_exact(&mut tag) {
+            Ok(()) => {}
+            Err(_) => return 0, // parent went away
+        }
+        match tag[0] {
+            MSG_INIT => {
+                let bundle = read_len_prefixed(&mut input, MAX_STRING_BYTES)
+                    .map(|b| String::from_utf8_lossy(&b).into_owned());
+                let plugin_id = read_len_prefixed(&mut input, MAX_STRING_BYTES)
+                    .map(|b| String::from_utf8_lossy(&b).into_owned());
+                let plugin_name = read_len_prefixed(&mut input, MAX_STRING_BYTES)
+                    .map(|b| String::from_utf8_lossy(&b).into_owned());
+                let (role_raw, sample_rate, max_frames, midi_channel, state_len) = (
+                    read_exact_vec(&mut input, 1)
+                        .ok()
+                        .and_then(|v| v.first().copied()),
+                    read_u32(&mut input).ok(),
+                    read_u32(&mut input).ok(),
+                    read_exact_vec(&mut input, 1)
+                        .ok()
+                        .and_then(|v| v.first().copied()),
+                    read_u32(&mut input).ok(),
+                );
+                let parsed = (|| -> Result<(), String> {
+                    let (bundle, plugin_id, plugin_name) = (
+                        bundle.map_err(|e| e.to_string())?,
+                        plugin_id.map_err(|e| e.to_string())?,
+                        plugin_name.map_err(|e| e.to_string())?,
+                    );
+                    let role = role_raw
+                        .and_then(role_from_u8)
+                        .ok_or_else(|| "bad role byte".to_owned())?;
+                    let state = match state_len {
+                        Some(u32::MAX) | None => None,
+                        Some(len) => Some(
+                            read_exact_vec(&mut input, len as usize).map_err(|e| e.to_string())?,
+                        ),
+                    };
+                    let (new_loaded, mut new_node) = LoadedClapPlugin::load_from_path(
+                        Path::new(&bundle),
+                        &plugin_id,
+                        &plugin_name,
+                        role,
+                        sample_rate.unwrap_or(48_000).max(8_000),
+                        max_frames.unwrap_or(4096) as usize,
+                        state.as_deref(),
+                    )
+                    .map_err(|err| err.to_string())?;
+                    if let Some(channel) = midi_channel.filter(|c| *c != 0) {
+                        new_node.set_midi_channel(channel);
+                    }
+                    let latency = new_node.latency() as u32;
+                    let tail = new_node.tail_frames();
+                    loaded = Some(new_loaded);
+                    node = Some(new_node);
+                    output
+                        .write_all(&[MSG_INIT_OK])
+                        .map_err(|e| e.to_string())?;
+                    write_u32(&mut output, latency).map_err(|e| e.to_string())?;
+                    write_u32(&mut output, tail).map_err(|e| e.to_string())?;
+                    output.flush().map_err(|e| e.to_string())
+                })();
+                if let Err(message) = parsed {
+                    let _ = output.write_all(&[MSG_ERROR]);
+                    let _ = write_len_prefixed(&mut output, message.as_bytes());
+                    let _ = output.flush();
+                    return 1;
+                }
+            }
+            MSG_BLOCK => {
+                let Some(node) = node.as_mut() else {
+                    return 1;
+                };
+                let seq = read_u64(&mut input).unwrap_or(0);
+                let frames = read_u32(&mut input).unwrap_or(0) as usize;
+                if frames > crate::MAX_BLOCK_FRAMES {
+                    return 1;
+                }
+                let in_l = match read_f32s(&mut input, frames) {
+                    Ok(v) => v,
+                    Err(_) => return 0,
+                };
+                let in_r = match read_f32s(&mut input, frames) {
+                    Ok(v) => v,
+                    Err(_) => return 0,
+                };
+                let sc_l = match read_f32s(&mut input, frames) {
+                    Ok(v) => v,
+                    Err(_) => return 0,
+                };
+                let sc_r = match read_f32s(&mut input, frames) {
+                    Ok(v) => v,
+                    Err(_) => return 0,
+                };
+                let count = read_u32(&mut input).unwrap_or(0) as usize;
+                let mut events = Vec::with_capacity(count.min(1024));
+                for _ in 0..count {
+                    let offset = read_u32(&mut input).unwrap_or(0);
+                    let kind = read_u32(&mut input).unwrap_or(0);
+                    let a = read_u32(&mut input).map(|v| v as i32).unwrap_or(0);
+                    let b = read_u32(&mut input).map(|v| v as i32).unwrap_or(0);
+                    let raw = read_exact_vec(&mut input, 4).unwrap_or_default();
+                    let value = raw
+                        .first_chunk::<4>()
+                        .map(|bytes| f32::from_le_bytes(*bytes))
+                        .unwrap_or(0.0);
+                    events.push(IsolationEvent {
+                        sample_offset: offset,
+                        kind,
+                        a,
+                        b,
+                        value,
+                    });
+                }
+                for event in &events {
+                    apply_event(node, event);
+                }
+                let mut out_l = vec![0.0_f32; frames];
+                let mut out_r = vec![0.0_f32; frames];
+                node.process_block_sc(
+                    &in_l,
+                    &in_r,
+                    Some((&sc_l, &sc_r)),
+                    &mut out_l,
+                    &mut out_r,
+                    frames,
+                    None,
+                );
+                let param_output = node.take_plugin_param_output();
+                let send = (|| -> std::io::Result<()> {
+                    output.write_all(&[MSG_BLOCK_OUT])?;
+                    write_u64(&mut output, seq)?;
+                    output.write_all(&f32s_to_bytes(&out_l))?;
+                    output.write_all(&f32s_to_bytes(&out_r))?;
+                    output.write_all(&[u8::from(param_output)])?;
+                    output.flush()
+                })();
+                if send.is_err() {
+                    return 0;
+                }
+            }
+            MSG_SAVE_STATE => {
+                let blob = loaded.as_mut().and_then(|loaded| loaded.save_state().ok());
+                let failed = output.write_all(&[MSG_STATE]).is_err();
+                if failed {
+                    return 0;
+                }
+                match blob {
+                    Some(blob) => {
+                        let _ = write_len_prefixed(&mut output, &blob);
+                    }
+                    None => {
+                        let _ = write_u32(&mut output, u32::MAX);
+                    }
+                }
+                let _ = output.flush();
+            }
+            MSG_LOAD_STATE => {
+                let blob = match read_len_prefixed(&mut input, MAX_STATE_BYTES) {
+                    Ok(blob) => blob,
+                    Err(_) => return 0,
+                };
+                let ok = loaded
+                    .as_mut()
+                    .is_some_and(|loaded| loaded.load_state(&blob).is_ok());
+                let _ = output.write_all(&[MSG_STATE]);
+                if ok {
+                    let _ = write_u32(&mut output, 0);
+                } else {
+                    let _ = write_u32(&mut output, u32::MAX);
+                }
+                let _ = output.flush();
+            }
+            MSG_SHUTDOWN => return 0,
+            _ => return 1,
+        }
+    }
+}
+````
+
+### FILE `crates/daw-engine/src/bin/overdaw-plugin-host.rs` (9 lines, 0.4 KB)
+
+````rust
+//! `overdaw-plugin-host`: one child process per isolated CLAP instance.
+//! Thin binary over `daw_engine::child_host::run_child_host` — see that
+//! module for the wire protocol. Spawned by the DAW when a plug-in is
+//! marked "run in separate process"; a crash here cannot take the DAW
+//! down (the parent node just hears silence and reports crashed).
+
+fn main() {
+    std::process::exit(daw_engine::child_host::run_child_host());
+}
+````
+
+### FILE `crates/daw-engine/src/audio_file.rs` (2019 lines, 79.3 KB)
 
 ````rust
 //! Pure-Rust audio sample/clip decoding via `symphonia`, waveform peak extraction,
@@ -6143,7 +7259,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use daw_core::{AudioClipSchedule, DecodedAudio, MAX_TRACKS, Project, ScheduledAudioClip};
+use daw_core::{
+    AudioClipSchedule, DecodedAudio, MAX_TRACKS, MappedChannels, Project, ScheduledAudioClip,
+};
 use symphonia::core::audio::{Channels, SampleBuffer};
 use symphonia::core::codecs::{CODEC_TYPE_NULL, DecoderOptions};
 use symphonia::core::errors::Error as SymphoniaError;
@@ -6192,7 +7310,7 @@ pub fn decode_audio_file(path: &Path) -> Result<Arc<DecodedAudio>, AudioDecodeEr
     let file = std::fs::File::open(path)?;
     let mss = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
     let ext = path.extension().and_then(|s| s.to_str());
-    decode_media_source(mss, ext)
+    decode_media_source(mss, ext, Some(path))
 }
 
 /// Decodes raw audio bytes in memory (WAV, FLAC, MP3, OGG Vorbis) into an immutable stereo buffer.
@@ -6203,7 +7321,7 @@ pub fn decode_audio_bytes(
     let cursor = Cursor::new(bytes);
     let source: Box<dyn MediaSource> = Box::new(cursor);
     let mss = MediaSourceStream::new(source, MediaSourceStreamOptions::default());
-    decode_media_source(mss, extension_hint)
+    decode_media_source(mss, extension_hint, None)
 }
 
 /// How far short of the container's declared frame count an EOF may fall
@@ -6237,9 +7355,172 @@ fn stream_spec_changed(first: Option<(u32, usize)>, sample_rate: u32, channels: 
     first.is_some_and(|(rate, count)| rate != sample_rate || count != channels)
 }
 
+/// Frames above which decoded audio is memory-mapped from temp files
+/// instead of retained in heap buffers (8M stereo f32 frames = 64 MiB).
+const MAPPED_DECODE_THRESHOLD_FRAMES: u64 = 8_000_000;
+/// Hard cap for heap-retained decoded audio (64M frames = 512 MiB stereo).
+const MEMORY_DECODE_MAX_FRAMES: usize = 64 * 1024 * 1024;
+
+/// Stereo channels memory-mapped from the temp files a mapped decode
+/// wrote. Dropping the last handle unmaps and removes the files.
+struct MappedFileChannels {
+    left_map: memmap2::Mmap,
+    right_map: memmap2::Mmap,
+    frames: usize,
+    left_path: PathBuf,
+    right_path: PathBuf,
+}
+
+impl MappedFileChannels {
+    fn open(
+        left_path: PathBuf,
+        right_path: PathBuf,
+        frames: usize,
+    ) -> Result<Self, AudioDecodeError> {
+        let expected = frames
+            .checked_mul(4)
+            .ok_or_else(|| AudioDecodeError::Decode("decoded size overflow".into()))?;
+        let open_map = |path: &Path| -> Result<memmap2::Mmap, AudioDecodeError> {
+            let file = std::fs::File::open(path)?;
+            // SAFETY: the mapping is only read through `&self` channel
+            // slices for exactly `frames` f32s; the constructor checked
+            // the file length is exactly `frames * 4`, page-aligned
+            // pointer, so the f32 slice view is sound. The temp files
+            // are owned by this handle and removed only on drop.
+            let map = unsafe { memmap2::Mmap::map(&file) }?;
+            if map.len() != expected {
+                return Err(AudioDecodeError::Decode(format!(
+                    "mapped decode temp {} has {} bytes, expected {expected}",
+                    path.display(),
+                    map.len()
+                )));
+            }
+            Ok(map)
+        };
+        Ok(Self {
+            left_map: open_map(&left_path)?,
+            right_map: open_map(&right_path)?,
+            frames,
+            left_path,
+            right_path,
+        })
+    }
+}
+
+impl daw_core::MappedChannels for MappedFileChannels {
+    fn left(&self) -> &[f32] {
+        // SAFETY: see `open` — length and alignment validated there.
+        unsafe { std::slice::from_raw_parts(self.left_map.as_ptr() as *const f32, self.frames) }
+    }
+
+    fn right(&self) -> &[f32] {
+        // SAFETY: see `open` — length and alignment validated there.
+        unsafe { std::slice::from_raw_parts(self.right_map.as_ptr() as *const f32, self.frames) }
+    }
+
+    fn frames(&self) -> usize {
+        self.frames
+    }
+}
+
+impl Drop for MappedFileChannels {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.left_path);
+        let _ = std::fs::remove_file(&self.right_path);
+    }
+}
+
+/// Temp paths for a mapped decode, keyed by the source file's identity
+/// (so re-decoding an unchanged long file reuses the mapping).
+fn mapped_temp_paths(source: Option<&Path>) -> (PathBuf, PathBuf) {
+    use std::hash::{Hash, Hasher};
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    match source {
+        Some(path) => {
+            path.hash(&mut hasher);
+            if let Ok(metadata) = std::fs::metadata(path) {
+                metadata.len().hash(&mut hasher);
+                if let Ok(modified) = metadata.modified() {
+                    modified.hash(&mut hasher);
+                }
+            }
+        }
+        None => {
+            std::process::id().hash(&mut hasher);
+            SEQUENCE.fetch_add(1, Ordering::Relaxed).hash(&mut hasher);
+        }
+    }
+    let key = hasher.finish();
+    let dir = std::env::temp_dir().join("overdaw-decoded-cache");
+    (
+        dir.join(format!("{key:016x}.l.raw")),
+        dir.join(format!("{key:016x}.r.raw")),
+    )
+}
+
+/// Destination for decoded frames: heap vectors (bounded by
+/// [`MEMORY_DECODE_MAX_FRAMES`]) or temp files later memory-mapped.
+enum DecodeSink {
+    Memory {
+        left: Vec<f32>,
+        right: Vec<f32>,
+    },
+    Mapped {
+        left_writer: std::io::BufWriter<std::fs::File>,
+        right_writer: std::io::BufWriter<std::fs::File>,
+        left_path: PathBuf,
+        right_path: PathBuf,
+        frames: usize,
+    },
+}
+
+impl DecodeSink {
+    fn frames(&self) -> usize {
+        match self {
+            Self::Memory { left, .. } => left.len(),
+            Self::Mapped { frames, .. } => *frames,
+        }
+    }
+
+    fn push_batch(&mut self, left: &[f32], right: &[f32]) -> Result<(), AudioDecodeError> {
+        match self {
+            Self::Memory {
+                left: acc_l,
+                right: acc_r,
+            } => {
+                acc_l.extend_from_slice(left);
+                acc_r.extend_from_slice(right);
+                Ok(())
+            }
+            Self::Mapped {
+                left_writer,
+                right_writer,
+                frames,
+                ..
+            } => {
+                use std::io::Write as _;
+                let mut bytes = Vec::with_capacity(left.len() * 4);
+                for sample in left {
+                    bytes.extend_from_slice(&sample.to_le_bytes());
+                }
+                left_writer.write_all(&bytes)?;
+                bytes.clear();
+                for sample in right {
+                    bytes.extend_from_slice(&sample.to_le_bytes());
+                }
+                right_writer.write_all(&bytes)?;
+                *frames += left.len();
+                Ok(())
+            }
+        }
+    }
+}
+
 fn decode_media_source(
     mss: MediaSourceStream,
     extension_hint: Option<&str>,
+    source_path: Option<&Path>,
 ) -> Result<Arc<DecodedAudio>, AudioDecodeError> {
     let mut hint = Hint::new();
     if let Some(ext) = extension_hint {
@@ -6266,16 +7547,70 @@ fn decode_media_source(
     let mut sample_rate = track.codec_params.sample_rate.unwrap_or(0);
     let codec_params = track.codec_params.clone();
 
+    // Long clips decode onto disk and are memory-mapped: no 512 MiB heap
+    // cap, and playback pages in only what it touches.
+    let expected_frames = codec_params.n_frames.unwrap_or(0);
+    let use_mapped = expected_frames > MAPPED_DECODE_THRESHOLD_FRAMES;
+    let mapped_paths = use_mapped.then(|| mapped_temp_paths(source_path));
+    if let (Some((left_path, right_path)), Some(rate)) =
+        (&mapped_paths, (sample_rate != 0).then_some(sample_rate))
+    {
+        let expected_bytes = (expected_frames * 4) as usize;
+        let reusable = [left_path, right_path].iter().all(|path| {
+            std::fs::metadata(path).is_ok_and(|meta| meta.len() == expected_bytes as u64)
+        });
+        if reusable {
+            let channels = MappedFileChannels::open(
+                left_path.clone(),
+                right_path.clone(),
+                expected_frames as usize,
+            )?;
+            let peaks = compute_waveform_peaks(channels.left(), channels.right());
+            return Ok(Arc::new(DecodedAudio::from_mapped(
+                rate,
+                peaks,
+                Arc::new(channels),
+            )));
+        }
+    }
+    let mut sink = match &mapped_paths {
+        Some((left_path, right_path)) => {
+            let dir = left_path.parent().expect("temp path has a parent");
+            std::fs::create_dir_all(dir)?;
+            let make_writer =
+                |path: &Path| -> Result<std::io::BufWriter<std::fs::File>, AudioDecodeError> {
+                    let file = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create(true)
+                        .truncate(true)
+                        .open(path)?;
+                    Ok(std::io::BufWriter::new(file))
+                };
+            DecodeSink::Mapped {
+                left_writer: make_writer(left_path)?,
+                right_writer: make_writer(right_path)?,
+                left_path: left_path.clone(),
+                right_path: right_path.clone(),
+                frames: 0,
+            }
+        }
+        None => DecodeSink::Memory {
+            left: Vec::new(),
+            right: Vec::new(),
+        },
+    };
+    let is_mapped = matches!(sink, DecodeSink::Mapped { .. });
+
     let mut decoder = symphonia::default::get_codecs()
         .make(&codec_params, &DecoderOptions::default())
         .map_err(|err| AudioDecodeError::Decode(err.to_string()))?;
 
-    let mut left = Vec::new();
-    let mut right = Vec::new();
     let mut sample_buf: Option<SampleBuffer<f32>> = None;
     // (sample_rate, channel_count) of the first decoded frame; chained
     // streams (ResetRequired) must keep compatible parameters.
     let mut stream_params: Option<(u32, usize)> = None;
+    let mut batch_l: Vec<f32> = Vec::new();
+    let mut batch_r: Vec<f32> = Vec::new();
 
     loop {
         let packet = match format.next_packet() {
@@ -6283,8 +7618,8 @@ fn decode_media_source(
             Err(SymphoniaError::IoError(err))
                 if err.kind() == std::io::ErrorKind::UnexpectedEof =>
             {
-                if eof_is_truncated(left.len(), codec_params.n_frames) {
-                    return Err(truncation_error(left.len(), codec_params.n_frames));
+                if eof_is_truncated(sink.frames(), codec_params.n_frames) {
+                    return Err(truncation_error(sink.frames(), codec_params.n_frames));
                 }
                 break;
             }
@@ -6302,12 +7637,30 @@ fn decode_media_source(
 
         let decoded = match decoder.decode(&packet) {
             Ok(decoded) => decoded,
-            Err(SymphoniaError::DecodeError(_)) => continue,
+            Err(SymphoniaError::DecodeError(ref err)) => {
+                // Preserve the timeline: substitute silence for the lost
+                // packet instead of concatenating the survivors (which
+                // would shift all later audio earlier). Only possible once
+                // the stream parameters are known; before that the file's
+                // shape is unknown, so fail loudly.
+                let frames = packet.dur() as usize;
+                if frames == 0 || stream_params.is_none() {
+                    return Err(AudioDecodeError::Decode(err.to_string()));
+                }
+                if !is_mapped && frames > MEMORY_DECODE_MAX_FRAMES.saturating_sub(sink.frames()) {
+                    return Err(AudioDecodeError::Decode(
+                        "Clip exceeds the 512 MiB decoded audio limit".into(),
+                    ));
+                }
+                let silence = vec![0.0_f32; frames];
+                sink.push_batch(&silence, &silence)?;
+                continue;
+            }
             Err(SymphoniaError::IoError(err))
                 if err.kind() == std::io::ErrorKind::UnexpectedEof =>
             {
-                if eof_is_truncated(left.len(), codec_params.n_frames) {
-                    return Err(truncation_error(left.len(), codec_params.n_frames));
+                if eof_is_truncated(sink.frames(), codec_params.n_frames) {
+                    return Err(truncation_error(sink.frames(), codec_params.n_frames));
                 }
                 break;
             }
@@ -6337,8 +7690,7 @@ fn decode_media_source(
             continue;
         }
 
-        // Limit the two decoded f32 buffers to 512 MiB per clip.
-        if n_frames > (64usize * 1024 * 1024).saturating_sub(left.len()) {
+        if !is_mapped && n_frames > MEMORY_DECODE_MAX_FRAMES.saturating_sub(sink.frames()) {
             return Err(AudioDecodeError::Decode(
                 "Clip exceeds the 512 MiB decoded audio limit".into(),
             ));
@@ -6355,21 +7707,20 @@ fn decode_media_source(
         buf.copy_interleaved_ref(decoded);
         let interleaved = buf.samples();
 
-        left.reserve(n_frames);
-        right.reserve(n_frames);
-
+        batch_l.clear();
+        batch_r.clear();
         match n_channels {
             1 => {
                 for &s in interleaved.iter().take(n_frames) {
                     let clean = sanitize_sample(s);
-                    left.push(clean);
-                    right.push(clean);
+                    batch_l.push(clean);
+                    batch_r.push(clean);
                 }
             }
             2 => {
                 for frame in interleaved.as_chunks::<2>().0.iter().take(n_frames) {
-                    left.push(sanitize_sample(frame[0]));
-                    right.push(sanitize_sample(frame[1]));
+                    batch_l.push(sanitize_sample(frame[0]));
+                    batch_r.push(sanitize_sample(frame[1]));
                 }
             }
             _ => {
@@ -6389,27 +7740,52 @@ fn decode_media_source(
                             }
                         }
                     }
-                    left.push(l);
-                    right.push(r);
+                    batch_l.push(l);
+                    batch_r.push(r);
                 }
             }
         }
+        sink.push_batch(&batch_l, &batch_r)?;
     }
 
     if sample_rate == 0 {
         return Err(AudioDecodeError::UnsupportedSampleRate);
     }
-    if left.is_empty() {
+    if sink.frames() == 0 {
         return Err(AudioDecodeError::EmptyAudio);
     }
 
-    let peaks = compute_waveform_peaks(&left, &right);
-    Ok(Arc::new(DecodedAudio {
-        sample_rate,
-        left,
-        right,
-        peaks,
-    }))
+    match sink {
+        DecodeSink::Memory { left, right } => {
+            let peaks = compute_waveform_peaks(&left, &right);
+            Ok(Arc::new(DecodedAudio::from_channels(
+                sample_rate,
+                left,
+                right,
+                peaks,
+            )))
+        }
+        DecodeSink::Mapped {
+            mut left_writer,
+            mut right_writer,
+            left_path,
+            right_path,
+            frames,
+        } => {
+            use std::io::Write as _;
+            left_writer.flush()?;
+            right_writer.flush()?;
+            drop(left_writer);
+            drop(right_writer);
+            let channels = MappedFileChannels::open(left_path, right_path, frames)?;
+            let peaks = compute_waveform_peaks(channels.left(), channels.right());
+            Ok(Arc::new(DecodedAudio::from_mapped(
+                sample_rate,
+                peaks,
+                Arc::new(channels),
+            )))
+        }
+    }
 }
 
 #[inline]
@@ -6639,8 +8015,11 @@ impl AudioBufferCache {
                 .entries
                 .iter()
                 .filter(|(path, entry)| {
+                    // Memory-mapped entries stay evictable even when the
+                    // project pins them: unmapping is cheap and re-mapping
+                    // reuses the temp files, unlike a heap re-decode.
                     Arc::strong_count(&entry.buffer) == 1
-                        && !self.project_paths.contains(*path)
+                        && (!self.project_paths.contains(*path) || entry.buffer.is_mapped())
                         && keep_paths.is_none_or(|keep| !keep.contains(*path))
                         && !matches!(just_added, Some(CacheSlot::Entry(added)) if added == path.as_path())
                 })
@@ -6865,16 +8244,31 @@ impl AudioBufferCache {
 
     /// Retains only media referenced by the current project.
     pub fn retain_project_media(&mut self, project: &Project) {
+        self.retain_project_media_in(project, None);
+    }
+
+    /// [`Self::retain_project_media`] with the project directory, so a
+    /// project-relative sample reference (`"Media/kick.wav"`) keeps the
+    /// absolute cache entry the loader actually decoded.
+    pub fn retain_project_media_in(&mut self, project: &Project, base: Option<&Path>) {
         // Sampler/drum rack sample files stay cached too: the mount
         // expands them and the device chain draws their waveforms.
         let sample_paths = crate::sample_refs::project_sample_paths(project);
-        let paths: std::collections::HashSet<&Path> = project
+        let mut paths: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+        for path in project
             .tracks
             .iter()
             .flat_map(|t| t.all_media_paths())
             .chain(sample_paths.iter().map(String::as_str))
-            .map(Path::new)
-            .collect();
+        {
+            let path = Path::new(path);
+            paths.insert(path.to_path_buf());
+            if path.is_relative()
+                && let Some(base) = base
+            {
+                paths.insert(base.join(path));
+            }
+        }
         self.entries
             .retain(|path, _| paths.contains(path.as_path()));
         self.failed.retain(|path, _| paths.contains(path.as_path()));
@@ -6892,7 +8286,7 @@ impl AudioBufferCache {
         self.tempo_audio.retain(|(id, _), _| follows.contains(id));
         // Everything this project references is protected from budget
         // eviction: the UI would immediately re-decode/re-render it.
-        self.project_paths = paths.into_iter().map(Path::to_path_buf).collect();
+        self.project_paths = paths;
         self.project_tempo_clips = follows;
     }
 
@@ -7420,8 +8814,8 @@ mod tests {
         let decoded = decode_audio_bytes(wav_bytes.clone(), Some("wav")).unwrap();
         assert_eq!(decoded.sample_rate, sr);
         assert_eq!(decoded.frame_count(), frames);
-        assert!(decoded.left.iter().all(|s| s.is_finite()));
-        assert!(decoded.right.iter().all(|s| s.is_finite()));
+        assert!(decoded.left_slice().iter().all(|s| s.is_finite()));
+        assert!(decoded.right_slice().iter().all(|s| s.is_finite()));
         assert!(!decoded.peaks.is_empty());
         assert!((decoded.duration_secs() - 0.2).abs() < 1e-6);
 
@@ -7438,6 +8832,47 @@ mod tests {
         assert!(Arc::ptr_eq(&cached_1, &cached_2));
 
         let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn long_file_decodes_memory_mapped_and_small_file_stays_heap() {
+        let sr = 8_000_u32;
+        let frames = 9_000_000_usize; // > mapped threshold, ~72 MiB decoded
+        let path =
+            std::env::temp_dir().join(format!("overdaw_mapped_decode_{}.wav", std::process::id()));
+        std::fs::write(&path, make_test_wav_bytes(sr, frames)).unwrap();
+
+        let decoded = decode_audio_file(&path).unwrap();
+        assert!(decoded.is_mapped(), "long clip must be memory-mapped");
+        assert_eq!(decoded.frame_count(), frames);
+        assert_eq!(decoded.sample_rate, sr);
+        for &i in &[0_usize, 12_345, frames - 1] {
+            let expected = ((i as f32) * 440.0 / (sr as f32) * TAU).sin() * 0.5;
+            let got = decoded.left_slice()[i];
+            assert!(
+                (got - expected).abs() < 0.01,
+                "frame {i}: got {got}, expected ~{expected}"
+            );
+            let right = decoded.right_slice()[i];
+            assert!(
+                (right + got).abs() < 0.01,
+                "frame {i} right is negated left"
+            );
+        }
+        assert!(!decoded.peaks.is_empty());
+        drop(decoded);
+
+        // Second decode reuses the mapped temp files under the same key.
+        let again = decode_audio_file(&path).unwrap();
+        assert!(again.is_mapped());
+        assert_eq!(again.frame_count(), frames);
+        drop(again);
+        let _ = std::fs::remove_file(&path);
+
+        // Small files stay heap-owned.
+        let small = decode_audio_bytes(make_test_wav_bytes(sr, 8_000), Some("wav")).unwrap();
+        assert!(!small.is_mapped());
+        assert_eq!(small.frame_count(), 8_000);
     }
 
     #[test]
@@ -7538,12 +8973,12 @@ mod tests {
             Some(1.0)
         );
         let left: Vec<f32> = (0..1_000).map(|i| (i as f32 * 0.01).sin() * 0.5).collect();
-        let source = Arc::new(DecodedAudio {
-            sample_rate: 1_000,
-            right: left.clone(),
+        let source = Arc::new(DecodedAudio::from_channels(
+            1_000,
+            left.clone(),
             left,
-            peaks: Vec::new(),
-        });
+            Vec::new(),
+        ));
         let mut cache = AudioBufferCache::default();
         cache.insert("loop.wav", Arc::clone(&source));
         let clip = project.audio_clip(track, clip_id).unwrap().clone();
@@ -7566,9 +9001,21 @@ mod tests {
             .filter(|c| c.clip_id == clip_id)
             .collect();
         assert_eq!(entries.len(), 3, "all cycles scheduled from cache");
-        assert_eq!(entries[0].buffer.left.len(), 1_000, "cycle 0 at 120 BPM");
-        assert_eq!(entries[1].buffer.left.len(), 2_000, "cycle 1 at 60 BPM");
-        assert_eq!(entries[2].buffer.left.len(), 2_000, "cycle 2 at 60 BPM");
+        assert_eq!(
+            entries[0].buffer.left_slice().len(),
+            1_000,
+            "cycle 0 at 120 BPM"
+        );
+        assert_eq!(
+            entries[1].buffer.left_slice().len(),
+            2_000,
+            "cycle 1 at 60 BPM"
+        );
+        assert_eq!(
+            entries[2].buffer.left_slice().len(),
+            2_000,
+            "cycle 2 at 60 BPM"
+        );
         assert!(
             Arc::ptr_eq(&entries[1].buffer, &entries[2].buffer),
             "identical cycles share the canonical cached buffer"
@@ -7663,12 +9110,12 @@ mod tests {
     }
 
     fn stereo_buffer(frames: usize) -> Arc<DecodedAudio> {
-        Arc::new(DecodedAudio {
-            sample_rate: 1_000,
-            left: vec![0.25; frames],
-            right: vec![-0.25; frames],
-            peaks: Vec::new(),
-        })
+        Arc::new(DecodedAudio::from_channels(
+            1_000,
+            vec![0.25; frames],
+            vec![-0.25; frames],
+            Vec::new(),
+        ))
     }
 
     #[test]
@@ -7775,6 +9222,37 @@ mod tests {
     }
 
     #[test]
+    fn relative_sample_refs_survive_project_media_retention() {
+        // Audit #27: the cache holds the resolved absolute path, while the
+        // project stores a relative reference; retention dropped it.
+        let dir = tempfile::tempdir().unwrap();
+        let absolute = dir.path().join("Media").join("kick.wav");
+        std::fs::create_dir_all(absolute.parent().unwrap()).unwrap();
+        std::fs::write(&absolute, make_test_wav_bytes(8_000, 100)).unwrap();
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let state = crate::sample_refs::pack_sampler_ref_state(
+            &[],
+            &crate::sample_refs::SampleRef::whole("Media/kick.wav"),
+            None,
+        );
+        project.track_mut(track).unwrap().clap_instrument = Some(daw_core::ClapPluginConfig {
+            bundle_path: "builtin.clap".to_owned(),
+            plugin_id: daw_plugins::SAMPLER_ID.to_owned(),
+            plugin_name: "Sampler".to_owned(),
+            state_blob: state.into(),
+            ..Default::default()
+        });
+        let mut cache = AudioBufferCache::default();
+        cache.insert(&absolute, stereo_buffer(100));
+        cache.retain_project_media_in(&project, Some(dir.path()));
+        assert!(
+            cache.get_cached(&absolute).is_some(),
+            "resolved sampler sample is retained"
+        );
+    }
+
+    #[test]
     fn project_media_is_never_budget_evicted() {
         let mut project = Project::demo_4bar();
         let track = project.tracks[0].id;
@@ -7792,7 +9270,7 @@ mod tests {
 }
 ````
 
-### FILE `crates/daw-engine/src/audio_input.rs` (885 lines, 32.9 KB)
+### FILE `crates/daw-engine/src/audio_input.rs` (880 lines, 32.9 KB)
 
 ````rust
 //! Audio input capture for recording: a `cpal` input stream feeding a lock-free ring
@@ -8401,12 +9879,7 @@ pub fn recording_to_decoded(sample_rate: u32, interleaved: &[f32]) -> Arc<Decode
         .map(|&[l, r]| (l, r))
         .unzip();
     let peaks = crate::audio_file::compute_waveform_peaks(&left, &right);
-    Arc::new(DecodedAudio {
-        sample_rate,
-        left,
-        right,
-        peaks,
-    })
+    Arc::new(DecodedAudio::from_channels(sample_rate, left, right, peaks))
 }
 
 /// Writes a take as a 32-bit float stereo WAV, replacing any existing file.
@@ -8437,9 +9910,9 @@ pub fn write_audio_buffer_wav(
     audio: &daw_core::DecodedAudio,
 ) -> Result<(), hound::Error> {
     let samples = audio
-        .left
+        .left_slice()
         .iter()
-        .zip(&audio.right)
+        .zip(audio.right_slice())
         .flat_map(|(&left, &right)| [left, right]);
     write_stereo_wav(path, audio.sample_rate, samples)
 }
@@ -8501,12 +9974,12 @@ mod tests {
         assert_eq!(decoded.sample_rate, rate);
         assert_eq!(decoded.frame_count(), rate as usize);
         assert!(
-            (decoded.left[100] + decoded.right[100]).abs() < 1e-6,
+            (decoded.left_slice()[100] + decoded.right_slice()[100]).abs() < 1e-6,
             "channels stay separate"
         );
 
         let direct = recording_to_decoded(rate, &take);
-        assert_eq!(direct.left, decoded.left);
+        assert_eq!(direct.left_slice(), decoded.left_slice());
         assert!(!direct.peaks.is_empty());
     }
 
@@ -8523,7 +9996,7 @@ mod tests {
         // With overwrite allowed, the staged write replaces it atomically.
         write_recording_wav_with_overwrite(&path, 44_100, &[0.9, -0.9], true).unwrap();
         let decoded = crate::decode_audio_file(&path).unwrap();
-        assert!((decoded.left[0] - 0.9).abs() < 1e-6);
+        assert!((decoded.left_slice()[0] - 0.9).abs() < 1e-6);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -8682,7 +10155,7 @@ mod tests {
 }
 ````
 
-### FILE `crates/daw-engine/src/audio_edit.rs` (889 lines, 30.5 KB)
+### FILE `crates/daw-engine/src/audio_edit.rs` (937 lines, 33.3 KB)
 
 ````rust
 //! Offline processing for stereo audio clip windows.
@@ -8772,7 +10245,10 @@ pub fn process_audio_window(
     let available = source.frame_count();
     let range = source_start_frame.min(available)..source_end_frame.min(available);
     let input = StereoWindow {
-        channels: [&source.left[range.clone()], &source.right[range]],
+        channels: [
+            &source.left_slice()[range.clone()],
+            &source.right_slice()[range],
+        ],
         frames: source_frames,
         reverse: edit.reverse,
         leading_padding: 0,
@@ -8812,12 +10288,12 @@ pub fn process_audio_window(
         *minimum = minimum.clamp(f32::MIN, f32::MAX);
         *maximum = maximum.clamp(f32::MIN, f32::MAX);
     }
-    Ok(Arc::new(DecodedAudio {
-        sample_rate: source.sample_rate,
+    Ok(Arc::new(DecodedAudio::from_channels(
+        source.sample_rate,
         left,
         right,
         peaks,
-    }))
+    )))
 }
 
 /// Repitch render: resamples `[source_start, start + frames)` onto
@@ -8849,11 +10325,11 @@ pub fn process_audio_window_repitch(
         let index = position.floor() as usize;
         let frac = (position - index as f64) as f32;
         let (left, right) = if step > 1.0 {
-            sinc_at_stereo(&source.left, &source.right, position, step)
+            sinc_at_stereo(source.left_slice(), source.right_slice(), position, step)
         } else {
             (
-                hermite_at(&source.left, index, frac),
-                hermite_at(&source.right, index, frac),
+                hermite_at(source.left_slice(), index, frac),
+                hermite_at(source.right_slice(), index, frac),
             )
         };
         output.set_sample(0, frame, f64::from(left));
@@ -8861,12 +10337,12 @@ pub fn process_audio_window_repitch(
     }
     let [left, right] = output.channels;
     let peaks = compute_waveform_peaks(&left, &right);
-    Ok(Arc::new(DecodedAudio {
-        sample_rate: source.sample_rate,
+    Ok(Arc::new(DecodedAudio::from_channels(
+        source.sample_rate,
         left,
         right,
         peaks,
-    }))
+    )))
 }
 
 /// Transient-sliced stretch: detects onsets in the source window, maps each
@@ -8895,12 +10371,12 @@ pub fn process_audio_window_beats(
         .checked_add(source_frames)
         .ok_or(AudioEditError::TooManyFrames)?
         .min(available);
-    let window = DecodedAudio {
-        sample_rate: source.sample_rate,
-        left: source.left[start..end].to_vec(),
-        right: source.right[start..end].to_vec(),
-        peaks: Vec::new(),
-    };
+    let window = DecodedAudio::from_channels(
+        source.sample_rate,
+        source.left_slice()[start..end].to_vec(),
+        source.right_slice()[start..end].to_vec(),
+        Vec::new(),
+    );
     let mut onsets = detect_transients(&window, 0.6);
     onsets.retain(|&onset| onset < source_frames);
     onsets.sort_unstable();
@@ -8945,18 +10421,26 @@ pub fn process_audio_window_beats(
             continue;
         }
         let natural_len = ((grain_end - grain_start) as f64 / step).ceil() as usize;
-        // Let the grain ring a few milliseconds into the next one so the
-        // equal-power fade overlaps instead of cutting a hole.
-        let copy_len = (natural_len + crossfade)
-            .min(dst_len.max(natural_len))
+        // A grain may ring only its natural length: reading past the next
+        // transient would pre-echo it, and reading less than the destination
+        // span leaves the intended silence instead of smearing grains together.
+        let copy_len = natural_len
+            .min(dst_len.saturating_add(crossfade))
             .min(target_frames - out_start);
-        let fade = crossfade.min(copy_len);
+        if copy_len == 0 {
+            continue;
+        }
+        let fade = crossfade.min(copy_len / 2).max(1).min(copy_len);
         for offset in 0..copy_len {
             let position = grain_start as f64 + offset as f64 * step;
+            // `natural_len` bounds the last read strictly before `grain_end`.
             let index = position.floor() as usize;
+            if index >= grain_end {
+                break;
+            }
             let frac = (position - index as f64) as f32;
-            let sample_l = hermite_at(&window.left, index, frac);
-            let sample_r = hermite_at(&window.right, index, frac);
+            let sample_l = hermite_at(window.left_slice(), index, frac);
+            let sample_r = hermite_at(window.right_slice(), index, frac);
             let fade_in = if offset < fade {
                 equal_power_fade(offset as f32 / fade as f32)
             } else {
@@ -8974,12 +10458,12 @@ pub fn process_audio_window_beats(
     }
     let [left, right] = output.channels;
     let peaks = compute_waveform_peaks(&left, &right);
-    Ok(Arc::new(DecodedAudio {
-        sample_rate: source.sample_rate,
+    Ok(Arc::new(DecodedAudio::from_channels(
+        source.sample_rate,
         left,
         right,
         peaks,
-    }))
+    )))
 }
 
 /// Equal-power fade weight for a position `0..=1`.
@@ -9127,16 +10611,16 @@ impl StereoOutput {
 /// `sensitivity` is `0.0..=1.0` (higher = more sensitive).
 #[must_use]
 pub fn detect_transients(audio: &DecodedAudio, sensitivity: f32) -> Vec<usize> {
-    let frames = audio.left.len().min(audio.right.len());
+    let frames = audio.left_slice().len().min(audio.right_slice().len());
     let sr = audio.sample_rate.max(1) as usize;
     if frames == 0 || sr == 0 {
         return Vec::new();
     }
     // Silence (or DC at/below the noise floor) has no transients; without
     // this guard the flux threshold collapses to 0 and every block matches.
-    let peak_sample = audio.left[..frames]
+    let peak_sample = audio.left_slice()[..frames]
         .iter()
-        .chain(audio.right[..frames].iter())
+        .chain(audio.right_slice()[..frames].iter())
         .fold(0.0_f32, |acc, &s| acc.max(s.abs()));
     if peak_sample <= 1e-6 {
         return Vec::new();
@@ -9148,13 +10632,13 @@ pub fn detect_transients(audio: &DecodedAudio, sensitivity: f32) -> Vec<usize> {
     let mut prev_energy = 0.0_f32;
     // Seed with the first sample so constant DC reads as zero flux rather
     // than an onset edge at frame 0.
-    let mut prev_sample = 0.5 * (audio.left[0] + audio.right[0]);
+    let mut prev_sample = 0.5 * (audio.left_slice()[0] + audio.right_slice()[0]);
     for block in 0..n_blocks {
         let start = block * hop;
         let end = ((block + 1) * hop).min(frames);
         let mut energy = 0.0_f32;
         for i in start..end {
-            let mono = 0.5 * (audio.left[i] + audio.right[i]);
+            let mono = 0.5 * (audio.left_slice()[i] + audio.right_slice()[i]);
             let hf = mono - prev_sample;
             prev_sample = mono;
             energy += hf * hf;
@@ -9201,12 +10685,7 @@ mod tests {
         let left: Vec<f32> = (0..rate * seconds)
             .map(|i| (std::f32::consts::TAU * freq * i as f32 / rate as f32).sin() * 0.4)
             .collect();
-        DecodedAudio {
-            sample_rate: rate as u32,
-            right: left.clone(),
-            left,
-            peaks: Vec::new(),
-        }
+        DecodedAudio::from_channels(rate as u32, left.clone(), left, Vec::new())
     }
 
     fn zero_crossings_hz(samples: &[f32], rate: u32) -> f32 {
@@ -9221,8 +10700,8 @@ mod tests {
     fn repitch_doubles_frequency_at_plus_twelve_semitones() {
         let source = sine_source(220.0, 1);
         let output = process_audio_window_repitch(&source, 0, 48_000, 24_000).unwrap();
-        assert_eq!(output.left.len(), 24_000);
-        let hz = zero_crossings_hz(&output.left[2_000..22_000], 48_000);
+        assert_eq!(output.left_slice().len(), 24_000);
+        let hz = zero_crossings_hz(&output.left_slice()[2_000..22_000], 48_000);
         assert!(
             (hz - 440.0).abs() < 20.0,
             "expected ~440 Hz after +12 st repitch, got {hz}"
@@ -9243,8 +10722,8 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(output.left.len(), 48_000);
-        let hz = zero_crossings_hz(&output.left[4_000..44_000], 48_000);
+        assert_eq!(output.left_slice().len(), 48_000);
+        let hz = zero_crossings_hz(&output.left_slice()[4_000..44_000], 48_000);
         assert!(
             (hz - 440.0).abs() < 40.0,
             "expected ~440 Hz after +12 st spectral shift, got {hz}"
@@ -9263,16 +10742,12 @@ mod tests {
                 right[start + offset] = value;
             }
         }
-        let source = DecodedAudio {
-            sample_rate: rate as u32,
-            left,
-            right,
-            peaks: Vec::new(),
-        };
+        let source = DecodedAudio::from_channels(rate as u32, left, right, Vec::new());
         let output = process_audio_window_beats(&source, 0, rate, rate * 2, 0.0).unwrap();
-        assert_eq!(output.left.len(), rate * 2);
+        assert_eq!(output.left_slice().len(), rate * 2);
         let peak_near = |center: usize| {
-            output.left[center.saturating_sub(1_000)..(center + 1_000).min(output.left.len())]
+            output.left_slice()
+                [center.saturating_sub(1_000)..(center + 1_000).min(output.left_slice().len())]
                 .iter()
                 .fold(0.0_f32, |a, &v| a.max(v.abs()))
         };
@@ -9285,20 +10760,67 @@ mod tests {
     }
 
     #[test]
+    fn beats_speedup_does_not_smear_grain_tails_into_the_next_grain() {
+        // Audit #12: `copy_len` kept the full natural grain length on
+        // speedup, painting grain 0's tone over grain 1's (silent) span.
+        let rate = 48_000usize;
+        let mut left = vec![0.0_f32; rate];
+        let mut right = vec![0.0_f32; rate];
+        for (i, sample) in left.iter_mut().enumerate().skip(12_000).take(24_000) {
+            *sample = (TAU * 220.0 * i as f32 / rate as f32).sin() * 0.5;
+        }
+        // Crisp onsets at 12 000 and 36 000 make the detector pick Beats mode.
+        for start in [12_000usize, 36_000] {
+            for offset in 0..2_000 {
+                left[start + offset] += 0.9 * (1.0 - offset as f32 / 2_000.0);
+            }
+        }
+        right.copy_from_slice(&left);
+        let source = DecodedAudio::from_channels(rate as u32, left, right, Vec::new());
+        let output = process_audio_window_beats(&source, 0, rate, rate / 2, 0.0).unwrap();
+        let smear = output.left_slice()[21_000..23_000]
+            .iter()
+            .fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
+        assert!(
+            smear < 1e-3,
+            "grain 1 smeared past its 12 000-frame span: {smear}"
+        );
+    }
+
+    #[test]
+    fn beats_slowdown_does_not_pre_echo_the_next_transient() {
+        // Audit #12: extending every grain by the crossfade read 4 ms of the
+        // next (still silent) grain, so the following transient appeared early.
+        let rate = 48_000usize;
+        let mut left = vec![0.0_f32; rate];
+        let mut right = vec![0.0_f32; rate];
+        for (i, sample) in left.iter_mut().enumerate().skip(12_000).take(24_000) {
+            *sample = (TAU * 440.0 * i as f32 / rate as f32).sin() * 0.5;
+        }
+        for start in [12_000usize, 36_000] {
+            for offset in 0..2_000 {
+                left[start + offset] += 0.9 * (1.0 - offset as f32 / 2_000.0);
+            }
+        }
+        right.copy_from_slice(&left);
+        let source = DecodedAudio::from_channels(rate as u32, left, right, Vec::new());
+        let output = process_audio_window_beats(&source, 0, rate, rate * 2, 0.0).unwrap();
+        let pre_echo = output.left_slice()[12_050..23_900]
+            .iter()
+            .fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
+        assert!(
+            pre_echo < 1e-3,
+            "next transient echoed before its stretched position: {pre_echo}"
+        );
+    }
+
+    #[test]
     fn detect_transients_returns_empty_on_silence_and_dc() {
-        let silent = DecodedAudio {
-            sample_rate: 48_000,
-            left: vec![0.0; 48_000],
-            right: vec![0.0; 48_000],
-            peaks: Vec::new(),
-        };
+        let silent =
+            DecodedAudio::from_channels(48_000, vec![0.0; 48_000], vec![0.0; 48_000], Vec::new());
         assert!(detect_transients(&silent, 1.0).is_empty());
-        let dc = DecodedAudio {
-            sample_rate: 48_000,
-            left: vec![0.5; 48_000],
-            right: vec![0.5; 48_000],
-            peaks: Vec::new(),
-        };
+        let dc =
+            DecodedAudio::from_channels(48_000, vec![0.5; 48_000], vec![0.5; 48_000], Vec::new());
         assert!(
             detect_transients(&dc, 1.0).is_empty(),
             "constant DC has no transients"
@@ -9317,12 +10839,7 @@ mod tests {
                 right[at + i] = env * ((i as f32) * 0.7).sin();
             }
         }
-        let audio = DecodedAudio {
-            sample_rate: sr as u32,
-            left,
-            right,
-            peaks: Vec::new(),
-        };
+        let audio = DecodedAudio::from_channels(sr as u32, left, right, Vec::new());
         let hits = detect_transients(&audio, 0.5);
         assert_eq!(hits.len(), 4, "expected 4 transients, got {hits:?}");
         for (hit, expect) in
@@ -9344,12 +10861,12 @@ mod tests {
         let left: Vec<_> = (0..frames)
             .map(|i| 0.5 * (TAU * hz * i as f32 / SAMPLE_RATE as f32).sin())
             .collect();
-        DecodedAudio {
-            sample_rate: SAMPLE_RATE,
-            right: left.iter().map(|sample| -0.4 * sample).collect(),
-            left,
-            peaks: Vec::new(),
-        }
+        DecodedAudio::from_channels(
+            SAMPLE_RATE,
+            left.clone(),
+            left.iter().map(|sample| -0.4 * sample).collect(),
+            Vec::new(),
+        )
     }
 
     fn frequency(samples: &[f32]) -> f32 {
@@ -9379,7 +10896,7 @@ mod tests {
             .unwrap();
 
             assert_eq!(output.sample_rate, SAMPLE_RATE);
-            for channel in [&output.left, &output.right] {
+            for channel in [output.left_slice(), output.right_slice()] {
                 assert_eq!(channel.len(), target);
                 assert!(channel.iter().all(|sample| sample.is_finite()));
                 let hz = frequency(channel);
@@ -9390,9 +10907,9 @@ mod tests {
             }
             assert!(
                 output
-                    .left
+                    .left_slice()
                     .iter()
-                    .zip(&output.right)
+                    .zip(output.right_slice())
                     .all(|(l, r)| (0.4 * l + r).abs() < 0.01)
             );
             assert!(!output.peaks.is_empty());
@@ -9415,7 +10932,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(output.sample_rate, SAMPLE_RATE);
-            for channel in [&output.left, &output.right] {
+            for channel in [output.left_slice(), output.right_slice()] {
                 assert_eq!(channel.len(), target, "exact output frame count");
                 assert!(channel.iter().all(|sample| sample.is_finite()));
                 let hz = frequency(channel);
@@ -9426,22 +10943,22 @@ mod tests {
             }
         }
 
-        let silence = DecodedAudio {
-            sample_rate: SAMPLE_RATE,
-            left: vec![0.0; 48_000],
-            right: vec![0.0; 48_000],
-            peaks: Vec::new(),
-        };
+        let silence = DecodedAudio::from_channels(
+            SAMPLE_RATE,
+            vec![0.0; 48_000],
+            vec![0.0; 48_000],
+            Vec::new(),
+        );
         for target in [24_000, 72_000] {
             let output =
                 process_audio_window(&silence, 0, 48_000, target, AudioEdit::default()).unwrap();
-            assert_eq!(output.left.len(), target);
-            assert_eq!(output.right.len(), target);
+            assert_eq!(output.left_slice().len(), target);
+            assert_eq!(output.right_slice().len(), target);
             assert!(
                 output
-                    .left
+                    .left_slice()
                     .iter()
-                    .chain(&output.right)
+                    .chain(output.right_slice())
                     .all(|sample| sample.abs() < 1e-6),
                 "silence must stay silence at target {target}"
             );
@@ -9450,12 +10967,12 @@ mod tests {
 
     #[test]
     fn reverses_the_padded_window_and_normalizes_both_channels_together() {
-        let source = DecodedAudio {
-            sample_rate: SAMPLE_RATE,
-            left: vec![0.9, 0.25, -0.5, f32::NAN, 0.99],
-            right: vec![0.7, 0.375, -0.125, f32::INFINITY],
-            peaks: vec![(-1.0, 1.0)],
-        };
+        let source = DecodedAudio::from_channels(
+            SAMPLE_RATE,
+            vec![0.9, 0.25, -0.5, f32::NAN, 0.99],
+            vec![0.7, 0.375, -0.125, f32::INFINITY],
+            vec![(-1.0, 1.0)],
+        );
         let output = process_audio_window(
             &source,
             1,
@@ -9469,8 +10986,8 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(output.left, [0.0, 0.0, 0.0, -1.0, 0.5]);
-        assert_eq!(output.right, [0.0, 0.0, 0.0, -0.25, 0.75]);
+        assert_eq!(output.left_slice(), [0.0, 0.0, 0.0, -1.0, 0.5]);
+        assert_eq!(output.right_slice(), [0.0, 0.0, 0.0, -0.25, 0.75]);
         assert_eq!(
             output.peaks,
             [
@@ -9490,31 +11007,35 @@ mod tests {
             process_audio_window(&source, 4_096, 16_384, 24_576, AudioEdit::default()).unwrap();
 
         assert_eq!(output.frame_count(), 24_576);
-        assert!(output.left[..4_096].iter().any(|sample| sample.abs() > 0.1));
-        for channel in [&output.left, &output.right] {
+        assert!(
+            output.left_slice()[..4_096]
+                .iter()
+                .any(|sample| sample.abs() > 0.1)
+        );
+        for channel in [output.left_slice(), output.right_slice()] {
             assert!(channel[20_000..].iter().all(|sample| sample.abs() < 1e-5));
         }
     }
 
     #[test]
     fn normalization_preserves_balance_for_hot_samples() {
-        let source = DecodedAudio {
-            sample_rate: SAMPLE_RATE,
-            left: vec![f32::MAX],
-            right: vec![f32::MAX / 2.0],
-            peaks: Vec::new(),
-        };
+        let source = DecodedAudio::from_channels(
+            SAMPLE_RATE,
+            vec![f32::MAX],
+            vec![f32::MAX / 2.0],
+            Vec::new(),
+        );
         let edit = AudioEdit {
             normalize: true,
             ..AudioEdit::default()
         };
         let output = process_audio_window(&source, 0, 1, 1, edit).unwrap();
-        assert_eq!(output.left, [1.0]);
-        assert_eq!(output.right, [0.5]);
+        assert_eq!(output.left_slice(), [1.0]);
+        assert_eq!(output.right_slice(), [0.5]);
 
         let output = process_audio_window(&source, 0, 1, 1, AudioEdit::default()).unwrap();
-        assert_eq!(output.left, source.left);
-        assert_eq!(output.right, source.right);
+        assert_eq!(output.left_slice(), source.left_slice());
+        assert_eq!(output.right_slice(), source.right_slice());
         assert_eq!(output.peaks, [(f32::MAX, f32::MAX)]);
     }
 
@@ -9539,7 +11060,7 @@ mod tests {
             )
             .unwrap();
 
-            for channel in [&output.left, &output.right] {
+            for channel in [output.left_slice(), output.right_slice()] {
                 assert_eq!(channel.len(), target);
                 assert!(channel.iter().all(|sample| sample.is_finite()));
                 assert!(channel.iter().any(|sample| sample.abs() > 0.01));
@@ -9576,7 +11097,7 @@ mod tests {
 }
 ````
 
-### FILE `crates/daw-engine/src/sample_refs.rs` (991 lines, 35.7 KB)
+### FILE `crates/daw-engine/src/sample_refs.rs` (1099 lines, 40.0 KB)
 
 ````rust
 //! Sample references for the built-in Sampler and Drum Rack (Architecture
@@ -9677,8 +11198,8 @@ impl SampleRef {
         };
         (
             audio.sample_rate,
-            &audio.left[start..end],
-            &audio.right[start..end],
+            &audio.left_slice()[start..end],
+            &audio.right_slice()[start..end],
         )
     }
 }
@@ -9924,7 +11445,11 @@ pub fn set_pad_sample_ref(
     }
     let (rack_blob, mut refs) = split_pad_refs(existing_state);
     // The pad's inline PCM (if any) is dropped: the reference replaces it.
-    let rack_blob = daw_plugins::update_pad_in_state(&rack_blob, pad, meta, Some((1, &[], &[])));
+    // Keep the pad's existing sample rate instead of stamping the dummy `1`
+    // used by the empty PCM tuple.
+    let kept_rate = meta.sample_rate.max(1);
+    let rack_blob =
+        daw_plugins::update_pad_in_state(&rack_blob, pad, meta, Some((kept_rate, &[], &[])));
     refs.retain(|(index, _)| *index != pad);
     refs.push((pad, sample));
     refs.sort_by_key(|(index, _)| *index);
@@ -10042,6 +11567,11 @@ pub fn expand_sample_refs_reporting(
         let mut state = join_state(params, rack);
         let metas = daw_plugins::parse_pad_metas(&state);
         let mut warnings = Vec::new();
+        // Inline (non-reference) pads already occupy part of the rack budget.
+        let mut total_frames: usize = metas
+            .iter()
+            .map(|meta| meta.frame_count as usize)
+            .fold(0usize, usize::saturating_add);
         for (pad, sample) in refs {
             let audio = match load(&sample.path) {
                 Ok(audio) => audio,
@@ -10051,8 +11581,19 @@ pub fn expand_sample_refs_reporting(
                 }
             };
             let (rate, left, right) = sample.window(&audio);
-            let left = &left[..left.len().min(daw_plugins::MAX_PAD_FRAMES)];
-            let right = &right[..right.len().min(daw_plugins::MAX_PAD_FRAMES)];
+            let frames = left.len().min(daw_plugins::MAX_PAD_FRAMES);
+            if total_frames.saturating_add(frames) > daw_plugins::MAX_RACK_TOTAL_FRAMES {
+                warnings.push(format!(
+                    "pad {}: {} exceeds the drum rack's {}-frame sample budget",
+                    pad + 1,
+                    sample.path,
+                    daw_plugins::MAX_RACK_TOTAL_FRAMES
+                ));
+                continue;
+            }
+            total_frames = total_frames.saturating_add(frames);
+            let left = &left[..frames];
+            let right = &right[..frames];
             state = daw_plugins::update_pad_in_state(
                 &state,
                 pad,
@@ -10160,18 +11701,35 @@ pub fn expand_for_plugin_in_reporting<'a>(
     // silence. Report it like a missing sample so exports refuse to render
     // it unnoticed and live mounts can warn.
     if is_gm_player(plugin_id) {
-        let missing = sample_ref_paths(plugin_id, blob)
-            .into_iter()
-            .filter(|path| {
+        let paths = sample_ref_paths(plugin_id, blob);
+        let mut missing = Vec::new();
+        for path in &paths {
+            let relative = std::path::Path::new(path);
+            let resolved = match base.filter(|_| relative.is_relative()) {
+                Some(base) => base.join(relative),
+                None => relative.to_path_buf(),
+            };
+            if !resolved.is_file() {
+                missing.push(format!("SoundFont {path} is missing"));
+            }
+        }
+        // A relative SoundFont path was validated against the project
+        // directory but the plug-in would resolve it against the process CWD.
+        // Hand the player the resolved absolute path inside ODSF; compacting
+        // restores the project-relative form on save.
+        if let Some(base) = base
+            && let Some(path) = paths.iter().find(|path| {
                 let relative = std::path::Path::new(path);
-                let resolved = match base.filter(|_| relative.is_relative()) {
-                    Some(base) => base.join(relative),
-                    None => relative.to_path_buf(),
-                };
-                !resolved.is_file()
+                relative.is_relative() && base.join(relative).is_file()
             })
-            .map(|path| format!("SoundFont {path} is missing"))
-            .collect();
+        {
+            let absolute = base.join(path).to_string_lossy().into_owned();
+            if let Some(rewritten) =
+                remap_sample_ref_paths(plugin_id, blob, |_| Some(absolute.clone()))
+            {
+                return Ok((std::borrow::Cow::Owned(rewritten), missing));
+            }
+        }
         return Ok((std::borrow::Cow::Borrowed(blob), missing));
     }
     let expanded = expand_sample_refs_reporting(plugin_id, blob, |path| {
@@ -10346,12 +11904,12 @@ mod tests {
 
     fn audio(frames: usize) -> Arc<DecodedAudio> {
         let left: Vec<f32> = (0..frames).map(|i| i as f32 / frames as f32).collect();
-        Arc::new(DecodedAudio {
-            sample_rate: 44_100,
-            right: left.iter().map(|s| -s).collect(),
-            left,
-            peaks: Vec::new(),
-        })
+        Arc::new(DecodedAudio::from_channels(
+            44_100,
+            left.clone(),
+            left.iter().map(|s| -s).collect(),
+            Vec::new(),
+        ))
     }
 
     #[test]
@@ -10364,6 +11922,77 @@ mod tests {
         assert_eq!(paths, ["Media/ODPR/kick.wav", "snare.wav"]);
         let kick = pad_sample_ref(&state, 0).unwrap();
         assert_eq!(kick.path, "Media/ODPR/kick.wav");
+    }
+
+    #[test]
+    fn drum_rack_expansion_reports_the_total_frame_budget() {
+        // Audit #22: pads past the rack budget were silently skipped.
+        let meta = daw_plugins::DrumPadMeta::default();
+        let mut state = Vec::new();
+        for pad in 0..10 {
+            state = set_pad_sample_ref(
+                &state,
+                pad,
+                &meta,
+                SampleRef::whole(format!("pad{pad}.wav")),
+            );
+        }
+        let audio = audio(480_000);
+        let expanded = expand_sample_refs_reporting(daw_plugins::DRUM_RACK_ID, &state, |_| {
+            Ok(Arc::clone(&audio))
+        })
+        .unwrap();
+        assert_eq!(
+            expanded.warnings.len(),
+            2,
+            "10 x 480k frames exceeds the 4M budget: {:?}",
+            expanded.warnings
+        );
+        assert!(expanded.warnings[0].contains("sample budget"));
+        assert!(
+            expand_sample_refs(daw_plugins::DRUM_RACK_ID, &state, |_| Ok(Arc::clone(
+                &audio
+            )))
+            .is_err(),
+            "strict expansion refuses the overflow"
+        );
+    }
+
+    #[test]
+    fn pad_reference_keeps_its_sample_rate() {
+        // Audit #22: clearing PCM used to stamp sample_rate = 1 on the pad.
+        let meta = daw_plugins::DrumPadMeta {
+            sample_rate: 44_100,
+            ..Default::default()
+        };
+        let state = set_pad_sample_ref(&[], 0, &meta, SampleRef::whole("kick.wav"));
+        let metas = daw_plugins::parse_pad_metas(&state);
+        assert_eq!(metas[0].sample_rate, 44_100);
+    }
+
+    #[test]
+    fn relative_gm_soundfont_is_resolved_against_the_project_directory() {
+        // Audit #3: the path was validated against the project dir but the
+        // player resolved it against its process CWD.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("gm.sf2"), b"not a real font").unwrap();
+        let state = daw_plugins::pack_gm_state("gm.sf2", 0, false, 0, 0.0, 0.0, 0.0);
+        let mut cache = crate::AudioBufferCache::default();
+        let (expanded, warnings) = expand_for_plugin_in_reporting(
+            daw_plugins::GM_PLAYER_ID,
+            &state,
+            &mut cache,
+            Some(dir.path()),
+        )
+        .unwrap();
+        assert!(warnings.is_empty());
+        let std::borrow::Cow::Owned(bytes) = expanded else {
+            panic!("relative SoundFont must be rewritten");
+        };
+        let path = daw_plugins::gm_soundfont_path(&bytes).unwrap();
+        let path = std::path::Path::new(&path);
+        assert!(path.is_absolute(), "{path:?}");
+        assert_eq!(path, dir.path().join("gm.sf2"));
     }
 
     #[test]
@@ -10410,8 +12039,8 @@ mod tests {
         let inline = daw_plugins::sampler::pack_sliced_sampler_state(
             &[],
             44_100,
-            &source.left[100..600],
-            &source.right[100..600],
+            &source.left_slice()[100..600],
+            &source.right_slice()[100..600],
             36,
             &slices,
         );
@@ -10572,7 +12201,7 @@ mod tests {
 }
 ````
 
-### FILE `crates/daw-engine/src/sequencer.rs` (1695 lines, 59.6 KB)
+### FILE `crates/daw-engine/src/sequencer.rs` (1809 lines, 64.1 KB)
 
 ````rust
 //! Sample-accurate MIDI event sequencer with drift-free loop wrapping
@@ -11166,7 +12795,21 @@ impl Sequencer {
                     .get(self.next_control_idx)
                     .copied()
                 {
-                    if self.tick_to_sample(ctrl.tick) > loop_end_sample {
+                    let ctrl_sample = self.tick_to_sample(ctrl.tick);
+                    if ctrl_sample > loop_end_sample {
+                        break;
+                    }
+                    // Events exactly at the loop end belong to the next pass,
+                    // not this one: firing them here applies the next bar's
+                    // CC (filter sweeps, program changes) inside the loop.
+                    // The one exception is pedal-up, which must release the
+                    // notes this pass is about to abandon.
+                    if ctrl_sample == loop_end_sample
+                        && !matches!(ctrl.kind, MidiControlKind::ControlChange(64))
+                    {
+                        break;
+                    }
+                    if ctrl_sample == loop_end_sample && ctrl.value >= 64 {
                         break;
                     }
                     fire_control_event(ctrl, sink);
@@ -11236,6 +12879,65 @@ impl Sequencer {
     }
 
     fn chase_at(&mut self, target_sample: u64, track: Option<u64>, sink: &mut impl NoteSink) {
+        // Chase controllers *before* notes: a note-on chased at a seek must
+        // already hear the sustained-pedal / pitch-bend state it starts under,
+        // and a recording sink must record the controller first.
+        let controls = &self.sequence.control_events;
+        let before = controls.partition_point(|ev| self.tick_to_sample(ev.tick) < target_sample);
+        if self.notes_indexed && self.controls.covers(controls) {
+            // Checkpointed index: at most one checkpoint span is scanned.
+            self.controls
+                .visit_latest_before(controls, before, track, |ev| {
+                    fire_control_event(ev, sink);
+                });
+        } else {
+            // Legacy (unprepared) sequence: reverse scan. The first event met
+            // per (track, kind) is the latest. Seen-set is a fixed per-track
+            // kind bitset (CC 0..=127 + pitch bend = 129 kinds, <= MAX_TRACKS
+            // tracks) on the stack — linear in event count, zero allocation.
+            // Latest events are collected (reverse order) into the preallocated
+            // scratch, then fired in forward tick order.
+            let mut seen: [(u64, [u64; 3]); daw_core::MAX_TRACKS] =
+                [(0, [0; 3]); daw_core::MAX_TRACKS];
+            let mut seen_count = 0_usize;
+            let scratch = &mut self.chase_scratch;
+            scratch.clear();
+            for ev in controls[..before].iter().rev() {
+                if track.is_some_and(|track| ev.track_id != track) {
+                    continue;
+                }
+                let kind_idx = match ev.kind {
+                    MidiControlKind::ControlChange(cc) => usize::from(cc),
+                    MidiControlKind::PitchBend => 128,
+                };
+                let mask = match seen[..seen_count]
+                    .iter_mut()
+                    .find(|(id, _)| *id == ev.track_id)
+                {
+                    Some((_, mask)) => mask,
+                    None => {
+                        if seen_count >= seen.len() {
+                            continue;
+                        }
+                        seen[seen_count] = (ev.track_id, [0; 3]);
+                        seen_count += 1;
+                        &mut seen[seen_count - 1].1
+                    }
+                };
+                let bit = 1_u64 << (kind_idx % 64);
+                if mask[kind_idx / 64] & bit != 0 {
+                    continue;
+                }
+                mask[kind_idx / 64] |= bit;
+                if scratch.len() < scratch.capacity() {
+                    scratch.push(*ev);
+                }
+            }
+            for ev in scratch.iter().rev() {
+                fire_control_event(*ev, sink);
+            }
+        }
+
         let position = |tick| self.tick_to_sample(tick);
         let mut trigger = |event: NoteEvent, end_tick| {
             if track.is_none_or(|track| event.track_id == track)
@@ -11273,63 +12975,6 @@ impl Sequencer {
                     trigger(start, end.tick);
                 }
             }
-        }
-
-        // Chase the latest controller value per (track, kind) strictly before
-        // the target, so a mid-clip start inherits pedal down / bent pitch.
-        let controls = &self.sequence.control_events;
-        let before = controls.partition_point(|ev| position(ev.tick) < target_sample);
-        if self.notes_indexed && self.controls.covers(controls) {
-            // Checkpointed index: at most one checkpoint span is scanned.
-            self.controls
-                .visit_latest_before(controls, before, track, |ev| {
-                    fire_control_event(ev, sink);
-                });
-            return;
-        }
-        // Legacy (unprepared) sequence: reverse scan. The first event met
-        // per (track, kind) is the latest. Seen-set is a fixed per-track
-        // kind bitset (CC 0..=127 + pitch bend = 129 kinds, <= MAX_TRACKS
-        // tracks) on the stack — linear in event count, zero allocation.
-        // Latest events are collected (reverse order) into the preallocated
-        // scratch, then fired in forward tick order.
-        let mut seen: [(u64, [u64; 3]); daw_core::MAX_TRACKS] = [(0, [0; 3]); daw_core::MAX_TRACKS];
-        let mut seen_count = 0_usize;
-        let scratch = &mut self.chase_scratch;
-        scratch.clear();
-        for ev in controls[..before].iter().rev() {
-            if track.is_some_and(|track| ev.track_id != track) {
-                continue;
-            }
-            let kind_idx = match ev.kind {
-                MidiControlKind::ControlChange(cc) => usize::from(cc),
-                MidiControlKind::PitchBend => 128,
-            };
-            let mask = match seen[..seen_count]
-                .iter_mut()
-                .find(|(id, _)| *id == ev.track_id)
-            {
-                Some((_, mask)) => mask,
-                None => {
-                    if seen_count >= seen.len() {
-                        continue;
-                    }
-                    seen[seen_count] = (ev.track_id, [0; 3]);
-                    seen_count += 1;
-                    &mut seen[seen_count - 1].1
-                }
-            };
-            let bit = 1_u64 << (kind_idx % 64);
-            if mask[kind_idx / 64] & bit != 0 {
-                continue;
-            }
-            mask[kind_idx / 64] |= bit;
-            if scratch.len() < scratch.capacity() {
-                scratch.push(*ev);
-            }
-        }
-        for ev in scratch.iter().rev() {
-            fire_control_event(*ev, sink);
         }
     }
 }
@@ -11434,18 +13079,23 @@ mod tests {
         notes: Vec<(usize, NoteEventKind)>,
         controls: Vec<(usize, MidiControlKind, i16)>,
         chunks: Vec<(u64, usize, f64)>,
+        /// Cross-type arrival order: 0 note-on, 1 note-off, 2 control, 3 bend.
+        order: Vec<u8>,
     }
 
     impl NoteSink for RecordingSink {
         fn note_on(&mut self, _: u64, _: u8, _: u8, _: NoteSource, _: Option<u64>) {
+            self.order.push(0);
             self.notes.push((self.rendered, NoteEventKind::NoteOn));
         }
 
         fn note_off(&mut self, _: u64, _: u8, _: NoteSource, _: Option<u64>) {
+            self.order.push(1);
             self.notes.push((self.rendered, NoteEventKind::NoteOff));
         }
 
         fn control_change(&mut self, _: u64, cc: u8, value: u8, _: NoteSource) {
+            self.order.push(2);
             self.controls.push((
                 self.rendered,
                 MidiControlKind::ControlChange(cc),
@@ -11454,6 +13104,7 @@ mod tests {
         }
 
         fn pitch_bend(&mut self, _: u64, bend: i16, _: NoteSource) {
+            self.order.push(3);
             self.controls
                 .push((self.rendered, MidiControlKind::PitchBend, bend));
         }
@@ -12221,6 +13872,98 @@ mod tests {
     }
 
     #[test]
+    fn loop_wrap_does_not_fire_next_bar_controls() {
+        // Audit #17: a CC exactly at the loop end belongs to the next pass;
+        // firing it inside the loop applies the next bar's state early.
+        let loop_region = LoopRegion {
+            enabled: true,
+            start_tick: 0,
+            end_tick: 3_840,
+        };
+        let sequence = SequenceData {
+            events: Vec::new(),
+            control_events: vec![
+                ControlEvent {
+                    tick: 0,
+                    track_id: 1,
+                    kind: MidiControlKind::ControlChange(1),
+                    value: 5,
+                },
+                ControlEvent {
+                    tick: 3_840,
+                    track_id: 1,
+                    kind: MidiControlKind::ControlChange(1),
+                    value: 127,
+                },
+            ],
+            ..Default::default()
+        };
+        let mut sequencer = Sequencer::new(9_600, sequence, loop_region);
+        let mut sink = RecordingSink::default();
+        sequencer.set_playing(true, &mut sink);
+        let mut left = vec![0.0_f32; 9_600];
+        let mut right = vec![0.0_f32; 9_600];
+        // 40 000 frames > two 19 200-sample loop passes at 9.6 kHz / 120 BPM.
+        for _ in 0..5 {
+            sequencer.process_block(&mut sink, &mut left, &mut right, 8_000);
+        }
+        assert!(
+            sink.controls
+                .iter()
+                .any(|(_, kind, value)| *kind == MidiControlKind::ControlChange(1) && *value == 5),
+            "loop-start CC still fires"
+        );
+        assert!(
+            !sink.controls.iter().any(|(_, kind, value)| *kind
+                == MidiControlKind::ControlChange(1)
+                && *value == 127),
+            "next-bar CC must not fire inside the loop"
+        );
+    }
+
+    #[test]
+    fn chase_fires_controllers_before_chased_notes() {
+        // Audit #17: a seek into a bent/sustained note must deliver the
+        // controller first, or the note starts unshaped and a recording
+        // sink captures the wrong order.
+        let mut sequence = single_note(0, 3_840);
+        sequence.control_events.push(ControlEvent {
+            tick: 480,
+            track_id: 1,
+            kind: MidiControlKind::PitchBend,
+            value: -4_096,
+        });
+        let loop_region = LoopRegion {
+            enabled: false,
+            start_tick: 0,
+            end_tick: 100_000,
+        };
+        let mut sequencer = Sequencer::new(9_600, sequence, loop_region);
+        let mut sink = RecordingSink::default();
+        sequencer.set_playing(true, &mut sink);
+        sink.order.clear();
+        sequencer.seek_tick(1_000, 1, &mut sink);
+        let mut left = vec![0.0_f32; 256];
+        let mut right = vec![0.0_f32; 256];
+        sequencer.process_block(&mut sink, &mut left, &mut right, 256);
+        let bend = sink
+            .order
+            .iter()
+            .position(|&kind| kind == 3)
+            .expect("chased pitch bend");
+        let note = sink
+            .order
+            .iter()
+            .position(|&kind| kind == 0)
+            .expect("chased note-on");
+        assert!(
+            bend < note,
+            "bend must reach the sink before the note: {:?}",
+            sink.order
+        );
+    }
+
+    #[test]
     fn chase_covers_tracks_beyond_sixteen() {
         // Regression test (audit #6 / test #2): MAX_TRACKS is 64 now; the
         // chase seen-set and scratch must cover track 25 accurately.
@@ -12272,7 +14015,7 @@ mod tests {
 }
 ````
 
-### FILE `crates/daw-engine/src/note_fx.rs` (1171 lines, 41.5 KB)
+### FILE `crates/daw-engine/src/note_fx.rs` (1252 lines, 44.9 KB)
 
 ````rust
 //! Pre-instrument note FX chain: arpeggiator, chord expansion, scale
@@ -12350,12 +14093,18 @@ impl FxOut {
 
 #[derive(Clone, Copy)]
 struct HeldNote {
+    /// Pitch actually sounded after scale/chord expansion.
     pitch: u8,
-    /// Pitch before scale enforcement (what sequencer chase filters see).
-    input_pitch: u8,
+    /// Original input pitch of the physical note that produced this tone.
+    /// Note-offs match on it so releasing one key only lifts that key's
+    /// expansion, never a sibling chord or a compounded tone.
+    root_pitch: u8,
     velocity: u8,
     source: NoteSource,
+    /// Root note ID of the originating note (all expanded tones share it).
     note_id: Option<u64>,
+    /// Voice ID emitted for this exact tone (root ID, or its chord derivative).
+    tone_id: Option<u64>,
 }
 
 /// Deterministic per-interval voice identity for chord tones: the root
@@ -12374,7 +14123,12 @@ fn chord_note_id(base: Option<u64>, interval_index: usize) -> Option<u64> {
 struct ArpSounding {
     pitch: u8,
     source: NoteSource,
+    /// Voice ID emitted for this tone.
     note_id: Option<u64>,
+    /// Root note ID of the originating physical note (chase filtering).
+    root_note_id: Option<u64>,
+    /// Input pitch of the originating physical note before note FX.
+    input_pitch: u8,
 }
 
 /// Pre-allocated note-FX state for one track channel.
@@ -12543,15 +14297,16 @@ impl TrackNoteFxChain {
         if !self.apply_chance(pitch) {
             return;
         }
-        let input_pitch = pitch;
+        let root_pitch = pitch;
         let pitch = self.snap_scale(pitch);
         // Slot-ordered expansion: Chord configs before the Arpeggiator
         // feed their tones into the held set the arp pattern walks;
         // chords after it harmonize each arp step (in `arp_step`).
-        // (pitch, input_pitch, chord interval index; -1 = root). The
-        // interval index preserves `chord_note_id` voice identity so
-        // note-off releases exactly the voices note-on started.
-        let mut tones: [(u8, u8, i16); 16] = [(pitch, input_pitch, -1); 16];
+        // (pitch, chord interval index, emitted voice ID; -1 = root). The
+        // emitted ID preserves `chord_note_id` voice identity so note-off
+        // releases exactly the voices note-on started, even with several
+        // stacked Chord modules.
+        let mut tones: [(u8, i16, Option<u64>); 16] = [(pitch, -1, note_id); 16];
         let mut tone_count = 1_usize;
         let mut seen_arp = false;
         for cfg in self.configs.iter().flatten() {
@@ -12568,7 +14323,11 @@ impl TrackNoteFxChain {
                         {
                             let p = i16::from(tone_pitch) + i16::from(interval);
                             if (0..=127).contains(&p) && tone_count < tones.len() {
-                                tones[tone_count] = (p as u8, p as u8, interval_index as i16);
+                                tones[tone_count] = (
+                                    p as u8,
+                                    interval_index as i16,
+                                    chord_note_id(note_id, interval_index),
+                                );
                                 tone_count += 1;
                             }
                         }
@@ -12581,27 +14340,30 @@ impl TrackNoteFxChain {
             }
         }
         // Remember every expanded tone for arpeggiation / chord cleanup,
-        // deduplicated by origin so a mount/bypass re-chase never appends
+        // deduplicated by origin+tone so a mount/bypass re-chase never appends
         // a second held entry for the same note.
-        for &(tone_pitch, tone_input, _) in &tones[..tone_count] {
+        for &(tone_pitch, _, tone_id) in &tones[..tone_count] {
             if let Some(existing) = self.held.iter_mut().find(|h| {
                 h.is_some_and(|note| {
                     note.source == source
                         && note.note_id == note_id
-                        && note.input_pitch == tone_input
+                        && note.root_pitch == root_pitch
+                        && note.pitch == tone_pitch
                 })
             }) {
                 if let Some(note) = existing {
                     note.pitch = tone_pitch;
                     note.velocity = velocity;
+                    note.tone_id = tone_id;
                 }
             } else if let Some(slot) = self.held.iter_mut().find(|h| h.is_none()) {
                 *slot = Some(HeldNote {
                     pitch: tone_pitch,
-                    input_pitch: tone_input,
+                    root_pitch,
                     velocity,
                     source,
                     note_id,
+                    tone_id,
                 });
             }
         }
@@ -12613,12 +14375,7 @@ impl TrackNoteFxChain {
             }
             return;
         }
-        for &(tone_pitch, _, interval_index) in &tones[..tone_count] {
-            let tone_id = if interval_index < 0 {
-                note_id
-            } else {
-                chord_note_id(note_id, interval_index as usize)
-            };
+        for &(tone_pitch, _, tone_id) in &tones[..tone_count] {
             out.push(tone_pitch, velocity, true, source, tone_id);
         }
     }
@@ -12631,61 +14388,34 @@ impl TrackNoteFxChain {
         note_id: Option<u64>,
         out: &mut FxOut,
     ) {
-        let pitch = self.snap_scale(pitch);
-        // Prefer an exact (source, note_id) held entry, then source+pitch,
-        // then any pitch (sources mix freely through the arp).
-        let held_index = note_id
-            .and_then(|id| {
-                self.held.iter().position(|h| {
-                    h.is_some_and(|held| {
-                        held.source == source && held.note_id == Some(id) && held.pitch == pitch
-                    })
-                })
-            })
-            .or_else(|| {
-                self.held.iter().position(|h| {
-                    h.is_some_and(|held| held.pitch == pitch && held.source == source)
-                })
-            })
-            .or_else(|| {
-                self.held
-                    .iter()
-                    .position(|h| h.is_some_and(|held| held.pitch == pitch))
-            });
-        let (source, note_id) = match held_index {
-            Some(index) => {
-                let taken = self.held[index].take().expect("held entry present");
-                (taken.source, taken.note_id)
-            }
-            None => (source, note_id),
-        };
-        if self.arp_config().is_some() {
-            // Chord-expanded tones share this note's origin; releasing
-            // the root releases the whole expansion.
-            for held in self.held.iter_mut() {
-                if held.is_some_and(|note| note.source == source && note.note_id == note_id) {
-                    *held = None;
+        let root_pitch = pitch.min(127);
+        let arp = self.arp_config().is_some();
+        let mut released = 0_usize;
+        for slot in &mut self.held {
+            let Some(note) = *slot else {
+                continue;
+            };
+            // Match the exact physical note that created the expansion:
+            // (source, note_id, root_pitch). A live key has no note_id, so
+            // the root pitch keeps sibling chord/arp keys held.
+            if note.source == source && note.note_id == note_id && note.root_pitch == root_pitch {
+                *slot = None;
+                released += 1;
+                if !arp {
+                    out.push(note.pitch, 0, false, note.source, note.tone_id);
                 }
             }
+        }
+        if arp {
             if self.held.iter().all(Option::is_none) {
                 self.stop_arp(out);
             }
             return;
         }
-        out.push(pitch, 0, false, source, note_id);
-        for cfg in self.configs.iter().flatten() {
-            if let NoteFxConfig::Chord {
-                enabled: true,
-                intervals,
-            } = cfg
-            {
-                for (index, interval) in intervals.iter().enumerate().filter(|&(_, &i)| i != 0) {
-                    let p = i16::from(pitch) + i16::from(*interval);
-                    if (0..=127).contains(&p) {
-                        out.push(p as u8, 0, false, source, chord_note_id(note_id, index));
-                    }
-                }
-            }
+        if released == 0 {
+            // The chain never expanded this note (chance-dropped, or FX
+            // changed mid-note): emit a raw off so nothing hangs.
+            out.push(root_pitch, 0, false, source, note_id);
         }
     }
 
@@ -12820,7 +14550,7 @@ impl TrackNoteFxChain {
         for slot in &mut self.arp_sounding {
             let rejected = slot.is_some_and(|entry| {
                 entry.source == NoteSource::Sequencer
-                    && !keep(track_id, entry.note_id.unwrap_or(0), entry.pitch)
+                    && !keep(track_id, entry.root_note_id.unwrap_or(0), entry.input_pitch)
             });
             if rejected {
                 let entry = slot.take().expect("sounding entry present");
@@ -12831,7 +14561,7 @@ impl TrackNoteFxChain {
         for held in self.held.iter_mut() {
             let rejected = held.is_some_and(|note| {
                 note.source == NoteSource::Sequencer
-                    && !keep(track_id, note.note_id.unwrap_or(0), note.input_pitch)
+                    && !keep(track_id, note.note_id.unwrap_or(0), note.root_pitch)
             });
             if rejected {
                 let note = held.take().expect("held entry present");
@@ -12843,33 +14573,14 @@ impl TrackNoteFxChain {
         }
     }
 
-    /// Pushes note-offs (plus chord tones) for one held note.
+    /// Pushes the note-off for one held tone (each expanded tone has its own
+    /// held entry, so no re-expansion is needed).
     fn release_held(
-        configs: &[Option<NoteFxConfig>; MAX_NOTE_FX],
+        _configs: &[Option<NoteFxConfig>; MAX_NOTE_FX],
         note: HeldNote,
         out: &mut FxOut,
     ) {
-        out.push(note.pitch, 0, false, note.source, note.note_id);
-        for cfg in configs.iter().flatten() {
-            if let NoteFxConfig::Chord {
-                enabled: true,
-                intervals,
-            } = cfg
-            {
-                for (index, interval) in intervals.iter().enumerate().filter(|&(_, &i)| i != 0) {
-                    let p = i16::from(note.pitch) + i16::from(*interval);
-                    if (0..=127).contains(&p) {
-                        out.push(
-                            p as u8,
-                            0,
-                            false,
-                            note.source,
-                            chord_note_id(note.note_id, index),
-                        );
-                    }
-                }
-            }
-        }
+        out.push(note.pitch, 0, false, note.source, note.tone_id);
     }
 
     /// Releases every held and arpeggiated note.
@@ -12946,7 +14657,7 @@ impl TrackNoteFxChain {
         };
         let _ = self.arp_up;
         let pitch = pattern[idx.min(count - 1)];
-        let (velocity, source, note_id) = self
+        let (velocity, source, root_note_id, root_pitch) = self
             .held
             .iter()
             .flatten()
@@ -12957,11 +14668,11 @@ impl TrackNoteFxChain {
                         .iter()
                         .flatten()
                         .next()
-                        .map_or((100, NoteSource::Sequencer, None), |h| {
-                            (h.velocity, h.source, h.note_id)
+                        .map_or((100, NoteSource::Sequencer, None, pitch), |h| {
+                            (h.velocity, h.source, h.note_id, h.root_pitch)
                         })
                 },
-                |h| (h.velocity, h.source, h.note_id),
+                |h| (h.velocity, h.source, h.note_id, h.root_pitch),
             );
         // Chord configs after the Arpeggiator harmonize each arp step.
         let mut post_arp_chords: [[i8; 4]; 4] = [[0; 4]; 4];
@@ -12983,13 +14694,15 @@ impl TrackNoteFxChain {
                 }
             }
         }
-        out.push(pitch, velocity, true, source, note_id);
+        out.push(pitch, velocity, true, source, root_note_id);
         self.arp_sounding_count = 0;
         if self.arp_sounding_count < 16 {
             self.arp_sounding[self.arp_sounding_count] = Some(ArpSounding {
                 pitch,
                 source,
-                note_id,
+                note_id: root_note_id,
+                root_note_id,
+                input_pitch: root_pitch,
             });
             self.arp_sounding_count += 1;
         }
@@ -12999,13 +14712,15 @@ impl TrackNoteFxChain {
                 if !(0..=127).contains(&p) {
                     continue;
                 }
-                let tone_id = chord_note_id(note_id, index);
+                let tone_id = chord_note_id(root_note_id, index);
                 out.push(p as u8, velocity, true, source, tone_id);
                 if self.arp_sounding_count < 16 {
                     self.arp_sounding[self.arp_sounding_count] = Some(ArpSounding {
                         pitch: p as u8,
                         source,
                         note_id: tone_id,
+                        root_note_id,
+                        input_pitch: root_pitch,
                     });
                     self.arp_sounding_count += 1;
                 }
@@ -13334,6 +15049,115 @@ mod tests {
         assert!(
             chain.held.iter().any(|h| h.is_some_and(|h| h.pitch == 64)),
             "sequencer pitch still held"
+        );
+    }
+
+    #[test]
+    fn live_arp_keeps_sibling_keys_held_when_one_is_lifted() {
+        // Audit #4: lifting one live key must not remove the other chord
+        // tones from the arpeggiator's held set.
+        let mut chain = TrackNoteFxChain::new(48_000);
+        let mut out = FxOut::new();
+        chain.set_configs(
+            &[NoteFxConfig::Arpeggiator {
+                enabled: true,
+                rate: GridDivision::Eighth,
+                mode: ArpMode::Up,
+                octaves: 1,
+                gate: 0.9,
+            }],
+            &mut out,
+        );
+        let sig = TimeSignature::FOUR_FOUR;
+        chain.note_on(60, 100, 0, NoteSource::Live, None, &mut out);
+        chain.note_on(64, 100, 0, NoteSource::Live, None, &mut out);
+        chain.note_on(67, 100, 0, NoteSource::Live, None, &mut out);
+        let mut out = FxOut::new();
+        chain.note_off(60, NoteSource::Live, None, &mut out);
+        assert!(
+            chain.held.iter().flatten().all(|h| h.root_pitch != 60),
+            "only the lifted key's held entries are removed"
+        );
+        assert!(
+            chain.held.iter().flatten().any(|h| h.pitch == 64)
+                && chain.held.iter().flatten().any(|h| h.pitch == 67),
+            "E4/G4 stay held"
+        );
+        // The pattern keeps stepping through the surviving keys.
+        let mut out = FxOut::new();
+        chain.tick(12_000, 48_000, 120.0, sig, 480, &mut out);
+        assert!(
+            out.iter().any(|n| n.on),
+            "arp continues: {:?}",
+            out_notes(&out)
+        );
+    }
+
+    #[test]
+    fn stacked_chords_release_every_compounded_tone() {
+        // Audit #4: C + [4] then + [7] expands to C/E/G/Bb; release must
+        // emit exactly the voices that note-on started.
+        let mut chain = TrackNoteFxChain::new(48_000);
+        let mut out = FxOut::new();
+        chain.set_configs(
+            &[
+                NoteFxConfig::Chord {
+                    enabled: true,
+                    intervals: [4, 0, 0, 0],
+                },
+                NoteFxConfig::Chord {
+                    enabled: true,
+                    intervals: [7, 0, 0, 0],
+                },
+            ],
+            &mut out,
+        );
+        chain.note_on(60, 100, 0, NoteSource::Sequencer, Some(11), &mut out);
+        let mut ons: Vec<(u8, Option<u64>)> = out.iter().map(|n| (n.pitch, n.note_id)).collect();
+        assert_eq!(ons.len(), 4, "root plus both chord layers");
+        let mut out = FxOut::new();
+        chain.note_off(60, NoteSource::Sequencer, Some(11), &mut out);
+        let mut offs: Vec<(u8, Option<u64>)> = out.iter().map(|n| (n.pitch, n.note_id)).collect();
+        ons.sort_unstable();
+        offs.sort_unstable();
+        assert_eq!(offs, ons, "every compounded tone released exactly once");
+        assert!(chain.held.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn sequencer_chase_keeps_upper_octave_arp_voice() {
+        // Audit #4: the chase filter must see the input pitch, not the
+        // octave-shifted arp output.
+        let mut chain = TrackNoteFxChain::new(48_000);
+        let mut out = FxOut::new();
+        chain.set_configs(
+            &[NoteFxConfig::Arpeggiator {
+                enabled: true,
+                rate: GridDivision::Eighth,
+                mode: ArpMode::Up,
+                octaves: 2,
+                gate: 0.9,
+            }],
+            &mut out,
+        );
+        let sig = TimeSignature::FOUR_FOUR;
+        chain.note_on(60, 100, 0, NoteSource::Sequencer, Some(5), &mut out);
+        let mut out = FxOut::new();
+        chain.tick(12_000, 48_000, 120.0, sig, 480, &mut out);
+        assert!(
+            out.iter().any(|n| n.on && n.pitch == 72),
+            "second step is the upper octave: {:?}",
+            out_notes(&out)
+        );
+        let mut out = FxOut::new();
+        chain.release_sequencer_except(
+            1,
+            &mut |_: u64, note_id: u64, pitch: u8| note_id == 5 && pitch == 60,
+            &mut out,
+        );
+        assert_eq!(
+            out.len, 0,
+            "the sounding 72 came from input pitch 60 and must survive"
         );
     }
 

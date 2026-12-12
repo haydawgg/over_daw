@@ -1,27 +1,27 @@
 # OverDAW AI Studio context - daw-engine: stem separation and transcription
 
-Generated: 2026-12-11 14:38
+Generated: 2026-12-11 21:56
 Repository: https://github.com/haydawgg/over_daw.git
-Commit: 587a62c (main)
-Working tree: clean tracked tree (untracked files ignored)
+Commit: 1fd465d (main)
+Working tree: modified tracked files (packs contain the working tree)
 
 Contents (10 files):
-- `crates/daw-engine/src/audio_to_midi/mod.rs` (1380 lines, 49.8 KB)
-- `crates/daw-engine/src/audio_to_midi/ingest.rs` (1184 lines, 44.0 KB)
-- `crates/daw-engine/src/audio_to_midi/worker.rs` (845 lines, 30.4 KB)
-- `crates/daw-engine/src/audio_to_midi/stems.rs` (1255 lines, 45.5 KB)
-- `crates/daw-engine/src/audio_to_midi/transcribe.rs` (2950 lines, 106.7 KB)
-- `crates/daw-engine/src/audio_to_midi/multi_instrument.rs` (717 lines, 27.5 KB)
-- `crates/daw-engine/src/audio_to_midi/drum_kit.rs` (301 lines, 8.9 KB)
-- `crates/daw-engine/src/audio_to_midi/musical.rs` (494 lines, 17.7 KB)
+- `crates/daw-engine/src/audio_to_midi/mod.rs` (1475 lines, 53.1 KB)
+- `crates/daw-engine/src/audio_to_midi/ingest.rs` (1204 lines, 45.0 KB)
+- `crates/daw-engine/src/audio_to_midi/worker.rs` (846 lines, 30.5 KB)
+- `crates/daw-engine/src/audio_to_midi/stems.rs` (1292 lines, 46.9 KB)
+- `crates/daw-engine/src/audio_to_midi/transcribe.rs` (3071 lines, 111.7 KB)
+- `crates/daw-engine/src/audio_to_midi/multi_instrument.rs` (735 lines, 28.1 KB)
+- `crates/daw-engine/src/audio_to_midi/drum_kit.rs` (340 lines, 10.4 KB)
+- `crates/daw-engine/src/audio_to_midi/musical.rs` (547 lines, 19.7 KB)
 - `crates/daw-engine/src/audio_to_midi/profile.rs` (927 lines, 30.9 KB)
-- `crates/daw-engine/src/audio_to_midi/soundfont.rs` (221 lines, 6.9 KB)
+- `crates/daw-engine/src/audio_to_midi/soundfont.rs` (235 lines, 7.2 KB)
 
 Every file is verbatim. It starts after a `### FILE` heading and a four-backtick fence, and ends at the matching fence.
 
 ---
 
-### FILE `crates/daw-engine/src/audio_to_midi/mod.rs` (1380 lines, 49.8 KB)
+### FILE `crates/daw-engine/src/audio_to_midi/mod.rs` (1475 lines, 53.1 KB)
 
 ````rust
 pub mod drum_kit;
@@ -386,35 +386,50 @@ pub fn apply_import_result_with_options(
     // when the user opted in to following tempo drift.
     // One global beat-phase shift for notes, bends, audio, and tempo
     // points alike; computed here so tempo adoption uses the same value.
-    let phase_shift = if options.align_to_beat && result.beat_phase_secs.is_finite() {
+    let beat_phase = if result.beat_phase_secs.is_finite() {
         result
             .beat_phase_secs
             .clamp(0.0, result.duration_secs.max(0.0))
     } else {
         0.0
     };
-    let follow_drift =
-        options.adopt_bpm && options.follow_tempo_drift && !result.tempo_points.is_empty();
+    let phase_shift = if options.align_to_beat {
+        beat_phase
+    } else {
+        0.0
+    };
+    // Following drift may only rewrite the tempo map when the target project
+    // has no musical content/tempo of its own (or everything is replaced).
+    let may_rewrite_tempo = options.replace_existing_tracks
+        || (!has_musical_content && project.tempo_points.is_empty());
+    let follow_drift = options.adopt_bpm
+        && options.follow_tempo_drift
+        && !result.tempo_points.is_empty()
+        && may_rewrite_tempo;
     if follow_drift {
         let before = project.tempo_map();
         if let Some(bpm) = result.bpm {
             project.transport.bpm = clamp_bpm(bpm);
         }
-        project.tempo_points = if phase_shift > 0.0 {
+        project.tempo_points = if options.align_to_beat {
+            // Detection windows already start at the beat phase and emit bar
+            // ticks, so tempo points are phase-aligned. Subtracting the phase
+            // again here used to push every point off the bar grid.
+            result.tempo_points.clone()
+        } else {
+            // Without beat alignment the project origin is audio t = 0, so
+            // phase-aligned points must move right by the detected phase.
             let detected_bpm = result.bpm.unwrap_or(project.transport.bpm);
             let detected = daw_core::TempoMap::new(detected_bpm, &result.tempo_points);
             result
                 .tempo_points
                 .iter()
                 .map(|point| daw_core::TempoPoint {
-                    tick: detected.seconds_to_tick(
-                        (detected.tick_to_seconds(point.tick) - phase_shift).max(0.0),
-                    ),
+                    tick: detected
+                        .seconds_to_tick(detected.tick_to_seconds(point.tick) + beat_phase),
                     bpm: point.bpm,
                 })
                 .collect()
-        } else {
-            result.tempo_points.clone()
         };
         // Existing fixed-tempo clips keep their played seconds under the
         // new map, exactly as the single-BPM adoption below does.
@@ -1387,6 +1402,86 @@ mod tests {
     }
 
     #[test]
+    fn aligned_tempo_points_are_not_phase_shifted_twice() {
+        // Audit #14/#25: detection already anchors bars at the beat phase.
+        let mut result = result_with_all_stems(Some(120.0));
+        result.beat_phase_secs = 0.35;
+        result.tempo_points = vec![daw_core::TempoPoint {
+            tick: 7_680,
+            bpm: 100.0,
+        }];
+        let mut project = empty_project();
+        apply_import_result_with_options(
+            &mut project,
+            &result,
+            &ImportOptions {
+                follow_tempo_drift: true,
+                ..ImportOptions::default()
+            },
+        );
+        assert_eq!(project.tempo_points, result.tempo_points);
+    }
+
+    #[test]
+    fn unaligned_tempo_points_move_right_by_the_beat_phase() {
+        let mut result = result_with_all_stems(Some(120.0));
+        result.beat_phase_secs = 0.35;
+        result.tempo_points = vec![daw_core::TempoPoint {
+            tick: 7_680,
+            bpm: 100.0,
+        }];
+        let mut project = empty_project();
+        apply_import_result_with_options(
+            &mut project,
+            &result,
+            &ImportOptions {
+                align_to_beat: false,
+                follow_tempo_drift: true,
+                ..ImportOptions::default()
+            },
+        );
+        assert_eq!(project.tempo_points.len(), 1);
+        assert!(
+            project.tempo_points[0].tick > 7_680,
+            "audio-origin import shifts the point right: {:?}",
+            project.tempo_points
+        );
+    }
+
+    #[test]
+    fn follow_drift_does_not_clobber_a_projects_existing_tempo() {
+        // Audit #25: drift adoption used to overwrite the tempo map of any
+        // project, even one with musical content and its own tempo points.
+        let mut result = result_with_all_stems(Some(100.0));
+        result.tempo_points = vec![daw_core::TempoPoint {
+            tick: 7_680,
+            bpm: 90.0,
+        }];
+        let mut project = Project::demo_4bar();
+        project.tempo_points = vec![daw_core::TempoPoint {
+            tick: 3_840,
+            bpm: 128.0,
+        }];
+        let bpm_before = project.transport.bpm;
+        apply_import_result_with_options(
+            &mut project,
+            &result,
+            &ImportOptions {
+                follow_tempo_drift: true,
+                ..ImportOptions::default()
+            },
+        );
+        assert_eq!(project.transport.bpm, bpm_before);
+        assert_eq!(
+            project.tempo_points,
+            vec![daw_core::TempoPoint {
+                tick: 3_840,
+                bpm: 128.0,
+            }]
+        );
+    }
+
+    #[test]
     fn stem_kind_labels_and_ordering_are_stable() {
         assert_eq!(
             StemKind::ALL.map(StemKind::label),
@@ -1406,7 +1501,7 @@ mod tests {
 }
 ````
 
-### FILE `crates/daw-engine/src/audio_to_midi/ingest.rs` (1184 lines, 44.0 KB)
+### FILE `crates/daw-engine/src/audio_to_midi/ingest.rs` (1204 lines, 45.0 KB)
 
 ````rust
 //! Audio ingestion: local files through the engine's existing `symphonia`
@@ -1668,8 +1763,8 @@ pub fn decode_local_file(path: &Path) -> Result<AudioBuffer> {
     Ok(AudioBuffer::new(
         decoded.sample_rate,
         vec![
-            decoded.left[..frames].to_vec(),
-            decoded.right[..frames].to_vec(),
+            decoded.left_slice()[..frames].to_vec(),
+            decoded.right_slice()[..frames].to_vec(),
         ],
     ))
 }
@@ -1826,6 +1921,21 @@ fn read_tail(path: &Path, max_chars: usize) -> String {
 /// Downloads a YouTube URL's best audio with `yt-dlp`, then extracts a
 /// 44.1 kHz stereo WAV with `ffmpeg`. Returns actionable errors when either
 /// tool is missing. The temp dir is deleted when the result drops.
+/// The file yt-dlp produced: anything except its log and the host's later
+/// `audio.wav`/`ffmpeg.log` outputs. A WAV download is valid.
+fn select_downloaded_source(dir: &Path) -> Result<PathBuf> {
+    std::fs::read_dir(dir)?
+        .filter_map(std::result::Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.is_file()
+                && path.file_name().is_some_and(|name| {
+                    name != "yt-dlp.log" && name != "ffmpeg.log" && name != "audio.wav"
+                })
+        })
+        .ok_or_else(|| msg("yt-dlp finished but produced no audio file"))
+}
+
 pub fn download_youtube(
     url: &str,
     cancel: &AtomicBool,
@@ -1900,18 +2010,7 @@ pub fn download_youtube(
     check_cancelled(cancel)?;
     progress(0.6);
 
-    // The downloaded media file: the first non-WAV, non-log file in the dir.
-    let raw = std::fs::read_dir(dir.path())?
-        .filter_map(std::result::Result::ok)
-        .map(|entry| entry.path())
-        .find(|path| {
-            path.is_file()
-                && path.file_name().is_some_and(|name| name != "yt-dlp.log")
-                && !path
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
-        })
-        .ok_or_else(|| msg("yt-dlp finished but produced no audio file"))?;
+    let raw = select_downloaded_source(dir.path())?;
 
     let wav = dir.path().join("audio.wav");
     let ffmpeg_log = dir.path().join("ffmpeg.log");
@@ -2351,6 +2450,22 @@ mod tests {
     }
 
     #[test]
+    fn youtube_download_selection_accepts_a_wav_source() {
+        // Audit #29c: every `.wav` was skipped as if it were our own ffmpeg
+        // output, so a WAV download looked like "no audio file".
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("yt-dlp.log"), b"log").unwrap();
+        std::fs::write(dir.path().join("source.wav"), b"RIFF").unwrap();
+        let selected = super::select_downloaded_source(dir.path()).unwrap();
+        assert_eq!(selected.file_name().unwrap(), "source.wav");
+        // The host's own outputs are still skipped.
+        std::fs::write(dir.path().join("audio.wav"), b"RIFF").unwrap();
+        std::fs::write(dir.path().join("ffmpeg.log"), b"log").unwrap();
+        let selected = super::select_downloaded_source(dir.path()).unwrap();
+        assert_eq!(selected.file_name().unwrap(), "source.wav");
+    }
+
+    #[test]
     fn decode_local_file_round_trips_a_wav() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("tone.wav");
@@ -2595,7 +2710,7 @@ mod tests {
 }
 ````
 
-### FILE `crates/daw-engine/src/audio_to_midi/worker.rs` (845 lines, 30.4 KB)
+### FILE `crates/daw-engine/src/audio_to_midi/worker.rs` (846 lines, 30.5 KB)
 
 ````rust
 use std::sync::Arc;
@@ -2964,6 +3079,7 @@ pub fn run_pipeline(
                 &title,
                 &stem.audio,
                 &output.notes,
+                cancel,
             ),
             _ => None,
         };
@@ -3445,7 +3561,7 @@ mod tests {
 }
 ````
 
-### FILE `crates/daw-engine/src/audio_to_midi/stems.rs` (1255 lines, 45.5 KB)
+### FILE `crates/daw-engine/src/audio_to_midi/stems.rs` (1292 lines, 46.9 KB)
 
 ````rust
 //! Stem separation: a [`StemSeparator`] trait with three implementations.
@@ -4702,10 +4818,47 @@ mod tests {
         }
         assert!(!has_partial(dir.path()));
     }
+
+    #[test]
+    fn all_pinned_model_hashes_reject_tampered_payloads() {
+        // Audit #8: these three downloads were unverified.
+        let cases = [
+            (
+                crate::audio_to_midi::transcribe::OAF_DRUMS_MODEL_FILE,
+                crate::audio_to_midi::transcribe::OAF_DRUMS_MODEL_SHA256,
+            ),
+            (
+                crate::audio_to_midi::multi_instrument::MUSCRIPTOR_COND_FILE,
+                crate::audio_to_midi::multi_instrument::MUSCRIPTOR_COND_SHA256,
+            ),
+            (
+                crate::audio_to_midi::multi_instrument::MUSCRIPTOR_LM_FILE,
+                crate::audio_to_midi::multi_instrument::MUSCRIPTOR_LM_SHA256,
+            ),
+        ];
+        for (file, sha) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let result = ensure_model_cached(
+                dir.path(),
+                file,
+                "u",
+                Some(sha),
+                &cancel,
+                &|_| {},
+                |dest, _, _| {
+                    std::fs::write(dest, b"tampered payload")?;
+                    Ok(())
+                },
+            );
+            assert!(result.is_err(), "{file} accepted a tampered download");
+            assert!(!dir.path().join(file).exists(), "{file} was published");
+        }
+    }
 }
 ````
 
-### FILE `crates/daw-engine/src/audio_to_midi/transcribe.rs` (2950 lines, 106.7 KB)
+### FILE `crates/daw-engine/src/audio_to_midi/transcribe.rs` (3071 lines, 111.7 KB)
 
 ````rust
 use std::sync::atomic::AtomicBool;
@@ -6522,8 +6675,16 @@ fn extract_contour_pitch_bends(
         let center = pitch_idx * 3 + 1;
         let lo_bin = center.saturating_sub(15);
         let hi_bin = (center + 15).min(BINS_PER_FRAME - 1);
-        let start_f = ((note.start_secs / frame_secs).floor() as usize).min(n_frames);
-        let end_f = ((note.end_secs / frame_secs).ceil() as usize).min(n_frames);
+        let start_f = match frame_times {
+            Some(times) => times.partition_point(|&t| t < note.start_secs),
+            None => (note.start_secs / frame_secs).floor() as usize,
+        }
+        .min(n_frames);
+        let end_f = match frame_times {
+            Some(times) => times.partition_point(|&t| t <= note.end_secs),
+            None => (note.end_secs / frame_secs).ceil() as usize,
+        }
+        .min(n_frames);
         if end_f <= start_f + 1 {
             continue;
         }
@@ -6602,6 +6763,16 @@ mod basic_pitch_impl {
         }
     }
 
+    /// Leading + trailing half-overlap padding. The trailing pad is what
+    /// lets the last window cover the song's final ~174 ms.
+    fn padded_input(mono: &[f32]) -> Vec<f32> {
+        std::iter::once(vec![0.0; OVERLAP_SAMPLES / 2])
+            .chain(std::iter::once(mono.to_vec()))
+            .chain(std::iter::once(vec![0.0; OVERLAP_SAMPLES / 2]))
+            .flatten()
+            .collect()
+    }
+
     impl BasicPitchTranscriber {
         #[must_use]
         pub fn new() -> Self {
@@ -6644,10 +6815,7 @@ mod basic_pitch_impl {
                 |input| input.name().to_owned(),
             );
             let mono = &audio.channels[0];
-            let padded: Vec<f32> = std::iter::once(vec![0.0; OVERLAP_SAMPLES / 2])
-                .chain(std::iter::once(mono.clone()))
-                .flatten()
-                .collect();
+            let padded = padded_input(mono);
 
             let mut note_all: Vec<f32> = Vec::new();
             let mut onset_all: Vec<f32> = Vec::new();
@@ -6870,6 +7038,24 @@ mod basic_pitch_impl {
     pub fn local_melodic_transcriber() -> Box<dyn MelodicTranscriber> {
         Box::new(BasicPitchTranscriber::new())
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn padded_input_keeps_a_trailing_half_overlap() {
+            let mono = vec![0.25_f32; 39_990];
+            let padded = padded_input(&mono);
+            assert_eq!(padded.len(), 39_990 + OVERLAP_SAMPLES);
+            assert!(
+                padded[padded.len() - OVERLAP_SAMPLES / 2..]
+                    .iter()
+                    .all(|&s| s == 0.0),
+                "trailing half-overlap must be silence"
+            );
+        }
+    }
 }
 
 #[cfg(feature = "onnx")]
@@ -6890,6 +7076,8 @@ pub fn local_melodic_transcriber_box() -> Box<dyn MelodicTranscriber> {
 pub const OAF_DRUMS_MODEL_URL: &str =
     "https://huggingface.co/thebluescreen/oaf-drums-onnx/resolve/main/oaf_drums.onnx";
 pub const OAF_DRUMS_MODEL_FILE: &str = "oaf_drums.onnx";
+pub const OAF_DRUMS_MODEL_SHA256: &str =
+    "23d4b05ce7e9715bdb4396823d68bc886e8a958fa9f6266c0f7132b78098b521";
 // Eight trained GM drum pitches of Magenta Onsets & Frames Drums (E-GMD):
 // kick, snare, toms, closed hi-hat, ride, ride bell/cowbell, crash, clave.
 #[cfg(feature = "onnx")]
@@ -6934,6 +7122,20 @@ pub fn transcribe_drums_auto(
     }
 }
 
+/// First and end frame kept from one drum chunk: 1 s (100 frames) is
+/// stripped from each interior seam, 1.9 s is kept per 2 s chunk, and the
+/// final chunk keeps everything after its left strip.
+#[cfg(any(feature = "onnx", test))]
+fn drum_chunk_keep_range(start: usize, n_frames: usize, is_last: bool) -> (usize, usize) {
+    let keep_start = if start == 0 { 0 } else { 100 };
+    let keep_end = if is_last {
+        n_frames
+    } else {
+        n_frames.min(1900)
+    };
+    (keep_start.min(n_frames), keep_end)
+}
+
 #[cfg(feature = "onnx")]
 fn transcribe_drums_onnx(
     audio: &AudioBuffer,
@@ -6954,7 +7156,16 @@ fn transcribe_drums_onnx(
         OAF_DRUMS_MODEL_FILE,
         OAF_DRUMS_MODEL_URL,
         Some("OVERDAW_DRUMS_ONNX_URL"),
-        None,
+        // A custom override URL is trusted as-is (dev/self-hosted models);
+        // the pinned default download is always verified.
+        if std::env::var("OVERDAW_DRUMS_ONNX_URL")
+            .ok()
+            .is_none_or(|value| value.trim().is_empty())
+        {
+            Some(OAF_DRUMS_MODEL_SHA256)
+        } else {
+            None
+        },
         cancel,
         &|frac| progress(frac * 0.25),
     )?;
@@ -6974,12 +7185,19 @@ fn transcribe_drums_onnx(
     let mut vel_all: Vec<f32> = Vec::new();
     let mut total_frames = 0_usize;
     let mut start = 0_usize;
+    let expected_total = prepared.len() / 441 + 1;
 
     loop {
         check_cancelled(cancel)?;
         let end = (start + CHUNK_SAMPLES).min(prepared.len());
         let slice = &prepared[start..end];
         if slice.len() < 2_049 {
+            // Too short to infer, but its duration still belongs to the
+            // song: pad silence instead of silently truncating the tail.
+            let tail = expected_total.saturating_sub(total_frames);
+            onset_all.extend(std::iter::repeat_n(0.0_f32, tail * 8));
+            vel_all.extend(std::iter::repeat_n(0.0_f32, tail * 8));
+            total_frames = expected_total;
             break;
         }
         let chunk: Vec<f32> = slice.iter().map(|s| s.clamp(-1.0, 1.0)).collect();
@@ -7010,23 +7228,31 @@ fn transcribe_drums_onnx(
             .map_err(|err| msg(format!("OaF drums velocity output invalid: {err}")))?;
 
         let n_frames = (onsets.len() / 8).min(vels.len() / 8);
-        // Anchor frames to global sample position: the model emits
-        // samples/441+1 frames per chunk, so naive strip-counting drifts
-        // +10 ms per seam and duplicates the seam frame. Keep exactly the
-        // next 1800 global frames per interior chunk (2001-frame chunks
-        // overlap by 201), all remaining frames for the final chunk.
         let base_frame = start / 441;
         let is_last = end >= prepared.len();
-        for frame in 0..n_frames {
-            let global = base_frame + frame;
+        // Strip 1 s of overlap on each interior seam: keep 0..1900 on the
+        // first chunk, 100..1900 on interior chunks, and 100..end on the
+        // final chunk. Chunk starts advance by exactly 1800 frames, so the
+        // kept ranges stay contiguous without duplicating seam frames.
+        let (keep_start, keep_end) = drum_chunk_keep_range(start, n_frames, is_last);
+        let first_global = base_frame.saturating_add(keep_start).min(expected_total);
+        let gap = first_global.saturating_sub(total_frames);
+        if gap > 0 {
+            // A short previous chunk must not shift later hits: pad silence.
+            onset_all.extend(std::iter::repeat_n(0.0_f32, gap * 8));
+            vel_all.extend(std::iter::repeat_n(0.0_f32, gap * 8));
+            total_frames = first_global;
+        }
+        for frame in keep_start..keep_end {
+            let global = base_frame.saturating_add(frame);
             if global < total_frames {
                 continue;
             }
             if global > total_frames {
-                break;
-            }
-            if !is_last && global >= base_frame + 1800 {
-                break;
+                let gap = global - total_frames;
+                onset_all.extend(std::iter::repeat_n(0.0_f32, gap * 8));
+                vel_all.extend(std::iter::repeat_n(0.0_f32, gap * 8));
+                total_frames = global;
             }
             onset_all.extend_from_slice(&onsets[frame * 8..(frame + 1) * 8]);
             vel_all.extend_from_slice(&vels[frame * 8..(frame + 1) * 8]);
@@ -7034,6 +7260,14 @@ fn transcribe_drums_onnx(
         }
         progress(0.25 + 0.75 * end as f32 / prepared.len().max(1) as f32);
         if end >= prepared.len() {
+            // Keep the full song length even when the final chunk was short.
+            let expected = expected_total;
+            let tail = expected.saturating_sub(total_frames);
+            if tail > 0 {
+                onset_all.extend(std::iter::repeat_n(0.0_f32, tail * 8));
+                vel_all.extend(std::iter::repeat_n(0.0_f32, tail * 8));
+                total_frames = expected;
+            }
             break;
         }
         start += HOP_SAMPLES;
@@ -7641,6 +7875,46 @@ mod tests {
     }
 
     #[test]
+    fn contour_bends_use_fractional_frame_times() {
+        // Audit #7: deriving frames from `secs / frame_secs` ignored the
+        // stitched frame_times, so long songs read bends from the wrong
+        // (later) part of the contour.
+        let frames = 300_usize;
+        let mut contour = vec![0.0_f32; frames * 264];
+        let note = TranscribedNote {
+            pitch: 60,
+            velocity: 100,
+            start_secs: 2.0,
+            end_secs: 2.1,
+            pitch_bend: None,
+        };
+        let center = 60 * 3 + 1 + 15;
+        for frame in 100..106 {
+            contour[frame * 264 + center] = 1.0;
+        }
+        // 20 ms per frame instead of the nominal 10 ms.
+        let times: Vec<f64> = (0..frames).map(|i| i as f64 * 0.02).collect();
+        let events = extract_contour_pitch_bends(&[note], &contour, frames, 0.01, 0, Some(&times));
+        assert!(!events.is_empty());
+        for (secs, kind, value) in events {
+            if kind == MidiControlKind::PitchBend && value != 0 {
+                assert!(
+                    (2.0..=2.1).contains(&secs),
+                    "bend emitted at {secs}, outside the note (frame_times ignored)"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn drum_chunk_bounds_strip_one_second_per_interior_seam() {
+        // Audit #15: interior seams kept overlap frames / duplicated hits.
+        assert_eq!(drum_chunk_keep_range(0, 2_001, false), (0, 1_900));
+        assert_eq!(drum_chunk_keep_range(793_800, 1_799, false), (100, 1_799));
+        assert_eq!(drum_chunk_keep_range(793_800, 1_799, true), (100, 1_799));
+    }
+
+    #[test]
     fn empty_audio_transcribes_to_nothing() {
         let audio = AudioBuffer::new(22_050, vec![vec![0.0; 4_410]]);
         let cancel = AtomicBool::new(false);
@@ -7660,7 +7934,7 @@ mod tests {
 }
 ````
 
-### FILE `crates/daw-engine/src/audio_to_midi/multi_instrument.rs` (717 lines, 27.5 KB)
+### FILE `crates/daw-engine/src/audio_to_midi/multi_instrument.rs` (735 lines, 28.1 KB)
 
 ````rust
 use std::collections::BTreeMap;
@@ -7683,10 +7957,14 @@ use super::stems::{ensure_model, load_onnx_session};
 pub const MUSCRIPTOR_COND_URL: &str =
     "https://huggingface.co/unifolia/muscriptor-small-onnx/resolve/main/muscriptor-small-cond.onnx";
 pub const MUSCRIPTOR_COND_FILE: &str = "muscriptor-small-cond.onnx";
+pub const MUSCRIPTOR_COND_SHA256: &str =
+    "bfdd8edb30affe9f085cf145400cbd3b320822946468a42d88664d2cd1d91d6b";
 
 pub const MUSCRIPTOR_LM_URL: &str =
     "https://huggingface.co/unifolia/muscriptor-small-onnx/resolve/main/muscriptor-small-lm.onnx";
 pub const MUSCRIPTOR_LM_FILE: &str = "muscriptor-small-lm.onnx";
+pub const MUSCRIPTOR_LM_SHA256: &str =
+    "88231c3343ecb11f8e3cba4dbf22835e7398122425025a5c00c60e4dfd2e1c66";
 
 // Exact MuScriptor MT3_FULL_PLUS 1393-token vocabulary layout:
 //   0: PAD, 1: EOS, 2: UNK
@@ -8008,7 +8286,14 @@ fn transcribe_muscriptor_onnx(
         MUSCRIPTOR_COND_FILE,
         MUSCRIPTOR_COND_URL,
         Some("OVERDAW_MUSCRIPTOR_COND_URL"),
-        None,
+        if std::env::var("OVERDAW_MUSCRIPTOR_COND_URL")
+            .ok()
+            .is_none_or(|value| value.trim().is_empty())
+        {
+            Some(MUSCRIPTOR_COND_SHA256)
+        } else {
+            None
+        },
         cancel,
         &|f| progress(f * 0.05),
     )?;
@@ -8016,7 +8301,14 @@ fn transcribe_muscriptor_onnx(
         MUSCRIPTOR_LM_FILE,
         MUSCRIPTOR_LM_URL,
         Some("OVERDAW_MUSCRIPTOR_LM_URL"),
-        None,
+        if std::env::var("OVERDAW_MUSCRIPTOR_LM_URL")
+            .ok()
+            .is_none_or(|value| value.trim().is_empty())
+        {
+            Some(MUSCRIPTOR_LM_SHA256)
+        } else {
+            None
+        },
         cancel,
         &|f| progress(0.05 + f * 0.25),
     )?;
@@ -8382,7 +8674,7 @@ mod tests {
 }
 ````
 
-### FILE `crates/daw-engine/src/audio_to_midi/drum_kit.rs` (301 lines, 8.9 KB)
+### FILE `crates/daw-engine/src/audio_to_midi/drum_kit.rs` (340 lines, 10.4 KB)
 
 ````rust
 use std::collections::HashMap;
@@ -8515,6 +8807,7 @@ pub fn extract_song_drum_kit(
     title: &str,
     drum_audio: &AudioBuffer,
     drum_notes: &[TranscribedNote],
+    cancel: &std::sync::atomic::AtomicBool,
 ) -> Option<ExtractedDrumKit> {
     let frames = drum_audio.frames();
     let sr = drum_audio.sample_rate;
@@ -8542,56 +8835,73 @@ pub fn extract_song_drum_kit(
     let left = &drum_audio.channels[0];
     let right = drum_audio.channels.get(1).unwrap_or(left);
 
+    // One sorted time axis for every hit: nearest-neighbour and "next onset"
+    // queries are binary searches instead of full scans (the old score
+    // closure was O(N) per comparison, i.e. O(N^2) per pad on a dense song).
+    let mut all_times: Vec<f64> = drum_notes.iter().map(|note| note.start_secs).collect();
+    all_times.sort_by(f64::total_cmp);
+    let nearest = |times: &[f64], at: f64| -> Option<f64> {
+        let index = times.partition_point(|&t| t < at);
+        let before = index.checked_sub(1).map(|i| at - times[i]);
+        let after = times.get(index).map(|&t| t - at);
+        match (before, after) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    };
+
     let mut state_blob = daw_plugins::preset_state(daw_plugins::DRUM_RACK_ID, &[])?;
     let mut pitch_to_pad: HashMap<u8, u8> = HashMap::new();
     let mut pad_count = 0_usize;
 
     for spec in PAD_SPECS {
-        let candidates: Vec<(usize, &TranscribedNote)> = drum_notes
-            .iter()
-            .enumerate()
-            .filter(|(_, n)| spec.gm_pitches.contains(&n.pitch))
-            .collect();
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        let mut same_times: Vec<f64> = Vec::new();
+        let mut other_times: Vec<f64> = Vec::new();
+        let mut candidates: Vec<&TranscribedNote> = Vec::new();
+        for note in drum_notes {
+            if spec.gm_pitches.contains(&note.pitch) {
+                same_times.push(note.start_secs);
+                candidates.push(note);
+            } else {
+                other_times.push(note.start_secs);
+            }
+        }
         if candidates.is_empty() {
             continue;
         }
+        same_times.sort_by(f64::total_cmp);
+        other_times.sort_by(f64::total_cmp);
 
-        // Score hits by (isolation from other pieces) * (velocity) so we sample the cleanest hit.
-        let best = candidates.iter().copied().max_by(|(_, a), (_, b)| {
-            let score = |note: &TranscribedNote| -> f64 {
-                let nearest_other = drum_notes
-                    .iter()
-                    .filter(|other| !spec.gm_pitches.contains(&other.pitch))
-                    .map(|other| (other.start_secs - note.start_secs).abs())
-                    .fold(1.0_f64, f64::min);
-                let next_same = drum_notes
-                    .iter()
-                    .filter(|other| {
-                        spec.gm_pitches.contains(&other.pitch)
-                            && other.start_secs > note.start_secs + 0.02
-                    })
-                    .map(|other| other.start_secs - note.start_secs)
-                    .fold(spec.slice_secs, f64::min);
-                let isolation = nearest_other.min(0.25) * 4.0;
-                let headroom = (next_same / spec.slice_secs).min(1.0);
-                f64::from(note.velocity) * (0.4 + 0.6 * isolation) * (0.5 + 0.5 * headroom)
-            };
-            score(a)
-                .partial_cmp(&score(b))
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })?;
-
-        let hit = best.1;
+        // Score every candidate exactly once: isolation from other pieces,
+        // then room before the next hit on the same pad, scaled by velocity.
+        let mut best: Option<(f64, &TranscribedNote)> = None;
+        for &note in &candidates {
+            let nearest_other = nearest(&other_times, note.start_secs).unwrap_or(1.0);
+            let next_same = same_times
+                .get(same_times.partition_point(|&t| t <= note.start_secs + 0.02))
+                .map_or(spec.slice_secs, |&t| t - note.start_secs)
+                .min(spec.slice_secs);
+            let isolation = nearest_other.min(0.25) * 4.0;
+            let headroom = (next_same / spec.slice_secs).min(1.0);
+            let score = f64::from(note.velocity) * (0.4 + 0.6 * isolation) * (0.5 + 0.5 * headroom);
+            if best.is_none_or(|(best_score, _)| score > best_score) {
+                best = Some((score, note));
+            }
+        }
+        let hit = best?.1;
         let pre_frames = (0.004 * f64::from(sr)).round() as usize;
         let center = (hit.start_secs * f64::from(sr)).round() as usize;
         let start = center.saturating_sub(pre_frames).min(frames - 1);
 
         // Trim slice before the next onset on any piece so bleed stays minimal.
-        let next_any = drum_notes
-            .iter()
-            .filter(|n| n.start_secs > hit.start_secs + 0.045)
-            .map(|n| n.start_secs - hit.start_secs)
-            .fold(spec.slice_secs, f64::min)
+        let next_any = all_times
+            .get(all_times.partition_point(|&t| t <= hit.start_secs + 0.045))
+            .map_or(spec.slice_secs, |&t| t - hit.start_secs)
             .min(spec.slice_secs);
         let slice_len = ((next_any * f64::from(sr)).round() as usize)
             .clamp((0.06 * f64::from(sr)) as usize, daw_plugins::MAX_PAD_FRAMES)
@@ -8686,9 +8996,30 @@ pub fn extract_song_drum_kit(
         pad_count,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extraction_stops_immediately_when_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let sr = 44_100_u32;
+        let audio = AudioBuffer::new(sr, vec![vec![0.1_f32; sr as usize]]);
+        let notes = vec![TranscribedNote {
+            pitch: 36,
+            velocity: 100,
+            start_secs: 0.2,
+            end_secs: 0.4,
+            pitch_bend: None,
+        }];
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        assert!(extract_song_drum_kit(dir.path(), "Cancelled", &audio, &notes, &cancel).is_none());
+    }
+}
 ````
 
-### FILE `crates/daw-engine/src/audio_to_midi/musical.rs` (494 lines, 17.7 KB)
+### FILE `crates/daw-engine/src/audio_to_midi/musical.rs` (547 lines, 19.7 KB)
 
 ````rust
 use daw_core::{TempoPoint, clamp_bpm, normalize_tempo_points};
@@ -9002,7 +9333,6 @@ pub fn extract_tempo_points(
     let mut pending: Option<(f64, u64)> = None;
 
     while ((cursor_secs + window_secs) / frame_secs) as usize <= n_frames {
-        let bpm_before = active_bpm;
         let start = (cursor_secs / frame_secs) as usize;
         let end = (start + win_frames).min(n_frames);
         let seg = &flux[start..end];
@@ -9084,10 +9414,14 @@ pub fn extract_tempo_points(
                 }
             }
         }
-        // Advance by the tempo in force during this window (pre-update),
-        // so a newly emitted point cannot compress its own follow-up.
-        cursor_secs += 4.0 * bpb * 60.0 / bpm_before;
-        bar_index = bar_index.saturating_add(4);
+        // Advance to the next window using the tempo map actually emitted so
+        // far, anchored at the detected beat phase. Reusing the pre-update
+        // BPM ignored a change confirmed at the window start and let the
+        // detection grid drift away from the project's bar grid.
+        let next_bar = bar_index.saturating_add(4);
+        let emitted = daw_core::TempoMap::new(base_bpm, &points);
+        cursor_secs = beat_phase_secs.max(0.0) + emitted.tick_to_seconds(next_bar * bar_ticks);
+        bar_index = next_bar;
     }
 
     normalize_tempo_points(&mut points);
@@ -9177,6 +9511,56 @@ mod tests {
         cleanup_melodic_notes(StemKind::Guitar, &mut notes, None, false);
         assert_eq!(notes.len(), 6, "six strings max: {notes:?}");
         assert!(notes.iter().all(|n| n.velocity >= 95));
+    }
+
+    #[test]
+    fn tempo_points_land_on_their_bars_with_a_phase_offset() {
+        // Audit #14: detection windows drifted from the emitted tempo map and
+        // the phase was subtracted twice downstream.
+        let sr = 44_100_u32;
+        let secs = 70.0_f64;
+        let mut mono = vec![0.0_f32; (sr as f64 * secs) as usize];
+        let phase = 0.35_f64;
+        let mut t = phase;
+        let mut beat = 0_u64;
+        let mut bpm = 120.0_f64;
+        let mut clicks = 0_usize;
+        while t < secs {
+            let idx = (t * f64::from(sr)) as usize;
+            for (off, amp) in [(0_usize, 0.9_f32), (10, 0.5), (20, 0.25)] {
+                if idx + off < mono.len() {
+                    mono[idx + off] += amp * if off == 0 { 1.0 } else { -0.5 };
+                }
+            }
+            clicks += 1;
+            beat += 1;
+            t += 60.0 / bpm;
+            if beat.is_multiple_of(4) {
+                let bar = beat / 4;
+                bpm = match bar {
+                    4..=11 => 105.0,
+                    12.. => 118.0,
+                    _ => 120.0,
+                };
+            }
+        }
+        assert!(clicks > 16, "need several bars of clicks");
+        let audio = AudioBuffer::new(sr, vec![mono]);
+        let points = extract_tempo_points(&audio, 120.0, phase, 4);
+        assert!(!points.is_empty(), "no drift detected");
+        let bar_ticks = 3_840_u64;
+        assert!(
+            points
+                .iter()
+                .any(|p| p.tick == 4 * bar_ticks && (p.bpm - 105.0).abs() < 4.0),
+            "105 BPM point missing or off-bar: {points:?}"
+        );
+        assert!(
+            points
+                .iter()
+                .any(|p| p.tick == 12 * bar_ticks && (p.bpm - 118.0).abs() < 4.0),
+            "118 BPM point missing or off-bar: {points:?}"
+        );
     }
 
     #[test]
@@ -10119,7 +10503,7 @@ pub fn configure_track_for_role(
 }
 ````
 
-### FILE `crates/daw-engine/src/audio_to_midi/soundfont.rs` (221 lines, 6.9 KB)
+### FILE `crates/daw-engine/src/audio_to_midi/soundfont.rs` (235 lines, 7.2 KB)
 
 ````rust
 use std::path::{Path, PathBuf};
@@ -10341,6 +10725,20 @@ pub fn configure_track_for_gm(
         };
         track.pan = (profile.pan * pan_scale).clamp(-0.85, 0.85);
         track.stereo_width = profile.stereo_width.clamp(0.4, 1.5);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gm_discovery_searches_the_engine_cache_directory() {
+        let dirs = daw_plugins::gm_player::soundfont_cache_dirs();
+        assert!(
+            dirs.contains(&soundfont_cache_dir()),
+            "GM player must search {dirs:?} for the downloaded font"
+        );
     }
 }
 ````

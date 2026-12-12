@@ -1,41 +1,41 @@
 # OverDAW - AI Studio context manifest
 
-- Snapshot: `587a62c` (main) on 2026-12-11 14:38
+- Snapshot: `1fd465d` (main) on 2026-12-11 21:56
 - Repository: https://github.com/haydawgg/over_daw.git
-- Working tree: clean tracked tree (untracked files ignored)
+- Working tree: modified tracked files (packs contain the working tree)
 - Approximate tokens use bytes / 3.5; AI Studio reports the exact count.
 
 ## Recommended upload sets
 
 | Set | Files | Size | ~Tokens | Notes |
 |---|---:|---:|---:|---|
-| Backend / engine | 10 | 2.69 MB | 807071 | 00, 01, 02, B1-B7. Best for engine, CLAP, DSP, persistence, recording and tests. |
-| UI | 7 | 3.09 MB | 927223 | 00, 01, B2, U1-U4. Near the 1M-token limit; drop a pack if AI Studio truncates. |
-| Everything | 14 | 5.08 MB | 1522470 | Exceeds a 1M-token context. Use only as a reference inventory. |
+| Backend / engine | 10 | 2.84 MB | 852085 | 00, 01, 02, B1-B7. Best for engine, CLAP, DSP, persistence, recording and tests. |
+| UI | 7 | 3.16 MB | 946415 | 00, 01, B2, U1-U4. Near the 1M-token limit; drop a pack if AI Studio truncates. |
+| Everything | 14 | 5.27 MB | 1580163 | Exceeds a 1M-token context. Use only as a reference inventory. |
 
 ## Pack inventory
 
 | Pack | Source files | Source size | Pack size | ~Tokens | SHA-256 (first 16) |
 |---|---:|---:|---:|---:|---|
-| `02-AUDIT-AND-DESIGN-NOTES.md` | 14 | 158.3 KB | 160.6 KB | 46987 | `43e19a4ab68cfa32` |
-| `B1-MANIFESTS-AND-CI.md` | 10 | 27.5 KB | 29.1 KB | 8502 | `049d03fa424350ae` |
-| `B2-DAW-CORE.md` | 17 | 689.4 KB | 692.0 KB | 202467 | `be057eeaf0bc62d5` |
-| `B3-DAW-ENGINE-GRAPH-RENDER.md` | 12 | 638.1 KB | 640.1 KB | 187262 | `23d154a3b96604bf` |
-| `B4-DAW-ENGINE-IO-CLAP.md` | 11 | 507.6 KB | 509.5 KB | 149067 | `9f962b346c06bc69` |
-| `B5-DAW-ENGINE-AUDIO-TO-MIDI.md` | 10 | 368.3 KB | 370.3 KB | 108338 | `0f7b555487b7e50e` |
-| `B6-DAW-PLUGINS.md` | 19 | 279.6 KB | 282.6 KB | 82678 | `81d4351988c999ae` |
-| `B7-TESTS-AND-GOLDENS.md` | 11 | 40.2 KB | 42.4 KB | 12414 | `b431db9b6e725517` |
-| `U1-DAW-UI-SHELL-TIMELINE.md` | 10 | 771.9 KB | 773.6 KB | 226320 | `dbcf06c0070f45e2` |
-| `U2-DAW-UI-EDITING-PIANO-ROLL.md` | 15 | 567.4 KB | 569.8 KB | 166717 | `f50781a2dedbe332` |
-| `U3-DAW-UI-MIXER-RECORDING.md` | 11 | 696.8 KB | 698.7 KB | 204421 | `43ed00d1bfc6b63c` |
-| `U4-DAW-UI-PROJECT-PLUGINS.md` | 7 | 401.8 KB | 403.1 KB | 117942 | `ea38a8ba5540fa78` |
+| `02-AUDIT-AND-DESIGN-NOTES.md` | 15 | 161.9 KB | 164.4 KB | 48085 | `71cd1c7e445c9734` |
+| `B1-MANIFESTS-AND-CI.md` | 10 | 27.5 KB | 29.1 KB | 8509 | `7d86f00b7832a40e` |
+| `B2-DAW-CORE.md` | 17 | 709.5 KB | 712.1 KB | 208335 | `a45fdbbe252565b1` |
+| `B3-DAW-ENGINE-GRAPH-RENDER.md` | 12 | 676.4 KB | 678.4 KB | 198474 | `2c178b7aa327dea9` |
+| `B4-DAW-ENGINE-IO-CLAP.md` | 13 | 576.5 KB | 578.7 KB | 169323 | `c1092f6cec26718d` |
+| `B5-DAW-ENGINE-AUDIO-TO-MIDI.md` | 10 | 383.4 KB | 385.5 KB | 112783 | `8175a6a4828dc215` |
+| `B6-DAW-PLUGINS.md` | 19 | 284.7 KB | 287.6 KB | 84155 | `60e2c28841286f77` |
+| `B7-TESTS-AND-GOLDENS.md` | 11 | 40.2 KB | 42.4 KB | 12417 | `8b49e2d3b043abed` |
+| `U1-DAW-UI-SHELL-TIMELINE.md` | 10 | 774.7 KB | 776.4 KB | 227141 | `cc86601f79340528` |
+| `U2-DAW-UI-EDITING-PIANO-ROLL.md` | 15 | 568.9 KB | 571.3 KB | 167156 | `ceb95a1304a105e2` |
+| `U3-DAW-UI-MIXER-RECORDING.md` | 11 | 734.1 KB | 736.0 KB | 215347 | `60233e8fed89f789` |
+| `U4-DAW-UI-PROJECT-PLUGINS.md` | 7 | 403.5 KB | 404.8 KB | 118433 | `4a5dec87d1773dde` |
 
 ## Hand-maintained files
 
 | File | Size | SHA-256 (first 16) |
 |---|---:|---|
-| `00-START-HERE.md` | 7.3 KB | `76df6425e27609d0` |
-| `01-PROJECT-CONTEXT.md` | 24.7 KB | `577a5a38e59a5290` |
+| `00-START-HERE.md` | 7.3 KB | `22545108e5e2fa0e` |
+| `01-PROJECT-CONTEXT.md` | 26.9 KB | `f1dd7dc60c3f9995` |
 
 ## Pack contents
 
@@ -52,6 +52,7 @@
 - `audit/REMEDIATION-2026-12-11-pass2.md`
 - `audit/REMEDIATION-2026-12-11-pass3.md`
 - `audit/REMEDIATION-2026-12-11-pass4.md`
+- `audit/REMEDIATION-2026-12-12-pass5.md`
 - `audit/DESIGN-routing-plan.md`
 - `audit/DESIGN-plugin-isolation.md`
 - `audit/DESIGN-streaming-io.md`
@@ -108,6 +109,8 @@
 
 - `crates/daw-engine/src/clap_host.rs`
 - `crates/daw-engine/src/plugin_isolation.rs`
+- `crates/daw-engine/src/child_host.rs`
+- `crates/daw-engine/src/bin/overdaw-plugin-host.rs`
 - `crates/daw-engine/src/audio_file.rs`
 - `crates/daw-engine/src/audio_input.rs`
 - `crates/daw-engine/src/audio_edit.rs`

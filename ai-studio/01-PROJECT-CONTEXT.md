@@ -6,7 +6,7 @@ broken, what is already implemented, and where the current work is heading.
 Read it before the source packs. The audit documents in
 `02-AUDIT-AND-DESIGN-NOTES.md` contain the detailed history and design notes.
 
-Snapshot: `main` @ `587a62c`, 2026-12-11. Repository:
+Snapshot: `main` @ `1fd465d`, 2026-12-11. Repository:
 https://github.com/haydawgg/over_daw
 
 ---
@@ -42,13 +42,13 @@ and macOS. The crate code is cross-platform.
 |---|---|---|
 | `daw-core` | Pure model and timing layer: `Project`, commands, undo history, tempo/time math, MIDI codec, track templates, note IDs, shared telemetry types | serde, midly, tempfile, same-file |
 | `daw-plugins` | Built-in CLAP instruments/effects, plugin framework, presets, host API, GM player, sampler, drum rack | clack, rustysynth |
-| `daw-engine` | Real-time audio engine, mixer graph, sequencer, synth, FX, CLAP host, export, audio file I/O, recording input, audio-to-MIDI, routing plan compiler, plugin isolation prototype | `daw-core`, `daw-plugins`, CPAL, clack-host, symphonia, midir, optional ONNX |
+| `daw-engine` | Real-time audio engine, mixer graph, sequencer, synth, FX, CLAP host, opt-in child-process plugin host, export, audio file I/O, recording input, audio-to-MIDI, routing plan compiler | `daw-core`, `daw-plugins`, CPAL, clack-host, symphonia, midir, optional ONNX |
 | `daw-ui` | Desktop application: app shell, timeline, piano roll, mixer, device chain, project files, recording UI, CLAP UI, settings | `daw-core`, `daw-engine`, `daw-plugins`, eframe/egui, rfd |
 | `overdaw-clap` | `cdylib` that exports the built-in plugins as a standalone `OverDAW.clap` bundle | `daw-plugins`, clack-plugin |
 
-Rough size at this snapshot: about 121,000 lines of Rust across the four main
-crates (`daw-core` ~17.6k, `daw-engine` ~39.5k, `daw-plugins` ~7.5k,
-`daw-ui` ~56.3k). The UI is the largest crate and is split across four context
+Rough size at this snapshot: about 125,500 lines of Rust across the four main
+crates (`daw-core` ~18.1k, `daw-engine` ~42.5k, `daw-plugins` ~7.7k,
+`daw-ui` ~57.3k). The UI is the largest crate and is split across four context
 packs.
 
 The dependency direction is deliberate:
@@ -153,10 +153,16 @@ offline renders agree.
   by plugin/parameter identity.
 - State snapshots are dirty-gated for live edits, with a snapshot-all path for
   save/export/freeze.
-- `plugin_isolation.rs` contains an **in-process prototype** for crash/hang
-  probing. It is not production out-of-process hosting. Third-party CLAP
-  plug-ins still run in the DAW process and on its audio callback. Do not
-  present the prototype as real isolation.
+- `plugin_isolation.rs` implements the two-slot isolation transport (fixed
+  quantum, bounded rings, state/sequence atomics, crash/hang detection).
+  `child_host.rs` plus the `overdaw-plugin-host` binary add **opt-in
+  out-of-process hosting**: one child process per isolated third-party
+  instance, audio blocks over stdin/stdout, per-plug-in "Isolated" toggle. A
+  child crash or hang degrades to silence and a crashed state; remount
+  reloads it. The default remains in-process. V1 limits: the child gets no
+  transport/tempo position, GUI and saved state read the in-process shadow
+  instance, and INIT is blocking. See `DESIGN-plugin-isolation.md` and
+  `REMEDIATION-2026-12-12-pass5.md`.
 - Built-in plugins are loaded in-process through `daw_plugins::OverDawEntry`
   without a `.clap` file. `overdaw-clap` packages the same plugins for other
   hosts.
@@ -246,37 +252,50 @@ document the tolerance in the commit. Do not re-bless unrelated fixtures.
 
 ## 5. Current status (2026-12-11)
 
-Latest commit: `587a62c` — "reliability remediation pass 4 (isolation
-transport, recording durability, async finalization, PDC)".
+Latest source commit: `5464189` (transcription batch 5), followed by `cdc3a8d`
+syncing `Cargo.lock`. The packs snapshot `1fd465d`, which adds these context
+docs on top of reliability pass 5 (phases 0-5) and the five post-pass fix
+batches (audio, editing, io, host, transcription).
 
-Verification recorded in `audit/REMEDIATION-2026-12-11-pass4.md`:
+Verification recorded in `audit/REMEDIATION-2026-12-12-pass5.md`:
 
 - `cargo fmt --all -- --check`: clean
 - `cargo clippy --workspace --all-targets -- -D warnings`: clean
-- `cargo test --workspace`: **855 passed, 2 ignored** (the opt-in live input
+- `cargo test --workspace`: **862 passed, 2 ignored** (the opt-in live input
   device test and a model-download smoke test)
-- `cargo check -p overdaw-clap`: clean
-- `cargo check -p daw-ui --features onnx`: clean
-- `cargo clippy -p daw-engine --features onnx --all-targets -- -D warnings`:
-  clean
 
 The two ignored tests need real hardware or network model downloads and are
-not part of the default gate.
+not part of the default gate. The five fix batches landed after that run and
+carry their own regression tests; the audit notes and commit messages are the
+source of record for their verification.
 
-Some audit notes were written before the pass-4 commit and still say the work
+Some audit notes were written before the pass-5 commit and still say the work
 is uncommitted or describe the working tree at that moment. The snapshot here
-is the committed tree at `587a62c`; trust the source packs over those status
+is the committed tree at `1fd465d`; trust the source packs over those status
 lines.
 
 ### Landed recently
 
+- Streaming recorder: the journal writer owns takes, `AudioTake.samples` holds
+  only the unjournaled tail, RIFF parts roll at 500M frames, and publication
+  splices parts from disk with bounded memory.
+- Recording transaction manifests reconcile orphans into `Recovered Takes`;
+  external-file commits sync the parent directory; a finalization timeout
+  detaches a stalled writer and parks the take.
+- Disk-streamed mapped playback for clips over 8M frames; mapped cache entries
+  count against budgets and stay evictable even when project-pinned.
+- Safe-mode save/load round-trips over-budget projects losslessly; the UI
+  refuses engine preparation and stays in editing-only mode.
+- Per-insert sidechain tap re-timing (`sc_delay`/`sc_main_delay`) and stale
+  cross-pass tap accounting via `last_render_frames`.
+- Opt-in out-of-process CLAP hosting: `overdaw-plugin-host` child, stdin/stdout
+  block protocol, per-plug-in "Isolated" toggle, child crash/hang degrades to
+  silence and a crashed state.
 - Crash-safe recording journal with a writer thread, header patching, fsync,
-  and recovery.
-- Asynchronous recording finalization; tempo and loop stay locked until the
-  take is placed.
-- In-process plugin-isolation transport rewritten around bounded `rtrb` rings
-  and a fixed quantum; no `unsafe` and no sleeps in the isolation tests.
-- Master-insert sidechain taps retimed per sub-slice and per insert.
+  and recovery; asynchronous finalization keeps tempo and loop locked until
+  the take is placed.
+- Isolation transport rewritten around bounded `rtrb` rings and a fixed
+  quantum; no `unsafe` and no sleeps in the isolation tests.
 - Per-node/per-send latency compensation; nested bus routing and stem export
   through engine taps.
 - Stable plugin UIDs, cross-machine relink, clip-relative warp markers, source
@@ -285,6 +304,11 @@ lines.
   retention.
 - Curated `daw_plugins::host_api`; built-in preset pills; drum choke; synth
   device card; telemetry scope and pitch flash.
+- Post-pass fix batches: solo isolation, sustain/release handling, loop/chase
+  order, EQ state; trim/warp/sanitize/stretch editing; SoundFont paths, GM
+  refs, cache retention; PDC cap parity, stereo config ranking, sample-rate
+  fallback, ffmpeg staging; tempo phase, ONNX hashes, drum stitching, kit
+  picking, WAV source selection.
 - Many UI fixes: tick-axis warp editor, MIDI Learn gesture coalescing, port slot
   mapping, punch-out wrap, journal locks, preset merge, freeze tails, etc.
 
@@ -294,16 +318,19 @@ lines.
    cross-checked against the compiler, but the mixer still performs a per-block
    topological walk; the flat precompiled `[PlanStep; 64]` walk and a
    sample-level audit of all track/group/return sidechain taps remain.
-2. **Real out-of-process CLAP hosting (XL):** only the in-process prototype
-   exists. A crashing or hanging third-party plug-in can still take down or
-   wedge the process. `DESIGN-plugin-isolation.md` describes the target.
-3. **Streaming recording/playback and JSON-lines worker IPC (7.1–7.3):**
-   `AudioTake.samples` still holds full takes in RAM and clips are fully
-   decoded into `AudioBufferCache`. Finalization is async, but memory growth
-   and streaming playback remain. See `DESIGN-streaming-io.md`.
-4. **Over-budget recovery saving:** ordinary edits are guarded, but recording
-   can exceed compiled event/schedule budgets; the loader/save policy for
-   recovery is unchanged.
+2. **Out-of-process CLAP hosting is opt-in (v1):** a child crash/hang no
+   longer takes the DAW down, but the child gets no transport/tempo position,
+   plug-in GUIs and saved state read the in-process shadow instance, and INIT
+   is blocking. Default remains in-process until per-instance overhead is
+   measured. See `DESIGN-plugin-isolation.md` and
+   `REMEDIATION-2026-12-12-pass5.md`.
+3. **Streaming export and JSON-lines worker IPC (7.2–7.3):** recording now
+   streams into the journal and large clips play from mapped temp files, but
+   export still renders through memory and the audio-to-MIDI worker IPC is
+   unchanged. See `DESIGN-streaming-io.md`.
+4. **Over-budget recovery policy:** safe-mode save/load round-trips over-budget
+   projects losslessly, so serialization is no longer the gate; the remaining
+   decision is how recovery snapshots present an over-budget state.
 5. **Metering extension (6.2):** replace `METER_PARAM_ID` with
    `com.overdaw.meter/1`, keeping the old parameter for one version.
 6. **`DawApp` decomposition (6.4):** `ModalStack`/`FocusManager`, split the
@@ -392,7 +419,9 @@ check, the ONNX compile checks, and Linux JACK/PipeWire checks. See
 | `synth.rs` | Built-in polyphonic subtractive synth |
 | `note_fx.rs` | Arp, chord, and note-processing pipeline |
 | `clap_host.rs` | CLAP scanning/loading/rack/node, event queue, state, latency, GUI |
-| `plugin_isolation.rs` | In-process crash/hang probe transport (prototype) |
+| `plugin_isolation.rs` | Two-slot isolation transport: fixed quantum, bounded rings, crash/hang detection |
+| `child_host.rs` | Opt-in out-of-process CLAP host bridge (stdin/stdout protocol, child lifecycle) |
+| `bin/overdaw-plugin-host.rs` | `overdaw-plugin-host` child binary, one isolated instance per process |
 | `audio_file.rs` | Symphonia decode, `AudioBufferCache`, media retention |
 | `audio_input.rs` | CPAL capture, channel mapping, monitor feed, WAV writing |
 | `audio_edit.rs` | Waveform edits, transients, window processing |

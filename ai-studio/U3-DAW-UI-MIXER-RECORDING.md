@@ -1,16 +1,16 @@
 # OverDAW AI Studio context - daw-ui: mixer, device chain, inspector, recording and settings
 
-Generated: 2026-12-11 14:38
+Generated: 2026-12-11 21:56
 Repository: https://github.com/haydawgg/over_daw.git
-Commit: 587a62c (main)
-Working tree: clean tracked tree (untracked files ignored)
+Commit: 1fd465d (main)
+Working tree: modified tracked files (packs contain the working tree)
 
 Contents (11 files):
 - `crates/daw-ui/src/mixer.rs` (3029 lines, 170.7 KB)
-- `crates/daw-ui/src/device_chain.rs` (3189 lines, 133.3 KB)
+- `crates/daw-ui/src/device_chain.rs` (3241 lines, 135.7 KB)
 - `crates/daw-ui/src/track_inspector.rs` (1227 lines, 63.4 KB)
-- `crates/daw-ui/src/recording.rs` (4780 lines, 178.4 KB)
-- `crates/daw-ui/src/recording_journal.rs` (1121 lines, 45.7 KB)
+- `crates/daw-ui/src/recording.rs` (5139 lines, 193.7 KB)
+- `crates/daw-ui/src/recording_journal.rs` (1585 lines, 65.3 KB)
 - `crates/daw-ui/src/audio_settings.rs` (606 lines, 30.0 KB)
 - `crates/daw-ui/src/sample_browser.rs` (847 lines, 33.6 KB)
 - `crates/daw-ui/src/spectrum.rs` (391 lines, 13.8 KB)
@@ -3056,7 +3056,7 @@ mod tests {
 }
 ````
 
-### FILE `crates/daw-ui/src/device_chain.rs` (3189 lines, 133.3 KB)
+### FILE `crates/daw-ui/src/device_chain.rs` (3241 lines, 135.7 KB)
 
 ````rust
 //! Bottom horizontal device chain: the selected track's signal flow as a
@@ -3228,6 +3228,7 @@ enum ChainRequest {
     RemoveEffect(usize),
     MoveEffect(usize, i32),
     ToggleBypass(Option<usize>),
+    ToggleIsolated(Option<usize>),
     AddEffect(usize),
     OpenEditor(ClapPluginRole),
     ToggleWindow(u64, String),
@@ -3764,6 +3765,18 @@ impl DawApp {
                 let before = self.project.clone();
                 if let Some(cfg) = self.project.master_effects.get_mut(idx) {
                     cfg.bypassed = !cfg.bypassed;
+                }
+                self.commit_edit(
+                    &before,
+                    crate::edit::Sync::CLAP | crate::edit::Sync::SEQUENCE,
+                );
+            }
+            ChainRequest::ToggleIsolated(slot) => {
+                let Some(idx) = slot else { return };
+                self.snapshot_clap_states_into_project();
+                let before = self.project.clone();
+                if let Some(cfg) = self.project.master_effects.get_mut(idx) {
+                    cfg.isolated = !cfg.isolated;
                 }
                 self.commit_edit(
                     &before,
@@ -4593,6 +4606,23 @@ impl DawApp {
                         .clicked()
                     {
                         *request = Some(ChainRequest::ToggleBypass(slot.map(|(i, _)| i)));
+                    }
+                    if crate::clap_ui::builtin_kind(&cfg.plugin_id)
+                        == crate::clap_ui::BuiltinKind::Other
+                        && ui
+                            .add(
+                                Button::new("Isolated")
+                                    .small()
+                                    .toggled(cfg.isolated, role::ACCENT, OnStyle::Solid)
+                                    .tooltip(
+                                        "Run this plug-in's audio in a separate process, so a \
+                                         crash or hang cannot take down the DAW (experimental; \
+                                         adds a little latency)",
+                                    ),
+                            )
+                            .clicked()
+                    {
+                        *request = Some(ChainRequest::ToggleIsolated(slot.map(|(i, _)| i)));
                     }
                 });
             });
@@ -5658,7 +5688,7 @@ impl DawApp {
             self.set_status("Drum Rack slot no longer exists", true, ui_time);
             return;
         }
-        let frames = decoded.left.len().min(decoded.right.len());
+        let frames = decoded.left_slice().len().min(decoded.right_slice().len());
         if frames > daw_plugins::MAX_PAD_FRAMES {
             self.set_status(
                 format!(
@@ -5813,6 +5843,28 @@ impl DawApp {
                         None => {
                             if let Some(cfg) = track.clap_instrument.as_mut() {
                                 cfg.bypassed = !cfg.bypassed;
+                            }
+                        }
+                    }
+                }
+                self.commit_edit(
+                    &before,
+                    crate::edit::Sync::CLAP | crate::edit::Sync::SEQUENCE,
+                );
+            }
+            ChainRequest::ToggleIsolated(slot) => {
+                self.snapshot_clap_states_into_project();
+                let before = self.project.clone();
+                if let Some(track) = self.project.track_mut(track_id) {
+                    match slot {
+                        Some(idx) => {
+                            if let Some(cfg) = track.clap_effects.get_mut(idx) {
+                                cfg.isolated = !cfg.isolated;
+                            }
+                        }
+                        None => {
+                            if let Some(cfg) = track.clap_instrument.as_mut() {
+                                cfg.isolated = !cfg.isolated;
                             }
                         }
                     }
@@ -7482,7 +7534,7 @@ impl DawApp {
 }
 ````
 
-### FILE `crates/daw-ui/src/recording.rs` (4780 lines, 178.4 KB)
+### FILE `crates/daw-ui/src/recording.rs` (5139 lines, 193.7 KB)
 
 ````rust
 //! Recording, count-in, and live input for the desktop app.
@@ -7500,7 +7552,10 @@ use daw_core::{
 use daw_engine::clap_host::ClapTrackCommand;
 use eframe::egui;
 
-use crate::recording_journal::{FinishedJournal, TakeJournal};
+use crate::recording_journal::{
+    FinishedJournal, RecordingManifest, TakeJournal, journal_parts_for, manifest_path_for,
+    write_manifest,
+};
 use crate::{DawApp, SelectedClip, app_settings};
 
 /// One recently played MIDI event kept for retrospective capture.
@@ -7620,9 +7675,18 @@ pub(super) struct RecordSession {
 }
 
 /// Audio captured from the input while recording.
+#[derive(Default)]
 struct AudioTake {
-    /// Interleaved stereo frames since the recording started.
+    /// Interleaved stereo tail not yet accepted by the journal writer.
+    /// Under normal journalling this stays bounded (the writer queue);
+    /// without a journal it retains the whole take (tests/fallback).
     samples: Vec<f32>,
+    /// Running peak of the current incomplete waveform bucket.
+    peak_cur: f32,
+    /// Frames in the current incomplete waveform bucket.
+    peak_fill: usize,
+    /// Completed waveform buckets awaiting the live display.
+    peaks_done: Vec<f32>,
     /// The first drain after the count-in has been trimmed to the recording start.
     started: bool,
     sample_rate: u32,
@@ -7648,17 +7712,51 @@ struct AudioTake {
 const MAX_DROP_PAD_SECS: u64 = 600;
 
 impl AudioTake {
+    /// Total captured frames: journaled prefix + pending tail.
+    fn captured_frames(&self) -> u64 {
+        let journaled = self
+            .journal
+            .as_ref()
+            .map_or(0, |journal| journal.accepted_samples());
+        ((journaled + self.samples.len()) / 2) as u64
+    }
+
+    /// Appends interleaved stereo audio, advancing the live waveform
+    /// buckets. The journal drains `samples` asynchronously; only the
+    /// not-yet-accepted tail is retained here.
+    fn append_interleaved(&mut self, fresh: &[f32]) {
+        self.samples.extend_from_slice(fresh);
+        for pair in fresh.as_chunks::<2>().0 {
+            self.peak_cur = self.peak_cur.max(pair[0].abs()).max(pair[1].abs());
+            self.peak_fill += 1;
+            if self.peak_fill >= RECORDING_PEAK_FRAMES {
+                self.peaks_done.push(std::mem::take(&mut self.peak_cur));
+                self.peak_fill = 0;
+            }
+        }
+    }
+
+    /// Drains completed live-waveform buckets.
+    fn take_peaks(&mut self) -> Vec<f32> {
+        std::mem::take(&mut self.peaks_done)
+    }
+
     /// Appends silence for frames dropped since the last drain.
     fn pad_dropped(&mut self, dropped: u64) {
         let gap = dropped.saturating_sub(self.dropped_seen);
         self.dropped_seen = self.dropped_seen.max(dropped);
         if gap > 0 && gap <= u64::from(self.sample_rate) * MAX_DROP_PAD_SECS {
-            let len = self.samples.len() + gap as usize * 2;
-            self.samples.resize(len, 0.0);
+            // Chunked: a long stall must not allocate one huge silence run.
+            let mut remaining = gap as usize;
+            while remaining > 0 {
+                let n = remaining.min(48_000);
+                self.append_interleaved(&vec![0.0; n * 2]);
+                remaining -= n;
+            }
         }
     }
 
-    /// Mirrors newly captured samples to the take's journal. Returns a
+    /// Mirrors the pending tail to the take's journal. Returns a
     /// pending journal failure (start or writer) exactly once so the
     /// caller can surface it.
     fn sync_journal(&mut self) -> Option<String> {
@@ -7666,7 +7764,9 @@ impl AudioTake {
             return Some(error);
         }
         match &mut self.journal {
-            Some(journal) => journal.sync(&self.samples).or_else(|| journal.poll_error()),
+            Some(journal) => journal
+                .append_pending(&mut self.samples)
+                .or_else(|| journal.poll_error()),
             None => None,
         }
     }
@@ -7708,11 +7808,11 @@ fn apply_drained_raw(
     let mut fresh = Vec::new();
     daw_engine::demux_interleaved(raw, raw_channels, map, &mut fresh);
     if take.started {
-        take.samples.extend_from_slice(&fresh);
+        take.append_interleaved(&fresh);
         take.pad_dropped(dropped);
     } else {
         let keep = (elapsed_frames * 2).min(fresh.len());
-        take.samples.extend_from_slice(&fresh[fresh.len() - keep..]);
+        take.append_interleaved(&fresh[fresh.len() - keep..]);
         take.dropped_seen = dropped;
         take.started = true;
     }
@@ -7742,7 +7842,17 @@ impl UnsavedTake {
     /// take was successfully adopted; a normal drop leaves the file for
     /// manual recovery after a crash.
     fn discard(mut self) {
+        // Explicit discard (or successful adoption): the transaction
+        // manifest goes too. `remove_recovery` alone (orphan/park paths)
+        // deliberately keeps it for startup reconciliation.
+        let manifest = self
+            .recovery
+            .as_ref()
+            .map(|journal| manifest_path_for(&journal.path));
         self.remove_recovery();
+        if let Some(manifest) = manifest {
+            let _ = std::fs::remove_file(manifest);
+        }
     }
 
     fn remove_recovery(&mut self) {
@@ -7804,12 +7914,14 @@ struct RecordingDestination {
     name: String,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct FinalizeSettings {
     start_tick: u64,
     offset_ms: f32,
     loop_span: Option<(u64, u64)>,
     input_counters: Option<(u64, u64)>,
+    /// Project file the take belongs to (for the transaction manifest).
+    project_path: Option<PathBuf>,
 }
 
 struct PublishedTake {
@@ -8208,13 +8320,13 @@ impl DawApp {
         {
             *wrap_count += 1;
             if audio.is_some() {
-                let frames = audio.as_ref().map_or(0, |take| take.samples.len() / 2);
-                audio_pass_frames.push(frames);
+                let frames = audio.as_ref().map_or(0, |take| take.captured_frames());
+                audio_pass_frames.push(frames as usize);
             }
             // Extra takes stamp their own pass frames so loop-pass takes
             // stay aligned across every recorded track, not just the primary.
             for (_, extra) in &mut self.recording.extra_audio {
-                extra.pass_frames.push(extra.samples.len() / 2);
+                extra.pass_frames.push(extra.captured_frames() as usize);
             }
         }
         *last_raw_tick = playhead;
@@ -8314,7 +8426,7 @@ impl DawApp {
 
     pub(super) fn start_recording(&mut self, ui_time: f64) {
         if self.recording.is_finalizing() {
-            self.set_status("Finalizing recording…", false, ui_time);
+            self.set_status("Finalizing recordingÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦", false, ui_time);
             return;
         }
         // A parked take must be retried/saved/discarded first: recording over
@@ -8405,6 +8517,7 @@ impl DawApp {
                 pass_frames: Vec::new(),
                 journal,
                 journal_error,
+                ..Default::default()
             })
         } else {
             None
@@ -8438,6 +8551,7 @@ impl DawApp {
                             pass_frames: Vec::new(),
                             journal,
                             journal_error,
+                            ..Default::default()
                         },
                     )
                 })
@@ -8499,7 +8613,10 @@ impl DawApp {
                 },
             });
             self.set_status(
-                format!("Count-in ({} bar)…", self.recording.count_in_bars),
+                format!(
+                    "Count-in ({} bar)ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦",
+                    self.recording.count_in_bars
+                ),
                 false,
                 ui_time,
             );
@@ -8518,7 +8635,7 @@ impl DawApp {
                     punch_out_tick,
                 },
             });
-            self.set_status("Pre-roll…", false, ui_time);
+            self.set_status("Pre-rollÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦", false, ui_time);
         } else {
             let start_tick = self.transport.playhead_tick;
             let cmd_tx = self.channels.as_mut().map(|c| &mut c.cmd_tx);
@@ -8540,7 +8657,7 @@ impl DawApp {
                     audio_pass_frames: Vec::new(),
                 },
             });
-            self.set_status(format!("Recording {source}…"), false, ui_time);
+            self.set_status(format!("Recording {source}ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦"), false, ui_time);
         }
     }
 
@@ -8613,6 +8730,7 @@ impl DawApp {
                     && region.length_ticks() == loop_len_ticks)
                     .then_some((region.start_tick, loop_len_ticks)),
                 input_counters,
+                project_path: self.current_project_path.clone(),
             };
             self.start_recording_finalization(stopped, settings, ui_time);
             if !self.recording.is_finalizing() {
@@ -8668,7 +8786,7 @@ impl DawApp {
                     .add_clip(track_id, "Recorded MIDI", region.start_tick, loop_len)
             else {
                 self.set_status(
-                    "Recording target can no longer accept clips — the take could not be placed",
+                    "Recording target can no longer accept clips ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â the take could not be placed",
                     true,
                     ui_time,
                 );
@@ -8883,7 +9001,7 @@ impl DawApp {
             return true;
         }
         self.set_status(
-            "Recording target can no longer accept clips — the take could not be placed",
+            "Recording target can no longer accept clips ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â the take could not be placed",
             true,
             ui_time,
         );
@@ -9058,7 +9176,7 @@ impl DawApp {
                     let mut fresh = Vec::new();
                     daw_engine::demux_interleaved(&raw, raw_channels, map, &mut fresh);
                     if take.started {
-                        take.samples.extend_from_slice(&fresh);
+                        take.append_interleaved(&fresh);
                         // Silence-pad frames dropped since the last drain so
                         // the take stays timeline-aligned (drained audio
                         // first, gap after it).
@@ -9068,7 +9186,7 @@ impl DawApp {
                             .tick_to_sample(now_tick, take.sample_rate)
                             .saturating_sub(tempo.tick_to_sample(start_tick, take.sample_rate));
                         let keep = (elapsed as usize * 2).min(fresh.len());
-                        take.samples.extend_from_slice(&fresh[fresh.len() - keep..]);
+                        take.append_interleaved(&fresh[fresh.len() - keep..]);
                         // Drops before the trimmed start are irrelevant.
                         take.dropped_seen = dropped;
                         take.started = true;
@@ -9085,18 +9203,14 @@ impl DawApp {
                 }
             }
         }
-        // Live waveform: one peak per RECORDING_PEAK_FRAMES frames.
-        let peaks = &mut self.timeline.recording_peaks;
-        let complete = take.samples.len() / 2 / RECORDING_PEAK_FRAMES;
-        for bucket in peaks.len()..complete {
-            let start = bucket * RECORDING_PEAK_FRAMES * 2;
-            let slice = &take.samples[start..start + RECORDING_PEAK_FRAMES * 2];
-            peaks.push(slice.iter().fold(0.0_f32, |peak, s| peak.max(s.abs())));
-        }
+        // Live waveform buckets completed by this drain (computed
+        // incrementally in `append_interleaved`).
+        let done_peaks = take.take_peaks();
+        self.timeline.recording_peaks.extend(done_peaks);
         self.timeline.recording_sample_rate = take.sample_rate;
         for error in journal_errors {
             self.set_status(
-                format!("{error} — this take is no longer crash-protected"),
+                format!("{error} ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â this take is no longer crash-protected"),
                 true,
                 self.last_ui_time,
             );
@@ -9204,13 +9318,14 @@ impl DawApp {
     ) {
         let (start, batches) = mpsc::sync_channel::<Vec<StoppedTake>>(1);
         let (complete, finished) = mpsc::channel();
+        let worker_settings = settings.clone();
         let worker = std::thread::Builder::new()
             .name("recording-finalization".to_owned())
             .spawn(move || {
                 if let Ok(stopped) = batches.recv() {
                     let results = stopped
                         .into_iter()
-                        .filter_map(|take| finalize_take(take, &settings, true))
+                        .filter_map(|take| finalize_take(take, &worker_settings, true))
                         .collect();
                     let _ = complete.send(results);
                 }
@@ -9346,6 +9461,9 @@ impl DawApp {
         let before = self.project.clone();
         let mut warning = None;
         let mut landed = false;
+        // Landed takes keep their journal + manifest until the project
+        // edit is persisted in a recovery snapshot (see below).
+        let mut landed_takes: Vec<UnsavedTake> = Vec::new();
         for FinalizedTake {
             mut take,
             media,
@@ -9367,8 +9485,8 @@ impl DawApp {
                     ui_time,
                 ) {
                     Ok(()) => {
-                        take.discard();
                         landed = true;
+                        landed_takes.push(take);
                         continue;
                     }
                     Err(TakeCommitError::Orphan(path)) => {
@@ -9386,6 +9504,18 @@ impl DawApp {
         if landed {
             self.sync_audio_clips_to_engine();
             self.commit_recorded_edit(&before, crate::edit::Sync::NONE);
+            // Persist before releasing the journal/manifests: a crash from
+            // here on recovers placement from the snapshot instead of
+            // stranding the published WAV. If the snapshot could not be
+            // written, dropping the takes without discarding leaves both
+            // journal and manifest for startup reconciliation.
+            self.write_recovery_now(ui_time);
+            let persisted = self.recovery_snapshot_exists();
+            for take in landed_takes {
+                if persisted {
+                    take.discard();
+                }
+            }
         }
         if !self.recording.unsaved_takes.is_empty() {
             warning.get_or_insert_with(|| {
@@ -9450,7 +9580,7 @@ impl DawApp {
         // Validate placement before writing any WAV: the target track may
         // have been deleted/frozen while recording (the delete/freeze
         // guards only cover the primary session track). Callers park the
-        // samples in memory on failure, so nothing is lost — but a WAV
+        // samples in memory on failure, so nothing is lost ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â but a WAV
         // written here first would be orphaned by every failed retry.
         if !self
             .project
@@ -9458,7 +9588,7 @@ impl DawApp {
             .is_some_and(|track| track.accepts_clips())
         {
             self.set_status(
-                "Recording couldn't be saved — its track no longer accepts clips",
+                "Recording couldn't be saved ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â its track no longer accepts clips",
                 true,
                 ui_time,
             );
@@ -9553,7 +9683,7 @@ impl DawApp {
             // The take file exists but the clip could not be placed: hand it
             // back so the caller can park the file instead of leaking it.
             self.set_status(
-                "Recording couldn't be placed — the take is parked in the banner above",
+                "Recording couldn't be placed ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â the take is parked in the banner above",
                 true,
                 ui_time,
             );
@@ -9587,7 +9717,9 @@ impl DawApp {
             );
         } else {
             self.set_status(
-                format!("Recorded {secs:.1} s of audio onto “{track_name}”"),
+                format!(
+                    "Recorded {secs:.1} s of audio onto ÃƒÂ¢Ã¢â€šÂ¬Ã…â€œ{track_name}ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â"
+                ),
                 false,
                 ui_time,
             );
@@ -9651,7 +9783,7 @@ impl DawApp {
                 Err(take) => {
                     self.recording.unsaved_takes.insert(0, *take);
                     self.set_status(
-                        "Still couldn't save the recording — Retry, Save Take As…, or Discard",
+                        "Still couldn't save the recording ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â Retry, Save Take AsÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦, or Discard",
                         true,
                         ui_time,
                     );
@@ -9676,7 +9808,7 @@ impl DawApp {
         self.recording.unsaved_takes = remaining;
         if !all_ok {
             self.set_status(
-                "Still couldn't save the recording — Retry, Save Take As…, or Discard",
+                "Still couldn't save the recording ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â Retry, Save Take AsÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦, or Discard",
                 true,
                 ui_time,
             );
@@ -9737,8 +9869,9 @@ impl DawApp {
         );
         match result {
             Ok(()) => {
-                take.discard();
                 self.commit_recorded_edit(&before, crate::edit::Sync::NONE);
+                self.write_recovery_now(ui_time);
+                take.discard();
                 Ok(())
             }
             Err(TakeCommitError::Orphan(path)) => {
@@ -9782,7 +9915,10 @@ impl DawApp {
                     if ui.add(Button::primary("Retry").small()).clicked() {
                         self.retry_unsaved_take(ui_time);
                     }
-                    if ui.add(Button::new("Save Take As…").small()).clicked() {
+                    if ui
+                        .add(Button::new("Save Take AsÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦").small())
+                        .clicked()
+                    {
                         self.files.picker = Some(crate::project_files::FilePicker::SaveTakeAs);
                     }
                     if ui.add(Button::danger("Discard").small()).clicked() {
@@ -9805,7 +9941,7 @@ impl DawApp {
     /// Keeps loop and tempo at their record-start values while a take is in
     /// progress or its asynchronous finalization is still placing the file.
     /// Engine commands are already pinned in `send_command`; this restores
-    /// the model if any editor (ruler drag, Ctrl+L, tempo lane, …) changed
+    /// the model if any editor (ruler drag, Ctrl+L, tempo lane, ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦) changed
     /// it, so the take is never measured against a moved loop or a different
     /// tempo, and the UI shows what the engine plays.
     pub(super) fn enforce_timing_lock(&mut self, ui_time: f64) {
@@ -9890,7 +10026,7 @@ impl DawApp {
                     punch_in_tick,
                     punch_out_tick,
                 };
-                self.set_status("Pre-roll…", false, ui_time);
+                self.set_status("Pre-rollÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦", false, ui_time);
             } else {
                 session.phase = RecordPhase::Recording {
                     start_tick: punch_in_tick,
@@ -9909,7 +10045,7 @@ impl DawApp {
                 } else {
                     "MIDI"
                 };
-                self.set_status(format!("Recording {source}…"), false, ui_time);
+                self.set_status(format!("Recording {source}ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦"), false, ui_time);
             }
         }
         // Pre-roll ends exactly at the punch-in tick; punch-out stops the take.
@@ -9946,7 +10082,7 @@ impl DawApp {
                     } else {
                         "MIDI"
                     };
-                    self.set_status(format!("Recording {source}…"), false, ui_time);
+                    self.set_status(format!("Recording {source}ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦"), false, ui_time);
                 }
                 RecordPhase::Recording {
                     start_tick: rec_start,
@@ -10307,6 +10443,7 @@ fn finalize_take(
             errors.saturating_sub(audio.errors_at_start),
         )
     });
+    let total_frames_before = audio.captured_frames() as usize;
     let AudioTake {
         mut samples,
         sample_rate,
@@ -10314,12 +10451,18 @@ fn finalize_take(
         journal_error,
         ..
     } = audio;
-    if samples.is_empty() {
+    if total_frames_before == 0 {
         return None;
     }
+    // `samples` is now only the not-yet-journaled tail; the journal file
+    // holds the captured prefix. Finishing flushes the tail, then
+    // publication splices from disk (bounded memory) instead of
+    // re-encoding a whole-take RAM buffer.
     let recovery = journal.map(|journal| {
         if publish {
-            journal.finish_keep(&samples)
+            // Bounded: a stalled storage device parks the take instead of
+            // wedging finalization (and every guard waiting on it) forever.
+            journal.finish_keep_timeout(&mut samples, std::time::Duration::from_secs(30))
         } else {
             journal.keep_queued()
         }
@@ -10335,15 +10478,15 @@ fn finalize_take(
         });
     let mut offset_ms = settings.offset_ms;
     let mut offset_frames = (f64::from(offset_ms) * f64::from(sample_rate) / 1000.0).round() as i64;
-    if offset_frames >= (samples.len() / 2) as i64 {
+    if offset_frames >= total_frames_before as i64 {
         offset_ms = 0.0;
         offset_frames = 0;
         warning.get_or_insert_with(|| {
             "The record offset exceeded the take length. The original audio was kept.".to_owned()
         });
     }
-    apply_record_offset(&mut samples, offset_ms, sample_rate);
-    let frames = samples.len() / 2;
+    let frames =
+        (total_frames_before as i64 - offset_frames.max(0) + (-offset_frames).max(0)) as usize;
     let mut take_offsets = Vec::new();
     if settings.loop_span.is_some() {
         let rate = f64::from(sample_rate.max(1));
@@ -10362,17 +10505,24 @@ fn finalize_take(
     }
     let mut media = None;
     if let Some(destination) = destination.filter(|_| publish) {
-        let journal_path = complete
-            .filter(|_| offset_ms == 0.0)
-            .map(|journal| journal.path.as_path());
-        match publish_take(
-            &destination,
-            None,
-            false,
-            journal_path,
-            sample_rate,
-            &samples,
-        ) {
+        let published = match &recovery {
+            // Journaled takes publish from disk (move or splice), never
+            // from a whole-take RAM buffer. An incomplete journal parks
+            // as its durable prefix file below instead of publishing.
+            Some(journal) if complete.is_some() => {
+                publish_journal_take(&destination, journal, sample_rate, offset_frames)
+            }
+            Some(_) => Err("Recording journal is incomplete; the take was parked \
+                 (see Recovered Takes after restarting)"
+                .to_owned()),
+            // No journal (tests / no data dir): the pending tail is the
+            // whole take, published the original in-memory way.
+            None => {
+                apply_record_offset(&mut samples, offset_ms, sample_rate);
+                publish_take(&destination, None, false, None, sample_rate, &samples)
+            }
+        };
+        match published {
             Ok((published, cleanup_warning)) => {
                 media = Some(published);
                 warning = warning.or(cleanup_warning);
@@ -10385,14 +10535,42 @@ fn finalize_take(
             }
         }
     }
+    // Transaction manifest: durable placement metadata for the published
+    // WAV, written before completion reaches the UI and removed only
+    // after the referencing project/snapshot is persisted (see
+    // `land_finalized_recordings`). Skipped without a journal (tests).
+    if let (Some(published), Some(journal)) = (&media, &recovery) {
+        let manifest = RecordingManifest {
+            published_path: published.path.clone(),
+            track_id,
+            start_tick: settings.start_tick,
+            sample_rate,
+            loop_span: settings.loop_span,
+            take_offsets: take_offsets.clone(),
+            project_path: settings.project_path.clone(),
+            parts: journal.parts.clone(),
+        };
+        if let Err(err) = write_manifest(&journal.path, &manifest) {
+            warning.get_or_insert_with(|| {
+                format!("Recording saved, but its recovery manifest could not be written: {err}")
+            });
+        }
+    }
     if stream_errors > 0 {
         warning.get_or_insert_with(|| format!("The audio input reported {stream_errors} error(s) during the take. The recording may be incomplete."));
     }
     let source = if media.is_some() {
         ParkedSamples::Memory(Vec::new())
-    } else if let Some(journal) = complete {
+    } else if let Some(journal) = &recovery {
+        // Parked as the journal file (durable prefix; on a stalled-disk
+        // timeout the unsent tail beyond the writer queue is the part
+        // that cannot be recovered Ã¢â‚¬â€ the warning above says so).
         ParkedSamples::File {
-            path: journal.path.clone(),
+            path: journal
+                .parts
+                .first()
+                .cloned()
+                .unwrap_or_else(|| journal.path.clone()),
             offset_ms,
         }
     } else {
@@ -10412,6 +10590,152 @@ fn finalize_take(
         media,
         warning,
     })
+}
+
+/// Publishes a completed journal into the project media folder: adopts
+/// the single-part journal by moving it when no offset applies, else
+/// stream-splices the parts (skipping/prepending record-offset frames)
+/// into a fresh WAV with bounded memory. The decoded buffer is read back
+/// from the published file ( finalization-time spike; streamed playback
+/// in a later phase removes it).
+fn publish_journal_take(
+    destination: &RecordingDestination,
+    journal: &FinishedJournal,
+    sample_rate: u32,
+    offset_frames: i64,
+) -> Result<(PublishedTake, Option<String>), String> {
+    let make_media = |path: PathBuf| -> Result<PublishedTake, String> {
+        let samples = read_parked_take(&path)?;
+        Ok(PublishedTake {
+            frames: samples.len() / 2,
+            decoded: daw_engine::recording_to_decoded(sample_rate, &samples),
+            path,
+        })
+    };
+    if offset_frames == 0
+        && journal.parts.len() == 1
+        && let Ok(published) = daw_core::file_io::move_file_unique(
+            &journal.parts[0],
+            &destination.dir,
+            &destination.name,
+        )
+    {
+        let warning = published.source_cleanup_error.map(|err| {
+            format!(
+                "Recording saved. Its recovery copy at {} could not be removed: {err}",
+                journal.parts[0].display()
+            )
+        });
+        return Ok((make_media(published.path)?, warning));
+    }
+    // Move failed (e.g. cross-device): fall through to the splice.
+    let skip = offset_frames.max(0) as usize;
+    let prepend = (-offset_frames).max(0) as usize;
+    let (path, _) = splice_journal_parts(&journal.parts, destination, sample_rate, skip, prepend)?;
+    Ok((make_media(path)?, None))
+}
+
+/// Stream-copies journal parts into one staged WAV (bounded buffers),
+/// dropping `skip_frames` from the front and/or prepending silence.
+fn splice_journal_parts(
+    parts: &[PathBuf],
+    destination: &RecordingDestination,
+    sample_rate: u32,
+    skip_frames: usize,
+    prepend_frames: usize,
+) -> Result<(PathBuf, usize), String> {
+    std::fs::create_dir_all(&destination.dir)
+        .map_err(|err| format!("Could not create {}: {err}", destination.dir.display()))?;
+    for _attempt in 0..16 {
+        let path = daw_core::file_io::unique_destination(&destination.dir, &destination.name);
+        let mut staged = daw_core::file_io::AtomicFile::create(&path)
+            .map_err(|err| format!("Could not save the recording to {}: {err}", path.display()))?;
+        let written = {
+            let out_file = staged
+                .file_mut()
+                .try_clone()
+                .map_err(|err| err.to_string())?;
+            let spec = hound::WavSpec {
+                channels: 2,
+                sample_rate: sample_rate.max(1),
+                bits_per_sample: 32,
+                sample_format: hound::SampleFormat::Float,
+            };
+            let mut writer = hound::WavWriter::new(std::io::BufWriter::new(out_file), spec)
+                .map_err(|err| err.to_string())?;
+            let mut frames = 0_usize;
+            let mut silence_left = prepend_frames;
+            while silence_left > 0 {
+                let n = silence_left.min(8192);
+                for _ in 0..n * 2 {
+                    writer
+                        .write_sample(0.0_f32)
+                        .map_err(|err| err.to_string())?;
+                }
+                frames += n;
+                silence_left -= n;
+            }
+            let mut to_skip = skip_frames;
+            for part in parts {
+                let mut reader = hound::WavReader::open(part).map_err(|err| err.to_string())?;
+                let part_spec = reader.spec();
+                if part_spec.channels != 2
+                    || part_spec.sample_format != hound::SampleFormat::Float
+                    || part_spec.bits_per_sample != 32
+                {
+                    return Err(format!(
+                        "journal part {} has an unexpected WAV layout",
+                        part.display()
+                    ));
+                }
+                let mut samples = reader.samples::<f32>();
+                loop {
+                    let want = if to_skip > 0 {
+                        (to_skip * 2).min(16384)
+                    } else {
+                        16384
+                    };
+                    let chunk: Vec<f32> = samples
+                        .by_ref()
+                        .take(want)
+                        .collect::<Result<Vec<f32>, _>>()
+                        .map_err(|err| err.to_string())?;
+                    if chunk.is_empty() {
+                        break;
+                    }
+                    if to_skip > 0 {
+                        to_skip = to_skip.saturating_sub(chunk.len() / 2);
+                    } else {
+                        for sample in &chunk {
+                            writer
+                                .write_sample(*sample)
+                                .map_err(|err| err.to_string())?;
+                        }
+                        frames += chunk.len() / 2;
+                    }
+                    if chunk.len() < want {
+                        break;
+                    }
+                }
+            }
+            writer.finalize().map_err(|err| err.to_string())?;
+            frames
+        };
+        match staged.commit(false) {
+            Ok(()) => return Ok((path, written)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(format!(
+                    "Could not save the recording to {}: {err}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "Could not reserve a recording filename in {}",
+        destination.dir.display()
+    ))
 }
 
 fn publish_take(
@@ -10470,23 +10794,30 @@ fn publish_take(
 
 /// Reads a take parked as a 32-bit float stereo WAV back into interleaved
 /// samples. Parked journals are written by [`TakeJournal`] with exactly that
-/// layout; anything else is reported instead of guessed at.
+/// layout; anything else is reported instead of guessed at. Multi-part
+/// journals are concatenated in part order.
 fn read_parked_take(path: &std::path::Path) -> Result<Vec<f32>, String> {
-    let mut reader = hound::WavReader::open(path).map_err(|err| err.to_string())?;
-    let spec = reader.spec();
-    if spec.channels != 2
-        || spec.sample_format != hound::SampleFormat::Float
-        || spec.bits_per_sample != 32
-    {
-        return Err(format!(
-            "expected stereo 32-bit float WAV, found {} channel(s), {} bits {:?}",
-            spec.channels, spec.bits_per_sample, spec.sample_format
-        ));
+    let mut all = Vec::new();
+    for part in journal_parts_for(path) {
+        let mut reader = hound::WavReader::open(&part).map_err(|err| err.to_string())?;
+        let spec = reader.spec();
+        if spec.channels != 2
+            || spec.sample_format != hound::SampleFormat::Float
+            || spec.bits_per_sample != 32
+        {
+            return Err(format!(
+                "expected stereo 32-bit float WAV, found {} channel(s), {} bits {:?}",
+                spec.channels, spec.bits_per_sample, spec.sample_format
+            ));
+        }
+        all.extend(
+            reader
+                .samples::<f32>()
+                .collect::<Result<Vec<f32>, _>>()
+                .map_err(|err| err.to_string())?,
+        );
     }
-    reader
-        .samples::<f32>()
-        .collect::<Result<Vec<f32>, _>>()
-        .map_err(|err| err.to_string())
+    Ok(all)
 }
 
 /// Cancels interface latency in an interleaved stereo take: a positive offset drops the
@@ -10693,6 +11024,7 @@ mod tests {
                 dropped_seen: 0,
                 errors_at_start: 0,
                 pass_frames: Vec::new(),
+                ..Default::default()
             }),
         });
 
@@ -10751,6 +11083,7 @@ mod tests {
                 dropped_seen: 0,
                 errors_at_start: 0,
                 pass_frames: Vec::new(),
+                ..Default::default()
             }),
         });
 
@@ -10803,6 +11136,7 @@ mod tests {
                 dropped_seen: 0,
                 errors_at_start: 0,
                 pass_frames: Vec::new(),
+                ..Default::default()
             }),
         });
 
@@ -10850,6 +11184,7 @@ mod tests {
             dropped_seen: 0,
             errors_at_start: 0,
             pass_frames: Vec::new(),
+            ..Default::default()
         };
         app.recording.session = Some(RecordSession {
             track_id,
@@ -10986,7 +11321,7 @@ mod tests {
             .audio_cache
             .get_cached(std::path::Path::new(&clips[0].file_path))
             .expect("the adopted take is playable");
-        assert_eq!(cached.left.len(), 9_600);
+        assert_eq!(cached.left_slice().len(), 9_600);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -11019,9 +11354,10 @@ mod tests {
             .audio_cache
             .get_cached(std::path::Path::new(&clip.file_path))
             .expect("the adopted take is playable");
-        assert_eq!(cached.left.len(), 24_000 - 480);
+        assert_eq!(cached.left_slice().len(), 24_000 - 480);
         assert_eq!(
-            cached.left[0], 960.0,
+            cached.left_slice()[0],
+            960.0,
             "the first 480 stereo frames are gone"
         );
         let _ = std::fs::remove_dir_all(dir);
@@ -11032,9 +11368,8 @@ mod tests {
         let mut app = DawApp::new();
         let dir = tempfile::tempdir().unwrap();
         let samples = vec![0.3_f32; 4_800 * 2];
-        let mut journal = TakeJournal::start(dir.path(), "Take", 48_000).unwrap();
-        journal.sync(&samples);
-        let take = AudioTake {
+        let journal = TakeJournal::start(dir.path(), "Take", 48_000).unwrap();
+        let mut take = AudioTake {
             samples: samples.clone(),
             started: true,
             sample_rate: 48_000,
@@ -11044,7 +11379,10 @@ mod tests {
             pass_frames: Vec::new(),
             journal: Some(journal),
             journal_error: None,
+            ..Default::default()
         };
+        // Simulate capture: the pending tail drains into the journal.
+        take.sync_journal();
         // A track id that no longer exists makes placement fail before any
         // new WAV is written.
         app.start_recording_finalization(
@@ -11059,6 +11397,7 @@ mod tests {
                 offset_ms: 0.0,
                 loop_span: None,
                 input_counters: None,
+                project_path: None,
             },
             0.0,
         );
@@ -11078,6 +11417,72 @@ mod tests {
         let path = path.clone();
         app.discard_unsaved_takes();
         assert!(!path.exists(), "explicit discard removes the parked file");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn journaled_take_with_offset_publishes_via_splice() {
+        // Streaming finalize: the journal holds the capture, a positive
+        // record offset forces the splice path (not move-adoption), and
+        // the landed clip starts after the dropped frames.
+        let mut app = DawApp::new();
+        let dir = tempfile::tempdir().unwrap();
+        app.current_project_path = Some(dir.path().join("Song.overdaw.json"));
+        let track_id = app.project.tracks[0].id;
+        let samples: Vec<f32> = (0..24_000 * 2).map(|i| i as f32).collect();
+        let journal = TakeJournal::start(dir.path(), "Take", 48_000).unwrap();
+        let mut take = AudioTake {
+            samples: samples.clone(),
+            started: true,
+            sample_rate: 48_000,
+            dropped_at_start: 0,
+            dropped_seen: 0,
+            errors_at_start: 0,
+            pass_frames: Vec::new(),
+            journal: Some(journal),
+            journal_error: None,
+            ..Default::default()
+        };
+        take.sync_journal(); // pending tail drains into the journal
+        let destination = app.recording_destination(track_id).unwrap();
+        app.start_recording_finalization(
+            vec![StoppedTake {
+                track_id,
+                audio: take,
+                pass_frames: Vec::new(),
+                destination: Some(destination),
+            }],
+            FinalizeSettings {
+                start_tick: 0,
+                offset_ms: 10.0,
+                loop_span: None,
+                input_counters: None,
+                project_path: app.current_project_path.clone(),
+            },
+            0.0,
+        );
+        wait_for_recording(&mut app);
+        assert!(
+            app.recording.unsaved_takes.is_empty(),
+            "take landed, not parked: {:?}; statuses: {:?}",
+            app.recording
+                .unsaved_takes
+                .iter()
+                .map(|t| t.track_id)
+                .collect::<Vec<_>>(),
+            app.status_messages_for_test()
+        );
+        let clip = &app.project.track(track_id).unwrap().audio_clips[0];
+        let cached = app
+            .audio_cache
+            .get_cached(std::path::Path::new(&clip.file_path))
+            .expect("the spliced take is playable");
+        assert_eq!(cached.left_slice().len(), 24_000 - 480);
+        assert_eq!(
+            cached.left_slice()[0],
+            960.0,
+            "10 ms offset spliced off the front"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -11149,6 +11554,7 @@ mod tests {
                 dropped_seen: 0,
                 errors_at_start: 0,
                 pass_frames: Vec::new(),
+                ..Default::default()
             }),
         });
         app.recording.punch_out_tick = Some(960);
@@ -11814,6 +12220,7 @@ mod tests {
                 dropped_seen: 0,
                 errors_at_start: 0,
                 pass_frames: Vec::new(),
+                ..Default::default()
             }),
         });
 
@@ -12041,6 +12448,7 @@ mod tests {
                 dropped_seen: 0,
                 errors_at_start: 0,
                 pass_frames: Vec::new(),
+                ..Default::default()
             }),
         });
 
@@ -12099,6 +12507,7 @@ mod tests {
             dropped_seen: 10,
             errors_at_start: 0,
             pass_frames: Vec::new(),
+            ..Default::default()
         };
         take.pad_dropped(10);
         assert_eq!(take.samples.len(), 8, "no drop, no padding");
@@ -12176,6 +12585,7 @@ mod tests {
             dropped_seen: 0,
             errors_at_start: 0,
             pass_frames: Vec::new(),
+            ..Default::default()
         };
         let mut primary = take(99.0);
         let mut extra = take(88.0);
@@ -12223,6 +12633,7 @@ mod tests {
             dropped_seen: 0,
             errors_at_start: 0,
             pass_frames: Vec::new(),
+            ..Default::default()
         };
         app.recording.session = Some(RecordSession {
             track_id,
@@ -12267,7 +12678,7 @@ mod tests {
 }
 ````
 
-### FILE `crates/daw-ui/src/recording_journal.rs` (1121 lines, 45.7 KB)
+### FILE `crates/daw-ui/src/recording_journal.rs` (1585 lines, 65.3 KB)
 
 ````rust
 //! Crash-safe recording journal (Plan 7.1, first step).
@@ -12334,6 +12745,62 @@ fn sync_journal_file(file: &std::fs::File, path: &Path, shared: &Shared) -> std:
     Ok(())
 }
 
+/// Per-part frame cap before the writer rolls to a new WAV part
+/// (500M stereo float frames ≈ 4.0 GB, safely under the RIFF limit).
+pub(crate) const JOURNAL_PART_MAX_FRAMES: u64 = 500_000_000;
+
+/// `first` for part 1, `<stem>.part<N>.wav` afterwards.
+pub(crate) fn journal_part_path(first: &Path, index: usize) -> PathBuf {
+    if index <= 1 {
+        return first.to_path_buf();
+    }
+    let stem = first
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("take");
+    match first.parent() {
+        Some(dir) => dir.join(format!("{stem}.part{index}.wav")),
+        None => PathBuf::from(format!("{stem}.part{index}.wav")),
+    }
+}
+
+/// All parts of a journal starting at `first`, in order (discovered by
+/// scanning for `<stem>.part<N>.wav` siblings).
+pub(crate) fn journal_parts_for(first: &Path) -> Vec<PathBuf> {
+    let mut parts = vec![first.to_path_buf()];
+    let stem = first
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or_default()
+        .to_owned();
+    if let Some(dir) = first.parent()
+        && let Ok(entries) = std::fs::read_dir(dir)
+    {
+        let mut numbered: Vec<(usize, PathBuf)> = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let Some(rest) = name
+                .strip_prefix(&stem)
+                .and_then(|rest| rest.strip_prefix(".part"))
+            else {
+                continue;
+            };
+            let Some((num, _)) = rest.split_once(".wav") else {
+                continue;
+            };
+            if let Ok(index) = num.parse::<usize>() {
+                numbered.push((index, path));
+            }
+        }
+        numbered.sort_by_key(|(index, _)| *index);
+        parts.extend(numbered.into_iter().map(|(_, path)| path));
+    }
+    parts
+}
+
 /// State shared between a journal and its writer thread.
 #[derive(Default)]
 struct Shared {
@@ -12347,6 +12814,8 @@ struct Shared {
     durable: AtomicU64,
     /// 0 (open), `CLOSE_KEEP` or `CLOSE_DELETE`.
     close: std::sync::atomic::AtomicU8,
+    /// Journal WAV parts in order (part 1 first), as rolled by the writer.
+    parts: std::sync::Mutex<Vec<PathBuf>>,
 }
 
 /// The on-disk WAV left by [`TakeJournal::finish_keep`]. `error` is set when
@@ -12354,6 +12823,11 @@ struct Shared {
 /// holds whatever was made durable and is still the caller's to keep.
 pub(crate) struct FinishedJournal {
     pub(crate) path: PathBuf,
+    /// Every part of the journal in order (`path` is part 1).
+    pub(crate) parts: Vec<PathBuf>,
+    /// Interleaved samples covered by a successful file sync.
+    #[allow(dead_code)] // consumed by streamed playback (later phase)
+    pub(crate) durable_samples: u64,
     /// Every captured sample is covered by a flushed header and file sync.
     pub(crate) complete: bool,
     pub(crate) error: Option<String>,
@@ -12366,6 +12840,60 @@ impl FinishedJournal {
     pub(crate) fn remove(self) {
         let _ = std::fs::remove_file(&self.path);
     }
+}
+
+/// Durable transaction record for one finalized take, written next to its
+/// journal *before* the completion reaches the UI and deleted only after
+/// the project (or a recovery snapshot) referencing the published WAV is
+/// persisted. A crash in between leaves the manifest behind so startup
+/// recovery can move the published file — with its placement metadata —
+/// to Recovered Takes instead of stranding it unreferenced.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct RecordingManifest {
+    /// The published take WAV in the project Recordings folder.
+    pub published_path: PathBuf,
+    pub track_id: u64,
+    pub start_tick: u64,
+    pub sample_rate: u32,
+    pub loop_span: Option<(u64, u64)>,
+    pub take_offsets: Vec<f64>,
+    /// Project file the take was recorded into, when it has one.
+    pub project_path: Option<PathBuf>,
+    /// Journal parts the published file came from, in order.
+    #[serde(default)]
+    pub parts: Vec<PathBuf>,
+}
+
+/// `<journal>.manifest.json` next to the journal it belongs to.
+pub(crate) fn manifest_path_for(journal_path: &Path) -> PathBuf {
+    journal_path.with_extension("manifest.json")
+}
+
+/// The journal WAV a manifest path belongs to (`*.manifest.json` → `*.wav`).
+fn journal_path_for_manifest(manifest_path: &Path) -> PathBuf {
+    manifest_path.with_extension("wav")
+}
+
+/// Whether `path` is named like a manifest written by [`write_manifest`].
+fn is_manifest_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.ends_with(".manifest.json"))
+}
+
+/// Atomically writes `manifest` beside `journal_path`.
+pub(crate) fn write_manifest(
+    journal_path: &Path,
+    manifest: &RecordingManifest,
+) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec(manifest).map_err(std::io::Error::other)?;
+    daw_core::file_io::write_atomically(&manifest_path_for(journal_path), &bytes, true)
+}
+
+/// Reads a manifest file written by [`write_manifest`].
+pub(crate) fn read_manifest(manifest_path: &Path) -> Option<RecordingManifest> {
+    let bytes = std::fs::read(manifest_path).ok()?;
+    serde_json::from_slice(&bytes).ok()
 }
 
 /// One take's journal. Dropping it deletes the file, except while
@@ -12386,6 +12914,11 @@ pub(crate) struct TakeJournal {
     captured: usize,
     /// The writer thread is gone (I/O failure or panic): stop sending.
     dead: bool,
+    /// Test-shim state for the whole-take `sync` API (see its docs).
+    #[cfg(test)]
+    test_pending: Vec<f32>,
+    #[cfg(test)]
+    test_cursor: usize,
 }
 
 struct JournalLease {
@@ -12477,6 +13010,7 @@ impl TakeJournal {
             .write(true)
             .create_new(true)
             .open(&path)?;
+        let roll_spec = spec;
         let created = file.try_clone().and_then(|output| {
             let mut wav = hound::WavWriter::new(std::io::BufWriter::new(output), spec)
                 .map_err(std::io::Error::other)?;
@@ -12493,6 +13027,11 @@ impl TakeJournal {
         let (tx, rx) = mpsc::sync_channel::<Message>(QUEUE_DEPTH);
         let (err_tx, err_rx) = mpsc::channel::<String>();
         let shared = std::sync::Arc::new(Shared::default());
+        shared
+            .parts
+            .lock()
+            .expect("journal parts lock")
+            .push(path.clone());
         let writer_shared = std::sync::Arc::clone(&shared);
         let writer_path = path.clone();
         let writer_lease = Arc::clone(&lease);
@@ -12501,6 +13040,11 @@ impl TakeJournal {
             .spawn(move || {
                 let _lease = writer_lease;
                 let shared = writer_shared;
+                let mut file = file;
+                let initial_path = writer_path.clone();
+                let mut writer_path = writer_path;
+                let mut part_index = 1_usize;
+                let mut part_samples = 0_u64;
                 let mut wav = Some(wav);
                 let mut next_sync = Instant::now() + SYNC_INTERVAL;
                 // Ends when the owner drops the sender (close) after every
@@ -12545,6 +13089,7 @@ impl TakeJournal {
                             written += 1;
                         }
                         shared.written.fetch_add(written, Ordering::Release);
+                        part_samples += written;
                         if failure.is_none() {
                             // Patch the header on every append: it bounds
                             // crash loss to the append in flight.
@@ -12567,6 +13112,53 @@ impl TakeJournal {
                             // keep what was written; surface it.
                             let _ = err_tx.send(format!("recording journal stopped: {message}"));
                             wav = None;
+                        }
+                    }
+                    // Roll to a new part before this one approaches the
+                    // RIFF size limit; the take continues seamlessly.
+                    if wav.is_some() && part_samples / 2 >= JOURNAL_PART_MAX_FRAMES {
+                        if let Err(err) = sync_journal_file(&file, &writer_path, &shared) {
+                            let _ = err_tx.send(format!("recording journal sync failed: {err}"));
+                            wav = None;
+                        } else if let Some(finished) = wav.take() {
+                            if let Err(err) = finished.finalize() {
+                                let _ = err_tx
+                                    .send(format!("recording journal finalize failed: {err}"));
+                            }
+                            part_index += 1;
+                            let next_path = journal_part_path(&initial_path, part_index);
+                            let opened = std::fs::OpenOptions::new()
+                                .write(true)
+                                .create_new(true)
+                                .open(&next_path)
+                                .and_then(|new_file| {
+                                    let sync_file = new_file.try_clone()?;
+                                    let mut new_wav = hound::WavWriter::new(
+                                        std::io::BufWriter::new(new_file),
+                                        roll_spec,
+                                    )
+                                    .map_err(std::io::Error::other)?;
+                                    new_wav.flush().map_err(std::io::Error::other)?;
+                                    Ok((new_wav, sync_file))
+                                });
+                            match opened {
+                                Ok((new_wav, new_file)) => {
+                                    wav = Some(new_wav);
+                                    file = new_file;
+                                    part_samples = 0;
+                                    shared
+                                        .parts
+                                        .lock()
+                                        .expect("journal parts lock")
+                                        .push(next_path.clone());
+                                    writer_path = next_path;
+                                }
+                                Err(err) => {
+                                    let _ =
+                                        err_tx.send(format!("recording journal stopped: {err}"));
+                                    wav = None;
+                                }
+                            }
                         }
                     }
                     shared.in_flight.fetch_sub(1, Ordering::AcqRel);
@@ -12594,6 +13186,14 @@ impl TakeJournal {
                 // A panic-unwinding owner leaves `CLOSE_KEEP`: keep
                 // the file (and its unlocked sidecar) for recovery.
                 if shared.close.load(Ordering::Acquire) == CLOSE_DELETE {
+                    let parts = shared
+                        .parts
+                        .lock()
+                        .map(|parts| parts.clone())
+                        .unwrap_or_default();
+                    for part in parts {
+                        let _ = std::fs::remove_file(part);
+                    }
                     let _ = std::fs::remove_file(&writer_path);
                 }
             })?;
@@ -12607,41 +13207,61 @@ impl TakeJournal {
             sent: 0,
             captured: 0,
             dead: false,
+            #[cfg(test)]
+            test_pending: Vec::new(),
+            #[cfg(test)]
+            test_cursor: 0,
         })
     }
 
-    /// Mirrors `samples[already sent..]` (the take only ever grows) in
-    /// [`CHUNK_SAMPLES`] pieces, while fewer than [`QUEUE_DEPTH`] are
-    /// waiting. Never blocks and never copies more than it can hand over:
-    /// under backpressure the unsent tail simply waits in the take. Returns
-    /// an error once if the writer thread has gone away, so the caller can
-    /// stop claiming the take is protected.
-    pub(crate) fn sync(&mut self, samples: &[f32]) -> Option<String> {
+    /// Hands the caller's not-yet-journaled tail (`pending`, drained in
+    /// place) to the writer in [`CHUNK_SAMPLES`] pieces, while fewer than
+    /// [`QUEUE_DEPTH`] are waiting. Never blocks and never copies more
+    /// than it can hand over: under backpressure the unsent tail stays in
+    /// `pending`. Returns an error once if the writer thread has gone
+    /// away, so the caller can stop claiming the take is protected.
+    pub(crate) fn append_pending(&mut self, pending: &mut Vec<f32>) -> Option<String> {
         use std::sync::atomic::Ordering;
-        self.captured = samples.len();
         if self.dead {
             return None;
         }
         let tx = self.tx.as_ref()?;
-        while self.sent < samples.len()
-            && self.shared.in_flight.load(Ordering::Acquire) < QUEUE_DEPTH
-        {
-            let end = (self.sent + CHUNK_SAMPLES).min(samples.len());
+        while !pending.is_empty() && self.shared.in_flight.load(Ordering::Acquire) < QUEUE_DEPTH {
+            let n = CHUNK_SAMPLES.min(pending.len());
+            let chunk: Vec<f32> = pending.drain(..n).collect();
             self.shared.in_flight.fetch_add(1, Ordering::AcqRel);
-            match tx.try_send(Message::Append(samples[self.sent..end].to_vec())) {
-                Ok(()) => self.sent = end,
-                Err(mpsc::TrySendError::Full(_)) => {
+            match tx.try_send(Message::Append(chunk)) {
+                Ok(()) => self.sent += n,
+                Err(mpsc::TrySendError::Full(Message::Append(chunk))) => {
                     self.shared.in_flight.fetch_sub(1, Ordering::AcqRel);
+                    pending.splice(0..0, chunk);
                     break;
                 }
-                Err(mpsc::TrySendError::Disconnected(_)) => {
+                Err(mpsc::TrySendError::Disconnected(Message::Append(chunk))) => {
                     self.shared.in_flight.fetch_sub(1, Ordering::AcqRel);
+                    pending.splice(0..0, chunk);
                     self.dead = true;
+                    self.captured = self.sent + pending.len();
                     return Some("recording journal stopped: the journal writer exited".to_owned());
                 }
             }
         }
+        self.captured = self.sent + pending.len();
         None
+    }
+
+    /// Test shim keeping the old whole-take `sync(&samples)` semantics:
+    /// feeds the not-yet-seen tail of `samples` through
+    /// [`Self::append_pending`], retaining any backpressured remainder.
+    #[cfg(test)]
+    pub(crate) fn sync(&mut self, samples: &[f32]) -> Option<String> {
+        let from = self.test_cursor.min(samples.len());
+        self.test_pending.extend_from_slice(&samples[from..]);
+        self.test_cursor = samples.len();
+        let mut pending = std::mem::take(&mut self.test_pending);
+        let result = self.append_pending(&mut pending);
+        self.test_pending = pending;
+        result
     }
 
     /// Interleaved samples the queue has accepted so far.
@@ -12650,8 +13270,14 @@ impl TakeJournal {
         self.sent
     }
 
+    /// Interleaved samples the queue has accepted so far.
+    pub(crate) fn accepted_samples(&self) -> usize {
+        self.sent
+    }
+
+    /// `(captured, sent, written, patched, durable)` sample counters.
     #[cfg(test)]
-    fn progress(&self) -> (usize, usize, u64, u64, u64) {
+    pub(crate) fn progress(&self) -> (usize, usize, u64, u64, u64) {
         (
             self.captured,
             self.sent,
@@ -12682,25 +13308,104 @@ impl TakeJournal {
     /// the audio callback. If the writer already failed (disk full, thread
     /// gone) the path is still returned with the error: the file may hold a
     /// partial take and must not be deleted by the caller.
+    #[cfg(test)]
     pub(crate) fn finish_keep(mut self, samples: &[f32]) -> FinishedJournal {
+        let from = self.test_cursor.min(samples.len());
+        let mut pending = std::mem::take(&mut self.test_pending);
+        pending.extend_from_slice(&samples[from..]);
+        self.finish_keep_inner(&mut pending, None)
+    }
+
+    /// Like [`Self::finish_keep`], but gives up after `timeout`: the
+    /// writer is detached (it still owns the journal file and finishes
+    /// the header in the background under `CLOSE_KEEP`), the take is
+    /// reported incomplete with an explanatory error, and the caller
+    /// keeps its in-memory samples / parks the take. A stalled storage
+    /// device therefore cannot wedge finalization forever.
+    pub(crate) fn finish_keep_timeout(
+        self,
+        pending: &mut Vec<f32>,
+        timeout: Duration,
+    ) -> FinishedJournal {
+        self.finish_keep_inner(pending, Some(Instant::now() + timeout))
+    }
+
+    fn parts_snapshot(&self) -> Vec<PathBuf> {
+        self.shared
+            .parts
+            .lock()
+            .map(|parts| parts.clone())
+            .unwrap_or_default()
+    }
+
+    fn finish_keep_inner(
+        mut self,
+        pending: &mut Vec<f32>,
+        deadline: Option<Instant>,
+    ) -> FinishedJournal {
         use std::sync::atomic::Ordering;
-        self.captured = self.captured.max(samples.len());
+        self.captured = self.captured.max(self.sent + pending.len());
         let mut error = self.err_rx.try_recv().ok();
         if self.dead {
             error.get_or_insert_with(|| {
                 "recording journal stopped: the journal writer exited".to_owned()
             });
         }
-        while self.sent < samples.len() && !self.dead {
+        let mut timed_out = false;
+        while !pending.is_empty() && !self.dead {
             let Some(tx) = self.tx.as_ref() else {
                 break;
             };
-            let end = (self.sent + CHUNK_SAMPLES).min(samples.len());
+            if let Some(deadline) = deadline
+                && self.shared.in_flight.load(Ordering::Acquire) >= QUEUE_DEPTH
+            {
+                // Queue full and a deadline applies: poll instead of the
+                // (unstable) send_timeout, mirroring `append_pending`.
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
+            }
+            let n = CHUNK_SAMPLES.min(pending.len());
+            let chunk: Vec<f32> = pending.drain(..n).collect();
             self.shared.in_flight.fetch_add(1, Ordering::AcqRel);
-            match tx.send(Message::Append(samples[self.sent..end].to_vec())) {
-                Ok(()) => self.sent = end,
-                Err(_) => {
+            match tx.try_send(Message::Append(chunk)) {
+                Ok(()) => self.sent += n,
+                Err(mpsc::TrySendError::Full(Message::Append(chunk))) => {
                     self.shared.in_flight.fetch_sub(1, Ordering::AcqRel);
+                    match deadline {
+                        Some(deadline) => {
+                            pending.splice(0..0, chunk);
+                            if Instant::now() >= deadline {
+                                timed_out = true;
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        None => {
+                            // Unbounded finish: block on the queue.
+                            match tx.send(Message::Append(chunk)) {
+                                Ok(()) => {
+                                    self.shared.in_flight.fetch_add(1, Ordering::AcqRel);
+                                    self.sent += n;
+                                }
+                                Err(_) => {
+                                    self.dead = true;
+                                    error.get_or_insert_with(|| {
+                                        "recording journal stopped: the journal writer exited"
+                                            .to_owned()
+                                    });
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(mpsc::TrySendError::Disconnected(Message::Append(chunk))) => {
+                    self.shared.in_flight.fetch_sub(1, Ordering::AcqRel);
+                    pending.splice(0..0, chunk);
                     self.dead = true;
                     error.get_or_insert_with(|| {
                         "recording journal stopped: the journal writer exited".to_owned()
@@ -12710,10 +13415,53 @@ impl TakeJournal {
         }
         self.shared.close.store(CLOSE_KEEP, Ordering::Release);
         self.tx = None;
-        if let Some(writer) = self.writer.take()
-            && writer.join().is_err()
-        {
-            error.get_or_insert_with(|| "recording journal writer panicked".to_owned());
+        if timed_out {
+            error.get_or_insert_with(|| {
+                "recording journal writer stalled: finalization timed out; \
+                 the take was parked and the writer was detached"
+                    .to_owned()
+            });
+            // Detach: the writer keeps finishing the journal (CLOSE_KEEP)
+            // in the background; dropping the handle never blocks.
+            drop(self.writer.take());
+            return FinishedJournal {
+                path: self.path.clone(),
+                parts: self.parts_snapshot(),
+                durable_samples: self.shared.durable.load(Ordering::Acquire),
+                complete: false,
+                error,
+                _lease: self.lease.take(),
+            };
+        }
+        if let Some(writer) = self.writer.take() {
+            let stalled = match deadline {
+                Some(deadline) => {
+                    while !writer.is_finished() && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    !writer.is_finished()
+                }
+                None => false,
+            };
+            if stalled {
+                error.get_or_insert_with(|| {
+                    "recording journal writer stalled: finalization timed out; \
+                     the take was parked and the writer was detached"
+                        .to_owned()
+                });
+                drop(writer);
+                return FinishedJournal {
+                    path: self.path.clone(),
+                    parts: self.parts_snapshot(),
+                    durable_samples: self.shared.durable.load(Ordering::Acquire),
+                    complete: false,
+                    error,
+                    _lease: self.lease.take(),
+                };
+            }
+            if writer.join().is_err() {
+                error.get_or_insert_with(|| "recording journal writer panicked".to_owned());
+            }
         }
         // The writer reports the first I/O failure it hit (if any).
         if let Ok(message) = self.err_rx.try_recv() {
@@ -12725,6 +13473,8 @@ impl TakeJournal {
             && error.is_none();
         FinishedJournal {
             path: self.path.clone(),
+            parts: self.parts_snapshot(),
+            durable_samples: self.shared.durable.load(Ordering::Acquire),
             complete,
             error,
             _lease: self.lease.take(),
@@ -12739,6 +13489,8 @@ impl TakeJournal {
         self.writer.take();
         FinishedJournal {
             path: self.path.clone(),
+            parts: self.parts_snapshot(),
+            durable_samples: self.shared.durable.load(Ordering::Acquire),
             complete: false,
             error: self.err_rx.try_recv().ok(),
             _lease: self.lease.take(),
@@ -12747,8 +13499,9 @@ impl TakeJournal {
 
     /// Finishes the journal, keeping the file (tests and recovery checks).
     #[cfg(test)]
-    fn close_keep(self) -> PathBuf {
-        self.finish_keep(&[]).path
+    fn close_keep(mut self) -> PathBuf {
+        let mut pending = std::mem::take(&mut self.test_pending);
+        self.finish_keep_inner(&mut pending, None).path
     }
 }
 
@@ -12868,33 +13621,77 @@ pub(crate) fn recover_orphans(journal: &Path, recovered: &Path) -> Vec<PathBuf> 
     let Ok(entries) = std::fs::read_dir(journal) else {
         return Vec::new();
     };
+    let entries: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
     let mut moved = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
+    // Transaction manifests first: a published take whose placement never
+    // reached a persisted project still sits in the project Recordings
+    // folder, outside this directory. Move it (with its manifest as a
+    // placement sidecar) into Recovered Takes.
+    for manifest_path in entries.iter().filter(|path| is_manifest_path(path)) {
+        let Some(manifest) = read_manifest(manifest_path) else {
+            continue;
+        };
+        if !manifest.published_path.exists() {
+            // Nothing left to recover; the journal (if any) is handled by
+            // the loop below.
+            let _ = std::fs::remove_file(manifest_path);
+            continue;
+        }
+        let journal_path = journal_path_for_manifest(manifest_path);
+        if journal_path.exists() && journal_lock(&journal_path).is_none() {
+            continue; // a live session owns this take
+        }
+        let Some(name) = manifest
+            .published_path
+            .file_name()
+            .and_then(|name| name.to_str())
+        else {
+            continue;
+        };
+        if let Ok(target) =
+            daw_core::file_io::move_file_unique(&manifest.published_path, recovered, name)
+        {
+            if let Ok(bytes) = std::fs::read(manifest_path) {
+                let _ = daw_core::file_io::write_atomically(
+                    &target.path.with_extension("manifest.json"),
+                    &bytes,
+                    true,
+                );
+            }
+            let _ = std::fs::remove_file(manifest_path);
+            if journal_path.exists() {
+                let _ = std::fs::remove_file(&journal_path);
+                let _ = std::fs::remove_file(journal_path.with_extension("lock"));
+            }
+            moved.push(target.path);
+        }
+    }
+    for path in &entries {
         if path.extension().is_none_or(|ext| ext != "wav") {
             continue;
         }
+        let path = path.as_path();
         // Liveness by OS lock (see `journal_lock`): a sidecar we cannot
         // lock belongs to a running OverDAW — or to another OverDAW that is
         // recovering this very journal right now. The lock is always taken
         // (created if a crash left none), so two recovering instances can
         // never both publish the same take. It is held until this journal
         // is fully handled.
-        let Some(_probe_lock) = journal_lock(&path) else {
+        let Some(_probe_lock) = journal_lock(path) else {
             continue;
         };
         if !path.exists() {
             // Another instance finished it while we waited for the lock.
             continue;
         }
-        let frames = match repair_wav_header_from_file_len(&path) {
+        let frames = match repair_wav_header_from_file_len(path) {
             Ok(frames) => frames,
             // Unreadable or damaged beyond repair: never delete what might
             // be someone's take; leave it for a manual look.
             Err(_) => continue,
         };
         if frames == 0 {
-            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(path);
             continue;
         }
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
@@ -12903,7 +13700,7 @@ pub(crate) fn recover_orphans(journal: &Path, recovered: &Path) -> Vec<PathBuf> 
         // Atomic no-clobber publication (never replaces an earlier
         // recovered take, even against a concurrent writer); the journal
         // is removed only once the recovered copy is in place.
-        if let Ok(target) = daw_core::file_io::move_file_unique(&path, recovered, name) {
+        if let Ok(target) = daw_core::file_io::move_file_unique(path, recovered, name) {
             moved.push(target.path);
         }
     }
@@ -12968,6 +13765,29 @@ mod tests {
                 .error
                 .as_deref()
                 .is_some_and(|e| e.contains("journal")),
+            "{:?}",
+            finished.error
+        );
+    }
+
+    #[test]
+    fn finish_keep_timeout_detaches_instead_of_blocking_on_a_stalled_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut journal, _rx) = stalled_journal(dir.path());
+        // Fill the queue so the next send blocks, then finish with a
+        // short deadline: must give up, detach, and report incomplete.
+        let take: Vec<f32> = (0..(QUEUE_DEPTH + 2) * CHUNK_SAMPLES)
+            .map(|i| i as f32)
+            .collect();
+        assert!(journal.sync(&take).is_none());
+        let mut pending = std::mem::take(&mut journal.test_pending);
+        let finished = journal.finish_keep_timeout(&mut pending, Duration::from_millis(50));
+        assert!(!finished.complete);
+        assert!(
+            finished
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("timed out")),
             "{:?}",
             finished.error
         );
@@ -13062,6 +13882,59 @@ mod tests {
         );
         assert_eq!(repair_wav_header_from_file_len(&path).unwrap(), 2400);
         assert_eq!(hound::WavReader::open(&path).unwrap().duration(), 2400);
+    }
+
+    #[test]
+    fn manifest_reconciles_a_published_take_into_recovered_takes() {
+        // Crash window: the WAV was published into the project Recordings
+        // folder but placement never reached a persisted project. The
+        // manifest (still in the journal dir) must rescue the published
+        // file, with its placement metadata, into Recovered Takes.
+        let dir = tempfile::tempdir().unwrap();
+        let journal_dir = dir.path().join("journal");
+        let recovered = dir.path().join("recovered");
+        let recordings = dir.path().join("Recordings");
+        std::fs::create_dir_all(&journal_dir).unwrap();
+        std::fs::create_dir_all(&recordings).unwrap();
+        let published = recordings.join("Vox 123.wav");
+        {
+            let spec = hound::WavSpec {
+                channels: 2,
+                sample_rate: 8_000,
+                bits_per_sample: 32,
+                sample_format: hound::SampleFormat::Float,
+            };
+            let mut writer = hound::WavWriter::create(&published, spec).unwrap();
+            for sample in [0.5_f32, 0.5, 0.25, 0.25] {
+                writer.write_sample(sample).unwrap();
+            }
+            writer.finalize().unwrap();
+        }
+        let journal_path = journal_dir.join("Vox 999-1-0.wav");
+        let manifest = RecordingManifest {
+            published_path: published.clone(),
+            track_id: 42,
+            start_tick: 1920,
+            sample_rate: 8_000,
+            loop_span: Some((0, 3840)),
+            take_offsets: vec![0.0],
+            project_path: None,
+            parts: Vec::new(),
+        };
+        write_manifest(&journal_path, &manifest).unwrap();
+
+        let moved = recover_orphans(&journal_dir, &recovered);
+        assert_eq!(moved.len(), 1);
+        assert_eq!(read(&moved[0]), vec![0.5, 0.5, 0.25, 0.25]);
+        assert!(!published.exists(), "published file moved, not copied");
+        assert!(
+            !manifest_path_for(&journal_path).exists(),
+            "consumed manifest removed from the journal dir"
+        );
+        let sidecar = moved[0].with_extension("manifest.json");
+        let recovered_manifest = read_manifest(&sidecar).expect("placement sidecar survives");
+        assert_eq!(recovered_manifest.track_id, 42);
+        assert_eq!(recovered_manifest.start_tick, 1920);
     }
 
     #[test]
@@ -13239,6 +14112,8 @@ mod tests {
             sent: 0,
             captured: 0,
             dead: false,
+            test_pending: Vec::new(),
+            test_cursor: 0,
         };
         (journal, rx)
     }

@@ -1,12 +1,12 @@
 # OverDAW AI Studio context - Workspace manifests, build scripts and CI
 
-Generated: 2026-12-11 14:38
+Generated: 2026-12-11 21:56
 Repository: https://github.com/haydawgg/over_daw.git
-Commit: 587a62c (main)
-Working tree: clean tracked tree (untracked files ignored)
+Commit: 1fd465d (main)
+Working tree: modified tracked files (packs contain the working tree)
 
 Contents (10 files):
-- `Cargo.toml` (40 lines, 1.1 KB)
+- `Cargo.toml` (41 lines, 1.1 KB)
 - `.gitignore` (4 lines, 0.0 KB)
 - `.github/workflows/ci.yml` (82 lines, 3.7 KB)
 - `scripts/build-overdaw-clap.ps1` (15 lines, 0.7 KB)
@@ -21,7 +21,7 @@ Every file is verbatim. It starts after a `### FILE` heading and a four-backtick
 
 ---
 
-### FILE `Cargo.toml` (40 lines, 1.1 KB)
+### FILE `Cargo.toml` (41 lines, 1.1 KB)
 
 ````toml
 [workspace]
@@ -58,6 +58,7 @@ eframe = "0.38"
 egui = "0.38"
 assert_no_alloc = "1.1"
 tempfile = "3.27"
+memmap2 = "0.9"
 same-file = "1.0"
 rfd = "0.17"
 directories = "6.0.0"
