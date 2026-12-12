@@ -129,12 +129,19 @@ fn save_stem_audio(
     audio: &AudioBuffer,
     slug: &str,
     stamp: u64,
-) -> Option<std::path::PathBuf> {
-    let dir = config.audio_staging_dir.as_ref()?.join("stems");
+) -> std::result::Result<Option<std::path::PathBuf>, String> {
+    // No staging dir configured (or a degenerate empty stem) is an
+    // expected no-op, not a failure; actual I/O failures are reported
+    // so the caller can surface them as pipeline warnings instead of
+    // silently losing the stem audio the review step relies on.
+    let Some(dir) = config.audio_staging_dir.as_ref().map(|d| d.join("stems")) else {
+        return Ok(None);
+    };
     if audio.frames() == 0 || audio.sample_rate == 0 {
-        return None;
+        return Ok(None);
     }
-    std::fs::create_dir_all(&dir).ok()?;
+    std::fs::create_dir_all(&dir)
+        .map_err(|err| format!("could not create {}: {err}", dir.display()))?;
     let path = dir.join(format!("{slug}-{stamp}-{}.wav", slugify(kind.label())));
     let left = &audio.channels[0];
     let right = audio.channels.get(1).unwrap_or(left);
@@ -143,8 +150,9 @@ fn save_stem_audio(
         interleaved.push(l);
         interleaved.push(r);
     }
-    crate::audio_input::write_recording_wav(&path, audio.sample_rate, &interleaved).ok()?;
-    Some(path)
+    crate::audio_input::write_recording_wav(&path, audio.sample_rate, &interleaved)
+        .map_err(|err| format!("could not write {}: {err}", path.display()))?;
+    Ok(Some(path))
 }
 
 fn rhythm_mix(stems: &[super::Stem]) -> Option<AudioBuffer> {
@@ -357,7 +365,20 @@ pub fn run_pipeline(
         let role = InstrumentRole::classify(stem.kind, &profile);
         // Batch 2: persist the isolated stem audio (and, for drums, a sampled
         // kit) while the buffers are still alive, for the review step.
-        let audio_stem_path = save_stem_audio(config, stem.kind, &stem.audio, &slug, stamp);
+        let audio_stem_path = match save_stem_audio(config, stem.kind, &stem.audio, &slug, stamp) {
+            Ok(path) => path,
+            Err(err) => {
+                let warning = format!(
+                    "Could not save the {} stem audio for the review step: {err}",
+                    stem.kind.label()
+                );
+                if !warnings.contains(&warning) {
+                    warnings.push(warning.clone());
+                    send(PipelineProgress::Warning(warning));
+                }
+                None
+            }
+        };
         let extracted_drum_kit = match &config.audio_staging_dir {
             Some(staging) if stem.kind == StemKind::Drums => super::extract_song_drum_kit(
                 &staging.join("kits"),

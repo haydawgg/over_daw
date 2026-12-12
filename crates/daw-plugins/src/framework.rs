@@ -198,8 +198,11 @@ pub trait Kernel: Send + Sized + 'static {
     fn handles_sustain(&self) -> bool {
         false
     }
-    /// Raw MIDI controller change from the host (0..=127). Only delivered for
-    /// CC 64 on kernels that opt into [`Self::handles_sustain`].
+    /// Raw MIDI controller change from the host (0..=127). Delivered for
+    /// CC 64 on kernels that opt into [`Self::handles_sustain`], for the
+    /// standard performance CCs (1, 7, 10, 11) on every kernel, and as
+    /// CC 121 when the host resets all controllers / notes (so kernels
+    /// with internal pedal state, e.g. GmPlayer, can clear it).
     fn control_change(&mut self, _cc: u8, _value: u8) {}
     /// Copies the current effective parameter values into kernel-local
     /// state. Called before the event loop and after every parameter
@@ -647,15 +650,55 @@ impl<K: Kernel> PluginStateImpl for BuiltinMainThread<'_, K> {
         if &magic != STATE_MAGIC {
             return Err(PluginError::Message("not an OverDAW plugin preset"));
         }
+        // Buffer the whole blob first (parameters and the optional
+        // extra section) and validate it completely *before* mutating
+        // any parameter: a truncated extra must reject the load with
+        // the previous state intact, not leave half-applied params
+        // behind a silently-ignored read failure.
         let mut word = [0_u8; 4];
         input.read_exact(&mut word)?;
         let count = u32::from_le_bytes(word).min(1024);
+        let mut buffered_params: Vec<(u32, [u8; 8])> = Vec::with_capacity(count as usize);
         for _ in 0..count {
             let mut value = [0_u8; 8];
             input.read_exact(&mut word)?;
             input.read_exact(&mut value)?;
+            buffered_params.push((u32::from_le_bytes(word), value));
+        }
+        // Optional trailing extra section (older blobs simply end above).
+        // A blob without an extra section leaves any loaded extra untouched:
+        // param-only presets must not clear e.g. a sampler's loaded sample.
+        let mut extra_magic = [0_u8; 4];
+        let mut filled = 0_usize;
+        while filled < extra_magic.len() {
+            match input.read(&mut extra_magic[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(err) => return Err(err.into()),
+            }
+        }
+        let mut extra_bytes: Option<Vec<u8>> = None;
+        if filled == extra_magic.len() && &extra_magic == EXTRA_MAGIC {
+            let mut len_bytes = [0_u8; 4];
+            input.read_exact(&mut len_bytes)?;
+            let len = u32::from_le_bytes(len_bytes) as usize;
+            if len > 64 * 1024 * 1024 {
+                return Err(PluginError::Message(
+                    "plug-in state extra section is too large",
+                ));
+            }
+            let mut bytes = vec![0_u8; len];
+            input.read_exact(&mut bytes)?;
+            extra_bytes = Some(bytes);
+        } else if filled != 0 && filled != extra_magic.len() {
+            return Err(PluginError::Message(
+                "plug-in state is truncated (partial extra header)",
+            ));
+        }
+        // The blob is whole: now apply it.
+        for (id, value) in buffered_params {
             // Unknown ids come from newer versions; skip them so old builds still load the rest.
-            if let Some((index, spec)) = K::INFO.spec(u32::from_le_bytes(word)) {
+            if let Some((index, spec)) = K::INFO.spec(id) {
                 self.shared
                     .set(index, spec.clamp(f64::from_le_bytes(value)));
             }
@@ -663,33 +706,19 @@ impl<K: Kernel> PluginStateImpl for BuiltinMainThread<'_, K> {
         if let Some(host_params) = &self.host_params {
             host_params.rescan(&self.host, ParamRescanFlags::VALUES);
         }
-        // Optional trailing extra section (older blobs simply end above).
-        // A blob without an extra section leaves any loaded extra untouched:
-        // param-only presets must not clear e.g. a sampler's loaded sample.
-        let mut magic = [0_u8; 4];
-        if input.read_exact(&mut magic).is_ok() && &magic == EXTRA_MAGIC {
-            let mut len_bytes = [0_u8; 4];
-            if input.read_exact(&mut len_bytes).is_ok() {
-                let len = u32::from_le_bytes(len_bytes) as usize;
-                if len <= 64 * 1024 * 1024 {
-                    let mut bytes = vec![0_u8; len];
-                    if input.read_exact(&mut bytes).is_ok() {
-                        // Kernels consume extra only at activation, so a
-                        // changed extra section must re-activate the plug-in
-                        // (in-place/live state loads otherwise stay silent) —
-                        // unless the kernel can apply the change live.
-                        if !self.shared.extra_equals(&bytes) {
-                            let mut live = [0_u8; LIVE_EXTRA_BYTES];
-                            let live_ok =
-                                K::live_extra_delta(&self.shared.extra_bytes(), &bytes, &mut live);
-                            self.shared.set_extra(bytes);
-                            if live_ok {
-                                self.shared.live.publish(&live);
-                            } else if self.shared.active.load(Ordering::Acquire) {
-                                self.host.request_restart();
-                            }
-                        }
-                    }
+        if let Some(bytes) = extra_bytes {
+            // Kernels consume extra only at activation, so a
+            // changed extra section must re-activate the plug-in
+            // (in-place/live state loads otherwise stay silent) —
+            // unless the kernel can apply the change live.
+            if !self.shared.extra_equals(&bytes) {
+                let mut live = [0_u8; LIVE_EXTRA_BYTES];
+                let live_ok = K::live_extra_delta(&self.shared.extra_bytes(), &bytes, &mut live);
+                self.shared.set_extra(bytes);
+                if live_ok {
+                    self.shared.live.publish(&live);
+                } else if self.shared.active.load(Ordering::Acquire) {
+                    self.host.request_restart();
                 }
             }
         }
@@ -1031,6 +1060,9 @@ fn handle_event<K: Kernel>(
                     // A match-all note-off is a panic, not 128 pedal latches:
                     // clear the pedal and release every key immediately.
                     clear_pedal(damper, sustained);
+                    // Kernels with their own pedal state (GmPlayer) must
+                    // clear it too, or sustained notes outlive the panic.
+                    kernel.control_change(121, 0);
                     (0..128).for_each(|key| kernel.note_off(key as u8));
                 }
             },
@@ -1085,6 +1117,7 @@ fn handle_event<K: Kernel>(
                         // off, bend centered.
                         release_sustained(kernel, sustained);
                         clear_pedal(damper, sustained);
+                        kernel.control_change(121, 0);
                         kernel.pitch_bend(0.0);
                     }
                     0xB0 if data1 == 120 => {
@@ -1093,7 +1126,14 @@ fn handle_event<K: Kernel>(
                     }
                     0xB0 if data1 == 123 => {
                         clear_pedal(damper, sustained);
+                        kernel.control_change(121, 0);
                         (0..128).for_each(|key| kernel.note_off(key));
+                    }
+                    0xB0 if matches!(data1, 1 | 7 | 10 | 11) => {
+                        // Standard performance controllers (mod wheel,
+                        // volume, pan, expression): forward to the kernel
+                        // instead of dropping them on the floor.
+                        kernel.control_change(data1, data2 & 0x7F);
                     }
                     _ => {}
                 }

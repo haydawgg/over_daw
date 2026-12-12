@@ -444,7 +444,8 @@ fn transcribe_muscriptor_onnx(
             .try_extract_tensor::<f32>()
             .map_err(|e| msg(format!("MuScriptor prefix extract failed: {e}")))?;
         let prefix_dims: Vec<i64> = prefix_shape.iter().copied().collect();
-        let prefix_vec = prefix_data.to_vec();
+        // Borrowed straight into the first LM step below (no copy): the
+        // conditioner outputs live until the decode loop finishes.
 
         // 2. LM Prefill with tie prologue + greedy KV-cache decode loop.
         let prologue = build_tie_prologue(&active);
@@ -468,7 +469,7 @@ fn transcribe_muscriptor_onnx(
 
                 let empty_prefix: [f32; 0] = [];
                 let (p_shape, p_slice): (Vec<i64>, &[f32]) = if first_step {
-                    (prefix_dims.clone(), prefix_vec.as_slice())
+                    (prefix_dims.clone(), prefix_data)
                 } else {
                     (vec![1, 0, 768], &empty_prefix)
                 };
@@ -514,10 +515,19 @@ fn transcribe_muscriptor_onnx(
                 let (nv_shape, nv_data) = lm_out[2]
                     .try_extract_tensor::<f32>()
                     .map_err(|e| msg(format!("MuScriptor present_v failed: {e}")))?;
-                past_k_dims = nk_shape.iter().copied().collect();
-                past_v_dims = nv_shape.iter().copied().collect();
-                past_k = nk_data.to_vec();
-                past_v = nv_data.to_vec();
+                past_k_dims.clear();
+                past_k_dims.extend(nk_shape.iter().copied());
+                past_v_dims.clear();
+                past_v_dims.extend(nv_shape.iter().copied());
+                // Reuse the pre-allocated KV buffers across tokens: the
+                // previous step's SessionOutputs borrow the session, so
+                // they cannot be held and fed back directly, but
+                // clear+extend keeps the capacity and avoids a fresh
+                // whole-cache allocation (and copy) every token.
+                past_k.clear();
+                past_k.extend_from_slice(nk_data);
+                past_v.clear();
+                past_v.extend_from_slice(nv_data);
                 first_step = false;
                 Ok(next_tok)
             })?;
