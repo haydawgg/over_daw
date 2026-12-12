@@ -165,7 +165,6 @@ $Groups = @(
             'audit/REMEDIATION-2026-12-11-pass2.md'
             'audit/REMEDIATION-2026-12-11-pass3.md'
             'audit/REMEDIATION-2026-12-11-pass4.md'
-            'audit/REMEDIATION-2026-12-12-pass5.md'
             'audit/DESIGN-routing-plan.md'
             'audit/DESIGN-plugin-isolation.md'
             'audit/DESIGN-streaming-io.md'
@@ -238,8 +237,6 @@ $Groups = @(
         Files = @(
             'crates/daw-engine/src/clap_host.rs'
             'crates/daw-engine/src/plugin_isolation.rs'
-            'crates/daw-engine/src/child_host.rs'
-            'crates/daw-engine/src/bin/overdaw-plugin-host.rs'
             'crates/daw-engine/src/audio_file.rs'
             'crates/daw-engine/src/audio_input.rs'
             'crates/daw-engine/src/audio_edit.rs'
