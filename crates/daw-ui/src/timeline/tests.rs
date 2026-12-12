@@ -10,6 +10,7 @@ fn run_timeline_frame(
     events: Vec<egui::Event>,
 ) -> (TimelineOutput, egui::FullOutput) {
     let cache = AudioBufferCache::default();
+    let playhead = project.transport.playhead_tick;
     let mut out = TimelineOutput::default();
     let mut frame = ctx.run_ui(
         egui::RawInput {
@@ -29,7 +30,7 @@ fn run_timeline_frame(
                 selected_track,
                 selected_clip,
                 focus,
-                0,
+                playhead,
                 8,
                 None,
                 None,
@@ -1683,5 +1684,71 @@ fn clip_tracks_context_menu_targets_right_clicked_audio() {
             labels.iter().any(|label| label.trim() == id.menu_label()),
             "{labels:?}"
         );
+    }
+}
+
+#[test]
+fn split_then_duplicate_selects_the_copy_and_leaves_hidden_tracks_untouched() {
+    for zoom in [60.0, 120.0] {
+        let ctx = egui::Context::default();
+        let mut view = TimelineView {
+            pixels_per_beat: zoom,
+            ..Default::default()
+        };
+        let mut project = crate::empty_project();
+        let track = project.tracks[0].id;
+        let clip = project.add_clip(track, "Phrase", 0, 1920).unwrap();
+        project.add_note(track, clip, 60, 100, 0, 480).unwrap();
+        project.add_note(track, clip, 64, 95, 1080, 480).unwrap();
+        let group = project.add_group_track("Backing").unwrap();
+        let hidden = project.add_track("Hidden").unwrap();
+        assert!(project.set_output_bus(hidden, Some(group)));
+        project.add_clip(hidden, "Backing", 0, 1920).unwrap();
+        let untouched = project.track(hidden).unwrap().clips.clone();
+        view.collapsed_groups.insert(group);
+        project.transport.playing = true;
+        project.transport.playhead_tick = 960;
+        let mut selected_track = Some(track);
+        let mut selected_clip = Some(SelectedClip::Midi(clip));
+        let mut focus = EditorFocus::Timeline;
+        for key in [None, Some(egui::Key::E), Some(egui::Key::D)] {
+            let events = key
+                .into_iter()
+                .map(|key| egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::COMMAND,
+                })
+                .collect();
+            let (out, _) = run_timeline_frame(
+                &ctx,
+                &mut view,
+                &mut project,
+                &mut selected_track,
+                &mut selected_clip,
+                &mut focus,
+                events,
+            );
+            if key.is_some() {
+                assert!(out.sequence_dirty && out.discrete_edited);
+                let last = project.track(track).unwrap().clips.last().unwrap();
+                assert_eq!(selected_clip, Some(SelectedClip::Midi(last.id)));
+                assert_eq!(view.selection, vec![(track, selected_clip.unwrap())]);
+            }
+        }
+        let clips = &project.track(track).unwrap().clips;
+        assert_eq!(clips.len(), 3);
+        for (i, clip) in clips.iter().enumerate() {
+            assert_eq!((clip.start_tick, clip.length_ticks), (960 * i as u64, 960));
+            assert_eq!(clip.notes.len(), 1);
+            let note = clip.notes[0];
+            assert_eq!(
+                (note.pitch, note.start_tick),
+                if i == 0 { (60, 0) } else { (64, 120) }
+            );
+        }
+        assert_eq!(project.track(hidden).unwrap().clips, untouched);
     }
 }

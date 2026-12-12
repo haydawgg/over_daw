@@ -205,6 +205,12 @@ impl AudioTake {
         }
     }
 
+    fn append_first_drain(&mut self, fresh: &[f32], elapsed: u64) {
+        let keep = elapsed.min((fresh.len() / 2) as u64) as usize * 2;
+        self.append_interleaved(&fresh[fresh.len() - keep..]);
+        self.started = elapsed > 0;
+    }
+
     /// Drains completed live-waveform buckets.
     fn take_peaks(&mut self) -> Vec<f32> {
         std::mem::take(&mut self.peaks_done)
@@ -272,7 +278,7 @@ fn apply_drained_raw(
     raw_channels: usize,
     map: daw_engine::InputChannelMap,
     dropped: u64,
-    elapsed_frames: usize,
+    elapsed_frames: u64,
 ) {
     let mut fresh = Vec::new();
     daw_engine::demux_interleaved(raw, raw_channels, map, &mut fresh);
@@ -280,10 +286,8 @@ fn apply_drained_raw(
         take.append_interleaved(&fresh);
         take.pad_dropped(dropped);
     } else {
-        let keep = (elapsed_frames * 2).min(fresh.len());
-        take.append_interleaved(&fresh[fresh.len() - keep..]);
+        take.append_first_drain(&fresh, elapsed_frames);
         take.dropped_seen = dropped;
-        take.started = true;
     }
     // Residual-drain path has no status surface; re-queue any failure
     // so the next live sync surfaces it.
@@ -799,6 +803,7 @@ impl DawApp {
             track_id: _,
         } = session;
         let RecordPhase::Recording {
+            start_tick,
             loop_len_ticks,
             wrap_count,
             last_raw_tick,
@@ -814,14 +819,30 @@ impl DawApp {
             && *last_raw_tick - playhead >= (*loop_len_ticks / 8).max(1)
         {
             *wrap_count += 1;
-            if audio.is_some() {
-                let frames = audio.as_ref().map_or(0, |take| take.captured_frames());
-                audio_pass_frames.push(frames as usize);
-            }
-            // Extra takes stamp their own pass frames so loop-pass takes
-            // stay aligned across every recorded track, not just the primary.
-            for (_, extra) in &mut self.recording.extra_audio {
-                extra.pass_frames.push(extra.captured_frames() as usize);
+            if let Some(primary) = audio {
+                // A poll observes a wrap *after* draining input. The drain
+                // may already include part of the next pass. Stamp the
+                // actual loop edge, using the locked tempo and input rate.
+                let region = self.project.transport.loop_region;
+                let tempo = self.project.tempo_map();
+                let boundary = |take: &AudioTake| {
+                    if region.enabled
+                        && region.is_valid()
+                        && region.start_tick == *start_tick
+                        && region.length_ticks() == *loop_len_ticks
+                    {
+                        let begin = tempo.tick_to_sample(region.start_tick, take.sample_rate);
+                        let end = tempo.tick_to_sample(region.end_tick, take.sample_rate);
+                        let frames = end.saturating_sub(begin).saturating_mul(*wrap_count);
+                        usize::try_from(frames).unwrap_or(usize::MAX)
+                    } else {
+                        take.captured_frames() as usize
+                    }
+                };
+                audio_pass_frames.push(boundary(primary));
+                for (_, extra) in &mut self.recording.extra_audio {
+                    extra.pass_frames.push(boundary(extra));
+                }
             }
         }
         *last_raw_tick = playhead;
@@ -1636,9 +1657,9 @@ impl DawApp {
     /// recording). The first drain after recording starts keeps only the audio since the
     /// start tick.
     fn capture_audio_input(&mut self) {
-        let now_tick = self.tick_at_ns(monotonic_ns());
+        let now_ns = monotonic_ns();
         let tempo = self.project.tempo_map();
-        let engine_playing = self.latest_telemetry.as_ref().is_some_and(|t| t.playing);
+        let clock = self.latest_telemetry.as_ref().filter(|t| t.playing);
         let primary_map = self
             .recording
             .session
@@ -1678,10 +1699,11 @@ impl DawApp {
         let mut journal_errors: Vec<String> = Vec::new();
         match phase {
             RecordPhase::CountIn { .. } | RecordPhase::PreRoll { .. } => input.discard(),
-            // Playback was requested but the engine has not started yet: nothing is being
-            // recorded against the timeline, so don't start the take.
-            RecordPhase::Recording { .. } if !engine_playing => input.discard(),
             RecordPhase::Recording { start_tick, .. } => {
+                let Some(clock) = clock else {
+                    input.discard();
+                    return;
+                };
                 let start_tick = *start_tick;
                 let dropped = input.dropped_frames();
                 let mut raw = Vec::new();
@@ -1696,14 +1718,16 @@ impl DawApp {
                         // first, gap after it).
                         take.pad_dropped(dropped);
                     } else {
-                        let elapsed = tempo
-                            .tick_to_sample(now_tick, take.sample_rate)
-                            .saturating_sub(tempo.tick_to_sample(start_tick, take.sample_rate));
-                        let keep = (elapsed as usize * 2).min(fresh.len());
-                        take.append_interleaved(&fresh[fresh.len() - keep..]);
+                        let elapsed = capture_elapsed_frames(
+                            clock,
+                            now_ns,
+                            &tempo,
+                            start_tick,
+                            take.sample_rate,
+                        );
+                        take.append_first_drain(&fresh, elapsed);
                         // Drops before the trimmed start are irrelevant.
                         take.dropped_seen = dropped;
-                        take.started = true;
                     }
                     // Every take mirrors every drain; each failure is
                     // reported (once) rather than only the first.
@@ -1802,12 +1826,18 @@ impl DawApp {
             .enumerate()
             .map(|(index, (track_id, _))| (index, self.input_map_for_track(*track_id)))
             .collect();
-        let now_tick = self.tick_at_ns(monotonic_ns());
+        // Stop can precede the first UI drain. Use the same sample clock
+        // as normal capture, even for a take shorter than a screen refresh.
+        let now_ns = monotonic_ns();
         let tempo = self.project.tempo_map();
         let elapsed_frames = |sample_rate: u32| {
-            tempo
-                .tick_to_sample(now_tick, sample_rate)
-                .saturating_sub(tempo.tick_to_sample(start_tick, sample_rate)) as usize
+            if let Some(clock) = self.latest_telemetry.as_ref().filter(|t| t.playing) {
+                capture_elapsed_frames(clock, now_ns, &tempo, start_tick, sample_rate)
+            } else {
+                tempo
+                    .tick_to_sample(self.transport.playhead_tick, sample_rate)
+                    .saturating_sub(tempo.tick_to_sample(start_tick, sample_rate))
+            }
         };
         let Some(input) = &mut self.recording.live_input else {
             return None;
@@ -2725,12 +2755,13 @@ impl DawApp {
             }
             let sample = sample.max(0.0) as u64;
             let nearest = tempo.sample_to_tick(sample, t.sample_rate);
-            // Preserve normal nearest-tick timing, but don't round a
-            // just-inside event out of the half-open punch interval.
+            // Use the same rounded frame as playback for the exclusive
+            // punch end. Flooring fractional ticks can admit that frame.
             if self.recording.punch_out_tick
                 == Some(nearest.saturating_add(pass.saturating_mul(loop_len)))
+                && sample < tempo.tick_to_sample(nearest, t.sample_rate)
             {
-                tempo.sample_to_tick_floor(sample, t.sample_rate)
+                nearest.saturating_sub(1)
             } else {
                 nearest
             }
@@ -3458,6 +3489,23 @@ pub(super) fn reserve_render_path(
         .into_temp_path())
 }
 
+fn capture_elapsed_frames(
+    t: &TelemetrySnapshot,
+    at_ns: u64,
+    tempo: &TempoMap,
+    start_tick: u64,
+    input_rate: u32,
+) -> u64 {
+    // Converting the current sample to a musical tick and back can
+    // move the first drain by half a tick (12 frames at 120 BPM).
+    let Some(heard) = heard_sample(t, at_ns) else {
+        return 0;
+    };
+    let start = tempo.tick_to_sample(start_tick, t.sample_rate);
+    let elapsed = (heard - start as f64).max(0.0);
+    (elapsed * f64::from(input_rate) / f64::from(t.sample_rate.max(1))).round() as u64
+}
+
 /// Maps a [`monotonic_ns`] timestamp to the song tick heard at that moment, or `None`
 /// when the transport isn't playing.
 fn heard_tick(t: &TelemetrySnapshot, at_ns: u64, tempo: &TempoMap) -> Option<u64> {
@@ -3470,10 +3518,14 @@ fn heard_sample(t: &TelemetrySnapshot, at_ns: u64) -> Option<f64> {
         return None;
     }
     let rate = f64::from(t.sample_rate.max(1));
-    let elapsed_secs = (at_ns as f64 - t.published_at_ns as f64) / 1e9;
+    // A frame period rarely spans a whole number of nanoseconds. Round
+    // the signed interval once so a timestamp at punch-out cannot truncate
+    // to the previous frame (64 frames at 48 kHz = 1,333,333.33 ns).
+    let elapsed_ns = i128::from(at_ns) - i128::from(t.published_at_ns);
+    let elapsed_frames = (elapsed_ns as f64 * rate / 1e9).round();
     // The block being rendered and the plug-in delay compensation both sit between the
     // playhead and what reaches the speakers.
-    let heard = t.playhead_sample as f64 + elapsed_secs * rate
+    let heard = t.playhead_sample as f64 + elapsed_frames
         - f64::from(t.block_frames)
         - f64::from(t.output_latency_frames);
     Some(heard)
@@ -4033,6 +4085,68 @@ mod tests {
         app.discard_unsaved_takes();
         assert!(!path.exists(), "explicit discard removes the parked file");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn journaled_clicks_keep_frame_positions_across_first_drain_and_reload() {
+        for (block, offset_ms, shift) in
+            [(64_usize, 0.0, 0_isize), (128, 1.0, -48), (256, -1.0, 48)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("clicks.overdaw.json");
+            let (mut app, id) = midi_test_app();
+            app.current_project_path = Some(path.clone());
+            app.recording.offset_ms = offset_ms;
+            let mut take = AudioTake {
+                sample_rate: 48_000,
+                journal: Some(TakeJournal::start(dir.path(), "Clicks", 48_000).unwrap()),
+                ..Default::default()
+            };
+            // The first drain contains 16 pre-roll frames, then one full block.
+            let mut input = vec![0.0; (16 + 4096) * 2];
+            input[..32].fill(0.75);
+            for (frame, value) in [(block - 1, 0.25), (block, 0.5), (block + 1, 1.0)] {
+                input[(16 + frame) * 2] = value;
+                input[(16 + frame) * 2 + 1] = -value;
+            }
+            set_midi_clock(&mut app, 0);
+            let t = app.latest_telemetry.as_mut().unwrap();
+            t.block_frames = block as u32;
+            t.playhead_sample = 2 * block as u64;
+            let elapsed = capture_elapsed_frames(
+                t,
+                t.published_at_ns,
+                &app.project.tempo_map(),
+                0,
+                take.sample_rate,
+            );
+            take.append_first_drain(&input[..32 + block * 2], elapsed);
+            for chunk in input[32 + block * 2..].chunks(block * 2) {
+                take.append_interleaved(chunk);
+                assert_eq!(take.sync_journal(), None);
+            }
+            app.recording.session.as_mut().unwrap().audio = Some(take);
+            assert!(!app.finish_recording(0.0, true));
+            wait_for_recording(&mut app);
+            app.project.save_to_file(&path).unwrap();
+            let project = Project::load_from_file(&path).unwrap();
+            let clip = &project.track(id).unwrap().audio_clips[0];
+            assert_eq!(clip.start_tick, 0);
+            let samples = read_parked_take(&dir.path().join(&clip.file_path)).unwrap();
+            let mut expected = vec![0.0; 4096_usize.checked_add_signed(shift).unwrap() * 2];
+            let center = block.checked_add_signed(shift).unwrap() * 2;
+            expected[center - 2..center + 4].copy_from_slice(&[0.25, -0.25, 0.5, -0.5, 1.0, -1.0]);
+            assert_eq!(
+                samples.len(),
+                expected.len(),
+                "block {block}, offset {offset_ms}"
+            );
+            assert_eq!(
+                samples.iter().zip(expected).position(|(a, b)| *a != b),
+                None,
+                "first mismatched sample, block {block}, offset {offset_ms}"
+            );
+        }
     }
 
     #[test]
@@ -4683,6 +4797,87 @@ mod tests {
     }
 
     #[test]
+    fn punch_and_audio_start_use_the_same_rounded_frame_at_44100_hz() {
+        let (mut app, _) = midi_test_app();
+        // At 120 BPM tick 977 is at 22,440.46875 frames, rendered at 22,440.
+        let tempo = app.project.tempo_map();
+        app.recording.punch_out_tick = Some(977);
+        set_midi_clock(&mut app, 977);
+        let t = app.latest_telemetry.as_mut().unwrap();
+        t.sample_rate = 44_100;
+        t.block_frames = 128;
+        t.output_latency_frames = 37;
+        t.playhead_sample = 22_440 + 128 + 37;
+        let at = t.published_at_ns;
+        assert_eq!(capture_elapsed_frames(t, at, &tempo, 977, 48_000), 0);
+        assert_eq!(
+            capture_elapsed_frames(t, at + 10_000_000, &tempo, 977, 48_000),
+            480
+        );
+        assert_eq!(app.hardware_midi_tick(at - 22_676, &tempo, 0, 0), 976);
+        assert_eq!(app.hardware_midi_tick(at, &tempo, 0, 0), 977);
+    }
+
+    #[test]
+    fn midi_punch_boundary_survives_block_timing_and_project_reload() {
+        // At 120 BPM and 48 kHz each tick spans 25 samples. The punch
+        // ends at frame 24,000, exactly one block after the clock anchor.
+        for block in [64_u32, 128, 256] {
+            for latency in [0, 37] {
+                let (mut app, id) = midi_test_app();
+                app.recording.punch_out_tick = Some(960);
+                set_midi_clock(&mut app, 960);
+                let t = app.latest_telemetry.as_mut().unwrap();
+                t.block_frames = block;
+                t.output_latency_frames = latency;
+                t.playhead_sample = 24_000 + u64::from(latency);
+                let stamp = |delta: i64| {
+                    (1_000_000_000
+                        + ((i64::from(block) + delta) as f64 * 1e9 / 48_000.0).round() as i64)
+                        as u64
+                };
+                let on = |pitch| {
+                    tagged(
+                        0,
+                        0,
+                        LiveMidiEvent::NoteOn {
+                            pitch,
+                            velocity: 90,
+                        },
+                    )
+                };
+                app.process_recording_batch(
+                    &mut [
+                        (on(60), stamp(-2400)),
+                        (
+                            tagged(0, 0, LiveMidiEvent::NoteOff { pitch: 60 }),
+                            stamp(-600),
+                        ),
+                        (on(61), stamp(-1)),
+                        (on(62), stamp(0)),
+                        (on(63), stamp(1)),
+                    ],
+                    0.1,
+                );
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("timing.overdaw.json");
+                app.project.save_to_file(&path).unwrap();
+                let project = daw_core::Project::load_from_file(&path).unwrap();
+                let notes = &project.track(id).unwrap().clips[0].notes;
+                let positions: Vec<_> = notes
+                    .iter()
+                    .map(|n| (n.pitch, n.start_tick, n.duration_ticks))
+                    .collect();
+                assert_eq!(
+                    positions,
+                    [(60, 864, 72), (61, 959, 1)],
+                    "block {block}, latency {latency}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn punch_out_keeps_only_events_before_the_boundary_including_a_wrap() {
         for wrapped in [false, true] {
             let (mut app, id) = midi_test_app();
@@ -5098,6 +5293,162 @@ mod tests {
         assert_eq!(recorded.active_take, 0, "last non-empty pass is active");
         assert_eq!(recorded.notes.len(), 1);
         assert_eq!(recorded.notes[0].pitch, 60);
+    }
+
+    #[test]
+    fn loop_take_boundaries_ignore_ui_poll_delay_after_reload() {
+        let (mut app, id) = midi_test_app();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("loop.overdaw.json");
+        app.current_project_path = Some(path.clone());
+        app.project.transport.loop_region =
+            daw_core::LoopRegion::bars(0, 1, daw_core::TimeSignature::FOUR_FOUR, true);
+        let session = app.recording.session.as_mut().unwrap();
+        let RecordPhase::Recording {
+            loop_len_ticks,
+            last_raw_tick,
+            ..
+        } = &mut session.phase
+        else {
+            unreachable!()
+        };
+        *loop_len_ticks = 3840;
+        *last_raw_tick = 3800;
+        session.audio = Some(AudioTake {
+            sample_rate: 48000,
+            started: true,
+            samples: vec![0.125; 2 * (96000 + 912)],
+            ..Default::default()
+        });
+        // The UI drained another 19 ms of input before seeing the wrap.
+        app.transport.playhead_tick = 36;
+        app.poll_loop_wraps();
+        assert!(!app.finish_recording(0.0, true));
+        wait_for_recording(&mut app);
+        app.project.save_to_file(&path).unwrap();
+        let reopened = Project::load_from_file(&path).unwrap();
+        let takes = &reopened.track(id).unwrap().audio_clips[0].takes;
+        assert_eq!(takes.len(), 2, "the tail belongs to a second take");
+        assert_eq!(takes[1].offset_secs, 2.0);
+    }
+
+    #[test]
+    fn compensated_midi_across_wrap_survives_reload_and_export() {
+        use daw_engine::clap_host::{BUILTIN_BUNDLE_PATH, ClapPluginRole, LoadedClapPlugin};
+        let (mut app, id) = midi_test_app();
+        let parallel = app.project.add_track("Lookahead").unwrap();
+        let cfg = daw_core::ClapPluginConfig {
+            bundle_path: BUILTIN_BUNDLE_PATH.into(),
+            plugin_id: "org.overdaw.limiter".into(),
+            ..Default::default()
+        };
+        let role = ClapPluginRole::Effect(0);
+        let (_plugin, node) = LoadedClapPlugin::load_from_path(
+            Path::new(BUILTIN_BUNDLE_PATH),
+            &cfg.plugin_id,
+            "",
+            role,
+            48000,
+            daw_engine::MAX_BLOCK_FRAMES,
+            None,
+        )
+        .unwrap();
+        app.project
+            .track_mut(parallel)
+            .unwrap()
+            .clap_effects
+            .push(cfg);
+        app.project.transport.loop_region =
+            daw_core::LoopRegion::bars(0, 1, daw_core::TimeSignature::FOUR_FOUR, true);
+        let (mut engine, mut io) = daw_engine::AudioEngine::from_project(48000, &app.project);
+        io.clap_cmd_tx
+            .push(ClapTrackCommand::SetNode {
+                track_id: parallel,
+                role,
+                node: Some(node),
+            })
+            .unwrap();
+        io.cmd_tx
+            .push(Command::SeekTick {
+                tick: 3600,
+                generation: 1,
+            })
+            .unwrap();
+        io.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+        // Advance 6,000 frames to the wrap, then 2,448 beyond it.
+        for _ in 0..66 {
+            engine.render_interleaved_f32(&mut [0.0; 256], 2);
+        }
+        let mut t = io.telemetry.read_and_reset_peaks();
+        assert_eq!((t.playhead_sample, t.output_latency_frames), (2448, 240));
+        t.published_at_ns = 1_000_000_000;
+        app.transport.playhead_tick = t.playhead_tick;
+        app.latest_telemetry = Some(t);
+        let RecordPhase::Recording {
+            loop_len_ticks,
+            last_raw_tick,
+            ..
+        } = &mut app.recording.session.as_mut().unwrap().phase
+        else {
+            unreachable!()
+        };
+        *loop_len_ticks = 3840;
+        *last_raw_tick = 3600;
+        // First audible frame at callback entry is 2448 - 128 - 240 = 2080.
+        let stamp = |frame: i64| {
+            (1_000_000_000 + ((frame - 2080) as f64 * 1e9 / 48000.0).round() as i64) as u64
+        };
+        let on = |pitch| {
+            tagged(
+                0,
+                0,
+                LiveMidiEvent::NoteOn {
+                    pitch,
+                    velocity: 100,
+                },
+            )
+        };
+        let off = |pitch| tagged(0, 0, LiveMidiEvent::NoteOff { pitch });
+        app.process_recording_batch(
+            &mut [
+                (on(60), stamp(-2400)),
+                (off(60), stamp(-600)),
+                (on(62), stamp(250)),
+                (off(62), stamp(2050)),
+            ],
+            0.0,
+        );
+        app.latest_telemetry = None;
+        assert!(app.finish_recording_as_edit(0.1));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recorded.overdaw.json");
+        app.project.save_to_file(&path).unwrap();
+        let reopened = Project::load_from_file(&path).unwrap();
+        let clip = &reopened.track(id).unwrap().clips[0];
+        assert_eq!(clip.takes.len(), 2);
+        for (take, (pitch, tick)) in clip.takes.iter().zip([(60, 3744), (62, 10)]) {
+            assert_eq!(take.notes.len(), 1);
+            let n = take.notes[0];
+            assert_eq!((n.pitch, n.start_tick, n.duration_ticks), (pitch, tick, 72));
+        }
+        let wav = dir.path().join("recorded.wav");
+        daw_engine::export_project_to_wav(
+            &reopened,
+            &wav,
+            daw_engine::ExportConfig {
+                sample_rate: 48000,
+                format: daw_engine::WavFormat::Float32,
+                range: daw_engine::ExportRange::LoopRegion,
+                tail_secs: 0.0,
+                dither: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let samples = read_parked_take(&wav).unwrap();
+        assert_eq!(samples.len(), 96000 * 2);
+        assert!(samples[..250 * 2].iter().all(|s| *s == 0.0));
+        assert!(samples[250 * 2..500 * 2].iter().any(|s| s.abs() > 0.001));
     }
 
     #[test]

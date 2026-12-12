@@ -1009,7 +1009,7 @@ impl TrackMixer {
             .any(|c| c.in_use && c.solo && !c.is_return)
     }
 
-    /// Whether `slot` stays audible under solo. Two passes so soloing one
+    /// Compute the audible slots once per mix slice. Two passes so soloing one
     /// member of a group never un-mutes its siblings:
     /// 1. downward from explicitly soloed buses to all their descendants;
     /// 2. upward from that set through `output_bus` and active sends to the
@@ -1017,25 +1017,8 @@ impl TrackMixer {
     ///
     /// Allocation-free (the set is a `u64` bitmask over channel slots and
     /// `MAX_TRACKS` is 64), so this can run on the audio control path.
-    fn solo_audible(&self, slot: &TrackChannel) -> bool {
-        if slot.solo {
-            return true;
-        }
-        let Some(own) = self
-            .channels
-            .iter()
-            .position(|c| std::ptr::eq(c, slot))
-            .or_else(|| {
-                self.channels
-                    .iter()
-                    .position(|c| c.in_use && c.track_id == slot.track_id)
-            })
-        else {
-            return false;
-        };
-        if own >= 64 {
-            return false;
-        }
+    fn solo_mask(&self) -> u64 {
+        const { assert!(MAX_TRACKS <= u64::BITS as usize) };
         let slot_of = |track_id: u64| {
             self.channels
                 .iter()
@@ -1048,7 +1031,7 @@ impl TrackMixer {
             }
         }
         if audible == 0 {
-            return false;
+            return 0;
         }
         // Pass 1: a soloed bus brings all of its descendants with it.
         loop {
@@ -1097,7 +1080,7 @@ impl TrackMixer {
                 break;
             }
         }
-        (audible >> own) & 1 == 1
+        audible
     }
 
     fn set_utility(&mut self, track_id: u64, trim_db: f32, phase_invert: bool, stereo_width: f32) {
@@ -1762,10 +1745,11 @@ impl TrackMixer {
     }
 
     fn snap_all_gains(&mut self) {
-        let any_solo = self.any_solo();
+        let solo_mask = self.solo_mask();
+        let any_solo = solo_mask != 0;
         for index in 0..self.channels.len() {
             if self.channels[index].in_use {
-                let audible = self.solo_audible(&self.channels[index]);
+                let audible = solo_mask & (1_u64 << index) != 0;
                 let (gl, gr) = self.channels[index].target_gains(any_solo, audible);
                 let gate = self.channels[index].target_gate(any_solo, audible);
                 let slot = &mut self.channels[index];
@@ -2136,7 +2120,8 @@ impl NoteSink for TrackMixer {
             self.advance_modulation(ticks * CONTROL_BLOCK_FRAMES, audio_ctx);
         }
 
-        let any_solo = self.any_solo();
+        let solo_mask = self.solo_mask();
+        let any_solo = solo_mask != 0;
         let coeff = self.gain_smooth_coeff;
         let paths = self.path_latencies();
         let max_latency = paths.master as usize;
@@ -2294,7 +2279,7 @@ impl NoteSink for TrackMixer {
                 if u8::from(is_return || is_group) != pass {
                     continue;
                 }
-                let audible = self.solo_audible(&self.channels[slot_index]);
+                let audible = solo_mask & (1_u64 << slot_index) != 0;
                 let (target_gl, target_gr) =
                     self.channels[slot_index].target_gains(any_solo, audible);
                 let target_gate = self.channels[slot_index].target_gate(any_solo, audible);
@@ -3064,7 +3049,7 @@ impl AudioEngine {
             engine.auto_master_volume = Some(mv);
         }
 
-        engine.publish_telemetry(0.0, 0.0);
+        engine.publish_telemetry(0.0, 0.0, monotonic_ns());
         (engine, channels)
     }
 
@@ -3308,13 +3293,13 @@ impl AudioEngine {
         self.loudness_was_playing = playing_now;
 
         if channels == 0 || output.is_empty() {
-            self.publish_telemetry(0.0, 0.0);
+            self.publish_telemetry(0.0, 0.0, started_ns);
             return;
         }
 
         let total_frames = output.len() / channels;
         if total_frames == 0 {
-            self.publish_telemetry(0.0, 0.0);
+            self.publish_telemetry(0.0, 0.0, started_ns);
             return;
         }
 
@@ -3599,7 +3584,7 @@ impl AudioEngine {
 
         self.last_block_frames = u32::try_from(total_frames).unwrap_or(u32::MAX);
         let budget_ns = total_frames as f64 * 1e9 / f64::from(self.sample_rate.max(1));
-        self.publish_telemetry(peak_left, peak_right);
+        self.publish_telemetry(peak_left, peak_right, started_ns);
         let growing = self.request_delay_growth();
         let used_ns = monotonic_ns().saturating_sub(started_ns);
         self.telemetry.publish_monitor_peak(monitor_peak);
@@ -3638,10 +3623,12 @@ impl AudioEngine {
         growing
     }
 
-    fn publish_telemetry(&self, peak_left: f32, peak_right: f32) {
+    fn publish_telemetry(&self, peak_left: f32, peak_right: f32, started_ns: u64) {
+        // Consumers subtract the block length from the end playhead. Anchor
+        // that first frame to callback entry so DSP cost cannot shift MIDI.
         let timing = (
             self.mixer.metronome.count_in_beats_left(),
-            monotonic_ns(),
+            started_ns,
             self.last_block_frames,
         );
         let mut track_peaks = [TrackPeakSnapshot::default(); MAX_TRACKS];
@@ -4991,6 +4978,20 @@ mod tests {
         assert_eq!(*delays.borrow(), vec![74, 0, 37, 111, 74]);
         drop(engine);
         drop(loaded);
+    }
+
+    #[test]
+    fn block_timing_is_anchored_before_output_conversion() {
+        let (mut engine, channels) = AudioEngine::from_project(48_000, &Project::demo_4bar());
+        let mut first_output = None;
+        let before = monotonic_ns();
+        engine.render_interleaved_with(&mut [0.0; 128], 2, |sample| {
+            first_output.get_or_insert_with(monotonic_ns);
+            sample
+        });
+        let t = channels.telemetry.read_and_reset_peaks();
+        assert_eq!(t.block_frames, 64);
+        assert!((before..=first_output.unwrap()).contains(&t.published_at_ns));
     }
 
     #[test]

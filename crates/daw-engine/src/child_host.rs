@@ -15,14 +15,13 @@
 //! `103` STATE (u32::MAX length = error), `255` ERROR.
 //!
 //! Known v1 limits (experimental, opt-in): transport/tempo position is
-//! not forwarded (child processes with `transport: None`), plug-in GUIs
-//! stay on the shadow in-process instance, and project state snapshots
-//! read the shadow instance (audio-internal state of the child can
-//! therefore diverge from what a save captures).
+//! not forwarded (child processes with `transport: None`). Isolated
+//! instances use host parameter controls because native windows would
+//! only edit the shadow. Project snapshots read the child directly.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
@@ -180,17 +179,73 @@ enum ControlRequest {
     LoadState(Vec<u8>, mpsc::Sender<bool>),
 }
 
+/// Main-thread access to the audio instance. The audio node owns teardown.
+#[derive(Clone)]
+pub(crate) struct ChildState {
+    control_tx: mpsc::Sender<ControlRequest>,
+    worker: std::thread::Thread,
+    crashed: Arc<AtomicBool>,
+    last_edit: Arc<AtomicU32>,
+    applied_edit: Arc<AtomicU32>,
+}
+
+impl ChildState {
+    pub(crate) fn crashed(&self) -> bool {
+        self.crashed.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn edit_pending(&self) -> bool {
+        self.last_edit.load(Ordering::Acquire) != self.applied_edit.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn save(&self, timeout: Duration) -> Option<Vec<u8>> {
+        let requested = self.last_edit.load(Ordering::Acquire);
+        if self.crashed() || requested != self.applied_edit.load(Ordering::Acquire) {
+            return None;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.control_tx.send(ControlRequest::SaveState(tx)).ok()?;
+        self.worker.unpark();
+        match rx.recv_timeout(timeout) {
+            // The audio thread can enqueue another edit during the IPC round trip.
+            Ok(state) if !self.crashed() && self.last_edit.load(Ordering::Acquire) == requested => {
+                state
+            }
+            Ok(_) => None,
+            Err(_) => {
+                // Prevent an unresponsive child from stalling every UI poll.
+                self.crashed.store(true, Ordering::Release);
+                None
+            }
+        }
+    }
+}
+
 /// Parent-side handle to an isolated node's child process.
 pub struct IsolatedBackend {
     client: IsolatedClient,
-    control_tx: mpsc::Sender<ControlRequest>,
+    pub(crate) state: ChildState,
     child: Arc<Mutex<Option<std::process::Child>>>,
-    crashed: Arc<AtomicBool>,
     param_output: Arc<AtomicBool>,
     total_latency: u32,
 }
 
 impl IsolatedBackend {
+    /// The child may still be waiting for a full quantum. Never save an
+    /// older value while a user edit is in transit.
+    pub(crate) fn begin_edit(&self) -> u32 {
+        // One audio-thread writer. Reserve zero for automation and use a
+        // sequence instead of a count so a dropped edit can be superseded.
+        let next = self
+            .state
+            .last_edit
+            .load(Ordering::Relaxed)
+            .wrapping_add(1)
+            .max(1);
+        self.state.last_edit.store(next, Ordering::Release);
+        next
+    }
+
     /// Total PDC latency: plug-in latency plus two transport quanta.
     #[must_use]
     pub fn total_latency(&self) -> u32 {
@@ -199,7 +254,7 @@ impl IsolatedBackend {
 
     #[must_use]
     pub fn crashed(&self) -> bool {
-        self.crashed.load(Ordering::Acquire)
+        self.state.crashed()
     }
 
     /// Quanta the child host has completed so far. Tests pace feeding
@@ -232,27 +287,36 @@ impl IsolatedBackend {
 
     /// Asks the child for its current state blob (bounded wait).
     pub fn save_state(&self, timeout: Duration) -> Option<Vec<u8>> {
-        let (tx, rx) = mpsc::channel();
-        self.control_tx.send(ControlRequest::SaveState(tx)).ok()?;
-        rx.recv_timeout(timeout).ok().flatten()
+        self.state.save(timeout)
     }
 
     /// Loads a state blob into the child (bounded wait).
     pub fn load_state(&self, blob: &[u8], timeout: Duration) -> bool {
         let (tx, rx) = mpsc::channel();
         if self
+            .state
             .control_tx
             .send(ControlRequest::LoadState(blob.to_vec(), tx))
             .is_err()
         {
             return false;
         }
+        self.state.worker.unpark();
         rx.recv_timeout(timeout).is_ok_and(|ok| ok)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn simulate_exit(&self) {
+        // Leave detection to the bridge, exactly as for a plug-in crash.
+        let mut slot = self.child.lock().unwrap();
+        let child = slot.as_mut().unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
     }
 
     /// Kills the child process (hang recovery / teardown).
     pub fn kill_child(&self) {
-        self.crashed.store(true, Ordering::Release);
+        self.state.crashed.store(true, Ordering::Release);
         if let Ok(mut slot) = self.child.lock()
             && let Some(mut child) = slot.take()
         {
@@ -275,6 +339,7 @@ struct PipeHostProcessor {
     writer: std::io::BufWriter<std::process::ChildStdin>,
     reader: std::io::BufReader<std::process::ChildStdout>,
     control_rx: mpsc::Receiver<ControlRequest>,
+    applied_edit: Arc<AtomicU32>,
     crashed: Arc<AtomicBool>,
     param_output: Arc<AtomicBool>,
 }
@@ -284,12 +349,15 @@ impl PipeHostProcessor {
         while let Ok(request) = self.control_rx.try_recv() {
             match request {
                 ControlRequest::SaveState(reply) => {
-                    let _ = self.writer.write_all(&[MSG_SAVE_STATE]);
-                    let _ = self.writer.flush();
-                    let blob = match self.read_state_reply() {
-                        Ok(Some(blob)) => Some(blob),
-                        _ => None,
-                    };
+                    let result = self
+                        .writer
+                        .write_all(&[MSG_SAVE_STATE])
+                        .and_then(|()| self.writer.flush())
+                        .and_then(|()| self.read_state_reply());
+                    let blob = result.unwrap_or_else(|_| {
+                        self.crashed.store(true, Ordering::Release);
+                        None
+                    });
                     let _ = reply.send(blob);
                 }
                 ControlRequest::LoadState(blob, reply) => {
@@ -330,6 +398,12 @@ impl PipeHostProcessor {
 }
 
 impl HostProcessor for PipeHostProcessor {
+    fn idle(&mut self) {
+        if !self.crashed.load(Ordering::Acquire) {
+            self.service_control();
+        }
+    }
+
     fn process(
         &mut self,
         input_l: &[f32],
@@ -360,7 +434,6 @@ impl HostProcessor for PipeHostProcessor {
         if self.crashed.load(Ordering::Acquire) {
             return;
         }
-        self.service_control();
         let frames = input_l.len() as u32;
         let send = (|| -> std::io::Result<()> {
             self.writer.write_all(&[MSG_BLOCK])?;
@@ -400,6 +473,11 @@ impl HostProcessor for PipeHostProcessor {
         })();
         match read_back {
             Ok((child_l, child_r, param_output)) => {
+                if let Some(edit) = events.iter().rev().find(|event| {
+                    event.kind == crate::plugin_isolation::EVENT_PARAM && event.b != 0
+                }) {
+                    self.applied_edit.store(edit.b, Ordering::Release);
+                }
                 output_l.copy_from_slice(&child_l);
                 output_r.copy_from_slice(&child_r);
                 if param_output {
@@ -410,6 +488,7 @@ impl HostProcessor for PipeHostProcessor {
                 self.crashed.store(true, Ordering::Release);
             }
         }
+        self.idle();
     }
 }
 
@@ -526,7 +605,9 @@ pub fn spawn_isolated_node(init: &ChildInit, quantum: usize) -> Result<IsolatedB
     let (control_tx, control_rx) = mpsc::channel();
     let crashed = Arc::new(AtomicBool::new(false));
     let param_output = Arc::new(AtomicBool::new(false));
+    let applied_edit = Arc::new(AtomicU32::new(0));
     let processor = PipeHostProcessor {
+        applied_edit: Arc::clone(&applied_edit),
         writer,
         reader,
         control_rx,
@@ -538,10 +619,15 @@ pub fn spawn_isolated_node(init: &ChildInit, quantum: usize) -> Result<IsolatedB
             .map_err(|err| format!("could not start isolation transport: {err}"))?;
     let total_latency = plugin_latency.saturating_add(client.latency_frames());
     Ok(IsolatedBackend {
+        state: ChildState {
+            worker: client.worker(),
+            control_tx,
+            crashed: Arc::clone(&crashed),
+            last_edit: Arc::new(AtomicU32::new(0)),
+            applied_edit,
+        },
         client,
-        control_tx,
         child: child_slot,
-        crashed,
         param_output,
         total_latency,
     })

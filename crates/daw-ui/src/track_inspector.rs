@@ -850,7 +850,7 @@ impl DawApp {
                                 .on_hover_text("Show or hide the plug-in's own editor window")
                                 .on_disabled_hover_text(
                                     if instrument_mounted {
-                                        "This plug-in has no editor window; use Parameters… instead"
+                                        "Native window unavailable. Use Parameters…"
                                     } else {
                                         "Audio output must be active to open the plug-in"
                                     },

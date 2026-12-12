@@ -409,7 +409,7 @@ impl DawApp {
                                 )
                                 .on_hover_text("Show or hide the plug-in's own editor window")
                                 .on_disabled_hover_text(if mounted {
-                                    "This plug-in has no editor window; use Parameters… instead"
+                                    "Native window unavailable. Use Parameters…"
                                 } else {
                                     "Audio output must be active to open the plug-in"
                                 })
@@ -766,6 +766,11 @@ impl DawApp {
         };
         let instance_id = rec.instance_id;
         let plugin_id = rec.config.plugin_id.clone();
+        let child_exited = self
+            .clap
+            .instances
+            .get(&instance_id)
+            .is_some_and(|loaded| loaded.child_exited());
         // Lazily load factory + user presets when the editor opens on a plug-in.
         if self.clap.presets_for.as_deref() != Some(plugin_id.as_str()) {
             self.clap.factory_presets = daw_engine::clap_host::factory_presets(&plugin_id);
@@ -860,6 +865,21 @@ impl DawApp {
             .default_width(380.0)
             .max_height((ctx.input(|i| i.content_rect().height()) - 100.0).max(200.0))
             .show(ctx, |ui| {
+                if child_exited {
+                    ui.colored_label(theme::role::DANGER,
+                        "The isolated plug-in exited or stopped responding. Reloading discards edits made since the last successful snapshot.");
+                    if ui.button("Reload last captured state").clicked()
+                        && let Some(ch) = &mut self.channels
+                    {
+                        ch.clap_cmd_tx.send(daw_engine::clap_host::ClapTrackCommand::SetNode {
+                            track_id, role, node: None,
+                        });
+                        self.clap.mounted.remove(&(track_id, role));
+                        self.clap.param_cache = None;
+                        self.sync_clap_plugins_to_engine(Some(ui_time));
+                    }
+                    return;
+                }
                 if plugin_id == daw_plugins::GM_PLAYER_ID {
                     let gm_cfg = if track_id == daw_core::MASTER_BUS_ID {
                         match role {
@@ -1477,11 +1497,19 @@ fn preset_name_hash(name: &str) -> u32 {
     hash
 }
 
-/// The name stored in an existing preset file at `path`, if readable.
-fn stored_preset_name(path: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-    value.get("name")?.as_str().map(str::to_owned)
+#[derive(serde::Deserialize)]
+struct UserPreset {
+    plugin_id: String,
+    name: String,
+    state: Vec<u8>,
+}
+
+// Distinct plug-in IDs can share a sanitized directory. Validate the
+// complete record before offering it for restore or replacing it on disk.
+fn read_user_preset(path: &Path, plugin_id: &str) -> Option<UserPreset> {
+    let bytes = std::fs::read(path).ok()?;
+    let preset: UserPreset = serde_json::from_slice(&bytes).ok()?;
+    (preset.plugin_id == plugin_id).then_some(preset)
 }
 
 /// Saves a user preset JSON (`{name, plugin_id, state}`) under `dir`.
@@ -1498,11 +1526,14 @@ fn save_user_preset_at(
     // sanitized path already stores a different name.
     let sanitized = preset_component(name);
     let mut path = dir.join(format!("{sanitized}.json"));
-    if path.exists() && stored_preset_name(&path).as_deref() != Some(name) {
+    if path.exists() && read_user_preset(&path, plugin_id).is_none_or(|preset| preset.name != name)
+    {
         let hash = preset_name_hash(name);
         path = dir.join(format!("{sanitized}-{hash:08x}.json"));
         let mut suffix = 2_u32;
-        while path.exists() && stored_preset_name(&path).as_deref() != Some(name) {
+        while path.exists()
+            && read_user_preset(&path, plugin_id).is_none_or(|preset| preset.name != name)
+        {
             path = dir.join(format!("{sanitized}-{hash:08x} ({suffix}).json"));
             suffix += 1;
         }
@@ -1529,7 +1560,7 @@ fn save_user_preset(
 }
 
 /// Loads user presets (`(name, state)` sorted by name) from `dir`.
-fn load_user_presets_at(dir: &Path) -> Vec<(String, Vec<u8>)> {
+fn load_user_presets_at(dir: &Path, plugin_id: &str) -> Vec<(String, Vec<u8>)> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -1542,41 +1573,16 @@ fn load_user_presets_at(dir: &Path) -> Vec<(String, Vec<u8>)> {
         {
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
-            continue;
-        };
-        let Some(state) = value
-            .get("state")
-            .and_then(serde_json::Value::as_array)
-            .map(|numbers| {
-                numbers
-                    .iter()
-                    .filter_map(|n| n.as_u64().and_then(|v| u8::try_from(v).ok()))
-                    .collect::<Vec<u8>>()
-            })
-        else {
-            continue;
-        };
-        let name = value
-            .get("name")
-            .and_then(serde_json::Value::as_str)
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| {
-                path.file_stem()
-                    .map(|stem| stem.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "Preset".to_owned())
-            });
-        presets.push((name, state));
+        if let Some(preset) = read_user_preset(&path, plugin_id) {
+            presets.push((preset.name, preset.state));
+        }
     }
     presets.sort_by(|a, b| a.0.cmp(&b.0));
     presets
 }
 
 fn load_user_presets(plugin_id: &str) -> Vec<(String, Vec<u8>)> {
-    user_preset_dir(plugin_id).map_or_else(Vec::new, |dir| load_user_presets_at(&dir))
+    user_preset_dir(plugin_id).map_or_else(Vec::new, |dir| load_user_presets_at(&dir, plugin_id))
 }
 
 /// Hand-editing a parameter overrides its automation: switch the lane Off
@@ -1691,7 +1697,7 @@ mod tests {
         let path = save_user_preset_at(&dir, "org.overdaw.compressor", "My Glue: Live?", &state)
             .expect("save preset");
         assert!(path.exists());
-        let loaded = load_user_presets_at(&dir);
+        let loaded = load_user_presets_at(&dir, "org.overdaw.compressor");
         assert_eq!(loaded, vec![("My Glue: Live?".to_owned(), state)]);
         // Illegal filename characters are sanitized on disk.
         assert!(
@@ -1706,6 +1712,28 @@ mod tests {
     }
 
     #[test]
+    fn presets_reject_foreign_plugins_and_invalid_bytes_without_overwriting_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let malformed = br#"{"plugin_id":"a/b","name":"Lead","state":[1,256,3]}"#;
+        let path = dir.join("Lead.json");
+        std::fs::write(&path, malformed).unwrap();
+        assert_eq!(preset_component("a/b"), preset_component("a:b"));
+        save_user_preset_at(dir, "a:b", "Lead", &[7]).unwrap();
+        assert!(load_user_presets_at(dir, "a/b").is_empty());
+        save_user_preset_at(dir, "a/b", "Lead", &[9]).unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), malformed);
+        assert_eq!(
+            load_user_presets_at(dir, "a/b"),
+            vec![("Lead".into(), vec![9])]
+        );
+        assert_eq!(
+            load_user_presets_at(dir, "a:b"),
+            vec![("Lead".into(), vec![7])]
+        );
+    }
+
+    #[test]
     fn preset_names_that_sanitize_to_the_same_file_do_not_clobber() {
         // "Lead/1" and "Lead:1" both sanitize to "Lead_1.json": the
         // second save must land in a disambiguated file instead of
@@ -1717,7 +1745,7 @@ mod tests {
         let second = save_user_preset_at(dir.path(), "org.overdaw.compressor", "Lead:1", &[2])
             .expect("save second");
         assert_ne!(first, second, "colliding names get distinct files");
-        let loaded = load_user_presets_at(dir.path());
+        let loaded = load_user_presets_at(dir.path(), "org.overdaw.compressor");
         assert!(
             loaded.contains(&("Lead/1".to_owned(), vec![1_u8])),
             "first preset intact: {loaded:?}"
@@ -1729,7 +1757,7 @@ mod tests {
         let again = save_user_preset_at(dir.path(), "org.overdaw.compressor", "Lead/1", &[3])
             .expect("re-save first");
         assert_eq!(again, first, "re-saving a name overwrites its own file");
-        let loaded = load_user_presets_at(dir.path());
+        let loaded = load_user_presets_at(dir.path(), "org.overdaw.compressor");
         assert!(loaded.contains(&("Lead/1".to_owned(), vec![3_u8])));
         assert!(loaded.contains(&("Lead:1".to_owned(), vec![2_u8])));
     }

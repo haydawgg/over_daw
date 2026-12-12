@@ -794,6 +794,42 @@ mod tests {
     }
 
     #[test]
+    fn steady_monitor_blocks_do_not_drop_the_last_input_frame() {
+        for rate in [44_100, 48_000] {
+            for frames in [64, 128, 256] {
+                let (mut producer, consumer) = RingBuffer::new(MONITOR_CAPACITY_FRAMES * 2);
+                let mut feed = MonitorFeed::new(consumer, rate);
+                feed.set_output_rate(rate);
+                let mut left = [0.0; 256];
+                let mut right = [0.0; 256];
+                for block in 1..=100 {
+                    for _ in 0..frames {
+                        producer.push(0.25).unwrap();
+                        producer.push(-0.25).unwrap();
+                    }
+                    left.fill(0.0);
+                    right.fill(0.0);
+                    assert_no_alloc::assert_no_alloc(|| {
+                        feed.add_into(&mut left, &mut right, frames)
+                    });
+                    let expected = if block * frames >= MONITOR_PRIME_FRAMES {
+                        0.25
+                    } else {
+                        0.0
+                    };
+                    for i in 0..frames {
+                        assert_eq!(
+                            (left[i], right[i]),
+                            (expected, -expected),
+                            "{rate} Hz, {frames} frames, block {block}, frame {i}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn monitor_resamples_a_slower_input_to_the_output_rate() {
         let (mut producer, consumer) = RingBuffer::new(MONITOR_CAPACITY_FRAMES * 2);
         // A 24 kHz ramp heard through a 48 kHz output: every input frame lasts two frames.

@@ -1,0 +1,115 @@
+# OverDAW performance and workflow plan
+
+Planning baseline 9084d29881df8c080c1f48619eedf72a9d3e0f01 · 2026-12-12
+
+Start with a musician recording against an existing arrangement. Can they hear themselves promptly, play in time, edit the take while playback continues and export the mix they heard? Use the same session throughout the work so an improvement in one area can be checked against the others.
+
+All five phases have code changes and automated coverage. The measurements below are local results on Linux x86_64, AMD Ryzen 5 9600X. The workspace was based on the SHA above. Hardware latency, third-party compatibility and visual presentation still need independent checks.
+
+## First change — establish a timing baseline
+
+- [x] Run the existing focused checks below. Reuse the impulse and latency fixtures in daw-engine/src/graph.rs and the loop recording helpers in daw-ui/src/recording.rs.
+- [x] Generate a deterministic 48 kHz click track and timestamped MIDI notes with known expected frame positions. Include events immediately before, on and after block boundaries at 64, 128 and 256 frames. Use an independent table of expected positions and a fake input clock. Keep wall-clock timing out of correctness assertions.
+- [x] Route synthetic input through recording, finalize the take, reopen it and compare stored audio and MIDI positions against the table. Start with zero offset and no effects. Repeat with positive and negative record offsets, punch boundaries, loop wraps and a known delay on a parallel track. Check clipped edges separately.
+- [x] Require exact audio frame placement for integer-frame inputs and MIDI within the model's rounding resolution with quantization disabled. Require no missing, duplicate or stuck notes. Print expected and actual positions, block size, offset and loop iteration on failure.
+- [x] Land the reproducible cases first. For each discrepancy isolate capture, timestamp conversion, compensation or finalization, then pair the smallest fix with a regression test. Preserve existing projects and recorded media.
+
+Run from the repository root.
+
+```sh
+cargo build -p daw-engine --bin overdaw-plugin-host
+cargo test -p daw-engine --lib pdc_live_engine_matches_offline_rendering
+cargo test -p daw-engine --lib cross_pass_sidechain_impulse_alignment
+cargo test -p daw-ui --bin daw-ui audio_loop_take_offsets_follow_record_latency
+```
+
+## 1. Recording latency and monitoring
+
+### First implementation pass
+
+The focused baseline checks passed. Four regression tests reproduced and then verified these changes on synthetic inputs.
+
+- Anchor the block clock at callback entry so render time does not move recorded events.
+- Trim the first input buffer in frames. The 64-frame fixture previously retained 11 extra frames. The reopened WAV now matches both channels exactly at 64, 128 and 256 frames with offsets of 0, +1 and −1 ms respectively.
+- Round the signed timestamp interval to the nearest audio frame. At 48 kHz the 64-frame test previously saved a note exactly at punch-out. The reopened project now contains only the expected notes, including the one a frame before punch-out. Tests model 0 and 37 frames of compensated delay.
+- Respect the rounded playback boundary at 44.1 kHz. Tick 977 at 120 BPM lands on frame 22,440. MIDI now excludes that frame at punch-out. The input clock conversion also covers recording at 48 kHz against 44.1 kHz playback.
+
+### Loop boundaries and capture
+
+- A UI poll arrived 912 frames after the loop edge. The old code used the drain length as the split and lost the second take boundary. The new code derives that boundary from the locked tempo map and take sample rate. The reopened second take starts at 2.000 s. A stop before the first UI poll also uses the sample clock.
+- A real built-in limiter on a parallel track reported 240 frames of delay. A synthetic MIDI batch straddling the wrap produced two takes at ticks 3744 and 10, each 72 ticks long. Reopening and exporting the project placed the active take at frame 250.
+- The allocation-free monitor test feeds 100 blocks per combination at 44.1 and 48 kHz with 64, 128 and 256 frames. It checks both channels throughout priming and playback. Existing tests cover switching monitoring off, draining queued input and resampling.
+
+The private PipeWire loopback sent 100 clicks, 50 ms apart, per configuration. The test opens OverDAW input and output through ALSA Pulse. It uses an isolated server with a stereo null sink and no hardware devices. The loaded variant renders 50 synth tracks with filters, silences their master output and feeds the clicks through preview. Input ran at 48 kHz throughout. Output callback size is the last observed size.
+
+| Output Hz | Requested frames | Observed frames | Idle first arrival, input frames | Loaded first arrival, input frames | Loaded overruns |
+|---:|---:|---:|---:|---:|---:|
+| 48000 | 64 | 42 | 1270 | 1186 | 0 |
+| 48000 | 128 | 85 | 1268 | 1013 | 1 |
+| 48000 | 256 | 170 | 928 | 928 | 0 |
+| 44100 | 64 | 42 | 1365 | 947 | 0 |
+| 44100 | 128 | 85 | 822 | 823 | 0 |
+| 44100 | 256 | 170 | 731 | 1008 | 0 |
+
+All 1,200 clicks arrived. Median, p95 and maximum absolute timing error relative to the first click were zero input frames in every run. No reported driver underruns, stream errors or dropped input frames. First arrival includes queueing and capture already in flight, so it cannot establish physical round-trip latency. The sub-millisecond hardware target remains unverified.
+
+## 2. Large sessions and uninterrupted playback
+
+The release benchmark alternates MIDI and audio tracks with two buses included in the count. The processed version adds filters, gain automation, sends, group routing and pan changes. A disposable 100-track file opens with the 64-track warning, marks the project dirty and leaves the original bytes intact.
+
+**Solo routing** — The mixer previously traversed the routing graph once per channel. It now computes a single 64-bit mask per render slice and reuses it for all channels. With 64 tracks, 64 frames and one soloed track, the median of three p99 measurements fell from 1.379 ms to 0.327 ms. Across 6,750 blocks per version, engine overruns fell from 99 to zero. The callback budget is 1.333 ms.
+
+**Full workload** — Each cell below includes three 60-second passes after 30 seconds of warm-up. Times are rendered audio durations. The live graph runs as fast as possible without a driver. The table shows the highest p99 across three passes in milliseconds and the sum of engine overruns. The audio cache held 4,726,784 bytes. The peak process RSS observed across the matrix and first soak was 28,416 KiB. The command producer checks every enqueue. Driver and display counters are unavailable in this mode.
+
+| Tracks | Frames | Dry p99 | Dry overruns | Processed p99 | Processed overruns |
+|---:|---:|---:|---:|---:|---:|
+| 10 | 64 | 0.055 | 20 | 0.043 | 0 |
+| 10 | 128 | 0.054 | 0 | 0.071 | 0 |
+| 10 | 256 | 0.098 | 0 | 0.145 | 0 |
+| 50 | 64 | 0.222 | 11 | 0.255 | 7 |
+| 50 | 128 | 0.260 | 3 | 0.348 | 0 |
+| 50 | 256 | 0.459 | 0 | 0.648 | 0 |
+| 64 | 64 | 0.246 | 0 | 0.330 | 8 |
+| 64 | 128 | 0.335 | 0 | 0.499 | 3 |
+| 64 | 256 | 0.663 | 0 | 0.947 | 1 |
+
+Every p99 was under 80% of its block budget. The zero-overrun goal was missed with 53 overruns over 1,417,500 blocks. Some passes overlapped builds. At 64 tracks and 256 frames, a ten-minute processed soak had six overruns and a 25.0 ms maximum. A repeat pinned to logical CPU 4 without builds had zero overruns, a 0.825 ms p99 and a 1.708 ms maximum. This does not isolate the cause. No affinity change was made to the app. [Raw measurements](benchmarks/session-2026-12-12.csv)
+
+## 3. Piano roll and arrangement
+
+Resize now moves the original edge by the pointer delta, preserving the grab offset. Previously four of eight test cases ended at 912 or 936 ticks. All eight now end at 960 ticks across two zoom levels, snap on/off and 1/50 tracks. Tests verify meter changes, selection, undo/redo, split and duplicate with hidden tracks. A headless debug comparison of 96 two-drag samples per build measured p95 of 6.87 ms before and 7.29 ms after. The change improves accuracy. It has no demonstrated speedup.
+
+The release test recorded a synthetic MIDI phrase and ran 48 drags with undo at alternating zooms while a 50-track engine rendered concurrently. The final run measured 0.337 ms p95 per drag including sequence sync, 13,440 rendered frames, zero overruns and zero dropped commands. This excludes GPU presentation and physical input latency.
+
+## 4. Mixing, automation and export
+
+Gain and pan writing now retains short turns near block boundaries and loop wraps. Thinning only replaces the affected slice and avoids copying unrelated lane data. The live callback and 32-bit float WAV export matched sample for sample at 48 kHz for dry and routed cases including a nonzero reverb tail. The routed test uses two 240-frame limiters, a parallel group and a sidechained return. Peak residual was zero. Separate checks cover reference isolation, meter readings, smooth gain changes, bypass, seek, mute and solo.
+
+## 5. CLAP compatibility and recovery
+
+Linux tests used OverDAW 0.1.0 built-ins in native and isolated modes. The child provides the state snapshot. Pending child edits delay background snapshots and prevent forced capture of stale state. A terminated child reports the affected slot, passes dry effects through or silences the instrument and offers reload from the last captured state. Reload can lose changes since that snapshot. The test duplicates and reopens a saved project, kills the test child, checks an unrelated instance, reloads and compares stereo output. Invalid preset bytes and mismatched plug-in IDs are rejected.
+
+Isolated instances use host parameter controls. Native windows would edit only a shadow instance, so they are unavailable in this mode. The child transport adds 512 frames of delay and does not forward tempo/transport events. No third-party CLAP bundles were found in the configured search locations.
+
+## Reproduction
+
+Run from the repository root. Benchmark output is CSV. Linux virtual loopback requires PipeWire, WirePlumber, Pulse utilities, the ALSA Pulse plug-in and dbus-run-session. It runs a temporary server and leaves the desktop sound session alone.
+
+```sh
+cargo run --release -p daw-engine --example session_bench -- --solo
+cargo run --release -p daw-engine --example session_bench -- --full
+cargo run --release -p daw-engine --example session_bench -- --soak
+taskset -c 4 target/release/examples/session_bench --soak
+scripts/virtual-loopback.sh
+scripts/virtual-loopback.sh --loaded
+cargo test --release -p daw-ui editing_during_playback -- --ignored --nocapture
+cargo test -p daw-engine --test live_export
+```
+
+Formatting, strict workspace Clippy, the plug-in host build and the CI split workspace tests passed locally. The 1,031 regular tests include the two serial timing checks. The three opt-in tests also ran separately, including live input against a private virtual source.
+
+## Remaining checks
+
+- Connect a physical line loop with input monitoring disabled. Measure round-trip delay and calibrated timeline placement separately. Target median absolute placement error below 1 ms. Use a hardware MIDI loop and a separate recorder for monitored delay.
+- Repeat long runs with a real driver and monitor scheduling spikes. The synthetic benchmark cannot certify a dropout-free buffer size on a particular interface.
+- Verify end-to-end display response and focus at different DPI settings. Listen to transitions and try third-party instruments and effects with their native windows on supported systems.

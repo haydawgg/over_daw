@@ -28,6 +28,7 @@ pub(super) enum PianoDrag {
     /// Resizes every selected note by the grabbed note's length change.
     Resizing {
         note_id: u64,
+        anchor_tick: u64,
         /// `(note_id, start_tick, original duration)` for each selected note.
         initial: Vec<(u64, u64, u64)>,
     },
@@ -411,6 +412,7 @@ impl PianoRollView {
                         .unwrap_or_default();
                     self.drag = PianoDrag::Resizing {
                         note_id: note.id,
+                        anchor_tick: x_to_tick(grid_rect.left(), pos.x, px_per_tick),
                         initial,
                     };
                 } else if !step_velocity_active && self.selected_notes.contains(&note.id) {
@@ -862,12 +864,24 @@ impl PianoRollView {
                         out.gesture_active = true;
                     }
                 }
-                PianoDrag::Resizing { note_id, initial } => {
+                PianoDrag::Resizing {
+                    note_id,
+                    anchor_tick,
+                    initial,
+                } => {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
                     if let Some(&(_, note_start, original)) =
                         initial.iter().find(|(id, _, _)| id == note_id)
                     {
-                        let new_dur = snap(pointer_tick)
+                        // Move the original edge by the pointer delta. The handle
+                        // spans several pixels, worth more ticks when zoomed out.
+                        let end = note_start.saturating_add(original);
+                        let target = if pointer_tick >= *anchor_tick {
+                            end.saturating_add(pointer_tick - *anchor_tick)
+                        } else {
+                            end.saturating_sub(*anchor_tick - pointer_tick)
+                        };
+                        let new_dur = snap(target)
                             .saturating_sub(note_start)
                             .max(min_note_len(note_start))
                             .min(clip_len.saturating_sub(note_start).max(1));

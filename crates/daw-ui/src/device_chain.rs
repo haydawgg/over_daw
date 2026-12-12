@@ -1652,9 +1652,9 @@ impl DawApp {
                                     .small()
                                     .toggled(cfg.isolated, role::ACCENT, OnStyle::Solid)
                                     .tooltip(
-                                        "Run this plug-in's audio in a separate process, so a \
-                                         crash or hang cannot take down the DAW (experimental; \
-                                         adds a little latency)",
+                                        "Run audio in a separate process. This adds 512 frames of \
+                                         latency and uses the Parameters panel in place of the \
+                                         native editor. Experimental.",
                                     ),
                             )
                             .clicked()

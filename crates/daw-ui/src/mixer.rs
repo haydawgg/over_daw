@@ -2044,7 +2044,7 @@ impl MixerView {
                                                         .toggled(window_open, role::ACCENT, OnStyle::Tint),
                                                 )
                                                 .on_hover_text("Show or hide the plug-in's own editor window")
-                                                .on_disabled_hover_text("This plug-in has no editor window; use Parameters… instead")
+                                                .on_disabled_hover_text("Native window unavailable. Use Parameters…")
                                                 .clicked()
                                                 && win_instance != 0
                                             {

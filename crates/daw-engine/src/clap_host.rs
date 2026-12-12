@@ -603,6 +603,7 @@ pub struct OverDawSharedHandler {
     callback_requested: AtomicBool,
     flush_requested: AtomicBool,
     params_applied: AtomicBool,
+    child_state: OnceLock<crate::child_host::ChildState>,
     log_warning_or_error_count: AtomicU64,
     audio_ports: OnceLock<Option<PluginAudioPorts>>,
     note_ports: OnceLock<Option<PluginNotePorts>>,
@@ -1058,10 +1059,37 @@ impl LoadedClapPlugin {
         self.tail_frames
     }
 
+    /// The shadow instance can outlive a crashed child. It must never
+    /// stand in for the child when writing a project or user preset.
+    pub fn child_exited(&self) -> bool {
+        self.instance.access_shared_handler(|h| {
+            h.child_state
+                .get()
+                .is_some_and(crate::child_host::ChildState::crashed)
+        })
+    }
+
     /// Saves the plugin's opaque state via the CLAP `state` extension if supported;
     /// otherwise a snapshot of its parameter values (see [`PARAM_SNAPSHOT_MAGIC`]), empty
     /// when it has neither extension.
     pub fn save_state(&mut self) -> Result<Vec<u8>, ClapHostError> {
+        if let Some(child) = self
+            .instance
+            .access_shared_handler(|h| h.child_state.get().cloned())
+        {
+            let state = child.save(std::time::Duration::from_millis(250)).ok_or_else(|| {
+                ClapHostError::State(if child.crashed() {
+                    "isolated plug-in exited or stopped responding. Reload the last captured state".to_owned()
+                } else {
+                    "isolated state unavailable or pending. Retry after processing".to_owned()
+                })
+            })?;
+            // Refresh generic editor readback from the authoritative child.
+            if !state.is_empty() {
+                let _ = try_load_instance_state(&mut self.instance, &state);
+            }
+            return Ok(state);
+        }
         let Some(state_ext) = self
             .instance
             .access_shared_handler(|h| h.state.get().copied().flatten())
@@ -1082,6 +1110,16 @@ impl LoadedClapPlugin {
     /// instance is inactive; on an active instance this fails, so the caller reloads the
     /// plug-in with the blob as its initial state.
     pub fn load_state(&mut self, blob: &[u8]) -> Result<(), ClapHostError> {
+        // Preset/undo changes must remount both halves together. Updating
+        // just the shadow would leave the audible child on the old preset.
+        if self
+            .instance
+            .access_shared_handler(|h| h.child_state.get().is_some())
+        {
+            return Err(ClapHostError::State(
+                "reload the isolated instance".to_owned(),
+            ));
+        }
         try_load_instance_state(&mut self.instance, blob)
     }
 
@@ -1138,6 +1176,15 @@ impl LoadedClapPlugin {
         if !(self.poll_dirty() || self.gui_open) {
             return None;
         }
+        // A partial quantum is normal during playback. Delay background
+        // capture until the child confirms it, but reject forced saves.
+        if self.instance.access_shared_handler(|h| {
+            h.child_state
+                .get()
+                .is_some_and(|child| !child.crashed() && child.edit_pending())
+        }) {
+            return None;
+        }
         let result = self.save_state();
         if result.is_ok() {
             self.dirty = false;
@@ -1175,9 +1222,14 @@ impl LoadedClapPlugin {
     }
 
     fn floating_gui(&mut self) -> Option<(PluginGui, GuiConfiguration<'static>)> {
-        let gui = self
-            .instance
-            .access_shared_handler(|h| h.gui.get().copied().flatten())?;
+        // The native window would edit only the inactive shadow. Keep
+        // isolated edits on the generic controls that reach child audio.
+        let gui = self.instance.access_shared_handler(|h| {
+            if h.child_state.get().is_some() {
+                return None;
+            }
+            h.gui.get().copied().flatten()
+        })?;
         let handle = self.instance.plugin_handle();
         floating_api_candidates()
             .into_iter()
@@ -1809,7 +1861,7 @@ impl ClapAudioNode {
 
     /// Moves audio processing into a child `overdaw-plugin-host` process
     /// for this instance. The in-process instance stays loaded (shadow)
-    /// for parameter enumeration/GUI; its audio processor never runs.
+    /// for parameter enumeration. Its native editor is unavailable.
     /// Blocking (bounded handshake); call at mount time only.
     pub fn isolate(
         &mut self,
@@ -1831,6 +1883,9 @@ impl ClapAudioNode {
             state: initial_state,
         };
         let backend = crate::child_host::spawn_isolated_node(&init, 256)?;
+        self.processor
+            .access_shared_handler(|h| h.child_state.set(backend.state.clone()))
+            .map_err(|_| "isolated instance requires a fresh mount".to_owned())?;
         self.isolated = Some(backend);
         // The child starts unbypassed; sync an already-bypassed node so
         // its first forwarded block starts from the same state.
@@ -1870,8 +1925,8 @@ impl ClapAudioNode {
         }
     }
 
-    /// The plug-in refused `start_processing` or returned an error from
-    /// `process`, and is passing audio through (effects) or silent
+    /// The child exited or the plug-in failed to start or process.
+    /// The node is passing audio through (effects) or silent
     /// (instruments) instead of processing.
     #[must_use]
     pub const fn processing_failed(&self) -> bool {
@@ -1928,7 +1983,7 @@ impl ClapAudioNode {
 
     /// Queues a real-time allocation-free parameter value change for the next `process_block`.
     pub fn queue_param_value(&mut self, param_id: u32, value: f64) {
-        if self.push_param_event(param_id, value) {
+        if self.push_param_event(param_id, value, true) {
             // A user edit: the UI re-saves the plug-in's state into the project.
             self.param_pending = true;
         }
@@ -1939,10 +1994,10 @@ impl ClapAudioNode {
     /// Returns whether the event was queued (callers must not treat a
     /// dropped value as sent).
     pub fn queue_automation_value(&mut self, param_id: u32, value: f64) -> bool {
-        self.push_param_event(param_id, value)
+        self.push_param_event(param_id, value, false)
     }
 
-    fn push_param_event(&mut self, param_id: u32, value: f64) -> bool {
+    fn push_param_event(&mut self, param_id: u32, value: f64, user_edit: bool) -> bool {
         if !self.has_param_room() {
             return false;
         }
@@ -1969,11 +2024,15 @@ impl ClapAudioNode {
         };
         let ev = ParamValueEvent::new(0, ClapId::new(param_id), Pckn::match_all(), value);
         self.input_events.push(&ev);
+        let edit_sequence = match &self.isolated {
+            Some(backend) if user_edit => backend.begin_edit(),
+            _ => 0,
+        };
         self.mirror_isolation_event(
             crate::plugin_isolation::EVENT_PARAM,
             0,
             param_id,
-            0,
+            edit_sequence,
             value,
             None,
         );
@@ -2351,12 +2410,11 @@ impl ClapAudioNode {
             };
             let backend = self.isolated.as_mut().expect("isolated backend");
             if backend.crashed() {
-                self.out_bufs[out_main][0][..frames].fill(0.0);
-                if let Some(port) = out_right.filter(|&port| port != out_main) {
-                    self.out_bufs[port][0][..frames].fill(0.0);
-                }
+                // Reuse the normal failure reporting, dry effect fallback,
+                // silent instrument fallback and latency removal.
+                self.start_failed = true;
                 self.iso_events.clear();
-                return true;
+                return false;
             }
             backend.process_sc(
                 in_l,
@@ -2467,7 +2525,24 @@ impl ClapAudioNode {
         }
 
         if self.bypassed {
-            self.flush_bypassed();
+            if let Some(backend) = &mut self.isolated {
+                // Forward edits while bypassed, without running the shadow
+                // processor or playing the child's delayed output.
+                let silence = &self.iso_silence[..frames];
+                backend.process_sc(
+                    silence,
+                    silence,
+                    None,
+                    &mut self.iso_scratch_l[..frames],
+                    &mut self.iso_scratch_r[..frames],
+                    self.iso_events.as_slice(),
+                );
+                self.iso_events.clear();
+                self.acknowledge_params();
+                self.input_events.clear();
+            } else {
+                self.flush_bypassed();
+            }
             if self.role.is_effect() {
                 let copy_n = frames.min(in_l.len()).min(in_r.len());
                 out_l[..copy_n].copy_from_slice(&in_l[..copy_n]);
@@ -4742,6 +4817,125 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn isolated_edits_reopen_in_native_and_child_instances_after_exit() {
+        let path = Path::new(BUILTIN_BUNDLE_PATH);
+        let id = "org.overdaw.compressor";
+        let role = ClapPluginRole::Effect(0);
+        let mount = |state: &[u8], isolated: bool| {
+            let (loaded, mut node) =
+                LoadedClapPlugin::load_from_path(path, id, "", role, 48_000, 256, Some(state))
+                    .unwrap();
+            if isolated {
+                node.isolate(path, 48_000, Some(state.to_vec())).unwrap();
+            }
+            (loaded, node)
+        };
+        let preset = &factory_presets(id)[0].state_blob;
+        let (mut loaded, mut node) = mount(preset, true);
+        assert!(!loaded.has_editor());
+        assert!(loaded.open_editor("Isolated").is_err());
+        let before = loaded.save_state().unwrap();
+        let param = loaded.list_params()[0].clone();
+        let value = if param.value == param.min_value {
+            param.max_value
+        } else {
+            param.min_value
+        };
+        node.queue_param_value(param.id, value);
+        let mut left = [0.0; 256];
+        let mut right = [0.0; 256];
+        node.process_block(&[0.2; 128], &[0.3; 128], &mut left, &mut right, 128, None);
+        // A half-filled quantum has not reached the child yet.
+        assert!(loaded.save_state_if_dirty().is_none());
+        assert!(loaded.save_state_clearing_dirty().is_err());
+        node.process_block(&[0.2; 128], &[0.3; 128], &mut left, &mut right, 128, None);
+        wait_for_iso_quanta(&node, 1);
+        let saved = loaded.save_state_if_dirty().unwrap().unwrap();
+        assert_ne!(before, saved);
+        assert_eq!(loaded.list_params()[0].value, value);
+        assert!(
+            loaded.load_state(preset).is_err(),
+            "must remount both halves"
+        );
+
+        // Persist the captured audio state through a real project copy and
+        // reopen. Both instances must start from the same edited sound.
+        let mut project = daw_core::Project::demo_4bar();
+        let track = project.tracks[0].id;
+        project.tracks[0]
+            .clap_effects
+            .push(daw_core::ClapPluginConfig {
+                plugin_id: id.into(),
+                bundle_path: BUILTIN_BUNDLE_PATH.into(),
+                isolated: true,
+                state_blob: saved.clone().into(),
+                ..Default::default()
+            });
+        let copy = project.duplicate_track(track).unwrap();
+        project.track_mut(copy).unwrap().clap_effects[0].isolated = false;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("isolated.overdaw.json");
+        project.save_to_file(&file).unwrap();
+        let reopened = daw_core::Project::load_from_file(&file).unwrap();
+        let restore = |tid| {
+            let cfg = &reopened.track(tid).unwrap().clap_effects[0];
+            mount(&cfg.state_blob, cfg.isolated)
+        };
+        let (mut duplicate, mut native) = restore(copy);
+        assert!(!native.is_isolated());
+        assert_eq!(duplicate.list_params()[0].value, value);
+        node.isolated.as_ref().unwrap().simulate_exit();
+        assert!(loaded.save_state().is_err());
+        assert!(loaded.child_exited());
+        node.process_block(&[0.2; 256], &[0.3; 256], &mut left, &mut right, 256, None);
+        let mut rack = ClapPluginRack::new(256);
+        rack.swap_node(11, role, Some(node)).unwrap();
+        rack.swap_node(22, role, Some(native)).unwrap();
+        assert_eq!(rack.first_failed_plugin(), Some((11, id.to_owned())));
+        assert_eq!(rack.failed_mask(11), 2);
+        assert_eq!(rack.failed_mask(22), 0);
+        let (mut recovered, mut replacement) = restore(track);
+        assert!(replacement.is_isolated());
+        assert_eq!(recovered.save_state().unwrap(), saved);
+        loaded.deactivate_node(rack.swap_node(11, role, None).unwrap().unwrap());
+        native = rack.swap_node(22, role, None).unwrap().unwrap();
+        let mut expected = Vec::new();
+        let mut actual = Vec::new();
+        for block in 1..=8 {
+            for (processor, output) in [
+                (&mut native, &mut expected),
+                (&mut replacement, &mut actual),
+            ] {
+                processor.process_block(
+                    &[0.2; 256],
+                    &[-0.3; 256],
+                    &mut left,
+                    &mut right,
+                    256,
+                    None,
+                );
+                output.extend_from_slice(&left);
+                output.extend_from_slice(&right);
+            }
+            wait_for_iso_quanta(&replacement, block);
+        }
+        assert!(expected.iter().any(|sample| sample.abs() > 0.001));
+        assert_eq!(&actual[1024..], &expected[..expected.len() - 1024]);
+        // Bypassing must keep the dry signal and still deliver edits to
+        // the child. The separate native instance keeps its own value.
+        replacement.set_bypassed(true);
+        replacement.queue_param_value(param.id, param.value);
+        replacement.process_block(&[0.1; 256], &[-0.1; 256], &mut left, &mut right, 256, None);
+        wait_for_iso_quanta(&replacement, 9);
+        assert_eq!(left, [0.1; 256]);
+        assert_eq!(right, [-0.1; 256]);
+        assert_eq!(recovered.save_state().unwrap(), before);
+        assert_eq!(duplicate.save_state().unwrap(), saved);
+        duplicate.deactivate_node(native);
+        recovered.deactivate_node(replacement);
+    }
+
+    #[test]
     fn isolated_node_matches_direct_and_survives_child_kill() {
         use crate::MAX_BLOCK_FRAMES;
         use std::path::Path;
@@ -4820,18 +5014,26 @@ pub(crate) mod tests {
             "isolated render diverges from direct by {max_diff}"
         );
 
-        // Killing the child: the DAW-side node keeps answering (silence),
-        // never a crash or hang.
-        iso.isolated.as_ref().expect("backend").kill_child();
+        // Kill the actual child without setting the parent's crash flag.
+        iso.isolated.as_ref().expect("backend").simulate_exit();
         let mut out_l = [0.5_f32; 64];
         let mut out_r = [0.5_f32; 64];
-        for _ in 0..40 {
-            iso.process_block(&[0.25; 64], &[0.25; 64], &mut out_l, &mut out_r, 64, None);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !iso.processing_failed() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "child exit went undetected"
+            );
+            iso.process_block(&[0.25; 64], &[-0.25; 64], &mut out_l, &mut out_r, 64, None);
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        assert!(
-            out_l.iter().chain(&out_r).all(|s| s.abs() < 1e-6),
-            "dead child yields silence, not stale audio"
-        );
+        assert_eq!(out_l, [0.25; 64]);
+        assert_eq!(out_r, [-0.25; 64]);
+        assert_eq!(iso.latency(), 0);
+        assert!(loaded_iso.child_exited());
+        let mut loaded_iso = loaded_iso;
+        assert!(loaded_iso.save_state().is_err());
+        assert!(!direct.processing_failed());
         drop(iso);
         drop(direct);
         drop(loaded_iso);

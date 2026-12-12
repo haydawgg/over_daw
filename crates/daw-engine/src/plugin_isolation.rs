@@ -45,6 +45,7 @@ pub struct IsolationEvent {
 
 pub const EVENT_NOTE_ON: u32 = 1;
 pub const EVENT_NOTE_OFF: u32 = 2;
+/// Parameter value (a = parameter id, b = user edit sequence or zero for automation).
 pub const EVENT_PARAM: u32 = 3;
 pub const EVENT_PITCH_BEND: u32 = 4;
 pub const EVENT_CHOKE: u32 = 5;
@@ -193,6 +194,9 @@ impl Drop for HostExit<'_> {
 
 /// The processing side of a prototype node. Runs on the host thread.
 pub trait HostProcessor: Send + 'static {
+    /// Service control messages even while playback is stopped.
+    fn idle(&mut self) {}
+
     fn process(
         &mut self,
         input_l: &[f32],
@@ -300,6 +304,10 @@ pub fn spawn_in_process_host<P: HostProcessor>(
 }
 
 impl IsolatedClient {
+    pub(crate) fn worker(&self) -> thread::Thread {
+        self.host.thread().clone()
+    }
+
     /// Feeds contiguous audio samples, regardless of how the caller divides
     /// them into blocks. Returns true when every frame came from the host.
     /// A result must be ready at the first sample of its playback quantum.
@@ -532,6 +540,7 @@ fn run_host<P: HostProcessor>(
 ) {
     while !shared.stop.load(Ordering::Acquire) {
         let Ok(mut block) = requests.pop() else {
+            processor.idle();
             thread::park();
             continue;
         };

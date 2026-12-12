@@ -95,7 +95,10 @@ impl DawApp {
             if ch.clap_cmd_tx.slots() == 0 {
                 break;
             }
-            if !self.clap.restarting.contains_key(&rec.instance_id)
+            // A shadow restart must never replace an isolated child with
+            // an in-process audio node. Isolated slots restart by remount.
+            if !rec.config.isolated
+                && !self.clap.restarting.contains_key(&rec.instance_id)
                 && self
                     .clap
                     .instances
@@ -337,7 +340,7 @@ impl DawApp {
                 let Some(loaded) = self.clap.instances.get_mut(&rec.instance_id) else {
                     // A mounted instance may be between deactivation and
                     // restart. Its current sound cannot be captured yet.
-                    if tracks.is_some() {
+                    if force {
                         failures.push(ClapStateSaveFailure {
                             plugin_id: cfg.plugin_id.clone(),
                             error: "plug-in unavailable during state capture".to_owned(),
@@ -345,7 +348,14 @@ impl DawApp {
                     }
                     continue;
                 };
-                let result = save_if_needed(loaded, force).map(|r| r.map_err(|e| e.to_string()));
+                let result = save_if_needed(loaded, force).map(|r| {
+                    r.map_err(|e| match role {
+                        ClapPluginRole::Instrument => format!("{} instrument: {e}", track.name),
+                        ClapPluginRole::Effect(index) => {
+                            format!("{} insert {}: {e}", track.name, usize::from(index) + 1)
+                        }
+                    })
+                });
                 let Some(blob) = apply_snapshot_result(&mut failures, &cfg.plugin_id, result)
                 else {
                     continue;
@@ -384,9 +394,16 @@ impl DawApp {
                 continue;
             }
             let Some(loaded) = self.clap.instances.get_mut(&rec.instance_id) else {
+                if force {
+                    failures.push(ClapStateSaveFailure {
+                        plugin_id: cfg.plugin_id.clone(),
+                        error: "master plug-in unavailable during state capture".to_owned(),
+                    });
+                }
                 continue;
             };
-            let result = save_if_needed(loaded, force).map(|r| r.map_err(|e| e.to_string()));
+            let result = save_if_needed(loaded, force)
+                .map(|r| r.map_err(|e| format!("Master insert {}: {e}", index + 1)));
             let Some(blob) = apply_snapshot_result(&mut failures, &cfg.plugin_id, result) else {
                 continue;
             };
@@ -664,7 +681,9 @@ impl DawApp {
                 Ok((mut loaded, mut node)) => {
                     node.set_bypassed(cfg.bypassed);
                     if cfg.isolated {
-                        let child_state = loaded.save_state().ok();
+                        // Pass the very same expanded bytes used to instantiate
+                        // the shadow, even when the plug-in rejects state.save.
+                        let child_state = state_opt.map(<[u8]>::to_vec);
                         if let Err(err) =
                             node.isolate(Path::new(&cfg.bundle_path), host.sample_rate, child_state)
                         {
@@ -873,6 +892,45 @@ pub(crate) fn snapshot_abort_message(failures: &[ClapStateSaveFailure]) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unavailable_mounted_slots_block_save_but_missing_plugins_keep_their_state() {
+        let mut app = DawApp::new();
+        app.project = daw_core::Project::demo_4bar();
+        let track_id = app.project.tracks[0].id;
+        let cfg = daw_core::ClapPluginConfig {
+            bundle_path: "/missing/test.clap".into(),
+            plugin_id: "test.unavailable".into(),
+            state_blob: vec![7, 8, 9].into(),
+            ..Default::default()
+        };
+        app.project.tracks[0].clap_instrument = Some(cfg.clone());
+        app.project.master_effects = vec![cfg.clone()];
+        assert!(app.snapshot_all_clap_states_into_project().is_empty());
+        for slot in [
+            (track_id, ClapPluginRole::Instrument),
+            (daw_core::MASTER_BUS_ID, ClapPluginRole::Effect(0)),
+        ] {
+            app.clap.mounted.insert(
+                slot,
+                MountedClapRecord {
+                    instance_id: 42,
+                    config: cfg.clone(),
+                    initial_state: None,
+                },
+            );
+        }
+        assert_eq!(app.snapshot_all_clap_states_into_project().len(), 2);
+        assert_eq!(app.project.master_effects[0].state_blob, cfg.state_blob);
+        assert_eq!(
+            app.project.tracks[0]
+                .clap_instrument
+                .as_ref()
+                .unwrap()
+                .state_blob,
+            cfg.state_blob
+        );
+    }
 
     #[test]
     fn snapshot_errors_propagate_and_block_durable_save() {

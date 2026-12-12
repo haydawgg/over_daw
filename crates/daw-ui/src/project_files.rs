@@ -3149,19 +3149,26 @@ mod tests {
         let first_id = project.tracks[0].id;
         let second = project.add_track("Second").unwrap();
         project.track_mut(second).unwrap().id = first_id;
-        while project.tracks.len() < daw_core::MAX_TRACKS + 2 {
+        while project.tracks.len() < 100 {
             let mut extra = project.tracks[0].clone();
             extra.id = 100_000 + project.tracks.len() as u64;
             project.tracks.push(extra);
         }
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("repaired.overdaw.json");
-        std::fs::write(&path, project.to_json_pretty().unwrap()).unwrap();
+        let original = project.to_json_pretty().unwrap();
+        std::fs::write(&path, &original).unwrap();
 
         let mut app = DawApp::new();
         assert!(!app.is_dirty);
-        app.apply_project_action(ProjectAction::Open(path), 0.0);
+        app.apply_project_action(ProjectAction::Open(path.clone()), 0.0);
 
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        assert!(
+            app.status_messages_for_test()
+                .iter()
+                .any(|msg| msg.contains("64-track limit"))
+        );
         assert!(app.is_dirty, "repaired load must mark the project dirty");
         assert!(
             app.status_messages_for_test()

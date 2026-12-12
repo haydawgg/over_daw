@@ -917,6 +917,7 @@ fn quantize_snaps_selected_note_starts_and_resize_moves_all_selected() {
     editor.view.selected_notes = vec![a, b];
     editor.view.drag = PianoDrag::Resizing {
         note_id: a,
+        anchor_tick: 470,
         initial: vec![(a, 240, 240), (b, 960, 480)],
     };
     let px_per_tick = editor.view.pixels_per_beat / 960.0;
@@ -937,6 +938,7 @@ fn quantize_snaps_selected_note_starts_and_resize_moves_all_selected() {
     editor.frame(vec![egui::Event::PointerMoved(from), button(from, true)]);
     editor.view.drag = PianoDrag::Resizing {
         note_id: a,
+        anchor_tick: 470,
         initial: vec![(a, 240, 240), (b, 960, 480)],
     };
     editor.frame(vec![egui::Event::PointerMoved(egui::pos2(
@@ -945,6 +947,7 @@ fn quantize_snaps_selected_note_starts_and_resize_moves_all_selected() {
     ))]);
     editor.view.drag = PianoDrag::Resizing {
         note_id: a,
+        anchor_tick: 470,
         initial: vec![(a, 240, 240), (b, 960, 480)],
     };
     editor.frame(vec![egui::Event::PointerMoved(to)]);
@@ -1412,4 +1415,133 @@ fn drum_track_clip_switch_defaults_to_drumkit_rows() {
     editor.frame(vec![]);
     assert_eq!(editor.view.pitch_view_mode, PitchViewMode::DrumKit);
     assert_eq!(editor.view.visible_pitches, GM_DRUM_PITCHES.to_vec());
+}
+
+#[test]
+fn move_across_meter_and_resize_from_inside_handle_at_two_zooms() {
+    let mut errors = Vec::new();
+    for tracks in [1, 50] {
+        for zoom in [60.0, 120.0] {
+            for snap in [GridDivision::Sixteenth, GridDivision::Off] {
+                let (mut app, ctx, track, clip) = drum_paint_app();
+                while app.project.tracks.len() < tracks {
+                    app.project.add_track("Backing").unwrap();
+                }
+                app.project.signature_points.push(daw_core::SignaturePoint {
+                    tick: 1320, // Halfway between old sixteenth-grid lines.
+                    signature: daw_core::TimeSignature {
+                        numerator: 3,
+                        denominator: 4,
+                    },
+                });
+                app.project.transport.playing = true;
+                app.piano_roll.tool = NoteTool::Edit;
+                app.piano_roll.pixels_per_beat = zoom;
+                app.piano_roll.snap = snap;
+                let id = app
+                    .project
+                    .add_note(track, clip, 36, 100, 480, 480)
+                    .unwrap();
+                for _ in 0..2 {
+                    drum_frame(&mut app, &ctx, track, clip, vec![]);
+                }
+                let original = clip_notes(&app, track, clip);
+                paint_drag(&mut app, &ctx, track, clip, 600.0, 1680.0);
+                let moved = clip_notes(&app, track, clip);
+                assert_eq!(moved[0].start_tick, 1560);
+                // Grab three pixels inside the handle and extend by half a beat.
+                let inset = 3.0 * 960.0 / zoom;
+                paint_drag(&mut app, &ctx, track, clip, 2040.0 - inset, 2520.0 - inset);
+                let resized = clip_notes(&app, track, clip);
+                if resized[0].duration_ticks != 960 {
+                    errors.push((tracks, zoom, snap, resized[0].duration_ticks));
+                }
+                assert_eq!(app.piano_roll.selected_notes, vec![id]);
+                assert_eq!(app.history.undo_len(), 2);
+                app.perform_undo(0.0);
+                assert_eq!(clip_notes(&app, track, clip), moved);
+                app.perform_undo(0.0);
+                assert_eq!(clip_notes(&app, track, clip), original);
+                app.perform_redo(0.0);
+                app.perform_redo(0.0);
+                assert_eq!(clip_notes(&app, track, clip), resized);
+            }
+        }
+    }
+    assert!(errors.is_empty(), "wrong resize durations: {errors:?}");
+}
+
+/// Measures headless input handling and command delivery, excluding GPU presentation.
+#[test]
+#[ignore = "release workload: cargo test --release -p daw-ui editing_during_playback -- --ignored --nocapture"]
+fn editing_during_playback() {
+    use std::time::Instant;
+    let (mut app, ctx, track, clip) = drum_paint_app();
+    app.project.transport.loop_region.enabled = false;
+    let backing = app.project.add_track("Backing").unwrap();
+    let backing_clip = app.project.add_clip(backing, "Pulse", 0, 15360).unwrap();
+    for beat in 0..16 {
+        app.project
+            .add_note(backing, backing_clip, 60, 80, beat * 960, 900)
+            .unwrap();
+    }
+    while app.project.tracks.len() < 50 {
+        app.project.duplicate_track(backing).unwrap();
+    }
+    let mut engine = crate::edit::tests::attach_engine(&mut app);
+    app.recording.record_audio = false;
+    app.recording.count_in_bars = 0;
+    app.recording.midi_overdub = true;
+    app.start_recording(0.0);
+    app.transport.playhead_tick = 480;
+    app.record_note_on(36, 100, 0);
+    app.transport.playhead_tick = 960;
+    app.record_note_off(36, 0);
+    assert!(app.finish_recording(0.1, true));
+    let original = clip_notes(&app, track, clip);
+    assert_eq!(original.len(), 1);
+    app.piano_roll.tool = NoteTool::Edit;
+    app.piano_roll.snap = GridDivision::Off;
+    app.send_command(daw_core::Command::SetPlaying(true));
+    let mut buffer = [0.0; 256];
+    engine.render_interleaved_f32(&mut buffer, 2);
+    let telemetry = app.channels.as_ref().unwrap().telemetry.clone();
+    let before = telemetry.read_and_reset_peaks();
+    assert!(before.playing);
+    let mut timings = Vec::new();
+    std::thread::scope(|scope| {
+        let (done, stop) = std::sync::mpsc::channel::<()>();
+        scope.spawn(move || {
+            while matches!(stop.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
+                engine.render_interleaved_f32(&mut buffer, 2);
+                assert!(buffer.iter().all(|v| v.is_finite()));
+            }
+        });
+        for cycle in 0..48 {
+            app.piano_roll.pixels_per_beat = if cycle % 2 == 0 { 60.0 } else { 120.0 };
+            drum_frame(&mut app, &ctx, track, clip, vec![]);
+            let start = Instant::now();
+            paint_drag(&mut app, &ctx, track, clip, 600.0, 1080.0);
+            app.sync_sequence_to_engine();
+            timings.push(start.elapsed());
+            assert_eq!(clip_notes(&app, track, clip)[0].start_tick, 960);
+            app.perform_undo(0.2);
+            assert_eq!(clip_notes(&app, track, clip), original);
+            let ch = app.channels.as_mut().unwrap();
+            ch.cmd_tx.flush();
+            while ch.garbage_rx.pop().is_ok() {}
+        }
+        drop(done);
+    });
+    timings.sort_unstable();
+    let after = telemetry.read_and_reset_peaks();
+    let (_, dropped) = app.channels.as_ref().unwrap().cmd_tx.queue_stats();
+    assert_eq!(dropped, 0);
+    assert!(after.sample_position > before.sample_position && after.peak_left > 0.0);
+    eprintln!(
+        "50 tracks, 48 drags including sequence sync, p95 {:?}, rendered {} frames, {} overruns, {dropped} dropped commands",
+        timings[(timings.len() * 95).div_ceil(100) - 1],
+        after.sample_position - before.sample_position,
+        after.overruns - before.overruns
+    );
 }

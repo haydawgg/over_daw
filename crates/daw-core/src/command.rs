@@ -770,7 +770,8 @@ pub struct TelemetrySnapshot {
     pub track_peaks: [TrackPeakSnapshot; MAX_TRACKS],
     /// Metronome count-in beats still to play (`0` when no count-in is running).
     pub count_in_beats_left: u32,
-    /// [`monotonic_ns`] when `playhead_sample` was published.
+    /// [`monotonic_ns`] at entry to the callback that published this snapshot.
+    /// The playhead is at block end, so subtract `block_frames` at this time.
     pub published_at_ns: u64,
     /// Frames in the most recently rendered audio callback (approximate output delay).
     pub block_frames: u32,

@@ -176,7 +176,7 @@ impl DawApp {
     pub(crate) fn poll_auto_write(&mut self, ui_time: f64, control_held: bool) {
         use crate::timeline::AutoWriteMode;
 
-        let Some(session) = self.auto_session.clone() else {
+        let Some(session) = self.auto_session.as_ref() else {
             return;
         };
         if !self.project.transport.playing || self.timeline.auto_write_mode == AutoWriteMode::Read {
@@ -251,11 +251,9 @@ impl DawApp {
         };
         // A disabled lane did not sound before the touch: return to the
         // control's static value, as if there were no lane.
-        let before_lane_points =
-            Self::auto_lane_ref(&session.before, session.track_id, &session.kind)
-                .filter(|lane| lane.enabled)
-                .map(|lane| lane.points.clone())
-                .unwrap_or_default();
+        let had_points = Self::auto_lane_ref(&session.before, session.track_id, &session.kind)
+            .filter(|lane| lane.enabled)
+            .is_some_and(|lane| !lane.points.is_empty());
         if touch_release {
             // Underlying value: what the pre-gesture lane sounded where the
             // return lands (evaluated on the session's `before` snapshot,
@@ -279,7 +277,7 @@ impl DawApp {
                 // A lane that did not exist before the touch must also keep
                 // the untouched value *before* the gesture: otherwise the
                 // first written value would play from the song start.
-                if before_lane_points.is_empty() && session.start_tick > 0 {
+                if !had_points && session.start_tick > 0 {
                     lane.insert_point(session.start_tick - 1, underlying);
                 }
             }
@@ -330,12 +328,11 @@ impl DawApp {
         at_tick: u64,
         fallback: f32,
     ) -> f32 {
-        let before_points: Vec<daw_core::AutomationPoint> =
-            Self::auto_lane_ref(before, track_id, kind)
-                .filter(|lane| lane.enabled)
-                .map(|lane| lane.points.clone())
-                .unwrap_or_default();
-        if let Some(value) = daw_core::automation_value(&before_points, at_tick) {
+        let before_points = Self::auto_lane_ref(before, track_id, kind)
+            .filter(|lane| lane.enabled)
+            .map(|lane| lane.points.as_slice())
+            .unwrap_or_default();
+        if let Some(value) = daw_core::automation_value(before_points, at_tick) {
             return value;
         }
         match kind {
@@ -355,27 +352,13 @@ impl DawApp {
     /// Thins the written segment `[lo, hi]` of `lane` in place (points
     /// outside it are untouched), keeping the segment's endpoints.
     fn thin_auto_segment(lane: &mut AutomationLane, lo: u64, hi: u64) {
-        let mut segment: Vec<daw_core::AutomationPoint> = lane
-            .points
-            .iter()
-            .filter(|p| (lo..=hi).contains(&p.tick))
-            .copied()
-            .collect();
-        let outside: Vec<daw_core::AutomationPoint> = lane
-            .points
-            .iter()
-            .filter(|p| !(lo..=hi).contains(&p.tick))
-            .copied()
-            .collect();
-        daw_core::thin_automation_points(&mut segment, 20, 0.01);
-        lane.points = outside;
-        for point in segment {
-            lane.insert_point(point.tick, point.value);
-            if let Some(at) = lane.points.iter_mut().find(|p| p.tick == point.tick) {
-                at.curve = point.curve;
-            }
-        }
-        lane.points.sort_by_key(|p| p.tick);
+        let start = lane.points.partition_point(|p| p.tick < lo);
+        let end = lane.points.partition_point(|p| p.tick <= hi);
+        let mut segment = lane.points[start..end].to_vec();
+        // A short turn near either endpoint can be the entire gesture,
+        // especially when a loop wrap splits it. Only thin by value error.
+        daw_core::thin_automation_points(&mut segment, 1, 0.01);
+        lane.points.splice(start..end, segment);
     }
 
     /// Read-only lane lookup (never creates a lane, unlike `auto_lane_mut`).
@@ -840,6 +823,44 @@ mod tests {
             Some(static_volume)
         );
         assert_eq!(daw_core::automation_value(&lane.points, 1_440), Some(0.6));
+    }
+
+    #[test]
+    fn gain_and_pan_keep_short_turns_across_a_block_and_loop_wrap() {
+        for kind in [AutoLaneKind::Volume, AutoLaneKind::Pan] {
+            let (mut app, track) = playing_app(AutoWriteMode::Latch);
+            app.project.transport.bpm = 120.0;
+            app.project.tempo_points.clear();
+            app.project.transport.loop_region = daw_core::LoopRegion {
+                enabled: true,
+                start_tick: 0,
+                end_tick: 16,
+            };
+            // 25 frames/tick at 48 kHz. Tick 5 is just before frame 128.
+            let writes = [
+                (10, 0.2),
+                (11, 0.8),
+                (15, 0.2),
+                (0, 0.2),
+                (5, 0.8),
+                (6, 0.2),
+            ];
+            for (index, (tick, value)) in writes.into_iter().enumerate() {
+                app.transport.playhead_tick = tick;
+                app.note_auto_write(track, kind.clone(), value, index as f64 * 0.01);
+            }
+            app.finish_auto_write(0.06);
+            let lane = DawApp::auto_lane_ref(&app.project, track, &kind).unwrap();
+            for (tick, value) in writes {
+                assert_eq!(
+                    daw_core::automation_value(&lane.points, tick),
+                    Some(value),
+                    "{kind:?} at {tick}: {:?}",
+                    lane.points
+                );
+            }
+            assert_eq!(app.history.undo_len(), 1);
+        }
     }
 
     #[test]
