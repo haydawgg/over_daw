@@ -252,6 +252,9 @@ struct DawApp {
     available_devices: Vec<OutputDeviceInfo>,
     selected_device: Option<String>,
     audio_error: Option<String>,
+    /// Stream-error counter value last surfaced to the user (live
+    /// disconnect polling in `logic` warns when it increments).
+    audio_stream_errors_seen: u64,
     /// Why the opened backend differs from the requested one, when it fell back.
     audio_backend_note: Option<String>,
     /// Requested output sample rate / buffer size (persisted in app settings).
@@ -408,6 +411,7 @@ impl DawApp {
             available_devices,
             selected_device: None,
             audio_error: None,
+            audio_stream_errors_seen: 0,
             audio_backend_note: None,
             output_sample_rate: settings.output_sample_rate,
             output_buffer_size: settings.output_buffer_size,
@@ -815,11 +819,37 @@ impl DawApp {
     }
 
     fn start_audio_device(&mut self, host_id: Option<HostId>, device_name: Option<&str>) {
+        // Snapshot plug-in state before any teardown: if a plug-in
+        // refuses to save, abort the switch with the working device
+        // (and its instances) still intact instead of tearing them
+        // down and losing their state.
+        let failures = self.snapshot_all_clap_states_into_project();
+        if let Some(first) = failures.first() {
+            self.set_status(
+                format!(
+                    "Couldn't save plug-in state for {}: {} — audio device \
+                     switch cancelled; fix or reload the plug-in, then retry",
+                    first.plugin_id, first.error
+                ),
+                true,
+                self.last_ui_time,
+            );
+            return;
+        }
+        // Remember the currently working device so a failed switch can
+        // fall back to it instead of leaving the session engineless.
+        let previous = self.audio_host.as_ref().map(|host| {
+            (
+                host.host_id,
+                host.device_name.clone(),
+                host.sample_rate,
+                host.requested_buffer_size,
+            )
+        });
         self.end_recording_for_engine_restart();
         let position = self.transport.playhead_tick;
         let was_playing = self.project.transport.playing;
         self.release_all_live_inputs();
-        self.snapshot_all_clap_states_into_project();
         self.project.transport.playing = false;
 
         self.retire_all_clap_nodes(CLAP_TEARDOWN_TIMEOUT);
@@ -840,21 +870,89 @@ impl DawApp {
         self.audio_error = None;
         self.latest_telemetry = None;
         self.status_bar.reset_engine_load();
-        let (host, ch) = match AudioHost::start_with_options(
-            host_id,
-            device_name,
-            daw_engine::AudioOutputOptions {
-                sample_rate: self.output_sample_rate,
-                buffer_size: self.output_buffer_size,
-            },
-            &self.project,
-        ) {
-            Ok(connected) => connected,
-            Err(err) => {
-                self.audio_error = Some(err.to_string());
-                return;
-            }
+        let requested_options = daw_engine::AudioOutputOptions {
+            sample_rate: self.output_sample_rate,
+            buffer_size: self.output_buffer_size,
         };
+        match AudioHost::start_with_options(host_id, device_name, requested_options, &self.project)
+        {
+            Ok(connected) => {
+                self.finish_audio_device_start(connected, host_id, was_playing, position)
+            }
+            Err(err) => {
+                // Fall back to the previously working device immediately:
+                // a failed switch must not strand the session without
+                // audio (or silently lose the just-torn-down engine).
+                match previous {
+                    Some((prev_host, prev_name, prev_rate, prev_buffer)) => {
+                        let fallback_options = daw_engine::AudioOutputOptions {
+                            sample_rate: Some(prev_rate),
+                            buffer_size: prev_buffer,
+                        };
+                        match AudioHost::start_with_options(
+                            Some(prev_host),
+                            Some(&prev_name),
+                            fallback_options,
+                            &self.project,
+                        ) {
+                            Ok(connected) => {
+                                self.finish_audio_device_start(
+                                    connected,
+                                    Some(prev_host),
+                                    was_playing,
+                                    position,
+                                );
+                                self.set_status(
+                                    format!(
+                                        "Could not switch audio device ({err}); \
+                                         restored the previous device {prev_name}"
+                                    ),
+                                    true,
+                                    self.last_ui_time,
+                                );
+                            }
+                            Err(fallback_err) => {
+                                self.audio_error = Some(format!(
+                                    "{err} (restoring the previous device also failed: \
+                                     {fallback_err})"
+                                ));
+                                self.set_status(
+                                    format!(
+                                        "Audio device failed to start ({err}) and the \
+                                         previous device could not be restored \
+                                         ({fallback_err}); open Audio Settings to \
+                                         pick a working device"
+                                    ),
+                                    true,
+                                    self.last_ui_time,
+                                );
+                            }
+                        }
+                    }
+                    None => {
+                        self.audio_error = Some(err.to_string());
+                        self.set_status(
+                            format!("Audio device failed to start: {err}"),
+                            true,
+                            self.last_ui_time,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Installs a freshly started audio host/engine pair (the success
+    /// path of [`Self::start_audio_device`], for both the requested
+    /// device and the previous-device fallback).
+    fn finish_audio_device_start(
+        &mut self,
+        connected: (AudioHost, EngineChannels),
+        requested_host: Option<HostId>,
+        was_playing: bool,
+        position: u64,
+    ) {
+        let (host, ch) = connected;
         let EngineChannels {
             cmd_tx,
             midi_in_txs,
@@ -873,7 +971,7 @@ impl DawApp {
         self.available_devices = list_output_devices(Some(host.host_id)).unwrap_or_default();
         // The opened backend is the effective one; say so when it fell back
         // from what was requested.
-        self.audio_backend_note = match host_id {
+        self.audio_backend_note = match requested_host {
             Some(requested) if requested != host.host_id => Some(format!(
                 "Requested {} is unavailable; using {} instead.",
                 requested.name(),
@@ -936,6 +1034,10 @@ impl DawApp {
             }
         }
         self.audio_host = Some(host);
+        self.audio_stream_errors_seen = self
+            .audio_host
+            .as_ref()
+            .map_or(0, |host| host.error_count.load(Ordering::Relaxed));
         self.channels = Some(ActiveEngine {
             cmd_tx: EngineCommands::new(cmd_tx),
             armed_track_id,
@@ -1920,6 +2022,33 @@ impl DawApp {
     }
 }
 
+impl DawApp {
+    /// Surfaces live CPAL stream errors (device unplug/disconnect) the
+    /// moment the host's error counter increments, instead of leaving
+    /// the user listening to silence with no explanation.
+    fn poll_audio_stream_errors(&mut self, ui_time: f64) {
+        let (errors, detail) = match &self.audio_host {
+            Some(host) => (
+                host.error_count.load(Ordering::Relaxed),
+                host.last_stream_error(),
+            ),
+            None => (0, None),
+        };
+        if errors > self.audio_stream_errors_seen {
+            self.audio_stream_errors_seen = errors;
+            let detail = detail.unwrap_or_else(|| "unknown stream error".to_owned());
+            self.set_status(
+                format!(
+                    "Audio output stopped ({errors} stream error(s), latest: \
+                     {detail}); open Audio Settings to reconnect the device"
+                ),
+                true,
+                ui_time,
+            );
+        }
+    }
+}
+
 impl eframe::App for DawApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let dt = ctx.input(|i| i.unstable_dt).clamp(0.0, 0.1);
@@ -1954,6 +2083,7 @@ impl eframe::App for DawApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
         self.poll_clap_scan(ctx, ui_time);
+        self.poll_audio_stream_errors(ui_time);
         self.poll_recording(ctx, ui_time);
         let pointer_down = ctx.input(|i| i.pointer.any_down());
         let control_held = self.auto_write_control_held(pointer_down);

@@ -2046,6 +2046,9 @@ impl NoteSink for TrackMixer {
                     let track_id = self.channels[index].track_id;
                     self.queue_midi_out(track_id, 0xB0, 64, 0);
                     self.queue_midi_out(track_id, 0xB0, 123, 0);
+                    // Center pitch bend too: a bend latched on hardware
+                    // at release would leave every later note detuned.
+                    self.queue_midi_out(track_id, 0xE0, 0x00, 0x40);
                 }
             }
         }
@@ -5883,6 +5886,12 @@ mod tests {
         assert!(
             packets.iter().any(|(_, bytes, _)| *bytes == [0xB0, 123, 0]),
             "stop sends All Notes Off (CC123): {packets:?}"
+        );
+        assert!(
+            packets
+                .iter()
+                .any(|(_, bytes, _)| *bytes == [0xE0, 0x00, 0x40]),
+            "stop centers pitch bend on hardware: {packets:?}"
         );
     }
 

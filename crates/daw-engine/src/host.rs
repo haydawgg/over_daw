@@ -256,6 +256,9 @@ pub struct AudioHost {
     pub channels: u16,
     pub device_name: String,
     pub error_count: Arc<AtomicU64>,
+    /// Most recent stream error reported by the driver (the callback
+    /// that increments `error_count`), for surfacing disconnects.
+    pub last_error: Arc<std::sync::Mutex<Option<String>>>,
     /// Buffer size actually requested from the driver, when the user picked one.
     pub requested_buffer_size: Option<u32>,
     /// Why a requested rate/buffer fell back, when it did.
@@ -308,6 +311,8 @@ impl AudioHost {
         let chosen_format = sample_format;
 
         let error_count = Arc::new(AtomicU64::new(0));
+        let stream_last_error: Arc<std::sync::Mutex<Option<String>>> =
+            Arc::new(std::sync::Mutex::new(None));
         let build_once = |config: StreamConfig,
                           sample_format: SampleFormat,
                           sample_rate: u32|
@@ -316,30 +321,62 @@ impl AudioHost {
             // preallocating the worst case for every channel.
             let (engine, engine_channels) = AudioEngine::from_project_live(sample_rate, project);
             let stream = match sample_format {
-                SampleFormat::F32 => {
-                    build_stream::<f32>(&device, config, engine, Arc::clone(&error_count))?
-                }
-                SampleFormat::I16 => {
-                    build_stream::<i16>(&device, config, engine, Arc::clone(&error_count))?
-                }
-                SampleFormat::U16 => {
-                    build_stream::<u16>(&device, config, engine, Arc::clone(&error_count))?
-                }
-                SampleFormat::I32 => {
-                    build_stream::<i32>(&device, config, engine, Arc::clone(&error_count))?
-                }
-                SampleFormat::I24 => {
-                    build_stream::<cpal::I24>(&device, config, engine, Arc::clone(&error_count))?
-                }
-                SampleFormat::U24 => {
-                    build_stream::<cpal::U24>(&device, config, engine, Arc::clone(&error_count))?
-                }
-                SampleFormat::U32 => {
-                    build_stream::<u32>(&device, config, engine, Arc::clone(&error_count))?
-                }
-                SampleFormat::F64 => {
-                    build_stream::<f64>(&device, config, engine, Arc::clone(&error_count))?
-                }
+                SampleFormat::F32 => build_stream::<f32>(
+                    &device,
+                    config,
+                    engine,
+                    Arc::clone(&error_count),
+                    Arc::clone(&stream_last_error),
+                )?,
+                SampleFormat::I16 => build_stream::<i16>(
+                    &device,
+                    config,
+                    engine,
+                    Arc::clone(&error_count),
+                    Arc::clone(&stream_last_error),
+                )?,
+                SampleFormat::U16 => build_stream::<u16>(
+                    &device,
+                    config,
+                    engine,
+                    Arc::clone(&error_count),
+                    Arc::clone(&stream_last_error),
+                )?,
+                SampleFormat::I32 => build_stream::<i32>(
+                    &device,
+                    config,
+                    engine,
+                    Arc::clone(&error_count),
+                    Arc::clone(&stream_last_error),
+                )?,
+                SampleFormat::I24 => build_stream::<cpal::I24>(
+                    &device,
+                    config,
+                    engine,
+                    Arc::clone(&error_count),
+                    Arc::clone(&stream_last_error),
+                )?,
+                SampleFormat::U24 => build_stream::<cpal::U24>(
+                    &device,
+                    config,
+                    engine,
+                    Arc::clone(&error_count),
+                    Arc::clone(&stream_last_error),
+                )?,
+                SampleFormat::U32 => build_stream::<u32>(
+                    &device,
+                    config,
+                    engine,
+                    Arc::clone(&error_count),
+                    Arc::clone(&stream_last_error),
+                )?,
+                SampleFormat::F64 => build_stream::<f64>(
+                    &device,
+                    config,
+                    engine,
+                    Arc::clone(&error_count),
+                    Arc::clone(&stream_last_error),
+                )?,
                 other => return Err(AudioHostError::UnsupportedSampleFormat(other)),
             };
             stream
@@ -402,11 +439,19 @@ impl AudioHost {
                 channels: chosen_channels,
                 device_name: resolved_name,
                 error_count,
+                last_error: stream_last_error,
                 requested_buffer_size: effective_buffer_size,
                 fallback_note: (!fallback_notes.is_empty()).then(|| fallback_notes.join(" ")),
             },
             engine_channels,
         ))
+    }
+
+    /// The most recent stream error string reported by the driver, if
+    /// any (see `last_error`).
+    #[must_use]
+    pub fn last_stream_error(&self) -> Option<String> {
+        self.last_error.lock().ok().and_then(|slot| slot.clone())
     }
 }
 
@@ -495,6 +540,7 @@ fn build_stream<T>(
     config: StreamConfig,
     mut engine: AudioEngine,
     error_count: Arc<AtomicU64>,
+    last_error: Arc<std::sync::Mutex<Option<String>>>,
 ) -> Result<cpal::Stream, AudioHostError>
 where
     T: SizedSample + FromSample<f32>,
@@ -506,8 +552,13 @@ where
             move |data: &mut [T], _info: &cpal::OutputCallbackInfo| {
                 engine.render_interleaved_with(data, channels, T::from_sample);
             },
-            move |_err| {
+            move |err| {
                 error_count.fetch_add(1, Ordering::Relaxed);
+                // Best-effort decode of the error text for the UI; a
+                // poisoned lock must never panic on this callback.
+                if let Ok(mut slot) = last_error.lock() {
+                    *slot = Some(err.to_string());
+                }
             },
             None,
         )
