@@ -1752,3 +1752,52 @@ fn split_then_duplicate_selects_the_copy_and_leaves_hidden_tracks_untouched() {
         assert_eq!(project.track(hidden).unwrap().clips, untouched);
     }
 }
+
+#[test]
+fn shrinking_the_arrangement_reveals_the_selected_track() {
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    let mut view = TimelineView::default();
+    let mut project = crate::empty_project();
+    let selected = project.add_track("Bass").unwrap();
+    project.add_track("Keys").unwrap();
+    project.add_track("Drums").unwrap();
+    let cache = AudioBufferCache::default();
+    for (index, height) in [480., 480., 185., 185., 185., 185.].into_iter().enumerate() {
+        let mut frame = ctx.run_ui(
+            egui::RawInput {
+                time: Some(index as f64),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(944., height),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                view.ui(
+                    ui,
+                    &mut project,
+                    &cache,
+                    &mut Some(selected),
+                    &mut None,
+                    &mut EditorFocus::PianoRoll,
+                    0,
+                    8,
+                    None,
+                    None,
+                );
+            },
+        );
+        frame.textures_delta.clear();
+    }
+    let row = view
+        .last_track_header_rects
+        .iter()
+        .find(|(id, _)| *id == selected)
+        .unwrap()
+        .1;
+    assert!(
+        row.top() > 50. && row.bottom() <= 185.,
+        "selected row {row:?}"
+    );
+}

@@ -50,30 +50,249 @@ impl Output {
     }
 }
 
+/// The actual endpoints can change behind a "system default" selection.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct CalibratedPath {
+    backend: String,
+    output: String,
+    output_rate: u32,
+    buffer: Option<u32>,
+    input: String,
+    input_rate: u32,
+}
+
+impl CalibratedPath {
+    fn matches(&self, host: &daw_engine::AudioHost, input: Option<&AudioInput>) -> bool {
+        self.backend == host.host_id.name()
+            && self.output == host.device_name
+            && self.output_rate == host.sample_rate
+            && self.buffer == host.requested_buffer_size
+            && input.is_none_or(|i| self.input == i.device_name && self.input_rate == i.sample_rate)
+    }
+}
+
 #[derive(Clone, PartialEq)]
 struct Choices {
     output: Output,
     input: Option<String>,
     map: InputChannelMap,
     offset_ms: f32,
+    measured: Option<CalibratedPath>,
     midi_in: Vec<String>,
     midi_out: Vec<String>,
 }
 
 impl Choices {
+    fn same_path(&self, old: &Self) -> bool {
+        self.output.backend == old.output.backend
+            && self.output.device == old.output.device
+            && self.output.rate == old.output.rate
+            && self.output.buffer == old.output.buffer
+            && self.input == old.input
+            && self.map == old.map
+    }
+
+    fn stale(&self, old: &Self) -> bool {
+        self.measured.is_some() && !self.same_path(old)
+    }
+
+    fn offset_for_apply(&self, old: &Self) -> (f32, Option<CalibratedPath>) {
+        if self.stale(old) {
+            (0., None)
+        } else {
+            (self.offset_ms, self.measured.clone())
+        }
+    }
+
     fn current(app: &DawApp) -> Self {
         Self {
             output: app.requested_output.clone(),
             input: app.recording.input_device.clone(),
             map: app.recording.input_channel_map,
             offset_ms: app.recording.offset_ms,
+            measured: app.recording.calibrated_path.clone(),
             midi_in: app.midi.enabled_ports.clone(),
             midi_out: app.enabled_midi_output_ports.clone(),
         }
     }
 }
 
+fn output_errors(app: &DawApp) -> u64 {
+    app.audio_host.as_ref().map_or(0, |host| {
+        host.error_count
+            .load(Ordering::Relaxed)
+            .saturating_add(host.xruns.load(Ordering::Relaxed))
+    })
+}
+
+struct Calibration {
+    input: AudioInput,
+    measurement: daw_engine::calibration::Measurement,
+    ready: std::time::Instant,
+    sent: Option<(std::time::Instant, u64)>,
+    output_errors: u64,
+}
+
+impl Draft {
+    fn show_calibration_setup(&mut self, app: &mut DawApp, ui: &mut egui::Ui, locked: bool) {
+        ui.heading("Automatic latency calibration");
+        ui.label(
+            "1. Turn off input monitoring in OverDAW and direct monitoring on your interface.",
+        );
+        ui.label("2. Connect a line output to the selected line input.");
+        ui.label(
+            "3. Measure five quiet pulses, then disconnect the cable before restoring monitoring.",
+        );
+        ui.add_space(10.);
+        ui.horizontal_wrapped(|ui| {
+            let ready = !locked
+                && !app.project.transport.playing
+                && !app.recording.monitor_audio
+                && app.audio_host.is_some()
+                && app.channels.is_some();
+            if ui
+                .add_enabled(ready, theme::Button::primary("Measure loopback"))
+                .clicked()
+            {
+                self.calibrate(app);
+            }
+            if ui.button("Back").clicked() {
+                self.calibration_setup = false;
+            }
+            if !ready {
+                ui.label("Stop playback and monitoring and connect audio first.");
+            }
+        });
+    }
+
+    fn show_feedback(&mut self, ui: &mut egui::Ui, applied: &Choices, audio_error: Option<&str>) {
+        if self.choices.stale(applied) {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(
+                    role::SOLO,
+                    format!(
+                        "Audio path changed. Apply clears {:.2} ms. Recalibrate after applying.",
+                        self.choices.offset_ms
+                    ),
+                );
+                if ui.button("Keep as manual").clicked() {
+                    self.choices.measured = None;
+                }
+            });
+        } else if let Some(error) = self.message.as_deref().or(audio_error) {
+            ui.add(egui::Label::new(egui::RichText::new(error).color(role::SOLO)).truncate())
+                .on_hover_text(error);
+        } else if self.choices.measured.is_some() {
+            let ms = self.choices.offset_ms;
+            let text = if applied.measured != self.choices.measured || applied.offset_ms != ms {
+                format!(
+                    "Measured {ms:.2} ms  ·  Current {:.2} ms  ·  Apply to use for new recordings.",
+                    applied.offset_ms
+                )
+            } else {
+                format!("Calibrated offset {ms:.2} ms")
+            };
+            ui.colored_label(role::ONLINE, text);
+        }
+    }
+
+    fn calibrate(&mut self, app: &mut DawApp) {
+        self.stop_tests(app);
+        self.message = None;
+        self.calibration_setup = false;
+        match AudioInput::start(
+            app.selected_host_id,
+            self.choices.input.as_deref(),
+            self.choices.map,
+        ) {
+            Ok(input) => {
+                self.calibration = Some(Calibration {
+                    input,
+                    measurement: Default::default(),
+                    ready: std::time::Instant::now() + std::time::Duration::from_millis(500),
+                    sent: None,
+                    output_errors: output_errors(app),
+                })
+            }
+            Err(e) => self.message = Some(e.to_string()),
+        }
+    }
+
+    fn poll_calibration(&mut self, app: &mut DawApp, ui: &mut egui::Ui) {
+        let mut run = self.calibration.take().unwrap();
+        let now = std::time::Instant::now();
+        ui.heading("Measuring recording delay");
+        ui.label("Keep the line loop connected and monitoring off.");
+        ui.spinner();
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(16));
+        if ui.button("Cancel measurement").clicked()
+            || app.project.transport.playing
+            || app.recording.monitor_audio
+            || app.recording.session.is_some()
+            || app.audio_host.is_none()
+            || app.channels.is_none()
+        {
+            self.stop_tests(app);
+            self.message = Some("Calibration cancelled. Offset unchanged.".into());
+            return;
+        }
+        if let Some((sent, earliest)) = run.sent {
+            run.measurement.drain(&mut run.input);
+            if sent.elapsed() >= std::time::Duration::from_millis(2200) {
+                let stamp = app
+                    .channels
+                    .as_ref()
+                    .unwrap()
+                    .telemetry
+                    .preview_started_ns
+                    .load(Ordering::Acquire);
+                self.stop_tests(app);
+                let result = if run.input.dropped_frames() != 0
+                    || run.input.error_count() != 0
+                    || output_errors(app) != run.output_errors
+                    || stamp < earliest
+                {
+                    Err("Audio stream interrupted. Check devices and retry.")
+                } else {
+                    run.measurement.offset_ms(run.input.sample_rate, stamp)
+                };
+                match result {
+                    Ok(ms) => {
+                        self.choices.offset_ms = ms;
+                        let host = app.audio_host.as_ref().unwrap();
+                        self.choices.measured = Some(CalibratedPath {
+                            backend: host.host_id.name().to_string(),
+                            output: host.device_name.clone(),
+                            output_rate: host.sample_rate,
+                            buffer: host.requested_buffer_size,
+                            input: run.input.device_name.clone(),
+                            input_rate: run.input.sample_rate,
+                        });
+                    }
+                    Err(message) => self.message = Some(message.into()),
+                }
+                return;
+            }
+        } else if now >= run.ready {
+            let signal =
+                daw_engine::calibration::signal(app.audio_host.as_ref().unwrap().sample_rate);
+            app.stop_sample_preview();
+            run.input.discard();
+            run.sent = Some((now, daw_core::monotonic_ns()));
+            app.send_command(daw_core::Command::SetPreviewGain(0.5));
+            app.send_command(daw_core::Command::PreviewAudio(Some(signal)));
+            self.tone_until = Some(f64::INFINITY);
+        } else {
+            run.input.discard();
+        }
+        self.calibration = Some(run);
+    }
+}
+
 pub(super) struct Draft {
+    calibration: Option<Calibration>,
+    calibration_setup: bool,
     choices: Choices,
     outputs: Vec<OutputDeviceInfo>,
     inputs: Vec<OutputDeviceInfo>,
@@ -88,6 +307,8 @@ pub(super) struct Draft {
 impl Draft {
     fn new(app: &DawApp) -> Self {
         Self {
+            calibration: None,
+            calibration_setup: false,
             choices: Choices::current(app),
             outputs: app.available_devices.clone(),
             inputs: app.recording.available_inputs.clone(),
@@ -134,6 +355,7 @@ impl Draft {
     }
 
     fn stop_tests(&mut self, app: &mut DawApp) {
+        self.calibration = None;
         self.stop_tone(app);
         self.test = None;
         app.recording.input_testing = false;
@@ -242,6 +464,20 @@ impl DawApp {
         Ok(())
     }
 
+    pub(crate) fn check_calibrated_path(&mut self, input: Option<&AudioInput>) {
+        if let (Some(path), Some(host)) = (&self.recording.calibrated_path, &self.audio_host)
+            && !path.matches(host, input)
+        {
+            self.recording.offset_ms = 0.;
+            self.recording.calibrated_path = None;
+            self.set_status(
+                "Audio device changed. Recording offset cleared. Recalibrate in Audio settings.",
+                true,
+                self.last_ui_time,
+            );
+        }
+    }
+
     fn apply_audio_choices(&mut self, draft: &mut Draft, reconnect: bool) -> Result<(), String> {
         if self.recording.session.is_some() || self.recording.is_finalizing() {
             return Err("Finish recording before changing devices.".into());
@@ -298,7 +534,8 @@ impl DawApp {
         if let Some(input) = &self.recording.live_input {
             input.set_channel_map(new.map);
         }
-        self.recording.offset_ms = new.offset_ms;
+        (self.recording.offset_ms, self.recording.calibrated_path) = new.offset_for_apply(&old);
+        self.check_calibrated_path(None);
         self.audio_setup_complete = true;
         draft.choices = Choices::current(self);
         Ok(())
@@ -339,6 +576,14 @@ impl DawApp {
             .fixed_size(egui::vec2(width, height))
             .collapsible(false)
             .show(ctx, |ui| {
+                if d.calibration.is_some() {
+                    d.poll_calibration(self, ui);
+                    return;
+                }
+                if d.calibration_setup {
+                    d.show_calibration_setup(self, ui, locked);
+                    return;
+                }
                 ui.horizontal_wrapped(|ui| {
                     ui.selectable_value(&mut d.midi_tab, false, "Audio");
                     if ui.selectable_value(&mut d.midi_tab, true, "MIDI").changed() {
@@ -361,7 +606,16 @@ impl DawApp {
                     }
                 });
                 ui.separator();
-                let scroll_height = (ui.available_height() - 48.).max(100.);
+                // Keep feedback outside the device scroll area, even after a failed test.
+                let reserve = if d.message.is_some()
+                    || self.audio_error.is_some()
+                    || d.choices.measured.is_some()
+                {
+                    84.
+                } else {
+                    48.
+                };
+                let scroll_height = (ui.available_height() - reserve).max(100.);
                 egui::ScrollArea::vertical()
                     .id_salt(("device_options", d.midi_tab))
                     .max_height(scroll_height)
@@ -390,12 +644,11 @@ impl DawApp {
                         if let Some(note) = &self.audio_backend_note {
                             ui.weak(note);
                         }
-                        if let Some(error) = d.message.as_ref().or(self.audio_error.as_ref()) {
-                            ui.colored_label(role::SOLO, error);
-                        }
                     });
                 ui.separator();
-                let changed = d.choices != Choices::current(self);
+                let applied = Choices::current(self);
+                d.show_feedback(ui, &applied, self.audio_error.as_deref());
+                let changed = d.choices != applied;
                 ui.horizontal_wrapped(|ui| {
                     let can_apply = !locked && (first || changed || self.audio_host.is_none());
                     if ui
@@ -559,7 +812,22 @@ impl DawApp {
 
     fn input_choices(&mut self, ui: &mut egui::Ui, d: &mut Draft, locked: bool) {
         card(ui, |ui| {
-            ui.label(theme::heading("Recording input"));
+            ui.horizontal_wrapped(|ui| {
+                ui.label(theme::heading("Recording input"));
+                if ui
+                    .add_enabled(
+                        !locked && d.choices.same_path(&Choices::current(self)),
+                        theme::Button::new("Calibrate latency…").small(),
+                    )
+                    .on_disabled_hover_text(
+                        "Apply audio device changes and finish recording first.",
+                    )
+                    .clicked()
+                {
+                    d.stop_tests(self);
+                    d.calibration_setup = true;
+                }
+            });
             let old = d.choices.input.clone();
             let old_map = d.choices.map;
             device_picker(ui, "Input", &mut d.choices.input, &d.inputs);
@@ -597,12 +865,18 @@ impl DawApp {
             }
             ui.horizontal(|ui| {
                 ui.weak("Offset");
-                ui.add(
+                if ui.add(
+                    // Rounding while displaying a measured value would turn
+                    // the calibration into a manual edit on the very next frame.
                     egui::Slider::new(&mut d.choices.offset_ms, -100.0..=200.0)
-                        .fixed_decimals(1)
+                        .clamping(egui::SliderClamping::Edits)
+                        .fixed_decimals(2)
                         .suffix(" ms"),
                 )
-                    .on_hover_text("Positive values move recorded audio earlier to compensate for round-trip delay.");
+                    .on_hover_text("Positive values move recorded audio earlier to compensate for round-trip delay.").changed() {
+                    d.choices.measured = None;
+                    d.message = None;
+                }
             });
             ui.horizontal(|ui| {
                 let testing = d.test.is_some() || self.recording.input_testing;
@@ -928,6 +1202,117 @@ fn choose<T: PartialEq>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "private PipeWire loop only, run scripts/virtual-loopback.sh --settings"]
+    fn loopback_settings_measure_and_apply() {
+        assert_eq!(
+            std::env::var("PULSE_SOURCE").as_deref(),
+            Ok("overdaw_test.monitor")
+        );
+        let mut app = DawApp::desktop();
+        assert!(app.audio_host.is_some(), "{:?}", app.audio_error);
+        let mut draft = Draft::new(&app);
+        let initial = app.recording.offset_ms;
+        draft.calibrate(&mut app);
+        let ctx = egui::Context::default();
+        let now = std::time::Instant::now();
+        while draft.calibration.is_some() {
+            assert!(now.elapsed().as_secs() < 6);
+            let mut frame = ctx.run_ui(Default::default(), |ui| {
+                if draft.calibration.is_some() {
+                    draft.poll_calibration(&mut app, ui);
+                }
+            });
+            frame.textures_delta.clear();
+            std::thread::sleep(std::time::Duration::from_millis(16));
+        }
+        assert_eq!(app.recording.offset_ms, initial);
+        assert!(draft.choices.offset_ms > 0., "{:?}", draft.message);
+        assert!(draft.choices.measured.is_some());
+        app.apply_audio_choices(&mut draft, false).unwrap();
+        assert!(app.current_settings().calibrated_path.is_some());
+        assert_eq!(
+            app.current_settings().record_offset_ms,
+            draft.choices.offset_ms
+        );
+        eprintln!("Applied {:.2} ms", app.recording.offset_ms);
+    }
+
+    fn measured_path() -> CalibratedPath {
+        CalibratedPath {
+            backend: "Driver".into(),
+            output: "Interface".into(),
+            output_rate: 48000,
+            buffer: Some(128),
+            input: "Line".into(),
+            input_rate: 44100,
+        }
+    }
+
+    #[test]
+    fn calibrated_offset_survives_display_and_cancel_but_not_path_changes() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut app = DawApp::new();
+        app.audio_setup_complete = true;
+        app.show_audio_settings = true;
+        let mut draft = Draft::new(&app);
+        let ms = 731000.0 / 48000.0;
+        draft.choices.offset_ms = ms;
+        draft.choices.measured = Some(measured_path());
+        app.audio_draft = Some(draft);
+        for (w, h) in [(960., 540.), (1340., 880.)] {
+            for pass in 0..3 {
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(w, h),
+                        )),
+                        ..Default::default()
+                    },
+                    |ui| app.draw_audio_settings(ui.ctx(), 1.),
+                );
+                output.textures_delta.clear();
+                if pass == 2 {
+                    for label in ["Measured ", "Apply", "Calibrate latency"] {
+                        assert!(output.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().starts_with(label) && s.clip_rect.contains_rect(t.visual_bounding_rect()))),"missing {label} at {w}");
+                    }
+                }
+            }
+        }
+        let measured = app.audio_draft.take().unwrap().choices;
+        assert_eq!(measured.offset_ms, ms);
+        assert_eq!(measured.measured, Some(measured_path()));
+        assert_eq!(app.recording.offset_ms, 0.);
+        let settings = AppSettings {
+            record_offset_ms: ms,
+            calibrated_path: measured.measured.clone(),
+            ..app.current_settings()
+        };
+        let saved = serde_json::to_string(&settings).unwrap();
+        let restored = DawApp::from_settings(serde_json::from_str(&saved).unwrap(), vec![]);
+        let old = Choices::current(&restored);
+        assert_eq!(old.measured, measured.measured);
+        for change in 0..6 {
+            let mut new = old.clone();
+            match change {
+                0 => new.output.backend = Some("Other".into()),
+                1 => new.output.device = Some("Other".into()),
+                2 => new.output.rate = Some(96000),
+                3 => new.output.buffer = Some(512),
+                4 => new.input = Some("Mic".into()),
+                _ => new.map = InputChannelMap::Mono(1),
+            }
+            assert_eq!(new.offset_for_apply(&old), (0., None));
+            new.measured = None;
+            assert_eq!(new.offset_for_apply(&old), (ms, None));
+        }
+        let mut midi = old.clone();
+        midi.midi_in.push("Keys".into());
+        assert_eq!(midi.offset_for_apply(&old), (ms, Some(measured_path())));
+    }
 
     #[test]
     fn tone_reaches_output_meter_only_and_fades_to_silence() {

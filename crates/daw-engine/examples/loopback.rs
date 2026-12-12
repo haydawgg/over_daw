@@ -20,10 +20,12 @@ fn main() {
     let rate: u32 = args.next().unwrap().parse().unwrap();
     let frames: u32 = args.next().unwrap().parse().unwrap();
     assert!(matches!(rate, 44100 | 48000) && matches!(frames, 64 | 128 | 256));
-    let loaded = match args.next().as_deref() {
+    let mode = args.next();
+    let loaded = match mode.as_deref() {
+        Some("--calibrate") => false,
         Some("--loaded") => true,
         None => false,
-        _ => panic!("expected --loaded or no additional arguments"),
+        _ => panic!("expected --calibrate, --loaded or no additional arguments"),
     };
     let mut project = Project::demo_4bar();
     if loaded {
@@ -47,6 +49,30 @@ fn main() {
         &project,
     )
     .unwrap();
+    if mode.as_deref() == Some("--calibrate") {
+        sleep(Duration::from_millis(500));
+        input.discard();
+        let mut m = daw_engine::calibration::Measurement::default();
+        ch.cmd_tx
+            .push(Command::PreviewAudio(Some(
+                daw_engine::calibration::signal(host.sample_rate),
+            )))
+            .unwrap();
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(2200) {
+            sleep(Duration::from_millis(16));
+            m.drain(&mut input);
+        }
+        assert_eq!(input.dropped_frames(), 0);
+        let ms = m
+            .offset_ms(
+                input.sample_rate,
+                ch.telemetry.preview_started_ns.load(Ordering::Acquire),
+            )
+            .unwrap();
+        println!("{rate}/{frames} estimated recording offset {ms:.2} ms");
+        return;
+    }
     if loaded {
         ch.cmd_tx.push(Command::SetPlaying(true)).unwrap();
     }

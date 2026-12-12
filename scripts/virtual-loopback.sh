@@ -4,6 +4,10 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 if [[ ${1:-} != --private ]]; then
+    if [[ ${1:-} == --settings ]]; then
+        cargo test -p daw-ui --bin daw-ui --no-run
+        exec dbus-run-session -- bash "$PWD/scripts/virtual-loopback.sh" --private 48000 --settings
+    fi
     cargo build --release -p daw-engine --example loopback
     for rate in 48000 44100; do
         dbus-run-session -- bash "$PWD/scripts/virtual-loopback.sh" --private "$rate" "$@"
@@ -63,6 +67,10 @@ for _ in {1..100}; do
     sleep 0.05
 done
 pactl list short sources | grep -q 'overdaw_test.monitor'
+if [[ ${1:-} == --settings ]]; then
+    cargo test -p daw-ui --bin daw-ui loopback_settings_measure_and_apply -- --ignored --nocapture
+    exit
+fi
 for frames in 64 128 256; do
     "${CARGO_TARGET_DIR:-target}/release/examples/loopback" --loopback "$rate" "$frames" "$@"
 done

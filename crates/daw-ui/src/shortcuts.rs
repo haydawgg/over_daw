@@ -53,6 +53,16 @@ impl Keymap {
         self.0.get(&id).map_or(id.spec().keys, Option::as_slice)
     }
 
+    pub fn reference_label(&self, id: Id) -> &'static str {
+        let shared = !self.keys(Id::Rename).is_empty()
+            && self.keys(Id::Rename) == self.keys(Id::WorkspaceArrange);
+        match id {
+            Id::Rename if shared => "Rename clip or track (timeline focused)",
+            Id::WorkspaceArrange if shared => "Arrange workspace (outside timeline)",
+            _ => id.spec().label,
+        }
+    }
+
     pub fn matches(&self, id: Id, key: Key, modifiers: Modifiers) -> bool {
         self.keys(id)
             .iter()
@@ -648,6 +658,27 @@ mod tests {
 
     fn assign(editor: &mut Editor, id: Id, key: &str) {
         editor.change(id, Change::Assign(key.into())).unwrap();
+    }
+
+    #[test]
+    fn reference_explains_shared_focus_only_until_remapped() {
+        let mut editor = Editor::default();
+        assert!(
+            editor
+                .map
+                .reference_label(Id::Rename)
+                .contains("timeline focused")
+        );
+        assert!(
+            editor
+                .map
+                .reference_label(Id::WorkspaceArrange)
+                .contains("outside timeline")
+        );
+        assign(&mut editor, Id::Rename, "F7");
+        for id in [Id::Rename, Id::WorkspaceArrange] {
+            assert_eq!(editor.map.reference_label(id), id.spec().label);
+        }
     }
 
     #[test]

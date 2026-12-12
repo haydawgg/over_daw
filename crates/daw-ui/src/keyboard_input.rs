@@ -495,7 +495,7 @@ impl DawApp {
                             .map(|key| ctx.format_shortcut(key))
                             .collect::<Vec<_>>()
                             .join(" / ");
-                        (keys, spec.label)
+                        (keys, map.reference_label(*id))
                     })
                 })
                 .collect::<Vec<_>>()

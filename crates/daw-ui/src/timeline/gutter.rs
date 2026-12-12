@@ -18,6 +18,11 @@ impl TimelineView {
         ui.set_width(gutter_width);
         ui.spacing_mut().item_spacing.y = 0.0;
 
+        // Recheck on selection and viewport height changes (including DPI
+        // changes), without fighting ordinary manual scrolling.
+        let target = selected_track_id.map(|id| (id, ui.clip_rect().height().round()));
+        let reveal = self.revealed_track != target;
+        self.revealed_track = target;
         let mut rows_origin = ui.cursor().left_top();
         let mut move_request: Option<(u64, usize)> = None;
         for idx in 0..project.tracks.len() {
@@ -45,6 +50,9 @@ impl TimelineView {
                 egui::vec2(gutter_width, lane_height),
                 egui::Sense::click_and_drag(),
             );
+            if reveal && is_selected && !ui.clip_rect().contains_rect(row_rect) {
+                ui.scroll_to_rect(row_rect, Some(egui::Align::Min));
+            }
             if idx == 0 {
                 rows_origin = row_rect.left_top();
                 #[cfg(test)]

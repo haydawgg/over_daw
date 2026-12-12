@@ -149,6 +149,7 @@ pub struct TimelineView {
     /// reversals stay lossless.
     slip_start_warp_markers: Vec<daw_core::WarpMarker>,
     last_ruler_seek: Option<u64>,
+    revealed_track: Option<(u64, f32)>,
     menu_clip: Option<(u64, SelectedClip)>,
     /// Empty-lane right-click target: `(track_id, snapped tick)`.
     menu_lane: Option<(u64, u64)>,
@@ -240,6 +241,7 @@ impl Default for TimelineView {
             drag: TimelineDrag::None,
             slip_start_warp_markers: Vec::new(),
             last_ruler_seek: None,
+            revealed_track: None,
             menu_clip: None,
             menu_lane: None,
             selection: Vec::new(),

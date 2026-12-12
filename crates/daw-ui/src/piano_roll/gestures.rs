@@ -746,7 +746,12 @@ impl PianoRollView {
         }
 
         // Active drag updates.
-        if grid_resp.dragged()
+        if (grid_resp.dragged()
+            || (grid_resp.drag_stopped()
+                && matches!(
+                    self.drag,
+                    PianoDrag::Moving { .. } | PianoDrag::Resizing { .. }
+                )))
             && let Some(pos) = grid_resp.interact_pointer_pos()
         {
             let pointer_tick = x_to_tick(grid_rect.left(), pos.x, px_per_tick);

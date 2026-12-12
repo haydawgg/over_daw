@@ -1,6 +1,60 @@
 use super::*;
 
 impl TimelineView {
+    fn automation_controls(&mut self, ui: &mut egui::Ui) {
+        if ui
+            .add(
+                Button::new("Auto Follow")
+                    .small()
+                    .toggled(self.auto_follow, role::ACCENT, OnStyle::Tint)
+                    .tooltip(
+                        "Automation points move, duplicate, and delete along with their clips",
+                    ),
+            )
+            .clicked()
+        {
+            self.auto_follow = !self.auto_follow;
+        }
+        theme::segmented_with_tips(
+            ui,
+            "auto_write_mode",
+            &mut self.auto_write_mode,
+            &[
+                (AutoWriteMode::Read, "Read"),
+                (AutoWriteMode::Touch, "Touch"),
+                (AutoWriteMode::Latch, "Latch"),
+            ],
+            &[
+                "Automation lanes play back as written",
+                "Write automation while dragging faders/knobs during playback; release ramps back",
+                "Write automation during playback and keep writing the held value after release, until stop",
+            ],
+            theme::Size::Small,
+        );
+        if self.auto_write_mode == AutoWriteMode::Touch {
+            ui.add(
+                egui::DragValue::new(&mut self.touch_return_ms)
+                    .range(0.0..=2_000.0)
+                    .speed(5.0)
+                    .suffix(" ms"),
+            )
+            .on_hover_text(
+                "Touch return time: how long a released control glides back to the \
+                     automation underneath (or to where it was before you touched it)",
+            );
+        }
+        if ui
+            .add(
+                Button::new(format!("Rows {}", ["S", "M", "L"][self.row_height_index]))
+                    .small()
+                    .tooltip("Track height: click to cycle small, medium, and large"),
+            )
+            .clicked()
+        {
+            self.row_height_index = (self.row_height_index + 1) % ROW_HEIGHTS.len();
+        }
+    }
+
     /// Renders the arrangement toolbar, pinned ruler, track gutter, and scrollable clip canvas.
     #[allow(clippy::too_many_arguments)]
     pub fn ui(
@@ -52,7 +106,11 @@ impl TimelineView {
 
         // Toolbar row.
         let view_width = ui.available_width();
+        let compact_toolbar = view_width < 1210.;
         ui.horizontal_wrapped(|ui| {
+            if compact_toolbar {
+                ui.spacing_mut().item_spacing.x = 4.0;
+            }
             if theme::editor_heading(ui, "Arrangement", *editor_focus == EditorFocus::Timeline)
                 .clicked()
             {
@@ -71,7 +129,7 @@ impl TimelineView {
                     Button::new("Track")
                         .with_icon(Icon::Plus)
                         .small()
-                        .tooltip(crate::CommandId::AddTrack.hint(ui.ctx(),"Add a track")),
+                        .tooltip(crate::CommandId::AddTrack.hint(ui.ctx(), "Add a track")),
                 )
                 .on_disabled_hover_text(format!("Maximum {MAX_TRACKS} tracks reached"))
                 .clicked()
@@ -90,9 +148,13 @@ impl TimelineView {
                 .add_enabled_ui(can_add_track, |ui| {
                     let (response, _) = theme::menu_button(
                         ui,
-                        Button::new("From Template")
-                            .small()
-                            .tooltip("Add a track from a saved track template"),
+                        Button::new(if compact_toolbar {
+                            "Template"
+                        } else {
+                            "From Template"
+                        })
+                        .small()
+                        .tooltip("Add a track from a saved track template"),
                         |ui| {
                             if self.track_templates.is_empty() {
                                 ui.label(
@@ -129,7 +191,7 @@ impl TimelineView {
                 && let Some(tid) = *selected_track_id
             {
                 let start_tick = meter.floor(playhead_tick, self.snap);
-                let len=meter.shift_bars(start_tick,2).saturating_sub(start_tick);
+                let len = meter.shift_bars(start_tick, 2).saturating_sub(start_tick);
                 let clip_count = project.track(tid).map_or(0, |t| t.clips.len());
                 if let Some(cid) =
                     project.add_clip(tid, format!("Clip {}", clip_count + 1), start_tick, len)
@@ -141,8 +203,15 @@ impl TimelineView {
                 }
             }
 
-            if ui.add_enabled(self.can_add_pattern, Button::new("Steps").with_icon(Icon::Plus).small()
-                .tooltip("Create a step pattern on this drum instrument or a new Drums track")).clicked() {
+            if ui
+                .add_enabled(
+                    self.can_add_pattern,
+                    Button::new("Steps").with_icon(Icon::Plus).small().tooltip(
+                        "Create a step pattern on this drum instrument or a new Drums track",
+                    ),
+                )
+                .clicked()
+            {
                 out.new_pattern = true;
             }
             if ui
@@ -228,8 +297,8 @@ impl TimelineView {
                         self.pending_scroll_tick = Some(start.saturating_sub(margin));
                     }
                     _ => {
-                        let beats =
-                            meter.bar_tick(u64::from(total_display_bars.max(1))) as f32 / ticks_per_beat as f32;
+                        let beats = meter.bar_tick(u64::from(total_display_bars.max(1))) as f32
+                            / ticks_per_beat as f32;
                         self.pixels_per_beat = (width / beats).clamp(0.01, 160.0);
                         self.pending_scroll_tick = Some(0);
                     }
@@ -246,56 +315,31 @@ impl TimelineView {
             {
                 self.follow_playhead = !self.follow_playhead;
             }
-            if ui
-                .add(
-                    Button::new("Auto Follow")
+            if compact_toolbar {
+                let mode = match self.auto_write_mode {
+                    AutoWriteMode::Read => "Auto Read",
+                    AutoWriteMode::Touch => "Auto Touch",
+                    AutoWriteMode::Latch => "Auto Latch",
+                };
+                let response = ui.add(
+                    Button::new(mode)
                         .small()
-                        .toggled(self.auto_follow, role::ACCENT, OnStyle::Tint)
-                        .tooltip(
-                            "Automation points move, duplicate, and delete along with their clips",
-                        ),
-                )
-                .clicked()
-            {
-                self.auto_follow = !self.auto_follow;
-            }
-            theme::segmented_with_tips(
-                ui,
-                "auto_write_mode",
-                &mut self.auto_write_mode,
-                &[
-                    (AutoWriteMode::Read, "Read"),
-                    (AutoWriteMode::Touch, "Touch"),
-                    (AutoWriteMode::Latch, "Latch"),
-                ],
-                &[
-                    "Automation lanes play back as written",
-                    "Write automation while dragging faders/knobs during playback; release ramps back",
-                    "Write automation during playback and keep writing the held value after release, until stop",
-                ],
-                theme::Size::Small,
-            );
-            if self.auto_write_mode == AutoWriteMode::Touch {
-                ui.add(
-                    egui::DragValue::new(&mut self.touch_return_ms)
-                        .range(0.0..=2_000.0)
-                        .speed(5.0)
-                        .suffix(" ms"),
-                )
-                .on_hover_text(
-                    "Touch return time: how long a released control glides back to the \
-                     automation underneath (or to where it was before you touched it)",
+                        .menu()
+                        .toggled(
+                            self.auto_write_mode != AutoWriteMode::Read,
+                            role::RECORD,
+                            OnStyle::Tint,
+                        )
+                        .tooltip("Automation mode, follow clips and row height"),
                 );
-            }
-            if ui
-                .add(
-                    Button::new(format!("Rows {}", ["S", "M", "L"][self.row_height_index]))
-                        .small()
-                        .tooltip("Track height: click to cycle small, medium, and large"),
-                )
-                .clicked()
-            {
-                self.row_height_index = (self.row_height_index + 1) % ROW_HEIGHTS.len();
+                egui::Popup::menu(&response)
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                    .show(|ui| {
+                        ui.set_min_width(175.0);
+                        self.automation_controls(ui);
+                    });
+            } else {
+                self.automation_controls(ui);
             }
             ui.add_space(10.0);
             let group_len = self.selection.len();

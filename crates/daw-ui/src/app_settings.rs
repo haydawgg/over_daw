@@ -71,6 +71,7 @@ pub(crate) struct AppSettings {
     pub output_buffer_size: Option<u32>,
     /// Shifts recorded audio earlier by this many milliseconds to cancel interface latency.
     pub record_offset_ms: f32,
+    pub calibrated_path: Option<crate::audio_settings::CalibratedPath>,
     /// Folders listed in the docked sample browser.
     #[serde(default)]
     pub sample_folders: Vec<PathBuf>,
@@ -114,6 +115,7 @@ impl Default for AppSettings {
             output_sample_rate: None,
             output_buffer_size: None,
             record_offset_ms: 0.0,
+            calibrated_path: None,
             sample_folders: Vec::new(),
             sample_browser_open: false,
             favorite_samples: Vec::new(),
@@ -230,6 +232,7 @@ mod tests {
             output_sample_rate: Some(48_000),
             output_buffer_size: Some(256),
             record_offset_ms: 12.0,
+            calibrated_path: None,
             sample_folders: vec![PathBuf::from("samples")],
             sample_browser_open: true,
             favorite_samples: vec![PathBuf::from("fav.wav")],

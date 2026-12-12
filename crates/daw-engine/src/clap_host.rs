@@ -29,6 +29,7 @@ use clack_extensions::params::{
 };
 use clack_extensions::state::{HostState, HostStateImpl, PluginState};
 use clack_extensions::tail::{HostTail, HostTailImpl, PluginTail, TailLength};
+use clack_extensions::timer::{HostTimer, HostTimerImpl, PluginTimer, TimerError, TimerId};
 use clack_host::events::event_types::{
     MidiEvent, NoteChokeEvent, NoteOffEvent, NoteOnEvent, ParamModEvent, ParamValueEvent,
     TransportEvent, TransportFlags,
@@ -612,6 +613,7 @@ pub struct OverDawSharedHandler {
     latency: OnceLock<Option<PluginLatency>>,
     tail: OnceLock<Option<PluginTail>>,
     gui: OnceLock<Option<PluginGui>>,
+    timer: OnceLock<Option<PluginTimer>>,
     /// The plug-in reported its floating editor window was closed (by the user or itself).
     gui_closed: AtomicBool,
     gui_show_requested: AtomicBool,
@@ -660,6 +662,7 @@ impl<'a> SharedHandler<'a> for OverDawSharedHandler {
         let _ = self.latency.set(instance.get_extension());
         let _ = self.tail.set(instance.get_extension());
         let _ = self.gui.set(instance.get_extension());
+        let _ = self.timer.set(instance.get_extension());
     }
 
     fn request_restart(&self) {
@@ -742,6 +745,8 @@ pub struct OverDawMainThreadHandler<'a> {
     params_rescan_flags: AtomicU32,
     latency_changed: AtomicBool,
     ports_rescan_requested: AtomicBool,
+    timers: std::cell::RefCell<Vec<(TimerId, std::time::Duration, std::time::Instant)>>,
+    next_timer: std::cell::Cell<u32>,
 }
 
 impl<'a> OverDawMainThreadHandler<'a> {
@@ -752,6 +757,8 @@ impl<'a> OverDawMainThreadHandler<'a> {
             params_rescan_flags: AtomicU32::new(0),
             latency_changed: AtomicBool::new(false),
             ports_rescan_requested: AtomicBool::new(false),
+            timers: Default::default(),
+            next_timer: Default::default(),
         }
     }
 
@@ -767,6 +774,31 @@ impl<'a> OverDawMainThreadHandler<'a> {
 }
 
 impl<'a> MainThreadHandler<'a> for OverDawMainThreadHandler<'a> {}
+
+impl HostTimerImpl for OverDawMainThreadHandler<'_> {
+    fn register_timer(&self, ms: u32) -> Result<TimerId, HostError> {
+        let id = self
+            .next_timer
+            .get()
+            .checked_add(1)
+            .ok_or(TimerError::RegisterError)?;
+        self.next_timer.set(id);
+        let period = std::time::Duration::from_millis(ms.max(1).into());
+        self.timers
+            .borrow_mut()
+            .push((TimerId(id), period, std::time::Instant::now() + period));
+        Ok(TimerId(id))
+    }
+    fn unregister_timer(&self, id: TimerId) -> Result<(), HostError> {
+        let mut timers = self.timers.borrow_mut();
+        let index = timers
+            .iter()
+            .position(|t| t.0 == id)
+            .ok_or(TimerError::UnregisterError)?;
+        timers.swap_remove(index);
+        Ok(())
+    }
+}
 
 impl HostStateImpl for OverDawMainThreadHandler<'_> {
     fn mark_dirty(&self) {
@@ -853,6 +885,7 @@ impl HostHandlers for OverDawClapHost {
             .register::<HostState>()
             .register::<HostLatency>()
             .register::<HostTail>()
+            .register::<HostTimer>()
             .register::<HostGui>();
     }
 }
@@ -1123,8 +1156,43 @@ impl LoadedClapPlugin {
         try_load_instance_state(&mut self.instance, blob)
     }
 
+    /// Timers may run even without a visible editor. Wake the idle UI for
+    /// the next deadline without making every plugin poll continuously.
+    pub fn next_timer(&self) -> Option<std::time::Instant> {
+        self.instance
+            .access_handler(|h| h.timers.borrow().iter().map(|t| t.2).min())
+    }
+
     /// Dispatches any pending main-thread callbacks requested by the plugin.
     pub fn poll_main_thread(&mut self) {
+        // Release handler borrows before entering plugin code. A callback can
+        // unregister itself or another pending timer.
+        if let Some(timer) = self
+            .instance
+            .access_shared_handler(|h| h.timer.get().copied().flatten())
+        {
+            let now = std::time::Instant::now();
+            let due = self.instance.access_handler(|h| {
+                h.timers
+                    .borrow()
+                    .iter()
+                    .filter(|t| t.2 <= now)
+                    .map(|t| t.0)
+                    .collect::<Vec<_>>()
+            });
+            for id in due {
+                if self.instance.access_handler(|h| {
+                    let mut timers = h.timers.borrow_mut();
+                    let Some(t) = timers.iter_mut().find(|t| t.0 == id) else {
+                        return false;
+                    };
+                    t.2 = now + t.1;
+                    true
+                }) {
+                    timer.on_timer(&self.instance.plugin_handle(), id);
+                }
+            }
+        }
         let needs_callback = self
             .instance
             .access_shared_handler(OverDawSharedHandler::take_callback_requested);
@@ -3693,6 +3761,22 @@ pub(crate) mod tests {
     use clack_plugin::stream::{InputStream, OutputStream};
 
     use super::*;
+
+    #[test]
+    fn timer_registration_is_per_instance_and_removal_is_exact() {
+        let shared = OverDawSharedHandler::default();
+        let handler = OverDawMainThreadHandler::new(&shared);
+        let other = OverDawMainThreadHandler::new(&shared);
+        let first = handler.register_timer(16).unwrap();
+        let second = handler.register_timer(32).unwrap();
+        assert_ne!(first, second);
+        assert!(other.unregister_timer(first).is_err());
+        handler.unregister_timer(first).unwrap();
+        assert!(handler.unregister_timer(first).is_err());
+        assert_eq!(handler.timers.borrow()[0].0, second);
+        handler.unregister_timer(second).unwrap();
+        assert!(handler.timers.borrow().is_empty());
+    }
 
     struct TestSynthPlugin;
     struct TestSynthMainThread {

@@ -1545,3 +1545,58 @@ fn editing_during_playback() {
         after.overruns - before.overruns
     );
 }
+
+#[test]
+fn playback_edits_use_the_release_position_between_frames() {
+    let (mut app, ctx, track, clip) = drum_paint_app();
+    app.project.transport.playing = true;
+    app.piano_roll.tool = NoteTool::Edit;
+    app.piano_roll.pixels_per_beat = 120.;
+    app.piano_roll.snap = GridDivision::Off;
+    app.project
+        .add_note(track, clip, 36, 100, 480, 480)
+        .unwrap();
+    for _ in 0..2 {
+        drum_frame(&mut app, &ctx, track, clip, vec![]);
+    }
+    for (from, to, start, len) in [(600., 1080., 960, 480), (1416., 1896., 960, 960)] {
+        let press = kick_pos(&app, from);
+        let mid = kick_pos(&app, (from + to) / 2.);
+        let end = kick_pos(&app, to);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        drum_frame(
+            &mut app,
+            &ctx,
+            track,
+            clip,
+            vec![egui::Event::PointerMoved(press)],
+        );
+        drum_frame(&mut app, &ctx, track, clip, vec![button(press, true)]);
+        drum_frame(
+            &mut app,
+            &ctx,
+            track,
+            clip,
+            vec![egui::Event::PointerMoved(mid)],
+        );
+        let out = drum_frame(
+            &mut app,
+            &ctx,
+            track,
+            clip,
+            vec![egui::Event::PointerMoved(end), button(end, false)],
+        );
+        assert!(!out.gesture_active);
+        let n = &clip_notes(&app, track, clip)[0];
+        assert_eq!((n.start_tick, n.duration_ticks), (start, len));
+    }
+    app.perform_undo(1.);
+    assert_eq!(clip_notes(&app, track, clip)[0].duration_ticks, 480);
+    app.perform_undo(2.);
+    assert_eq!(clip_notes(&app, track, clip)[0].start_tick, 480);
+}

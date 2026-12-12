@@ -3510,6 +3510,11 @@ impl AudioEngine {
                     chunk_frames,
                     latency,
                 );
+                if self.preview_active && self.preview_pos == 0.0 {
+                    self.telemetry
+                        .preview_started_ns
+                        .store(started_ns, std::sync::atomic::Ordering::Release);
+                }
                 self.render_preview(chunk_frames);
             }
 

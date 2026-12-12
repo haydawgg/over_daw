@@ -9,6 +9,61 @@ use daw_core::{
 };
 use eframe::egui;
 
+fn master_controls(
+    ui: &mut egui::Ui,
+    master: TransportMasterUi<'_>,
+    cmd_tx: Option<&mut EngineCommands>,
+    out: &mut TransportOutput,
+) {
+    egui::Frame::new()
+        .fill(palette::BG0)
+        .stroke(egui::Stroke::new(1.0, egui::Color32::from_white_alpha(20)))
+        .corner_radius(egui::CornerRadius::same(10))
+        .inner_margin(egui::Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                draw_master_meter(
+                    ui,
+                    master.peak_left,
+                    master.peak_right,
+                    master.hold_left,
+                    master.hold_right,
+                    master.clipped,
+                );
+                ui.label(
+                    egui::RichText::new(crate::mixer::format_db(*master.volume))
+                        .monospace()
+                        .size(12.0)
+                        .color(role::DISPLAY),
+                );
+                ui.spacing_mut().slider_width = 74.0;
+                let mut position = crate::mixer::gain_to_fader(*master.volume);
+                let response = crate::mixer::volume_slider(ui, &mut position, false);
+                if response.double_clicked() || response.changed() {
+                    *master.volume = if response.double_clicked() {
+                        1.0
+                    } else {
+                        crate::mixer::fader_to_gain(position)
+                    };
+                    if let Some(tx) = cmd_tx {
+                        tx.send(Command::SetMasterVolume(*master.volume));
+                    }
+                }
+                if response.dragged()
+                    || (response.is_pointer_button_down_on()
+                        && ui.input(|i| i.pointer.primary_down()))
+                {
+                    out.gesture_active = true;
+                    out.master_volume_written = Some(*master.volume);
+                } else if response.double_clicked() || response.changed() {
+                    out.discrete_edited = true;
+                }
+                theme::caption(ui, "Master");
+            });
+        });
+}
+
 /// Recording display & control options passed into [`TransportBar::ui`].
 pub struct TransportRecordUi<'a> {
     pub recording: bool,
@@ -308,6 +363,7 @@ impl TransportBar {
         let meter = SignatureMap::new(transport.time_signature, points);
         let sig = meter.at(self.playhead_tick);
         let max_bars = total_display_bars.max(4);
+        let compact = ui.available_width() < 1220.;
         let recording = record.recording || record.count_in_beats_left.is_some();
 
         ui.horizontal_wrapped(|ui| {
@@ -323,7 +379,7 @@ impl TransportBar {
             );
             let play = Button::icon(Icon::Play)
                 .large()
-                .min_width(60.0)
+                .min_width(if compact { 40. } else { 60. })
                 .morph(morph)
                 .toggled(transport.playing, role::PLAY, OnStyle::Solid)
                 .tooltip(crate::CommandId::Play.hint(ui.ctx(),if playing_target { "Pause" } else { "Play" }));
@@ -357,7 +413,7 @@ impl TransportBar {
             let stop_resp = ui.add(
                 Button::icon(Icon::Stop)
                     .large()
-                    .min_width(60.0)
+                    .min_width(if compact { 40. } else { 60. })
                     .tooltip("Stop and return to the start"),
             );
             if record.midi_learn_mode {
@@ -457,7 +513,7 @@ impl TransportBar {
                     },
                 )
                 .inner;
-            if ui
+            if !compact && ui
                 .add_enabled(
                     record.capture_ready && !recording,
                     Button::new("Capture")
@@ -476,6 +532,11 @@ impl TransportBar {
                 .show(|ui| {
                     ui.set_min_width(220.0);
                     ui.label(theme::heading("Record"));
+                    if compact && ui.add_enabled(record.capture_ready && !recording, Button::new("Capture Recent MIDI"))
+                        .on_disabled_hover_text("Play some notes first, then capture them").clicked() {
+                        out.capture_clicked=true;
+                        ui.close();
+                    }
                     let mut audio = *record.record_audio;
                     if theme::segmented(
                         ui,
@@ -600,12 +661,17 @@ impl TransportBar {
                 });
 
             if let Some(armed) = &record.armed_track_name {
+                let label = if compact && armed.chars().count() > 10 {
+                    format!("→ {}…", armed.chars().take(9).collect::<String>())
+                } else {
+                    format!("→ {armed}")
+                };
                 ui.label(
-                    egui::RichText::new(format!("→ {armed}"))
+                    egui::RichText::new(label)
                         .size(11.0)
                         .color(palette::TEXT_MUTED),
                 )
-                .on_hover_text("Recording goes to this track");
+                .on_hover_text(format!("Recording goes to {armed}"));
             }
 
             // Loop range values, edited in the readout capsule below; the toggle
@@ -946,60 +1012,23 @@ impl TransportBar {
                 }
             }
 
-            // Master output, pinned to the right of the row. When the window is too narrow
-            // for it, it moves to its own line instead of painting over the loop controls.
+            // Keep the fader accessible without wrapping the transport.
             const MASTER_WIDTH: f32 = 285.0;
-            // (`available_width` ignores the row's used space in a wrapping layout.)
             if ui.max_rect().right() - ui.cursor().left() < MASTER_WIDTH {
-                ui.end_row();
-            }
-            egui::Frame::new()
-                .fill(palette::BG0)
-                .stroke(egui::Stroke::new(1.0, egui::Color32::from_white_alpha(20)))
-                .corner_radius(egui::CornerRadius::same(10))
-                .inner_margin(egui::Margin::symmetric(10, 6))
-                .show(ui, |ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        draw_master_meter(
-                            ui,
-                            master.peak_left,
-                            master.peak_right,
-                            master.hold_left,
-                            master.hold_right,
-                            master.clipped,
-                        );
-                        ui.label(
-                            egui::RichText::new(crate::mixer::format_db(*master.volume))
-                                .monospace()
-                                .size(12.0)
-                                .color(role::DISPLAY),
-                        );
-                        ui.spacing_mut().slider_width = 74.0;
-                        let mut position = crate::mixer::gain_to_fader(*master.volume);
-                        let response = crate::mixer::volume_slider(ui, &mut position, false);
-                        if response.double_clicked() || response.changed() {
-                            *master.volume = if response.double_clicked() {
-                                1.0
-                            } else {
-                                crate::mixer::fader_to_gain(position)
-                            };
-                            if let Some(tx) = cmd_tx.as_deref_mut() {
-                                tx.send(Command::SetMasterVolume(*master.volume));
-                            }
-                        }
-                        if response.dragged()
-                            || (response.is_pointer_button_down_on()
-                                && ui.input(|i| i.pointer.primary_down()))
-                        {
-                            out.gesture_active = true;
-                            out.master_volume_written = Some(*master.volume);
-                        } else if response.double_clicked() || response.changed() {
-                            out.discrete_edited = true;
-                        }
-                        theme::caption(ui, "Master");
+                let response = ui.add(
+                    Button::new("Master").small().menu()
+                        .toggled(*master.clipped, role::RECORD, OnStyle::Solid)
+                        .tooltip("Master volume and output meters"),
+                );
+                egui::Popup::menu(&response)
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                    .show(|ui| {
+                        ui.set_width(MASTER_WIDTH);
+                        master_controls(ui, master, cmd_tx.as_deref_mut(), &mut out);
                     });
-                });
+            } else {
+                master_controls(ui, master, cmd_tx.as_deref_mut(), &mut out);
+            }
         });
 
         // Interactive bar progress & click-to-seek strip.

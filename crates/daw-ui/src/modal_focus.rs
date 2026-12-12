@@ -419,6 +419,7 @@ mod tests {
         let ctx = context();
         app.computer_keyboard_enabled = true;
         app.focus.editor = EditorFocus::PianoRoll;
+        app.project.transport.playing = true;
         let project = app.project.clone();
         let octave = app.base_octave;
         let mut events = vec![

@@ -34,7 +34,13 @@ impl PianoRollView {
         }
 
         // Release active drag / audition note when pointer is released.
-        if !ui.input(|i| i.pointer.primary_down()) {
+        // A final move and button-up can arrive in one frame. Keep the
+        // original anchor until the grid has consumed that last position.
+        let finish_grid_drag = matches!(
+            self.drag,
+            PianoDrag::Moving { .. } | PianoDrag::Resizing { .. }
+        ) && ui.input(|i| i.focused && i.pointer.primary_released());
+        if !finish_grid_drag && !ui.input(|i| i.pointer.primary_down()) {
             match std::mem::replace(&mut self.drag, PianoDrag::None) {
                 PianoDrag::AuditioningKey { track_id, pitch }
                 | PianoDrag::Creating {
@@ -169,8 +175,11 @@ impl PianoRollView {
 
         // On narrow editors (small windows, large display scaling) drop the captions so the
         // toolbar stays on one row and the grid keeps its height.
-        let narrow = ui.available_width() < 980.0;
+        let narrow = ui.available_width() < 1150.0;
         ui.horizontal_wrapped(|ui| {
+            if narrow {
+                ui.spacing_mut().item_spacing.x = 4.0;
+            }
             if theme::editor_heading(ui, &clip_name, *editor_focus == EditorFocus::PianoRoll)
                 .on_hover_text(format!("{track_name} / {clip_name}"))
                 .clicked()
@@ -402,31 +411,38 @@ impl PianoRollView {
             {
                 self.drum_step_mode = !self.drum_step_mode;
             }
-            if ui
-                .add(
-                    Button::new("Ghosts")
-                        .small()
-                        .toggled(self.show_ghosts, role::ACCENT, OnStyle::Tint)
-                        .tooltip("Show notes from other clips that play at the same time as faint outlines"),
-                )
-                .clicked()
-            {
-                self.show_ghosts = !self.show_ghosts;
-            }
-            ui.add_space(if narrow { 4.0 } else { 10.0 });
-            if ui
-                .add(
-                    Button::new("Note Editor")
-                        .small()
-                        .toggled(self.show_note_editor, role::ACCENT, OnStyle::Tint)
-                        .tooltip("Edit the selected note's pitch, position, length, and velocity as numbers"),
-                )
-                .clicked()
-            {
-                self.show_note_editor = !self.show_note_editor;
+            if !narrow {
+                if ui
+                    .add(
+                        Button::new("Ghosts")
+                            .small()
+                            .toggled(self.show_ghosts, role::ACCENT, OnStyle::Tint)
+                            .tooltip("Show notes from other clips that play at the same time as faint outlines"),
+                    )
+                    .clicked()
+                {
+                    self.show_ghosts = !self.show_ghosts;
+                }
+                ui.add_space(10.0);
+                if ui
+                    .add(
+                        Button::new("Note Editor")
+                            .small()
+                            .toggled(self.show_note_editor, role::ACCENT, OnStyle::Tint)
+                            .tooltip("Edit the selected note's pitch, position, length, and velocity as numbers"),
+                    )
+                    .clicked()
+                {
+                    self.show_note_editor = !self.show_note_editor;
+                }
             }
             ui.add_space(6.0);
             theme::menu_button(ui, Button::new("Notes").small(), |ui| {
+                if narrow {
+                    ui.checkbox(&mut self.show_ghosts, "Ghosts").on_hover_text("Show notes from overlapping clips");
+                    ui.checkbox(&mut self.show_note_editor, "Note Editor").on_hover_text("Edit pitch, position, length and velocity");
+                    ui.separator();
+                }
                 self.draw_notes_menu(
                     ui, project, track_id, clip_id, editor_focus, playhead_tick, snap_step,
                     &mut out,
@@ -626,6 +642,9 @@ impl PianoRollView {
             }),
         );
 
+        if finish_grid_drag && let Some((track, pitch)) = self.cancel_active_drag() {
+            out.audition_events.push((track, false, pitch, 0));
+        }
         // Reset `handled_press_as_drag` AFTER `handle_grid_interactions` ran for this frame.
         if !ui.input(|i| i.pointer.primary_down()) {
             self.handled_press_as_drag = false;

@@ -113,3 +113,48 @@ Formatting, strict workspace Clippy, the plug-in host build and the CI split wor
 - Connect a physical line loop with input monitoring disabled. Measure round-trip delay and calibrated timeline placement separately. Target median absolute placement error below 1 ms. Use a hardware MIDI loop and a separate recorder for monitored delay.
 - Repeat long runs with a real driver and monitor scheduling spikes. The synthetic benchmark cannot certify a dropout-free buffer size on a particular interface.
 - Verify end-to-end display response and focus at different DPI settings. Listen to transitions and try third-party instruments and effects with their native windows on supported systems.
+
+## Recording and production follow-up · 2026-12-12
+
+### Calibrating a recording path
+
+Stop transport, disable Monitor input and hardware direct monitoring, and apply the devices, channel map, sample rate and buffer size. Connect a line output to a line input. In Audio & MIDI Settings, select Calibrate latency under Recording input, then Measure loopback. Disconnect the loop before re-enabling monitoring. The current and measured offsets appear above Apply. Apply accepts the measurement and Cancel keeps the previous setting.
+
+Changing the device, backend, channel map, rate or buffer clears a measured offset on Apply. Choose Keep as manual to retain the number deliberately. OverDAW also checks the resolved device names and rates when opening streams, since system defaults can change. Recalibrate after changing the audio path. Manual offsets persist until edited or replaced by a measurement.
+
+Five low-level sweeps use unequal spacing. The engine timestamps the preview at callback entry. The estimator uses the input drain clock, matches either channel and polarity, and requires four consistent returns within 1 ms of the median. This measures the offset for recording placement, including software queueing. Physical monitoring latency and placement after calibration still need an interface test.
+
+The private PipeWire script supports two additional checks. The first sweeps output rates and buffer requests. The second exercises settings through Apply on a fresh virtual device.
+
+```sh
+bash scripts/virtual-loopback.sh --calibrate
+bash scripts/virtual-loopback.sh --settings
+```
+
+### Third-party editors
+
+DPF 1.7 MVerb initially failed to create its editor because the host lacked CLAP timer support. With main-thread timers, Xvfb reported mapped native windows at 636 × 108 and 456 × 108, with neither left open afterwards. Both plugins produced finite, non-silent output. A fresh instance restored MVerb Damping at 65 and Nekobi Tuning at 3.6. The probe changes a parameter through the host. Manual interaction, other platforms and isolated native windows remain outside this check.
+
+Run only against a dedicated folder containing trusted bundles. The probe loads the plugins in process and expects a writable continuous parameter and state support.
+
+```sh
+CLAP_PATH=/path/to/test-bundles cargo run -p daw-engine --example clap_probe -- /path/to/test-bundles
+```
+
+### Editing and production
+
+The piano roll now processes the last pointer position when motion and release share a frame. A playback test verifies both a move and a resize followed by two undo operations. The shortcut matrix covers active transport with modal focus. The 50-track release workload measured 0.330 ms p95 for 48 headless drags with sequence sync, zero dropped commands and zero overruns. This excludes display latency.
+
+Lanterns is a 16-bar, 108 BPM session. A scripted MIDI performance goes through the recorder. The arrangement adds a reprise, chords, bass, an automated arpeggio and built-in drums. The test compares all five tracks after reopening, then checks duration, signal in every bar and both channels for clipping. Use an empty output directory to keep the editable project and 48 kHz stereo bounce.
+
+```sh
+OVERDAW_SONG_DIR="$PWD/target/lanterns-session" cargo test -p daw-ui lanterns_production_session -- --ignored
+cargo test --release -p daw-ui editing_during_playback -- --ignored --nocapture
+```
+
+
+### Compact controls and EQ
+
+When space is limited, open Master for the fader and meters, the record options for Capture Recent MIDI, the automation mode menu for row height and automation controls, and Notes for Ghosts and the Note Editor. Selecting a track or shrinking the timeline brings the selected row into view. F1 explains when the timeline owns F2.
+
+In Devices, use Expand on an OverDAW EQ to enlarge the graph. Drag a handle to change frequency and gain, or use the wheel over it to change Q. Collapse returns to the small graph. The developer capture scenario `expanded-eq` opens the large graph with playback running.

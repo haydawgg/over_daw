@@ -26,7 +26,7 @@ midly = "0.5"
 midir = "0.11"
 symphonia = { version = "0.5", default-features = false, features = ["wav", "flac", "mp3", "ogg", "vorbis", "pcm"] }
 clack-host = "0.2"
-clack-extensions = { version = "0.2", features = ["clack-host", "audio-ports", "note-ports", "params", "state", "log", "latency", "tail", "gui"] }
+clack-extensions = { version = "0.2", features = ["clack-host", "audio-ports", "note-ports", "params", "state", "log", "latency", "tail", "gui", "timer"] }
 clack-plugin = "0.2"
 eframe = "0.38"
 egui = "0.38"

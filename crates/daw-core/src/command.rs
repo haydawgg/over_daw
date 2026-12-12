@@ -868,6 +868,8 @@ impl Default for CallbackHistory {
 pub struct SharedTelemetry {
     callbacks: CallbackHistory,
     monitor_peak: AtomicU32,
+    /// Callback entry time of the most recent audition start.
+    pub preview_started_ns: AtomicU64,
     publication: AtomicU64,
     sample_position: AtomicU64,
     playhead_sample: AtomicU64,
@@ -934,6 +936,7 @@ impl SharedTelemetry {
         Self {
             callbacks: CallbackHistory::default(),
             monitor_peak: AtomicU32::new(0),
+            preview_started_ns: AtomicU64::new(0),
             publication: AtomicU64::new(0),
             sample_position: AtomicU64::new(0),
             playhead_sample: AtomicU64::new(0),

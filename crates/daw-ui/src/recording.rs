@@ -478,6 +478,7 @@ pub(crate) struct RecordingState {
     /// Which device channels feed the stereo take.
     pub(crate) input_channel_map: daw_engine::InputChannelMap,
     pub(crate) offset_ms: f32,
+    pub(crate) calibrated_path: Option<crate::audio_settings::CalibratedPath>,
     /// The one open audio input, shared by recording, monitoring, and the settings test;
     /// opened while any of them needs it (see `update_live_input`).
     pub(crate) live_input: Option<daw_engine::AudioInput>,
@@ -525,6 +526,7 @@ impl RecordingState {
             input_device: settings.input_device.clone(),
             input_channel_map: settings.input_channels,
             offset_ms: settings.record_offset_ms,
+            calibrated_path: settings.calibrated_path.clone(),
             live_input: None,
             input_testing: false,
             monitor_audio: false,
@@ -1561,6 +1563,7 @@ impl DawApp {
             self.recording.input_channel_map,
         ) {
             Ok(mut input) => {
+                self.check_calibrated_path(Some(&input));
                 let output_rate = self.audio_host.as_ref().map(|host| host.sample_rate);
                 if let Some(mut feed) = input.take_monitor_feed()
                     && let Some(output_rate) = output_rate

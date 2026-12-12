@@ -34,6 +34,8 @@ mod modal_focus;
 mod piano_roll;
 mod plugin_probe;
 mod plugin_worker;
+#[cfg(test)]
+mod production_session;
 mod project_files;
 mod recording;
 mod recording_journal;
@@ -657,7 +659,7 @@ impl DawApp {
                 self.recording.count_in_bars = 0;
                 self.start_recording(0.0);
             }
-            Scenario::Spectrum => {
+            Scenario::Spectrum | Scenario::ExpandedEq => {
                 // A return carries only its inserts, so the EQ card (and
                 // its spectrum) sits at the start of the Devices row.
                 self.add_return(false, 0.0);
@@ -670,9 +672,14 @@ impl DawApp {
                     .map(|t| t.id);
                 if let (Some(first), Some(ret)) = (first, ret) {
                     self.project.set_send_level(first, ret, 0.9);
+                    let uid = self.project.allocate_id();
+                    if scenario == Scenario::ExpandedEq {
+                        self.device_chain.expanded_eq = Some((ret, uid));
+                    }
                     if let Some(track) = self.project.track_mut(ret) {
                         track.clap_effects = vec![daw_core::ClapPluginConfig {
                             bundle_path: daw_engine::clap_host::BUILTIN_BUNDLE_PATH.to_owned(),
+                            uid,
                             plugin_id: "org.overdaw.eq".to_owned(),
                             plugin_name: "OverDAW EQ".to_owned(),
                             ..Default::default()
@@ -862,6 +869,7 @@ impl DawApp {
             output_sample_rate: self.requested_output.rate,
             output_buffer_size: self.requested_output.buffer,
             record_offset_ms: self.recording.offset_ms,
+            calibrated_path: self.recording.calibrated_path.clone(),
             sample_folders: self.samples.folders.clone(),
             sample_browser_open: self.samples.open,
             favorite_samples: self.samples.favorites.clone(),
@@ -1087,6 +1095,7 @@ impl DawApp {
         }
         self.reliability.engine_started();
         self.audio_host = Some(host);
+        self.check_calibrated_path(None);
         self.audio_stream_errors_seen = self
             .audio_host
             .as_ref()
@@ -2026,6 +2035,17 @@ impl eframe::App for DawApp {
         }
 
         let active_voices = self.latest_telemetry.map_or(0, |t| t.active_voices);
+        if let Some(deadline) = self
+            .clap
+            .instances
+            .values()
+            .filter_map(|p| p.next_timer())
+            .min()
+        {
+            ctx.request_repaint_after(
+                deadline.saturating_duration_since(std::time::Instant::now()),
+            );
+        }
         let export_running = self.files.export.is_running() || self.media_loader.is_loading();
         let midi_recent = self
             .midi
@@ -2037,11 +2057,13 @@ impl eframe::App for DawApp {
             || self.meter_peak_right > 1e-4
             || export_running
             || midi_recent
+            || self
+                .clap
+                .instances
+                .values()
+                .any(|plugin| plugin.editor_open())
         {
             ctx.request_repaint_after(Duration::from_millis(16));
-        } else if self.clap.instances.values().any(|p| p.editor_open()) {
-            // Floating plug-in editors may request main-thread callbacks.
-            ctx.request_repaint_after(Duration::from_millis(100));
         } else {
             // Truly idle: input events wake egui immediately anyway; this
             // only bounds how stale polled state (jobs, devices) can get.

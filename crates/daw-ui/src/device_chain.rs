@@ -33,6 +33,8 @@ pub(crate) struct DeviceChainState {
     pub(crate) drum_rack_pad_drop: Option<(u64, usize)>,
     /// Uncommitted pad edits while a control is dragged.
     drum_pad_draft: Option<(u64, usize, daw_engine::clap_host::DrumPadMeta)>,
+    /// Follow the EQ when its insert is reordered.
+    pub(crate) expanded_eq: Option<(u64, u64)>,
     /// EQ handle being dragged: `(track_id, effect role, handle_index)`,
     /// locked at grab time so the band cannot switch mid-drag and two EQs
     /// on one track cannot cross-drag.
@@ -1614,10 +1616,15 @@ impl DawApp {
             .mounted
             .get(&(track_id, role_slot))
             .map(|rec| rec.instance_id);
-        theme::card(ui, |ui| {
+        let is_eq = crate::clap_ui::builtin_kind(&cfg.plugin_id) == crate::clap_ui::BuiltinKind::Eq;
+        let key = (track_id, cfg.uid);
+        let expanded = is_eq && self.device_chain.expanded_eq == Some(key);
+        let width = (ui.clip_rect().width() - 270.).clamp(360., 760.);
+        let card = theme::card(ui, |ui| {
             // The drum rack needs the pad grid plus the pad inspector.
             ui.set_width(match crate::clap_ui::builtin_kind(&cfg.plugin_id) {
                 crate::clap_ui::BuiltinKind::DrumRack => 520.0,
+                crate::clap_ui::BuiltinKind::Eq if expanded => width,
                 _ => 230.0,
             });
             ui.horizontal(|ui| {
@@ -1700,6 +1707,18 @@ impl DawApp {
                     {
                         *request = Some(ChainRequest::MoveEffect(index, 1));
                     }
+                }
+                if is_eq
+                    && ui
+                        .add(
+                            Button::new(if expanded { "Collapse" } else { "Expand" })
+                                .small()
+                                .tooltip("Toggle detailed EQ view"),
+                        )
+                        .clicked()
+                {
+                    self.device_chain.expanded_eq = (!expanded).then_some(key);
+                    self.device_chain.eq_drag = None;
                 }
                 if ui.add(Button::new("Params").small()).clicked() {
                     *request = Some(ChainRequest::OpenEditor(role_slot));
@@ -1864,6 +1883,11 @@ impl DawApp {
                 }
             }
         });
+        if is_eq && !expanded && self.device_chain.expanded_eq == Some(key) {
+            let mut target = card.response.rect;
+            target.set_width(width + 24.);
+            ui.scroll_to_rect(target, None);
+        }
     }
 
     fn compact_sliders(
@@ -1942,9 +1966,20 @@ impl DawApp {
                 .find(|p| p.id == id)
                 .map_or(fallback, |p| p.value)
         };
-        let sr = 48_000.0_f32;
-        let (rect, resp) =
-            ui.allocate_exact_size(egui::vec2(210.0, 92.0), egui::Sense::click_and_drag());
+        let sr = self
+            .audio_host
+            .as_ref()
+            .map_or(48_000., |host| host.sample_rate as f32);
+        let expanded = ui.available_width() >= 350.;
+        let size = if expanded {
+            egui::vec2(
+                ui.available_width(),
+                (ui.clip_rect().bottom() - ui.cursor().top() - 54.).clamp(105., 360.),
+            )
+        } else {
+            egui::vec2(210., 92.)
+        };
+        let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 3.0, egui::Color32::from_rgb(18, 22, 28));
         // Live spectrum of this track (the engine analyzes the selected
@@ -1965,6 +2000,44 @@ impl DawApp {
         }
         if let Some(peaks) = self.device_chain.spectrum.peak_hold_for(track_id) {
             crate::spectrum::paint_peak_hold(&painter, rect, peaks);
+        }
+        if expanded {
+            let guide = egui::Stroke::new(1., egui::Color32::from_white_alpha(22));
+            let font = egui::FontId::monospace(10.);
+            for (hz, label) in [
+                (50., "50 Hz"),
+                (100., "100"),
+                (250., "250"),
+                (500., "500"),
+                (1000., "1k"),
+                (2500., "2.5k"),
+                (5000., "5k"),
+                (10000., "10k"),
+            ] {
+                let x = eq_position(rect, hz, 0.).x;
+                painter.vline(x, rect.y_range(), guide);
+                painter.text(
+                    egui::pos2(x, rect.bottom() - 3.),
+                    egui::Align2::CENTER_BOTTOM,
+                    label,
+                    font.clone(),
+                    theme::palette::TEXT_MUTED,
+                );
+            }
+            for db in [-12.0_f32, -6., 6., 12.] {
+                if size.y < 170. && db.abs() == 6. {
+                    continue;
+                }
+                let y = eq_position(rect, 20., db).y;
+                painter.hline(rect.x_range(), y, guide);
+                painter.text(
+                    egui::pos2(rect.left() + 4., y),
+                    egui::Align2::LEFT_CENTER,
+                    format!("{db:+}"),
+                    font.clone(),
+                    theme::palette::TEXT_MUTED,
+                );
+            }
         }
         const POINTS: usize = crate::spectrum::POINTS;
         let mut points: Vec<egui::Pos2> = Vec::with_capacity(POINTS + 1);
@@ -1989,13 +2062,7 @@ impl DawApp {
         // mouse wheel over a handle adjusts its Q.
         let handles: [(u32, u32, u32, f64, f64); 2] =
             [(4, 5, 6, 400.0, 1.0), (7, 8, 9, 2500.0, 1.0)];
-        let handle_pos = |freq: f32, gain: f32| {
-            let x = rect.left()
-                + ((freq.max(20.0).ln() - 20.0_f32.ln()) / (20_000.0_f32.ln() - 20.0_f32.ln()))
-                    * rect.width();
-            let y = rect.center().y - (gain / 18.0).clamp(-1.0, 1.0) * rect.height() * 0.45;
-            egui::pos2(x, y)
-        };
+        let handle_pos = |freq, gain| eq_position(rect, freq, gain);
         for (freq_id, gain_id, q_id, freq_fb, q_fb) in handles {
             let center = handle_pos(by_id(freq_id, freq_fb) as f32, by_id(gain_id, 0.0) as f32);
             painter.circle_filled(center, 4.5, role::ACCENT);
@@ -2019,7 +2086,9 @@ impl DawApp {
         // nearest handle per frame lets the band switch (and edits stop)
         // when the pointer outruns the handle's current position.
         if resp.drag_started()
-            && let Some(pos) = resp.interact_pointer_pos()
+            && let Some(pos) = ui
+                .input(|i| i.pointer.press_origin())
+                .or_else(|| resp.interact_pointer_pos())
         {
             let mut best: Option<(usize, f32)> = None;
             for (index, (freq_id, gain_id, _, freq_fb, _)) in handles.iter().enumerate() {
@@ -2052,10 +2121,7 @@ impl DawApp {
             let active = eq_drag_active_handle(self.device_chain.eq_drag, track_id, role_slot);
             if let Some(index) = active {
                 let (freq_id, gain_id, _, _, _) = handles[index];
-                let frac_x = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
-                let freq = 20.0 * (1000.0_f32).powf(frac_x);
-                let gain =
-                    ((rect.center().y - pos.y) / (rect.height() * 0.45)).clamp(-1.0, 1.0) * 18.0;
+                let (freq, gain) = eq_values(rect, pos);
                 edited.push((role_slot, freq_id, f64::from(freq)));
                 edited.push((role_slot, gain_id, f64::from(gain)));
                 // One live-write session at a time: the drag writes the gain
@@ -3102,6 +3168,20 @@ fn drum_piece_index(key: u8) -> usize {
     }
 }
 
+fn eq_position(rect: egui::Rect, hz: f32, db: f32) -> egui::Pos2 {
+    let fraction = (hz.clamp(20., 20000.) / 20.).log10() / 3.;
+    egui::pos2(
+        rect.left() + fraction * rect.width(),
+        rect.center().y - db.clamp(-18., 18.) * rect.height() / 40.,
+    )
+}
+
+fn eq_values(rect: egui::Rect, pos: egui::Pos2) -> (f32, f32) {
+    let t = ((pos.x - rect.left()) / rect.width()).clamp(0., 1.);
+    let db = ((rect.center().y - pos.y) * 40. / rect.height()).clamp(-18., 18.);
+    (20. * 1000_f32.powf(t), db)
+}
+
 /// Cascaded biquad magnitude response (dB) of the OverDAW EQ at `freq_hz`.
 /// The handle actively dragged for `(track_id, role)`, if any. Keyed by
 /// role as well as track so two EQs on one track never cross-drag, while
@@ -3368,6 +3448,16 @@ mod tests {
         );
     }
 
+    #[test]
+    fn eq_handles_round_trip_at_both_sizes() {
+        for size in [egui::vec2(210., 92.), egui::vec2(650., 360.)] {
+            let rect = egui::Rect::from_min_size(egui::pos2(456., 221.), size);
+            for (hz, db) in [(20., -18.), (400., 6.), (2500., -7.), (20000., 18.)] {
+                let (x, y) = eq_values(rect, eq_position(rect, hz, db));
+                assert!((x / hz - 1.).abs() < 0.00001 && (y - db).abs() < 0.0001);
+            }
+        }
+    }
     #[test]
     fn eq_response_matches_gain_at_band_centers() {
         // Flat EQ is transparent (0 dB everywhere).

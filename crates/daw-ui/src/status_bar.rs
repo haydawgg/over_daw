@@ -396,7 +396,24 @@ fn input_meter(ui: &mut egui::Ui, peak: f32) {
 /// Clicking opens the session reliability window.
 fn dsp_meter(ui: &mut egui::Ui, load: f32, overloads: u64, flash: bool) -> egui::Response {
     use theme::{palette, role};
-    let width = if overloads > 0 { 116.0 } else { 84.0 };
+    let font = egui::FontId::monospace(10.5);
+    let load_text = format!("{:.0}%", (load * 100.).min(999.));
+    let count = overloads.min(999).to_string();
+    // Reserve a full three digits, keeping the control stationary as load varies.
+    let width_of = |text: &str| {
+        ui.painter()
+            .layout_no_wrap(text.to_owned(), font.clone(), palette::TEXT_MUTED)
+            .size()
+            .x
+    };
+    let load_width = width_of("999%").max(width_of(&load_text));
+    let width = 59.
+        + load_width
+        + if overloads > 0 {
+            22. + width_of("999")
+        } else {
+            0.
+        };
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 16.0), egui::Sense::click());
     response.widget_info(|| {
         egui::WidgetInfo::labeled(
@@ -440,18 +457,18 @@ fn dsp_meter(ui: &mut egui::Ui, load: f32, overloads: u64, flash: bool) -> egui:
     painter.text(
         egui::pos2(bar.right() + 5.0, y),
         egui::Align2::LEFT_CENTER,
-        format!("{:.0}%", (load * 100.0).min(999.0)),
+        load_text,
         egui::FontId::monospace(10.5),
         palette::TEXT_MUTED,
     );
     if overloads > 0 {
         let warn = if flash { role::DANGER } else { role::SOLO };
-        let at = egui::pos2(rect.right() - 30.0, y);
+        let at = egui::pos2(bar.right() + 5. + load_width + 11., y);
         theme::paint_icon(painter, theme::Icon::Alert, at, 11.0, warn);
         painter.text(
             egui::pos2(at.x + 8.0, y),
             egui::Align2::LEFT_CENTER,
-            overloads.min(999).to_string(),
+            count,
             egui::FontId::monospace(10.5),
             warn,
         );
@@ -470,6 +487,29 @@ fn dsp_meter(ui: &mut egui::Ui, load: f32, overloads: u64, flash: bool) -> egui:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overload_icon_fits_between_three_digit_readouts() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut frame = ctx.run_ui(Default::default(), |ui| {
+            dsp_meter(ui, 9.99, 999, true);
+        });
+        frame.textures_delta.clear();
+        let bounds = |text: &str| {
+            frame
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == text => {
+                        Some(t.visual_bounding_rect())
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert!(bounds("999").left() - bounds("999%").right() >= 11.);
+    }
 
     #[test]
     fn device_error_takes_priority_over_undoable_info() {
