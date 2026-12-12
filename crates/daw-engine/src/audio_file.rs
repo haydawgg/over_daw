@@ -1173,7 +1173,6 @@ impl AudioBufferCache {
                         }
                         let canonical_iters = canonical_tempo_iters(&requests);
                         let iteration_count = requests.len();
-                        let mut added = 0usize;
                         let mut first_error: Option<String> = None;
                         for (iter, request) in requests.into_iter().enumerate() {
                             if clips.len() >= daw_core::MAX_SCHEDULED_AUDIO_CLIPS {
@@ -1271,10 +1270,12 @@ impl AudioBufferCache {
                                 playback_rate,
                                 buffer,
                             });
-                            added += 1;
                         }
-                        if added == 0
-                            && let Some(error) = first_error
+                        // Surface a failed cycle even when other cycles
+                        // scheduled fine: silently dropping one loop
+                        // repetition would corrupt the arrangement with
+                        // no trace in the warnings.
+                        if let Some(error) = first_error
                             && !warnings
                                 .iter()
                                 .any(|w: &MissingMedia| w.path == clip.file_path)
@@ -1391,6 +1392,55 @@ mod tests {
             during_drag.clips.len(),
             1,
             "not silenced while re-stretching"
+        );
+    }
+
+    #[test]
+    fn partial_loop_cycle_stretch_failure_surfaces_a_warning() {
+        // Cycle 1 renders fine, cycle 2's stretch fails (seeded cache
+        // error): the schedule must keep cycle 1 *and* warn, instead of
+        // silently dropping the failed repetition.
+        let path =
+            std::env::temp_dir().join(format!("overdaw_partial_cycle_{}.wav", std::process::id()));
+        std::fs::write(&path, make_test_wav_bytes(8_000, 8_000)).unwrap();
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let clip = project
+            .add_audio_clip(track, "clip", path.to_string_lossy(), 0, 3_840)
+            .unwrap();
+        {
+            let tempo = project.tempo_map();
+            let ac = project.audio_clip_mut(track, clip).unwrap();
+            ac.set_follow_tempo(true, &tempo);
+            ac.looped = true;
+            ac.loop_length_ticks = Some(1_920);
+        }
+        // A tempo change at the second cycle gives it its own render job.
+        project.tempo_points = vec![daw_core::TempoPoint {
+            tick: 1_920,
+            bpm: 150.0,
+        }];
+        let mut cache = AudioBufferCache::default();
+        let source = cache.load_or_get(&path).unwrap();
+        let tempo = project.tempo_map();
+        let clip_ref = project.audio_clip(track, clip).unwrap().clone();
+        let request2 = crate::TempoClipRender::for_cycle(&clip_ref, &tempo, &source, 1_920, 3_840)
+            .expect("second cycle needs its own stretch render");
+        assert_eq!(request2.iter_index, 1);
+        cache.cache_tempo_audio(request2, Err("simulated stretch failure".to_owned()));
+
+        let (schedule, warnings) = cache.build_schedule(&project);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            schedule.clips.len(),
+            1,
+            "the healthy cycle still schedules: {:?}",
+            schedule.clips
+        );
+        assert!(
+            warnings.iter().any(|w| w.path == path.to_string_lossy()
+                && w.reason.contains("simulated stretch failure")),
+            "partial failure must surface as a warning: {warnings:?}"
         );
     }
 

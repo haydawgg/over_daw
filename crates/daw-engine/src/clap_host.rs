@@ -85,6 +85,7 @@ pub enum ClapHostError {
     Instance(String),
     ActivationFailed(String),
     StartProcessingFailed(String),
+    ProcessingFailed(String),
     LatencyTooHigh(u32),
     State(String),
     TrackCapacityReached,
@@ -106,6 +107,9 @@ impl fmt::Display for ClapHostError {
             Self::ActivationFailed(msg) => write!(f, "CLAP plugin activation failed: {msg}"),
             Self::StartProcessingFailed(msg) => {
                 write!(f, "CLAP plugin failed to start processing: {msg}")
+            }
+            Self::ProcessingFailed(msg) => {
+                write!(f, "CLAP plugin failed while processing audio: {msg}")
             }
             Self::LatencyTooHigh(samples) => write!(
                 f,
@@ -1866,8 +1870,9 @@ impl ClapAudioNode {
         }
     }
 
-    /// The plug-in refused `start_processing` and is passing audio through
-    /// (effects) or silent (instruments) instead of processing.
+    /// The plug-in refused `start_processing` or returned an error from
+    /// `process`, and is passing audio through (effects) or silent
+    /// (instruments) instead of processing.
     #[must_use]
     pub const fn processing_failed(&self) -> bool {
         self.start_failed
@@ -2543,27 +2548,37 @@ impl ClapAudioNode {
                             port.iter_mut().map(|b| &mut b[..frames]),
                         ),
                     }));
-            !self.start_failed
-                && match self.processor.ensure_processing_started() {
-                    Ok(processor) => Some(processor),
-                    Err(_) => {
-                        self.start_failed = true;
-                        None
-                    }
+            // Latch both failure modes into `start_failed` (reported by
+            // `processing_failed`): a refused `start_processing` *and* a
+            // `process` that returns Err. Without the latter a plug-in
+            // erroring mid-render silently passed audio through (or
+            // silence) and offline export happily wrote the result.
+            let mut started = None;
+            if !self.start_failed {
+                match self.processor.ensure_processing_started() {
+                    Ok(processor) => started = Some(processor),
+                    Err(_) => self.start_failed = true,
                 }
-                .and_then(|processor| {
-                    processor
-                        .process(
-                            &input_audio,
-                            &mut output_audio,
-                            &input_events,
-                            &mut output_events,
-                            Some(self.steady_time),
-                            transport,
-                        )
-                        .ok()
-                })
-                .is_some()
+            }
+            let processed = match started {
+                Some(processor) => Some(processor.process(
+                    &input_audio,
+                    &mut output_audio,
+                    &input_events,
+                    &mut output_events,
+                    Some(self.steady_time),
+                    transport,
+                )),
+                None => None,
+            };
+            match processed {
+                Some(Ok(_)) => true,
+                Some(Err(_)) => {
+                    self.start_failed = true;
+                    false
+                }
+                None => false,
+            }
         };
 
         self.plugin_param_output |= param_output.changed;
@@ -2936,6 +2951,27 @@ impl ClapTrackSlot {
         self.instrument.is_none() && self.effects.iter().all(Option::is_none)
     }
 
+    /// First active (non-bypassed) node reporting a processing failure,
+    /// as `(role, plugin_id)`. Bypassed nodes are excluded: their
+    /// failure cannot affect the audible/rendered result.
+    fn first_failed_plugin(&self) -> Option<(ClapPluginRole, &str)> {
+        if let Some(node) = &self.instrument
+            && !node.is_bypassed()
+            && node.processing_failed()
+        {
+            return Some((ClapPluginRole::Instrument, node.plugin_id()));
+        }
+        for (index, node) in self.effects.iter().enumerate() {
+            if let Some(node) = node
+                && !node.is_bypassed()
+                && node.processing_failed()
+            {
+                return Some((ClapPluginRole::Effect(index as u8), node.plugin_id()));
+            }
+        }
+        None
+    }
+
     /// Bitmask of nodes whose `start_processing` failed (bit 0 =
     /// instrument, bit n = insert n-1).
     fn failed_mask(&self) -> u32 {
@@ -3043,6 +3079,24 @@ impl ClapPluginRack {
     /// Failed-start bitmask of the master inserts (bit n = insert n).
     pub(crate) fn master_failed_mask(&self) -> u32 {
         self.master_slot.failed_mask() >> 1
+    }
+
+    /// First active (non-bypassed) plug-in reporting a processing
+    /// failure, as `(track_id, plugin_id)` — used by offline export to
+    /// fail the render instead of writing passthrough/silence audio
+    /// produced by a dead plug-in. Master inserts report
+    /// [`daw_core::MASTER_BUS_ID`].
+    pub(crate) fn first_failed_plugin(&self) -> Option<(u64, String)> {
+        for slot in &self.slots {
+            if slot.track_id != 0
+                && let Some((_, plugin_id)) = slot.first_failed_plugin()
+            {
+                return Some((slot.track_id, plugin_id.to_owned()));
+            }
+        }
+        self.master_slot
+            .first_failed_plugin()
+            .map(|(_, plugin_id)| (daw_core::MASTER_BUS_ID, plugin_id.to_owned()))
     }
 
     /// Total latency of the master-bus insert chain, in samples.
@@ -3942,6 +3996,69 @@ pub(crate) mod tests {
         }
     }
 
+    /// Effect whose `process` always returns Err (after starting fine):
+    /// proves the host latches mid-render process failures instead of
+    /// silently passing audio through.
+    struct TestFailingEffectPlugin;
+    struct TestFailingEffectMainThread;
+    struct TestFailingEffectProcessor;
+
+    impl Plugin for TestFailingEffectPlugin {
+        type AudioProcessor<'a> = TestFailingEffectProcessor;
+        type Shared<'a> = ();
+        type MainThread<'a> = TestFailingEffectMainThread;
+
+        fn declare_extensions(
+            builder: &mut PluginExtensions<Self>,
+            _shared: Option<&Self::Shared<'_>>,
+        ) {
+            let _ = builder;
+        }
+    }
+
+    impl PluginMainThread<'_, ()> for TestFailingEffectMainThread {}
+
+    impl DefaultPluginFactory for TestFailingEffectPlugin {
+        fn get_descriptor() -> PluginDescriptor {
+            use clack_plugin::plugin::features::{AUDIO_EFFECT, STEREO};
+            PluginDescriptor::new("org.overdaw.test.failing", "Test Failing FX")
+                .with_features([AUDIO_EFFECT, STEREO])
+        }
+
+        fn new_shared(_host: HostSharedHandle<'_>) -> Result<Self::Shared<'_>, PluginError> {
+            Ok(())
+        }
+
+        fn new_main_thread<'a>(
+            _host: HostMainThreadHandle<'a>,
+            _shared: &'a Self::Shared<'a>,
+        ) -> Result<Self::MainThread<'a>, PluginError> {
+            Ok(TestFailingEffectMainThread)
+        }
+    }
+
+    impl<'a> ClapPluginAudioProcessor<'a, (), TestFailingEffectMainThread>
+        for TestFailingEffectProcessor
+    {
+        fn activate(
+            _host: HostAudioProcessorHandle<'a>,
+            _main_thread: &TestFailingEffectMainThread,
+            _shared: &'a (),
+            _audio_config: PluginAudioConfiguration,
+        ) -> Result<Self, PluginError> {
+            Ok(Self)
+        }
+
+        fn process(
+            &mut self,
+            _process: Process,
+            _audio: Audio,
+            _events: Events,
+        ) -> Result<ProcessStatus, PluginError> {
+            Err(PluginError::Message("simulated process failure"))
+        }
+    }
+
     /// Pass-through effect with one `CHANNELS`-channel main port whose CLAP
     /// `tail` extension reports a raw `u32::MAX` (CLAP's "infinite tail").
     struct TestPassThroughPlugin<const CHANNELS: u32>;
@@ -4556,6 +4673,55 @@ pub(crate) mod tests {
         loaded.deactivate_node(node);
     }
 
+    #[test]
+    fn process_error_is_latched_as_processing_failed() {
+        let entry = load_failing_entry();
+        let (mut loaded, mut node) = LoadedClapPlugin::load_from_entry(
+            &entry,
+            "/virtual/failing.clap",
+            "org.overdaw.test.failing",
+            "Test Failing FX",
+            ClapPluginRole::Effect(0),
+            48_000,
+            256,
+            None,
+        )
+        .unwrap();
+        assert!(!node.processing_failed());
+        let mut out_l = [0.0_f32; 32];
+        let mut out_r = [0.0_f32; 32];
+        node.process_block(&[0.25; 32], &[0.25; 32], &mut out_l, &mut out_r, 32, None);
+        assert!(
+            node.processing_failed(),
+            "a process() Err must latch like a start_processing failure"
+        );
+        // Effects pass audio through on failure (status_ok == false).
+        assert_eq!(out_l, [0.25; 32]);
+        loaded.deactivate_node(node);
+
+        // A bypassed failing plug-in never processes, so it never latches
+        // (and offline export must not fail on it).
+        let entry = load_failing_entry();
+        let (mut loaded, mut node) = LoadedClapPlugin::load_from_entry(
+            &entry,
+            "/virtual/failing.clap",
+            "org.overdaw.test.failing",
+            "Test Failing FX",
+            ClapPluginRole::Effect(0),
+            48_000,
+            256,
+            None,
+        )
+        .unwrap();
+        node.set_bypassed(true);
+        node.process_block(&[0.25; 32], &[0.25; 32], &mut out_l, &mut out_r, 32, None);
+        assert!(
+            !node.processing_failed(),
+            "bypassed plug-ins do not process"
+        );
+        loaded.deactivate_node(node);
+    }
+
     /// Paces an isolated-node test: waits until the child host has
     /// completed `quanta` submitted 256-frame quanta. Without this, a
     /// tight feeding loop outruns the host thread and the transport
@@ -4760,6 +4926,8 @@ pub(crate) mod tests {
         loaded.deactivate_node(node);
     }
 
+    static FAILING_ENTRY: EntryDescriptor =
+        clack_entry!(SinglePluginEntry<TestFailingEffectPlugin>);
     static SYNTH_ENTRY: EntryDescriptor = clack_entry!(SinglePluginEntry<TestSynthPlugin>);
     static EFFECT_ENTRY: EntryDescriptor = clack_entry!(SinglePluginEntry<TestGainEffectPlugin>);
     static LATENCY_ENTRY: EntryDescriptor =
@@ -4777,6 +4945,10 @@ pub(crate) mod tests {
 
     pub(crate) fn load_latency_entry() -> PluginEntry {
         unsafe { PluginEntry::load_from_raw(&LATENCY_ENTRY, c"/virtual/latency.clap") }.unwrap()
+    }
+
+    pub(crate) fn load_failing_entry() -> PluginEntry {
+        unsafe { PluginEntry::load_from_raw(&FAILING_ENTRY, c"/virtual/failing.clap") }.unwrap()
     }
 
     pub(crate) fn load_test_entries() -> (PluginEntry, PluginEntry) {
