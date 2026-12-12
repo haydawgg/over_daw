@@ -355,6 +355,65 @@ mod tests {
     }
 
     #[test]
+    fn hidden_timeline_routes_track_shortcuts_once_in_devices_and_expanded_steps() {
+        for tab in [BottomTab::Devices, BottomTab::PianoRoll] {
+            for (key, modifiers) in [
+                (Key::T, Modifiers::COMMAND),
+                (Key::D, Modifiers::COMMAND.plus(Modifiers::SHIFT)),
+            ] {
+                let ctx = context();
+                let mut app = DawApp::new();
+                app.new_pattern();
+                app.bottom_tab = tab;
+                let before = app.project.tracks.len();
+                let mut raw = input(stroke(key, modifiers));
+                raw.screen_rect = Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900., 600.),
+                ));
+                pass(&ctx, raw, |ui| {
+                    assert!(!app.timeline_visible(compact(ui.ctx())));
+                    app.handle_keyboard_input(ui.ctx(), 0.);
+                });
+                assert_eq!(app.project.tracks.len(), before + 1);
+                let selected = app.project.track(app.selected_track_id.unwrap()).unwrap();
+                assert_eq!(
+                    selected.clips.iter().any(|c| c.pattern.is_some()),
+                    key == Key::D
+                );
+                app.perform_undo(0.);
+                assert_eq!(app.project.tracks.len(), before);
+            }
+        }
+    }
+
+    #[test]
+    fn timeline_edits_are_disabled_while_steps_hide_the_arrangement() {
+        let ctx = context();
+        let mut app = DawApp::new();
+        app.new_pattern();
+        app.focus.editor = EditorFocus::Timeline;
+        let mut raw = input(vec![]);
+        raw.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(900., 600.),
+        ));
+        pass(&ctx, raw, |ui| {
+            assert!(!app.command_enabled(CommandId::DeleteTrack, ui.ctx()));
+            app.run_command(CommandId::DeleteTrack, ui.ctx(), 0.);
+            assert!(app.palette.edit.is_none());
+        });
+        pass(&ctx, input(vec![]), |ui| {
+            assert!(app.command_enabled(CommandId::DeleteTrack, ui.ctx()));
+            app.run_command(CommandId::DeleteTrack, ui.ctx(), 0.);
+            assert_eq!(
+                app.palette.edit,
+                Some((EditorFocus::Timeline, CommandId::DeleteTrack))
+            );
+        });
+    }
+
+    #[test]
     fn modal_shortcut_matrix_blocks_both_editors_transport_and_workspace() {
         let mut app = DawApp::new();
         let ctx = context();

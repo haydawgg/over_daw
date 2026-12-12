@@ -346,7 +346,8 @@ impl DawApp {
                         })
                 }
                 Group::Arrangement | Group::Editing
-                    if self.focus.editor == EditorFocus::Timeline =>
+                    if self.focus.editor == EditorFocus::Timeline
+                        && self.timeline_visible(crate::modal_focus::compact(ctx)) =>
                 {
                     self.timeline.command_enabled(
                         id,

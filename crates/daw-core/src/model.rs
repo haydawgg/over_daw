@@ -2268,7 +2268,8 @@ impl Default for TransportState {
 /// Current on-disk project schema version. Legacy files without
 /// `format_version` deserialize as 0 and upgrade silently; files from a
 /// newer version are rejected so they cannot be silently downgraded.
-pub const CURRENT_FORMAT_VERSION: u32 = 3;
+/// Format 4 protects meter changes and editable step patterns from older readers.
+pub const CURRENT_FORMAT_VERSION: u32 = 4;
 
 /// A device card operation on the active and inactive sounds.
 #[derive(Clone, Copy)]
@@ -7385,7 +7386,8 @@ impl Project {
             self.transport.time_signature = meter.at(end_tick);
         } else if meter.at(start_tick - 1) != meter.at(end_tick)
             || meter.floor(end_tick, GridDivision::Bar) == end_tick
-                && meter.floor(start_tick, GridDivision::Bar) != start_tick
+                // The point that made start_tick a barline may have been deleted.
+                && self.signature_map().floor(start_tick, GridDivision::Bar) != start_tick
         {
             self.signature_points.push(crate::SignaturePoint {
                 tick: start_tick,
@@ -8695,6 +8697,29 @@ mod tests {
             .map(|p| p.tick)
             .collect();
         assert_eq!(auto_ticks, vec![0, 2_880, 8_640]);
+    }
+
+    #[test]
+    fn delete_time_preserves_barline_when_both_meter_points_are_removed() {
+        let mut project = Project::demo_4bar();
+        project.signature_points = vec![
+            crate::SignaturePoint {
+                tick: 4100,
+                signature: TimeSignature {
+                    numerator: 3,
+                    denominator: 4,
+                },
+            },
+            crate::SignaturePoint {
+                tick: 6980,
+                signature: TimeSignature::FOUR_FOUR,
+            },
+        ];
+        project.delete_time(4100, 6980);
+        let map = project.signature_map();
+        assert_eq!(map.at(4100), TimeSignature::FOUR_FOUR);
+        assert_eq!(map.floor(4100, GridDivision::Bar), 4100);
+        assert_eq!(map.next(4100, GridDivision::Bar), 7940);
     }
 
     #[test]
@@ -11885,6 +11910,32 @@ mod tests {
         assert_eq!(
             reloaded.audio_clip(track, id).unwrap().warp_markers[0].offset_ticks,
             480
+        );
+    }
+
+    #[test]
+    fn version_three_projects_upgrade_and_save_meter_and_pattern_data() {
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let clip = project.add_pattern(track, 0).unwrap();
+        project.signature_points.push(crate::SignaturePoint {
+            tick: 4100,
+            signature: TimeSignature {
+                numerator: 3,
+                denominator: 4,
+            },
+        });
+        // Early builds wrote these fields with the old version stamp.
+        project.format_version = 3;
+        let loaded = Project::from_json(&serde_json::to_string(&project).unwrap()).unwrap();
+        assert_eq!(loaded.format_version, CURRENT_FORMAT_VERSION);
+        let saved = loaded.to_json_pretty().unwrap();
+        let raw: Project = serde_json::from_str(&saved).unwrap();
+        assert!(raw.format_version > 3);
+        assert_eq!(raw.signature_points, project.signature_points);
+        assert_eq!(
+            raw.clip(track, clip).unwrap().pattern,
+            project.clip(track, clip).unwrap().pattern
         );
     }
 

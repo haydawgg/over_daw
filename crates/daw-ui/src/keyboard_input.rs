@@ -31,7 +31,8 @@ impl DawApp {
         let mut toggle_play = false;
         let mut command = None;
         let mut octave_delta: i8 = 0;
-        if self.bottom_tab == BottomTab::Mixer {
+        // The visible timeline handles these inside its own edit transaction.
+        if !self.timeline_visible(crate::modal_focus::compact(ctx)) {
             for id in [Id::AddTrack, Id::DuplicateTrack] {
                 if id.consume(ctx) {
                     self.run_command(id, ctx, ui_time);

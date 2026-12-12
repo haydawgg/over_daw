@@ -1,6 +1,17 @@
 use super::*;
 
 impl DawApp {
+    pub(super) fn timeline_visible(&self, compact: bool) -> bool {
+        self.bottom_tab == BottomTab::PianoRoll
+            && (self.recording.session.is_some()
+                || !self.pattern_target().is_some_and(|target| {
+                    self.project
+                        .track(target.0)
+                        .is_some_and(|t| t.accepts_clips())
+                        && self.step_editor.expanded(target, compact)
+                }))
+    }
+
     pub(super) fn draw_editor_panel(
         &mut self,
         ui: &mut egui::Ui,
@@ -79,9 +90,7 @@ impl DawApp {
             let mut clip_process_request = None;
             let mut timeline_status = None;
 
-            let expanded = self.pattern_target().is_some_and(|target| self.project.track(target.0).is_some_and(|t| t.accepts_clips()) && self.step_editor.expanded(target,compact))
-                && self.recording.session.is_none();
-            if self.bottom_tab == BottomTab::PianoRoll && !expanded {
+            if self.timeline_visible(compact) {
                 let (arrange_rect, _) = ui.allocate_exact_size(
                     egui::vec2(ui.available_width(), timeline_h),
                     egui::Sense::hover(),
