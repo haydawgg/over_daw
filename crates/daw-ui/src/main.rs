@@ -723,9 +723,13 @@ impl DawApp {
     }
 
     fn sync_selection_bounds(&mut self) {
-        let track_valid = self
-            .selected_track_id
-            .is_some_and(|tid| self.project.track(tid).is_some());
+        // The master bus is a virtual selection (not a project track)
+        // that is only valid while the Devices tab shows it; anywhere
+        // else it falls back to the first track like any stale id.
+        let track_valid = self.selected_track_id.is_some_and(|tid| {
+            self.project.track(tid).is_some()
+                || (tid == daw_core::MASTER_BUS_ID && self.bottom_tab == BottomTab::Devices)
+        });
         if !track_valid {
             self.selected_track_id = self.project.tracks.first().map(|t| t.id);
         }
@@ -1375,8 +1379,10 @@ impl DawApp {
 
     fn perform_undo(&mut self, ui_time: f64) {
         // Replacing the project under a live recording session would lose
-        // the take (its clip insert targets the pre-undo tracks).
-        if self.recording.session.is_some() {
+        // the take (its clip insert targets the pre-undo tracks). The
+        // same applies while the landed take is still finalizing: undo
+        // would replace the project under the finalization completion.
+        if self.recording.session.is_some() || self.recording.is_finalizing() {
             self.set_status("Finish the current recording before undoing", true, ui_time);
             return;
         }
@@ -1406,7 +1412,7 @@ impl DawApp {
     }
 
     fn perform_redo(&mut self, ui_time: f64) {
-        if self.recording.session.is_some() {
+        if self.recording.session.is_some() || self.recording.is_finalizing() {
             self.set_status("Finish the current recording before redoing", true, ui_time);
             return;
         }
@@ -1428,7 +1434,7 @@ impl DawApp {
 
     /// Undoes (`steps < 0`) or redoes (`steps > 0`) several edits at once (Edit > History).
     fn jump_history(&mut self, steps: isize, ui_time: f64) {
-        if self.recording.session.is_some() {
+        if self.recording.session.is_some() || self.recording.is_finalizing() {
             self.set_status(
                 "Finish the current recording before jumping through history",
                 true,
@@ -3909,6 +3915,31 @@ mod tests {
         let cmds = click_mute(&mut project, c, true);
         assert_eq!(cmds.len(), 2);
         assert!(project.tracks.iter().all(|t| !t.muted));
+    }
+
+    #[test]
+    fn master_selection_survives_selection_sync_only_in_devices_tab() {
+        // "Open Master in Device Chain" selects the virtual master bus;
+        // the periodic selection sync must not immediately reset it to
+        // the first track while the Devices tab is showing it, and must
+        // fall back to a real track once the tab is left.
+        let mut app = DawApp::new();
+        let first = app.project.tracks[0].id;
+        app.bottom_tab = BottomTab::Devices;
+        app.selected_track_id = Some(daw_core::MASTER_BUS_ID);
+        app.sync_selection_bounds();
+        assert_eq!(
+            app.selected_track_id,
+            Some(daw_core::MASTER_BUS_ID),
+            "master selection persists across syncs in the Devices tab"
+        );
+        app.bottom_tab = BottomTab::PianoRoll;
+        app.sync_selection_bounds();
+        assert_eq!(
+            app.selected_track_id,
+            Some(first),
+            "leaving the Devices tab falls back to the first track"
+        );
     }
 
     #[test]

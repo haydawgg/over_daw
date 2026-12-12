@@ -4482,6 +4482,31 @@ mod tests {
             app.recording.session.is_some(),
             "session survives the refused history operations"
         );
+
+        // Same guard while the take is finalizing (session already gone,
+        // completion worker still in flight).
+        app.recording.session = None;
+        let (_tx, finished) = std::sync::mpsc::channel();
+        app.recording.finalization = Some(RecordingFinalization {
+            generation: app.project_generation,
+            finished,
+        });
+        app.perform_undo(0.0);
+        assert_eq!(
+            app.project.name, "Edited",
+            "undo must not fire mid-finalization"
+        );
+        app.jump_history(-1, 0.0);
+        assert_eq!(app.project.name, "Edited", "history jump must not fire");
+        app.perform_redo(0.0);
+        assert_eq!(
+            app.project.name, "Edited",
+            "redo must not fire mid-finalization"
+        );
+        assert!(
+            app.recording.is_finalizing(),
+            "finalization survives the refused history operations"
+        );
     }
 
     #[test]
