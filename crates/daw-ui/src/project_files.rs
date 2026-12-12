@@ -2291,6 +2291,22 @@ impl DawApp {
         let Some(path) = self.files.export.destination.clone() else {
             return;
         };
+        // Over-budget (safe-mode) projects refuse to export up front
+        // with a clear reason instead of starting a render that would
+        // silently truncate loops. The engine export entry points
+        // enforce the same budget as a backstop.
+        if let Err(err) = self.project.validate_loop_budgets() {
+            let ui_time = ctx.input(|i| i.time);
+            self.set_status(
+                format!(
+                    "Export refused: project too large ({err}). \
+                     Shorten or delete looped material and retry."
+                ),
+                true,
+                ui_time,
+            );
+            return;
+        }
         let failures = self.snapshot_all_clap_states_into_project();
         if let Some(message) = crate::clap_sync::snapshot_abort_message(&failures) {
             let ui_time = ctx.input(|i| i.time);
