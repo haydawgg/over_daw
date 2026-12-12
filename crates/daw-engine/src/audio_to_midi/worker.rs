@@ -233,6 +233,9 @@ pub fn run_pipeline(
     }
     let mix = prepare_for_separation_with_cancel(&audio, cancel)?;
     drop(audio);
+    let source_audio = Some(Arc::new(super::review::SourceAudio::from_mix(
+        &mix, cancel,
+    )?));
 
     // Batch 3: MuScriptor transcribes the full mix into GM instrument tracks
     // directly (no stem separation). The 6-stem hybrid below is the default.
@@ -279,6 +282,7 @@ pub fn run_pipeline(
             super::extract_tempo_points(&mix, b, beat_phase_secs, 4)
         });
         return Ok(ImportResult {
+            source_audio,
             title,
             bpm,
             beat_phase_secs,
@@ -517,6 +521,7 @@ pub fn run_pipeline(
     });
 
     Ok(ImportResult {
+        source_audio,
         title,
         bpm,
         beat_phase_secs,

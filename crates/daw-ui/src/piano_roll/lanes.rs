@@ -1,0 +1,628 @@
+use super::*;
+
+impl PianoRollView {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn paint_and_handle_pitch_gutter(
+        &mut self,
+        ui: &egui::Ui,
+        track_id: u64,
+        editor_focus: &mut EditorFocus,
+        gutter_rect: egui::Rect,
+        gutter_resp: &egui::Response,
+        scroll_y: f32,
+        drum_names: &[String],
+        out: &mut PianoRollOutput,
+    ) {
+        let gp = ui.painter_at(gutter_rect);
+        gp.rect_filled(gutter_rect, 0.0, egui::Color32::from_rgb(24, 28, 36));
+
+        let grid_top = gutter_rect.top() - scroll_y;
+
+        let pointer_down = gutter_resp.is_pointer_button_down_on()
+            || (gutter_resp.dragged() && ui.input(|i| i.pointer.primary_down()));
+        if pointer_down && let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+            focus_piano_roll(ui, editor_focus);
+            self.flush_pending_click_audition(out);
+            let pitch = y_to_pitch(grid_top, pos.y, self.row_height, &self.visible_pitches);
+            match self.drag {
+                PianoDrag::AuditioningKey {
+                    track_id: prev_tid,
+                    pitch: prev,
+                } if prev_tid == track_id && prev == pitch => {}
+                PianoDrag::AuditioningKey {
+                    track_id: prev_tid,
+                    pitch: prev,
+                } => {
+                    out.audition_events.push((prev_tid, false, prev, 0));
+                    out.audition_events.push((track_id, true, pitch, 105));
+                    self.drag = PianoDrag::AuditioningKey { track_id, pitch };
+                }
+                _ => {
+                    out.audition_events.push((track_id, true, pitch, 105));
+                    self.drag = PianoDrag::AuditioningKey { track_id, pitch };
+                }
+            }
+        }
+
+        let active_key = match self.drag {
+            PianoDrag::AuditioningKey { pitch, .. }
+            | PianoDrag::Creating { pitch, .. }
+            | PianoDrag::Moving {
+                auditioned_pitch: pitch,
+                ..
+            } => Some(pitch),
+            _ => self.pending_click_audition.map(|(_, p, _)| p),
+        };
+
+        for (row, &pitch) in self.visible_pitches.iter().enumerate() {
+            let y0 = grid_top + row as f32 * self.row_height;
+            let y1 = y0 + self.row_height;
+            if y1 < gutter_rect.top() || y0 > gutter_rect.bottom() {
+                continue;
+            }
+            let key_rect = egui::Rect::from_min_max(
+                egui::pos2(gutter_rect.left(), y0),
+                egui::pos2(gutter_rect.right() - 1.0, y1),
+            );
+            let is_black = matches!(pitch % 12, 1 | 3 | 6 | 8 | 10);
+            let is_active = active_key == Some(pitch);
+            let mut fill = if is_active {
+                theme::role::ACCENT
+            } else if self.pitch_view_mode == PitchViewMode::DrumKit {
+                egui::Color32::from_rgb(32, 38, 48)
+            } else if is_black {
+                egui::Color32::from_rgb(26, 31, 40)
+            } else {
+                egui::Color32::from_rgb(203, 210, 222)
+            };
+            if !is_active {
+                let flash = self
+                    .pitch_flash
+                    .get(usize::from(pitch))
+                    .copied()
+                    .unwrap_or(0.0)
+                    .clamp(0.0, 1.0);
+                if flash > 0.0 {
+                    fill = theme::mix(fill, theme::role::ACCENT, flash * 0.75);
+                }
+            }
+            gp.rect_filled(key_rect, 1.0, fill);
+            if self.pitch_view_mode == PitchViewMode::DrumKit {
+                let rack_pad = pitch
+                    .checked_sub(daw_plugins::RACK_BASE_KEY)
+                    .filter(|pad| usize::from(*pad) < drum_names.len());
+                let loaded = rack_pad
+                    .and_then(|pad| drum_names.get(usize::from(pad)))
+                    .filter(|name| !name.is_empty());
+                let name = drum_pad_name(pitch);
+                let label = if let Some(name) = loaded {
+                    name.clone()
+                } else if name.is_empty() {
+                    pitch_name(pitch)
+                } else {
+                    name.to_owned()
+                };
+                gp.with_clip_rect(key_rect).text(
+                    egui::pos2(key_rect.left() + 5.0, key_rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    label,
+                    egui::FontId::proportional(11.0),
+                    if is_active {
+                        egui::Color32::WHITE
+                    } else {
+                        egui::Color32::from_rgb(203, 210, 222)
+                    },
+                );
+            }
+            gp.line_segment(
+                [
+                    egui::pos2(key_rect.left(), key_rect.bottom()),
+                    egui::pos2(key_rect.right(), key_rect.bottom()),
+                ],
+                egui::Stroke::new(0.6, egui::Color32::from_rgb(66, 74, 88)),
+            );
+            if let Some((root, kind)) = self.scale
+                && let Some(is_root) = scale_degree(pitch, root, kind)
+            {
+                let width = if is_root { 5.0 } else { 3.0 };
+                gp.rect_filled(
+                    egui::Rect::from_min_max(
+                        key_rect.left_top(),
+                        egui::pos2(key_rect.left() + width, key_rect.bottom()),
+                    ),
+                    0.0,
+                    if is_root {
+                        theme::role::ACCENT
+                    } else {
+                        theme::role::ACCENT.gamma_multiply(0.45)
+                    },
+                );
+                // Scale-key dot on the bar (larger/brighter on the root).
+                gp.circle_filled(
+                    egui::pos2(key_rect.left() + width * 0.5, key_rect.center().y),
+                    if is_root { 2.2 } else { 1.4 },
+                    if is_root {
+                        egui::Color32::WHITE
+                    } else {
+                        theme::palette::BG0
+                    },
+                );
+            }
+            // Only C octaves carry a badge (drawn below); other rows stay clean.
+        }
+        // Keep octave labels readable even when several pitch rows fit under one label.
+        // DrumKit rows carry pad names instead of octave badges.
+        if self.pitch_view_mode != PitchViewMode::DrumKit {
+            for (row, &pitch) in self.visible_pitches.iter().enumerate() {
+                if !pitch.is_multiple_of(12) {
+                    continue;
+                }
+                let y = grid_top + row as f32 * self.row_height + self.row_height * 0.5;
+                if y < gutter_rect.top()
+                    || y > gutter_rect.bottom()
+                    || self.row_height * 12.0 < 13.0
+                {
+                    continue;
+                }
+                let center = egui::pos2(gutter_rect.right() - 15.0, y);
+                gp.rect_filled(
+                    egui::Rect::from_center_size(center, egui::vec2(27.0, 13.0)),
+                    2.0,
+                    theme::palette::BG2,
+                );
+                gp.text(
+                    center,
+                    egui::Align2::CENTER_CENTER,
+                    format!("C{}", pitch as i8 / 12 - 1),
+                    egui::FontId::monospace(11.0),
+                    theme::palette::TEXT,
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn paint_and_handle_velocity_lane(
+        &mut self,
+        ui: &egui::Ui,
+        project: &mut Project,
+        track_id: u64,
+        clip_id: u64,
+        editor_focus: &mut EditorFocus,
+        vel_rect: egui::Rect,
+        vel_resp: &egui::Response,
+        scroll_x: f32,
+        px_per_tick: f32,
+        clip_length_ticks: u64,
+        out: &mut PianoRollOutput,
+    ) {
+        let vp = ui.painter_at(vel_rect);
+        vp.rect_filled(vel_rect, 2.0, egui::Color32::from_rgb(18, 22, 28));
+        vp.rect_stroke(
+            vel_rect,
+            2.0,
+            egui::Stroke::new(1.0, egui::Color32::from_rgb(42, 48, 60)),
+            egui::StrokeKind::Inside,
+        );
+
+        let origin_x = vel_rect.left() - scroll_x;
+
+        if vel_resp.drag_started() {
+            self.handled_vel_press_as_drag = true;
+            focus_piano_roll(ui, editor_focus);
+            self.drag = match ui.input(|i| (i.modifiers.shift, i.pointer.press_origin())) {
+                (true, Some(from)) => PianoDrag::VelocityLine { from, to: from },
+                _ => PianoDrag::EditingVelocity,
+            };
+        }
+        if let PianoDrag::VelocityLine { from, to } = &mut self.drag {
+            if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                *to = egui::pos2(pos.x, pos.y.clamp(vel_rect.top(), vel_rect.bottom()));
+            }
+            if !ui.input(|i| i.pointer.primary_down()) {
+                let (from, to) = (*from, *to);
+                self.drag = PianoDrag::None;
+                let ramp = velocity_ramp(
+                    project
+                        .clip(track_id, clip_id)
+                        .map_or(&[][..], |c| &c.notes[..]),
+                    &self.selected_notes,
+                    origin_x,
+                    px_per_tick,
+                    vel_rect,
+                    from,
+                    to,
+                );
+                for (id, velocity) in ramp {
+                    if project.set_note_velocity(track_id, clip_id, id, velocity) {
+                        out.sequence_dirty = true;
+                        out.discrete_edited = true;
+                    }
+                }
+            }
+        }
+        let pure_vel_click = vel_resp.clicked() && !self.handled_vel_press_as_drag;
+        if (pure_vel_click
+            || (vel_resp.dragged() && matches!(self.drag, PianoDrag::EditingVelocity)))
+            && let Some(pos) = vel_resp.interact_pointer_pos()
+        {
+            focus_piano_roll(ui, editor_focus);
+            let norm =
+                (1.0 - (pos.y - vel_rect.top()) / vel_rect.height().max(1.0)).clamp(0.0, 1.0);
+            let target_vel = (norm * 126.0).round() as u8 + 1;
+
+            if let Some(clip) = project.clip(track_id, clip_id) {
+                let mut best: Option<(f32, u64)> = None;
+                for n in &clip.notes {
+                    let nx = origin_x + (n.start_tick as f32) * px_per_tick;
+                    let dist = (nx - pos.x).abs();
+                    if dist <= 14.0 && best.is_none_or(|(bd, _)| dist < bd) {
+                        best = Some((dist, n.start_tick));
+                    }
+                }
+
+                if let Some((_, target_tick)) = best {
+                    let selected_at_tick: Vec<u64> = clip
+                        .notes
+                        .iter()
+                        .filter(|n| {
+                            n.start_tick == target_tick && self.selected_notes.contains(&n.id)
+                        })
+                        .map(|n| n.id)
+                        .collect();
+                    let ids_to_edit: Vec<u64> = if selected_at_tick.is_empty() {
+                        clip.notes
+                            .iter()
+                            .filter(|n| n.start_tick == target_tick)
+                            .map(|n| n.id)
+                            .collect()
+                    } else {
+                        selected_at_tick
+                    };
+
+                    for nid in ids_to_edit {
+                        if project.set_note_velocity(track_id, clip_id, nid, target_vel) {
+                            out.sequence_dirty = true;
+                            if pure_vel_click {
+                                out.discrete_edited = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !ui.input(|i| i.pointer.primary_down()) {
+            self.handled_vel_press_as_drag = false;
+        }
+
+        let accent = project
+            .track(track_id)
+            .map_or(theme::role::ACCENT_HOVER, crate::track_accent_color);
+        if let Some(clip) = project.clip(track_id, clip_id) {
+            for note in &clip.notes {
+                let x = origin_x + (note.start_tick as f32) * px_per_tick;
+                if x < vel_rect.left() - 8.0 || x > vel_rect.right() + 8.0 {
+                    continue;
+                }
+                let norm = f32::from(note.velocity.clamp(1, 127)) / 127.0;
+                let top_y = vel_rect.bottom() - 4.0 - norm * (vel_rect.height() - 10.0);
+                let selected = self.selected_notes.contains(&note.id);
+                let out_of_bounds = note.start_tick >= clip_length_ticks;
+                let color = if out_of_bounds {
+                    egui::Color32::from_rgb(80, 86, 96)
+                } else if selected {
+                    accent.lerp_to_gamma(egui::Color32::WHITE, 0.55)
+                } else {
+                    accent
+                };
+
+                vp.line_segment(
+                    [egui::pos2(x, vel_rect.bottom() - 2.0), egui::pos2(x, top_y)],
+                    egui::Stroke::new(2.0, color),
+                );
+                vp.circle_filled(egui::pos2(x, top_y), 3.5, color);
+            }
+        }
+        if let PianoDrag::VelocityLine { from, to } = self.drag {
+            vp.line_segment([from, to], egui::Stroke::new(2.0, egui::Color32::WHITE));
+            for point in [from, to] {
+                vp.circle_filled(point, 3.0, egui::Color32::WHITE);
+            }
+        }
+    }
+
+    /// Editable controller lane: sustain steps, mod/expression breakpoints, or
+    /// a bipolar pitch-bend curve. Click empty lane to add a point, drag a
+    /// point to move it, right-click a point to delete it.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn paint_and_handle_controller_lane(
+        &mut self,
+        ui: &egui::Ui,
+        project: &mut Project,
+        track_id: u64,
+        clip_id: u64,
+        editor_focus: &mut EditorFocus,
+        lane_rect: egui::Rect,
+        lane_resp: &egui::Response,
+        scroll_x: f32,
+        px_per_tick: f32,
+        snap_step: u64,
+        out: &mut PianoRollOutput,
+    ) {
+        let lane = self.controller_lane;
+        let Some(kind) = lane.kind() else {
+            return;
+        };
+        let vp = ui.painter_at(lane_rect);
+        vp.rect_filled(lane_rect, 2.0, egui::Color32::from_rgb(18, 22, 28));
+        vp.rect_stroke(
+            lane_rect,
+            2.0,
+            egui::Stroke::new(1.0, egui::Color32::from_rgb(42, 48, 60)),
+            egui::StrokeKind::Inside,
+        );
+
+        let origin_x = lane_rect.left() - scroll_x;
+        let y_of = |value: i16| {
+            lane_rect.bottom()
+                - 4.0
+                - lane.fraction_of(value) * (lane_rect.height() - 10.0).max(1.0)
+        };
+        let value_at = |pos: egui::Pos2| {
+            let fraction =
+                (lane_rect.bottom() - 4.0 - pos.y) / (lane_rect.height() - 10.0).max(1.0);
+            lane.value_at_fraction(fraction)
+        };
+        let meter = project.signature_map();
+        let origin = project
+            .clip(track_id, clip_id)
+            .map_or(0, |clip| clip.start_tick);
+        let tick_at = |pos: egui::Pos2| {
+            meter
+                .floor(
+                    origin.saturating_add(x_to_tick(origin_x, pos.x, px_per_tick)),
+                    self.snap,
+                )
+                .saturating_sub(origin)
+        };
+        let x_of = |tick: u64| origin_x + tick as f32 * px_per_tick;
+        let nearest_point = |project: &Project, pos: egui::Pos2| -> Option<u64> {
+            let clip = project.clip(track_id, clip_id)?;
+            clip.control_events
+                .iter()
+                .filter(|p| p.kind == kind)
+                .map(|p| ((x_of(p.tick) - pos.x).abs(), p.id))
+                .filter(|(dist, _)| *dist <= 10.0)
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .map(|(_, id)| id)
+        };
+
+        // `drag_started` misses pure clicks (press+release without moving),
+        // so pressed-or-clicked both count as a press, mirroring the velocity lane.
+        let press_pos = if lane_resp.drag_started()
+            || (lane_resp.clicked() && !matches!(self.drag, PianoDrag::EditingController { .. }))
+        {
+            lane_resp.interact_pointer_pos()
+        } else {
+            None
+        };
+        if let Some(pos) = press_pos {
+            focus_piano_roll(ui, editor_focus);
+            let smooth_lane = matches!(
+                lane,
+                ControllerLane::ModWheel | ControllerLane::PitchBend | ControllerLane::Expression
+            );
+            if smooth_lane && ui.input(|i| i.modifiers.shift) {
+                self.drag = PianoDrag::ControllerRamp { from: pos, to: pos };
+            } else if let Some(point_id) = nearest_point(project, pos) {
+                self.drag = PianoDrag::EditingController { point_id };
+            } else if let Some(point_id) =
+                project.add_control_point(track_id, clip_id, kind, tick_at(pos), value_at(pos))
+            {
+                self.drag = PianoDrag::EditingController { point_id };
+                out.sequence_dirty = true;
+                out.discrete_edited = true;
+            }
+        }
+        if let PianoDrag::ControllerRamp { from, to } = &mut self.drag {
+            if let Some(pos) = lane_resp.interact_pointer_pos() {
+                *to = pos;
+            }
+            if ui.input(|i| i.pointer.primary_down()) {
+                // Live preview of the ramp being drawn.
+                vp.line_segment([*from, *to], egui::Stroke::new(2.0, egui::Color32::WHITE));
+                for point in [*from, *to] {
+                    vp.circle_filled(point, 3.0, egui::Color32::WHITE);
+                }
+            }
+            if !ui.input(|i| i.pointer.primary_down()) {
+                let (from, to) = (*from, *to);
+                self.drag = PianoDrag::None;
+                let (t0, t1) = (tick_at(from), tick_at(to));
+                let (v0, v1) = (value_at(from), value_at(to));
+                let (lo, hi) = (t0.min(t1), t0.max(t1));
+                // Minimum 30-tick spacing: with GridDivision::Off the snap
+                // step is 1 tick and per-tick inserts would freeze the UI
+                // on long drags. Batch-insert, then sort once.
+                let step = snap_step.max(30);
+                let doomed: Vec<u64> = project
+                    .clip(track_id, clip_id)
+                    .map(|clip| {
+                        clip.control_events
+                            .iter()
+                            .filter(|p| p.kind == kind && p.tick >= lo && p.tick <= hi)
+                            .map(|p| p.id)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !doomed.is_empty() {
+                    project.delete_control_points(track_id, clip_id, &doomed);
+                }
+                let mut batch: Vec<daw_core::MidiControlPoint> = Vec::new();
+                let mut tick = lo;
+                loop {
+                    let frac = if hi > lo {
+                        (tick - lo) as f32 / (hi - lo) as f32
+                    } else {
+                        0.0
+                    };
+                    let value = if t0 <= t1 {
+                        v0 + ((v1 - v0) as f32 * frac) as i16
+                    } else {
+                        // Right-to-left: frac runs lo(=t1) -> hi(=t0), so
+                        // the value travels v1 -> v0 along it.
+                        v1 + ((v0 - v1) as f32 * frac) as i16
+                    };
+                    batch.push(daw_core::MidiControlPoint {
+                        id: project.allocate_id(),
+                        tick,
+                        kind,
+                        value: kind.clamp_value(value),
+                    });
+                    if tick >= hi {
+                        break;
+                    }
+                    tick = (tick + step).min(hi);
+                }
+                let inserted = batch.len();
+                if let Some(clip) = project.clip_mut(track_id, clip_id) {
+                    clip.control_events.extend(batch);
+                    clip.control_events
+                        .sort_by_key(|p| (p.tick, p.kind.order_key()));
+                }
+                if inserted > 0 || !doomed.is_empty() {
+                    out.sequence_dirty = true;
+                    out.discrete_edited = true;
+                }
+            }
+        }
+        if lane_resp.secondary_clicked()
+            && let Some(pos) = lane_resp.interact_pointer_pos()
+            && let Some(point_id) = nearest_point(project, pos)
+            && project.delete_control_points(track_id, clip_id, &[point_id]) > 0
+        {
+            out.sequence_dirty = true;
+            out.discrete_edited = true;
+        }
+        if matches!(self.drag, PianoDrag::EditingController { .. })
+            && lane_resp.dragged()
+            && let Some(pos) = lane_resp.interact_pointer_pos()
+            && let PianoDrag::EditingController { point_id } = self.drag
+            && project.move_control_point(track_id, clip_id, point_id, tick_at(pos), value_at(pos))
+        {
+            out.sequence_dirty = true;
+            out.gesture_active = true;
+        }
+
+        let accent = project
+            .track(track_id)
+            .map_or(theme::role::ACCENT_HOVER, crate::track_accent_color);
+        if lane == ControllerLane::PitchBend {
+            // Center-zero line.
+            let center_y = y_of(0);
+            vp.line_segment(
+                [
+                    egui::pos2(lane_rect.left(), center_y),
+                    egui::pos2(lane_rect.right(), center_y),
+                ],
+                egui::Stroke::new(1.0, egui::Color32::from_rgb(64, 72, 86)),
+            );
+        }
+        if let Some(clip) = project.clip(track_id, clip_id) {
+            let points: Vec<&daw_core::MidiControlPoint> = clip
+                .control_events
+                .iter()
+                .filter(|p| p.kind == kind)
+                .collect();
+            // Sustain draws step blocks; smooth lanes (mod wheel, pitch bend,
+            // expression) draw diagonal linear ramps between points.
+            let smooth_lane = matches!(
+                lane,
+                ControllerLane::ModWheel | ControllerLane::PitchBend | ControllerLane::Expression
+            );
+            for pair in points.windows(2) {
+                let (a, b) = (pair[0], pair[1]);
+                let (ax, bx, ay) = (x_of(a.tick), x_of(b.tick), y_of(a.value));
+                if bx < lane_rect.left() - 8.0 || ax > lane_rect.right() + 8.0 {
+                    continue;
+                }
+                if smooth_lane {
+                    let by = y_of(b.value);
+                    vp.line_segment(
+                        [egui::pos2(ax, ay), egui::pos2(bx.max(ax), by)],
+                        egui::Stroke::new(1.5, accent.gamma_multiply(0.55)),
+                    );
+                } else {
+                    vp.line_segment(
+                        [egui::pos2(ax, ay), egui::pos2(bx.max(ax), ay)],
+                        egui::Stroke::new(1.5, accent.gamma_multiply(0.55)),
+                    );
+                }
+            }
+            let baseline = if lane == ControllerLane::PitchBend {
+                y_of(0)
+            } else {
+                lane_rect.bottom() - 2.0
+            };
+            for point in points {
+                let x = x_of(point.tick);
+                if x < lane_rect.left() - 8.0 || x > lane_rect.right() + 8.0 {
+                    continue;
+                }
+                let y = y_of(point.value);
+                let grabbed = matches!(
+                    self.drag,
+                    PianoDrag::EditingController { point_id } if point_id == point.id
+                );
+                let color = if grabbed {
+                    accent.lerp_to_gamma(egui::Color32::WHITE, 0.55)
+                } else {
+                    accent
+                };
+                vp.line_segment(
+                    [egui::pos2(x, baseline), egui::pos2(x, y)],
+                    egui::Stroke::new(2.0, color),
+                );
+                vp.circle_filled(egui::pos2(x, y), 3.5, color);
+            }
+        }
+    }
+}
+
+/// New velocities for a ramp drawn in the velocity lane from `from` to `to` (screen points).
+/// Only selected notes change when any selected note lies under the ramp.
+pub(super) fn velocity_ramp(
+    notes: &[MidiNote],
+    selected: &[u64],
+    origin_x: f32,
+    px_per_tick: f32,
+    lane: egui::Rect,
+    from: egui::Pos2,
+    to: egui::Pos2,
+) -> Vec<(u64, u8)> {
+    let (a, b) = if from.x <= to.x {
+        (from, to)
+    } else {
+        (to, from)
+    };
+    let x_of = |note: &MidiNote| origin_x + note.start_tick as f32 * px_per_tick;
+    let under: Vec<&MidiNote> = notes
+        .iter()
+        .filter(|note| (a.x - 0.5..=b.x + 0.5).contains(&x_of(note)))
+        .collect();
+    let only_selected = under.iter().any(|note| selected.contains(&note.id));
+    under
+        .into_iter()
+        .filter(|note| !only_selected || selected.contains(&note.id))
+        .map(|note| {
+            let t = if b.x - a.x < 1.0 {
+                1.0
+            } else {
+                ((x_of(note) - a.x) / (b.x - a.x)).clamp(0.0, 1.0)
+            };
+            let y = a.y + (b.y - a.y) * t;
+            let norm = (1.0 - (y - lane.top()) / lane.height().max(1.0)).clamp(0.0, 1.0);
+            (note.id, (norm * 126.0).round() as u8 + 1)
+        })
+        .collect()
+}

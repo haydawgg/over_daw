@@ -20,8 +20,10 @@ mod clip_edit;
 mod clip_process;
 mod clipboard;
 mod command_palette;
+mod commands;
 mod device_chain;
 mod edit;
+mod editor_panel;
 mod engine_commands;
 mod keyboard_input;
 mod media;
@@ -35,12 +37,17 @@ mod plugin_worker;
 mod project_files;
 mod recording;
 mod recording_journal;
+mod reference;
+mod reliability;
 mod sample_browser;
+mod shortcuts;
 mod spectrum;
 mod status_bar;
+mod step_editor;
 mod tempo_lane;
 mod theme;
 mod timeline;
+mod top_panel;
 mod track_inspector;
 mod track_render;
 mod track_templates;
@@ -75,14 +82,8 @@ use status_bar::StatusBar;
 use timeline::TimelineView;
 use transport::{TransportBar, TransportRecordUi};
 
-/// Single exclusive editor focus so `Delete`/`Backspace` never deletes in two panes at once.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum EditorFocus {
-    Timeline,
-    Mixer,
-    #[default]
-    PianoRoll,
-}
+use commands::CommandId;
+use modal_focus::{EditorFocus, FocusManager};
 
 /// Unified clip selection across MIDI clips and audio sample clips.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -176,6 +177,7 @@ fn main() -> eframe::Result {
                 app.files.recovery = Recovery::discover();
                 app.recover_journaled_takes();
                 app.restore_layout(&cc.egui_ctx);
+                app.show_audio_settings = !app.audio_setup_complete || app.audio_host.is_none();
                 app.refresh_track_templates();
             }
             Ok(Box::new(app))
@@ -186,6 +188,7 @@ fn main() -> eframe::Result {
 struct DawApp {
     project: Project,
     audio_cache: AudioBufferCache,
+    reference: reference::ReferenceState,
     history: UndoHistory,
     gesture_in_progress: bool,
     /// The last committed edit was rolled back by the budget guard.
@@ -212,13 +215,11 @@ struct DawApp {
     )>,
     saved_project: Option<Project>,
     is_dirty: bool,
-    /// Keyboard Shortcuts window (F1).
     project_title_draft: Option<String>,
+    /// Keyboard Shortcuts window (F1).
+    step_editor: step_editor::StepEditor,
     show_shortcuts: bool,
-    /// An egui popup/context menu was open at the end of last frame. The
-    /// keyboard handler runs before editors draw, so it cannot ask egui
-    /// directly; Escape ownership uses this tracked state.
-    popup_open_last_frame: bool,
+    shortcuts: shortcuts::Editor,
     palette: command_palette::Palette,
     /// Settings as last written to disk; layout changes are saved when they differ.
     persisted_settings: app_settings::AppSettings,
@@ -234,6 +235,7 @@ struct DawApp {
     arrange_height: Option<f32>,
     last_window_title: String,
     status_bar: StatusBar,
+    reliability: reliability::Dashboard,
     engine_track_ids: Vec<u64>,
     /// `Some(reason)` while the project exceeds the playback budgets:
     /// editing and saving work, but nothing is prepared for the engine
@@ -242,7 +244,7 @@ struct DawApp {
 
     selected_track_id: Option<u64>,
     selected_clip: Option<SelectedClip>,
-    editor_focus: EditorFocus,
+    focus: FocusManager,
     bottom_tab: BottomTab,
 
     audio_host: Option<AudioHost>,
@@ -250,16 +252,15 @@ struct DawApp {
     available_hosts: Vec<AudioHostInfo>,
     selected_host_id: Option<HostId>,
     available_devices: Vec<OutputDeviceInfo>,
-    selected_device: Option<String>,
+    audio_setup_complete: bool,
+    audio_draft: Option<audio_settings::Draft>,
+    requested_output: audio_settings::Output,
     audio_error: Option<String>,
     /// Stream-error counter value last surfaced to the user (live
     /// disconnect polling in `logic` warns when it increments).
     audio_stream_errors_seen: u64,
     /// Why the opened backend differs from the requested one, when it fell back.
     audio_backend_note: Option<String>,
-    /// Requested output sample rate / buffer size (persisted in app settings).
-    output_sample_rate: Option<u32>,
-    output_buffer_size: Option<u32>,
 
     midi: MidiInput,
     midi_output: Option<daw_engine::MidiOutputHost>,
@@ -369,6 +370,7 @@ impl DawApp {
             saved_project: Some(project.clone()),
             project,
             audio_cache: AudioBufferCache::default(),
+            reference: Default::default(),
             history: UndoHistory::default(),
             gesture_in_progress: false,
             last_edit_rejected: false,
@@ -381,8 +383,9 @@ impl DawApp {
             caps_cache: None,
             is_dirty: false,
             project_title_draft: None,
+            step_editor: Default::default(),
             show_shortcuts: false,
-            popup_open_last_frame: false,
+            shortcuts: shortcuts::Editor::new(settings.shortcuts.clone()),
             palette: Default::default(),
             tips_dismissed: settings.tips_dismissed,
             tip_index: 0,
@@ -394,27 +397,29 @@ impl DawApp {
             persisted_settings: settings.clone(),
             last_window_title: "OverDAW — Untitled".to_owned(),
             status_bar: StatusBar::default(),
+            reliability: Default::default(),
             engine_track_ids,
             playback_over_budget: None,
             selected_track_id,
             selected_clip,
-            editor_focus: if has_selected_clip {
+            focus: FocusManager::new(if has_selected_clip {
                 EditorFocus::PianoRoll
             } else {
                 EditorFocus::Timeline
-            },
+            }),
             bottom_tab: BottomTab::PianoRoll,
             audio_host: None,
             channels: None,
             available_hosts,
             selected_host_id: default_host_id,
             available_devices,
-            selected_device: None,
+            audio_setup_complete: settings.audio_setup_complete,
+            audio_draft: None,
+            requested_output: audio_settings::Output::from_settings(&settings),
             audio_error: None,
             audio_stream_errors_seen: 0,
             audio_backend_note: None,
-            output_sample_rate: settings.output_sample_rate,
-            output_buffer_size: settings.output_buffer_size,
+
             midi: {
                 let mut midi = MidiInput::new(available_midi_ports);
                 midi.enabled_ports = settings.midi_input_ports.clone();
@@ -471,7 +476,10 @@ impl DawApp {
             mouse_held_note: None,
         };
 
-        app.start_audio_device(default_host_id, None);
+        if let Err(err) = app.start_audio_device(app.requested_output.clone()) {
+            app.audio_error = Some(err.clone());
+            app.set_status(err, true, 0.);
+        }
         app
     }
 
@@ -501,6 +509,50 @@ impl DawApp {
                     self.sync_project_to_engine(false, None);
                 }
             }
+            Scenario::Reference => self.capture_reference(),
+            Scenario::Setup => {
+                self.audio_setup_complete = false;
+                self.show_audio_settings = true;
+            }
+            Scenario::Reliability => self.reliability.open = true,
+            Scenario::Correction => self.capture_correction(),
+            Scenario::Steps => {
+                self.new_pattern();
+                let (t, c) = self.pattern_target().unwrap();
+                let mut pattern = daw_core::steps::Pattern::default();
+                for (lane, steps) in [
+                    (0, &[0, 4, 8, 10, 12][..]),
+                    (1, &[4, 12]),
+                    (2, &[0, 2, 4, 6, 8, 10, 12, 14]),
+                    (3, &[7, 15]),
+                    (4, &[4, 12]),
+                    (5, &[3, 11, 13]),
+                    (6, &[14]),
+                ] {
+                    for &step in steps {
+                        pattern.set(
+                            0,
+                            lane,
+                            step,
+                            Some(daw_core::steps::Hit {
+                                accent: lane == 0 && step == 0,
+                                repeats: if lane == 2 && step == 14 { 3 } else { 1 },
+                                velocity: if step % 4 == 0 { 112 } else { 80 },
+                                ..Default::default()
+                            }),
+                        );
+                    }
+                }
+                self.project.update_pattern(t, c, pattern);
+                self.show_synth_panel = false;
+                self.arrange_height = Some(210.);
+            }
+            Scenario::Palette => self.palette.open(),
+            Scenario::Bindings => {
+                self.show_shortcuts = true;
+                self.shortcuts.customize = true;
+            }
+            Scenario::Shortcuts => self.show_shortcuts = true,
             Scenario::Panels => {
                 self.show_keyboard_panel = true;
                 self.files.export.open = true;
@@ -624,6 +676,22 @@ impl DawApp {
             }
             Scenario::Tempo => {
                 let bar = self.project.transport.time_signature.ticks_per_bar();
+                self.project.signature_points = vec![
+                    daw_core::SignaturePoint {
+                        tick: 2 * bar,
+                        signature: daw_core::TimeSignature {
+                            numerator: 3,
+                            denominator: 4,
+                        },
+                    },
+                    daw_core::SignaturePoint {
+                        tick: 2 * bar + 2 * 2880,
+                        signature: daw_core::TimeSignature {
+                            numerator: 6,
+                            denominator: 8,
+                        },
+                    },
+                ];
                 self.project.tempo_points = vec![
                     daw_core::TempoPoint {
                         tick: 2 * bar,
@@ -754,6 +822,7 @@ impl DawApp {
 
     fn current_settings(&self) -> app_settings::AppSettings {
         app_settings::AppSettings {
+            shortcuts: self.shortcuts.preferences.clone(),
             metronome_enabled: self.metronome_enabled,
             metronome_gain: self.metronome_gain,
             count_in_bars: self.recording.count_in_bars,
@@ -771,8 +840,12 @@ impl DawApp {
             midi_output_ports: self.enabled_midi_output_ports.clone(),
             input_device: self.recording.input_device.clone(),
             input_channels: self.recording.input_channel_map,
-            output_sample_rate: self.output_sample_rate,
-            output_buffer_size: self.output_buffer_size,
+            audio_setup_complete: self.audio_setup_complete,
+            output_backend: self.requested_output.backend.clone(),
+            output_device: self.requested_output.device.clone(),
+            audio_safe_mode: self.requested_output.safe_mode,
+            output_sample_rate: self.requested_output.rate,
+            output_buffer_size: self.requested_output.buffer,
             record_offset_ms: self.recording.offset_ms,
             sample_folders: self.samples.folders.clone(),
             sample_browser_open: self.samples.open,
@@ -804,7 +877,7 @@ impl DawApp {
         self.inspector_width = saved.inspector_width;
         if saved.mixer_tab {
             self.bottom_tab = BottomTab::Mixer;
-            self.editor_focus = EditorFocus::Mixer;
+            self.focus.editor = EditorFocus::Mixer;
         }
         self.layout_restored = true;
     }
@@ -818,23 +891,21 @@ impl DawApp {
             .truncate(app_settings::MAX_RECENT_PROJECTS);
     }
 
-    fn start_audio_device(&mut self, host_id: Option<HostId>, device_name: Option<&str>) {
+    /// Publish the request only after the stream opens. A failed attempt
+    /// restores the previous effective stream and leaves its preferences intact.
+    fn start_audio_device(&mut self, request: audio_settings::Output) -> Result<(), String> {
+        let host_id = request.host(&self.available_hosts)?;
+        let device_name = request.device.as_deref();
         // Snapshot plug-in state before any teardown: if a plug-in
         // refuses to save, abort the switch with the working device
         // (and its instances) still intact instead of tearing them
         // down and losing their state.
         let failures = self.snapshot_all_clap_states_into_project();
         if let Some(first) = failures.first() {
-            self.set_status(
-                format!(
-                    "Couldn't save plug-in state for {}: {} — audio device \
-                     switch cancelled; fix or reload the plug-in, then retry",
-                    first.plugin_id, first.error
-                ),
-                true,
-                self.last_ui_time,
-            );
-            return;
+            return Err(format!(
+                "Could not save {} state. Audio switch cancelled. {}",
+                first.plugin_id, first.error
+            ));
         }
         // Remember the currently working device so a failed switch can
         // fall back to it instead of leaving the session engineless.
@@ -846,6 +917,7 @@ impl DawApp {
                 host.requested_buffer_size,
             )
         });
+        self.clear_reference();
         self.end_recording_for_engine_restart();
         let position = self.transport.playhead_tick;
         let was_playing = self.project.transport.playing;
@@ -871,13 +943,15 @@ impl DawApp {
         self.latest_telemetry = None;
         self.status_bar.reset_engine_load();
         let requested_options = daw_engine::AudioOutputOptions {
-            sample_rate: self.output_sample_rate,
-            buffer_size: self.output_buffer_size,
+            sample_rate: request.rate,
+            buffer_size: request.buffer,
         };
         match AudioHost::start_with_options(host_id, device_name, requested_options, &self.project)
         {
             Ok(connected) => {
-                self.finish_audio_device_start(connected, host_id, was_playing, position)
+                self.requested_output = request;
+                self.finish_audio_device_start(connected, host_id, was_playing, position);
+                Ok(())
             }
             Err(err) => {
                 // Fall back to the previously working device immediately:
@@ -902,40 +976,23 @@ impl DawApp {
                                     was_playing,
                                     position,
                                 );
-                                self.set_status(
-                                    format!(
-                                        "Could not switch audio device ({err}); \
-                                         restored the previous device {prev_name}"
-                                    ),
-                                    true,
-                                    self.last_ui_time,
-                                );
+                                Err(format!(
+                                    "Could not switch audio output. Restored {prev_name}. {err}"
+                                ))
                             }
                             Err(fallback_err) => {
-                                self.audio_error = Some(format!(
-                                    "{err} (restoring the previous device also failed: \
-                                     {fallback_err})"
-                                ));
-                                self.set_status(
-                                    format!(
-                                        "Audio device failed to start ({err}) and the \
-                                         previous device could not be restored \
-                                         ({fallback_err}); open Audio Settings to \
-                                         pick a working device"
-                                    ),
-                                    true,
-                                    self.last_ui_time,
+                                let reason = format!(
+                                    "Audio failed to start. {err}. Could not restore {prev_name}. {fallback_err}"
                                 );
+                                self.audio_error = Some(reason.clone());
+                                Err(reason)
                             }
                         }
                     }
                     None => {
-                        self.audio_error = Some(err.to_string());
-                        self.set_status(
-                            format!("Audio device failed to start: {err}"),
-                            true,
-                            self.last_ui_time,
-                        );
+                        let reason = format!("Audio failed to start. {err}");
+                        self.audio_error = Some(reason.clone());
+                        Err(reason)
                     }
                 }
             }
@@ -967,7 +1024,6 @@ impl DawApp {
         } = ch;
 
         self.selected_host_id = Some(host.host_id);
-        self.selected_device = Some(host.device_name.clone());
         self.available_devices = list_output_devices(Some(host.host_id)).unwrap_or_default();
         // The opened backend is the effective one; say so when it fell back
         // from what was requested.
@@ -988,30 +1044,11 @@ impl DawApp {
                 None => self.audio_backend_note = Some(note.clone()),
             }
         }
-        // Inputs belong to the backend that actually opened: refresh the list
-        // for it and drop a remembered device it does not offer.
+        // Keep a missing named input selected. Opening it must fail explicitly,
+        // never switch recording or monitoring to an unintended microphone.
         self.recording.available_inputs =
             list_input_devices(Some(host.host_id)).unwrap_or_default();
         self.recording.inputs_listed = true;
-        if let Some(want) = self.recording.input_device.clone()
-            && !self.recording.available_inputs.is_empty()
-            && !self
-                .recording
-                .available_inputs
-                .iter()
-                .any(|device| device.name == want)
-        {
-            self.recording.input_device = None;
-            self.recording.input_failure = None;
-            self.set_status(
-                format!(
-                    "Input “{want}” isn't offered by {}; using the system default",
-                    host.host_id.name()
-                ),
-                false,
-                self.last_ui_time,
-            );
-        }
         self.recording.input_failure = None;
         self.transport.reset_stream_state(host.sample_rate);
 
@@ -1033,6 +1070,7 @@ impl DawApp {
                 );
             }
         }
+        self.reliability.engine_started();
         self.audio_host = Some(host);
         self.audio_stream_errors_seen = self
             .audio_host
@@ -1109,6 +1147,7 @@ impl DawApp {
 
     fn sync_tempo_to_engine(&mut self) {
         self.send_command(Command::SwapTempoMap(self.project.tempo_map()));
+        self.send_command(Command::SwapSignatureMap(self.project.signature_map()));
     }
 
     fn sync_sequence_to_engine(&mut self) {
@@ -1445,9 +1484,6 @@ impl DawApp {
         }
 
         self.sync_tempo_to_engine();
-        self.send_command(Command::SetTimeSignature(
-            self.project.transport.time_signature,
-        ));
         self.send_command(Command::SetLoopEnabled(
             self.project.transport.loop_region.enabled,
         ));
@@ -1508,6 +1544,7 @@ impl DawApp {
         if let Some(prev) = self.history.undo(&self.project) {
             let label = daw_core::describe_change(&prev, &self.project);
             self.clip_process = None;
+            self.track_render = None;
             self.gesture_in_progress = false;
             self.release_all_live_inputs();
             self.project = prev;
@@ -1529,6 +1566,7 @@ impl DawApp {
         if let Some(next) = self.history.redo(&self.project) {
             let label = daw_core::describe_change(&self.project, &next);
             self.clip_process = None;
+            self.track_render = None;
             self.gesture_in_progress = false;
             self.release_all_live_inputs();
             self.project = next;
@@ -1574,6 +1612,7 @@ impl DawApp {
         }
         if moved > 0 {
             self.clip_process = None;
+            self.track_render = None;
             self.update_dirty_state();
             self.sync_project_to_engine(false, Some(ui_time));
             let verb = if steps < 0 { "Undid" } else { "Redid" };
@@ -1601,7 +1640,7 @@ impl DawApp {
             }
         }
         ui.separator();
-        if ui.button("Clear Recent Projects").clicked() {
+        if ui.button(CommandId::ClearRecent.menu_label()).clicked() {
             choice = Some(RecentChoice::Clear);
         }
         choice
@@ -1676,7 +1715,12 @@ impl DawApp {
         if self.tips_dismissed {
             return;
         }
-        let tip = TIPS[self.tip_index % TIPS.len()];
+        let (text, binding) = TIPS[self.tip_index % TIPS.len()];
+        let tip = match binding {
+            Some(id) if id.shortcut(ui.ctx()).is_empty() => TIPS[0].0.to_owned(),
+            Some(id) => text.replace("{}", &id.shortcut(ui.ctx())),
+            None => text.to_owned(),
+        };
         egui::Frame::new()
             .fill(theme::palette::BG2)
             .stroke(egui::Stroke::new(
@@ -1704,7 +1748,7 @@ impl DawApp {
                                 theme::Button::icon(theme::Icon::Close)
                                     .small()
                                     .kind(theme::Kind::Ghost)
-                                    .tooltip("Hide tips (Help ▸ Show Tips brings them back)"),
+                                    .tooltip("Hide tips (Help ▸ Tips Strip brings them back)"),
                             )
                             .clicked()
                         {
@@ -1713,9 +1757,11 @@ impl DawApp {
                         }
                         if ui
                             .add(
-                                theme::Button::new("All shortcuts (F1)")
-                                    .small()
-                                    .kind(theme::Kind::Ghost),
+                                theme::Button::new(
+                                    CommandId::Shortcuts.hint(ui.ctx(), "All shortcuts"),
+                                )
+                                .small()
+                                .kind(theme::Kind::Ghost),
                             )
                             .clicked()
                         {
@@ -1739,166 +1785,6 @@ impl DawApp {
                 });
             });
         ui.add_space(4.0);
-    }
-
-    /// Every shortcut, grouped by where it applies (Help ▸ Keyboard Shortcuts, F1).
-    fn draw_shortcuts_window(&mut self, ctx: &egui::Context) {
-        if !self.show_shortcuts {
-            return;
-        }
-        crate::modal_focus::claim_modal_keyboard(ctx);
-        let key = |k| clipboard::shortcut_text(ctx, k);
-        let combo = |mods, k| ctx.format_shortcut(&egui::KeyboardShortcut::new(mods, k));
-        let groups: [(&str, Vec<(String, &str)>); 5] = [
-            (
-                "General",
-                vec![
-                    ("Space".into(), "Play / stop"),
-                    (key(egui::Key::Z), "Undo"),
-                    (
-                        combo(
-                            egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
-                            egui::Key::Z,
-                        ),
-                        "Redo",
-                    ),
-                    (key(egui::Key::Y), "Redo"),
-                    (key(egui::Key::S), "Save"),
-                    ("Esc".into(), "Release all notes"),
-                    (
-                        ctx.format_shortcut(&egui::gui_zoom::kb_shortcuts::ZOOM_IN_SECONDARY),
-                        "Interface bigger",
-                    ),
-                    (
-                        ctx.format_shortcut(&egui::gui_zoom::kb_shortcuts::ZOOM_OUT),
-                        "Interface smaller",
-                    ),
-                    ("F1".into(), "This list"),
-                    ("F2".into(), "Workspace: Arrange (outside Timeline)"),
-                    ("F3".into(), "Workspace: Edit"),
-                    ("F4".into(), "Workspace: Mix"),
-                    ("F5".into(), "Workspace: Focus"),
-                    (key(egui::Key::M), "Toggle MIDI Learn mode"),
-                ],
-            ),
-            (
-                "Arrangement",
-                vec![
-                    (key(egui::Key::T), "Add track"),
-                    (duplicate_track_shortcut(ctx), "Duplicate track"),
-                    ("F2".into(), "Rename clip or track (Timeline focus)"),
-                    (key(egui::Key::D), "Duplicate clips"),
-                    (key(egui::Key::L), "Loop the selection"),
-                    (key(egui::Key::E), "Split at the playhead"),
-                    (key(egui::Key::J), "Join selected MIDI clips"),
-                    ("← / →".into(), "Previous / next clip"),
-                    ("↑ / ↓".into(), "Previous / next track"),
-                    ("Alt+← / →".into(), "Nudge clips"),
-                    ("M".into(), "Add marker at playhead"),
-                    (
-                        format!(
-                            "{} / {}",
-                            key(egui::Key::ArrowLeft),
-                            key(egui::Key::ArrowRight)
-                        ),
-                        "Previous / next marker",
-                    ),
-                    ("Enter".into(), "Open the clip editor"),
-                ],
-            ),
-            (
-                "Editing (both editors)",
-                vec![
-                    (key(egui::Key::A), "Select all"),
-                    (key(egui::Key::C), "Copy"),
-                    (key(egui::Key::X), "Cut"),
-                    (key(egui::Key::V), "Paste at the playhead"),
-                    ("Delete".into(), "Delete the selection"),
-                    ("Q".into(), "Quantize notes"),
-                    ("1 / 2 / 3".into(), "Edit / Draw / Erase tool (piano roll)"),
-                ],
-            ),
-            (
-                "Mouse",
-                vec![
-                    ("Double-click lane".into(), "New MIDI clip"),
-                    ("Shift+drag ruler".into(), "Draw a loop"),
-                    ("Alt+drag grid".into(), "Draw a note with its length"),
-                    ("Shift+drag velocity".into(), "Draw a velocity ramp"),
-                    ("Alt+drag automation".into(), "Bend an automation segment"),
-                    ("Alt-click S".into(), "Solo only this track"),
-                    ("Alt-click M".into(), "Unmute every track"),
-                    ("Double-click fader".into(), "Reset to 0 dB / center"),
-                    ("Ctrl+wheel".into(), "Zoom time"),
-                    ("Ctrl+Shift+wheel".into(), "Zoom pitch (piano roll)"),
-                ],
-            ),
-            (
-                "Computer keyboard",
-                vec![
-                    ("A W S E D…".into(), "Play notes (Computer Keys on)"),
-                    ("Z / X".into(), "Octave down / up"),
-                ],
-            ),
-        ];
-        let mut open = true;
-        // Fixed-width window (clamped to the screen) with capped grid columns
-        // and wrapping labels: the long zoom shortcut used to overflow the
-        // 1/3-width General column and collide with the Arrangement column,
-        // and the Computer-keyboard group could clip off the bottom.
-        let window_width = (ctx.content_rect().width() - 48.0).clamp(360.0, 920.0);
-        let window_height = (ctx.content_rect().height() - 80.0).max(300.0);
-        egui::Window::new("Keyboard Shortcuts")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(window_width)
-            .max_width(window_width)
-            .max_height(window_height)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical()
-                    .max_height((window_height - 60.0).max(180.0))
-                    .show(ui, |ui| {
-                        ui.columns(3, |cols| {
-                            for (index, (title, rows)) in groups.iter().enumerate() {
-                                let ui = &mut cols[[0, 1, 1, 2, 2][index]];
-                                ui.label(theme::heading(*title));
-                                egui::Grid::new(("shortcuts", index))
-                                    .num_columns(2)
-                                    .spacing(egui::vec2(12.0, 5.0))
-                                    .min_col_width(60.0)
-                                    .max_col_width(135.0)
-                                    .show(ui, |ui| {
-                                        for (keys, action) in rows {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(keys)
-                                                        .monospace()
-                                                        .size(12.0)
-                                                        .color(theme::palette::TEXT),
-                                                )
-                                                .wrap(),
-                                            );
-                                            ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(*action)
-                                                        .size(12.0)
-                                                        .color(theme::palette::TEXT_MUTED),
-                                                )
-                                                .wrap(),
-                                            );
-                                            ui.end_row();
-                                        }
-                                    });
-                                ui.add_space(10.0);
-                            }
-                        });
-                    });
-            });
-        if !open || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.show_shortcuts = false;
-        }
     }
 
     /// Keeps the engine's selected-track telemetry target in sync (called on
@@ -2043,14 +1929,20 @@ impl DawApp {
             let detail = detail.unwrap_or_else(|| "unknown stream error".to_owned());
             self.set_status(
                 format!(
-                    "Audio output stopped ({errors} stream error(s), latest: \
-                     {detail}); open Audio Settings to reconnect the device"
+                    "Audio output error ({errors} total) — {detail}. Check Session reliability or Audio settings."
                 ),
                 true,
                 ui_time,
             );
         }
     }
+}
+
+/// Merge the panels' edits into one undo decision at the end of the pass.
+#[derive(Default)]
+struct FrameEdits {
+    gesture: bool,
+    discrete: bool,
 }
 
 impl eframe::App for DawApp {
@@ -2145,21 +2037,10 @@ impl eframe::App for DawApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let ui_time = ctx.input(|i| i.time);
-        let compact =
-            ctx.input(|i| i.content_rect().width() < 1000.0 || i.content_rect().height() < 620.0);
-        ctx.data_mut(|data| {
-            data.insert_temp(
-                dialog_keyboard_id(),
-                self.files.blocks_editor_keys()
-                    || self.show_audio_settings
-                    || self.audio_to_midi.open
-                    || (compact && self.show_compact_inspector),
-            )
-        });
+        let compact = modal_focus::compact(&ctx);
         self.sync_selection_bounds();
         // The tab can change in the command palette or the menu bar before the editors draw.
         let previous_tab = self.bottom_tab;
-        self.draw_command_palette(&ctx, ui_time);
         self.handle_keyboard_input(&ctx, ui_time);
         let content_height = ctx.input(|i| i.content_rect().height());
         self.handle_workspace_hotkeys(&ctx, content_height, ui_time);
@@ -2167,7 +2048,8 @@ impl eframe::App for DawApp {
         // Undo needs the pre-edit project, but cloning it every frame is costly for big
         // sessions. Edits only come from input, so skip the copy on hover-only frames
         // (idle, playback) and while an already-started drag is just moving.
-        let may_edit = frame_may_edit(&ctx, self.gesture_in_progress)
+        let may_edit = self.palette.edit.is_some()
+            || frame_may_edit(&ctx, self.gesture_in_progress)
             || self.timeline.is_renaming()
             || self.mixer.is_renaming()
             || self.project_title_draft.is_some();
@@ -2178,676 +2060,17 @@ impl eframe::App for DawApp {
             self.snapshot_clap_states_into_project();
         }
         self.frame_before = may_edit.then(|| self.project.clone());
-        let mut frame_gesture_active = false;
-        let mut frame_discrete_edited = false;
 
+        let mut edits = FrameEdits::default();
         let total_display_bars = project_total_bars(&self.project);
-
-        // 1. Top Panel: MenuBar, Audio/MIDI Device Selector, Undo/Redo, and TransportBar.
-        egui::Panel::top("transport_panel")
-            .frame(
-                egui::Frame::side_top_panel(ui.style())
-                    .inner_margin(egui::Margin::symmetric(12, 8)),
-            )
-            .show(ui, |ui| {
-                egui::MenuBar::new().ui(ui, |ui| {
-                    let shortcut = |ctx: &egui::Context, key| {
-                        ctx.format_shortcut(&egui::KeyboardShortcut::new(
-                            egui::Modifiers::COMMAND,
-                            key,
-                        ))
-                    };
-                    let shift_shortcut = |ctx: &egui::Context, key| {
-                        ctx.format_shortcut(&egui::KeyboardShortcut::new(
-                            egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
-                            key,
-                        ))
-                    };
-                    let item = |ui: &mut egui::Ui, label: &str, keys: Option<String>| {
-                        let button = egui::Button::new(label);
-                        let button = match keys {
-                            Some(keys) => button.shortcut_text(keys),
-                            None => button,
-                        };
-                        ui.add(button).clicked()
-                    };
-                    ui.menu_button("File", |ui| {
-                        ui.set_min_width(220.0);
-                        let ctx = ui.ctx().clone();
-                        if item(ui, "New Project", None) {
-                            ui.close();
-                            self.request_project_action(ProjectAction::New, ui_time);
-                            self.rebase_frame_undo();
-                        }
-                        if item(ui, "Open Project…", None) {
-                            ui.close();
-                            self.files.picker = Some(FilePicker::OpenProject);
-                        }
-                        let recent = ui.add_enabled_ui(!self.recent_projects.is_empty(), |ui| {
-                            ui.menu_button("Open Recent", |ui| self.recent_projects_menu(ui))
-                                .inner
-                                .flatten()
-                        });
-                        match recent.inner {
-                            Some(RecentChoice::Open(path)) => {
-                                ui.close();
-                                self.request_project_action(ProjectAction::Open(path), ui_time);
-                                self.rebase_frame_undo();
-                            }
-                            Some(RecentChoice::Clear) => {
-                                ui.close();
-                                self.recent_projects.clear();
-                            }
-                            None => {}
-                        }
-                        if item(ui, "Open Demo", None) {
-                            ui.close();
-                            self.request_project_action(ProjectAction::Demo, ui_time);
-                            self.rebase_frame_undo();
-                        }
-                        ui.separator();
-                        if item(ui, "Save", Some(shortcut(&ctx, egui::Key::S))) {
-                            ui.close();
-                            self.save_project_or_pick(false, ui_time);
-                        }
-                        if item(ui, "Save As…", None) {
-                            ui.close();
-                            self.files.picker = Some(FilePicker::SaveProject {
-                                before_action: false,
-                            });
-                        }
-                        if item(ui, "Collect All Media & Save…", None) {
-                            ui.close();
-                            self.collect_all_media(ui_time);
-                        }
-                        ui.separator();
-                        if item(ui, "Import MIDI…", None) {
-                            ui.close();
-                            self.files.picker = Some(FilePicker::ImportMidi);
-                        }
-                        if item(ui, "Import Audio…", None) {
-                            ui.close();
-                            self.files.picker = Some(FilePicker::ImportAudio);
-                        }
-                        if item(ui, "Import Audio / YouTube to MIDI…", None) {
-                            ui.close();
-                            self.audio_to_midi.open = true;
-                        }
-                        if item(ui, "Export MIDI…", None) {
-                            ui.close();
-                            self.files.picker = Some(FilePicker::ExportMidi);
-                        }
-                        if item(ui, "Export Audio…", None) {
-                            ui.close();
-                            self.files.export.open = true;
-                        }
-                        ui.separator();
-                        if item(ui, "Missing Media…", None) {
-                            ui.close();
-                            self.files.show_missing_media = true;
-                        }
-                    });
-                    ui.menu_button("Edit", |ui| {
-                        let palette_keys = shortcut(ui.ctx(), egui::Key::K);
-                        if item(ui, "Find a Command…", Some(palette_keys)) {
-                            ui.close();
-                            self.palette.open();
-                        }
-                        ui.set_min_width(220.0);
-                        let ctx = ui.ctx().clone();
-                        if ui
-                            .add_enabled(
-                                self.history.can_undo(),
-                                egui::Button::new("Undo")
-                                    .shortcut_text(shortcut(&ctx, egui::Key::Z)),
-                            )
-                            .clicked()
-                        {
-                            ui.close();
-                            self.perform_undo(ui_time);
-                            self.rebase_frame_undo();
-                        }
-                        if ui
-                            .add_enabled(
-                                self.history.can_redo(),
-                                egui::Button::new("Redo")
-                                    .shortcut_text(shift_shortcut(&ctx, egui::Key::Z)),
-                            )
-                            .clicked()
-                        {
-                            ui.close();
-                            self.perform_redo(ui_time);
-                            self.rebase_frame_undo();
-                        }
-                        let history_jump = ui
-                            .menu_button("History", |ui| self.history_menu(ui))
-                            .inner
-                            .flatten();
-                        if let Some(steps) = history_jump {
-                            ui.close();
-                            self.jump_history(steps, ui_time);
-                            self.rebase_frame_undo();
-                        }
-                        ui.separator();
-                        if item(ui, "Release All Notes", Some("Esc".to_owned())) {
-                            ui.close();
-                            self.panic_all_notes();
-                        }
-                    });
-                    ui.menu_button("View", |ui| {
-                        ui.set_min_width(240.0);
-                        let ctx = ui.ctx().clone();
-                        let zoom = ctx.zoom_factor();
-                        ui.label(
-                            egui::RichText::new(format!("Interface size: {:.0}%", zoom * 100.0))
-                                .size(11.0)
-                                .color(theme::palette::TEXT_FAINT),
-                        );
-                        if item(
-                            ui,
-                            "Zoom In",
-                            Some(
-                                ctx.format_shortcut(
-                                    &egui::gui_zoom::kb_shortcuts::ZOOM_IN_SECONDARY,
-                                ),
-                            ),
-                        ) {
-                            egui::gui_zoom::zoom_in(&ctx);
-                        }
-                        if item(
-                            ui,
-                            "Zoom Out",
-                            Some(ctx.format_shortcut(&egui::gui_zoom::kb_shortcuts::ZOOM_OUT)),
-                        ) {
-                            egui::gui_zoom::zoom_out(&ctx);
-                        }
-                        if ui
-                            .add_enabled(
-                                (zoom - 1.0).abs() > 0.001,
-                                egui::Button::new("Actual Size").shortcut_text(
-                                    ctx.format_shortcut(&egui::gui_zoom::kb_shortcuts::ZOOM_RESET),
-                                ),
-                            )
-                            .clicked()
-                        {
-                            ctx.set_zoom_factor(1.0);
-                        }
-                        ui.separator();
-                        ui.checkbox(&mut self.show_synth_panel, "Track Inspector");
-                        ui.checkbox(&mut self.transport.show_overview, "Song overview");
-                        ui.checkbox(&mut self.show_keyboard_panel, "Keyboard Panel");
-                        let mut tips = !self.tips_dismissed;
-                        if ui.checkbox(&mut tips, "Tips Strip").changed() {
-                            self.tips_dismissed = !tips;
-                            self.save_settings();
-                        }
-                    });
-                    ui.menu_button("Help", |ui| {
-                        ui.set_min_width(220.0);
-                        if item(ui, "Keyboard Shortcuts", Some("F1".to_owned())) {
-                            ui.close();
-                            self.show_shortcuts = true;
-                        }
-                        let palette_keys = shortcut(ui.ctx(), egui::Key::K);
-                        if item(ui, "Find a Command…", Some(palette_keys)) {
-                            ui.close();
-                            self.palette.open();
-                        }
-                        if self.tips_dismissed && item(ui, "Show Tips", None) {
-                            ui.close();
-                            self.tips_dismissed = false;
-                            self.save_settings();
-                        }
-                    });
-                    if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F1)) {
-                        self.show_shortcuts = !self.show_shortcuts;
-                    }
-
-                    ui.add_space(8.0);
-                    theme::divider_v(ui, 16.0);
-                    ui.add_space(4.0);
-
-                    // Quick undo/redo with live step names, matching the editor shortcuts.
-                    let undo_tip = self
-                        .history
-                        .undo_labels(&self.project)
-                        .last()
-                        .map(|label| format!("Undo: {label} ({})", shortcut(&ctx, egui::Key::Z)))
-                        .unwrap_or_else(|| {
-                            format!("Nothing to undo ({})", shortcut(&ctx, egui::Key::Z))
-                        });
-                    if ui
-                        .add_enabled(
-                            self.history.can_undo(),
-                            theme::Button::icon(theme::Icon::Undo)
-                                .kind(theme::Kind::Ghost)
-                                .tooltip(undo_tip),
-                        )
-                        .clicked()
-                    {
-                        self.perform_undo(ui_time);
-                        self.rebase_frame_undo();
-                    }
-                    let redo_tip = self
-                        .history
-                        .redo_labels(&self.project)
-                        .first()
-                        .map(|label| {
-                            format!("Redo: {label} ({})", shift_shortcut(&ctx, egui::Key::Z))
-                        })
-                        .unwrap_or_else(|| {
-                            format!("Nothing to redo ({})", shift_shortcut(&ctx, egui::Key::Z))
-                        });
-                    if ui
-                        .add_enabled(
-                            self.history.can_redo(),
-                            theme::Button::icon(theme::Icon::Redo)
-                                .kind(theme::Kind::Ghost)
-                                .tooltip(redo_tip),
-                        )
-                        .clicked()
-                    {
-                        self.perform_redo(ui_time);
-                        self.rebase_frame_undo();
-                    }
-
-                    ui.add_space(6.0);
-
-                    if let Some(draft) = &mut self.project_title_draft {
-                        let edit = ui.add(
-                            egui::TextEdit::singleline(draft)
-                                .desired_width(140.0)
-                                .font(theme::typography::body_medium()),
-                        );
-                        if !edit.has_focus() && !edit.lost_focus() {
-                            edit.request_focus();
-                        }
-                        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                            self.project_title_draft = None;
-                        } else if edit.lost_focus() || ui.input(|i| i.key_pressed(egui::Key::Enter))
-                        {
-                            let name = draft.trim();
-                            if !name.is_empty() && self.project.name != name {
-                                self.project.name = name.to_owned();
-                                frame_discrete_edited = true;
-                            }
-                            self.project_title_draft = None;
-                        }
-                    } else {
-                        let max_chars = if compact { 14 } else { 24 };
-                        let title: String = if self.project.name.chars().count() > max_chars {
-                            let short: String =
-                                self.project.name.chars().take(max_chars - 2).collect();
-                            format!("{short}…")
-                        } else {
-                            self.project.name.clone()
-                        };
-                        let save_state = if self.is_dirty {
-                            "Unsaved changes"
-                        } else if self.current_project_path.is_some() {
-                            "All changes saved"
-                        } else {
-                            "Not saved yet"
-                        };
-                        if ui
-                            .add(
-                                theme::Button::new(title)
-                                    .kind(theme::Kind::Ghost)
-                                    .pill()
-                                    .tooltip(format!(
-                                        "{} · {save_state} · click to rename",
-                                        self.project.name
-                                    )),
-                            )
-                            .clicked()
-                        {
-                            self.project_title_draft = Some(self.project.name.clone());
-                        }
-                    }
-                    if self.is_dirty {
-                        let save_key = shortcut(&ctx, egui::Key::S);
-                        let (dot_rect, dot) =
-                            ui.allocate_exact_size(egui::vec2(10.0, 20.0), egui::Sense::click());
-                        dot.widget_info(|| {
-                            egui::WidgetInfo::labeled(egui::Role::Button, true, "Unsaved changes")
-                        });
-                        let radius = if dot.hovered() { 4.0 } else { 3.0 };
-                        ui.painter()
-                            .circle_filled(dot_rect.center(), radius, theme::role::SOLO);
-                        if dot
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text(format!("Unsaved changes — click to save ({save_key})"))
-                            .clicked()
-                        {
-                            self.save_project_or_pick(false, ui_time);
-                        }
-                    }
-
-                    // Center: command/search bar. Collapses to a compact icon at narrow widths.
-                    let narrow = ui.max_rect().width() < 1180.0;
-                    let right_reserve = if compact {
-                        280.0
-                    } else if narrow {
-                        336.0
-                    } else {
-                        360.0
-                    };
-                    let search_avail =
-                        (ui.max_rect().right() - ui.cursor().left() - right_reserve - 16.0)
-                            .max(0.0);
-                    let search_w = if search_avail >= 180.0 {
-                        search_avail.min(220.0)
-                    } else {
-                        24.0
-                    };
-                    let center_gap = ((search_avail - search_w) * 0.5).max(6.0);
-                    ui.add_space(center_gap);
-                    if theme::search_trigger(
-                        ui,
-                        "Search commands…",
-                        &shortcut(&ctx, egui::Key::K),
-                        search_w,
-                    )
-                    .on_hover_text("Search commands, tracks, and plug-ins (Ctrl+K)")
-                    .clicked()
-                    {
-                        self.palette.open();
-                    }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        use theme::{Button, Icon, Kind, OnStyle, role};
-                        let online = self.audio_host.is_some();
-                        let audio_label = match (online, narrow) {
-                            (true, false) => "Audio & MIDI",
-                            (true, true) => "Audio",
-                            (false, false) => "Audio Offline",
-                            (false, true) => "Offline",
-                        };
-                        if ui
-                            .add(
-                                Button::new(audio_label)
-                                    .pill()
-                                    .leading_dot(if online { role::ONLINE } else { role::DANGER })
-                                    .toggled(self.show_audio_settings, role::ACCENT, OnStyle::Tint)
-                                    .tooltip("Audio output and MIDI input settings"),
-                            )
-                            .clicked()
-                        {
-                            self.show_audio_settings = !self.show_audio_settings;
-                        }
-                        if ui
-                            .add(
-                                Button::new("MIDI")
-                                    .pill()
-                                    .toggled(self.midi_learn_mode, role::AUTO_PARAM, OnStyle::Tint)
-                                    .tooltip("MIDI Learn: arm a control in Audio & MIDI, then move a hardware knob"),
-                            )
-                            .clicked()
-                        {
-                            self.midi_learn_mode = !self.midi_learn_mode;
-                            if !self.midi_learn_mode {
-                                self.midi_learn_target = None;
-                            }
-                        }
-                        if ui
-                            .add(
-                                Button::new("Export")
-                                    .pill()
-                                    .tooltip("Render the song to an audio file"),
-                            )
-                            .clicked()
-                        {
-                            self.files.export.open = !self.files.export.open;
-                        }
-                        ui.add_space(2.0);
-                        theme::divider_v(ui, 16.0);
-                        ui.add_space(2.0);
-                        if ui
-                            .add(
-                                Button::icon(Icon::Piano)
-                                    .kind(Kind::Ghost)
-                                    .toggled(self.show_keyboard_panel, role::ACCENT, OnStyle::Tint)
-                                    .accessible_label("Keyboard Panel")
-                                    .tooltip("Show or hide the on-screen keyboard"),
-                            )
-                            .clicked()
-                        {
-                            self.show_keyboard_panel = !self.show_keyboard_panel;
-                        }
-                        if ui
-                            .add(
-                                Button::icon(Icon::Music)
-                                    .kind(Kind::Ghost)
-                                    .toggled(self.samples.open, role::ACCENT, OnStyle::Tint)
-                                    .accessible_label("Sample Browser")
-                                    .tooltip("Show or hide the sample browser (audition, insert, drag to timeline)"),
-                            )
-                            .clicked()
-                        {
-                            let open = !self.samples.open;
-                            self.set_sample_browser_open(open);
-                        }
-                        let inspector = if compact {
-                            &mut self.show_compact_inspector
-                        } else {
-                            &mut self.show_synth_panel
-                        };
-                        if ui
-                            .add(
-                                Button::icon(Icon::Sliders)
-                                    .kind(Kind::Ghost)
-                                    .toggled(*inspector, role::ACCENT, OnStyle::Tint)
-                                    .accessible_label("Track Inspector")
-                                    .tooltip("Show or hide the Track Inspector"),
-                            )
-                            .clicked()
-                        {
-                            *inspector = !*inspector;
-                        }
-                        ui.add_space(2.0);
-                        theme::divider_v(ui, 16.0);
-                        ui.add_space(2.0);
-                        let options = [
-                            (BottomTab::PianoRoll, "Clip"),
-                            (BottomTab::Devices, "Devices"),
-                            (BottomTab::Mixer, "Mixer"),
-                        ];
-                        let mut tab = self.bottom_tab;
-                        if theme::segmented_with_tips(
-                            ui,
-                            "workspace_view",
-                            &mut tab,
-                            &options,
-                            &[
-                                "Arrangement and clip editors",
-                                "Device chain (Shift+Tab)",
-                                "Mixing console",
-                            ],
-                            theme::Size::Medium,
-                        ) {
-                            self.bottom_tab = tab;
-                        }
-                        if !compact {
-                            ui.add_space(6.0);
-                            theme::divider_v(ui, 16.0);
-                            ui.add_space(6.0);
-                            let content_h = ui.ctx().input(|i| i.content_rect().height());
-                            self.draw_workspace_switcher(ui, content_h, ui_time);
-                        }
-                    });
-                });
-
-                ui.add_space(5.0);
-                let recording = self.is_recording();
-                let count_in_beats_left = self.count_in_beats_left(ui_time);
-                let count_in_before = self.recording.count_in_bars;
-                let count_in_flash = self.count_in_flash(ui_time);
-                let (toast_message, toast_allow_undo) = self.toast_state();
-                let toast_idle_context = {
-                    let selected_name = self
-                        .selected_track_id
-                        .and_then(|tid| self.project.track(tid))
-                        .map(|track| track.name.clone());
-                    match selected_name {
-                        Some(name) => {
-                            format!("{name} · {} tracks", self.project.tracks.len())
-                        }
-                        None => format!("{} tracks", self.project.tracks.len()),
-                    }
-                };
-                let cmd_tx = self.channels.as_mut().map(|c| &mut c.cmd_tx);
-                // The song overview never renders in the Mixer view.
-                self.transport.suppress_overview = self.bottom_tab == BottomTab::Mixer;
-                self.transport.marker_ticks.clear();
-                self.transport
-                    .marker_ticks
-                    .extend(self.project.markers.iter().map(|m| m.tick));
-                let previous_tempo = self.project.tempo_map();
-                let mut punch_region = self.project.transport.punch_region;
-                let loop_region = self.project.transport.loop_region;
-                let learn_badges = [
-                    daw_core::MidiLearnTarget::TransportPlay,
-                    daw_core::MidiLearnTarget::TransportStop,
-                    daw_core::MidiLearnTarget::TransportRecord,
-                ]
-                .map(|t| crate::midi_learn::mapping_badge_for(&self.project, &t));
-                let transport_out = self.transport.ui(
-                    ui,
-                    &mut self.project.transport,
-                    &previous_tempo,
-                    &self.project.tracks,
-                    total_display_bars,
-                    self.timeline.viewport_ticks,
-                    TransportRecordUi {
-                        recording,
-                        count_in_beats_left,
-                        count_in_bars: &mut self.recording.count_in_bars,
-                        pre_roll_bars: &mut self.recording.pre_roll_bars,
-                        punch_region: &mut punch_region,
-                        loop_region,
-                        record_audio: &mut self.recording.record_audio,
-                        midi_overdub: &mut self.recording.midi_overdub,
-                        monitor_audio: &mut self.recording.monitor_audio,
-                        metronome_enabled: &mut self.metronome_enabled,
-                        metronome_gain: &mut self.metronome_gain,
-                        count_in_flash,
-                        armed_track_name: self
-                            .project
-                            .tracks
-                            .iter()
-                            .find(|t| t.armed && t.accepts_clips())
-                            .map(|t| t.name.clone()),
-                        audio_input_name: Some(
-                            self.recording
-                                .live_input
-                                .as_ref()
-                                .map(|input| input.device_name.clone())
-                                .or_else(|| self.recording.input_device.clone())
-                                .unwrap_or_else(|| "System default".to_owned()),
-                        ),
-                        audio_channel_label: Some(self.recording.input_channel_map.label()),
-                        capture_ready: self.retro.has_notes(),
-                        midi_learn_mode: self.midi_learn_mode,
-                        midi_learn_target: self.midi_learn_target.clone(),
-                        learn_badges,
-                    },
-                    transport::TransportMasterUi {
-                        volume: &mut self.project.master_volume,
-                        peak_left: self.meter_peak_left,
-                        peak_right: self.meter_peak_right,
-                        hold_left: self.meter_hold_left,
-                        hold_right: self.meter_hold_right,
-                        clipped: &mut self.master_clipped,
-                    },
-                    transport::TransportToastUi {
-                        message: toast_message,
-                        idle_context: toast_idle_context,
-                        allow_undo: toast_allow_undo,
-                        can_undo: self.history.can_undo(),
-                    },
-                    cmd_tx,
-                );
-                if transport_out.undo_clicked {
-                    self.clear_toast();
-                    self.perform_undo(ui_time);
-                }
-                if punch_region != self.project.transport.punch_region {
-                    self.project.transport.punch_region = punch_region;
-                    frame_discrete_edited = true;
-                }
-                if previous_tempo.base_bpm() != self.project.transport.bpm {
-                    self.project.retime_audio_for_tempo(&previous_tempo);
-                    self.queue_sync(edit::Sync::TEMPO | edit::Sync::AUDIO);
-                }
-                if transport_out.open_audio_settings {
-                    self.show_audio_settings = true;
-                }
-                if transport_out.monitor_toggled {
-                    // An explicit monitor toggle retries a cached input failure.
-                    self.recording.input_failure = None;
-                }
-                if transport_out.metronome_changed {
-                    self.send_metronome_params();
-                }
-                if transport_out.metronome_changed
-                    || count_in_before != self.recording.count_in_bars
-                {
-                    self.save_settings();
-                }
-                if transport_out.capture_clicked {
-                    self.capture_retrospective_midi(ui_time);
-                }
-                if transport_out.record_toggled {
-                    if self.recording.session.is_some() {
-                        self.finish_recording_as_edit(ui_time);
-                    } else {
-                        self.start_recording(ui_time);
-                    }
-                }
-                if let Some(learn) = transport_out.learn_transport {
-                    let target = match learn {
-                        transport::TransportLearnTarget::Play => {
-                            daw_core::MidiLearnTarget::TransportPlay
-                        }
-                        transport::TransportLearnTarget::Stop => {
-                            daw_core::MidiLearnTarget::TransportStop
-                        }
-                        transport::TransportLearnTarget::Record => {
-                            daw_core::MidiLearnTarget::TransportRecord
-                        }
-                    };
-                    self.arm_midi_learn(target, ui_time);
-                }
-                if transport_out.stopped {
-                    if self.recording.session.is_some() {
-                        self.finish_recording_as_edit(ui_time);
-                    }
-                    self.transport.stop_and_rewind(
-                        &mut self.project.transport,
-                        self.channels.as_mut().map(|channels| &mut channels.cmd_tx),
-                    );
-                }
-                if let Some(tick) = transport_out.overview_tick {
-                    self.timeline.scroll_to(tick);
-                }
-                if let Some(volume) = transport_out.master_volume_written {
-                    self.auto_write_request = Some((
-                        daw_core::MASTER_BUS_ID,
-                        auto_write::AutoLaneKind::Volume,
-                        volume,
-                    ));
-                }
-                frame_gesture_active |= transport_out.gesture_active;
-                frame_discrete_edited |= transport_out.discrete_edited;
-            });
-
+        self.draw_top_panel(ui, ui_time, compact, total_display_bars, &mut edits);
         self.draw_status_bar(ui, ui_time);
         self.show_track_inspector(
             ui,
             ui_time,
             compact,
-            &mut frame_gesture_active,
-            &mut frame_discrete_edited,
+            &mut edits.gesture,
+            &mut edits.discrete,
         );
         if let Some((tid, kind, value)) = self.auto_write_request.take() {
             self.note_auto_write_with_snapshot(
@@ -2858,725 +2081,18 @@ impl eframe::App for DawApp {
                 self.frame_before.clone(),
             );
         }
+        self.capture_new_dialogs(&ctx);
         self.draw_sample_browser(ui, ui_time);
 
-        // 3. Bottom Panel (collapsible, collapsed by default): Live Interactive Piano Keyboard.
-        let mut show_keyboard_panel = self.show_keyboard_panel;
-        egui::Panel::bottom("keyboard_panel")
-            .resizable(true)
-            .default_size(if compact { 74.0 } else { 102.0 })
-            .min_size(68.0)
-            .max_size(184.0)
-            .frame(
-                egui::Frame::side_top_panel(ui.style())
-                    .inner_margin(egui::Margin::symmetric(12, 8)),
-            )
-            .show_collapsible(ui, &mut show_keyboard_panel, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    use theme::{Button, Icon, OnStyle, role};
-                    ui.label(theme::heading("Keyboard"));
-                    ui.add_space(8.0);
-                    if ui
-                        .add(
-                            Button::new("Computer Keys")
-                                .small()
-                                .toggled(
-                                    self.computer_keyboard_enabled,
-                                    role::ACCENT,
-                                    OnStyle::Solid,
-                                )
-                                .tooltip(
-                                    "Play notes with A–; on your keyboard (Z / X change octave)",
-                                ),
-                        )
-                        .clicked()
-                    {
-                        self.computer_keyboard_enabled = !self.computer_keyboard_enabled;
-                        if !self.computer_keyboard_enabled {
-                            self.release_all_live_inputs();
-                        }
-                    }
-                    ui.add_space(8.0);
-                    theme::caption(ui, "Octave");
-                    if ui
-                        .add_enabled(
-                            self.base_octave > 1,
-                            Button::icon(Icon::ChevronDown)
-                                .small()
-                                .tooltip("Octave down (Z)"),
-                        )
-                        .clicked()
-                    {
-                        self.base_octave = (self.base_octave - 1).clamp(1, 7);
-                    }
-                    theme::readout(ui, &format!("C{}", self.base_octave), 40.0);
-                    if ui
-                        .add_enabled(
-                            self.base_octave < 7,
-                            Button::icon(Icon::ChevronUp)
-                                .small()
-                                .tooltip("Octave up (X)"),
-                        )
-                        .clicked()
-                    {
-                        self.base_octave = (self.base_octave + 1).clamp(1, 7);
-                    }
-                });
-                ui.add_space(4.0);
-                self.draw_piano_keyboard(ui);
-            });
-        self.show_keyboard_panel = show_keyboard_panel;
-        if !show_keyboard_panel && self.computer_keyboard_enabled {
-            self.computer_keyboard_enabled = false;
-            self.release_all_live_inputs();
-        }
-
-        // 4. Central Panel: Top ~32% Arrangement + Bottom ~68% tabbed Piano Roll | Mixer.
-        egui::CentralPanel::default().show(ui, |ui| {
-            // A parked failed take outranks tips: it is data at risk.
-            self.draw_unsaved_take_banner(ui, ui_time);
-            self.draw_midi_learn_banner(ui, ui_time);
-            // Tips are about arranging and editing; the mixer gets the full height.
-            if self.bottom_tab != BottomTab::Mixer {
-                self.draw_tip_strip(ui);
-            }
-            if previous_tab != self.bottom_tab {
-                self.editor_focus = if self.bottom_tab == BottomTab::Mixer { EditorFocus::Mixer }
-                    else { EditorFocus::Timeline };
-                if let Some((tid, pitch)) = self.piano_roll.cancel_active_drag() {
-                    self.send_command(Command::NoteOff { track_id: tid, pitch });
-                }
-            }
-            let avail_h = ui.available_height();
-            // The arrangement fits its tracks (up to 8, then it scrolls) unless the user has
-            // dragged the divider; double-clicking the divider returns to fit-to-tracks.
-            let rows = self.project.tracks.len().clamp(1, 8) as f32;
-            let min_editor = if compact { 136.0 } else { 240.0 };
-            let max_timeline_h = (avail_h - min_editor).max(92.0);
-            let sublane_h: f32 = self
-                .project
-                .tracks
-                .iter()
-                .take(rows as usize)
-                .filter(|track| !track.is_frozen())
-                .map(|track| {
-                    self.timeline
-                        .automation_lanes
-                        .get(&track.id)
-                        .map_or(0, Vec::len) as f32
-                        * crate::timeline::AUTO_LANE_HEIGHT
-                })
-                .sum();
-            let master_sublane_h = if self.timeline.show_master_automation {
-                self.timeline.row_height()
-                    + self.timeline.master_auto_lanes.len() as f32
-                        * crate::timeline::AUTO_LANE_HEIGHT
-            } else {
-                0.0
-            };
-            let fit_h = 112.0 + rows * self.timeline.row_height() + sublane_h + master_sublane_h
-                + if self.timeline.tempo_lane.visible { tempo_lane::HEIGHT } else { 0.0 }
-                + if self.project.tempo_points.is_empty() { 0.0 } else { 12.0 };
-            let timeline_h = self
-                .arrange_height
-                .unwrap_or(if compact { fit_h.min(180.0) } else { fit_h })
-                .clamp(92.0, max_timeline_h);
-
-            let mut timeline_dirty = false;
-            let mut audio_clips_dirty = false;
-            let mut open_audio_modal = false;
-            let mut timeline_seek = None;
-            let mut timeline_cmds = Vec::new();
-            let mut deleted_track_id = None;
-            let mut duplicated_track_id = None;
-            let mut save_template_track_id = None;
-            let mut add_template = None;
-            let mut track_render_action = None;
-            let mut clip_process_request = None;
-            let mut timeline_status = None;
-
-            if self.bottom_tab == BottomTab::PianoRoll {
-                let (arrange_rect, _) = ui.allocate_exact_size(
-                    egui::vec2(ui.available_width(), timeline_h),
-                    egui::Sense::hover(),
-                );
-                ui.scope_builder(egui::UiBuilder::new().max_rect(arrange_rect), |ui| {
-                    ui.set_clip_rect(arrange_rect.intersect(ui.clip_rect()));
-                    let rec_preview = self.recording_preview();
-                    self.timeline.track_levels = self
-                        .project
-                        .tracks
-                        .iter()
-                        .map(|t| (t.id, self.mixer.track_level(t.id)))
-                        .collect();
-                    let mut t_out = self.timeline.ui(
-                        ui,
-                        &mut self.project,
-                        &self.audio_cache,
-                        &mut self.selected_track_id,
-                        &mut self.selected_clip,
-                        &mut self.editor_focus,
-                        self.transport.playhead_tick,
-                        total_display_bars,
-                        rec_preview,
-                    );
-                    timeline_dirty = t_out.sequence_dirty;
-                    audio_clips_dirty = t_out.audio_clips_dirty || t_out.tempo_changed;
-                    if t_out.full_engine_sync {
-                        // Section edit: tempo points, frozen clips, routing
-                        // and CLAP mounts all shifted — resync everything
-                        // together instead of sequence/audio alone.
-                        self.sync_project_to_engine(false, Some(ui_time));
-                        timeline_dirty = false;
-                        audio_clips_dirty = false;
-                    } else if t_out.tempo_changed {
-                        self.sync_tempo_to_engine();
-                    }
-                    open_audio_modal = t_out.open_audio_import_modal;
-                    timeline_seek = t_out.seek_tick;
-                    timeline_cmds = t_out.commands;
-                    deleted_track_id = t_out.deleted_track_id;
-                    duplicated_track_id = t_out.duplicate_track_id;
-                    save_template_track_id = t_out.save_template_track_id;
-                    add_template = t_out.add_template.take();
-                    if t_out.refresh_templates {
-                        self.refresh_track_templates();
-                    }
-                    track_render_action = t_out.track_render_action;
-                    clip_process_request = t_out.clip_process.take();
-                    if t_out.open_clip_editor {
-                        self.editor_focus = EditorFocus::PianoRoll;
-                        ui.ctx().memory_mut(|m| m.stop_text_input());
-                    }
-                    if let Some(path) = t_out.relink_path {
-                        self.files.picker = Some(FilePicker::RelinkAudio(path));
-                    }
-                    if let Some(hint) = self.timeline.hover_hint {
-                        self.status_bar.hover_hint = Some(hint);
-                    }
-                    if let Some(message) = t_out.status.take() {
-                        timeline_status = Some(message);
-                    }
-                    if t_out.loop_changed {
-                        self.send_command(Command::SetLoopEnabled(
-                            self.project.transport.loop_region.enabled,
-                        ));
-                        self.send_command(Command::SetLoopRange {
-                            start_tick: self.project.transport.loop_region.start_tick,
-                            end_tick: self.project.transport.loop_region.end_tick,
-                        });
-                    }
-                    frame_gesture_active |= t_out.gesture_active;
-                    frame_discrete_edited |= t_out.discrete_edited;
-                });
-                if let Some(height) = arrange_divider(ui, timeline_h, 92.0, max_timeline_h) {
-                    self.arrange_height = height;
-                }
-            }
-            else {
-                self.timeline.file_drop_target = None;
-                self.timeline.file_drop_new_track_tick = None;
-            }
-
-            // A sample-browser drag released this frame lands on the target
-            // the timeline computed from the pointer position. Take the
-            // candidate once and branch inside it: taking again in an
-            // else-if made the new-track branch unreachable.
-            if let Some(path) = self.samples.drop_candidate.take() {
-                if let Some((track_id, pad)) = self.device_chain.drum_rack_pad_drop.take() {
-                    self.stop_sample_preview();
-                    self.load_drum_pad_sample(track_id, pad, path, ui_time);
-                } else if let Some((track_id, tick)) = self.timeline.file_drop_target {
-                    self.stop_sample_preview();
-                    self.import_audio_at(path, track_id, tick);
-                } else if let Some(tick) = self.timeline.file_drop_new_track_tick {
-                    // Track creation waits for a successful decode (one
-                    // atomic undo step via MediaUse::ImportNewTrack).
-                    self.stop_sample_preview();
-                    self.import_audio_new_track(path, tick);
-                }
-            }
-
-            if open_audio_modal {
-                self.files.picker = Some(FilePicker::ImportAudio);
-            }
-            if let Some(message) = timeline_status {
-                if message.starts_with("Deleted ") {
-                    self.set_undoable_status(message, ui_time);
-                } else {
-                    self.set_status(message, false, ui_time);
-                }
-            }
-
-            for cmd in timeline_cmds {
-                self.send_command(cmd);
-            }
-
-            if let Some(action) = track_render_action {
-                frame_discrete_edited |= self.request_track_render(action, ui_time);
-            }
-            if let Some((process, clips)) = clip_process_request {
-                self.request_clip_process(process, &clips, ui_time);
-            }
-            if let Some(id) = duplicated_track_id {
-                self.duplicate_track(id, ui_time);
-                frame_discrete_edited = true;
-            }
-            if let Some(id) = save_template_track_id {
-                self.save_track_template(id, ui_time);
-            }
-            if let Some(path) = add_template {
-                frame_discrete_edited |= self.add_track_from_template(&path, ui_time);
-            }
-            if let Some(del_tid) = deleted_track_id
-                && self.recording.session.as_ref().is_some_and(|session| session.track_id == del_tid)
-            {
-                self.set_status("Finish recording before deleting this track", true, ui_time);
-            } else if let Some(del_tid) = deleted_track_id
-                && self.project.delete_track(del_tid)
-            {
-                let mut released = Vec::new();
-                self.qwerty_held.retain(|_, &mut (tid, pitch)| {
-                    if tid == del_tid {
-                        released.push(Command::NoteOff {
-                            track_id: tid,
-                            pitch,
-                        });
-                        false
-                    } else {
-                        true
-                    }
-                });
-                if let Some((tid, pitch)) = self.mouse_held_note
-                    && tid == del_tid
-                {
-                    self.mouse_held_note = None;
-                    released.push(Command::NoteOff {
-                        track_id: tid,
-                        pitch,
-                    });
-                }
-                for cmd in released {
-                    self.send_command(cmd);
-                }
-                self.send_command(Command::RemoveTrack { track_id: del_tid });
-                self.sync_clap_plugins_to_engine(Some(ui_time));
-                self.timeline.clear_track_ui_state(del_tid);
-                self.sync_selection_bounds();
-                timeline_dirty = true;
-                audio_clips_dirty = true;
-                frame_discrete_edited = true;
-                self.set_undoable_status("Deleted track", ui_time);
-            }
-
-            // Seeking mid-take would misplace the recording against the timeline.
-            if let Some(tick) = timeline_seek.filter(|_| self.recording.session.is_none()) {
-                let cmd_tx = self.channels.as_mut().map(|c| &mut c.cmd_tx);
-                self.transport
-                    .issue_seek_tick(tick, &mut self.project.transport, cmd_tx);
-            }
-
-            if self.bottom_tab == BottomTab::Mixer {
-                ui.separator();
-            }
-
-            match self.bottom_tab {
-                BottomTab::PianoRoll => {
-                    let midi_clip_id = match self.selected_clip {
-                        Some(SelectedClip::Midi(cid)) => Some(cid),
-                        Some(SelectedClip::Audio(_)) | None => None,
-                    };
-
-                    if midi_clip_id.is_none() && let Some((track_id, pitch)) = self.piano_roll.close_clip() {
-                        self.send_command(Command::NoteOff { track_id, pitch });
-                    }
-                    if let (Some(tid), Some(SelectedClip::Audio(ac_id))) =
-                        (self.selected_track_id, self.selected_clip)
-                    {
-                        let editor_out = self.audio_editor.ui(
-                            ui,
-                            &mut self.project,
-                            tid,
-                            ac_id,
-                            &self.audio_cache,
-                            self.transport.playhead_tick,
-                        );
-                        if editor_out.slice_to_sampler {
-                            self.slice_clip_to_sampler(tid, ac_id, ui_time);
-                        }
-                        if editor_out.delete_clip && self.project.delete_audio_clip(tid, ac_id) {
-                            self.selected_clip = first_selected_clip(&self.project, Some(tid));
-                            audio_clips_dirty = true;
-                            frame_discrete_edited = true;
-                        }
-                        if let Some(path) = editor_out.relink_path {
-                            self.files.picker = Some(FilePicker::RelinkAudio(path));
-                        }
-                        if let Some(path) = editor_out.retry_path {
-                            self.relink_audio(path.clone(), path);
-                        }
-                        if let Some(process) = editor_out.clip_process {
-                            self.request_clip_process(process, &[(tid, ac_id)], ui_time);
-                        }
-                        if let Some(tick) = editor_out.seek_tick
-                            && self.recording.session.is_none()
-                        {
-                            let cmd_tx = self.channels.as_mut().map(|c| &mut c.cmd_tx);
-                            self.transport
-                                .issue_seek_tick(tick, &mut self.project.transport, cmd_tx);
-                        }
-                        frame_gesture_active |= editor_out.gesture_active;
-                        frame_discrete_edited |= editor_out.discrete_edited;
-                        audio_clips_dirty |= editor_out.audio_clips_dirty;
-
-                        if timeline_dirty {
-                            self.queue_sync(edit::Sync::SEQUENCE);
-                        }
-                        if audio_clips_dirty {
-                            self.queue_sync(edit::Sync::AUDIO);
-                        }
-                    } else if self.selected_clip.is_none() {
-                        ui.vertical_centered(|ui| {
-                            ui.add_space(12.0);
-                            ui.label(theme::heading("Start arranging").size(20.0));
-                            ui.add_space(2.0);
-                            ui.label(
-                                egui::RichText::new("Pick a clip above, create one on the selected track, or open the starter demo.")
-                                    .color(theme::palette::TEXT_MUTED),
-                            );
-                            ui.add_space(12.0);
-                            ui.horizontal(|ui| {
-                                // Center the three buttons as a group.
-                                let width = 400.0;
-                                ui.add_space(((ui.available_width() - width) / 2.0).max(0.0));
-                                if ui
-                                    .add(theme::Button::primary("Create MIDI Clip").with_icon(theme::Icon::Plus).large())
-                                    .clicked()
-                                    && let Some(track) = self.selected_track_id
-                                {
-                                    let signature = self.project.transport.time_signature;
-                                    let start = daw_core::snap_tick_floor(
-                                        self.transport.playhead_tick,
-                                        self.timeline.snap.ticks(signature),
-                                    );
-                                    self.selected_clip = self
-                                        .project
-                                        .add_clip(
-                                            track,
-                                            "MIDI Clip",
-                                            start,
-                                            2 * signature.ticks_per_bar(),
-                                        )
-                                        .map(SelectedClip::Midi);
-                                    self.editor_focus = EditorFocus::PianoRoll;
-                                    timeline_dirty = true;
-                                    frame_discrete_edited = true;
-                                }
-                                if ui.add(theme::Button::new("Import Audio or MIDI").large()).clicked() {
-                                    self.files.picker = Some(FilePicker::ImportMedia);
-                                }
-                                if ui.add(theme::Button::new("Open 4-Bar Demo").large()).clicked() {
-                                    self.request_project_action(ProjectAction::Demo, ui_time);
-                                    self.rebase_frame_undo();
-                                }
-                            });
-                        });
-                        if timeline_dirty {
-                            self.queue_sync(edit::Sync::SEQUENCE);
-                        }
-                        if audio_clips_dirty {
-                            self.queue_sync(edit::Sync::AUDIO);
-                        }
-                    } else {
-                        self.piano_roll.pitch_flash = self.pitch_flash;
-                        let p_out = self.piano_roll.ui(
-                            ui,
-                            &mut self.project,
-                            self.selected_track_id,
-                            midi_clip_id,
-                            &mut self.editor_focus,
-                            self.transport.playhead_tick,
-                        );
-
-                        if let Some(hint) = self.piano_roll.hover_hint {
-                            self.status_bar.hover_hint = Some(hint);
-                        }
-                        if let Some((track_id, clip_id)) = p_out.switch_clip {
-                            self.selected_track_id = Some(track_id);
-                            self.selected_clip = Some(SelectedClip::Midi(clip_id));
-                            self.bottom_tab = BottomTab::PianoRoll;
-                        }
-                        for (track_id, is_on, pitch, vel) in p_out.audition_events {
-                            if is_on {
-                                self.send_command(Command::NoteOn {
-                                    track_id,
-                                    pitch,
-                                    velocity: vel,
-                                });
-                            } else {
-                                self.send_command(Command::NoteOff { track_id, pitch });
-                            }
-                        }
-
-                        frame_gesture_active |= p_out.gesture_active;
-                        frame_discrete_edited |= p_out.discrete_edited;
-                        if let Some(message) = p_out.status {
-                            if message.starts_with("Cleared ") || message.starts_with("Deleted ") {
-                                self.set_undoable_status(message, ui_time);
-                            } else {
-                                self.set_status(message, false, ui_time);
-                            }
-                        }
-                        if p_out.open_shortcuts {
-                            self.show_shortcuts = true;
-                        }
-                        if let Some(tick) = p_out.seek_tick.filter(|_| self.recording.session.is_none()) {
-                            let cmd_tx = self.channels.as_mut().map(|c| &mut c.cmd_tx);
-                            self.transport
-                                .issue_seek_tick(tick, &mut self.project.transport, cmd_tx);
-                        }
-                        if p_out.loop_changed {
-                            self.send_command(Command::SetLoopEnabled(
-                                self.project.transport.loop_region.enabled,
-                            ));
-                            self.send_command(Command::SetLoopRange {
-                                start_tick: self.project.transport.loop_region.start_tick,
-                                end_tick: self.project.transport.loop_region.end_tick,
-                            });
-                        }
-
-                        if timeline_dirty || p_out.sequence_dirty {
-                            self.queue_sync(edit::Sync::SEQUENCE);
-                        }
-                        if audio_clips_dirty {
-                            self.queue_sync(edit::Sync::AUDIO);
-                        }
-                    }
-                }
-                BottomTab::Devices => {
-                    let (dc_gesture, dc_discrete) = self.draw_device_chain(ui, ui_time);
-                    frame_gesture_active |= dc_gesture;
-                    frame_discrete_edited |= dc_discrete;
-                    if timeline_dirty {
-                        self.queue_sync(edit::Sync::SEQUENCE);
-                    }
-                    if audio_clips_dirty {
-                        self.queue_sync(edit::Sync::AUDIO);
-                    }
-                }
-                BottomTab::Mixer => {
-                    if timeline_dirty {
-                        self.queue_sync(edit::Sync::SEQUENCE);
-                    }
-                    if audio_clips_dirty {
-                        self.queue_sync(edit::Sync::AUDIO);
-                    }
-                    // Built-in dynamics meters for the strips' GR bars.
-                    let mut gr_levels: Vec<(u64, f32)> = Vec::new();
-                    for ((tid, slot), rec) in &self.clap.mounted {
-                        if slot.is_effect()
-                            && matches!(
-                                rec.config.plugin_id.as_str(),
-                                daw_plugins::COMPRESSOR_ID | daw_plugins::LIMITER_ID
-                            )
-                            && let Some(value) = self
-                                .clap
-                                .instances
-                                .get_mut(&rec.instance_id)
-                                .and_then(|loaded| loaded.read_builtin_meter())
-                        {
-                            gr_levels.push((*tid, value));
-                        }
-                    }
-                    // Native-editor window state per master insert, for the
-                    // mixer strip's Window toggles.
-                    let master_windows: Vec<(u64, bool, bool)> = self
-                        .project
-                        .master_effects
-                        .iter()
-                        .enumerate()
-                        .map(|(index, _)| {
-                            let role =
-                                daw_engine::clap_host::ClapPluginRole::Effect(index as u8);
-                            self.clap
-                                .mounted
-                                .get(&(daw_core::MASTER_BUS_ID, role))
-                                .and_then(|record| {
-                                    self.clap.instances.get_mut(&record.instance_id).map(|loaded| {
-                                        (
-                                            record.instance_id,
-                                            loaded.has_editor(),
-                                            loaded.editor_open(),
-                                        )
-                                    })
-                                })
-                                .unwrap_or((0, false, false))
-                        })
-                        .collect();
-                    self.mixer.playhead_tick = self.transport.playhead_tick;
-                    self.mixer.midi_learn_mode = self.midi_learn_mode;
-                    self.mixer.midi_learn_target = self.midi_learn_target.clone();
-                    let m_out = self.mixer.ui(
-                        ui,
-                        &mut self.project,
-                        &mut self.selected_track_id,
-                        compact,
-                        &self.clap.discovered,
-                        &gr_levels,
-                        &master_windows,
-                    );
-                    let mixer_gesture = m_out.gesture_active;
-                    for cmd in m_out.commands {
-                        if mixer_gesture {
-                            match &cmd {
-                                Command::SetTrackVolume { track_id, volume } => {
-                                    self.note_auto_write_with_snapshot(
-                                        *track_id,
-                                        auto_write::AutoLaneKind::Volume,
-                                        *volume,
-                                        ui_time,
-                                        self.frame_before.clone(),
-                                    );
-                                }
-                                Command::SetTrackPan { track_id, pan } => {
-                                    self.note_auto_write_with_snapshot(
-                                        *track_id,
-                                        auto_write::AutoLaneKind::Pan,
-                                        *pan,
-                                        ui_time,
-                                        self.frame_before.clone(),
-                                    );
-                                }
-                                Command::SetMasterVolume(volume) => {
-                                    self.note_auto_write_with_snapshot(
-                                        daw_core::MASTER_BUS_ID,
-                                        auto_write::AutoLaneKind::Volume,
-                                        *volume,
-                                        ui_time,
-                                        self.frame_before.clone(),
-                                    );
-                                }
-                                _ => {}
-                            }
-                        }
-                        self.send_command(cmd);
-                    }
-                    if let Some((tid, kind, value)) = m_out.auto_write {
-                        self.note_auto_write_with_snapshot(
-                            tid,
-                            kind,
-                            value,
-                            ui_time,
-                            self.frame_before.clone(),
-                        );
-                    }
-                    // Right-click Automate / MIDI Learn / Master devices
-                    // (UX Batch 1.1 + 3.4).
-                    if let Some((track_id, param)) = m_out.open_auto_lane {
-                        if track_id == daw_core::MASTER_BUS_ID {
-                            self.timeline.show_master_automation = true;
-                            if !self.timeline.master_auto_lanes.contains(&param) {
-                                self.timeline.master_auto_lanes.push(param);
-                            }
-                        } else {
-                            let lanes =
-                                self.timeline.automation_lanes.entry(track_id).or_default();
-                            if !lanes.contains(&param) {
-                                lanes.push(param);
-                            }
-                        }
-                    }
-                    if let Some(target) = m_out.learn_target {
-                        self.midi_learn_mode = true;
-                        self.arm_midi_learn(target, ui_time);
-                    }
-                    if m_out.select_master_devices {
-                        self.bottom_tab = BottomTab::Devices;
-                        self.selected_track_id = Some(daw_core::MASTER_BUS_ID);
-                    }
-                    if let Some(action) = m_out.track_render_action {
-                        frame_discrete_edited |= self.request_track_render(action, ui_time);
-                    }
-                    if let Some(id) = m_out.duplicate_track_id {
-                        self.duplicate_track(id, ui_time);
-                        frame_discrete_edited = true;
-                    }
-                    if let Some(delay) = m_out.add_return {
-                        self.add_return(delay, ui_time);
-                        frame_discrete_edited = true;
-                    }
-                    if m_out.add_group {
-                        self.add_group(ui_time);
-                        frame_discrete_edited = true;
-                    }
-                    // Deferred mixer FX edits: each is one undoable edit
-                    // through the funnel (plug-in state folded in first, one
-                    // undo step, frame snapshot rebased so other mixer edits
-                    // this frame still record).
-                    if let Some((track_id, fx_idx)) = m_out.fx_remove_request {
-                        self.edit(edit::Sync::PLUGINS, |app| {
-                            app.apply_fx_remove(track_id, fx_idx)
-                        });
-                    }
-                    if let Some((src_track, src_idx, dst_track, dst_idx, clone)) =
-                        m_out.fx_drop_request
-                    {
-                        self.edit(edit::Sync::PLUGINS, |app| {
-                            app.apply_fx_drop(src_track, src_idx, dst_track, dst_idx, clone)
-                        });
-                    }
-                    // Deferred master-bus structural edits, same ordering.
-                    if m_out.master_fx_remove_request.is_some()
-                        || m_out.master_fx_bypass_request.is_some()
-                        || m_out.master_fx_add_request.is_some()
-                    {
-                        self.edit(edit::Sync::PLUGINS, |app| {
-                            if let Some(index) = m_out.master_fx_remove_request
-                                && index < app.project.master_effects.len()
-                            {
-                                app.project.master_effects.remove(index);
-                            }
-                            if let Some(index) = m_out.master_fx_bypass_request
-                                && let Some(cfg) = app.project.master_effects.get_mut(index)
-                            {
-                                cfg.bypassed = !cfg.bypassed;
-                            }
-                            if let Some(cfg) = m_out.master_fx_add_request.clone()
-                                && app.project.master_effects.len() < daw_core::MAX_TRACK_EFFECTS
-                            {
-                                app.project.master_effects.push(cfg);
-                            }
-                        });
-                    }
-                    if m_out.master_effects_changed {
-                        self.queue_sync(edit::Sync::PLUGINS);
-                    }
-                    if m_out.effects_changed {
-                        self.queue_sync(edit::Sync::PLUGINS);
-                    }
-                    if let Some(track_id) = m_out.open_device_chain {
-                        self.selected_track_id = Some(track_id);
-                        self.bottom_tab = BottomTab::Devices;
-                    }
-                    if let Some(role) = m_out.open_master_editor {
-                        self.clap.editor_slot = Some((daw_core::MASTER_BUS_ID, role));
-                    }
-                    if let Some((id, title)) = m_out.toggle_master_window {
-                        self.toggle_clap_window(id, &title, ui_time);
-                    }
-                    if m_out.show_inspector {
-                        if compact {
-                            self.show_compact_inspector = true;
-                        } else {
-                            self.show_synth_panel = true;
-                        }
-                    }
-                    frame_gesture_active |= m_out.gesture_active;
-                    frame_discrete_edited |= m_out.discrete_edited;
-                }
-            }
-        });
-
+        self.draw_keyboard_panel(ui, compact);
+        self.draw_editor_panel(
+            ui,
+            ui_time,
+            compact,
+            total_display_bars,
+            previous_tab,
+            &mut edits,
+        );
         self.sync_selection_bounds();
 
         let frame_before = self.frame_before.take();
@@ -3588,8 +2104,8 @@ impl eframe::App for DawApp {
             &mut self.gesture_in_progress,
             &self.project,
             frame_before.as_ref(),
-            frame_gesture_active,
-            frame_discrete_edited,
+            edits.gesture,
+            edits.discrete,
         );
         if ended_gesture {
             self.update_dirty_state();
@@ -3597,6 +2113,7 @@ impl eframe::App for DawApp {
         self.flush_queued_sync();
 
         self.draw_audio_to_midi_panel(&ctx, ui_time);
+        self.draw_reliability(&ctx);
         self.draw_audio_settings(&ctx, ui_time);
         if !self.show_audio_settings {
             // Every close path (window X, Escape, top-bar toggle) lands here;
@@ -3622,9 +2139,7 @@ impl eframe::App for DawApp {
         }
         self.handle_dropped_files(&ctx, ui_time);
         self.show_file_workflows(&ctx, frame, ui_time);
-        // Record popup/menu state for next frame's Escape ownership (the
-        // keyboard handler runs before editors draw this frame's menus).
-        self.popup_open_last_frame = ctx.any_popup_open();
+        self.focus.end_pass(&ctx);
     }
 }
 
@@ -3739,14 +2254,6 @@ pub(crate) fn click_solo(project: &mut Project, track_id: u64, alt: bool) -> Vec
     cmds
 }
 
-/// "Ctrl+Shift+D" in the platform's style.
-pub(crate) fn duplicate_track_shortcut(ctx: &egui::Context) -> String {
-    ctx.format_shortcut(&egui::KeyboardShortcut::new(
-        egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
-        egui::Key::D,
-    ))
-}
-
 /// Whether this frame's input could change the project (and so needs an undo snapshot).
 ///
 /// Pure pointer movement can't edit anything unless a button is held for a drag that
@@ -3768,18 +2275,6 @@ fn frame_may_edit(ctx: &egui::Context, gesture_in_progress: bool) -> bool {
             || input.pointer.any_released()
             || (input.pointer.any_down() && !gesture_in_progress)
     })
-}
-
-fn dialog_keyboard_id() -> egui::Id {
-    egui::Id::NULL.with("editor shortcuts blocked by dialog")
-}
-
-fn editor_shortcuts_allowed(ctx: &egui::Context) -> bool {
-    ctx.input(|input| input.focused)
-        && !ctx.data(|data| {
-            data.get_temp::<bool>(dialog_keyboard_id())
-                .unwrap_or_default()
-        })
 }
 
 fn key_pressed_once(ui: &egui::Ui, target: egui::Key) -> bool {
@@ -3895,6 +2390,7 @@ pub(crate) fn projects_differ_ignoring_runtime(a: &Project, b: &Project) -> bool
         format_version: _,
         transport,
         tempo_points,
+        signature_points,
         tracks,
         next_id,
         master_volume,
@@ -3907,6 +2403,7 @@ pub(crate) fn projects_differ_ignoring_runtime(a: &Project, b: &Project) -> bool
         master_volume_automation,
         master_param_automation,
         midi_mappings,
+        device_comparisons: _, // Session-only A/B scratch slots.
     } = a;
     let daw_core::TransportState {
         playing: _,
@@ -3928,6 +2425,7 @@ pub(crate) fn projects_differ_ignoring_runtime(a: &Project, b: &Project) -> bool
         || *markers != b.markers
         || *bpm != b.transport.bpm
         || *tempo_points != b.tempo_points
+        || *signature_points != b.signature_points
         || *loop_region != b.transport.loop_region
         || *punch_region != b.transport.punch_region
         || *time_signature != b.transport.time_signature
@@ -3944,7 +2442,7 @@ fn first_selected_clip(project: &Project, track_id: Option<u64>) -> Option<Selec
 }
 
 fn project_total_bars(project: &Project) -> u32 {
-    let bar_ticks = project.transport.time_signature.ticks_per_bar().max(1);
+    let meter = project.signature_map();
     let max_midi_end = project
         .tracks
         .iter()
@@ -3962,21 +2460,54 @@ fn project_total_bars(project: &Project) -> u32 {
     let max_tick = max_midi_end
         .max(max_audio_end)
         .max(project.transport.loop_region.end_tick)
+        .max(
+            project
+                .signature_points
+                .last()
+                .map_or(0, |point| point.tick.saturating_add(1)),
+        )
         .max(project.tempo_points.last().map_or(0, |point| point.tick));
-    (max_tick.div_ceil(bar_ticks) as u32).max(4)
+    meter.position(max_tick.saturating_sub(1)).bar.max(4)
 }
 
 /// First-run tips, shown one at a time above the editors.
-const TIPS: &[&str] = &[
-    "Double-click an empty lane to add a MIDI clip, or drop audio files onto a track.",
-    "Press Space to play or stop. Shift+drag on either ruler draws a loop.",
-    "Double-click a clip's name strip, or press F2, to rename it.",
-    "Alt-click S to solo just one track. Alt-click M unmutes everything.",
-    "Right-click a track for color, duplicate, and move. Drag a header to reorder.",
-    "Type into any value: 8 ms, 2.5 kHz, -6 dB, or L30 all work.",
-    "Turn on Computer Keys to play notes with A W S E D…; Z and X change octave.",
-    "Click the position readout to switch between bars and minutes:seconds.",
-    "Press Ctrl+K to search every command by name.",
+const TIPS: &[(&str, Option<CommandId>)] = &[
+    (
+        "Double-click an empty lane to add a MIDI clip, or drop audio files onto a track.",
+        None,
+    ),
+    (
+        "Press {} to play or stop. Shift+drag on either ruler draws a loop.",
+        Some(CommandId::Play),
+    ),
+    (
+        "Double-click a clip's name strip, or press {}, to rename it.",
+        Some(CommandId::Rename),
+    ),
+    (
+        "Alt-click S to solo just one track. Alt-click M unmutes everything.",
+        None,
+    ),
+    (
+        "Right-click a track for color, duplicate, and move. Drag a header to reorder.",
+        None,
+    ),
+    (
+        "Type into any value: 8 ms, 2.5 kHz, -6 dB, or L30 all work.",
+        None,
+    ),
+    (
+        "Turn on Computer Keys to play notes with A W S E D… and use the octave controls to change range.",
+        None,
+    ),
+    (
+        "Click the position readout to switch between bars and minutes:seconds.",
+        None,
+    ),
+    (
+        "Press {} to search every command by name.",
+        Some(CommandId::FindCommand),
+    ),
 ];
 
 /// Draggable divider between the arrangement and the clip editor. Returns `Some(Some(h))`

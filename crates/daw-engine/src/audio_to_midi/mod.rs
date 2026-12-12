@@ -3,6 +3,7 @@ pub mod ingest;
 pub mod multi_instrument;
 pub mod musical;
 pub mod profile;
+pub mod review;
 pub mod soundfont;
 pub mod stems;
 pub mod transcribe;
@@ -191,6 +192,7 @@ pub type PreparedBuffer = AudioBuffer;
 
 #[derive(Debug, Clone)]
 pub struct ImportResult {
+    pub source_audio: Option<std::sync::Arc<review::SourceAudio>>,
     pub title: String,
     pub bpm: Option<f64>,
     pub beat_phase_secs: f64,
@@ -891,12 +893,14 @@ mod tests {
             velocity: 100,
             start_secs: start,
             end_secs: end,
+            confidence: None,
             pitch_bend: None,
         }
     }
 
     fn result_with_all_stems(bpm: Option<f64>) -> ImportResult {
         ImportResult {
+            source_audio: None,
             title: "Test".to_owned(),
             bpm,
             beat_phase_secs: 0.0,
@@ -1017,6 +1021,7 @@ mod tests {
     fn apply_creates_an_empty_clip_for_a_stem_with_no_notes() {
         let mut project = empty_project();
         let result = ImportResult {
+            source_audio: None,
             title: "Empty".to_owned(),
             bpm: None,
             beat_phase_secs: 0.0,
@@ -1151,6 +1156,7 @@ mod tests {
                 plugin_name: "Sampled Kit (1 pads)".to_owned(),
                 ..Default::default()
             },
+            pitch_to_pad: [(36, daw_plugins::RACK_BASE_KEY)].into(),
             remapped_notes: vec![note(daw_plugins::RACK_BASE_KEY, 0.0, 0.2)],
             pad_count: 1,
         });
@@ -1208,6 +1214,7 @@ mod tests {
                 state_blob: blob.into(),
                 ..Default::default()
             },
+            pitch_to_pad: [(36, daw_plugins::RACK_BASE_KEY)].into(),
             remapped_notes: vec![note(daw_plugins::RACK_BASE_KEY, 0.0, 0.2)],
             pad_count: 1,
         });

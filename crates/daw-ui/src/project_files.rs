@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use daw_core::file_io::{paths_refer_to_same_file, write_atomically};
-use daw_core::{Project, export_project_to_midi_bytes, import_midi_file, tick_to_musical_position};
+use daw_core::{Project, export_project_to_midi_bytes, import_midi_file};
 use daw_engine::{
     AudioBufferCache, ExportConfig, ExportError, ExportFormat, ExportMetadata, ExportRange,
     ExportSummary, WavFormat,
@@ -22,7 +22,9 @@ pub(crate) enum FilePicker {
     },
     ImportMidi,
     ExportMidi,
+    Diagnostics(Vec<u8>),
     ImportAudio,
+    ReferenceAudio(u64),
     /// Choose an audio file for the Audio-to-MIDI import panel.
     AudioToMidiAudio,
     ImportMedia,
@@ -78,12 +80,10 @@ impl std::task::Wake for PickerWake {
 }
 
 impl FileWorkflow {
-    pub fn blocks_editor_keys(&self) -> bool {
+    pub fn modal_open(&self) -> bool {
         self.pending_action.is_some()
             || self.picker.is_some()
             || self.active_picker.is_some()
-            || self.export.open
-            || self.show_missing_media
             || self
                 .recovery
                 .as_ref()
@@ -408,6 +408,7 @@ impl DawApp {
         self.current_project_path = path;
         self.saved_project = (!dirty).then(|| self.project.clone());
         self.is_dirty = dirty;
+        self.clear_reference();
         self.audio_cache = AudioBufferCache::default();
         self.stop_sample_preview();
         self.recording.session = None;
@@ -432,6 +433,7 @@ impl DawApp {
         self.clip_process = None;
         // The old import belongs to the replaced project: cancel it and clear
         // its panel so it cannot block or attach to the new project.
+        self.send_command(daw_core::Command::PreviewAudio(None));
         self.audio_to_midi.abandon();
         self.selected_track_id = self.project.tracks.first().map(|track| track.id);
         self.selected_clip = first_selected_clip(&self.project, self.selected_track_id);
@@ -441,7 +443,7 @@ impl DawApp {
         // stale Piano Roll focus would swallow Delete/arrows/Ctrl+Shift+D.
         // A project switch can also land here from the recovery dialog,
         // after the central panel already ran its tab-change focus reset.
-        self.editor_focus = if self.selected_clip.is_some() {
+        self.focus.editor = if self.selected_clip.is_some() {
             crate::EditorFocus::PianoRoll
         } else {
             crate::EditorFocus::Timeline
@@ -814,6 +816,17 @@ impl DawApp {
         self.poll_recovery(ui_time);
     }
 
+    pub(super) fn recovery_activity(&self) -> &'static str {
+        match self.files.recovery.as_ref() {
+            None => "Unavailable",
+            Some(r) if r.previous.is_some() => "Review pending",
+            Some(r) if r.writer.is_some() => "Writing",
+            Some(r) if r.last_written.is_some() => "Snapshot written",
+            Some(_) if self.is_dirty => "Pending",
+            Some(_) => "Idle",
+        }
+    }
+
     fn poll_recovery(&mut self, ui_time: f64) {
         if let Some(r) = &mut self.files.recovery
             && r.previous.is_none()
@@ -1092,7 +1105,10 @@ impl DawApp {
         });
         if let Some(choice) = choice {
             self.apply_project_guard_choice(choice, ui_time);
-        } else if modal.should_close() {
+        } else if self
+            .focus
+            .modal_should_close(&modal, crate::modal_focus::Modal::Files)
+        {
             self.files.pending_action = None;
         }
     }
@@ -1350,6 +1366,12 @@ impl DawApp {
                     &["mid", "midi"][..],
                     None,
                 ),
+                Diagnostics(_) => (
+                    "Save session diagnostics".into(),
+                    "Diagnostics",
+                    &["json"][..],
+                    Some("OverDAW-diagnostics.json".into()),
+                ),
                 ExportMidi => (
                     "Export MIDI".to_owned(),
                     "MIDI files",
@@ -1360,6 +1382,12 @@ impl DawApp {
                     "Import Audio or MIDI".to_owned(),
                     "Audio and MIDI",
                     &["wav", "flac", "mp3", "ogg", "mid", "midi"][..],
+                    None,
+                ),
+                ReferenceAudio(_) => (
+                    "Choose Reference Audio".to_owned(),
+                    "Audio files",
+                    AUDIO_EXTENSIONS,
                     None,
                 ),
                 ImportAudio => (
@@ -1459,6 +1487,7 @@ impl DawApp {
         let save_name = matches!(
             request,
             FilePicker::SaveProject { .. }
+                | FilePicker::Diagnostics(_)
                 | FilePicker::ExportMidi
                 | FilePicker::ExportWav(_)
                 | FilePicker::SaveTakeAs
@@ -1468,6 +1497,7 @@ impl DawApp {
         if save_name {
             let (suffix, accepted): (&str, &[&str]) = match request {
                 SaveProject { .. } => (".overdaw.json", &["json"]),
+                Diagnostics(_) => (".json", &["json"]),
                 ExportMidi => (".mid", &["mid", "midi"]),
                 ExportWav(format) => match format {
                     ExportFormat::Wav(_) => (".wav", &["wav"]),
@@ -1504,6 +1534,17 @@ impl DawApp {
                 self.finish_save(path, overwrite, before_action, ui_time)
             }
             ImportMidi => self.import_midi(&path, ui_time),
+            Diagnostics(bytes) => {
+                let result =
+                    check_destination(&self.project, &path, self.current_project_path.as_deref())
+                        .and_then(|()| write_atomically(&path, &bytes, overwrite));
+                match result {
+                    Ok(()) => self.set_status("Saved session diagnostics", false, ui_time),
+                    Err(err) => {
+                        self.set_status(format!("Could not save diagnostics: {err}"), true, ui_time)
+                    }
+                }
+            }
             ExportMidi => {
                 let result =
                     check_destination(&self.project, &path, self.current_project_path.as_deref())
@@ -1526,6 +1567,7 @@ impl DawApp {
             ImportMedia if extension_is(&path, &["mid", "midi"]) => {
                 self.import_midi(&path, ui_time)
             }
+            ReferenceAudio(generation) => self.load_reference(path, generation, ui_time),
             ImportAudio | ImportMedia => self.import_audio(path, ui_time),
             AudioToMidiAudio => {
                 self.audio_to_midi.set_file_path(path);
@@ -1620,6 +1662,7 @@ impl DawApp {
         let mut show_folder = false;
         let running = export.is_running();
         egui::Window::new("Export Audio")
+            .id(crate::modal_focus::Window::Export.id())
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .open(&mut open)
             .collapsible(false)
@@ -2064,7 +2107,7 @@ impl DawApp {
                                     .changed();
                             });
                             let (start_tick, end_tick) = export.config.range.bounds(&self.project);
-                            let transport = &self.project.transport;
+                            let meter = self.project.signature_map();
                             let rate = export.config.sample_rate;
                             let tempo = self.project.tempo_map();
                             let frames = tempo
@@ -2072,8 +2115,8 @@ impl DawApp {
                                 .saturating_sub(tempo.tick_to_sample(start_tick, rate));
                             ui.label(format!(
                                 "{} to {} · {:.2} s including tail",
-                                tick_to_musical_position(start_tick, transport.time_signature),
-                                tick_to_musical_position(end_tick, transport.time_signature),
+                                meter.position(start_tick),
+                                meter.position(end_tick),
                                 frames as f64 / f64::from(rate)
                                     + f64::from(export.config.tail_secs)
                             ));
@@ -2222,6 +2265,7 @@ impl DawApp {
         paths.sort_unstable();
         paths.dedup();
         egui::Window::new("Missing Media")
+            .id(crate::modal_focus::Window::MissingMedia.id())
             .open(&mut self.files.show_missing_media)
             .default_width(400.0)
             .collapsible(false)
@@ -2763,6 +2807,29 @@ mod tests {
     }
 
     #[test]
+    fn native_picker_and_recovery_block_keys_only_while_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut files = FileWorkflow {
+            active_picker: Some(ActivePicker {
+                request: FilePicker::OpenProject,
+                future: Box::pin(std::future::pending()),
+            }),
+            ..Default::default()
+        };
+        assert!(files.modal_open());
+        files.active_picker = None;
+        assert!(!files.modal_open());
+        files.recovery = Some(recovery_with_previous(
+            dir.path(),
+            dir.path().join("new.json"),
+            dir.path().join("old.json"),
+        ));
+        assert!(files.modal_open());
+        files.recovery.as_mut().unwrap().previous = None;
+        assert!(!files.modal_open());
+    }
+
+    #[test]
     fn recovery_restore_writes_new_snapshot_and_deletes_old_once() {
         let dir = tempfile::tempdir().unwrap();
         let old_path = dir.path().join("session-old.json");
@@ -3003,14 +3070,14 @@ mod tests {
         // replacing the project must do the same instead of leaving stale
         // Piano Roll focus swallowing arrangement shortcuts.
         let mut app = DawApp::new();
-        app.editor_focus = crate::EditorFocus::PianoRoll;
+        app.focus.editor = crate::EditorFocus::PianoRoll;
         assert!(!app.is_dirty);
 
         app.request_project_action(ProjectAction::New, 0.0);
 
         assert_eq!(app.project.name, "Untitled", "New was applied (clean)");
         assert_eq!(
-            app.editor_focus,
+            app.focus.editor,
             crate::EditorFocus::Timeline,
             "no clip to edit: Arrangement owns the keys"
         );

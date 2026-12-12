@@ -349,6 +349,9 @@ pub struct AudioTake {
 /// A MIDI clip placed on a track timeline.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Clip {
+    /// Optional step editor source. Ordinary MIDI notes remain the playback data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pattern: Option<Box<crate::steps::Pattern>>,
     pub id: u64,
     pub name: String,
     pub start_tick: u64,
@@ -2267,6 +2270,54 @@ impl Default for TransportState {
 /// newer version are rejected so they cannot be silently downgraded.
 pub const CURRENT_FORMAT_VERSION: u32 = 3;
 
+/// A device card operation on the active and inactive sounds.
+#[derive(Clone, Copy)]
+pub enum CompareAction {
+    Switch,
+    Copy,
+}
+
+/// Session-only A/B state. The active sound always lives in the plug-in
+/// config, so all editors and automation continue to edit it directly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceComparison {
+    pub plugin_id: String,
+    pub bundle_path: String,
+    pub active_b: bool,
+    pub inactive: std::sync::Arc<[u8]>,
+}
+
+impl DeviceComparison {
+    /// Capture the current sound before switching or overwriting the other
+    /// side. The first switch seeds both slots from the live device.
+    #[must_use]
+    pub fn apply(
+        cfg: &mut ClapPluginConfig,
+        previous: Option<&Self>,
+        action: CompareAction,
+    ) -> Self {
+        let previous = previous.filter(|state| state.matches(cfg));
+        let mut comparison = Self {
+            plugin_id: cfg.plugin_id.clone(),
+            bundle_path: cfg.bundle_path.clone(),
+            active_b: previous.is_some_and(|state| state.active_b),
+            inactive: cfg.state_blob.clone(),
+        };
+        if matches!(action, CompareAction::Switch) {
+            if let Some(previous) = previous {
+                cfg.state_blob = previous.inactive.clone();
+            }
+            comparison.active_b = !comparison.active_b;
+        }
+        comparison
+    }
+
+    #[must_use]
+    pub fn matches(&self, cfg: &ClapPluginConfig) -> bool {
+        self.plugin_id == cfg.plugin_id && self.bundle_path == cfg.bundle_path
+    }
+}
+
 /// Top-level DAW project document.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Project {
@@ -2278,6 +2329,8 @@ pub struct Project {
     /// Step changes after the base tempo at tick zero.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tempo_points: Vec<TempoPoint>,
+    #[serde(default)]
+    pub signature_points: Vec<crate::SignaturePoint>,
     /// Shared copy-on-write, so project snapshots only copy the tracks that change.
     pub tracks: Vec<Shared<Track>>,
     #[serde(default = "default_next_id")]
@@ -2310,6 +2363,9 @@ pub struct Project {
     /// MIDI Learn hardware-control mappings (at most [`MAX_MIDI_MAPPINGS`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub midi_mappings: Vec<MidiMapping>,
+    /// Undoable scratch slots keyed by (track or master, stable plug-in uid).
+    #[serde(skip)]
+    pub device_comparisons: Shared<std::collections::BTreeMap<(u64, u64), DeviceComparison>>,
 }
 
 /// A named position on the timeline.
@@ -2335,6 +2391,10 @@ impl Default for Project {
 }
 
 impl Project {
+    pub fn signature_map(&self) -> crate::SignatureMap {
+        crate::SignatureMap::new(self.transport.time_signature, &self.signature_points)
+    }
+
     pub fn tempo_map(&self) -> TempoMap {
         TempoMap::new(self.transport.bpm, &self.tempo_points)
     }
@@ -2560,6 +2620,7 @@ impl Project {
         self.transport.playing = false;
         self.transport.bpm = clamp_bpm(self.transport.bpm);
         normalize_tempo_points(&mut self.tempo_points);
+        crate::normalize_signature_points(&mut self.signature_points);
         let tempo = self.tempo_map();
         self.transport.time_signature.numerator = self.transport.time_signature.numerator.max(1);
         // Meter denominators are note values: only powers of two up to 32
@@ -2578,7 +2639,10 @@ impl Project {
         if self.transport.loop_region.end_tick <= self.transport.loop_region.start_tick {
             // Repair downward when the end would saturate at u64::MAX, so the
             // region stays valid instead of collapsing to zero length.
-            let bar_ticks = self.transport.time_signature.ticks_per_bar();
+            let bar_ticks = self
+                .signature_map()
+                .at(self.transport.loop_region.start_tick)
+                .ticks_per_bar();
             if self
                 .transport
                 .loop_region
@@ -2600,11 +2664,12 @@ impl Project {
             }
         }
         if self.transport.punch_region.punch_out && !self.transport.punch_region.is_valid() {
-            self.transport.punch_region.end_tick = self
-                .transport
-                .punch_region
-                .start_tick
-                .saturating_add(self.transport.time_signature.ticks_per_bar());
+            self.transport.punch_region.end_tick =
+                self.transport.punch_region.start_tick.saturating_add(
+                    self.signature_map()
+                        .at(self.transport.punch_region.start_tick)
+                        .ticks_per_bar(),
+                );
         }
         self.master_volume = if self.master_volume.is_finite() {
             self.master_volume.clamp(0.0, 1.5)
@@ -3972,6 +4037,7 @@ impl Project {
         }
 
         let clip = Clip {
+            pattern: None,
             trimmed_notes: Vec::new(),
             offset_ticks: 0,
             id: clip_id,
@@ -4038,6 +4104,7 @@ impl Project {
             },
             tracks: vec![track.into()],
             tempo_points: Vec::new(),
+            signature_points: Vec::new(),
             next_id,
             master_volume: default_master_volume(),
             master_delay: MasterDelayParams::default(),
@@ -4048,6 +4115,7 @@ impl Project {
             master_volume_automation: AutomationLane::default(),
             master_param_automation: Vec::new(),
             midi_mappings: Vec::new(),
+            device_comparisons: Shared::default(),
         }
     }
 
@@ -4959,10 +5027,9 @@ impl Project {
             });
     }
 
-    /// Deletes `track_id`, refusing to delete the last non-return track (a
-    /// project must keep at least one instrument track). Returns `true` if removed.
-    pub fn delete_track(&mut self, track_id: u64) -> bool {
-        let Some(pos) = self.tracks.iter().position(|t| t.id == track_id) else {
+    /// Whether deleting this track preserves the project's required tracks.
+    pub fn can_delete_track(&self, track_id: u64) -> bool {
+        let Some(track) = self.track(track_id) else {
             return false;
         };
         // Never leave the project trackless — including when the sole track
@@ -4971,12 +5038,10 @@ impl Project {
         if self.tracks.len() <= 1 {
             return false;
         }
-        if !self.tracks[pos].is_return()
-            && self.tracks.iter().filter(|t| !t.is_return()).count() <= 1
-        {
+        if !track.is_return() && self.tracks.iter().filter(|t| !t.is_return()).count() <= 1 {
             return false;
         }
-        if self.tracks[pos].kind == TrackKind::Instrument
+        if track.kind == TrackKind::Instrument
             && self
                 .tracks
                 .iter()
@@ -4986,6 +5051,18 @@ impl Project {
         {
             return false;
         }
+        true
+    }
+
+    /// Deletes `track_id`, refusing to delete the last non-return track (a
+    /// project must keep at least one instrument track). Returns `true` if removed.
+    pub fn delete_track(&mut self, track_id: u64) -> bool {
+        if !self.can_delete_track(track_id) {
+            return false;
+        }
+        let Some(pos) = self.tracks.iter().position(|t| t.id == track_id) else {
+            return false;
+        };
         self.tracks.remove(pos);
         // Drop learn mappings that target the deleted track, and send
         // mappings that point at it as their return.
@@ -5050,8 +5127,12 @@ impl Project {
                 || !t.audio_clips.is_empty()
                 || t.clips.iter().any(|c| !c.notes.is_empty())
         });
-        if !has_musical_content && let Some(signature) = imported.time_signature {
+        if !has_musical_content
+            && self.signature_points.is_empty()
+            && let Some(signature) = imported.time_signature
+        {
             self.transport.time_signature = signature;
+            self.signature_points = imported.signature_points;
         }
         if !has_musical_content
             && self.tempo_points.is_empty()
@@ -5063,7 +5144,7 @@ impl Project {
             self.retime_audio_for_tempo(&before);
         }
 
-        let bar_ticks = self.transport.time_signature.ticks_per_bar().max(1);
+        let meter = self.signature_map();
         let mut created_tracks = Vec::new();
 
         for imp_track in imported.tracks {
@@ -5073,8 +5154,8 @@ impl Project {
             let Some(tid) = self.add_track(imp_track.name) else {
                 break;
             };
-            let bars = imp_track.length_ticks.div_ceil(bar_ticks).max(1);
-            let clip_len = bars * bar_ticks;
+            let clip_len =
+                meter.bar_tick(meter.bar_index(imp_track.length_ticks.saturating_sub(1)) + 1);
             if let Some(cid) = self.add_clip(tid, "MIDI Import", 0, clip_len) {
                 for note in imp_track.notes {
                     let _ = self.add_note(
@@ -5138,6 +5219,7 @@ impl Project {
         let clip_id = self.allocate_id();
         let track = self.track_mut(track_id)?;
         track.clips.push(Clip {
+            pattern: None,
             trimmed_notes: Vec::new(),
             offset_ticks: 0,
             id: clip_id,
@@ -5887,7 +5969,7 @@ impl Project {
         if den == 0 || num == 0 {
             return 0;
         }
-        let bar_ticks = self.transport.time_signature.ticks_per_bar().max(1);
+        let meter = self.signature_map();
         let Some(clip) = self.clip_mut(track_id, clip_id) else {
             return 0;
         };
@@ -5936,7 +6018,12 @@ impl Project {
                     .saturating_mul(cycle)
                     .min(loop_max_length(cycle))
             } else {
-                max_end.div_ceil(bar_ticks) * bar_ticks
+                meter
+                    .next(
+                        clip.start_tick.saturating_add(max_end.saturating_sub(1)),
+                        GridDivision::Bar,
+                    )
+                    .saturating_sub(clip.start_tick)
             };
         }
         targeted.len()
@@ -7008,12 +7095,18 @@ impl Project {
             }
         }
         self.markers.sort_by_key(|m| m.tick);
+        for point in &mut self.signature_points {
+            if point.tick >= at_tick {
+                point.tick = point.tick.saturating_add(length_ticks);
+            }
+        }
         for point in &mut self.tempo_points {
             if point.tick >= at_tick {
                 point.tick = point.tick.saturating_add(length_ticks);
             }
         }
         normalize_tempo_points(&mut self.tempo_points);
+        crate::normalize_signature_points(&mut self.signature_points);
     }
 
     /// Ripple-deletes `[start_tick, end_tick)`: content inside is removed
@@ -7280,6 +7373,25 @@ impl Project {
                 marker.tick -= removed;
             }
         }
+        let meter = self.signature_map();
+        self.signature_points
+            .retain(|point| !(start_tick..=end_tick).contains(&point.tick));
+        for point in &mut self.signature_points {
+            if point.tick > end_tick {
+                point.tick -= removed;
+            }
+        }
+        if start_tick == 0 {
+            self.transport.time_signature = meter.at(end_tick);
+        } else if meter.at(start_tick - 1) != meter.at(end_tick)
+            || meter.floor(end_tick, GridDivision::Bar) == end_tick
+                && meter.floor(start_tick, GridDivision::Bar) != start_tick
+        {
+            self.signature_points.push(crate::SignaturePoint {
+                tick: start_tick,
+                signature: meter.at(end_tick),
+            });
+        }
         self.tempo_points
             .retain(|point| !(start_tick..end_tick).contains(&point.tick));
         for point in &mut self.tempo_points {
@@ -7288,6 +7400,7 @@ impl Project {
             }
         }
         normalize_tempo_points(&mut self.tempo_points);
+        crate::normalize_signature_points(&mut self.signature_points);
     }
 
     /// Duplicates `[start_tick, end_tick)`: inserts the section length at
@@ -7481,6 +7594,16 @@ impl Project {
                 ..m.clone()
             })
             .collect();
+        let meter = self.signature_map();
+        let signature_copies: Vec<_> = self
+            .signature_points
+            .iter()
+            .filter(|p| (start_tick..end_tick).contains(&p.tick))
+            .map(|p| crate::SignaturePoint {
+                tick: p.tick.saturating_add(len),
+                ..*p
+            })
+            .collect();
         let tempo_copies: Vec<TempoPoint> = self
             .tempo_points
             .iter()
@@ -7585,8 +7708,16 @@ impl Project {
                 bpm: start_bpm,
             });
         }
+        if meter.at(start_tick) != meter.at(end_tick - 1) {
+            self.signature_points.push(crate::SignaturePoint {
+                tick: end_tick,
+                signature: meter.at(start_tick),
+            });
+        }
+        self.signature_points.extend(signature_copies);
         self.tempo_points.extend(tempo_copies);
         normalize_tempo_points(&mut self.tempo_points);
+        crate::normalize_signature_points(&mut self.signature_points);
     }
 
     /// Flattens all project track clips into a sorted immutable [`SequenceData`] snapshot.
@@ -7835,6 +7966,7 @@ mod tests {
             duration_ticks,
         };
         Clip {
+            pattern: None,
             id: 1,
             name: "Trim".to_owned(),
             start_tick: 1_920,
@@ -9453,6 +9585,7 @@ mod tests {
     #[test]
     fn compile_sequence_enforces_clip_bounds_and_tags_ids() {
         let clip_ok = Clip {
+            pattern: None,
             trimmed_notes: Vec::new(),
             offset_ticks: 0,
             id: 10,
@@ -9508,6 +9641,7 @@ mod tests {
             color: None,
         };
         let clip_empty = Clip {
+            pattern: None,
             trimmed_notes: Vec::new(),
             offset_ticks: 0,
             id: 11,
@@ -9771,6 +9905,7 @@ mod tests {
         let imported = || ImportedMidi {
             bpm: Some(90.0),
             tempo_points: Vec::new(),
+            signature_points: Vec::new(),
             time_signature: None,
             tracks: vec![ImportedMidiTrack {
                 name: "Imported".to_owned(),
@@ -12402,6 +12537,26 @@ mod tests {
     }
 
     #[test]
+    fn region_repair_uses_the_local_meter() {
+        let mut project = Project::demo_4bar();
+        project.signature_points.push(crate::SignaturePoint {
+            tick: 3840,
+            signature: TimeSignature {
+                numerator: 3,
+                denominator: 8,
+            },
+        });
+        project.transport.loop_region.start_tick = 3840;
+        project.transport.loop_region.end_tick = 0;
+        project.transport.punch_region.punch_out = true;
+        project.transport.punch_region.start_tick = 5280;
+        project.transport.punch_region.end_tick = 0;
+        let clean = project.sanitized();
+        assert_eq!(clean.transport.loop_region.end_tick, 5280);
+        assert_eq!(clean.transport.punch_region.end_tick, 6720);
+    }
+
+    #[test]
     fn unsupported_time_signature_denominator_falls_back_to_quarters() {
         for (bad, expect) in [(3_u8, 4_u8), (0, 4), (6, 4), (64, 4), (8, 8), (32, 32)] {
             let mut project = Project::demo_4bar();
@@ -12810,6 +12965,7 @@ mod tests {
             }],
             bpm: Some(90.0),
             tempo_points: Vec::new(),
+            signature_points: Vec::new(),
             time_signature: None,
         };
         assert!(project.import_midi(imported).is_empty());

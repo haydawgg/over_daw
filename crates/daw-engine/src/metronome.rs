@@ -5,7 +5,7 @@
 
 use core::f32::consts::TAU;
 
-use daw_core::{TimeSignature, tick_to_sample};
+use daw_core::{SignatureMap, TimeSignature, tick_to_sample};
 
 use crate::sequencer::AudioRenderContext;
 
@@ -133,7 +133,7 @@ impl Metronome {
         &mut self,
         frames: usize,
         ctx: Option<AudioRenderContext<'_>>,
-        signature: TimeSignature,
+        meter: &SignatureMap,
     ) {
         let frames = frames.min(self.buf.len().saturating_sub(self.cursor));
         if frames == 0 {
@@ -170,17 +170,16 @@ impl Metronome {
         if self.enabled
             && let Some(ctx) = ctx.filter(|ctx| ctx.playing)
         {
-            next_click = Some(Self::first_beat_at_or_after(ctx, signature));
+            next_click = Some(Self::first_beat_at_or_after(ctx, meter));
         }
         for i in 0..frames {
             if let Some((beat_sample, beat_index, ctx)) = next_click
                 && ctx.start_sample + i as u64 >= beat_sample
             {
-                let per_bar = u64::from(signature.numerator.max(1));
-                self.trigger(beat_index.is_multiple_of(per_bar));
-                let following = beat_index + 1;
+                self.trigger(meter.position(meter.beat_tick(beat_index)).beat == 1);
+                let following = beat_index.saturating_add(1);
                 next_click = Some((
-                    ctx.tick_to_sample(following * signature.ticks_per_beat().max(1)),
+                    ctx.tick_to_sample(meter.beat_tick(following)),
                     following,
                     ctx,
                 ));
@@ -205,19 +204,18 @@ impl Metronome {
         }
     }
 
-    fn first_beat_at_or_after(
-        ctx: AudioRenderContext<'_>,
-        signature: TimeSignature,
-    ) -> (u64, u64, AudioRenderContext<'_>) {
-        let tpb = signature.ticks_per_beat().max(1);
-        let mut beat = ctx
+    fn first_beat_at_or_after<'a>(
+        ctx: AudioRenderContext<'a>,
+        meter: &SignatureMap,
+    ) -> (u64, u64, AudioRenderContext<'a>) {
+        let tick = ctx
             .tempo_map
-            .sample_to_tick_floor(ctx.start_sample, ctx.sample_rate)
-            / tpb;
-        let mut sample = ctx.tick_to_sample(beat * tpb);
-        while sample < ctx.start_sample {
-            beat += 1;
-            sample = ctx.tick_to_sample(beat * tpb);
+            .sample_to_tick_floor(ctx.start_sample, ctx.sample_rate);
+        let mut beat = meter.beat_index(tick);
+        let mut sample = ctx.tick_to_sample(meter.beat_tick(beat));
+        if sample < ctx.start_sample {
+            beat = beat.saturating_add(1);
+            sample = ctx.tick_to_sample(meter.beat_tick(beat));
         }
         (sample, beat, ctx)
     }
@@ -282,7 +280,7 @@ mod tests {
             let n = m
                 .count_in_remaining()
                 .map_or(4800, |r| (r as usize).min(4800));
-            m.render(n, None, TimeSignature::FOUR_FOUR);
+            m.render(n, None, &SignatureMap::new(TimeSignature::FOUR_FOUR, &[]));
             if m.take_count_in_finished() {
                 finished_at = Some(block * 4800 + n);
             }
@@ -290,6 +288,34 @@ mod tests {
         }
         assert_eq!(finished_at, Some(48_000));
         assert_eq!(onsets(&rendered), vec![0, 24_000]);
+    }
+
+    #[test]
+    fn playback_crosses_a_meter_change_inside_a_block() {
+        let tempo = TempoMap::constant(120.0);
+        let ctx = AudioRenderContext {
+            start_sample: 0,
+            playing: true,
+            loop_region: LoopRegion::default(),
+            tempo_map: &tempo,
+            sample_rate: 48000,
+        };
+        let meter = SignatureMap::new(
+            TimeSignature::default(),
+            &[daw_core::SignaturePoint {
+                tick: 1440,
+                signature: TimeSignature {
+                    numerator: 3,
+                    denominator: 8,
+                },
+            }],
+        );
+        let mut m = Metronome::new(48000, 60000, 0);
+        m.set_params(true, 1.0);
+        m.begin_block(60000);
+        m.render(60000, Some(ctx), &meter);
+        assert_eq!(onsets(&m.buf), vec![0, 24000, 36000, 48000]);
+        assert_eq!(m.buf[1], m.buf[36001]);
     }
 
     #[test]
@@ -314,7 +340,11 @@ mod tests {
         };
         let mut m = Metronome::new(sr, 8192, 0);
         m.begin_block(8000);
-        m.render(8000, Some(ctx), TimeSignature::FOUR_FOUR);
+        m.render(
+            8000,
+            Some(ctx),
+            &SignatureMap::new(TimeSignature::FOUR_FOUR, &[]),
+        );
         assert!(m.buf[..8000].iter().all(|s| *s == 0.0));
 
         m.set_params(true, 1.0);
@@ -327,7 +357,7 @@ mod tests {
                     start_sample: ctx.start_sample + block * 8000,
                     ..ctx
                 }),
-                TimeSignature::FOUR_FOUR,
+                &SignatureMap::new(TimeSignature::FOUR_FOUR, &[]),
             );
             rendered.extend_from_slice(&m.buf[..8000]);
         }
@@ -344,7 +374,11 @@ mod tests {
         let mut left = vec![0.0_f32; 4_000];
         let mut right = vec![0.0_f32; 4_000];
         m.begin_block(4_000);
-        m.render(4_000, None, TimeSignature::FOUR_FOUR);
+        m.render(
+            4_000,
+            None,
+            &SignatureMap::new(TimeSignature::FOUR_FOUR, &[]),
+        );
         m.mix_into(&mut left, &mut right, 4_000, 700);
         assert_eq!(onsets(&left), vec![700]);
         assert_eq!(left, right);
@@ -352,7 +386,11 @@ mod tests {
         assert_eq!(m.count_in_beats_left(), 2);
         for _ in 0..5 {
             m.begin_block(4_000);
-            m.render(4_000, None, TimeSignature::FOUR_FOUR);
+            m.render(
+                4_000,
+                None,
+                &SignatureMap::new(TimeSignature::FOUR_FOUR, &[]),
+            );
         }
         assert_eq!(m.count_in_beats_left(), 1);
     }

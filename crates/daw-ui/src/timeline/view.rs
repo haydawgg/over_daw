@@ -1,0 +1,735 @@
+use super::*;
+
+impl TimelineView {
+    /// Renders the arrangement toolbar, pinned ruler, track gutter, and scrollable clip canvas.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        project: &mut Project,
+        audio_cache: &AudioBufferCache,
+        selected_track_id: &mut Option<u64>,
+        selected_clip: &mut Option<SelectedClip>,
+        editor_focus: &mut EditorFocus,
+        playhead_tick: u64,
+        total_display_bars: u32,
+        recording_preview: Option<(u64, u64, u64)>,
+        command: Option<Id>,
+    ) -> TimelineOutput {
+        let mut out = TimelineOutput::default();
+        let pane_top = ui.cursor().top();
+        let meter = project.signature_map();
+        let tempo = project.tempo_map();
+        let ticks_per_beat = project.transport.time_signature.ticks_per_beat().max(1);
+        self.apply_wheel_zoom(ui, ticks_per_beat);
+        self.sync_selection(project, *selected_track_id, *selected_clip);
+        self.automation_lanes.retain(|id, params| {
+            let Some(track) = project.track(*id) else {
+                return false;
+            };
+            params.retain(|param| param.exists(project, track));
+            !params.is_empty()
+        });
+        if self.auto_drag.is_some_and(|d| {
+            !self
+                .automation_lanes
+                .get(&d.track_id)
+                .is_some_and(|params| params.contains(&d.param))
+        }) {
+            self.auto_drag = None;
+        }
+        let mut actions: Vec<ClipAction> = Vec::new();
+
+        let release = ui.input(|input| input.pointer.primary_released());
+        if !release && !ui.input(|i| i.pointer.primary_down()) {
+            self.drag = TimelineDrag::None;
+            self.auto_drag = None;
+            self.last_ruler_seek = None;
+        }
+        self.file_drop_target = None;
+        self.file_drop_new_track_tick = None;
+        self.hover_hint = None;
+
+        // Toolbar row.
+        let view_width = ui.available_width();
+        ui.horizontal_wrapped(|ui| {
+            if theme::editor_heading(ui, "Arrangement", *editor_focus == EditorFocus::Timeline)
+                .clicked()
+            {
+                *editor_focus = EditorFocus::Timeline;
+            }
+            ui.add_space(6.0);
+
+            let can_add_track = project.tracks.len() < MAX_TRACKS;
+            // Ctrl+T works from any pane; the piano keys ignore Ctrl chords.
+            let add_track_shortcut = can_add_track
+                && crate::modal_focus::shortcuts_allowed(ui.ctx())
+                && Id::AddTrack.consume(ui.ctx());
+            if ui
+                .add_enabled(
+                    can_add_track,
+                    Button::new("Track")
+                        .with_icon(Icon::Plus)
+                        .small()
+                        .tooltip(crate::CommandId::AddTrack.hint(ui.ctx(),"Add a track")),
+                )
+                .on_disabled_hover_text(format!("Maximum {MAX_TRACKS} tracks reached"))
+                .clicked()
+                || add_track_shortcut
+            {
+                add_track(
+                    project,
+                    &mut out,
+                    selected_track_id,
+                    selected_clip,
+                    editor_focus,
+                );
+            }
+
+            let (template_button, ()) = ui
+                .add_enabled_ui(can_add_track, |ui| {
+                    let (response, _) = theme::menu_button(
+                        ui,
+                        Button::new("From Template")
+                            .small()
+                            .tooltip("Add a track from a saved track template"),
+                        |ui| {
+                            if self.track_templates.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(
+                                        "No templates yet. Right-click a track header and \
+                                         choose “Save as Track Template”.",
+                                    )
+                                    .color(theme::palette::TEXT_MUTED),
+                                );
+                            }
+                            for template in &self.track_templates {
+                                if ui.button(&template.name).clicked() {
+                                    out.add_template = Some(template.path.clone());
+                                    ui.close();
+                                }
+                            }
+                        },
+                    );
+                    (response, ())
+                })
+                .inner;
+            if template_button.clicked() {
+                out.refresh_templates = true;
+            }
+
+            if ui
+                .add_enabled(
+                    selected_track_id.is_some(),
+                    Button::new("Clip").with_icon(Icon::Plus).small().tooltip(
+                        "Create a 2-bar MIDI clip at the playhead (or double-click a lane)",
+                    ),
+                )
+                .clicked()
+                && let Some(tid) = *selected_track_id
+            {
+                let start_tick = meter.floor(playhead_tick, self.snap);
+                let len=meter.shift_bars(start_tick,2).saturating_sub(start_tick);
+                let clip_count = project.track(tid).map_or(0, |t| t.clips.len());
+                if let Some(cid) =
+                    project.add_clip(tid, format!("Clip {}", clip_count + 1), start_tick, len)
+                {
+                    *selected_clip = Some(SelectedClip::Midi(cid));
+                    *editor_focus = EditorFocus::PianoRoll;
+                    out.sequence_dirty = true;
+                    out.discrete_edited = true;
+                }
+            }
+
+            if ui.add_enabled(self.can_add_pattern, Button::new("Steps").with_icon(Icon::Plus).small()
+                .tooltip("Create a step pattern on this drum instrument or a new Drums track")).clicked() {
+                out.new_pattern = true;
+            }
+            if ui
+                .add_enabled(
+                    selected_track_id.is_some(),
+                    Button::new("Audio…")
+                        .with_icon(Icon::Plus)
+                        .small()
+                        .tooltip("Import a WAV, FLAC, MP3, or OGG file onto the selected track"),
+                )
+                .clicked()
+            {
+                *editor_focus = EditorFocus::Timeline;
+                out.open_audio_import_modal = true;
+            }
+
+            ui.add_space(10.0);
+            theme::Dropdown::new(
+                "arrangement_snap",
+                match self.snap {
+                    GridDivision::Bar => "Bar",
+                    GridDivision::Beat => "Beat",
+                    _ => "Off",
+                },
+            )
+            .small()
+            .width(62.0)
+            .tooltip("Snap edits to the grid")
+            .show(ui, |ui| {
+                for (div, label) in [
+                    (GridDivision::Bar, "Bar"),
+                    (GridDivision::Beat, "Beat"),
+                    (GridDivision::Off, "Off"),
+                ] {
+                    if ui.selectable_value(&mut self.snap, div, label).clicked() {
+                        ui.close();
+                    }
+                }
+            });
+            ui.add_space(10.0);
+            if ui
+                .add(
+                    Button::icon(Icon::Minus)
+                        .small()
+                        .kind(Kind::Ghost)
+                        .tooltip("Zoom out (Ctrl+scroll)"),
+                )
+                .clicked()
+            {
+                self.pixels_per_beat = (self.pixels_per_beat / 1.25).clamp(0.01, 160.0);
+            }
+            if ui
+                .add(
+                    Button::icon(Icon::Plus)
+                        .small()
+                        .kind(Kind::Ghost)
+                        .tooltip("Zoom in (Ctrl+scroll)"),
+                )
+                .clicked()
+            {
+                self.pixels_per_beat = (self.pixels_per_beat * 1.25).clamp(0.01, 160.0);
+            }
+            if ui
+                .add(Button::icon(Icon::Fit).small().kind(Kind::Ghost).tooltip(
+                    if self.selection.is_empty() {
+                        "Fit the whole song"
+                    } else {
+                        "Fit the selected clips (deselect to fit the whole song)"
+                    },
+                ))
+                .clicked()
+            {
+                let gutter = (view_width * 0.22).clamp(144.0, 190.0);
+                let width = view_width - gutter - 6.0;
+                let ticks_per_beat = project.transport.time_signature.ticks_per_beat().max(1);
+                match clipboard::group_span(project, &self.selection) {
+                    Some((start, end)) if end > start => {
+                        // Leave a little room on both sides of the selection.
+                        let beats = (end - start) as f32 / ticks_per_beat as f32;
+                        self.pixels_per_beat = (width * 0.9 / beats).clamp(0.01, 160.0);
+                        let margin =
+                            (width * 0.05 / self.pixels_per_beat * ticks_per_beat as f32) as u64;
+                        self.pending_scroll_tick = Some(start.saturating_sub(margin));
+                    }
+                    _ => {
+                        let beats =
+                            meter.bar_tick(u64::from(total_display_bars.max(1))) as f32 / ticks_per_beat as f32;
+                        self.pixels_per_beat = (width / beats).clamp(0.01, 160.0);
+                        self.pending_scroll_tick = Some(0);
+                    }
+                }
+            }
+            if ui
+                .add(
+                    Button::new("Follow")
+                        .small()
+                        .toggled(self.follow_playhead, role::ACCENT, OnStyle::Tint)
+                        .tooltip("Scroll to keep the playhead in view while playing"),
+                )
+                .clicked()
+            {
+                self.follow_playhead = !self.follow_playhead;
+            }
+            if ui
+                .add(
+                    Button::new("Auto Follow")
+                        .small()
+                        .toggled(self.auto_follow, role::ACCENT, OnStyle::Tint)
+                        .tooltip(
+                            "Automation points move, duplicate, and delete along with their clips",
+                        ),
+                )
+                .clicked()
+            {
+                self.auto_follow = !self.auto_follow;
+            }
+            theme::segmented_with_tips(
+                ui,
+                "auto_write_mode",
+                &mut self.auto_write_mode,
+                &[
+                    (AutoWriteMode::Read, "Read"),
+                    (AutoWriteMode::Touch, "Touch"),
+                    (AutoWriteMode::Latch, "Latch"),
+                ],
+                &[
+                    "Automation lanes play back as written",
+                    "Write automation while dragging faders/knobs during playback; release ramps back",
+                    "Write automation during playback and keep writing the held value after release, until stop",
+                ],
+                theme::Size::Small,
+            );
+            if self.auto_write_mode == AutoWriteMode::Touch {
+                ui.add(
+                    egui::DragValue::new(&mut self.touch_return_ms)
+                        .range(0.0..=2_000.0)
+                        .speed(5.0)
+                        .suffix(" ms"),
+                )
+                .on_hover_text(
+                    "Touch return time: how long a released control glides back to the \
+                     automation underneath (or to where it was before you touched it)",
+                );
+            }
+            if ui
+                .add(
+                    Button::new(format!("Rows {}", ["S", "M", "L"][self.row_height_index]))
+                        .small()
+                        .tooltip("Track height: click to cycle small, medium, and large"),
+                )
+                .clicked()
+            {
+                self.row_height_index = (self.row_height_index + 1) % ROW_HEIGHTS.len();
+            }
+            ui.add_space(10.0);
+            let group_len = self.selection.len();
+            let group = self.selection.clone();
+            let label = if group_len > 1 {
+                format!("Actions ({group_len})")
+            } else {
+                "Actions".to_owned()
+            };
+            theme::menu_button(ui, Button::new(label).small(), |ui| {
+                ui.set_min_width(230.0);
+                let action = if let (Some(track), Some(clip)) = (*selected_track_id, *selected_clip)
+                {
+                    clip_menu(
+                        ui,
+                        project,
+                        audio_cache,
+                        track,
+                        clip,
+                        playhead_tick,
+                        self.snap,
+                        &group,
+                    )
+                } else {
+                    ui.weak("Select a clip to edit it.");
+                    selected_track_id.and_then(|track| {
+                        paste_menu_item(
+                            ui,
+                            track,
+                            meter.floor(playhead_tick, self.snap),
+                            "Paste at Playhead",
+                        )
+                    })
+                };
+                ui.separator();
+                let select_all = ui
+                    .add(
+                        egui::Button::new("Select All Clips")
+                            .shortcut_text(crate::CommandId::SelectAll.shortcut(ui.ctx())),
+                    )
+                    .clicked();
+                ui.separator();
+                let loop_region = project.transport.loop_region;
+                let loop_ok = loop_region.enabled && loop_region.is_valid();
+                let mut section_action: Option<ClipAction> = None;
+                for (id, section) in section_commands() {
+                    let label = id.menu_label();
+                    if ui
+                        .add_enabled(loop_ok, egui::Button::new(label))
+                        .on_disabled_hover_text("Enable and set a loop region first")
+                        .clicked()
+                    {
+                        section_action = Some(section);
+                    }
+                }
+                if let Some(action) = action
+                    .or(section_action)
+                    .or(select_all.then_some(ClipAction::SelectAll))
+                {
+                    actions.push(action);
+                    ui.close();
+                }
+            });
+        });
+
+        ui.add_space(4.0);
+
+        // Markers get their own strip under the bar numbers.
+        let ruler_height = if project.markers.is_empty() {
+            24.0_f32
+        } else {
+            34.0
+        } + if project.tempo_points.is_empty() {
+            0.0
+        } else {
+            12.0
+        };
+        let lane_height = self.row_height();
+        let gutter_width = (ui.available_width() * 0.22).clamp(144.0, 190.0);
+
+        let canvas_bars = total_display_bars.saturating_add(2).max(8);
+        let canvas_ticks = meter.bar_tick(u64::from(canvas_bars));
+        let canvas_width =
+            (canvas_ticks as f32 * self.pixels_per_beat / ticks_per_beat as f32).max(400.0);
+        let px_per_tick = self.pixels_per_beat / (ticks_per_beat as f32);
+
+        // 1. Reserve pinned Header + Bar/Beat Ruler row ABOVE vertical scroll.
+        let mut ruler_viewport_rect = egui::Rect::NOTHING;
+        let mut ruler_resp_opt = None;
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let (spacer_rect, _) = ui
+                .allocate_exact_size(egui::vec2(gutter_width, ruler_height), egui::Sense::hover());
+            ui.painter()
+                .rect_filled(spacer_rect, 0.0, egui::Color32::from_rgb(26, 30, 38));
+            ui.painter().text(
+                egui::pos2(spacer_rect.left() + 8.0, spacer_rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                "TRACKS",
+                egui::FontId::proportional(9.5),
+                theme::palette::TEXT_FAINT,
+            );
+            let master_button = egui::Rect::from_center_size(
+                egui::pos2(spacer_rect.right() - 84.0, spacer_rect.center().y),
+                egui::vec2(54.0, 20.0),
+            );
+            if ui
+                .put(
+                    master_button,
+                    Button::new("Master")
+                        .small()
+                        .toggled(
+                            self.show_master_automation,
+                            AutoParam::Volume.color(),
+                            OnStyle::Tint,
+                        )
+                        .tooltip("Show master volume and master plug-in automation lanes"),
+                )
+                .clicked()
+            {
+                self.show_master_automation = !self.show_master_automation;
+            }
+            let tempo_button = egui::Rect::from_center_size(
+                egui::pos2(spacer_rect.right() - 26.0, spacer_rect.center().y),
+                egui::vec2(46.0, 20.0),
+            );
+            if ui
+                .put(
+                    tempo_button,
+                    Button::new("Tempo")
+                        .small()
+                        .toggled(self.tempo_lane.visible, role::ACCENT, OnStyle::Tint)
+                        .tooltip("Show tempo and meter changes"),
+                )
+                .clicked()
+            {
+                self.tempo_lane.visible = !self.tempo_lane.visible;
+            }
+
+            let ruler_w = ui.available_width().max(120.0);
+            let (r_rect, r_resp) = ui.allocate_exact_size(
+                egui::vec2(ruler_w, ruler_height),
+                egui::Sense::click_and_drag(),
+            );
+            r_resp.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::Role::Button,
+                    true,
+                    "Arrangement ruler: click to move the playhead",
+                )
+            });
+            ruler_viewport_rect = r_rect;
+            ruler_resp_opt = Some(r_resp.on_hover_text(
+                "Click or drag to move the playhead · drag a loop edge to resize the loop
+Shift+drag: draw a new loop · right-click: add a marker (or press M)",
+            ));
+        });
+
+        let tempo_response = self.tempo_lane.visible.then(|| {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                let (name_rect, _) = ui.allocate_exact_size(
+                    egui::vec2(gutter_width, tempo_lane::HEIGHT),
+                    egui::Sense::hover(),
+                );
+                ui.painter()
+                    .rect_filled(name_rect, 0.0, theme::palette::BG0);
+                ui.painter().text(
+                    name_rect.left_center() + egui::vec2(8.0, 0.0),
+                    egui::Align2::LEFT_CENTER,
+                    "Tempo",
+                    egui::FontId::proportional(11.0),
+                    theme::palette::TEXT_MUTED,
+                );
+                ui.allocate_exact_size(
+                    egui::vec2(ruler_viewport_rect.width(), tempo_lane::HEIGHT),
+                    egui::Sense::click_and_drag(),
+                )
+                .1
+                .on_hover_text(
+                    "Double-click to add or edit a tempo change. Drag a point to move it.",
+                )
+            })
+            .inner
+        });
+
+        let meter_response = self.tempo_lane.visible.then(|| {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                let (name_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(gutter_width, 22.0), egui::Sense::hover());
+                ui.painter()
+                    .rect_filled(name_rect, 0.0, theme::palette::BG0);
+                ui.painter().text(
+                    name_rect.left_center() + egui::vec2(8.0, 0.0),
+                    egui::Align2::LEFT_CENTER,
+                    "Meter",
+                    egui::FontId::proportional(11.0),
+                    theme::palette::TEXT_MUTED,
+                );
+                ui.allocate_exact_size(
+                    egui::vec2(ruler_viewport_rect.width(), 22.0),
+                    egui::Sense::click_and_drag(),
+                )
+                .1
+                .on_hover_text("Right-click a bar to set its meter or remove a change.")
+            })
+            .inner
+        });
+
+        // 2. Vertically scrollable Track Gutter + Horizontally scrollable Track Lanes.
+        let mut h_scroll_x = 0.0_f32;
+        let mut lanes_viewport = egui::Rect::NOTHING;
+        #[cfg(test)]
+        {
+            self.last_track_header_rects.clear();
+            self.last_lane_rects.clear();
+        }
+        let mut horizontal_scroll = egui::ScrollArea::horizontal()
+            .id_salt("timeline_horizontal_scroll")
+            .auto_shrink([false, false]);
+        if let Some(tick) = self.pending_scroll_tick.take().or_else(|| {
+            let (start, end) = self.viewport_ticks?;
+            (self.follow_playhead
+                && project.transport.playing
+                && (playhead_tick < start || playhead_tick >= end))
+                .then_some(playhead_tick)
+        }) {
+            horizontal_scroll =
+                horizontal_scroll.horizontal_scroll_offset(tick as f32 * px_per_tick);
+        }
+
+        let grid = Grid {
+            meter: &meter,
+            canvas_ticks,
+            ticks_per_beat,
+            px_per_tick,
+            playhead_tick,
+            release,
+        };
+        let mut frame = TimelineFrame {
+            project,
+            selected_track_id,
+            selected_clip,
+            editor_focus,
+            out: &mut out,
+            actions: &mut actions,
+            rename_rect: None,
+            clip_has_focus: false,
+        };
+        egui::ScrollArea::vertical()
+            .id_salt("timeline_vertical_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    // Left Track Gutter.
+                    ui.vertical(|ui| {
+                        self.draw_gutter(ui, &mut frame, gutter_width, lane_height);
+                    });
+
+                    // Right Horizontally Scrollable Track Lanes.
+                    let h_out = horizontal_scroll.show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            self.draw_canvas(
+                                ui,
+                                &mut frame,
+                                grid,
+                                &tempo,
+                                audio_cache,
+                                recording_preview,
+                                canvas_width,
+                                lane_height,
+                            );
+                        });
+                    });
+                    h_scroll_x = h_out.state.clamped_offset().x;
+                    lanes_viewport = h_out.inner_rect;
+                });
+            });
+
+        self.draw_ruler(
+            ui,
+            &mut frame,
+            grid,
+            ruler_viewport_rect,
+            ruler_resp_opt,
+            tempo_response,
+            h_scroll_x,
+            lanes_viewport,
+            canvas_ticks,
+            meter_response,
+        );
+        let clip_has_focus = frame.clip_has_focus;
+        let rename_rect = frame.rename_rect;
+
+        match command {
+            Some(Id::DeleteTrack) => out.deleted_track_id = *selected_track_id,
+            Some(Id::SaveTrackTemplate) => out.save_template_track_id = *selected_track_id,
+            Some(Id::HideAutomation) => {
+                if let Some(track) = *selected_track_id {
+                    self.automation_lanes.remove(&track);
+                }
+            }
+            Some(id @ (Id::MoveTrackUp | Id::MoveTrackDown)) => {
+                if let Some(track) = *selected_track_id
+                    && let Some(to) = super::actions::track_destination(project, track, id)
+                {
+                    out.discrete_edited |= project.move_track(track, to);
+                }
+            }
+            Some(id) => {
+                if let Some(action) = self.command_action(
+                    id,
+                    ui.ctx(),
+                    project,
+                    *selected_track_id,
+                    *selected_clip,
+                    playhead_tick,
+                ) {
+                    actions.push(action);
+                }
+            }
+            None => {}
+        }
+        // Delete selected MIDI or audio clip on Delete/Backspace when timeline has exclusive focus.
+        let owns_shortcuts =
+            editor_focus.owns_shortcuts(EditorFocus::Timeline, ui.ctx(), clip_has_focus);
+        if owns_shortcuts {
+            if Id::DuplicateTrack.consume(ui.ctx())
+                && let Some(track) = *selected_track_id
+            {
+                out.duplicate_track_id = Some(track);
+            }
+            if Id::AddMarker.pressed(ui) {
+                project.add_marker(playhead_tick);
+                out.discrete_edited = true;
+                out.status =
+                    Some("Added a marker at the playhead (drag its flag to move it)".to_owned());
+            }
+            for (id, forward) in [(Id::PreviousMarker, false), (Id::NextMarker, true)] {
+                if !theme::slider_has_focus(ui.ctx())
+                    && id.consume(ui.ctx())
+                    && let Some(marker) = project.adjacent_marker(playhead_tick, forward)
+                {
+                    out.seek_tick = Some(marker.tick);
+                }
+            }
+            let edit = crate::clipboard::edit_shortcuts(ui);
+            let delete = Id::Delete.pressed(ui);
+            let has_selection = !self.selection.is_empty();
+            if edit.select_all {
+                actions.push(ClipAction::SelectAll);
+            } else if has_selection && edit.cut {
+                actions.push(ClipAction::Cut);
+            } else if has_selection && edit.copy {
+                actions.push(ClipAction::Copy);
+            } else if has_selection && delete {
+                actions.push(ClipAction::Delete);
+            } else if has_selection && edit.duplicate {
+                actions.push(ClipAction::Duplicate);
+            } else if has_selection && edit.loop_selection {
+                actions.push(ClipAction::LoopSelection);
+            } else if self.selection.len() == 1 && edit.split {
+                actions.push(ClipAction::Split);
+            } else if self.selection.len() > 1 && Id::Join.consume(ui.ctx()) {
+                actions.push(ClipAction::Join);
+            } else if has_selection && Id::MuteClip.pressed(ui) {
+                actions.push(ClipAction::ToggleMute);
+            } else if Id::Rename.pressed(ui) {
+                // F2 renames the one selected clip, otherwise the selected track.
+                if self.selection.len() == 1 {
+                    actions.push(ClipAction::Rename);
+                } else if let Some(track) =
+                    selected_track_id.and_then(|id| project.tracks.iter().find(|t| t.id == id))
+                {
+                    self.renaming = Some((track.id, track.name.clone(), false));
+                }
+            }
+            if let (Some(item), Some(track)) = (edit.paste, *selected_track_id) {
+                actions.push(ClipAction::Paste {
+                    track,
+                    tick: meter.floor(playhead_tick, self.snap),
+                    item,
+                });
+            }
+        }
+        for action in actions {
+            self.apply_clip_action(
+                ui,
+                project,
+                action,
+                selected_track_id,
+                selected_clip,
+                playhead_tick,
+                &mut out,
+            );
+        }
+        if owns_shortcuts && !theme::slider_has_focus(ui.ctx()) {
+            if selected_clip.is_some() && Id::EditClip.pressed(ui) {
+                out.open_clip_editor = true;
+            }
+            self.navigate_clips(
+                ui,
+                project,
+                selected_track_id,
+                selected_clip,
+                playhead_tick,
+                &meter,
+                &mut out,
+            );
+        }
+
+        // Clip moves and trims only change the project on release. Holding them as a gesture
+        // takes the undo snapshot once at the start instead of cloning the project every
+        // frame of the drag.
+        if !release
+            && matches!(
+                self.drag,
+                TimelineDrag::Moving { .. }
+                    | TimelineDrag::Trimming { .. }
+                    | TimelineDrag::Slip { .. }
+            )
+        {
+            out.gesture_active = true;
+        }
+        if release {
+            self.drag = TimelineDrag::None;
+        }
+
+        self.take_pill_rects = std::mem::take(&mut self.take_pill_rects_next);
+        self.show_take_menu(ui, project, &mut out);
+        self.show_clip_rename(ui, project, rename_rect, &mut out);
+        theme::pane_focus_frame(ui, pane_top, *editor_focus == EditorFocus::Timeline);
+        out
+    }
+}

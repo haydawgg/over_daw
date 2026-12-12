@@ -2159,32 +2159,38 @@ impl Widget for Slider<'_> {
                         response.id.value(),
                     );
                 });
-                let steps: f32 = ui.input_mut(|i| {
+                let (presses, fine) = ui.input_mut(|i| {
                     let modifiers = i.modifiers;
                     if modifiers.command || modifiers.ctrl || modifiers.alt {
-                        return 0.0;
+                        return (0, false);
                     }
-                    let unit = if modifiers.shift { 0.2 } else { 1.0 };
-                    let mut steps = 0.0;
-                    for key in [egui::Key::ArrowRight, egui::Key::ArrowUp] {
-                        if i.consume_key(modifiers, key) {
-                            steps += unit;
-                        }
-                    }
-                    for key in [egui::Key::ArrowLeft, egui::Key::ArrowDown] {
-                        if i.consume_key(modifiers, key) {
-                            steps -= unit;
-                        }
-                    }
-                    steps
+                    let mut count = |key| i.count_and_consume_key(modifiers, key) as i32;
+                    let presses = count(egui::Key::ArrowRight) + count(egui::Key::ArrowUp)
+                        - count(egui::Key::ArrowLeft)
+                        - count(egui::Key::ArrowDown);
+                    (presses, modifiers.shift)
                 });
-                if steps != 0.0 {
+                if presses != 0 {
                     if let Some(step) = self.step.filter(|s| *s > 0.0) {
-                        *self.value += stepped_nudge(steps, step, self.range.clone());
+                        let id = response.id.with("fine_steps");
+                        let delta = ui.ctx().data_mut(|d| {
+                            let carry = d.get_temp_mut_or_default::<f32>(id);
+                            stepped_nudge(presses, fine, step, self.range.clone(), carry)
+                        });
+                        *self.value += delta;
                     } else {
-                        *self.value = self.denormalize(self.to_norm(*self.value) + steps * 0.01);
+                        let unit = if fine { 0.002 } else { 0.01 };
+                        *self.value =
+                            self.denormalize(self.to_norm(*self.value) + presses as f32 * unit);
                     }
                 }
+            }
+            if response.lost_focus()
+                || response.is_pointer_button_down_on()
+                || response.double_clicked()
+            {
+                ui.ctx()
+                    .data_mut(|d| d.remove::<f32>(response.id.with("fine_steps")));
             }
             let (lo, hi) = (*self.range.start(), *self.range.end());
             if let Some(step) = self.step.filter(|s| *s > 0.0) {
@@ -2663,16 +2669,27 @@ pub fn pulse(ctx: &egui::Context, hz: f64) -> f32 {
     (0.5 + 0.5 * (t * std::f64::consts::TAU).cos()) as f32
 }
 
-/// Keyboard nudge for a stepped slider: the same share of the range as an
-/// unstepped slider (1% per arrow press, 0.2% with Shift), rounded to whole
-/// steps but never less than one step, so Shift is finer than a plain press
-/// on large ranges, several presses in one frame all count, and a press can
-/// never round back to no movement on small ranges.
-fn stepped_nudge(steps: f32, step: f32, range: std::ops::RangeInclusive<f32>) -> f32 {
-    let span = (range.end() - range.start()).abs();
-    let whole = (steps * 0.01 * span / step).round();
-    let whole = if whole == 0.0 { steps.signum() } else { whole };
-    whole * step
+/// Shift moves at one fifth speed. Keep fractions on this focused
+/// slider until they make a legal whole step for the plug-in.
+fn stepped_nudge(
+    presses: i32,
+    fine: bool,
+    step: f32,
+    range: std::ops::RangeInclusive<f32>,
+    carry: &mut f32,
+) -> f32 {
+    let normal = ((range.end() - range.start()).abs() * 0.01 / step)
+        .round()
+        .max(1.0);
+    let units = normal * presses as f32;
+    if !fine {
+        *carry = 0.;
+        return units * step;
+    }
+    // Work in fifths, so five taps always give exactly one normal tap.
+    let fifths = *carry + units;
+    *carry = fifths % 5.;
+    (fifths / 5.).trunc() * step
 }
 
 #[cfg(test)]
@@ -2914,15 +2931,16 @@ mod tests {
 
     #[test]
     fn stepped_slider_nudges_respect_shift_and_press_count() {
-        // Small range: every press is at least one step, Shift included.
-        assert_eq!(stepped_nudge(1.0, 1.0, 0.0..=8.0), 1.0);
-        assert_eq!(stepped_nudge(0.2, 1.0, 0.0..=8.0), 1.0);
-        assert_eq!(stepped_nudge(-0.2, 1.0, 0.0..=8.0), -1.0);
-        // Large range: Shift is finer than a plain press.
-        assert_eq!(stepped_nudge(1.0, 1.0, 0.0..=1000.0), 10.0);
-        assert_eq!(stepped_nudge(0.2, 1.0, 0.0..=1000.0), 2.0);
-        // Two presses in one frame move twice as far.
-        assert_eq!(stepped_nudge(2.0, 1.0, 0.0..=1000.0), 20.0);
-        assert_eq!(stepped_nudge(0.4, 1.0, 0.0..=8.0), 1.0);
+        let mut carry = 0.;
+        let mut small = |n, fine| stepped_nudge(n, fine, 1., 0.0..=8., &mut carry);
+        assert_eq!(small(1, true), 0.);
+        assert_eq!(small(3, true), 0.);
+        assert_eq!(small(1, true), 1.);
+        assert_eq!(small(-5, true), -1.);
+        assert_eq!(small(4, true), 0.);
+        assert_eq!(small(2, false), 2.);
+        assert_eq!(small(1, true), 0.);
+        assert_eq!(stepped_nudge(1, true, 1., 0.0..=1000., &mut carry), 2.);
+        assert_eq!(stepped_nudge(-2, false, 1., 0.0..=1000., &mut carry), -20.);
     }
 }

@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 
-use daw_core::{AudioClip, DecodedAudio, MAX_TRACKS, Project, TempoMap, TimeSignature, Track};
+use daw_core::{AudioClip, DecodedAudio, MAX_TRACKS, Project, SignatureMap, TempoMap, Track};
 use daw_engine::{ExportConfig, WavFormat, decode_audio_file};
 use eframe::egui;
 use tempfile::TempPath;
@@ -21,17 +21,19 @@ pub(crate) enum TrackRenderAction {
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum TrackRenderMode {
     Bounce,
+    BounceInPlace,
     Freeze,
 }
 
 pub(crate) struct TrackRenderJob {
+    project_generation: u64,
     source: Track,
     /// Snapshots of every track in the render's audible closure
     /// (tapped track plus transitive bus/send/sidechain dependencies),
     /// so an edit to any of them mid-render discards the stale result.
     dependencies: Vec<Track>,
     tempo: TempoMap,
-    signature: TimeSignature,
+    signature: SignatureMap,
     mode: TrackRenderMode,
     result: mpsc::Receiver<Result<RenderedTrack, String>>,
 }
@@ -61,11 +63,17 @@ pub(crate) fn track_render_menu(
     if ui
         .add_enabled(
             has_clips && track_count < MAX_TRACKS,
-            egui::Button::new("Bounce to Audio"),
+            egui::Button::new("Bounce to New Audio Track"),
         )
         .clicked()
     {
         return Some(TrackRenderAction::Render(track.id, TrackRenderMode::Bounce));
+    }
+    if ui.add_enabled(has_clips, egui::Button::new("Bounce in Place"))
+        .on_hover_text("Replace this track’s clips, instrument and inserts with one audio clip. Keeps mixer settings and routing. Undo restores the originals.")
+        .clicked()
+    {
+        return Some(TrackRenderAction::Render(track.id, TrackRenderMode::BounceInPlace));
     }
     ui.add_enabled(has_clips, egui::Button::new("Freeze Track"))
         .clicked()
@@ -128,10 +136,11 @@ impl DawApp {
         let dependencies = render_dependencies(&project, &ids);
         let (send, result) = mpsc::channel();
         self.track_render = Some(TrackRenderJob {
+            project_generation: self.project_generation,
             source,
             dependencies,
             tempo: project.tempo_map(),
-            signature: project.transport.time_signature,
+            signature: project.signature_map(),
             mode,
             result,
         });
@@ -159,6 +168,9 @@ impl DawApp {
                 return;
             }
         };
+        if job.project_generation != self.project_generation {
+            return;
+        }
         let track_id = job.source.id;
         let ids = daw_engine::export::audible_dependency_ids(&self.project, &[track_id]);
         if !self.capture_track_states(&ids) {
@@ -171,7 +183,7 @@ impl DawApp {
                     || self.project.track(dependency.id) != Some(dependency)
             })
             || self.project.tempo_map() != job.tempo
-            || self.project.transport.time_signature != job.signature
+            || self.project.signature_map() != job.signature
             || self
                 .recording
                 .session
@@ -252,6 +264,39 @@ impl DawApp {
                     self.selected_clip = None;
                 }
                 self.set_status(format!("Froze “{name}”"), false, ui_time);
+            }
+            TrackRenderMode::BounceInPlace => {
+                use daw_core::MidiLearnTarget;
+                let track = self.project.track_mut(track_id).expect("checked track");
+                track.clips.clear();
+                track.audio_clips.clear();
+                track.armed = false;
+                track.filter.enabled = false;
+                track.clap_instrument = None;
+                track.clap_effects.clear();
+                track.legacy_clap_effect = None;
+                track.note_fx.clear();
+                track.param_automation.clear();
+                track.modulators.clear();
+                self.project.midi_mappings.retain(|mapping| {
+                    !matches!(
+                        mapping.target,
+                        MidiLearnTarget::ClapParam {track_id: id, ..}
+                        | MidiLearnTarget::TrackMacro {track_id: id, ..} if id == track_id
+                    )
+                });
+                let clip = self
+                    .project
+                    .add_audio_clip(track_id, format!("{name} Bounce"), reference, 0, length)
+                    .expect("checked track accepts audio");
+                self.project
+                    .audio_clip_mut(track_id, clip)
+                    .unwrap()
+                    .source_window_secs = Some(duration);
+                self.selected_track_id = Some(track_id);
+                self.selected_clip = Some(SelectedClip::Audio(clip));
+                self.timeline.selection = vec![(track_id, SelectedClip::Audio(clip))];
+                self.set_status(format!("Bounced “{name}” in place"), false, ui_time);
             }
             TrackRenderMode::Bounce => {
                 let index = self
@@ -340,16 +385,33 @@ fn render_dependencies(project: &Project, ids: &[u64]) -> Vec<Track> {
         .collect()
 }
 
+fn prepare_render_snapshot(project: &mut Project, track_id: u64, mode: TrackRenderMode) {
+    if matches!(mode, TrackRenderMode::BounceInPlace) {
+        // Stem taps are post-fader. Neutralize everything downstream of
+        // inserts on the worker snapshot so live sends and automation
+        // continue to receive the same pre-fader signal after replacement.
+        let track = project.track_mut(track_id).expect("checked snapshot");
+        track.volume = std::f32::consts::SQRT_2;
+        track.pan = 0.0;
+        track.volume_automation = Default::default();
+        track.pan_automation = Default::default();
+        track.input_trim_db = 0.0;
+        track.phase_invert = false;
+        track.stereo_width = 1.0;
+    }
+}
+
 fn render_track(
-    project: Project,
+    mut project: Project,
     track_id: u64,
     origin: Option<PathBuf>,
     config: ExportConfig,
     mode: TrackRenderMode,
 ) -> Result<RenderedTrack, String> {
+    prepare_render_snapshot(&mut project, track_id, mode);
     let name = &project.track(track_id).expect("checked snapshot").name;
     let kind = match mode {
-        TrackRenderMode::Bounce => "Bounce",
+        TrackRenderMode::Bounce | TrackRenderMode::BounceInPlace => "Bounce",
         TrackRenderMode::Freeze => "Freeze",
     };
     let file =
@@ -403,7 +465,11 @@ mod tests {
             sidechain_track_id: Some(key),
             ..Default::default()
         }];
-        for mode in [TrackRenderMode::Freeze, TrackRenderMode::Bounce] {
+        for mode in [
+            TrackRenderMode::Freeze,
+            TrackRenderMode::Bounce,
+            TrackRenderMode::BounceInPlace,
+        ] {
             app.request_track_render(TrackRenderAction::Render(tapped, mode), 0.0);
             assert!(app.track_render.is_none());
             assert!(
@@ -454,10 +520,11 @@ mod tests {
         let (sender, result) = mpsc::channel();
         sender.send(Ok(RenderedTrack { file, audio })).ok().unwrap();
         app.track_render = Some(TrackRenderJob {
+            project_generation: app.project_generation,
             source,
             dependencies,
             tempo: app.project.tempo_map(),
-            signature: app.project.transport.time_signature,
+            signature: app.project.signature_map(),
             mode: TrackRenderMode::Freeze,
             result,
         });
@@ -517,10 +584,11 @@ mod tests {
         let (sender, result) = mpsc::channel();
         sender.send(Ok(RenderedTrack { file, audio })).ok().unwrap();
         app.track_render = Some(TrackRenderJob {
+            project_generation: app.project_generation,
             source,
             dependencies,
             tempo: app.project.tempo_map(),
-            signature: app.project.transport.time_signature,
+            signature: app.project.signature_map(),
             mode: TrackRenderMode::Bounce,
             result,
         });
@@ -602,10 +670,32 @@ mod tests {
     }
 
     #[test]
+    fn in_place_render_keeps_the_mixer_out_of_the_file() {
+        let mut project = Project::demo_4bar();
+        let track = &mut project.tracks[0];
+        let id = track.id;
+        track.volume = 0.0;
+        track.pan = -1.0;
+        track.phase_invert = true;
+        track.input_trim_db = -6.0;
+        track.stereo_width = 0.0;
+        track.filter.enabled = true;
+        prepare_render_snapshot(&mut project, id, TrackRenderMode::BounceInPlace);
+        let track = project.track(id).unwrap();
+        assert_eq!(track.volume, std::f32::consts::SQRT_2);
+        assert_eq!(track.pan, 0.0);
+        assert!(!track.phase_invert);
+        assert_eq!(track.input_trim_db, 0.0);
+        assert_eq!(track.stereo_width, 1.0);
+        assert!(track.filter.enabled);
+    }
+
+    #[test]
     fn freeze_and_bounce_commit_rendered_media_and_are_undoable() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = DawApp::new();
         app.project = Project::demo_4bar();
+        let track_count = app.project.tracks.len();
         let source = daw_core::Track::clone(&app.project.tracks[0]);
         let config = ExportConfig {
             sample_rate: 8_000,
@@ -613,12 +703,18 @@ mod tests {
             ..Default::default()
         };
 
-        for mode in [TrackRenderMode::Freeze, TrackRenderMode::Bounce] {
+        for mode in [
+            TrackRenderMode::Freeze,
+            TrackRenderMode::Bounce,
+            TrackRenderMode::BounceInPlace,
+        ] {
             let file = tempfile::NamedTempFile::new_in(dir.path())
                 .unwrap()
                 .into_temp_path();
+            let mut snapshot = app.project.clone();
+            prepare_render_snapshot(&mut snapshot, source.id, mode);
             daw_engine::export_tracks_to_wav(
-                &app.project,
+                &snapshot,
                 &file,
                 config,
                 daw_engine::ExportOptions {
@@ -636,10 +732,11 @@ mod tests {
             let (sender, result) = mpsc::channel();
             sender.send(Ok(RenderedTrack { file, audio })).ok().unwrap();
             app.track_render = Some(TrackRenderJob {
+                project_generation: app.project_generation,
                 source: source.clone(),
                 dependencies,
                 tempo: app.project.tempo_map(),
-                signature: app.project.transport.time_signature,
+                signature: app.project.signature_map(),
                 mode,
                 result,
             });
@@ -694,6 +791,16 @@ mod tests {
                     retimed.retime_audio_for_tempo(&before);
                     let frozen_after = retimed.track(source.id).unwrap().frozen.as_ref().unwrap();
                     assert_eq!(frozen_after.length_ticks, frozen_ticks);
+                }
+                TrackRenderMode::BounceInPlace => {
+                    assert_eq!(app.project.tracks.len(), track_count);
+                    assert!(track.clips.is_empty());
+                    assert_eq!(track.audio_clips.len(), 1);
+                    assert_eq!(track.volume, source.volume);
+                    assert_eq!(
+                        app.selected_clip,
+                        Some(SelectedClip::Audio(track.audio_clips[0].id))
+                    );
                 }
                 TrackRenderMode::Bounce => {
                     assert!(track.muted);

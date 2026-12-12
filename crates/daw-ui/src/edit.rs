@@ -166,7 +166,9 @@ impl DawApp {
         // Chain edits only mutate chains: references re-derive their slots
         // from stable plug-in uids here (and drop when their plug-in left).
         self.project.normalize_derived_state();
-        if !crate::projects_differ_ignoring_runtime(before, &self.project) {
+        if before.device_comparisons == self.project.device_comparisons
+            && !crate::projects_differ_ignoring_runtime(before, &self.project)
+        {
             // Engine-only changes (e.g. a send already pushed) still resync.
             self.apply_sync(sync);
             return false;

@@ -15,6 +15,9 @@ use eframe::egui;
 use crate::project_files::FilePicker;
 use crate::{DawApp, first_selected_clip};
 
+mod clip_tracks;
+mod correction;
+
 struct AudioToMidiJob {
     progress: Receiver<PipelineProgress>,
     cancel: Arc<AtomicBool>,
@@ -58,8 +61,11 @@ pub(crate) struct AudioToMidiPanel {
     match_mix_levels: bool,
     replace_existing: bool,
     replace_initialized: bool,
+    clip_tracks: Option<clip_tracks::Job>,
     job: Option<AudioToMidiJob>,
     review: Option<PendingReview>,
+    correction: Option<correction::Editor>,
+    clip: Option<correction::ClipTarget>,
     error: Option<String>,
     stage: String,
     progress_fraction: f32,
@@ -101,8 +107,11 @@ impl Default for AudioToMidiPanel {
             match_mix_levels: true,
             replace_existing: true,
             replace_initialized: false,
+            clip_tracks: None,
             job: None,
             review: None,
+            correction: None,
+            clip: None,
             error: None,
             stage: String::new(),
             progress_fraction: 0.0,
@@ -148,7 +157,7 @@ impl AudioToMidiPanel {
     }
 
     pub(crate) fn is_running(&self) -> bool {
-        self.job.is_some()
+        self.job.is_some() || self.clip_tracks.is_some()
     }
 
     /// Whether the one-click SoundFont download is in flight (its
@@ -158,6 +167,7 @@ impl AudioToMidiPanel {
     }
 
     pub(crate) fn abandon(&mut self) {
+        self.clip_tracks = None;
         if let Some(job) = self.job.take() {
             retire_job(job);
         }
@@ -165,6 +175,8 @@ impl AudioToMidiPanel {
             cancel.store(true, Ordering::Relaxed);
         }
         self.review = None;
+        self.correction = None;
+        self.clip = None;
         self.stage.clear();
         self.progress_fraction = 0.0;
         self.error = None;
@@ -176,11 +188,17 @@ impl AudioToMidiPanel {
         self.file_path = Some(path);
         self.url.clear();
         self.review = None;
+        self.correction = None;
+        self.clip = None;
         self.error = None;
         self.open = true;
     }
 
     fn cancel(&mut self) {
+        if let Some(job) = &self.clip_tracks {
+            job.cancel();
+            self.stage = "Cancelling…".into();
+        }
         if let Some(job) = &mut self.job {
             job.cancel_requested = true;
             job.cancel.store(true, Ordering::Relaxed);
@@ -393,6 +411,7 @@ impl DawApp {
             }
         };
         self.audio_to_midi.review = None;
+        self.audio_to_midi.clip = None;
         self.audio_to_midi.job = Some(AudioToMidiJob {
             progress: rx,
             cancel,
@@ -527,7 +546,7 @@ impl DawApp {
         self.selected_track_id = Some(created[0]);
         self.selected_clip = first_selected_clip(&self.project, Some(created[0]));
         self.bottom_tab = crate::BottomTab::PianoRoll;
-        self.editor_focus = crate::EditorFocus::PianoRoll;
+        self.focus.editor = crate::EditorFocus::PianoRoll;
         self.sync_project_to_engine(options.replace_existing_tracks, Some(ui_time));
 
         let note_count: usize = review
@@ -556,6 +575,7 @@ impl DawApp {
     }
 
     pub(crate) fn poll_audio_to_midi(&mut self, ui_time: f64) {
+        self.poll_clip_tracks(ui_time);
         // Batch 2: harvest a finished SoundFont download even between jobs.
         if let Some(rx) = self.audio_to_midi.sf_download_rx.take() {
             match rx.try_recv() {
@@ -668,10 +688,14 @@ impl DawApp {
 
         // Taking the job keeps its staging space alive only if the result
         // reaches review; every early return below drops (deletes) it.
+        let clip_target = self.audio_to_midi.clip.take();
         let staging = self.audio_to_midi.job.take().and_then(|job| job.staging);
         self.audio_to_midi.progress_fraction = 0.0;
         self.audio_to_midi.stage.clear();
 
+        if clip_target.is_some() {
+            self.audio_to_midi.open = false;
+        }
         if cancel_requested
             || drained
                 .iter()
@@ -741,6 +765,14 @@ impl DawApp {
             .iter()
             .map(|s| !any_notes || !s.notes.is_empty())
             .collect();
+        if let Some(target) = clip_target {
+            self.audio_to_midi.correction = correction::Editor::new(&result, 0);
+            if self.audio_to_midi.correction.is_none() {
+                self.set_status("The selected clip has no audio to review", true, ui_time);
+                return;
+            }
+            self.audio_to_midi.clip = Some(target);
+        }
         self.audio_to_midi.review = Some(PendingReview {
             result: *result,
             choices,
@@ -750,7 +782,11 @@ impl DawApp {
         self.audio_to_midi.open = true;
         self.audio_to_midi.error = None;
         self.set_status(
-            "Analysis complete — review and choose instruments",
+            if self.audio_to_midi.clip.is_some() {
+                "Analysis complete — correct the clip notes"
+            } else {
+                "Analysis complete — review and choose instruments"
+            },
             false,
             ui_time,
         );
@@ -761,7 +797,31 @@ impl DawApp {
             self.audio_to_midi.replace_initialized = false;
             return;
         }
-        crate::modal_focus::claim_modal_keyboard(ctx);
+        if self.audio_to_midi.correction.is_some() {
+            self.draw_correction(ctx, ui_time);
+            return;
+        }
+        if self.audio_to_midi.clip_tracks.is_some()
+            || (self.audio_to_midi.clip.is_some() && self.audio_to_midi.job.is_some())
+        {
+            let progress =
+                egui::Modal::new(egui::Id::unique("audio_to_midi_import")).show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(&self.audio_to_midi.stage);
+                    });
+                    if ui.button("Cancel").clicked() {
+                        self.audio_to_midi.cancel();
+                    }
+                });
+            if self
+                .focus
+                .modal_should_close(&progress, crate::modal_focus::Modal::AudioImport)
+            {
+                self.audio_to_midi.cancel();
+            }
+            return;
+        }
         if !self.audio_to_midi.replace_initialized {
             self.audio_to_midi.replace_existing = is_unmodified_starter_project(self);
             self.audio_to_midi.replace_initialized = true;
@@ -780,6 +840,7 @@ impl DawApp {
             })
             .collect();
 
+        let mut correct = None;
         let mut start_clicked = false;
         let mut apply_clicked = false;
         let mut back_clicked = false;
@@ -789,8 +850,8 @@ impl DawApp {
         let mut sf_download_clicked = false;
 
         let modal = egui::Modal::new(egui::Id::unique("audio_to_midi_import")).show(ctx, |ui| {
-            ui.set_width(540.0);
             let reviewing = self.audio_to_midi.review.is_some();
+            ui.set_width(if reviewing { (ctx.content_rect().width()-48.).clamp(540.,700.) } else {540.});
             ui.label(
                 crate::theme::heading(if reviewing {
                     "Review & Choose Instruments"
@@ -918,7 +979,7 @@ impl DawApp {
                 });
                 ui.add_space(8.0);
                 egui::ScrollArea::vertical()
-                    .max_height(360.0)
+                    .max_height((ctx.content_rect().height()-430.).clamp(90.,360.))
                     .show(ui, |ui| {
                         for (idx, stem) in review.result.stems.iter().enumerate() {
                             egui::Frame::new()
@@ -928,8 +989,13 @@ impl DawApp {
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
                                         ui.checkbox(&mut review.enabled[idx], "");
+                                        let midi= !matches!(review.choices[idx],InstrumentChoice::AudioStem|InstrumentChoice::SampledDrumKit);
+                                        if ui.add_enabled(midi && review.result.source_audio.is_some(),egui::Button::new("Edit notes").small())
+                                            .on_disabled_hover_text("Choose a MIDI instrument first. Sampled kits use a separate pad mapping.")
+                                            .clicked(){correct=Some(idx);}
                                         ui.vertical(|ui| {
-                                            ui.label(egui::RichText::new(&stem.name).strong());
+                                            ui.set_max_width((ui.available_width() - 224.).max(120.));
+                                            ui.add(egui::Label::new(egui::RichText::new(&stem.name).strong()).truncate()).on_hover_text(&stem.name);
                                             let pan_label = crate::mixer::format_pan(stem.profile.pan);
                                             let bend_info = if stem.control_events.is_empty() {
                                                 ""
@@ -1364,6 +1430,11 @@ impl DawApp {
             });
         });
 
+        if let Some(index) = correct
+            && let Some(review) = self.audio_to_midi.review.as_ref()
+        {
+            self.audio_to_midi.correction = correction::Editor::new(&review.result, index);
+        }
         if start_clicked {
             self.start_audio_to_midi_import(ui_time);
         }
@@ -1383,8 +1454,13 @@ impl DawApp {
         if sf_download_clicked {
             self.audio_to_midi.start_soundfont_download();
         }
-        if close_clicked || (modal.should_close() && !self.audio_to_midi.is_running()) {
-            self.audio_to_midi.open = false;
+        if close_clicked
+            || (self
+                .focus
+                .modal_should_close(&modal, crate::modal_focus::Modal::AudioImport)
+                && !self.audio_to_midi.is_running())
+        {
+            self.audio_to_midi.abandon();
         }
     }
 }
@@ -1623,6 +1699,7 @@ mod tests {
 
     fn empty_result() -> daw_engine::ImportResult {
         daw_engine::ImportResult {
+            source_audio: None,
             title: "test".to_owned(),
             bpm: None,
             beat_phase_secs: 0.0,
@@ -1841,6 +1918,7 @@ mod tests {
                 velocity: 90,
                 start_secs: f64::from(i) * 0.0001,
                 end_secs: f64::from(i) * 0.0001 + 0.05,
+                confidence: None,
                 pitch_bend: None,
             })
             .collect();

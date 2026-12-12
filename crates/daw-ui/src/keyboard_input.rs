@@ -3,18 +3,24 @@
 use daw_core::{Command, monotonic_ns};
 use eframe::egui;
 
-use crate::{BottomTab, DawApp, append_track, editor_shortcuts_allowed};
+use crate::modal_focus::Escape;
+use crate::{BottomTab, CommandId as Id, DawApp, theme};
 
 impl DawApp {
     pub(crate) fn handle_keyboard_input(&mut self, ctx: &egui::Context, ui_time: f64) {
-        if !editor_shortcuts_allowed(ctx)
-            || ctx.text_edit_focused()
-            || crate::modal_focus::any_dialog_blocks_shortcuts(self, ctx)
-        {
+        let escape = self.route_keyboard(ctx, ui_time);
+        if !crate::modal_focus::shortcuts_allowed(ctx) {
             self.release_all_live_inputs();
             return;
         }
 
+        if escape.is_none()
+            && let Some(id) = self.extra_shortcut(ctx)
+        {
+            self.run_command(id, ctx, ui_time);
+            self.capture_new_dialogs(ctx);
+        }
+        let map = crate::shortcuts::Keymap::get(ctx);
         // Without a target (e.g. the selected track is frozen) keys play no notes, but the
         // global shortcuts below still work.
         let target = self.live_input_target();
@@ -23,107 +29,38 @@ impl DawApp {
         let mut recorded_on: Vec<(u8, u8)> = Vec::new();
         let mut recorded_off: Vec<u8> = Vec::new();
         let mut toggle_play = false;
-        let mut panic_all = false;
-        let mut escape_cancel_recording = false;
-        let mut undo_requested = false;
-        let mut redo_requested = false;
-        let mut save_requested = false;
-        let mut learn_toggle_requested = false;
-        let mut learn_exit_requested = false;
+        let mut command = None;
         let mut octave_delta: i8 = 0;
-        // Not mid-drag: the drag's undo step must not be split around the new track.
-        if self.bottom_tab == BottomTab::Mixer
-            && !self.gesture_in_progress
-            && self.project.tracks.len() < daw_core::MAX_TRACKS
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::T))
-        {
-            self.edit(crate::edit::Sync::NONE, |app| {
-                let (id, cmd) = append_track(&mut app.project);
-                app.send_command(cmd);
-                app.selected_track_id = Some(id);
-                app.selected_clip = None;
-            });
-        }
-        // Ctrl+Shift+D duplicates in the Mixer too (its context menu advertises
-        // the shortcut; the timeline only handles it when it owns focus).
-        if self.bottom_tab == BottomTab::Mixer
-            && !self.gesture_in_progress
-            && ctx.input_mut(|i| {
-                i.consume_key(
-                    egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
-                    egui::Key::D,
-                )
-            })
-            && let Some(id) = self.active_track_id()
-        {
-            self.edit(crate::edit::Sync::NONE, |app| {
-                app.duplicate_track(id, ui_time)
-            });
-        }
-
-        // Shift+Tab toggles the bottom pane between Clip Editor and Device Chain.
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab)) {
-            self.bottom_tab = match self.bottom_tab {
-                BottomTab::Devices => BottomTab::PianoRoll,
-                BottomTab::PianoRoll => BottomTab::Devices,
-                BottomTab::Mixer => BottomTab::Mixer,
-            };
-        }
-
-        // An open egui popup/context menu owns the first Escape: closing
-        // the menu must never also cancel a live recording take.
-        let popup_open = ctx.any_popup_open();
-        ctx.input_mut(|input| {
-            // Check Ctrl/Cmd chords FIRST so Z/Y/S shortcuts never trigger QWERTY piano or octave shifts.
-            if input.consume_key(
-                egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
-                egui::Key::Z,
-            ) || input.consume_key(egui::Modifiers::COMMAND, egui::Key::Y)
-            {
-                redo_requested = true;
-            } else if input.consume_key(egui::Modifiers::COMMAND, egui::Key::Z) {
-                undo_requested = true;
-            } else if input.consume_key(egui::Modifiers::COMMAND, egui::Key::S) {
-                save_requested = true;
-            } else if input.consume_key(egui::Modifiers::COMMAND, egui::Key::M) {
-                learn_toggle_requested = true;
+        if self.bottom_tab == BottomTab::Mixer {
+            for id in [Id::AddTrack, Id::DuplicateTrack] {
+                if id.consume(ctx) {
+                    self.run_command(id, ctx, ui_time);
+                }
             }
+        }
+        if Id::ToggleDevices.consume(ctx) && self.bottom_tab != BottomTab::Mixer {
+            self.run_command(Id::ToggleDevices, ctx, ui_time);
+        }
+
+        ctx.input_mut(|input| {
+            // More specific chords must be consumed before their unshifted variants.
+            command = [Id::Redo, Id::Undo, Id::Save, Id::MidiLearn]
+                .into_iter()
+                .find(|id| map.consume(*id, input));
 
             let no_cmd_mod = !input.modifiers.command
                 && !input.modifiers.ctrl
                 && !input.modifiers.alt
                 && !input.modifiers.mac_cmd;
 
-            if no_cmd_mod && input.consume_key(egui::Modifiers::NONE, egui::Key::Space) {
+            if map.consume(Id::Play, input) {
                 toggle_play = true;
             }
-            if input.key_pressed(egui::Key::Escape) {
-                // A dialog that owns Escape (shortcuts window, title rename,
-                // inline track/clip renames) receives it first. Next, an
-                // active count-in or take is cancelled without saving.
-                // Anything else just releases stuck notes.
-                let dialog_owns_escape = popup_open
-                    || self.popup_open_last_frame
-                    || self.show_shortcuts
-                    || self.show_audio_settings
-                    || self.clap.editor_slot.is_some()
-                    || self.project_title_draft.is_some()
-                    || self.timeline.is_renaming()
-                    || self.mixer.is_renaming();
-                if self.midi_learn_mode && !dialog_owns_escape {
-                    // Escape leaves MIDI Learn mode before any panic/take cancel.
-                    learn_exit_requested = true;
-                } else if self.recording.session.is_some() && !dialog_owns_escape {
-                    escape_cancel_recording = true;
-                } else if !dialog_owns_escape {
-                    panic_all = true;
-                }
-            }
-            if self.computer_keyboard_enabled && no_cmd_mod {
-                if input.key_pressed(egui::Key::Z) {
+            if self.computer_keyboard_enabled {
+                if map.consume(Id::OctaveDown, input) {
                     octave_delta -= 1;
                 }
-                if input.key_pressed(egui::Key::X) {
+                if map.consume(Id::OctaveUp, input) {
                     octave_delta += 1;
                 }
             }
@@ -171,42 +108,22 @@ impl DawApp {
             self.base_octave = (self.base_octave + octave_delta).clamp(1, 7);
         }
         if toggle_play {
-            self.toggle_play_or_finish_recording(ui_time);
+            self.run_command(Id::Play, ctx, ui_time);
         }
-        if escape_cancel_recording {
+        if escape == Some(Escape::CancelRecording) {
             self.finish_recording(ui_time, false);
-            self.panic_all_notes();
-        } else if panic_all {
-            self.panic_all_notes();
+            self.run_command(Id::ReleaseNotes, ctx, ui_time);
+        } else if escape == Some(Escape::ReleaseNotes) {
+            self.run_command(Id::ReleaseNotes, ctx, ui_time);
         } else {
             for cmd in pending_cmds {
                 self.send_command(cmd);
             }
         }
-        if undo_requested {
-            self.perform_undo(ui_time);
-        } else if redo_requested {
-            self.perform_redo(ui_time);
+        if let Some(id) = command {
+            self.run_command(id, ctx, ui_time);
         }
-        if save_requested {
-            self.save_project_or_pick(false, ui_time);
-        }
-        if learn_toggle_requested {
-            self.midi_learn_mode = !self.midi_learn_mode;
-            if !self.midi_learn_mode {
-                self.midi_learn_target = None;
-            }
-            self.set_status(
-                if self.midi_learn_mode {
-                    "MIDI Learn on — click a highlighted control, then move a knob or key (Esc/Ctrl+M to exit)"
-                } else {
-                    "MIDI Learn off"
-                },
-                false,
-                ui_time,
-            );
-        }
-        if learn_exit_requested {
+        if escape == Some(Escape::ExitLearn) {
             self.midi_learn_mode = false;
             self.midi_learn_target = None;
             self.set_status("MIDI Learn off", false, ui_time);
@@ -237,7 +154,7 @@ impl DawApp {
                     self.base_octave > 1,
                     crate::theme::Button::new("Oct −")
                         .small()
-                        .tooltip("Shift down one octave (Z)"),
+                        .tooltip(Id::OctaveDown.hint(ui.ctx(), "Shift down one octave")),
                 )
                 .clicked()
             {
@@ -258,7 +175,7 @@ impl DawApp {
                     self.base_octave < 7,
                     crate::theme::Button::new("Oct +")
                         .small()
-                        .tooltip("Shift up one octave (X)"),
+                        .tooltip(Id::OctaveUp.hint(ui.ctx(), "Shift up one octave")),
                 )
                 .clicked()
             {
@@ -441,7 +358,7 @@ const fn is_black_key(midi: u8) -> bool {
     matches!(midi % 12, 1 | 3 | 6 | 8 | 10)
 }
 
-const QWERTY_PIANO_KEYS: &[(egui::Key, u8)] = &[
+pub(super) const QWERTY_PIANO_KEYS: &[(egui::Key, u8)] = &[
     (egui::Key::A, 0),
     (egui::Key::W, 1),
     (egui::Key::S, 2),
@@ -481,5 +398,222 @@ const fn qwerty_hint_for_offset(offset: u8) -> Option<&'static str> {
         15 => Some("P"),
         16 => Some(";"),
         _ => None,
+    }
+}
+
+impl DawApp {
+    pub(super) fn draw_keyboard_panel(&mut self, ui: &mut egui::Ui, compact: bool) {
+        let mut show_keyboard_panel = self.show_keyboard_panel;
+        egui::Panel::bottom("keyboard_panel")
+            .resizable(true)
+            .default_size(if compact { 74.0 } else { 102.0 })
+            .min_size(68.0)
+            .max_size(184.0)
+            .frame(
+                egui::Frame::side_top_panel(ui.style())
+                    .inner_margin(egui::Margin::symmetric(12, 8)),
+            )
+            .show_collapsible(ui, &mut show_keyboard_panel, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    use theme::{Button, Icon, OnStyle, role};
+                    ui.label(theme::heading("Keyboard"));
+                    ui.add_space(8.0);
+                    if ui
+                        .add(
+                            Button::new("Computer Keys")
+                                .small()
+                                .toggled(
+                                    self.computer_keyboard_enabled,
+                                    role::ACCENT,
+                                    OnStyle::Solid,
+                                )
+                                .tooltip(
+                                    "Play notes with A–; on your keyboard (Z / X change octave)",
+                                ),
+                        )
+                        .clicked()
+                    {
+                        self.computer_keyboard_enabled = !self.computer_keyboard_enabled;
+                        if !self.computer_keyboard_enabled {
+                            self.release_all_live_inputs();
+                        }
+                    }
+                    ui.add_space(8.0);
+                    theme::caption(ui, "Octave");
+                    if ui
+                        .add_enabled(
+                            self.base_octave > 1,
+                            Button::icon(Icon::ChevronDown)
+                                .small()
+                                .tooltip(Id::OctaveDown.hint(ui.ctx(), "Octave down")),
+                        )
+                        .clicked()
+                    {
+                        self.base_octave = (self.base_octave - 1).clamp(1, 7);
+                    }
+                    theme::readout(ui, &format!("C{}", self.base_octave), 40.0);
+                    if ui
+                        .add_enabled(
+                            self.base_octave < 7,
+                            Button::icon(Icon::ChevronUp)
+                                .small()
+                                .tooltip(Id::OctaveUp.hint(ui.ctx(), "Octave up")),
+                        )
+                        .clicked()
+                    {
+                        self.base_octave = (self.base_octave + 1).clamp(1, 7);
+                    }
+                });
+                ui.add_space(4.0);
+                self.draw_piano_keyboard(ui);
+            });
+        self.show_keyboard_panel = show_keyboard_panel;
+        if !show_keyboard_panel && self.computer_keyboard_enabled {
+            self.computer_keyboard_enabled = false;
+            self.release_all_live_inputs();
+        }
+    }
+
+    /// Every shortcut, grouped by where it applies (Help ▸ Keyboard Shortcuts, F1).
+    pub(super) fn draw_shortcuts_window(&mut self, ctx: &egui::Context) {
+        if !self.show_shortcuts {
+            self.shortcuts.cancel();
+            return;
+        }
+        use crate::commands::Group;
+        let map = crate::shortcuts::Keymap::get(ctx);
+        let rows = |group| {
+            Id::ALL
+                .iter()
+                .filter_map(|id| {
+                    let spec = id.spec();
+                    (spec.group == group && !map.keys(*id).is_empty()).then(|| {
+                        let keys = map
+                            .keys(*id)
+                            .iter()
+                            .map(|key| ctx.format_shortcut(key))
+                            .collect::<Vec<_>>()
+                            .join(" / ");
+                        (keys, spec.label)
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut arrange = rows(Group::Arrangement);
+        arrange.extend([
+            ("← / →".into(), "Previous / next clip"),
+            ("↑ / ↓".into(), "Previous / next track"),
+            ("Alt+← / →".into(), "Nudge clips"),
+        ]);
+        let mut computer = rows(Group::Computer);
+        computer.insert(0, ("A W S E D…".into(), "Play notes (Computer Keys on)"));
+        let groups = [
+            ("General", rows(Group::General)),
+            ("Arrangement", arrange),
+            ("Editing (both editors)", rows(Group::Editing)),
+            ("Piano Roll", rows(Group::Notes)),
+            (
+                "Mouse",
+                vec![
+                    ("Double-click lane".into(), "New MIDI clip"),
+                    ("Shift+drag ruler".into(), "Draw a loop"),
+                    ("Alt+drag grid".into(), "Draw a note with its length"),
+                    ("Shift+drag velocity".into(), "Draw a velocity ramp"),
+                    ("Alt+drag automation".into(), "Bend an automation segment"),
+                    ("Alt-click S".into(), "Solo only this track"),
+                    ("Alt-click M".into(), "Unmute every track"),
+                    ("Double-click fader".into(), "Reset to 0 dB / center"),
+                    ("Ctrl+wheel".into(), "Zoom time"),
+                    ("Ctrl+Shift+wheel".into(), "Zoom pitch (piano roll)"),
+                ],
+            ),
+            ("Computer keyboard", computer),
+        ];
+        let mut open = true;
+        // Fixed-width window (clamped to the screen) with capped grid columns
+        // and wrapping labels: the long zoom shortcut used to overflow the
+        // 1/3-width General column and collide with the Arrangement column,
+        // and the Computer-keyboard group could clip off the bottom.
+        let window_width = (ctx.content_rect().width() - 48.0).clamp(360.0, 920.0);
+        let window_height = (ctx.content_rect().height() - 80.0).max(300.0);
+        let (count, columns) = if window_width >= 780.0 {
+            (3, [0, 1, 1, 2, 2, 2])
+        } else if window_width >= 540.0 {
+            (2, [0, 1, 1, 0, 1, 0])
+        } else {
+            (1, [0; 6])
+        };
+        egui::Window::new("Keyboard Shortcuts")
+            .id(crate::modal_focus::Window::Shortcuts.id())
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_size([window_width, window_height])
+            .max_width(window_width)
+            .max_height(window_height)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if ui
+                        .selectable_label(!self.shortcuts.customize, "Reference")
+                        .clicked()
+                    {
+                        self.shortcuts.customize = false;
+                        self.shortcuts.cancel();
+                    }
+                    if ui
+                        .selectable_label(self.shortcuts.customize, "Customize")
+                        .clicked()
+                    {
+                        self.shortcuts.customize = true;
+                    }
+                });
+                ui.separator();
+                if self.shortcuts.customize {
+                    self.draw_binding_editor(ui, window_height);
+                    return;
+                }
+                egui::ScrollArea::vertical()
+                    .max_height((window_height - 102.0).max(180.0))
+                    .show(ui, |ui| {
+                        ui.columns(count, |cols| {
+                            for (index, (title, rows)) in groups.iter().enumerate() {
+                                let ui = &mut cols[columns[index]];
+                                ui.label(crate::theme::heading(*title));
+                                egui::Grid::new(("shortcuts", index))
+                                    .num_columns(2)
+                                    .spacing(egui::vec2(12.0, 5.0))
+                                    .min_col_width(60.0)
+                                    .max_col_width(135.0)
+                                    .show(ui, |ui| {
+                                        for (keys, action) in rows {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(keys)
+                                                        .monospace()
+                                                        .size(12.0)
+                                                        .color(crate::theme::palette::TEXT),
+                                                )
+                                                .wrap(),
+                                            );
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(*action)
+                                                        .size(12.0)
+                                                        .color(crate::theme::palette::TEXT_MUTED),
+                                                )
+                                                .wrap(),
+                                            );
+                                            ui.end_row();
+                                        }
+                                    });
+                                ui.add_space(10.0);
+                            }
+                        });
+                    });
+            });
+        if !open {
+            self.show_shortcuts = false;
+        }
     }
 }

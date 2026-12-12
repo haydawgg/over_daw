@@ -25,7 +25,8 @@ pub struct ImportedMidiTrack {
 pub struct ImportedMidi {
     pub bpm: Option<f64>,
     pub tempo_points: Vec<TempoPoint>,
-    /// First time-signature meta event, when present.
+    pub signature_points: Vec<crate::SignaturePoint>,
+    /// Initial meter, including implicit 4/4 before a later change.
     pub time_signature: Option<TimeSignature>,
     pub tracks: Vec<ImportedMidiTrack>,
 }
@@ -78,6 +79,7 @@ pub fn import_midi_bytes(bytes: &[u8]) -> Result<ImportedMidi, MidiFileError> {
     let mut bpm: Option<f64> = None;
     let mut tempo_points = Vec::new();
     let mut time_signature: Option<TimeSignature> = None;
+    let mut signature_points = Vec::new();
     let mut tracks = Vec::new();
     let mut temp_note_id = 1_u64;
 
@@ -115,13 +117,14 @@ pub fn import_midi_bytes(bytes: &[u8]) -> Result<ImportedMidi, MidiFileError> {
                     _,
                     _,
                 )) => {
-                    if time_signature.is_none() {
-                        let numerator = numerator.clamp(1, 32);
-                        let denominator = 1_u8 << denominator_pow.min(5);
-                        time_signature = Some(TimeSignature {
-                            numerator,
-                            denominator,
-                        });
+                    let signature = TimeSignature {
+                        numerator: numerator.max(1),
+                        denominator: 1_u8 << denominator_pow.min(5),
+                    };
+                    if tick == 0 {
+                        time_signature = Some(signature);
+                    } else {
+                        signature_points.push(crate::SignaturePoint { tick, signature });
                     }
                 }
                 TrackEventKind::Meta(MetaMessage::TrackName(name_bytes)) => {
@@ -280,7 +283,12 @@ pub fn import_midi_bytes(bytes: &[u8]) -> Result<ImportedMidi, MidiFileError> {
     if bpm.is_none() && !tempo_points.is_empty() {
         bpm = Some(DEFAULT_BPM);
     }
+    crate::normalize_signature_points(&mut signature_points);
+    if !signature_points.is_empty() {
+        time_signature.get_or_insert(TimeSignature::default());
+    }
     Ok(ImportedMidi {
+        signature_points,
         bpm,
         tempo_points,
         time_signature,
@@ -323,14 +331,34 @@ pub fn export_project_to_midi_bytes(project: &Project) -> Result<Vec<u8>, MidiFi
     let mut last_tick = 0;
     let mut points = project.tempo_points.clone();
     normalize_tempo_points(&mut points);
-    for point in points {
-        let delta = point.tick.saturating_sub(last_tick);
-        let us_per_beat = (60_000_000.0 / point.bpm).round() as u32;
+    let mut events: Vec<_> = points
+        .into_iter()
+        .map(|point| {
+            let us = (60_000_000.0 / point.bpm).round() as u32;
+            (point.tick, MetaMessage::Tempo(u24::new(us)))
+        })
+        .collect();
+    let mut meters = project.signature_points.clone();
+    crate::normalize_signature_points(&mut meters);
+    events.extend(meters.into_iter().map(|p| {
+        (
+            p.tick,
+            MetaMessage::TimeSignature(
+                p.signature.numerator,
+                p.signature.denominator.trailing_zeros() as u8,
+                24,
+                8,
+            ),
+        )
+    }));
+    events.sort_by_key(|event| event.0);
+    for (tick, event) in events {
+        let delta = tick.saturating_sub(last_tick);
         conductor_track.push(TrackEvent {
             delta: u28::new(delta.min(0x0fff_ffff) as u32),
-            kind: TrackEventKind::Meta(MetaMessage::Tempo(u24::new(us_per_beat))),
+            kind: TrackEventKind::Meta(event),
         });
-        last_tick = point.tick;
+        last_tick = tick;
     }
     conductor_track.push(TrackEvent {
         delta: u28::new(0),
@@ -512,6 +540,48 @@ fn rescale_tick(src_tick: u64, src_ppq: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signature_map_round_trip_interleaves_tempo_and_meter() {
+        let mut project = Project::demo_4bar();
+        project.signature_points = vec![
+            crate::SignaturePoint {
+                tick: 3840,
+                signature: TimeSignature {
+                    numerator: 7,
+                    denominator: 8,
+                },
+            },
+            crate::SignaturePoint {
+                tick: 7200,
+                signature: TimeSignature::default(),
+            },
+        ];
+        project.tempo_points = vec![
+            TempoPoint {
+                tick: 3840,
+                bpm: 100.0,
+            },
+            TempoPoint {
+                tick: 4800,
+                bpm: 120.0,
+            },
+        ];
+        let parsed = import_midi_bytes(&export_project_to_midi_bytes(&project).unwrap()).unwrap();
+        assert_eq!(parsed.signature_points, project.signature_points);
+        assert_eq!(parsed.tempo_points, project.tempo_points);
+        let mut destination = Project::demo_4bar();
+        destination.tracks.clear();
+        assert!(!destination.import_midi(parsed).is_empty());
+        assert_eq!(destination.signature_map(), project.signature_map());
+        let json = serde_json::to_string(&project).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Project>(&json)
+                .unwrap()
+                .signature_map(),
+            project.signature_map()
+        );
+    }
 
     #[test]
     fn midi_export_and_import_round_trip_preserves_bpm_tracks_and_notes() {

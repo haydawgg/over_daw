@@ -169,12 +169,17 @@ fn memory_id() -> egui::Id {
 /// Puts `item` on the system clipboard and in the in-app slot.
 pub(crate) fn store(ctx: &egui::Context, item: ClipboardItem) {
     ctx.copy_text(item.encode());
-    ctx.data_mut(|data| data.insert_temp(memory_id(), item));
+    ctx.data_mut(|data| data.insert_temp(memory_id(), std::sync::Arc::new(item)));
 }
 
-/// The last item copied inside OverDAW (for menu "Paste").
+/// Menu and palette predicates inspect a shared item without copying the clip data.
+pub(crate) fn shared_item(ctx: &egui::Context) -> Option<std::sync::Arc<ClipboardItem>> {
+    ctx.data(|data| data.get_temp(memory_id()))
+}
+
+/// Clone only when dispatching Paste.
 pub(crate) fn in_app(ctx: &egui::Context) -> Option<ClipboardItem> {
-    ctx.data(|data| data.get_temp::<ClipboardItem>(memory_id()))
+    shared_item(ctx).as_deref().cloned()
 }
 
 /// Editing shortcuts pressed this frame. Read only when the pane owns the keyboard.
@@ -194,6 +199,7 @@ pub(crate) struct EditShortcuts {
 pub(crate) fn edit_shortcuts(ui: &egui::Ui) -> EditShortcuts {
     let mut out = EditShortcuts::default();
     let mut paste_text = None;
+    let map = crate::shortcuts::Keymap::get(ui.ctx());
     ui.input(|input| {
         for event in &input.events {
             match event {
@@ -206,13 +212,13 @@ pub(crate) fn edit_shortcuts(ui: &egui::Ui) -> EditShortcuts {
                     repeat: false,
                     modifiers,
                     ..
-                } if modifiers.command_only() => match key {
-                    egui::Key::D => out.duplicate = true,
-                    egui::Key::A => out.select_all = true,
-                    egui::Key::L => out.loop_selection = true,
-                    egui::Key::E => out.split = true,
-                    _ => {}
-                },
+                } => {
+                    use crate::CommandId as Id;
+                    out.duplicate |= map.matches(Id::Duplicate, *key, *modifiers);
+                    out.select_all |= map.matches(Id::SelectAll, *key, *modifiers);
+                    out.loop_selection |= map.matches(Id::LoopSelection, *key, *modifiers);
+                    out.split |= map.matches(Id::Split, *key, *modifiers);
+                }
                 _ => {}
             }
         }
@@ -223,15 +229,10 @@ pub(crate) fn edit_shortcuts(ui: &egui::Ui) -> EditShortcuts {
         out.paste = ClipboardItem::decode(&text);
         if out.paste.is_none() {
             ui.ctx()
-                .data_mut(|data| data.remove::<ClipboardItem>(memory_id()));
+                .data_mut(|data| data.remove::<std::sync::Arc<ClipboardItem>>(memory_id()));
         }
     }
     out
-}
-
-/// Formats a menu shortcut label in the platform's style (e.g. `Ctrl+C`).
-pub(crate) fn shortcut_text(ctx: &egui::Context, key: egui::Key) -> String {
-    ctx.format_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, key))
 }
 
 /// Pastes copied clips with their top track on `track` and earliest start at `tick`,
@@ -453,7 +454,10 @@ pub(crate) fn paste_notes(
     tick: u64,
     notes: &[MidiNote],
 ) -> PastedNotes {
-    let Some(length) = project.clip(track, clip).map(|c| c.length_ticks) else {
+    let Some((origin, length)) = project
+        .clip(track, clip)
+        .map(|c| (c.start_tick, c.length_ticks))
+    else {
         return PastedNotes::default();
     };
     let end = notes
@@ -463,8 +467,11 @@ pub(crate) fn paste_notes(
         .unwrap_or(0);
     let mut extended_to = None;
     if end > length {
-        let bar = project.transport.time_signature.ticks_per_bar().max(1);
-        let new_length = end.div_ceil(bar).saturating_mul(bar);
+        let last = origin.saturating_add(end.saturating_sub(1));
+        let new_length = project
+            .signature_map()
+            .next(last, daw_core::GridDivision::Bar)
+            .saturating_sub(origin);
         if project.resize_clip(track, clip, new_length) {
             extended_to = Some(new_length);
         }

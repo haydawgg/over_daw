@@ -13,7 +13,7 @@ use crate::intervals::Intervals;
 use crate::model::{
     AdsrParams, AutomationPoint, FilterParams, MAX_TRACKS, MidiControlKind, SynthPatch, Waveform,
 };
-use crate::time::{DEFAULT_BPM, TimeSignature};
+use crate::time::DEFAULT_BPM;
 
 /// Nanoseconds on a process-wide monotonic clock shared by the UI, MIDI, and audio threads.
 ///
@@ -579,7 +579,8 @@ pub enum Command {
     SetBpm(f64),
     /// Replaces the precomputed song tempo map.
     SwapTempoMap(crate::TempoMap),
-    SetTimeSignature(TimeSignature),
+    /// Replaces the precomputed meter map without moving the playhead.
+    SwapSignatureMap(crate::SignatureMap),
     /// Enable or disable transport looping.
     SetLoopEnabled(bool),
     /// Set loop bounds in PPQ ticks (`[start_tick, end_tick)`).
@@ -714,6 +715,12 @@ pub enum Command {
     PreviewAudio(Option<Arc<DecodedAudio>>),
     /// Audition (sample-preview) gain, linear `0.0..=1.5` (UX Batch 2).
     SetPreviewGain(f32),
+    /// Session-only monitor state. Source frame zero maps to song time zero.
+    SetReference {
+        audio: Option<Arc<DecodedAudio>>,
+        listen: bool,
+        gain: f32,
+    },
     /// A larger buffer for a growable plug-in-delay-compensation line the
     /// audio thread asked for (allocated here, swapped in there; the old
     /// buffer comes back as [`Garbage::DelayBuffer`]).
@@ -829,6 +836,28 @@ pub const SCOPE_SAMPLES: usize = 128;
 /// the UI spectrum analyzer).
 pub const ANALYZER_SAMPLES: usize = 4096;
 
+/// One writer (the audio callback). The UI may see the newest slot
+/// replaced while copying a full history. Timing is advisory and never
+/// used to drive transport or DSP.
+const TIMING_WINDOW: usize = 512;
+
+#[derive(Debug)]
+struct CallbackHistory {
+    micros: Box<[AtomicU32]>,
+    count: AtomicU64,
+    growing: AtomicBool,
+}
+
+impl Default for CallbackHistory {
+    fn default() -> Self {
+        Self {
+            micros: (0..TIMING_WINDOW).map(|_| AtomicU32::new(0)).collect(),
+            count: AtomicU64::new(0),
+            growing: AtomicBool::new(false),
+        }
+    }
+}
+
 /// Lock-free atomic telemetry bridge between the audio thread and UI thread.
 ///
 /// The audio thread publishes the latest playhead/transport state and accumulates
@@ -836,6 +865,8 @@ pub const ANALYZER_SAMPLES: usize = 4096;
 /// reads the latest snapshot and atomically resets peaks with `swap(0)`.
 #[derive(Debug)]
 pub struct SharedTelemetry {
+    callbacks: CallbackHistory,
+    monitor_peak: AtomicU32,
     publication: AtomicU64,
     sample_position: AtomicU64,
     playhead_sample: AtomicU64,
@@ -900,6 +931,8 @@ impl SharedTelemetry {
     #[must_use]
     pub fn new(sample_rate: u32, bpm: f64, loop_enabled: bool) -> Self {
         Self {
+            callbacks: CallbackHistory::default(),
+            monitor_peak: AtomicU32::new(0),
             publication: AtomicU64::new(0),
             sample_position: AtomicU64::new(0),
             playhead_sample: AtomicU64::new(0),
@@ -938,6 +971,38 @@ impl SharedTelemetry {
             master_plugin_failures: AtomicU32::new(0),
             analyzer_samples: std::array::from_fn(|_| AtomicU32::new(0)),
         }
+    }
+
+    /// Peak of the last completed hardware buffer, including monitor-only
+    /// sources. The master and loudness meters intentionally exclude these.
+    pub fn publish_monitor_peak(&self, peak: f32) {
+        self.monitor_peak.store(peak.to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn monitor_peak(&self) -> f32 {
+        f32::from_bits(self.monitor_peak.load(Ordering::Relaxed))
+    }
+
+    /// Single audio writer. No allocation, retries or clock reads.
+    pub fn record_callback(&self, elapsed_ns: u64, growing: bool) {
+        let h = &self.callbacks;
+        let count = h.count.load(Ordering::Relaxed);
+        let us = (elapsed_ns / 1000).min(u64::from(u32::MAX)) as u32;
+        h.micros[count as usize % TIMING_WINDOW].store(us, Ordering::Relaxed);
+        h.growing.store(growing, Ordering::Relaxed);
+        h.count.store(count.wrapping_add(1), Ordering::Release);
+    }
+
+    /// UI only. Total completed buffers, outstanding delay-line growth,
+    /// and recent render durations in chronological order (microseconds).
+    /// Does not consume any of the meter peaks.
+    pub fn callback_history(&self) -> (u64, bool, Vec<u32>) {
+        let h = &self.callbacks;
+        let count = h.count.load(Ordering::Acquire);
+        let times = (count.saturating_sub(TIMING_WINDOW as u64)..count)
+            .map(|i| h.micros[i as usize % TIMING_WINDOW].load(Ordering::Relaxed))
+            .collect();
+        (count, h.growing.load(Ordering::Relaxed), times)
     }
 
     /// Records one audio callback's load (render time / buffer duration).
@@ -1315,6 +1380,7 @@ fn atomic_max_f32(atom: &AtomicU32, value: f32) {
 #[derive(Debug)]
 pub enum Garbage {
     TempoMap(crate::TempoMap),
+    SignatureMap(crate::SignatureMap),
     Sequence(Box<SequenceData>),
     PreparedSequence(Box<PreparedSequence>),
     /// A consumed [`Command::SetTrackModulators`] payload.
@@ -1329,6 +1395,8 @@ pub enum Garbage {
     PreparedAudioClips(Box<PreparedAudioClips>),
     /// A preview (audition) buffer replaced or finished on the audio thread.
     PreviewAudio(Arc<DecodedAudio>),
+    /// Replaced monitor source, released off the audio thread.
+    ReferenceAudio(Arc<DecodedAudio>),
 }
 
 #[cfg(test)]
@@ -1454,6 +1522,19 @@ mod tests {
         telemetry.publish_scope(&[1.0, 2.0]);
         assert!(telemetry.read_scope(&mut out));
         assert_eq!(&out[2..], &[0.0_f32; SCOPE_SAMPLES - 2][..]);
+    }
+
+    #[test]
+    fn callback_history_wraps_without_consuming_peaks() {
+        let tel = SharedTelemetry::default();
+        assert_eq!(tel.callback_history(), (0, false, vec![]));
+        tel.record_dsp_load(1.5);
+        for i in 1..=520 {
+            tel.record_callback(i * 1000, i == 520);
+        }
+        assert_eq!(tel.callback_history(), (520, true, (9..=520).collect()));
+        assert_eq!(tel.read_and_reset_peaks().dsp_load, 1.5);
+        assert_eq!(tel.callback_history().0, 520);
     }
 
     #[test]

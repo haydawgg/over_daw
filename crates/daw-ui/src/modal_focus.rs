@@ -1,26 +1,742 @@
-use eframe::egui;
+//! Route keyboard input once, before the panels draw. Dialogs own their data and
+//! lifetime. Only the editor selection and transient egui focus survive a pass.
+use eframe::egui::{self, Context, Key, Modifiers};
 
-use crate::{DawApp, dialog_keyboard_id};
+use crate::{CommandId, DawApp};
 
-/// Returns `true` if any modal or floating settings dialog owns keyboard input.
-pub(crate) fn any_dialog_blocks_shortcuts(app: &DawApp, ctx: &egui::Context) -> bool {
-    app.files.blocks_editor_keys()
-        || app.show_audio_settings
-        || app.audio_to_midi.open
-        || app.show_shortcuts
-        || ctx.data(|d| d.get_temp::<bool>(dialog_keyboard_id()).unwrap_or(false))
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum EditorFocus {
+    Timeline,
+    Mixer,
+    #[default]
+    PianoRoll,
 }
 
-/// Call once inside any modal/dialog window while open to block arrangement/transport shortcuts.
-pub(crate) fn claim_modal_keyboard(ctx: &egui::Context) {
-    ctx.data_mut(|d| d.insert_temp(dialog_keyboard_id(), true));
+impl EditorFocus {
+    pub fn owns_shortcuts(self, target: Self, ctx: &Context, item_focused: bool) -> bool {
+        self == target && editors_enabled(ctx) && (item_focused || !ctx.text_edit_focused())
+    }
 }
 
-/// Returns `true` if `Escape` was pressed and should close the innermost dialog (never firing
-/// while a popup/dropdown menu or text field owns Escape).
-pub(crate) fn escape_closes_dialog(app: &DawApp, ctx: &egui::Context) -> bool {
-    ctx.input(|i| i.key_pressed(egui::Key::Escape))
-        && !ctx.text_edit_focused()
-        && !ctx.any_popup_open()
-        && !app.popup_open_last_frame
+pub(crate) struct FocusManager {
+    pub editor: EditorFocus,
+    popup_last_pass: bool,
+    text_last_pass: bool,
+}
+
+fn fresh_escape(ctx: &Context) -> bool {
+    ctx.input(|i| {
+        i.events.iter().any(|event| {
+            matches!(
+                event,
+                egui::Event::Key {
+                    key: Key::Escape,
+                    pressed: true,
+                    repeat: false,
+                    ..
+                }
+            )
+        })
+    })
+}
+
+impl FocusManager {
+    /// Leave backdrop clicks and programmatic closes to egui. Escape belongs
+    /// to the top modal only after its nested popup or field has yielded.
+    /// The palette search box is the palette's keyboard interface.
+    pub fn modal_should_close(&self, modal: &egui::ModalResponse<()>, owner: Modal) -> bool {
+        let ctx = &modal.response.ctx;
+        if self.popup_last_pass
+            || popup_open(ctx)
+            || (owner != Modal::Palette && self.text_last_pass)
+            || pass_focus(ctx).modal != Some(owner)
+            || !ctx.input(|i| i.focused)
+            || !fresh_escape(ctx)
+        {
+            return modal.backdrop_response.clicked() || modal.response.should_close();
+        }
+        modal.should_close()
+    }
+
+    pub fn new(editor: EditorFocus) -> Self {
+        Self {
+            editor,
+            popup_last_pass: false,
+            text_last_pass: false,
+        }
+    }
+
+    pub fn end_pass(&mut self, ctx: &Context) {
+        self.popup_last_pass = ctx.any_popup_open();
+        // egui clears text focus on Escape before the next App::ui call.
+        self.text_last_pass = ctx.text_edit_focused();
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Escape {
+    ExitLearn,
+    CancelRecording,
+    ReleaseNotes,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Window {
+    Inspector,
+    Tempo,
+    Reliability,
+    Settings,
+    Plugin,
+    Shortcuts,
+    Export,
+    MissingMedia,
+}
+
+impl Window {
+    pub(crate) fn id(self) -> egui::Id {
+        match self {
+            Self::Inspector => egui::Id::unique("Track Inspector"),
+            Self::Tempo => egui::Id::unique("arrangement_tempo_change"),
+            Self::Reliability => egui::Id::unique("Session reliability"),
+            Self::Settings => egui::Id::unique("Audio & MIDI Settings"),
+            Self::Plugin => egui::Id::NULL.with("clap_plugin_editor_window"),
+            Self::Shortcuts => egui::Id::unique("Keyboard Shortcuts"),
+            Self::Export => egui::Id::unique("Export Audio"),
+            Self::MissingMedia => egui::Id::unique("Missing Media"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Modal {
+    Files,
+    AudioImport,
+    Palette,
+}
+
+/// A snapshot, never a second set of open/closed flags. Native pickers and
+/// egui modals sit above floating windows. The plug-in editor owns Escape
+/// but still allows transport shortcuts while auditioning a sound.
+struct ModalStack {
+    foreground: Option<Modal>,
+    windows: [(Window, bool); 8],
+}
+
+impl ModalStack {
+    fn read(app: &DawApp, ctx: &Context) -> Self {
+        Self {
+            foreground: if app.files.modal_open() {
+                Some(Modal::Files)
+            } else if app.audio_to_midi.open {
+                Some(Modal::AudioImport)
+            } else if app.palette.is_open() {
+                Some(Modal::Palette)
+            } else {
+                None
+            },
+            windows: [
+                (
+                    Window::Inspector,
+                    app.show_compact_inspector && compact(ctx),
+                ),
+                (
+                    Window::Tempo,
+                    app.bottom_tab == crate::BottomTab::PianoRoll
+                        && app.timeline.tempo_lane.editing(),
+                ),
+                (Window::Reliability, app.reliability.open),
+                (Window::Settings, app.show_audio_settings),
+                (Window::Plugin, app.clap.editor_slot.is_some()),
+                (Window::Shortcuts, app.show_shortcuts),
+                (Window::Export, app.files.export.open),
+                (Window::MissingMedia, app.files.show_missing_media),
+            ],
+        }
+    }
+
+    fn blocks_editors(&self) -> bool {
+        self.foreground.is_some()
+            || self
+                .windows
+                .iter()
+                .any(|&(w, open)| open && w != Window::Plugin)
+    }
+
+    fn top_window(&self, ctx: &Context) -> Option<Window> {
+        let mut top = None;
+        let mut highest = None;
+        for (window, open) in self.windows {
+            if open {
+                let id = window.id();
+                let rank = ctx.memory(|m| m.layer_ids().position(|layer| layer.id == id));
+                // Before the first paint, fall back to window draw order.
+                if rank >= highest {
+                    top = Some(window);
+                    highest = rank;
+                }
+            }
+        }
+        top
+    }
+}
+
+pub(crate) fn compact(ctx: &Context) -> bool {
+    let rect = ctx.content_rect();
+    rect.width() < 1000.0 || rect.height() < 620.0
+}
+
+// Child widgets only have a Ui. Publish the pass's decision to them, keeping
+// the gate closed even when a dialog dismisses itself during this pass.
+#[derive(Clone, Copy, Default)]
+struct PassFocus {
+    blocked: bool,
+    modal: Option<Modal>,
+    window: Option<Window>,
+}
+
+fn pass_focus(ctx: &Context) -> PassFocus {
+    ctx.data(|data| data.get_temp(gate_id()).unwrap_or_default())
+}
+
+pub(crate) fn window_owns_keys(ctx: &Context, window: Window) -> bool {
+    pass_focus(ctx).window == Some(window) && !popup_open(ctx)
+}
+
+fn gate_id() -> egui::Id {
+    egui::Id::NULL.with("editor keyboard capture")
+}
+
+pub(crate) fn block_editors(ctx: &Context) {
+    ctx.data_mut(|data| data.get_temp_mut_or_default::<PassFocus>(gate_id()).blocked = true);
+}
+
+fn popup_open(ctx: &Context) -> bool {
+    ctx.any_popup_open() || egui::Popup::is_any_open(ctx)
+}
+
+pub(crate) fn editors_enabled(ctx: &Context) -> bool {
+    ctx.input(|i| i.focused) && !popup_open(ctx) && !pass_focus(ctx).blocked
+}
+
+pub(crate) fn shortcuts_allowed(ctx: &Context) -> bool {
+    editors_enabled(ctx) && !ctx.text_edit_focused()
+}
+
+impl DawApp {
+    /// A toolbar action may open another surface after the initial key dispatch.
+    pub(super) fn capture_new_dialogs(&self, ctx: &Context) {
+        if ModalStack::read(self, ctx).blocks_editors() {
+            block_editors(ctx);
+        }
+    }
+
+    pub(super) fn route_keyboard(&mut self, ctx: &Context, time: f64) -> Option<Escape> {
+        self.shortcuts.install(ctx);
+        let stack = ModalStack::read(self, ctx);
+        let popup = popup_open(ctx) || self.focus.popup_last_pass;
+        // A held Escape must not work its way down the stack into a take.
+        let escape = fresh_escape(ctx);
+        let editing = ctx.text_edit_focused() || (escape && self.focus.text_last_pass);
+        let blocked = stack.blocks_editors() || popup || editing;
+        let focused = ctx.input(|i| i.focused);
+        let window = if focused && !popup && stack.foreground.is_none() {
+            stack.top_window(ctx)
+        } else {
+            None
+        };
+        let mut pass = PassFocus {
+            blocked,
+            modal: stack.foreground,
+            window,
+        };
+        let active = focused && !popup && !editing;
+        if window == Some(Window::Shortcuts) && self.capture_shortcut(ctx) {
+            ctx.data_mut(|d| d.insert_temp(gate_id(), pass));
+            return None;
+        }
+        if active && stack.foreground.is_none() {
+            if !blocked && CommandId::FindCommand.consume(ctx) {
+                self.run_command(CommandId::FindCommand, ctx, time);
+                pass = PassFocus {
+                    blocked: true,
+                    modal: Some(Modal::Palette),
+                    window: None,
+                };
+            } else if (!blocked || window == Some(Window::Shortcuts))
+                && CommandId::Shortcuts.consume(ctx)
+            {
+                self.run_command(CommandId::Shortcuts, ctx, time);
+                pass.blocked = true;
+                pass.window = None;
+            }
+        }
+        ctx.data_mut(|data| data.insert_temp(gate_id(), pass));
+        if pass.modal == Some(Modal::Palette) {
+            self.draw_command_palette(ctx, time);
+            return None;
+        }
+        // egui modals handle their own dismissal and backdrop clicks.
+        if !active
+            || !escape
+            || pass.modal.is_some()
+            || (pass.blocked && pass.window.is_none())
+            || self.project_title_draft.is_some()
+            || self.timeline.is_renaming()
+            || self.mixer.is_renaming()
+        {
+            return None;
+        }
+        match pass.window {
+            Some(Window::Reliability) => self.reliability.open = false,
+            Some(Window::Settings) => self.show_audio_settings = false,
+            Some(Window::Shortcuts) => self.show_shortcuts = false,
+            Some(Window::Tempo) => self.timeline.tempo_lane.cancel_editor(),
+            Some(Window::Plugin) => self.clap.editor_slot = None,
+            // These windows have explicit close controls only.
+            Some(Window::Export | Window::MissingMedia | Window::Inspector) => return None,
+            None if self.midi_learn_mode => return Some(Escape::ExitLearn),
+            None if self.recording.session.is_some() => return Some(Escape::CancelRecording),
+            None => return Some(Escape::ReleaseNotes),
+        }
+        ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{BottomTab, FilePicker, ProjectAction, workspace_layout::WorkspacePreset};
+
+    fn context() -> Context {
+        let ctx = Context::default();
+        crate::theme::install(&ctx);
+        ctx
+    }
+
+    fn key(key: Key, modifiers: Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    fn stroke(k: Key, mods: Modifiers) -> Vec<egui::Event> {
+        let mut up = key(k, mods);
+        if let egui::Event::Key { pressed, .. } = &mut up {
+            *pressed = false;
+        }
+        vec![egui::Event::ModifiersChanged(mods), key(k, mods), up]
+    }
+
+    fn input(events: Vec<egui::Event>) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280., 800.),
+            )),
+            events,
+            ..Default::default()
+        }
+    }
+
+    fn pass(ctx: &Context, raw: egui::RawInput, draw: impl FnMut(&mut egui::Ui)) {
+        ctx.run_ui(raw, draw).textures_delta.clear();
+    }
+
+    fn run(app: &mut DawApp, ctx: &Context, events: Vec<egui::Event>) {
+        pass(ctx, input(events), |ui| {
+            app.handle_keyboard_input(ui.ctx(), 0.);
+            app.focus.end_pass(ui.ctx());
+        });
+    }
+
+    #[test]
+    fn modal_shortcut_matrix_blocks_both_editors_transport_and_workspace() {
+        let mut app = DawApp::new();
+        let ctx = context();
+        app.computer_keyboard_enabled = true;
+        app.focus.editor = EditorFocus::PianoRoll;
+        let project = app.project.clone();
+        let octave = app.base_octave;
+        let mut events = vec![
+            egui::Event::Copy,
+            egui::Event::Cut,
+            egui::Event::Paste("test".into()),
+        ];
+        for (mods, keys) in [
+            (
+                Modifiers::NONE,
+                &[
+                    Key::Space,
+                    Key::F1,
+                    Key::F2,
+                    Key::F3,
+                    Key::F4,
+                    Key::F5,
+                    Key::Delete,
+                    Key::Backspace,
+                    Key::Enter,
+                    Key::M,
+                    Key::Q,
+                    Key::Num0,
+                    Key::Num1,
+                    Key::Num2,
+                    Key::Num3,
+                    Key::ArrowUp,
+                    Key::ArrowDown,
+                    Key::ArrowLeft,
+                    Key::ArrowRight,
+                    Key::Z,
+                    Key::X,
+                    Key::A,
+                ][..],
+            ),
+            (
+                Modifiers::COMMAND,
+                &[
+                    Key::Z,
+                    Key::Y,
+                    Key::S,
+                    Key::K,
+                    Key::M,
+                    Key::T,
+                    Key::A,
+                    Key::D,
+                    Key::L,
+                    Key::E,
+                    Key::J,
+                    Key::U,
+                    Key::ArrowLeft,
+                    Key::ArrowRight,
+                ],
+            ),
+            (Modifiers::SHIFT, &[Key::Tab]),
+            (Modifiers::COMMAND | Modifiers::SHIFT, &[Key::D, Key::Z]),
+            (Modifiers::ALT, &[Key::ArrowLeft, Key::ArrowRight]),
+        ] {
+            events.extend(keys.iter().map(|&k| key(k, mods)));
+        }
+        for surface in [
+            "settings",
+            "reliability",
+            "import",
+            "export",
+            "missing",
+            "guard",
+            "picker",
+            "inspector",
+        ] {
+            app.show_audio_settings = surface == "settings";
+            app.reliability.open = surface == "reliability";
+            app.audio_to_midi.open = surface == "import";
+            app.files.export.open = surface == "export";
+            app.files.show_missing_media = surface == "missing";
+            app.files.pending_action = (surface == "guard").then_some(ProjectAction::New);
+            app.files.picker = (surface == "picker").then_some(FilePicker::OpenProject);
+            app.show_compact_inspector = surface == "inspector";
+            let mut raw = input(events.clone());
+            raw.screen_rect = Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800., 550.),
+            ));
+            pass(&ctx, raw, |ui| {
+                app.handle_keyboard_input(ui.ctx(), 0.);
+                assert_eq!(app.workspace_hotkey(ui.ctx()), None, "{surface}");
+                for editor in [EditorFocus::Timeline, EditorFocus::PianoRoll] {
+                    assert!(!editor.owns_shortcuts(editor, ui.ctx(), true), "{surface}");
+                }
+            });
+            assert!(!app.show_shortcuts && !app.palette.is_open(), "{surface}");
+            assert!(
+                !app.midi_learn_mode && app.qwerty_held.is_empty(),
+                "{surface}"
+            );
+            assert_eq!(app.base_octave, octave);
+            assert_eq!(app.bottom_tab, BottomTab::PianoRoll);
+            assert_eq!(app.project, project, "{surface}");
+        }
+    }
+
+    #[test]
+    fn workspace_keys_respect_timeline_rename_and_exclusive_focus() {
+        let mut app = DawApp::new();
+        for (k, preset) in [
+            (Key::F2, WorkspacePreset::Arrange),
+            (Key::F3, WorkspacePreset::Edit),
+            (Key::F4, WorkspacePreset::Mix),
+            (Key::F5, WorkspacePreset::Focus),
+        ] {
+            for editor in [
+                EditorFocus::Timeline,
+                EditorFocus::Mixer,
+                EditorFocus::PianoRoll,
+            ] {
+                app.focus.editor = editor;
+                let ctx = context();
+                pass(&ctx, input(vec![key(k, Modifiers::NONE)]), |ui| {
+                    app.handle_keyboard_input(ui.ctx(), 0.);
+                    let rename = editor == EditorFocus::Timeline && k == Key::F2;
+                    assert_eq!(app.workspace_hotkey(ui.ctx()), (!rename).then_some(preset));
+                    assert_eq!(ui.input(|i| i.key_pressed(k)), rename);
+                    for target in [
+                        EditorFocus::Timeline,
+                        EditorFocus::Mixer,
+                        EditorFocus::PianoRoll,
+                    ] {
+                        assert_eq!(
+                            editor.owns_shortcuts(target, ui.ctx(), false),
+                            editor == target
+                        );
+                    }
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn front_window_owns_escape_even_when_it_was_drawn_first() {
+        let mut app = DawApp::new();
+        let ctx = context();
+        app.show_audio_settings = true;
+        app.show_shortcuts = true;
+        app.midi_learn_mode = true;
+        pass(&ctx, input(vec![]), |ui| {
+            for window in [Window::Settings, Window::Shortcuts] {
+                egui::Window::new("test")
+                    .id(window.id())
+                    .show(ui.ctx(), |ui| {
+                        ui.label("test");
+                    });
+            }
+        });
+        // New windows are both raised on first paint. Raise Settings alone next.
+        pass(&ctx, input(vec![]), |ui| {
+            ui.ctx().move_to_top(egui::LayerId::new(
+                egui::Order::Middle,
+                Window::Settings.id(),
+            ));
+        });
+        run(&mut app, &ctx, vec![key(Key::Escape, Modifiers::NONE)]);
+        assert!(!app.show_audio_settings && app.show_shortcuts);
+        run(&mut app, &ctx, vec![key(Key::Escape, Modifiers::NONE)]);
+        assert!(
+            app.show_shortcuts,
+            "holding Escape must not walk down the stack"
+        );
+        let mut release = key(Key::Escape, Modifiers::NONE);
+        if let egui::Event::Key { pressed, .. } = &mut release {
+            *pressed = false;
+        }
+        run(
+            &mut app,
+            &ctx,
+            vec![release.clone(), key(Key::Escape, Modifiers::NONE)],
+        );
+        assert!(!app.show_shortcuts && app.midi_learn_mode);
+        run(
+            &mut app,
+            &ctx,
+            vec![release, key(Key::Escape, Modifiers::NONE)],
+        );
+        assert!(!app.midi_learn_mode);
+    }
+
+    #[test]
+    fn text_focus_and_focus_loss_suppress_shortcuts_and_release_held_notes() {
+        let mut app = DawApp::new();
+        let ctx = context();
+        app.computer_keyboard_enabled = true;
+        run(&mut app, &ctx, vec![key(Key::A, Modifiers::NONE)]);
+        assert!(app.qwerty_held.contains_key(&Key::A));
+        let mut raw = input(vec![key(Key::K, Modifiers::COMMAND)]);
+        raw.focused = false;
+        pass(&ctx, raw, |ui| app.handle_keyboard_input(ui.ctx(), 0.));
+        assert!(app.qwerty_held.is_empty() && !app.palette.is_open());
+        pass(&ctx, input(vec![]), |ui| {
+            ui.text_edit_singleline(&mut String::new()).request_focus();
+            app.focus.end_pass(ui.ctx());
+            assert!(app.focus.text_last_pass);
+        });
+        app.show_audio_settings = true;
+        run(&mut app, &ctx, vec![key(Key::Escape, Modifiers::NONE)]);
+        assert!(app.show_audio_settings);
+    }
+
+    #[test]
+    fn palette_and_help_block_editors_through_the_dismissal_pass() {
+        let mut app = DawApp::new();
+        for (k, mods) in [(Key::K, Modifiers::COMMAND), (Key::F1, Modifiers::NONE)] {
+            let ctx = context();
+            run(&mut app, &ctx, vec![key(k, mods)]);
+            assert!(app.palette.is_open() || app.show_shortcuts);
+            run(&mut app, &ctx, vec![]);
+            run(
+                &mut app,
+                &ctx,
+                vec![
+                    key(Key::Escape, Modifiers::NONE),
+                    key(Key::M, Modifiers::COMMAND),
+                ],
+            );
+            assert!(!app.palette.is_open() && !app.show_shortcuts);
+            assert!(!app.midi_learn_mode);
+            assert!(!editors_enabled(&ctx));
+            run(&mut app, &ctx, vec![]);
+            assert!(editors_enabled(&ctx));
+        }
+    }
+
+    #[test]
+    fn palette_edits_target_one_editor_and_undo_in_one_step() {
+        use crate::commands::CommandId::*;
+        let ctx = context();
+        let mut app = DawApp::new();
+        app.apply_capture_scenario(crate::capture::Scenario::Demo);
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut draw = |app: &mut DawApp, events| {
+            pass(&ctx, input(events), |ui| {
+                eframe::App::ui(app, ui, &mut frame)
+            });
+        };
+        draw(&mut app, vec![]);
+        let mut choose = |app: &mut DawApp, id: CommandId| {
+            app.palette.open();
+            draw(app, vec![]);
+            draw(app, vec![egui::Event::Text(id.spec().label.into())]);
+            draw(app, stroke(Key::Enter, Modifiers::NONE));
+            draw(app, vec![]);
+        };
+        let before = app.project.tracks[0].clips[0].notes.clone();
+        assert!(!before.is_empty());
+        app.focus.editor = EditorFocus::PianoRoll;
+        choose(&mut app, Delete);
+        assert!(app.palette.is_open());
+        assert_eq!(app.project.tracks[0].clips[0].notes, before);
+        choose(&mut app, SelectAll);
+        assert!(!app.palette.is_open());
+        choose(&mut app, Delete);
+        assert!(app.project.tracks[0].clips[0].notes.is_empty());
+        choose(&mut app, Undo);
+        assert_eq!(app.project.tracks[0].clips[0].notes, before);
+        app.focus.editor = EditorFocus::Timeline;
+        choose(&mut app, Delete);
+        assert!(app.project.tracks[0].clips.is_empty());
+        choose(&mut app, Undo);
+        assert_eq!(app.project.tracks[0].clips[0].notes, before);
+        let tracks = app.project.tracks.len();
+        choose(&mut app, AddTrack);
+        assert_eq!(app.project.tracks.len(), tracks + 1);
+        choose(&mut app, Undo);
+        assert_eq!(app.project.tracks.len(), tracks);
+        assert!(app.command_enabled(Redo, &ctx));
+        choose(&mut app, Redo);
+        app.focus.editor = EditorFocus::Timeline;
+        let track = app.selected_track_id.unwrap();
+        assert!(app.command_enabled(DeleteTrack, &ctx));
+        choose(&mut app, DeleteTrack);
+        assert!(app.project.track(track).is_none());
+        choose(&mut app, Undo);
+        assert!(app.project.track(track).is_some());
+    }
+
+    #[test]
+    fn delete_in_the_full_workspace_edits_only_the_focused_selection() {
+        let ctx = context();
+        let mut app = DawApp::new();
+        app.apply_capture_scenario(crate::capture::Scenario::Demo);
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut press = |app: &mut DawApp, k: Key, mods: Modifiers| {
+            let raw = input(stroke(k, mods));
+            pass(&ctx, raw, |ui| eframe::App::ui(app, ui, &mut frame));
+        };
+        app.focus.editor = EditorFocus::PianoRoll;
+        press(&mut app, Key::A, Modifiers::COMMAND);
+        let before = app.project.tracks[0].clips[0].notes.len();
+        assert!(before > 0);
+        press(&mut app, Key::F1, Modifiers::NONE);
+        assert!(app.show_shortcuts);
+        for editor in [EditorFocus::Timeline, EditorFocus::PianoRoll] {
+            app.focus.editor = editor;
+            press(&mut app, Key::Delete, Modifiers::NONE);
+            assert_eq!(app.project.tracks[0].clips[0].notes.len(), before);
+        }
+        press(&mut app, Key::Escape, Modifiers::NONE);
+        assert!(!app.show_shortcuts);
+        press(&mut app, Key::Delete, Modifiers::NONE);
+        assert!(app.project.tracks[0].clips[0].notes.is_empty());
+        press(&mut app, Key::Z, Modifiers::COMMAND);
+        assert_eq!(app.project.tracks[0].clips[0].notes.len(), before);
+        app.focus.editor = EditorFocus::Timeline;
+        press(&mut app, Key::Backspace, Modifiers::NONE);
+        assert!(app.project.tracks[0].clips.is_empty());
+        press(&mut app, Key::Z, Modifiers::COMMAND);
+        assert_eq!(app.project.tracks[0].clips[0].notes.len(), before);
+        press(&mut app, Key::Z, Modifiers::COMMAND | Modifiers::SHIFT);
+        assert!(app.project.tracks[0].clips.is_empty());
+    }
+
+    #[test]
+    fn mixer_and_global_shortcuts_work_without_triggering_piano_keys() {
+        let ctx = context();
+        let mut app = DawApp::new();
+        app.computer_keyboard_enabled = true;
+        app.bottom_tab = BottomTab::Mixer;
+        app.focus.editor = EditorFocus::Mixer;
+        let before = app.project.tracks.len();
+        let octave = app.base_octave;
+        run(&mut app, &ctx, stroke(Key::T, Modifiers::COMMAND));
+        assert_eq!(app.project.tracks.len(), before + 1);
+        run(
+            &mut app,
+            &ctx,
+            stroke(Key::D, Modifiers::COMMAND | Modifiers::SHIFT),
+        );
+        assert_eq!(app.project.tracks.len(), before + 2);
+        run(&mut app, &ctx, stroke(Key::Z, Modifiers::COMMAND));
+        assert_eq!(app.project.tracks.len(), before + 1);
+        run(&mut app, &ctx, stroke(Key::Y, Modifiers::COMMAND));
+        assert_eq!(app.project.tracks.len(), before + 2);
+        assert_eq!(app.base_octave, octave);
+        assert!(app.qwerty_held.is_empty());
+        run(&mut app, &ctx, stroke(Key::M, Modifiers::COMMAND));
+        assert!(app.midi_learn_mode);
+        run(&mut app, &ctx, stroke(Key::Escape, Modifiers::NONE));
+        assert!(!app.midi_learn_mode);
+        app.bottom_tab = BottomTab::PianoRoll;
+        run(&mut app, &ctx, stroke(Key::Tab, Modifiers::SHIFT));
+        assert_eq!(app.bottom_tab, BottomTab::Devices);
+        run(&mut app, &ctx, stroke(Key::Tab, Modifiers::SHIFT));
+        assert_eq!(app.bottom_tab, BottomTab::PianoRoll);
+        run(&mut app, &ctx, stroke(Key::S, Modifiers::COMMAND));
+        assert!(matches!(
+            app.files.picker,
+            Some(FilePicker::SaveProject {
+                before_action: false
+            })
+        ));
+    }
+
+    #[test]
+    fn project_guard_closes_before_underlying_settings() {
+        let ctx = context();
+        let mut app = DawApp::new();
+        app.show_audio_settings = true;
+        app.files.pending_action = Some(ProjectAction::New);
+        let mut frame = eframe::Frame::_new_kittest();
+        for events in [vec![], stroke(Key::Escape, Modifiers::NONE)] {
+            pass(&ctx, input(events), |ui| {
+                eframe::App::ui(&mut app, ui, &mut frame)
+            });
+        }
+        assert!(app.files.pending_action.is_none());
+        assert!(app.show_audio_settings);
+        pass(&ctx, input(stroke(Key::Escape, Modifiers::NONE)), |ui| {
+            eframe::App::ui(&mut app, ui, &mut frame)
+        });
+        assert!(!app.show_audio_settings);
+    }
 }

@@ -25,6 +25,7 @@ pub(crate) const MAX_RECENT_PROJECTS: usize = 8;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct AppSettings {
+    pub shortcuts: crate::shortcuts::Preferences,
     pub metronome_enabled: bool,
     pub metronome_gain: f32,
     pub count_in_bars: u8,
@@ -58,6 +59,12 @@ pub(crate) struct AppSettings {
     /// Which of the input device's channels feed the stereo take.
     #[serde(default)]
     pub input_channels: daw_engine::InputChannelMap,
+    /// Older settings already represent a configured installation.
+    #[serde(default = "legacy_setup_complete")]
+    pub audio_setup_complete: bool,
+    pub output_backend: Option<String>,
+    pub output_device: Option<String>,
+    pub audio_safe_mode: bool,
     /// Requested output sample rate in Hz (`None` = device default).
     pub output_sample_rate: Option<u32>,
     /// Requested fixed output buffer size in frames (`None` = driver default).
@@ -75,9 +82,14 @@ pub(crate) struct AppSettings {
     pub favorite_samples: Vec<PathBuf>,
 }
 
+fn legacy_setup_complete() -> bool {
+    true
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            shortcuts: Default::default(),
             metronome_enabled: false,
             metronome_gain: 0.5,
             count_in_bars: 1,
@@ -95,6 +107,10 @@ impl Default for AppSettings {
             midi_output_ports: Vec::new(),
             input_device: None,
             input_channels: daw_engine::InputChannelMap::default(),
+            audio_setup_complete: false,
+            output_backend: None,
+            output_device: None,
+            audio_safe_mode: false,
             output_sample_rate: None,
             output_buffer_size: None,
             record_offset_ms: 0.0,
@@ -190,6 +206,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("overdaw-settings-{}", std::process::id()));
         let path = dir.join("settings.json");
         let saved = AppSettings {
+            shortcuts: Default::default(),
             metronome_enabled: true,
             metronome_gain: 0.8,
             count_in_bars: 2,
@@ -206,6 +223,10 @@ mod tests {
             midi_output_ports: vec!["Synth".to_owned()],
             input_device: Some("Mic".to_owned()),
             input_channels: daw_engine::InputChannelMap::Mono(2),
+            audio_setup_complete: true,
+            output_backend: Some("Driver".into()),
+            output_device: Some("Interface".into()),
+            audio_safe_mode: true,
             output_sample_rate: Some(48_000),
             output_buffer_size: Some(256),
             record_offset_ms: 12.0,
@@ -223,6 +244,8 @@ mod tests {
         )
         .unwrap();
         let loaded = AppSettings::load_from(&path).unwrap();
+        assert!(loaded.audio_setup_complete);
+        assert!(!AppSettings::default().audio_setup_complete);
         assert_eq!(loaded.metronome_gain, 1.0);
         assert_eq!(loaded.count_in_bars, 2);
         assert_eq!(loaded.ui_zoom, 2.5);

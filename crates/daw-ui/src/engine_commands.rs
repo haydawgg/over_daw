@@ -14,6 +14,7 @@ pub(crate) struct EngineCommands {
     producer: Producer<Command>,
     pending: VecDeque<Command>,
     overflowed: bool,
+    dropped: u64,
 }
 
 impl EngineCommands {
@@ -22,6 +23,7 @@ impl EngineCommands {
             producer,
             pending: VecDeque::new(),
             overflowed: false,
+            dropped: 0,
         }
     }
 
@@ -38,6 +40,7 @@ impl EngineCommands {
             self.pending.remove(index);
         }
         if self.pending.len() >= MAX_PENDING_COMMANDS {
+            self.dropped = self.dropped.saturating_add(self.pending.len() as u64);
             self.pending.clear();
             self.overflowed = true;
         }
@@ -48,6 +51,12 @@ impl EngineCommands {
     /// Whether the backlog overflowed (and was dropped) since the last call.
     pub(crate) fn take_overflowed(&mut self) -> bool {
         std::mem::take(&mut self.overflowed)
+    }
+
+    /// UI backlog plus commands still waiting in the audio ring.
+    pub(crate) fn queue_stats(&self) -> (usize, u64) {
+        let queued = self.producer.buffer().capacity() - self.producer.slots();
+        (self.pending.len() + queued, self.dropped)
     }
 
     #[cfg(test)]
@@ -72,6 +81,7 @@ fn coalesces(previous: &Command, next: &Command) -> bool {
         (SeekTick { .. }, SeekTick { .. })
         | (SetBpm(_), SetBpm(_))
         | (SwapTempoMap(_), SwapTempoMap(_))
+        | (SwapSignatureMap(_), SwapSignatureMap(_))
         | (SetLoopRange { .. }, SetLoopRange { .. })
         | (SetMasterVolume(_), SetMasterVolume(_))
         | (SetMasterMono(_), SetMasterMono(_))
@@ -79,6 +89,7 @@ fn coalesces(previous: &Command, next: &Command) -> bool {
         | (SwapPreparedSequence(_), SwapPreparedSequence(_))
         | (SwapPreparedAudioClips(_), SwapPreparedAudioClips(_))
         | (SetConsumedMidiCcs { .. }, SetConsumedMidiCcs { .. })
+        | (SetReference { .. }, SetReference { .. })
         | (PreviewAudio(_), PreviewAudio(_))
         | (SetPreviewGain(_), SetPreviewGain(_)) => true,
         (SetTrackVolume { track_id: a, .. }, SetTrackVolume { track_id: b, .. })
@@ -110,6 +121,10 @@ impl ClapCommands {
             producer,
             pending: VecDeque::new(),
         }
+    }
+
+    pub(crate) fn pending_count(&self) -> usize {
+        self.pending.len() + self.producer.buffer().capacity() - self.producer.slots()
     }
 
     /// Free ring slots right now, for callers that reserve room before pushing nodes.
@@ -345,6 +360,11 @@ mod tests {
         }
         assert!(commands.pending_len() <= MAX_PENDING_COMMANDS);
         assert!(commands.take_overflowed());
+        let (queued, dropped) = commands.queue_stats();
+        assert_eq!(queued, commands.pending_len() + 1);
+        assert!(dropped >= MAX_PENDING_COMMANDS as u64);
+        assert!(!commands.take_overflowed());
+        assert_eq!(commands.queue_stats().1, dropped);
     }
 
     #[test]

@@ -632,8 +632,7 @@ BrowserTab::Templates => {
                 // scoped to when this browser actually owns focus (a press
                 // inside the panel) so arrows elsewhere keep their meaning.
                 if self.samples.has_focus
-                    && crate::editor_shortcuts_allowed(ui.ctx())
-                    && !ui.ctx().text_edit_focused()
+                    && crate::modal_focus::shortcuts_allowed(ui.ctx())
                     && !files.is_empty()
                 {
                     // Ignore key repeats: holding an arrow must not enqueue

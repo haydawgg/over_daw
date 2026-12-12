@@ -38,7 +38,7 @@ use clack_host::events::spaces::CoreEventSpace;
 use clack_host::events::{EventFlags, EventHeader, Match, Pckn, UnknownEvent};
 use clack_host::prelude::*;
 use clack_host::utils::{BeatTime, ClapId, SecondsTime};
-use daw_core::{MAX_TRACKS, PPQ, TimeSignature};
+use daw_core::{MAX_TRACKS, PPQ, SignatureMap};
 
 use crate::sequencer::AudioRenderContext;
 
@@ -2778,10 +2778,11 @@ fn sanitize_sample(s: f32) -> f32 {
     }
 }
 
-pub(crate) fn transport_event(
-    ctx: AudioRenderContext<'_>,
-    signature: TimeSignature,
-) -> TransportEvent {
+pub(crate) fn transport_event(ctx: AudioRenderContext<'_>, meter: &SignatureMap) -> TransportEvent {
+    let tick = ctx
+        .tempo_map
+        .sample_to_tick_floor(ctx.start_sample, ctx.sample_rate);
+    let signature = meter.at(tick);
     let numerator = signature.numerator.max(1);
     let denominator = signature.denominator.max(1);
     let sample_rate = f64::from(ctx.sample_rate.max(1));
@@ -2791,8 +2792,7 @@ pub(crate) fn transport_event(
         .tempo_map
         .sample_to_tick_f64(ctx.start_sample, ctx.sample_rate)
         / ppq;
-    let beats_per_bar = signature.ticks_per_bar().max(1) as f64 / ppq;
-    let bar_number = (beat / beats_per_bar).floor();
+    let bar_number = meter.bar_index(tick);
     let loop_samples = ctx.loop_samples();
     let (loop_start, loop_end) = loop_samples.unwrap_or_default();
     let loop_beat = |tick: u64| loop_samples.map_or(0.0, |_| tick as f64 / ppq);
@@ -2815,8 +2815,8 @@ pub(crate) fn transport_event(
         loop_end_beats: BeatTime::from_float(loop_beat(ctx.loop_region.end_tick)),
         loop_start_seconds: SecondsTime::from_float(time_at(loop_start)),
         loop_end_seconds: SecondsTime::from_float(time_at(loop_end)),
-        bar_start: BeatTime::from_float(bar_number * beats_per_bar),
-        bar_number: bar_number as i32,
+        bar_start: BeatTime::from_float(meter.bar_tick(bar_number) as f64 / ppq),
+        bar_number: bar_number.min(i32::MAX as u64) as i32,
         time_signature_numerator: u16::from(numerator),
         time_signature_denominator: u16::from(denominator),
     }
@@ -5033,10 +5033,13 @@ pub(crate) mod tests {
         };
         let event = transport_event(
             ctx,
-            TimeSignature {
-                numerator: 3,
-                denominator: 4,
-            },
+            &SignatureMap::new(
+                daw_core::TimeSignature {
+                    numerator: 3,
+                    denominator: 4,
+                },
+                &[],
+            ),
         );
         assert!(event.flags.contains(
             TransportFlags::IS_LOOP_ACTIVE

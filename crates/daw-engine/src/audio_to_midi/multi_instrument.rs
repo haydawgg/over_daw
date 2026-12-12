@@ -572,6 +572,7 @@ fn transcribe_muscriptor_onnx(
                 velocity: 96,
                 start_secs: start,
                 end_secs: end,
+                confidence: None,
                 pitch_bend: None,
             });
     }

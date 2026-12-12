@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
-use daw_core::{FadeCurve, Project, tick_to_musical_position};
+use daw_core::{FadeCurve, GridDivision, Project, SignatureMap};
 use daw_engine::AudioBufferCache;
 use eframe::egui;
 
@@ -29,6 +29,7 @@ pub struct AudioClipEditorOutput {
     pub clip_process: Option<ClipProcess>,
     /// "Slice to New Sampler Track" was clicked.
     pub slice_to_sampler: bool,
+    pub transcribe: Option<crate::CommandId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -97,7 +98,7 @@ impl AudioClipEditor {
         let Some(snapshot) = project.audio_clip(track_id, clip_id).cloned() else {
             return out;
         };
-        let sig = project.transport.time_signature;
+        let meter = project.signature_map();
         let tempo = project.tempo_map();
 
         // --- Toolbar row: heading, position, gain (dB), follow-tempo, delete.
@@ -112,7 +113,7 @@ impl AudioClipEditor {
             ui.label(
                 egui::RichText::new(format!(
                     "Start: {}  |  Len: {} ticks",
-                    tick_to_musical_position(snapshot.start_tick, sig),
+                    meter.position(snapshot.start_tick),
                     snapshot.length_ticks
                 ))
                 .small()
@@ -260,6 +261,11 @@ impl AudioClipEditor {
             {
                 out.slice_to_sampler = true;
             }
+            ui.menu_button("To MIDI",|ui|{
+                for id in [crate::CommandId::TranscribeClip,crate::CommandId::TranscribeDrums] {
+                    if ui.add(id.button(ui.ctx())).clicked(){out.transcribe=Some(id);ui.close();}
+                }
+            });
             if ui.add(Button::danger("Delete Clip").small()).clicked() {
                 out.delete_clip = true;
             }
@@ -447,6 +453,7 @@ impl AudioClipEditor {
 
         self.draw_canvas(
             ui,
+            &meter,
             project,
             track_id,
             clip_id,
@@ -461,6 +468,7 @@ impl AudioClipEditor {
     fn draw_canvas(
         &mut self,
         ui: &mut egui::Ui,
+        meter: &SignatureMap,
         project: &mut Project,
         track_id: u64,
         clip_id: u64,
@@ -721,21 +729,17 @@ impl AudioClipEditor {
         // Ruler strip: beat lines + bar numbers along the top.
         let ruler_bottom = wave_rect.top() + 14.0;
         if wave_rect.height() > 20.0 {
-            let sig = project.transport.time_signature;
-            let ticks_per_bar = sig.ticks_per_bar().max(1);
-            // Start at the first beat at/after the clip: flooring to the bar
-            // put tick < start_tick and underflowed the subtraction below.
-            let beat_ticks = sig.ticks_per_beat().max(1);
-            let first_bar = clip
-                .start_tick
-                .div_ceil(beat_ticks)
-                .saturating_mul(beat_ticks);
-            let mut tick = first_bar;
-            while tick <= clip.end_tick() {
-                let frac = (tick - clip.start_tick) as f64 / length as f64;
-                let x = x_of_source(clip.offset_secs + frac * window_secs);
+            // Use the same tick axis as the warp handles. Skip hidden beats
+            // and thin the grid for very long recordings.
+            let first = meter.beat_index(vis_tick_start);
+            let last = meter.beat_index(vis_tick_end);
+            let stride = (last - first).div_ceil(2048).max(1);
+            for beat in (first..=last).step_by(stride as usize) {
+                let tick = meter.beat_tick(beat);
+                let x = x_of_tick(tick);
                 if x >= wave_rect.left() && x <= wave_rect.right() {
-                    let is_bar = tick.is_multiple_of(ticks_per_bar);
+                    let bar = meter.bar_index(tick);
+                    let is_bar = meter.bar_tick(bar) == tick;
                     wp.line_segment(
                         [
                             egui::pos2(x, wave_rect.top() + 2.0),
@@ -757,13 +761,12 @@ impl AudioClipEditor {
                         wp.text(
                             egui::pos2(x + 3.0, wave_rect.top() + 7.0),
                             egui::Align2::LEFT_CENTER,
-                            format!("{}", tick / ticks_per_bar + 1),
+                            format!("{}", bar + 1),
                             egui::FontId::monospace(9.0),
                             egui::Color32::from_white_alpha(150),
                         );
                     }
                 }
-                tick = tick.saturating_add(sig.ticks_per_beat().max(1));
             }
         }
 
@@ -976,10 +979,7 @@ impl AudioClipEditor {
                     let snapped = if alt {
                         raw
                     } else {
-                        daw_core::snap_tick_floor(
-                            raw,
-                            project.transport.time_signature.ticks_per_beat().max(1),
-                        )
+                        meter.floor(raw, GridDivision::Beat)
                     };
                     let lo_tick = clip.start_tick.saturating_add(1);
                     let window_end_tick = if clip.looped {
@@ -1039,10 +1039,7 @@ impl AudioClipEditor {
             let snapped = if alt {
                 raw
             } else {
-                daw_core::snap_tick_floor(
-                    raw,
-                    project.transport.time_signature.ticks_per_beat().max(1),
-                )
+                meter.floor(raw, GridDivision::Beat)
             };
             let lo_tick = clip.start_tick.saturating_add(1);
             let window_end_tick = if clip.looped {
@@ -1128,7 +1125,7 @@ fn auto_warp_clip_to_transients(
     buf: &daw_core::DecodedAudio,
 ) -> bool {
     let tempo = project.tempo_map();
-    let step = project.transport.time_signature.ticks_per_beat().max(1) / 2; // 1/8th-note snap for musical transient warping
+    let meter = project.signature_map();
     let Some(clip) = project.audio_clip_mut(track_id, clip_id) else {
         return false;
     };
@@ -1148,7 +1145,7 @@ fn auto_warp_clip_to_transients(
             continue;
         }
         let raw_offset = ((rel / window_secs) * window_ticks as f64).round() as u64;
-        let snapped = daw_core::snap_tick(raw_offset, step.max(1));
+        let snapped = meter.snap_half_beat_offset(clip.start_tick, raw_offset);
         if snapped == 0 || snapped >= window_ticks {
             continue;
         }

@@ -256,6 +256,10 @@ pub struct AudioHost {
     pub channels: u16,
     pub device_name: String,
     pub error_count: Arc<AtomicU64>,
+    /// Output buffer underruns reported explicitly by the backend.
+    pub xruns: Arc<AtomicU64>,
+    /// Driver prediction from callback to playback, zero when unavailable.
+    pub playback_delay_us: Arc<AtomicU64>,
     /// Most recent stream error reported by the driver (the callback
     /// that increments `error_count`), for surfacing disconnects.
     pub last_error: Arc<std::sync::Mutex<Option<String>>>,
@@ -311,6 +315,8 @@ impl AudioHost {
         let chosen_format = sample_format;
 
         let error_count = Arc::new(AtomicU64::new(0));
+        let xruns = Arc::new(AtomicU64::new(0));
+        let playback_delay_us = Arc::new(AtomicU64::new(0));
         let stream_last_error: Arc<std::sync::Mutex<Option<String>>> =
             Arc::new(std::sync::Mutex::new(None));
         let build_once = |config: StreamConfig,
@@ -326,6 +332,8 @@ impl AudioHost {
                     config,
                     engine,
                     Arc::clone(&error_count),
+                    Arc::clone(&xruns),
+                    Arc::clone(&playback_delay_us),
                     Arc::clone(&stream_last_error),
                 )?,
                 SampleFormat::I16 => build_stream::<i16>(
@@ -333,6 +341,8 @@ impl AudioHost {
                     config,
                     engine,
                     Arc::clone(&error_count),
+                    Arc::clone(&xruns),
+                    Arc::clone(&playback_delay_us),
                     Arc::clone(&stream_last_error),
                 )?,
                 SampleFormat::U16 => build_stream::<u16>(
@@ -340,6 +350,8 @@ impl AudioHost {
                     config,
                     engine,
                     Arc::clone(&error_count),
+                    Arc::clone(&xruns),
+                    Arc::clone(&playback_delay_us),
                     Arc::clone(&stream_last_error),
                 )?,
                 SampleFormat::I32 => build_stream::<i32>(
@@ -347,6 +359,8 @@ impl AudioHost {
                     config,
                     engine,
                     Arc::clone(&error_count),
+                    Arc::clone(&xruns),
+                    Arc::clone(&playback_delay_us),
                     Arc::clone(&stream_last_error),
                 )?,
                 SampleFormat::I24 => build_stream::<cpal::I24>(
@@ -354,6 +368,8 @@ impl AudioHost {
                     config,
                     engine,
                     Arc::clone(&error_count),
+                    Arc::clone(&xruns),
+                    Arc::clone(&playback_delay_us),
                     Arc::clone(&stream_last_error),
                 )?,
                 SampleFormat::U24 => build_stream::<cpal::U24>(
@@ -361,6 +377,8 @@ impl AudioHost {
                     config,
                     engine,
                     Arc::clone(&error_count),
+                    Arc::clone(&xruns),
+                    Arc::clone(&playback_delay_us),
                     Arc::clone(&stream_last_error),
                 )?,
                 SampleFormat::U32 => build_stream::<u32>(
@@ -368,6 +386,8 @@ impl AudioHost {
                     config,
                     engine,
                     Arc::clone(&error_count),
+                    Arc::clone(&xruns),
+                    Arc::clone(&playback_delay_us),
                     Arc::clone(&stream_last_error),
                 )?,
                 SampleFormat::F64 => build_stream::<f64>(
@@ -375,6 +395,8 @@ impl AudioHost {
                     config,
                     engine,
                     Arc::clone(&error_count),
+                    Arc::clone(&xruns),
+                    Arc::clone(&playback_delay_us),
                     Arc::clone(&stream_last_error),
                 )?,
                 other => return Err(AudioHostError::UnsupportedSampleFormat(other)),
@@ -439,6 +461,8 @@ impl AudioHost {
                 channels: chosen_channels,
                 device_name: resolved_name,
                 error_count,
+                xruns,
+                playback_delay_us,
                 last_error: stream_last_error,
                 requested_buffer_size: effective_buffer_size,
                 fallback_note: (!fallback_notes.is_empty()).then(|| fallback_notes.join(" ")),
@@ -540,6 +564,8 @@ fn build_stream<T>(
     config: StreamConfig,
     mut engine: AudioEngine,
     error_count: Arc<AtomicU64>,
+    xruns: Arc<AtomicU64>,
+    playback_delay_us: Arc<AtomicU64>,
     last_error: Arc<std::sync::Mutex<Option<String>>>,
 ) -> Result<cpal::Stream, AudioHostError>
 where
@@ -549,10 +575,16 @@ where
     device
         .build_output_stream(
             config,
-            move |data: &mut [T], _info: &cpal::OutputCallbackInfo| {
+            move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
+                let timestamp = info.timestamp();
+                let delay = timestamp.playback.duration_since(timestamp.callback);
+                playback_delay_us.store(delay.as_micros() as u64, Ordering::Relaxed);
                 engine.render_interleaved_with(data, channels, T::from_sample);
             },
             move |err| {
+                if err.kind() == cpal::ErrorKind::Xrun {
+                    xruns.fetch_add(1, Ordering::Relaxed);
+                }
                 error_count.fetch_add(1, Ordering::Relaxed);
                 // Best-effort decode of the error text for the UI; a
                 // poisoned lock must never panic on this callback.

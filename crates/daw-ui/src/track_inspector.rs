@@ -22,6 +22,7 @@ impl DawApp {
             let ctx = ui.ctx();
             let mut open = true;
             egui::Window::new("Track Inspector")
+                .id(crate::modal_focus::Window::Inspector.id())
                 .open(&mut open)
                 .collapsible(false)
                 .default_width(245.0)

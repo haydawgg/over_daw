@@ -15,6 +15,8 @@ pub struct TranscribedNote {
     pub velocity: u8,
     pub start_secs: f64,
     pub end_secs: f64,
+    /// Detector strength in 0..=1, not a calibrated probability.
+    pub confidence: Option<f32>,
     pub pitch_bend: Option<i16>,
 }
 
@@ -1098,6 +1100,7 @@ fn push_note(
         velocity,
         start_secs,
         end_secs,
+        confidence: Some(mean as f32),
         pitch_bend: None,
     });
 }
@@ -1753,6 +1756,7 @@ fn drum_hit(pitch: u8, ratio: f32, start_secs: f64, dur_secs: f64) -> Transcribe
         velocity,
         start_secs,
         end_secs: start_secs + dur_secs,
+        confidence: Some(ratio.clamp(0., 1.)),
         pitch_bend: None,
     }
 }
@@ -2451,6 +2455,7 @@ fn transcribe_drums_onnx(
                 velocity,
                 start_secs,
                 end_secs: start_secs + 0.14,
+                confidence: Some(p.clamp(0., 1.)),
                 pitch_bend: None,
             });
         }
@@ -2484,6 +2489,7 @@ mod tests {
                 velocity: 100,
                 start_secs: 0.05,
                 end_secs: 0.55,
+                confidence: None,
                 pitch_bend: None,
             },
             TranscribedNote {
@@ -2491,6 +2497,7 @@ mod tests {
                 velocity: 100,
                 start_secs: 0.05,
                 end_secs: 0.30,
+                confidence: None,
                 pitch_bend: None,
             },
             TranscribedNote {
@@ -2498,6 +2505,7 @@ mod tests {
                 velocity: 100,
                 start_secs: 1.20,
                 end_secs: 1.45,
+                confidence: None,
                 pitch_bend: None,
             },
         ];
@@ -2506,6 +2514,7 @@ mod tests {
             velocity: 100,
             start_secs: 1.20,
             end_secs: 1.45,
+            confidence: None,
             pitch_bend: None,
         }];
         let notes_a = notes_to_midi_notes_aligned(&stem_a, &tempo, 0.40, 0.0);
@@ -2535,6 +2544,7 @@ mod tests {
                 velocity: 100,
                 start_secs: 0.0,
                 end_secs: 1.0,
+                confidence: None,
                 pitch_bend: None,
             },
             TranscribedNote {
@@ -2542,6 +2552,7 @@ mod tests {
                 velocity: 100,
                 start_secs: 0.1,
                 end_secs: 0.3,
+                confidence: None,
                 pitch_bend: None,
             },
             TranscribedNote {
@@ -2549,6 +2560,7 @@ mod tests {
                 velocity: 90,
                 start_secs: 0.5,
                 end_secs: 1.0,
+                confidence: None,
                 pitch_bend: None,
             },
         ];
@@ -2617,6 +2629,7 @@ mod tests {
             velocity: 100,
             start_secs: 0.51, // 979 ticks → snaps to 960
             end_secs: 0.99,
+            confidence: None,
             pitch_bend: None,
         }];
         let straight = notes_to_midi_notes(&notes, 120.0, false);
@@ -2633,6 +2646,7 @@ mod tests {
             velocity: 0,
             start_secs: 0.5,
             end_secs: 0.5,
+            confidence: None,
             pitch_bend: None,
         }];
         for quantize in [false, true] {
@@ -2644,6 +2658,7 @@ mod tests {
             velocity: 0, // clamped to 1
             start_secs: 0.5,
             end_secs: 0.56,
+            confidence: None,
             pitch_bend: None,
         }];
         for quantize in [false, true] {
@@ -2716,6 +2731,7 @@ mod tests {
             velocity: 90,
             start_secs: start,
             end_secs: start + dur,
+            confidence: None,
             pitch_bend: None,
         };
         // Pure wide-range arp: all short notes — must not split.
@@ -3023,6 +3039,7 @@ mod tests {
             velocity: 100,
             start_secs: 1.5,
             end_secs: 2.5,
+            confidence: None,
             pitch_bend: None,
         }];
         let ticks = notes_to_midi_notes_with_tempo(&notes, &tempo, false);
@@ -3045,6 +3062,7 @@ mod tests {
             velocity: 100,
             start_secs: 2.0,
             end_secs: 2.1,
+            confidence: None,
             pitch_bend: None,
         };
         let center = 60 * 3 + 1 + 15;

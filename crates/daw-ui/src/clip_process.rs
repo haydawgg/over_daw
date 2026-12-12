@@ -1,8 +1,8 @@
 //! Offline audio clip processing: reverse, normalize, pitch shift, and
-//! pitch-preserving time-stretch.
+//! pitch-preserving time-stretch, and consolidation.
 //!
-//! Each edit renders the clip's source window to a new WAV beside the project's
-//! recordings and points the clip at it, so undo simply restores the old file.
+//! Edits render new WAVs beside the project's recordings. Undo restores the
+//! original clips and their media references.
 
 use std::sync::{Arc, mpsc};
 
@@ -10,7 +10,7 @@ use daw_core::{AudioClip, DecodedAudio};
 use daw_engine::{AudioEdit, MAX_CLIP_FRAMES, process_audio_window, write_recording_wav};
 use tempfile::TempPath;
 
-use crate::{DawApp, recording::reserve_render_path};
+use crate::{DawApp, SelectedClip, recording::reserve_render_path};
 
 /// An offline edit applied to the selected audio clips.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -86,12 +86,16 @@ struct ClipOutput {
     audio: Arc<DecodedAudio>,
 }
 
+enum ClipResult {
+    Processed(ClipProcess, Vec<Result<ClipOutput, String>>),
+    Consolidated(Result<Consolidation, String>),
+}
+
 pub(crate) struct ClipProcessJob {
-    process: ClipProcess,
     /// Project generation at request time; a result landing after a
     /// project switch is discarded instead of applied to the new project.
     project_generation: u64,
-    result: mpsc::Receiver<Vec<Result<ClipOutput, String>>>,
+    result: mpsc::Receiver<ClipResult>,
 }
 
 /// The source frames a clip plays: from its offset for its current duration.
@@ -164,7 +168,206 @@ fn process_clip(
     })
 }
 
+struct Consolidation {
+    track_id: u64,
+    clips: Vec<AudioClip>,
+    tempo: daw_core::TempoMap,
+    span: std::ops::Range<u64>,
+    file: TempPath,
+    audio: Arc<DecodedAudio>,
+}
+
+fn consolidate_audio(
+    project: daw_core::Project,
+    mut cache: daw_engine::AudioBufferCache,
+    rate: u32,
+    origin: Option<&std::path::Path>,
+) -> Result<Consolidation, String> {
+    // The worker snapshot contains only the requested clips on one track.
+    let track = &project.tracks[0];
+    let clips = &track.audio_clips;
+    let start = clips.iter().map(|c| c.start_tick).min().unwrap();
+    let end = clips.iter().map(AudioClip::end_tick).max().unwrap();
+    let tempo = project.tempo_map();
+    if tempo
+        .tick_to_sample(end, rate)
+        .saturating_sub(tempo.tick_to_sample(start, rate))
+        > MAX_CLIP_FRAMES as u64
+    {
+        return Err("The selection is too long to consolidate".into());
+    }
+    let (schedule, warnings) = cache.build_schedule(&project);
+    if let Some(error) = warnings.first() {
+        return Err(format!("{}: {}", error.path, error.reason));
+    }
+    let expected: u64 = clips
+        .iter()
+        .map(|clip| {
+            if clip.looped {
+                clip.length_ticks.div_ceil(clip.loop_cycle_ticks().max(1))
+            } else {
+                1
+            }
+        })
+        .sum();
+    if schedule.clips.len() as u64 != expected {
+        return Err("The full selection could not be scheduled".into());
+    }
+    let audio = Arc::new(daw_engine::graph::render_clip_window(
+        schedule,
+        track.id,
+        &tempo,
+        start..end,
+        rate,
+    )?);
+    let file =
+        reserve_render_path(origin, &clips[0].name, "Consolidated").map_err(|e| e.to_string())?;
+    daw_engine::write_audio_buffer_wav(&file, &audio).map_err(|e| e.to_string())?;
+    Ok(Consolidation {
+        track_id: track.id,
+        clips: clips.clone(),
+        tempo,
+        span: start..end,
+        file,
+        audio,
+    })
+}
+
 impl DawApp {
+    pub(super) fn consolidate_clip(&mut self, now: f64) {
+        if self.clip_process.is_some() || self.recording.session.is_some() {
+            self.set_status("Finish recording or processing audio first", true, now);
+            return;
+        }
+        let (Some(track_id), Some(SelectedClip::Audio(primary))) =
+            (self.selected_track_id, self.selected_clip)
+        else {
+            self.set_status("Select audio clips on one track", true, now);
+            return;
+        };
+        let primary = (track_id, SelectedClip::Audio(primary));
+        let selection = if self.timeline.selection.contains(&primary) {
+            self.timeline.selection.as_slice()
+        } else {
+            std::slice::from_ref(&primary)
+        };
+        let mut project = self.project.clone();
+        project
+            .tracks
+            .retain(|t| t.id == track_id && t.accepts_clips());
+        let Some(track) = project.tracks.first_mut() else {
+            self.set_status("Select an editable audio track", true, now);
+            return;
+        };
+        let selected: std::collections::HashSet<_> = selection.iter().copied().collect();
+        track
+            .audio_clips
+            .retain(|c| selected.contains(&(track_id, SelectedClip::Audio(c.id))));
+        if track.audio_clips.len() != selected.len() || track.audio_clips.iter().any(|c| c.muted) {
+            self.set_status("Select only unmuted audio clips on one track", true, now);
+            return;
+        }
+        let mut cache = daw_engine::AudioBufferCache::default();
+        // Pin the selected inputs so eviction cannot swap a snapshotted
+        // buffer for a newly decoded version of the file mid-render.
+        cache.retain_project_media(&project);
+        let track = &project.tracks[0];
+        for clip in &track.audio_clips {
+            let path = std::path::Path::new(&clip.file_path);
+            let Some(source) = self.audio_cache.get_cached(path) else {
+                self.set_status(
+                    format!("“{}” is missing or still loading", clip.name),
+                    true,
+                    now,
+                );
+                return;
+            };
+            cache.insert(path, Arc::clone(source));
+        }
+        let rate = self
+            .audio_host
+            .as_ref()
+            .map_or(48_000, |host| host.sample_rate);
+        let origin = self.current_project_path.clone();
+        let (send, result) = mpsc::channel();
+        std::thread::spawn(move || {
+            let output = consolidate_audio(project, cache, rate, origin.as_deref());
+            let _ = send.send(ClipResult::Consolidated(output));
+        });
+        self.clip_process = Some(ClipProcessJob {
+            project_generation: self.project_generation,
+            result,
+        });
+        self.set_status("Consolidating audio…", false, now);
+    }
+
+    fn apply_consolidation(&mut self, output: Consolidation, now: f64) {
+        let Consolidation {
+            track_id,
+            clips,
+            tempo,
+            span,
+            file,
+            audio,
+        } = output;
+        let selected: std::collections::HashMap<_, _> =
+            clips.iter().map(|clip| (clip.id, clip)).collect();
+        if self.project.tempo_map() != tempo
+            || self.recording.session.is_some()
+            || !self.project.track(track_id).is_some_and(|track| {
+                track.accepts_clips()
+                    && track
+                        .audio_clips
+                        .iter()
+                        .filter(|clip| selected.get(&clip.id) == Some(clip))
+                        .count()
+                        == selected.len()
+            })
+        {
+            self.set_status("The clips or tempo changed. Consolidate again.", true, now);
+            return;
+        }
+        let path = match file.keep() {
+            Ok(path) => path,
+            Err(error) => {
+                self.set_status(
+                    format!("Could not keep consolidated audio: {error}"),
+                    true,
+                    now,
+                );
+                return;
+            }
+        };
+        let before = self.project.clone();
+        self.project
+            .track_mut(track_id)
+            .unwrap()
+            .audio_clips
+            .retain(|c| !selected.contains_key(&c.id));
+        let id = self
+            .project
+            .add_audio_clip(
+                track_id,
+                format!("{} Consolidated", clips[0].name),
+                path.to_string_lossy(),
+                span.start,
+                span.end - span.start,
+            )
+            .expect("checked editable track");
+        let clip = self.project.audio_clip_mut(track_id, id).unwrap();
+        clip.color = clips[0].color;
+        clip.source_window_secs = Some(audio.duration_secs());
+        self.audio_cache.insert(path.clone(), audio);
+        self.selected_track_id = Some(track_id);
+        self.selected_clip = Some(SelectedClip::Audio(id));
+        self.timeline.selection = vec![(track_id, SelectedClip::Audio(id))];
+        if self.commit_edit(&before, crate::edit::Sync::AUDIO) {
+            self.set_status("Consolidated audio", false, now);
+        } else if self.last_edit_rejected {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
     /// Starts processing the given audio clips on a worker thread.
     pub(super) fn request_clip_process(
         &mut self,
@@ -223,10 +426,9 @@ impl DawApp {
                 .into_iter()
                 .map(|input| process_clip(input, process, origin.as_deref()))
                 .collect();
-            let _ = send.send(outputs);
+            let _ = send.send(ClipResult::Processed(process, outputs));
         });
         self.clip_process = Some(ClipProcessJob {
-            process,
             project_generation: self.project_generation,
             result,
         });
@@ -242,11 +444,12 @@ impl DawApp {
             Ok(outputs) => outputs,
             Err(mpsc::TryRecvError::Empty) => return,
             Err(mpsc::TryRecvError::Disconnected) => {
-                vec![Err("the audio worker stopped".to_owned())]
+                self.clip_process = None;
+                self.set_status("The audio worker stopped", true, ui_time);
+                return;
             }
         };
         let job = self.clip_process.take().expect("checked job");
-        let process = job.process;
         if job.project_generation != self.project_generation {
             self.set_status(
                 "A clip changed during processing. Apply the edit again.",
@@ -259,6 +462,18 @@ impl DawApp {
             self.history.end_gesture(&self.project);
             self.gesture_in_progress = false;
         }
+        let (process, outputs) = match outputs {
+            ClipResult::Processed(process, outputs) => (process, outputs),
+            ClipResult::Consolidated(result) => {
+                match result {
+                    Ok(output) => self.apply_consolidation(output, ui_time),
+                    Err(error) => {
+                        self.set_status(format!("Consolidation failed: {error}"), true, ui_time)
+                    }
+                }
+                return;
+            }
+        };
         let before = self.project.clone();
         let (mut applied, mut stale, mut errors) = (0, 0, Vec::new());
         let mut kept: Vec<std::path::PathBuf> = Vec::new();
@@ -368,6 +583,104 @@ impl DawApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn finish_clip_job(app: &mut DawApp) {
+        for _ in 0..300 {
+            app.poll_clip_process(0.1);
+            if app.clip_process.is_none() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("clip edit did not finish");
+    }
+
+    #[test]
+    fn consolidation_bakes_selected_cycles_fades_and_tempo_gap_and_undo_restores_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = DawApp::new();
+        app.current_project_path = Some(dir.path().join("test.overdaw"));
+        app.project = crate::empty_project();
+        app.project.transport.bpm = 120.0;
+        app.project.tempo_points = vec![daw_core::TempoPoint {
+            tick: 1920,
+            bpm: 60.0,
+        }];
+        let track = app.project.tracks[0].id;
+        let first = app
+            .project
+            .add_audio_clip(track, "One", "take.wav", 960, 960)
+            .unwrap();
+        let second = app
+            .project
+            .add_audio_clip(track, "Two", "take.wav", 2400, 960)
+            .unwrap();
+        let untouched = app
+            .project
+            .add_audio_clip(track, "Other", "take.wav", 1920, 480)
+            .unwrap();
+        let clip = app.project.audio_clip_mut(track, first).unwrap();
+        clip.looped = true;
+        clip.loop_length_ticks = Some(480);
+        clip.offset_secs = 0.25;
+        clip.gain = 0.5;
+        clip.fade_in_ticks = 480;
+        clip.fade_in_curve = daw_core::FadeCurve::Linear;
+        app.audio_cache.insert("take.wav", source(1000));
+        app.selected_track_id = Some(track);
+        app.selected_clip = Some(SelectedClip::Audio(first));
+        app.timeline.selection = vec![
+            (track, SelectedClip::Audio(first)),
+            (track, SelectedClip::Audio(second)),
+        ];
+        let before = app.project.tracks[0].audio_clips.clone();
+        app.consolidate_clip(0.0);
+        finish_clip_job(&mut app);
+        let Some(SelectedClip::Audio(id)) = app.selected_clip else {
+            panic!("missing output")
+        };
+        let result = app.project.audio_clip(track, id).unwrap();
+        assert_eq!((result.start_tick, result.length_ticks), (960, 2400));
+        assert_eq!(result.gain, 1.0);
+        assert!(!result.looped);
+        assert_eq!(result.fade_in_ticks, 0);
+        assert!(app.project.audio_clip(track, untouched).is_some());
+        let audio = daw_engine::decode_audio_file(result.file_path.as_ref()).unwrap();
+        let samples = audio.left_slice();
+        let rate = audio.sample_rate as usize;
+        assert_eq!(samples.len(), rate * 2);
+        assert!((samples[rate / 8] - 0.046875).abs() < 1e-4);
+        assert!((samples[rate * 3 / 8] - 0.09375).abs() < 1e-4);
+        assert_eq!(samples[rate * 3 / 4], 0.0);
+        assert!((samples[rate * 3 / 2] - 0.25).abs() < 1e-4);
+        app.perform_undo(1.0);
+        assert_eq!(app.project.tracks[0].audio_clips, before);
+        app.perform_redo(2.0);
+        assert!(app.project.audio_clip(track, id).is_some());
+    }
+
+    #[test]
+    fn consolidation_discards_stale_tempo_even_if_clip_is_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = DawApp::new();
+        app.current_project_path = Some(dir.path().join("test.overdaw"));
+        let track = app.project.tracks[0].id;
+        let id = app
+            .project
+            .add_audio_clip(track, "One", "take.wav", 0, 960)
+            .unwrap();
+        app.audio_cache.insert("take.wav", source(1000));
+        app.selected_track_id = Some(track);
+        app.selected_clip = Some(SelectedClip::Audio(id));
+        app.consolidate_clip(0.0);
+        assert!(app.clip_process.is_some());
+        app.project.transport.bpm += 10.0;
+        finish_clip_job(&mut app);
+        assert_eq!(
+            app.project.audio_clip(track, id).unwrap().file_path,
+            "take.wav"
+        );
+    }
 
     fn source(frames: usize) -> Arc<DecodedAudio> {
         let left: Vec<f32> = (0..frames)

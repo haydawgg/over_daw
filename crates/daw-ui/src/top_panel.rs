@@ -1,0 +1,559 @@
+use super::*;
+use CommandId as Id;
+
+impl DawApp {
+    fn command_item(&mut self, ui: &mut egui::Ui, id: Id, time: f64) {
+        let ctx = ui.ctx().clone();
+        let button = id.button(&ctx);
+        if ui
+            .add_enabled(self.command_enabled(id, &ctx), button)
+            .clicked()
+        {
+            self.run_command(id, &ctx, time);
+            if !matches!(id, Id::ZoomIn | Id::ZoomOut | Id::ActualSize) {
+                ui.close();
+            }
+        }
+    }
+
+    fn command_toggle(&mut self, ui: &mut egui::Ui, id: Id, mut checked: bool, time: f64) {
+        if ui.checkbox(&mut checked, id.menu_label()).changed() {
+            self.run_command(id, ui.ctx(), time);
+        }
+    }
+
+    pub(super) fn draw_top_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        ui_time: f64,
+        compact: bool,
+        total_display_bars: u32,
+        edits: &mut FrameEdits,
+    ) {
+        let ctx = ui.ctx().clone();
+        egui::Panel::top("transport_panel")
+            .frame(
+                egui::Frame::side_top_panel(ui.style())
+                    .inner_margin(egui::Margin::symmetric(12, 8)),
+            )
+            .show(ui, |ui| {
+                egui::MenuBar::new().ui(ui, |ui| {
+                    ui.menu_button("File", |ui| {
+                        ui.set_min_width(220.0);
+                        self.command_item(ui, Id::NewProject, ui_time);
+                        self.command_item(ui, Id::OpenProject, ui_time);
+                        let recent = ui.add_enabled_ui(!self.recent_projects.is_empty(), |ui| {
+                            ui.menu_button("Open Recent", |ui| self.recent_projects_menu(ui))
+                                .inner
+                                .flatten()
+                        });
+                        match recent.inner {
+                            Some(RecentChoice::Open(path)) => {
+                                ui.close();
+                                self.request_project_action(ProjectAction::Open(path), ui_time);
+                                self.rebase_frame_undo();
+                            }
+                            Some(RecentChoice::Clear) => {
+                                ui.close();
+                                self.run_command(Id::ClearRecent, &ctx, ui_time);
+                            }
+                            None => {}
+                        }
+                        self.command_item(ui, Id::OpenDemo, ui_time);
+                        ui.separator();
+                        for id in [Id::Save, Id::SaveAs, Id::CollectMedia] {
+                            self.command_item(ui, id, ui_time);
+                        }
+                        ui.separator();
+                        for id in [Id::ImportMidi, Id::ImportAudio, Id::AudioToMidi, Id::ExportMidi, Id::ExportAudio, Id::ExportStems] {
+                            self.command_item(ui, id, ui_time);
+                        }
+                        ui.separator();
+                        self.command_item(ui, Id::MissingMedia, ui_time);
+                    });
+                    ui.menu_button("Edit", |ui| {
+                        ui.set_min_width(220.0);
+                        for id in [Id::FindCommand, Id::Undo, Id::Redo] {
+                            self.command_item(ui, id, ui_time);
+                        }
+                        let history_jump = ui
+                            .menu_button("History", |ui| self.history_menu(ui))
+                            .inner
+                            .flatten();
+                        if let Some(steps) = history_jump {
+                            ui.close();
+                            self.jump_history(steps, ui_time);
+                            self.rebase_frame_undo();
+                        }
+                        ui.separator();
+                        self.command_item(ui, Id::NewPattern, ui_time);
+                        self.command_item(ui, Id::ConvertPattern, ui_time);
+                        ui.separator();
+                        self.command_item(ui, Id::ReleaseNotes, ui_time);
+                    });
+                    ui.menu_button("View", |ui| {
+                        ui.set_min_width(240.0);
+                        let ctx = ui.ctx().clone();
+                        let zoom = ctx.zoom_factor();
+                        ui.label(
+                            egui::RichText::new(format!("Interface size: {:.0}%", zoom * 100.0))
+                                .size(11.0)
+                                .color(theme::palette::TEXT_FAINT),
+                        );
+                        for id in [Id::ZoomIn, Id::ZoomOut, Id::ActualSize] {
+                            self.command_item(ui, id, ui_time);
+                        }
+                        ui.separator();
+                        self.command_toggle(ui, Id::Inspector, if compact {self.show_compact_inspector} else {self.show_synth_panel}, ui_time);
+                        self.command_toggle(ui, Id::Overview, self.transport.show_overview, ui_time);
+                        self.command_toggle(ui, Id::SampleBrowser, self.samples.open, ui_time);
+                        self.command_toggle(ui, Id::KeyboardPanel, self.show_keyboard_panel, ui_time);
+                        self.command_toggle(ui, Id::Tips, !self.tips_dismissed, ui_time);
+                    });
+                    ui.menu_button("Help", |ui| {
+                        ui.set_min_width(220.0);
+                        self.command_item(ui, Id::Reliability, ui_time);
+                        self.command_item(ui, Id::Shortcuts, ui_time);
+                        self.command_item(ui, Id::FindCommand, ui_time);
+                        if self.tips_dismissed {
+                            self.command_item(ui, Id::Tips, ui_time);
+                        }
+                    });
+                    self.reference_controls(ui);
+                    ui.add_space(8.0);
+                    theme::divider_v(ui, 16.0);
+                    ui.add_space(4.0);
+
+                    let tiny = ui.max_rect().width() < 930.;
+                    if !tiny {
+                    // Quick undo/redo with live step names, matching the editor shortcuts.
+                    let undo_tip = self
+                        .history
+                        .undo_labels(&self.project)
+                        .last()
+                        .map(|label| Id::Undo.hint(&ctx,&format!("Undo: {label}")))
+                        .unwrap_or_else(|| {
+                            Id::Undo.hint(&ctx,"Nothing to undo")
+                        });
+                    if ui
+                        .add_enabled(
+                            self.command_enabled(Id::Undo, &ctx),
+                            theme::Button::icon(theme::Icon::Undo)
+                                .kind(theme::Kind::Ghost)
+                                .tooltip(undo_tip),
+                        )
+                        .clicked()
+                    {
+                        self.run_command(Id::Undo, &ctx, ui_time);
+                    }
+                    let redo_tip = self
+                        .history
+                        .redo_labels(&self.project)
+                        .first()
+                        .map(|label| {
+                            Id::Redo.hint(&ctx,&format!("Redo: {label}"))
+                        })
+                        .unwrap_or_else(|| {
+                            Id::Redo.hint(&ctx,"Nothing to redo")
+                        });
+                    if ui
+                        .add_enabled(
+                            self.command_enabled(Id::Redo, &ctx),
+                            theme::Button::icon(theme::Icon::Redo)
+                                .kind(theme::Kind::Ghost)
+                                .tooltip(redo_tip),
+                        )
+                        .clicked()
+                    {
+                        self.run_command(Id::Redo, &ctx, ui_time);
+                    }
+
+                    ui.add_space(6.0);
+                    }
+
+                    if let Some(draft) = &mut self.project_title_draft {
+                        let edit = ui.add(
+                            egui::TextEdit::singleline(draft)
+                                .desired_width(140.0)
+                                .font(theme::typography::body_medium()),
+                        );
+                        if !edit.has_focus() && !edit.lost_focus() {
+                            edit.request_focus();
+                        }
+                        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            self.project_title_draft = None;
+                        } else if edit.lost_focus() || ui.input(|i| i.key_pressed(egui::Key::Enter))
+                        {
+                            let name = draft.trim();
+                            if !name.is_empty() && self.project.name != name {
+                                self.project.name = name.to_owned();
+                                edits.discrete = true;
+                            }
+                            self.project_title_draft = None;
+                        }
+                    } else {
+                        let max_chars = if tiny { 8 } else if compact { 12 } else { 22 };
+                        let title: String = if self.project.name.chars().count() > max_chars {
+                            let short: String =
+                                self.project.name.chars().take(max_chars - 2).collect();
+                            format!("{short}…")
+                        } else {
+                            self.project.name.clone()
+                        };
+                        let save_state = if self.is_dirty {
+                            "Unsaved changes"
+                        } else if self.current_project_path.is_some() {
+                            "All changes saved"
+                        } else {
+                            "Not saved yet"
+                        };
+                        if ui
+                            .add(
+                                theme::Button::new(title)
+                                    .kind(theme::Kind::Ghost)
+                                    .pill()
+                                    .tooltip(format!(
+                                        "{} · {save_state} · click to rename",
+                                        self.project.name
+                                    )),
+                            )
+                            .clicked()
+                        {
+                            self.project_title_draft = Some(self.project.name.clone());
+                        }
+                    }
+                    if self.is_dirty {
+                        let save_tip = Id::Save.hint(&ctx, "Unsaved changes — click to save");
+                        let (dot_rect, dot) =
+                            ui.allocate_exact_size(egui::vec2(10.0, 20.0), egui::Sense::click());
+                        dot.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::Role::Button, true, "Unsaved changes")
+                        });
+                        let radius = if dot.hovered() { 4.0 } else { 3.0 };
+                        ui.painter()
+                            .circle_filled(dot_rect.center(), radius, theme::role::SOLO);
+                        if dot
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(save_tip)
+                            .clicked()
+                        {
+                            self.run_command(Id::Save, &ctx, ui_time);
+                        }
+                    }
+
+                    // Center: command/search bar. Collapses to a compact icon at narrow widths.
+                    let narrow = ui.max_rect().width() < 1180.0;
+                    // Reserve the full tab and workspace groups before centering search.
+                    let workspace = !compact && ui.available_width() >= 812.;
+                    let show_panel_icons = ui.available_width() > 574.;
+                    let right_reserve = if workspace { 778. } else if show_panel_icons { 536. } else { 412. };
+                    let search_avail =
+                        (ui.max_rect().right() - ui.cursor().left() - right_reserve - 16.0)
+                            .max(0.0);
+                    let search_w = if search_avail >= 180.0 {
+                        search_avail.min(220.0)
+                    } else {
+                        24.0
+                    };
+                    let center_gap = ((search_avail - search_w) * 0.5).max(6.0);
+                    ui.add_space(center_gap);
+                    if theme::search_trigger(
+                        ui,
+                        "Search commands…",
+                        &Id::FindCommand.shortcut(&ctx),
+                        search_w,
+                    )
+                    .on_hover_text(Id::FindCommand.hint(&ctx,"Search commands, tracks, and plug-ins"))
+                    .clicked()
+                    {
+                        self.run_command(Id::FindCommand, &ctx, ui_time);
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        use theme::{Button, Icon, Kind, OnStyle, role};
+                        let online = self.audio_host.is_some();
+                        let audio_label = match (online, narrow) {
+                            (true, _) if self.requested_output.safe_mode => "Safe mode",
+                            (true, false) => "Audio & MIDI",
+                            (true, true) => "Audio",
+                            (false, false) => "Audio Offline",
+                            (false, true) => "Offline",
+                        };
+                        if ui
+                            .add(
+                                Button::new(audio_label)
+                                    .pill()
+                                    .leading_dot(if online { role::ONLINE } else { role::DANGER })
+                                    .toggled(self.show_audio_settings, role::ACCENT, OnStyle::Tint)
+                                    .tooltip("Audio output and MIDI input settings"),
+                            )
+                            .clicked()
+                        {
+                            self.show_audio_settings = !self.show_audio_settings;
+                        }
+                        if ui
+                            .add(
+                                Button::new("MIDI")
+                                    .pill()
+                                    .toggled(self.midi_learn_mode, role::AUTO_PARAM, OnStyle::Tint)
+                                    .tooltip("MIDI Learn: arm a control in Audio & MIDI, then move a hardware knob"),
+                            )
+                            .clicked()
+                        {
+                            self.run_command(Id::MidiLearn, &ctx, ui_time);
+                        }
+                        if ui
+                            .add(
+                                Button::new("Export")
+                                    .pill()
+                                    .tooltip("Render the song to an audio file"),
+                            )
+                            .clicked()
+                        {
+                            self.files.export.open = !self.files.export.open;
+                        }
+                        if show_panel_icons {
+                        ui.add_space(2.0);
+                        theme::divider_v(ui, 16.0);
+                        ui.add_space(2.0);
+                        if ui
+                            .add(
+                                Button::icon(Icon::Piano)
+                                    .kind(Kind::Ghost)
+                                    .toggled(self.show_keyboard_panel, role::ACCENT, OnStyle::Tint)
+                                    .accessible_label("Keyboard Panel")
+                                    .tooltip("Show or hide the on-screen keyboard"),
+                            )
+                            .clicked()
+                        {
+                            self.run_command(Id::KeyboardPanel, &ctx, ui_time);
+                        }
+                        if ui
+                            .add(
+                                Button::icon(Icon::Music)
+                                    .kind(Kind::Ghost)
+                                    .toggled(self.samples.open, role::ACCENT, OnStyle::Tint)
+                                    .accessible_label("Sample Browser")
+                                    .tooltip("Show or hide the sample browser (audition, insert, drag to timeline)"),
+                            )
+                            .clicked()
+                        {
+                            self.run_command(Id::SampleBrowser, &ctx, ui_time);
+                        }
+                        let inspector = if compact {
+                            &mut self.show_compact_inspector
+                        } else {
+                            &mut self.show_synth_panel
+                        };
+                        if ui
+                            .add(
+                                Button::icon(Icon::Sliders)
+                                    .kind(Kind::Ghost)
+                                    .toggled(*inspector, role::ACCENT, OnStyle::Tint)
+                                    .accessible_label("Track Inspector")
+                                    .tooltip("Show or hide the Track Inspector"),
+                            )
+                            .clicked()
+                        {
+                            self.run_command(Id::Inspector, &ctx, ui_time);
+                        }
+                        ui.add_space(2.0);
+                        theme::divider_v(ui, 16.0);
+                        ui.add_space(2.0);
+                        }
+                        let options = [
+                            (BottomTab::PianoRoll, "Clip"),
+                            (BottomTab::Devices, "Devices"),
+                            (BottomTab::Mixer, "Mixer"),
+                        ];
+                        let mut tab = self.bottom_tab;
+                        if theme::segmented_with_tips(
+                            ui,
+                            "workspace_view",
+                            &mut tab,
+                            &options,
+                            &[
+                                "Arrangement and clip editors",
+                                &Id::ToggleDevices.hint(&ctx,"Device chain"),
+                                "Mixing console",
+                            ],
+                            theme::Size::Medium,
+                        ) {
+                            self.bottom_tab = tab;
+                        }
+                        if workspace {
+                            ui.add_space(6.0);
+                            theme::divider_v(ui, 16.0);
+                            ui.add_space(6.0);
+                            let content_h = ui.ctx().input(|i| i.content_rect().height());
+                            self.draw_workspace_switcher(ui, content_h, ui_time);
+                        }
+                    });
+                });
+
+                ui.add_space(5.0);
+                let recording = self.is_recording();
+                let count_in_beats_left = self.count_in_beats_left(ui_time);
+                let count_in_before = self.recording.count_in_bars;
+                let count_in_flash = self.count_in_flash(ui_time);
+                let (toast_message, toast_allow_undo) = self.toast_state();
+                let toast_idle_context = {
+                    let selected_name = self
+                        .selected_track_id
+                        .and_then(|tid| self.project.track(tid))
+                        .map(|track| track.name.clone());
+                    match selected_name {
+                        Some(name) => {
+                            format!("{name} · {} tracks", self.project.tracks.len())
+                        }
+                        None => format!("{} tracks", self.project.tracks.len()),
+                    }
+                };
+                let cmd_tx = self.channels.as_mut().map(|c| &mut c.cmd_tx);
+                // The song overview never renders in the Mixer view.
+                self.transport.suppress_overview = self.bottom_tab == BottomTab::Mixer;
+                self.transport.marker_ticks.clear();
+                self.transport
+                    .marker_ticks
+                    .extend(self.project.markers.iter().map(|m| m.tick));
+                let previous_tempo = self.project.tempo_map();
+                let mut punch_region = self.project.transport.punch_region;
+                let loop_region = self.project.transport.loop_region;
+                let learn_badges = [
+                    daw_core::MidiLearnTarget::TransportPlay,
+                    daw_core::MidiLearnTarget::TransportStop,
+                    daw_core::MidiLearnTarget::TransportRecord,
+                ]
+                .map(|t| crate::midi_learn::mapping_badge_for(&self.project, &t));
+                let transport_out = self.transport.ui(
+                    ui,
+                    &mut self.project.transport,
+                    &previous_tempo,
+                    &mut self.project.signature_points,
+                    &self.project.tracks,
+                    total_display_bars,
+                    self.timeline.viewport_ticks,
+                    TransportRecordUi {
+                        recording,
+                        count_in_beats_left,
+                        count_in_bars: &mut self.recording.count_in_bars,
+                        pre_roll_bars: &mut self.recording.pre_roll_bars,
+                        punch_region: &mut punch_region,
+                        loop_region,
+                        record_audio: &mut self.recording.record_audio,
+                        midi_overdub: &mut self.recording.midi_overdub,
+                        monitor_audio: &mut self.recording.monitor_audio,
+                        metronome_enabled: &mut self.metronome_enabled,
+                        metronome_gain: &mut self.metronome_gain,
+                        count_in_flash,
+                        armed_track_name: self
+                            .project
+                            .tracks
+                            .iter()
+                            .find(|t| t.armed && t.accepts_clips())
+                            .map(|t| t.name.clone()),
+                        audio_input_name: Some(
+                            self.recording
+                                .live_input
+                                .as_ref()
+                                .map(|input| input.device_name.clone())
+                                .or_else(|| self.recording.input_device.clone())
+                                .unwrap_or_else(|| "System default".to_owned()),
+                        ),
+                        audio_channel_label: Some(self.recording.input_channel_map.label()),
+                        capture_ready: self.retro.has_notes(),
+                        midi_learn_mode: self.midi_learn_mode,
+                        midi_learn_target: self.midi_learn_target.clone(),
+                        learn_badges,
+                    },
+                    transport::TransportMasterUi {
+                        volume: &mut self.project.master_volume,
+                        peak_left: self.meter_peak_left,
+                        peak_right: self.meter_peak_right,
+                        hold_left: self.meter_hold_left,
+                        hold_right: self.meter_hold_right,
+                        clipped: &mut self.master_clipped,
+                    },
+                    transport::TransportToastUi {
+                        message: toast_message,
+                        idle_context: toast_idle_context,
+                        allow_undo: toast_allow_undo,
+                        can_undo: self.history.can_undo(),
+                    },
+                    cmd_tx,
+                );
+                if transport_out.undo_clicked {
+                    self.clear_toast();
+                    self.perform_undo(ui_time);
+                }
+                if punch_region != self.project.transport.punch_region {
+                    self.project.transport.punch_region = punch_region;
+                    edits.discrete = true;
+                }
+                if previous_tempo.base_bpm() != self.project.transport.bpm {
+                    self.project.retime_audio_for_tempo(&previous_tempo);
+                    self.queue_sync(edit::Sync::TEMPO | edit::Sync::AUDIO);
+                }
+                if transport_out.open_audio_settings {
+                    self.show_audio_settings = true;
+                }
+                if transport_out.monitor_toggled {
+                    // An explicit monitor toggle retries a cached input failure.
+                    self.recording.input_failure = None;
+                }
+                if transport_out.metronome_changed {
+                    self.send_metronome_params();
+                }
+                if transport_out.metronome_changed
+                    || count_in_before != self.recording.count_in_bars
+                {
+                    self.save_settings();
+                }
+                if transport_out.capture_clicked {
+                    self.capture_retrospective_midi(ui_time);
+                }
+                if transport_out.record_toggled {
+                    if self.recording.session.is_some() {
+                        self.finish_recording_as_edit(ui_time);
+                    } else {
+                        self.start_recording(ui_time);
+                    }
+                }
+                if let Some(learn) = transport_out.learn_transport {
+                    let target = match learn {
+                        transport::TransportLearnTarget::Play => {
+                            daw_core::MidiLearnTarget::TransportPlay
+                        }
+                        transport::TransportLearnTarget::Stop => {
+                            daw_core::MidiLearnTarget::TransportStop
+                        }
+                        transport::TransportLearnTarget::Record => {
+                            daw_core::MidiLearnTarget::TransportRecord
+                        }
+                    };
+                    self.arm_midi_learn(target, ui_time);
+                }
+                if transport_out.stopped {
+                    if self.recording.session.is_some() {
+                        self.finish_recording_as_edit(ui_time);
+                    }
+                    self.transport.stop_and_rewind(
+                        &mut self.project.transport,
+                        self.channels.as_mut().map(|channels| &mut channels.cmd_tx),
+                    );
+                }
+                if let Some(tick) = transport_out.overview_tick {
+                    self.timeline.scroll_to(tick);
+                }
+                if let Some(volume) = transport_out.master_volume_written {
+                    self.auto_write_request = Some((
+                        daw_core::MASTER_BUS_ID,
+                        auto_write::AutoLaneKind::Volume,
+                        volume,
+                    ));
+                }
+                edits.gesture |= transport_out.gesture_active;
+                edits.discrete |= transport_out.discrete_edited;
+            });
+    }
+}

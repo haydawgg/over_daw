@@ -752,12 +752,6 @@ impl DawApp {
         let Some((track_id, role)) = self.clap.editor_slot else {
             return;
         };
-        // Escape is suppressed globally while this window is open (see
-        // keyboard_input), so the window itself must consume it to close.
-        if crate::modal_focus::escape_closes_dialog(self, ctx) {
-            self.clap.editor_slot = None;
-            return;
-        }
         if self
             .project
             .track(track_id)
@@ -860,7 +854,7 @@ impl DawApp {
         };
 
         egui::Window::new(format!("{plugin_name} ({track_name} · {role_label})"))
-            .id(egui::Id::NULL.with("clap_plugin_editor_window"))
+            .id(crate::modal_focus::Window::Plugin.id())
             .open(&mut open)
             .collapsible(false)
             .default_width(380.0)

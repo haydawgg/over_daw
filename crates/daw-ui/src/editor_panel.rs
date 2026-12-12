@@ -1,0 +1,695 @@
+use super::*;
+
+impl DawApp {
+    pub(super) fn draw_editor_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        ui_time: f64,
+        compact: bool,
+        total_display_bars: u32,
+        previous_tab: BottomTab,
+        edits: &mut FrameEdits,
+    ) {
+        // A palette edit belongs to this pass and to exactly one editor. Taking it
+        // here also discards it if the user switched tabs or closed the clip.
+        let edit = self.palette.edit.take();
+        let command_for = |target| edit.filter(|(owner, _)| *owner == target).map(|(_, id)| id);
+        egui::CentralPanel::default().show(ui, |ui| {
+            // A parked failed take outranks tips: it is data at risk.
+            self.draw_unsaved_take_banner(ui, ui_time);
+            self.draw_midi_learn_banner(ui, ui_time);
+            // Tips are about arranging and editing; the mixer gets the full height.
+            if self.bottom_tab != BottomTab::Mixer {
+                self.draw_tip_strip(ui);
+            }
+            if previous_tab != self.bottom_tab {
+                self.focus.editor = if self.bottom_tab == BottomTab::Mixer { EditorFocus::Mixer }
+                    else { EditorFocus::Timeline };
+                if let Some((tid, pitch)) = self.piano_roll.cancel_active_drag() {
+                    self.send_command(Command::NoteOff { track_id: tid, pitch });
+                }
+            }
+            let avail_h = ui.available_height();
+            // The arrangement fits its tracks (up to 8, then it scrolls) unless the user has
+            // dragged the divider; double-clicking the divider returns to fit-to-tracks.
+            let rows = self.project.tracks.len().clamp(1, 8) as f32;
+            let min_editor = if compact { 136.0 } else { 240.0 };
+            let max_timeline_h = (avail_h - min_editor).max(92.0);
+            let sublane_h: f32 = self
+                .project
+                .tracks
+                .iter()
+                .take(rows as usize)
+                .filter(|track| !track.is_frozen())
+                .map(|track| {
+                    self.timeline
+                        .automation_lanes
+                        .get(&track.id)
+                        .map_or(0, Vec::len) as f32
+                        * crate::timeline::AUTO_LANE_HEIGHT
+                })
+                .sum();
+            let master_sublane_h = if self.timeline.show_master_automation {
+                self.timeline.row_height()
+                    + self.timeline.master_auto_lanes.len() as f32
+                        * crate::timeline::AUTO_LANE_HEIGHT
+            } else {
+                0.0
+            };
+            let fit_h = 112.0 + rows * self.timeline.row_height() + sublane_h + master_sublane_h
+                + if self.timeline.tempo_lane.visible { tempo_lane::HEIGHT } else { 0.0 }
+                + if self.project.tempo_points.is_empty() { 0.0 } else { 12.0 };
+            let timeline_h = self
+                .arrange_height
+                .unwrap_or(if compact { fit_h.min(180.0) } else { fit_h })
+                .clamp(92.0, max_timeline_h);
+
+            let mut new_pattern = false;
+            let mut timeline_dirty = false;
+            let mut audio_clips_dirty = false;
+            let mut open_audio_modal = false;
+            let mut timeline_seek = None;
+            let mut timeline_cmds = Vec::new();
+            let mut deleted_track_id = None;
+            let mut duplicated_track_id = None;
+            let mut save_template_track_id = None;
+            let mut add_template = None;
+            let mut track_render_action = None;
+            let mut audio_command = None;
+            let mut clip_process_request = None;
+            let mut timeline_status = None;
+
+            let expanded = self.pattern_target().is_some_and(|target| self.project.track(target.0).is_some_and(|t| t.accepts_clips()) && self.step_editor.expanded(target,compact))
+                && self.recording.session.is_none();
+            if self.bottom_tab == BottomTab::PianoRoll && !expanded {
+                let (arrange_rect, _) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), timeline_h),
+                    egui::Sense::hover(),
+                );
+                ui.scope_builder(egui::UiBuilder::new().max_rect(arrange_rect), |ui| {
+                    ui.set_clip_rect(arrange_rect.intersect(ui.clip_rect()));
+                    let rec_preview = self.recording_preview();
+                    self.timeline.track_levels = self
+                        .project
+                        .tracks
+                        .iter()
+                        .map(|t| (t.id, self.mixer.track_level(t.id)))
+                        .collect();
+                    self.timeline.can_add_pattern = self.can_add_pattern();
+                    let mut t_out = self.timeline.ui(
+                        ui,
+                        &mut self.project,
+                        &self.audio_cache,
+                        &mut self.selected_track_id,
+                        &mut self.selected_clip,
+                        &mut self.focus.editor,
+                        self.transport.playhead_tick,
+                        total_display_bars,
+                        rec_preview,
+                        command_for(EditorFocus::Timeline),
+                    );
+                    new_pattern = t_out.new_pattern;
+                    timeline_dirty = t_out.sequence_dirty;
+                    audio_clips_dirty = t_out.audio_clips_dirty || t_out.tempo_changed;
+                    if t_out.full_engine_sync {
+                        // Section edit: tempo points, frozen clips, routing
+                        // and CLAP mounts all shifted — resync everything
+                        // together instead of sequence/audio alone.
+                        self.sync_project_to_engine(false, Some(ui_time));
+                        timeline_dirty = false;
+                        audio_clips_dirty = false;
+                    } else if t_out.tempo_changed {
+                        self.sync_tempo_to_engine();
+                    }
+                    if t_out.meter_changed {
+                        self.send_command(Command::SwapSignatureMap(self.project.signature_map()));
+                    }
+                    open_audio_modal = t_out.open_audio_import_modal;
+                    timeline_seek = t_out.seek_tick;
+                    timeline_cmds = t_out.commands;
+                    deleted_track_id = t_out.deleted_track_id;
+                    duplicated_track_id = t_out.duplicate_track_id;
+                    save_template_track_id = t_out.save_template_track_id;
+                    add_template = t_out.add_template.take();
+                    if t_out.refresh_templates {
+                        self.refresh_track_templates();
+                    }
+                    track_render_action = t_out.track_render_action;
+                    audio_command = t_out.audio_command.take();
+                    clip_process_request = t_out.clip_process.take();
+                    if t_out.open_clip_editor {
+                        self.focus.editor = EditorFocus::PianoRoll;
+                        ui.ctx().memory_mut(|m| m.stop_text_input());
+                    }
+                    if let Some(path) = t_out.relink_path {
+                        self.files.picker = Some(FilePicker::RelinkAudio(path));
+                    }
+                    if let Some(hint) = self.timeline.hover_hint {
+                        self.status_bar.hover_hint = Some(hint);
+                    }
+                    if let Some(message) = t_out.status.take() {
+                        timeline_status = Some(message);
+                    }
+                    if t_out.loop_changed {
+                        self.send_command(Command::SetLoopEnabled(
+                            self.project.transport.loop_region.enabled,
+                        ));
+                        self.send_command(Command::SetLoopRange {
+                            start_tick: self.project.transport.loop_region.start_tick,
+                            end_tick: self.project.transport.loop_region.end_tick,
+                        });
+                    }
+                    edits.gesture |= t_out.gesture_active;
+                    edits.discrete |= t_out.discrete_edited;
+                });
+                if let Some(height) = arrange_divider(ui, timeline_h, 92.0, max_timeline_h) {
+                    self.arrange_height = height;
+                }
+            }
+            else {
+                self.timeline.file_drop_target = None;
+                self.timeline.file_drop_new_track_tick = None;
+            }
+
+            // A sample-browser drag released this frame lands on the target
+            // the timeline computed from the pointer position. Take the
+            // candidate once and branch inside it: taking again in an
+            // else-if made the new-track branch unreachable.
+            if let Some(path) = self.samples.drop_candidate.take() {
+                if let Some((track_id, pad)) = self.device_chain.drum_rack_pad_drop.take() {
+                    self.stop_sample_preview();
+                    self.load_drum_pad_sample(track_id, pad, path, ui_time);
+                } else if let Some((track_id, tick)) = self.timeline.file_drop_target {
+                    self.stop_sample_preview();
+                    self.import_audio_at(path, track_id, tick);
+                } else if let Some(tick) = self.timeline.file_drop_new_track_tick {
+                    // Track creation waits for a successful decode (one
+                    // atomic undo step via MediaUse::ImportNewTrack).
+                    self.stop_sample_preview();
+                    self.import_audio_new_track(path, tick);
+                }
+            }
+
+            if open_audio_modal {
+                self.files.picker = Some(FilePicker::ImportAudio);
+            }
+            if let Some(message) = timeline_status {
+                if message.starts_with("Deleted ") {
+                    self.set_undoable_status(message, ui_time);
+                } else {
+                    self.set_status(message, false, ui_time);
+                }
+            }
+
+            for cmd in timeline_cmds {
+                self.send_command(cmd);
+            }
+
+            if new_pattern {
+                self.run_command(CommandId::NewPattern, ui.ctx(), ui_time);
+            }
+            if let Some(action) = track_render_action {
+                edits.discrete |= self.request_track_render(action, ui_time);
+            }
+            if let Some((id, track, clip)) = audio_command
+                && self.project.audio_clip(track, clip).is_some()
+            {
+                self.selected_track_id = Some(track);
+                self.selected_clip = Some(SelectedClip::Audio(clip));
+                if self.command_enabled(id, ui.ctx()) {
+                    if id != CommandId::ConsolidateClip {
+                        self.timeline.selection = vec![(track, SelectedClip::Audio(clip))];
+                    }
+                    self.run_command(id, ui.ctx(), ui_time);
+                } else {
+                    self.set_status("Finish recording or processing audio first", true, ui_time);
+                }
+            }
+            if let Some((process, clips)) = clip_process_request {
+                self.request_clip_process(process, &clips, ui_time);
+            }
+            if let Some(id) = duplicated_track_id {
+                self.duplicate_track(id, ui_time);
+                edits.discrete = true;
+            }
+            if let Some(id) = save_template_track_id {
+                self.save_track_template(id, ui_time);
+            }
+            if let Some(path) = add_template {
+                edits.discrete |= self.add_track_from_template(&path, ui_time);
+            }
+            if let Some(del_tid) = deleted_track_id
+                && self.recording.session.as_ref().is_some_and(|session| session.track_id == del_tid)
+            {
+                self.set_status("Finish recording before deleting this track", true, ui_time);
+            } else if let Some(del_tid) = deleted_track_id
+                && self.project.delete_track(del_tid)
+            {
+                let mut released = Vec::new();
+                self.qwerty_held.retain(|_, &mut (tid, pitch)| {
+                    if tid == del_tid {
+                        released.push(Command::NoteOff {
+                            track_id: tid,
+                            pitch,
+                        });
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if let Some((tid, pitch)) = self.mouse_held_note
+                    && tid == del_tid
+                {
+                    self.mouse_held_note = None;
+                    released.push(Command::NoteOff {
+                        track_id: tid,
+                        pitch,
+                    });
+                }
+                for cmd in released {
+                    self.send_command(cmd);
+                }
+                self.send_command(Command::RemoveTrack { track_id: del_tid });
+                self.sync_clap_plugins_to_engine(Some(ui_time));
+                self.timeline.clear_track_ui_state(del_tid);
+                self.sync_selection_bounds();
+                timeline_dirty = true;
+                audio_clips_dirty = true;
+                edits.discrete = true;
+                self.set_undoable_status("Deleted track", ui_time);
+            }
+
+            // Seeking mid-take would misplace the recording against the timeline.
+            if let Some(tick) = timeline_seek.filter(|_| self.recording.session.is_none()) {
+                let cmd_tx = self.channels.as_mut().map(|c| &mut c.cmd_tx);
+                self.transport
+                    .issue_seek_tick(tick, &mut self.project.transport, cmd_tx);
+            }
+
+            if self.bottom_tab == BottomTab::Mixer {
+                ui.separator();
+            }
+
+            match self.bottom_tab {
+                BottomTab::PianoRoll => {
+                    let midi_clip_id = match self.selected_clip {
+                        Some(SelectedClip::Midi(cid)) => Some(cid),
+                        Some(SelectedClip::Audio(_)) | None => None,
+                    };
+
+                    if (midi_clip_id.is_none() || self.pattern_target().is_some()) && let Some((track_id, pitch)) = self.piano_roll.close_clip() {
+                        self.send_command(Command::NoteOff { track_id, pitch });
+                    }
+                    if let (Some(tid), Some(SelectedClip::Audio(ac_id))) =
+                        (self.selected_track_id, self.selected_clip)
+                    {
+                        let editor_out = self.audio_editor.ui(
+                            ui,
+                            &mut self.project,
+                            tid,
+                            ac_id,
+                            &self.audio_cache,
+                            self.transport.playhead_tick,
+                        );
+                        if let Some(id) = editor_out.transcribe {
+                            self.run_command(id, ui.ctx(), ui_time);
+                        }
+                        if editor_out.slice_to_sampler {
+                            self.slice_clip_to_sampler(tid, ac_id, ui_time);
+                        }
+                        if editor_out.delete_clip && self.project.delete_audio_clip(tid, ac_id) {
+                            self.selected_clip = first_selected_clip(&self.project, Some(tid));
+                            audio_clips_dirty = true;
+                            edits.discrete = true;
+                        }
+                        if let Some(path) = editor_out.relink_path {
+                            self.files.picker = Some(FilePicker::RelinkAudio(path));
+                        }
+                        if let Some(path) = editor_out.retry_path {
+                            self.relink_audio(path.clone(), path);
+                        }
+                        if let Some(process) = editor_out.clip_process {
+                            self.request_clip_process(process, &[(tid, ac_id)], ui_time);
+                        }
+                        if let Some(tick) = editor_out.seek_tick
+                            && self.recording.session.is_none()
+                        {
+                            let cmd_tx = self.channels.as_mut().map(|c| &mut c.cmd_tx);
+                            self.transport
+                                .issue_seek_tick(tick, &mut self.project.transport, cmd_tx);
+                        }
+                        edits.gesture |= editor_out.gesture_active;
+                        edits.discrete |= editor_out.discrete_edited;
+                        audio_clips_dirty |= editor_out.audio_clips_dirty;
+
+                        if timeline_dirty {
+                            self.queue_sync(edit::Sync::SEQUENCE);
+                        }
+                        if audio_clips_dirty {
+                            self.queue_sync(edit::Sync::AUDIO);
+                        }
+                    } else if self.selected_clip.is_none() {
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(12.0);
+                            ui.label(theme::heading("Start arranging").size(20.0));
+                            ui.add_space(2.0);
+                            ui.label(
+                                egui::RichText::new("Pick a clip above, create one on the selected track, or open the starter demo.")
+                                    .color(theme::palette::TEXT_MUTED),
+                            );
+                            ui.add_space(12.0);
+                            ui.horizontal(|ui| {
+                                // Center the three buttons as a group.
+                                let width = 400.0;
+                                ui.add_space(((ui.available_width() - width) / 2.0).max(0.0));
+                                if ui
+                                    .add(theme::Button::primary("Create MIDI Clip").with_icon(theme::Icon::Plus).large())
+                                    .clicked()
+                                    && let Some(track) = self.selected_track_id
+                                {
+                                    let meter = self.project.signature_map();
+                                    let start = meter.floor(self.transport.playhead_tick, self.timeline.snap);
+                                    self.selected_clip = self
+                                        .project
+                                        .add_clip(
+                                            track,
+                                            "MIDI Clip",
+                                            start,
+                                            meter.shift_bars(start, 2).saturating_sub(start),
+                                        )
+                                        .map(SelectedClip::Midi);
+                                    self.focus.editor = EditorFocus::PianoRoll;
+                                    timeline_dirty = true;
+                                    edits.discrete = true;
+                                }
+                                if ui.add(theme::Button::new("Import Audio or MIDI").large()).clicked() {
+                                    self.files.picker = Some(FilePicker::ImportMedia);
+                                }
+                                if ui.add(theme::Button::new("Open 4-Bar Demo").large()).clicked() {
+                                    self.request_project_action(ProjectAction::Demo, ui_time);
+                                    self.rebase_frame_undo();
+                                }
+                            });
+                        });
+                        if timeline_dirty {
+                            self.queue_sync(edit::Sync::SEQUENCE);
+                        }
+                        if audio_clips_dirty {
+                            self.queue_sync(edit::Sync::AUDIO);
+                        }
+                    } else if let Some((tid, cid)) = self.pattern_target() {
+                        self.draw_steps(ui, tid, cid, edits);
+                        if timeline_dirty { self.queue_sync(edit::Sync::SEQUENCE); }
+                        if audio_clips_dirty { self.queue_sync(edit::Sync::AUDIO); }
+                    } else {
+                        self.piano_roll.pitch_flash = self.pitch_flash;
+                        let p_out = self.piano_roll.ui(
+                            ui,
+                            &mut self.project,
+                            self.selected_track_id,
+                            midi_clip_id,
+                            &mut self.focus.editor,
+                            self.transport.playhead_tick,
+                            command_for(EditorFocus::PianoRoll),
+                        );
+
+                        if let Some(hint) = self.piano_roll.hover_hint {
+                            self.status_bar.hover_hint = Some(hint);
+                        }
+                        if let Some((track_id, clip_id)) = p_out.switch_clip {
+                            self.selected_track_id = Some(track_id);
+                            self.selected_clip = Some(SelectedClip::Midi(clip_id));
+                            self.bottom_tab = BottomTab::PianoRoll;
+                        }
+                        for (track_id, is_on, pitch, vel) in p_out.audition_events {
+                            if is_on {
+                                self.send_command(Command::NoteOn {
+                                    track_id,
+                                    pitch,
+                                    velocity: vel,
+                                });
+                            } else {
+                                self.send_command(Command::NoteOff { track_id, pitch });
+                            }
+                        }
+
+                        edits.gesture |= p_out.gesture_active;
+                        edits.discrete |= p_out.discrete_edited;
+                        if let Some(message) = p_out.status {
+                            if message.starts_with("Cleared ") || message.starts_with("Deleted ") {
+                                self.set_undoable_status(message, ui_time);
+                            } else {
+                                self.set_status(message, false, ui_time);
+                            }
+                        }
+                        if p_out.open_shortcuts {
+                            self.show_shortcuts = true;
+                        }
+                        if let Some(tick) = p_out.seek_tick.filter(|_| self.recording.session.is_none()) {
+                            let cmd_tx = self.channels.as_mut().map(|c| &mut c.cmd_tx);
+                            self.transport
+                                .issue_seek_tick(tick, &mut self.project.transport, cmd_tx);
+                        }
+                        if p_out.loop_changed {
+                            self.send_command(Command::SetLoopEnabled(
+                                self.project.transport.loop_region.enabled,
+                            ));
+                            self.send_command(Command::SetLoopRange {
+                                start_tick: self.project.transport.loop_region.start_tick,
+                                end_tick: self.project.transport.loop_region.end_tick,
+                            });
+                        }
+
+                        if timeline_dirty || p_out.sequence_dirty {
+                            self.queue_sync(edit::Sync::SEQUENCE);
+                        }
+                        if audio_clips_dirty {
+                            self.queue_sync(edit::Sync::AUDIO);
+                        }
+                    }
+                }
+                BottomTab::Devices => {
+                    let (dc_gesture, dc_discrete) = self.draw_device_chain(ui, ui_time);
+                    edits.gesture |= dc_gesture;
+                    edits.discrete |= dc_discrete;
+                    if timeline_dirty {
+                        self.queue_sync(edit::Sync::SEQUENCE);
+                    }
+                    if audio_clips_dirty {
+                        self.queue_sync(edit::Sync::AUDIO);
+                    }
+                }
+                BottomTab::Mixer => {
+                    if timeline_dirty {
+                        self.queue_sync(edit::Sync::SEQUENCE);
+                    }
+                    if audio_clips_dirty {
+                        self.queue_sync(edit::Sync::AUDIO);
+                    }
+                    // Built-in dynamics meters for the strips' GR bars.
+                    let mut gr_levels: Vec<(u64, f32)> = Vec::new();
+                    for ((tid, slot), rec) in &self.clap.mounted {
+                        if slot.is_effect()
+                            && matches!(
+                                rec.config.plugin_id.as_str(),
+                                daw_plugins::COMPRESSOR_ID | daw_plugins::LIMITER_ID
+                            )
+                            && let Some(value) = self
+                                .clap
+                                .instances
+                                .get_mut(&rec.instance_id)
+                                .and_then(|loaded| loaded.read_builtin_meter())
+                        {
+                            gr_levels.push((*tid, value));
+                        }
+                    }
+                    // Native-editor window state per master insert, for the
+                    // mixer strip's Window toggles.
+                    let master_windows: Vec<(u64, bool, bool)> = self
+                        .project
+                        .master_effects
+                        .iter()
+                        .enumerate()
+                        .map(|(index, _)| {
+                            let role =
+                                daw_engine::clap_host::ClapPluginRole::Effect(index as u8);
+                            self.clap
+                                .mounted
+                                .get(&(daw_core::MASTER_BUS_ID, role))
+                                .and_then(|record| {
+                                    self.clap.instances.get_mut(&record.instance_id).map(|loaded| {
+                                        (
+                                            record.instance_id,
+                                            loaded.has_editor(),
+                                            loaded.editor_open(),
+                                        )
+                                    })
+                                })
+                                .unwrap_or((0, false, false))
+                        })
+                        .collect();
+                    self.mixer.playhead_tick = self.transport.playhead_tick;
+                    self.mixer.midi_learn_mode = self.midi_learn_mode;
+                    self.mixer.midi_learn_target = self.midi_learn_target.clone();
+                    let m_out = self.mixer.ui(
+                        ui,
+                        &mut self.project,
+                        &mut self.selected_track_id,
+                        compact,
+                        &self.clap.discovered,
+                        &gr_levels,
+                        &master_windows,
+                    );
+                    let mixer_gesture = m_out.gesture_active;
+                    for cmd in m_out.commands {
+                        if mixer_gesture {
+                            match &cmd {
+                                Command::SetTrackVolume { track_id, volume } => {
+                                    self.note_auto_write_with_snapshot(
+                                        *track_id,
+                                        auto_write::AutoLaneKind::Volume,
+                                        *volume,
+                                        ui_time,
+                                        self.frame_before.clone(),
+                                    );
+                                }
+                                Command::SetTrackPan { track_id, pan } => {
+                                    self.note_auto_write_with_snapshot(
+                                        *track_id,
+                                        auto_write::AutoLaneKind::Pan,
+                                        *pan,
+                                        ui_time,
+                                        self.frame_before.clone(),
+                                    );
+                                }
+                                Command::SetMasterVolume(volume) => {
+                                    self.note_auto_write_with_snapshot(
+                                        daw_core::MASTER_BUS_ID,
+                                        auto_write::AutoLaneKind::Volume,
+                                        *volume,
+                                        ui_time,
+                                        self.frame_before.clone(),
+                                    );
+                                }
+                                _ => {}
+                            }
+                        }
+                        self.send_command(cmd);
+                    }
+                    if let Some((tid, kind, value)) = m_out.auto_write {
+                        self.note_auto_write_with_snapshot(
+                            tid,
+                            kind,
+                            value,
+                            ui_time,
+                            self.frame_before.clone(),
+                        );
+                    }
+                    // Right-click Automate / MIDI Learn / Master devices
+                    // (UX Batch 1.1 + 3.4).
+                    if let Some((track_id, param)) = m_out.open_auto_lane {
+                        if track_id == daw_core::MASTER_BUS_ID {
+                            self.timeline.show_master_automation = true;
+                            if !self.timeline.master_auto_lanes.contains(&param) {
+                                self.timeline.master_auto_lanes.push(param);
+                            }
+                        } else {
+                            let lanes =
+                                self.timeline.automation_lanes.entry(track_id).or_default();
+                            if !lanes.contains(&param) {
+                                lanes.push(param);
+                            }
+                        }
+                    }
+                    if let Some(target) = m_out.learn_target {
+                        self.midi_learn_mode = true;
+                        self.arm_midi_learn(target, ui_time);
+                    }
+                    if m_out.select_master_devices {
+                        self.bottom_tab = BottomTab::Devices;
+                        self.selected_track_id = Some(daw_core::MASTER_BUS_ID);
+                    }
+                    if let Some(action) = m_out.track_render_action {
+                        edits.discrete |= self.request_track_render(action, ui_time);
+                    }
+                    if let Some(id) = m_out.duplicate_track_id {
+                        self.duplicate_track(id, ui_time);
+                        edits.discrete = true;
+                    }
+                    if let Some(delay) = m_out.add_return {
+                        self.add_return(delay, ui_time);
+                        edits.discrete = true;
+                    }
+                    if m_out.add_group {
+                        self.add_group(ui_time);
+                        edits.discrete = true;
+                    }
+                    // Deferred mixer FX edits: each is one undoable edit
+                    // through the funnel (plug-in state folded in first, one
+                    // undo step, frame snapshot rebased so other mixer edits
+                    // this frame still record).
+                    if let Some((track_id, fx_idx)) = m_out.fx_remove_request {
+                        self.edit(edit::Sync::PLUGINS, |app| {
+                            app.apply_fx_remove(track_id, fx_idx)
+                        });
+                    }
+                    if let Some((src_track, src_idx, dst_track, dst_idx, clone)) =
+                        m_out.fx_drop_request
+                    {
+                        self.edit(edit::Sync::PLUGINS, |app| {
+                            app.apply_fx_drop(src_track, src_idx, dst_track, dst_idx, clone)
+                        });
+                    }
+                    // Deferred master-bus structural edits, same ordering.
+                    if m_out.master_fx_remove_request.is_some()
+                        || m_out.master_fx_bypass_request.is_some()
+                        || m_out.master_fx_add_request.is_some()
+                    {
+                        self.edit(edit::Sync::PLUGINS, |app| {
+                            if let Some(index) = m_out.master_fx_remove_request
+                                && index < app.project.master_effects.len()
+                            {
+                                app.project.master_effects.remove(index);
+                            }
+                            if let Some(index) = m_out.master_fx_bypass_request
+                                && let Some(cfg) = app.project.master_effects.get_mut(index)
+                            {
+                                cfg.bypassed = !cfg.bypassed;
+                            }
+                            if let Some(cfg) = m_out.master_fx_add_request.clone()
+                                && app.project.master_effects.len() < daw_core::MAX_TRACK_EFFECTS
+                            {
+                                app.project.master_effects.push(cfg);
+                            }
+                        });
+                    }
+                    if m_out.master_effects_changed {
+                        self.queue_sync(edit::Sync::PLUGINS);
+                    }
+                    if m_out.effects_changed {
+                        self.queue_sync(edit::Sync::PLUGINS);
+                    }
+                    if let Some(track_id) = m_out.open_device_chain {
+                        self.selected_track_id = Some(track_id);
+                        self.bottom_tab = BottomTab::Devices;
+                    }
+                    if let Some(role) = m_out.open_master_editor {
+                        self.clap.editor_slot = Some((daw_core::MASTER_BUS_ID, role));
+                    }
+                    if let Some((id, title)) = m_out.toggle_master_window {
+                        self.toggle_clap_window(id, &title, ui_time);
+                    }
+                    if m_out.show_inspector {
+                        if compact {
+                            self.show_compact_inspector = true;
+                        } else {
+                            self.show_synth_panel = true;
+                        }
+                    }
+                    edits.gesture |= m_out.gesture_active;
+                    edits.discrete |= m_out.discrete_edited;
+                }
+            }
+        });
+    }
+}

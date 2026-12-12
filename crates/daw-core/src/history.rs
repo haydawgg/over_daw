@@ -171,6 +171,11 @@ pub fn describe_change(before: &Project, after: &Project) -> String {
     if track_ids(before) != track_ids(after) {
         return "Reorder Tracks".to_owned();
     }
+    if before.device_comparisons != after.device_comparisons
+        && after.device_comparisons.len() >= before.device_comparisons.len()
+    {
+        return "Device A/B".to_owned();
+    }
     if before.markers != after.markers {
         return count_change(before.markers.len(), after.markers.len(), "Marker")
             .unwrap_or_else(|| "Edit Marker".to_owned());
@@ -178,7 +183,9 @@ pub fn describe_change(before: &Project, after: &Project) -> String {
     let (bt, at) = (&before.transport, &after.transport);
     let project_label = if bt.bpm != at.bpm || before.tempo_points != after.tempo_points {
         Some("Change Tempo")
-    } else if bt.time_signature != at.time_signature {
+    } else if bt.time_signature != at.time_signature
+        || before.signature_points != after.signature_points
+    {
         Some("Change Time Signature")
     } else if bt.loop_region != at.loop_region {
         Some("Change Loop")
@@ -243,6 +250,14 @@ fn describe_track_change(b: &Track, a: &Track) -> String {
         }
         if old.takes != clip.takes || old.active_take != clip.active_take {
             return "Comp Take".to_owned();
+        }
+        if old.pattern != clip.pattern {
+            return if clip.pattern.is_some() {
+                "Edit Step Pattern"
+            } else {
+                "Convert Pattern to MIDI"
+            }
+            .to_owned();
         }
         if let Some(label) = count_change(old.notes.len(), clip.notes.len(), "Notes") {
             return label;

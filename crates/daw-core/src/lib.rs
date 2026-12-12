@@ -14,6 +14,8 @@ pub mod midi;
 pub mod model;
 mod plugin_refs;
 mod shared;
+pub mod signature;
+pub mod steps;
 mod takes;
 pub mod tempo;
 pub mod time;
@@ -53,6 +55,7 @@ pub use model::{
     thin_automation_points,
 };
 pub use shared::Shared;
+pub use signature::{SignatureMap, SignaturePoint, normalize_signature_points};
 pub use tempo::{TempoMap, TempoPoint, normalize_tempo_points};
 pub use time::{
     DEFAULT_BPM, GridDivision, LoopRegion, MAX_BPM, MIN_BPM, MusicalPosition, PPQ, PunchRegion,

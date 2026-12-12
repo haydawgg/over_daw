@@ -76,6 +76,10 @@ impl CompensationDelay {
         Some(wanted)
     }
 
+    pub(crate) fn awaiting_growth(&self, max_frames: usize) -> bool {
+        self.wanted.min(max_frames) > self.buffer.len()
+    }
+
     /// Swaps in a larger buffer allocated off the audio thread; `buffer`
     /// comes back holding the old one (to be freed off the audio thread).
     /// Smaller buffers are ignored (returned unchanged).

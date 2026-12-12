@@ -167,6 +167,34 @@ impl Project {
                 }
                 _ => true,
             });
+        // Keep comparisons through reordering, release removed devices' blobs.
+        let tracks = &self.tracks;
+        let master = &self.master_effects;
+        let valid = |&(track_id, uid): &(u64, u64), comparison: &crate::model::DeviceComparison| {
+            let matches = |cfg: &ClapPluginConfig| cfg.uid == uid && comparison.matches(cfg);
+            if track_id == MASTER_BUS_ID {
+                master.iter().any(matches)
+            } else {
+                tracks
+                    .iter()
+                    .find(|track| track.id == track_id)
+                    .is_some_and(|track| {
+                        track
+                            .clap_instrument
+                            .iter()
+                            .chain(&track.clap_effects)
+                            .any(matches)
+                    })
+            }
+        };
+        if !self
+            .device_comparisons
+            .iter()
+            .all(|(key, value)| valid(key, value))
+        {
+            self.device_comparisons
+                .retain(|key, value| valid(key, value));
+        }
         self.next_id = next_id;
     }
 }
@@ -183,6 +211,36 @@ mod tests {
             plugin_id: name.to_owned(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn device_compare_retains_edits_and_discards_replaced_devices() {
+        use crate::model::{CompareAction, DeviceComparison};
+        let (mut project, track_id) = setup();
+        project.normalize_plugin_refs();
+        let cfg = &mut project.tracks[0].clap_effects[0];
+        let key = (track_id, cfg.uid);
+        cfg.state_blob = vec![1].into();
+        let b = DeviceComparison::apply(cfg, None, CompareAction::Switch);
+        assert!(b.active_b);
+        cfg.state_blob = vec![2].into();
+        let a = DeviceComparison::apply(cfg, Some(&b), CompareAction::Switch);
+        assert!(!a.active_b);
+        assert_eq!(&*cfg.state_blob, &[1]);
+        assert_eq!(&*a.inactive, &[2]);
+        let copied = DeviceComparison::apply(cfg, Some(&a), CompareAction::Copy);
+        assert!(!copied.active_b);
+        assert_eq!(&*copied.inactive, &[1]);
+        project.device_comparisons.insert(key, a);
+        project.tracks[0].clap_effects.swap(0, 1);
+        project.normalize_plugin_refs();
+        assert!(project.device_comparisons.contains_key(&key));
+        let saved = serde_json::to_vec(&project).unwrap();
+        let loaded: Project = serde_json::from_slice(&saved).unwrap();
+        assert!(loaded.device_comparisons.is_empty());
+        project.tracks[0].clap_effects[1].plugin_id = "replacement".into();
+        project.normalize_plugin_refs();
+        assert!(project.device_comparisons.is_empty());
     }
 
     fn lane(slot: u8, param_id: u32) -> ParamLane {

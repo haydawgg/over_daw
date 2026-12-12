@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 
-use daw_core::{Command, DecodedAudio, PreparedAudioClips, Project, snap_tick_floor};
+use daw_core::{Command, DecodedAudio, PreparedAudioClips, Project};
 use daw_engine::{TempoClipRender, decode_audio_file};
 
 use crate::{DawApp, SelectedClip};
@@ -26,6 +26,7 @@ pub(crate) enum MediaUse {
     Tempo(TempoClipRender),
     /// Audition decode for the sample browser preview path.
     Preview,
+    Reference(u64),
     /// A sample for a sampler slot (applied when the decode lands).
     SamplerSample {
         track_id: u64,
@@ -165,12 +166,10 @@ impl DawApp {
             self.set_status("Select a track to import audio", true, ui_time);
             return;
         };
-        let tick = snap_tick_floor(
-            self.transport.playhead_tick,
-            self.timeline
-                .snap
-                .ticks(self.project.transport.time_signature),
-        );
+        let tick = self
+            .project
+            .signature_map()
+            .floor(self.transport.playhead_tick, self.timeline.snap);
         self.import_audio_at(path, track_id, tick);
     }
 
@@ -213,6 +212,10 @@ impl DawApp {
                 continue;
             }
             self.media_loader.jobs -= 1;
+            if let MediaUse::Reference(generation) = usage {
+                self.finish_reference(path, generation, decoded, ui_time);
+                continue;
+            }
             if let MediaUse::Tempo(render) = usage {
                 self.media_loader
                     .pending_tempo
@@ -260,6 +263,7 @@ impl DawApp {
             };
 
             match usage {
+                MediaUse::Reference(_) => unreachable!(),
                 MediaUse::Session => {}
                 MediaUse::SamplerSample { track_id, role } => {
                     self.audio_cache.insert(path.clone(), Arc::clone(&buffer));

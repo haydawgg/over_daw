@@ -4,8 +4,8 @@
 use crate::engine_commands::EngineCommands;
 use crate::theme::{self, Button, Icon, OnStyle, Size, palette, role};
 use daw_core::{
-    Command, MAX_BPM, MIN_BPM, TelemetrySnapshot, TempoMap, TimeSignature, TransportState,
-    tick_to_musical_position,
+    Command, MAX_BPM, MIN_BPM, SignatureMap, TelemetrySnapshot, TempoMap, TimeSignature,
+    TransportState,
 };
 use eframe::egui;
 
@@ -142,7 +142,7 @@ impl Default for TransportBar {
 }
 
 /// Meters offered in the time-signature menu.
-const TIME_SIGNATURES: [(u8, u8); 8] = [
+pub(crate) const TIME_SIGNATURES: [(u8, u8); 8] = [
     (2, 4),
     (3, 4),
     (4, 4),
@@ -293,6 +293,7 @@ impl TransportBar {
         ui: &mut egui::Ui,
         transport: &mut TransportState,
         timing: &TempoMap,
+        points: &mut [daw_core::SignaturePoint],
         tracks: &[daw_core::Shared<daw_core::Track>],
         total_display_bars: u32,
         viewport: Option<(u64, u64)>,
@@ -304,8 +305,8 @@ impl TransportBar {
         mut cmd_tx: Option<&mut EngineCommands>,
     ) -> TransportOutput {
         let mut out = TransportOutput::default();
-        let sig = transport.time_signature;
-        let ticks_per_bar = sig.ticks_per_bar().max(1);
+        let meter = SignatureMap::new(transport.time_signature, points);
+        let sig = meter.at(self.playhead_tick);
         let max_bars = total_display_bars.max(4);
         let recording = record.recording || record.count_in_beats_left.is_some();
 
@@ -325,11 +326,7 @@ impl TransportBar {
                 .min_width(60.0)
                 .morph(morph)
                 .toggled(transport.playing, role::PLAY, OnStyle::Solid)
-                .tooltip(if playing_target {
-                    "Pause (Space)"
-                } else {
-                    "Play (Space)"
-                });
+                .tooltip(crate::CommandId::Play.hint(ui.ctx(),if playing_target { "Pause" } else { "Play" }));
             let play_resp = ui
                 .add_enabled(
                     (audio_ready && !recording) || record.midi_learn_mode,
@@ -616,13 +613,10 @@ impl TransportBar {
             // "bar" or "bar.beat" (To is the last beat included).
             let loop_on = transport.loop_region.enabled;
             let ticks_per_beat = sig.ticks_per_beat().max(1);
-            let beats_per_bar = (ticks_per_bar / ticks_per_beat).max(1);
-            let max_beats = (u64::from(max_bars) + 16) * beats_per_bar;
+            let max_beats = meter.beat_index(meter.bar_tick(u64::from(max_bars) + 16));
             let region = transport.loop_region;
-            let mut start_beat = (region.start_tick / ticks_per_beat).min(max_beats - 1);
-            let mut end_beat = region
-                .end_tick
-                .div_ceil(ticks_per_beat)
+            let mut start_beat = meter.beat_index(region.start_tick).min(max_beats - 1);
+            let mut end_beat = (meter.beat_index(region.end_tick.saturating_sub(1)) + 1)
                 .clamp(start_beat + 1, max_beats);
 
             let click_on = *record.metronome_enabled;
@@ -678,9 +672,9 @@ impl TransportBar {
             let readout = if self.show_clock {
                 format_clock(self.playhead_tick, timing)
             } else {
-                tick_to_musical_position(self.playhead_tick, sig).to_string()
+                meter.position(self.playhead_tick).to_string()
             };
-            let current = transport.time_signature;
+            let current = sig;
             let mut chosen = None;
             let (start_resp, end_resp) = egui::Frame::new()
                 .fill(palette::BG0)
@@ -724,7 +718,7 @@ impl TransportBar {
                                     // Beat-pulse dot: lit at each beat's start,
                                     // green playing / red recording / gray stopped.
                                     let pulse =
-                                        beat_pulse_intensity(self.playhead_tick, ticks_per_beat);
+                                        beat_pulse_intensity(u64::from(meter.position(self.playhead_tick).tick), ticks_per_beat);
                                     let (dot_rect, _) = ui.allocate_exact_size(
                                         egui::vec2(12.0, 20.0),
                                         egui::Sense::hover(),
@@ -819,7 +813,7 @@ impl TransportBar {
                             )
                             .small()
                             .width(62.0)
-                            .tooltip("Time signature")
+                            .tooltip("Edit the meter active at the playhead")
                             .show(ui, |ui| {
                                 for (numerator, denominator) in TIME_SIGNATURES {
                                     let signature = TimeSignature {
@@ -862,10 +856,10 @@ impl TransportBar {
                                             .range(0..=max_beats - 1)
                                             .speed(0.2)
                                             .custom_formatter(|v, _| {
-                                                format_loop_start(v as u64, beats_per_bar)
+                                                format_loop_start(v as u64, &meter)
                                             })
                                             .custom_parser(|text| {
-                                                parse_loop_start(text, beats_per_bar)
+                                                parse_loop_start(text, &meter)
                                             }),
                                     )
                                     .on_hover_text("Loop start: bar or bar.beat (2 or 2.3)");
@@ -881,10 +875,10 @@ impl TransportBar {
                                             .range(1..=max_beats)
                                             .speed(0.2)
                                             .custom_formatter(|v, _| {
-                                                format_loop_end(v as u64, beats_per_bar)
+                                                format_loop_end(v as u64, &meter)
                                             })
                                             .custom_parser(|text| {
-                                                parse_loop_end(text, beats_per_bar)
+                                                parse_loop_end(text, &meter)
                                             }),
                                     )
                                     .on_hover_text(
@@ -900,9 +894,16 @@ impl TransportBar {
                 })
                 .inner;
             if let Some(signature) = chosen {
-                transport.time_signature = signature;
+                if let Some(point) = points.iter_mut().rev().find(|p| p.tick <= self.playhead_tick) {
+                    point.signature = signature;
+                } else {
+                    transport.time_signature = signature;
+                }
                 if let Some(tx) = cmd_tx.as_deref_mut() {
-                    tx.send(Command::SetTimeSignature(signature));
+                    tx.send(Command::SwapSignatureMap(SignatureMap::new(
+                        transport.time_signature,
+                        points,
+                    )));
                 }
                 out.discrete_edited = true;
             }
@@ -919,20 +920,20 @@ impl TransportBar {
             if loop_range_changed {
                 // Only the edited end moves, so the other keeps any sub-beat position.
                 let mut start_tick = if start_resp.changed() {
-                    start_beat * ticks_per_beat
+                    meter.beat_tick(start_beat)
                 } else {
                     region.start_tick
                 };
                 let mut end_tick = if end_resp.changed() {
-                    end_beat * ticks_per_beat
+                    meter.beat_tick(end_beat)
                 } else {
                     region.end_tick
                 };
                 if end_tick <= start_tick {
                     if start_resp.changed() {
-                        end_tick = start_tick + ticks_per_beat;
+                        end_tick = meter.beat_tick(start_beat+1);
                     } else {
-                        start_tick = end_tick.saturating_sub(ticks_per_beat);
+                        start_tick = meter.beat_tick(end_beat.saturating_sub(1));
                     }
                 }
                 transport.loop_region.start_tick = start_tick;
@@ -1010,6 +1011,7 @@ impl TransportBar {
             ui,
             transport,
             tracks,
+            &meter,
             max_bars,
             viewport,
             if recording || out.stopped {
@@ -1021,18 +1023,18 @@ impl TransportBar {
         out
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_bar_progress(
         &mut self,
         ui: &mut egui::Ui,
         transport: &mut TransportState,
         tracks: &[daw_core::Shared<daw_core::Track>],
+        meter: &SignatureMap,
         total_display_bars: u32,
         viewport: Option<(u64, u64)>,
         cmd_tx: Option<&mut EngineCommands>,
     ) -> Option<u64> {
-        let sig = transport.time_signature;
-        let ticks_per_bar = sig.ticks_per_bar().max(1);
-        let total_ticks = u64::from(total_display_bars.max(4)) * ticks_per_bar;
+        let total_ticks = meter.bar_tick(u64::from(total_display_bars.max(4)));
         let desired_size = egui::vec2(ui.available_width().max(120.0), 28.0);
         let (rect, resp) = ui.allocate_exact_size(desired_size, egui::Sense::click_and_drag());
         let resp = resp
@@ -1046,7 +1048,7 @@ impl TransportBar {
 
         if (resp.clicked() || resp.dragged())
             && let Some(pointer_pos) = resp.interact_pointer_pos()
-            && crate::editor_shortcuts_allowed(ui.ctx())
+            && crate::modal_focus::editors_enabled(ui.ctx())
         {
             let frac = ((pointer_pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
             let seek_tick = (f64::from(frac) * (total_ticks as f64)).round() as u64;
@@ -1104,22 +1106,28 @@ impl TransportBar {
         }
 
         // Beat & bar grid ticks across the full project extent.
-        let beats_per_bar = u64::from(sig.numerator.max(1));
-        let total_beats = u64::from(total_display_bars.max(4)) * beats_per_bar;
+        let total_beats = meter.beat_index(total_ticks);
         let min_label_spacing = 56.0;
         let label_count = (rect.width() / min_label_spacing).max(1.0) as u64;
         let bar_step = u64::from(total_display_bars)
             .div_ceil(label_count)
             .max(1)
             .next_power_of_two();
-        let beat_step = if rect.width() / total_beats as f32 >= 8.0 {
-            1
+        let detailed = rect.width() / total_beats as f32 >= 8.0;
+        let last = if detailed {
+            total_beats
         } else {
-            beats_per_bar * bar_step
+            u64::from(total_display_bars)
         };
-        for beat in (0..=total_beats).step_by(beat_step as usize) {
-            let x = rect.left() + rect.width() * (beat as f32 / total_beats as f32);
-            let is_bar = beat.is_multiple_of(beats_per_bar);
+        for index in (0..=last).step_by(if detailed { 1 } else { bar_step as usize }) {
+            let tick = if detailed {
+                meter.beat_tick(index)
+            } else {
+                meter.bar_tick(index)
+            };
+            let bar = meter.bar_index(tick);
+            let x = rect.left() + rect.width() * (tick as f32 / total_f);
+            let is_bar = meter.bar_tick(bar) == tick;
             let color = if is_bar {
                 crate::theme::palette::BORDER
             } else {
@@ -1129,8 +1137,8 @@ impl TransportBar {
                 [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
                 egui::Stroke::new(if is_bar { 1.5 } else { 1.0 }, color),
             );
-            if is_bar && beat < total_beats && (beat / beats_per_bar).is_multiple_of(bar_step) {
-                let bar_num = beat / beats_per_bar + 1;
+            if is_bar && tick < total_ticks && bar.is_multiple_of(bar_step) {
+                let bar_num = bar + 1;
                 painter.text(
                     egui::pos2(x + 4.0, rect.top() + 8.0),
                     egui::Align2::LEFT_CENTER,
@@ -1317,23 +1325,21 @@ fn format_clock(tick: u64, tempo: &TempoMap) -> String {
     )
 }
 
-fn format_loop_start(beat: u64, beats_per_bar: u64) -> String {
-    let (bar, beat_in_bar) = (beat / beats_per_bar + 1, beat % beats_per_bar + 1);
-    if beat_in_bar == 1 {
-        bar.to_string()
+fn format_loop_start(beat: u64, meter: &SignatureMap) -> String {
+    let pos = meter.position(meter.beat_tick(beat));
+    if pos.beat == 1 {
+        pos.bar.to_string()
     } else {
-        format!("{bar}.{beat_in_bar}")
+        format!("{}.{}", pos.bar, pos.beat)
     }
 }
 
-/// Inclusive end: "4" through the end of bar 4, "3.2" through beat 2 of bar 3.
-/// `end_beat` is the exclusive end in 0-based beats.
-fn format_loop_end(end_beat: u64, beats_per_bar: u64) -> String {
-    if end_beat.is_multiple_of(beats_per_bar) {
-        (end_beat / beats_per_bar).to_string()
+fn format_loop_end(end: u64, meter: &SignatureMap) -> String {
+    let pos = meter.position(meter.beat_tick(end.saturating_sub(1)));
+    if meter.position(meter.beat_tick(end)).beat == 1 {
+        pos.bar.to_string()
     } else {
-        let last = end_beat.saturating_sub(1);
-        format!("{}.{}", last / beats_per_bar + 1, last % beats_per_bar + 1)
+        format!("{}.{}", pos.bar, pos.beat)
     }
 }
 
@@ -1348,17 +1354,25 @@ fn parse_bar_beat(text: &str, beats_per_bar: u64) -> Option<(u64, Option<u64>)> 
     (bar >= 1 && beat.is_none_or(|b| (1..=beats_per_bar).contains(&b))).then_some((bar, beat))
 }
 
-fn parse_loop_start(text: &str, beats_per_bar: u64) -> Option<f64> {
-    let (bar, beat) = parse_bar_beat(text, beats_per_bar)?;
-    Some(((bar - 1) * beats_per_bar + beat.unwrap_or(1) - 1) as f64)
+fn parse_loop_field(text: &str, meter: &SignatureMap, end: bool) -> Option<f64> {
+    let (bar, beat) = parse_bar_beat(text, 255)?;
+    let first = meter.beat_index(meter.bar_tick(bar - 1));
+    let next = meter.beat_index(meter.bar_tick(bar));
+    if beat.is_some_and(|b| b > next - first) {
+        return None;
+    }
+    Some(match beat {
+        Some(b) => first + b - 1 + u64::from(end),
+        None if end => next,
+        None => first,
+    } as f64)
 }
 
-fn parse_loop_end(text: &str, beats_per_bar: u64) -> Option<f64> {
-    let (bar, beat) = parse_bar_beat(text, beats_per_bar)?;
-    Some(match beat {
-        None => bar * beats_per_bar,
-        Some(beat) => (bar - 1) * beats_per_bar + beat,
-    } as f64)
+fn parse_loop_start(text: &str, meter: &SignatureMap) -> Option<f64> {
+    parse_loop_field(text, meter, false)
+}
+fn parse_loop_end(text: &str, meter: &SignatureMap) -> Option<f64> {
+    parse_loop_field(text, meter, true)
 }
 
 #[cfg(test)]
@@ -1393,6 +1407,7 @@ mod tests {
                         ui,
                         &mut transport,
                         &TempoMap::constant(daw_core::DEFAULT_BPM),
+                        &mut [],
                         &[],
                         8,
                         None,
@@ -1519,23 +1534,36 @@ mod loop_field_tests {
 
     #[test]
     fn loop_fields_round_trip_bars_and_beats() {
-        assert_eq!(format_loop_start(0, 4), "1");
-        assert_eq!(format_loop_start(6, 4), "2.3");
-        assert_eq!(format_loop_end(16, 4), "4");
-        assert_eq!(format_loop_end(10, 4), "3.2");
-        for beat in 0..32 {
-            assert_eq!(
-                parse_loop_start(&format_loop_start(beat, 4), 4),
-                Some(beat as f64)
-            );
-            let end = beat + 1;
-            assert_eq!(
-                parse_loop_end(&format_loop_end(end, 4), 4),
-                Some(end as f64)
-            );
+        let meter = SignatureMap::new(TimeSignature::default(), &[]);
+        assert_eq!(format_loop_start(0, &meter), "1");
+        assert_eq!(format_loop_start(6, &meter), "2.3");
+        assert_eq!(format_loop_end(16, &meter), "4");
+        assert_eq!(format_loop_end(10, &meter), "3.2");
+        let mixed = SignatureMap::new(
+            TimeSignature::default(),
+            &[daw_core::SignaturePoint {
+                tick: 3840,
+                signature: TimeSignature {
+                    numerator: 7,
+                    denominator: 8,
+                },
+            }],
+        );
+        for meter in [&meter, &mixed] {
+            for beat in 0..32 {
+                assert_eq!(
+                    parse_loop_start(&format_loop_start(beat, meter), meter),
+                    Some(beat as f64)
+                );
+                let end = beat + 1;
+                assert_eq!(
+                    parse_loop_end(&format_loop_end(end, meter), meter),
+                    Some(end as f64)
+                );
+            }
         }
-        assert_eq!(parse_loop_start("2:3", 4), Some(6.0));
-        assert_eq!(parse_loop_start("0", 4), None);
-        assert_eq!(parse_loop_end("3.5", 4), None);
+        assert_eq!(parse_loop_start("2:3", &meter), Some(6.0));
+        assert_eq!(parse_loop_start("0", &meter), None);
+        assert_eq!(parse_loop_end("3.5", &meter), None);
     }
 }

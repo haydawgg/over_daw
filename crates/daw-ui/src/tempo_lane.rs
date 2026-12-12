@@ -1,6 +1,6 @@
 //! Arrangement controls for step tempo changes.
 
-use daw_core::{MAX_BPM, MIN_BPM, Project, TempoPoint, normalize_tempo_points, snap_tick};
+use daw_core::{GridDivision, MAX_BPM, MIN_BPM, Project, TempoPoint, normalize_tempo_points};
 use eframe::egui;
 
 use crate::theme::{palette, role};
@@ -25,10 +25,18 @@ pub(crate) struct LaneLayout {
     pub origin_x: f32,
     pub px_per_tick: f32,
     pub end_tick: u64,
-    pub snap_step: u64,
+    pub snap: GridDivision,
 }
 
 impl TempoLane {
+    pub(crate) fn editing(&self) -> bool {
+        self.visible && self.editor.is_some()
+    }
+
+    pub(crate) fn cancel_editor(&mut self) {
+        self.editor = None;
+    }
+
     pub(crate) fn draw(
         &mut self,
         ui: &mut egui::Ui,
@@ -45,15 +53,17 @@ impl TempoLane {
                 egui::lerp(plot.bottom()..=plot.top(), y as f32),
             )
         };
+        let meter = project.signature_map();
         let tick_at = |x: f32| {
-            snap_tick(
-                ((x - layout.origin_x) / layout.px_per_tick).max(0.0) as u64,
-                layout.snap_step,
-            )
-            .clamp(
-                layout.snap_step.max(1).min(layout.end_tick),
-                layout.end_tick,
-            )
+            meter
+                .snap(
+                    ((x - layout.origin_x) / layout.px_per_tick).max(0.0) as u64,
+                    layout.snap,
+                )
+                .clamp(
+                    meter.next(0, layout.snap).min(layout.end_tick),
+                    layout.end_tick,
+                )
         };
         let hit = |at: egui::Pos2| {
             project
@@ -183,25 +193,17 @@ impl TempoLane {
         if let Some(mut edit) = self.editor {
             let mut open = true;
             let mut applied = false;
-            crate::modal_focus::claim_modal_keyboard(ui.ctx());
-            let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
-            let esc = ui.input(|i| i.key_pressed(egui::Key::Escape)) && !ui.ctx().any_popup_open();
-            if esc {
-                open = false;
-            }
+            crate::modal_focus::block_editors(ui.ctx());
+            let enter =
+                crate::modal_focus::window_owns_keys(ui.ctx(), crate::modal_focus::Window::Tempo)
+                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
             egui::Window::new("Tempo Change")
-                .id(egui::Id::unique("arrangement_tempo_change"))
+                .id(crate::modal_focus::Window::Tempo.id())
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
                 .show(ui.ctx(), |ui| {
-                    ui.label(
-                        daw_core::tick_to_musical_position(
-                            edit.point.tick,
-                            project.transport.time_signature,
-                        )
-                        .to_string(),
-                    );
+                    ui.label(meter.position(edit.point.tick).to_string());
                     crate::theme::value_box(
                         ui,
                         egui::DragValue::new(&mut edit.point.bpm)
@@ -272,5 +274,47 @@ pub(crate) fn ruler_marks(
             );
             next_label = x + 58.0;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tempo_editor_captures_keys_before_the_timeline_draws() {
+        let mut app = crate::DawApp::new();
+        let ctx = egui::Context::default();
+        app.timeline.tempo_lane.visible = true;
+        app.timeline.tempo_lane.editor = Some(TempoEdit {
+            previous_tick: None,
+            point: TempoPoint {
+                tick: 480,
+                bpm: 90.,
+            },
+        });
+        app.midi_learn_mode = true;
+        for key in [egui::Key::Space, egui::Key::Escape] {
+            let raw = egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key,
+                    pressed: true,
+                    physical_key: None,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            };
+            ctx.run_ui(raw, |ui| {
+                app.handle_keyboard_input(ui.ctx(), 0.);
+                assert!(!crate::modal_focus::shortcuts_allowed(ui.ctx()));
+            })
+            .textures_delta
+            .clear();
+            assert!(!app.project.transport.playing);
+            assert!(app.midi_learn_mode);
+        }
+        assert!(!app.timeline.tempo_lane.editing());
+        assert!(app.project.tempo_points.is_empty());
     }
 }

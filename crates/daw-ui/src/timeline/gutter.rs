@@ -1,0 +1,816 @@
+use super::*;
+
+impl TimelineView {
+    pub(super) fn draw_gutter(
+        &mut self,
+        ui: &mut egui::Ui,
+        frame: &mut TimelineFrame<'_>,
+        gutter_width: f32,
+        lane_height: f32,
+    ) {
+        let project = &mut *frame.project;
+        let selected_track_id = &mut *frame.selected_track_id;
+        let selected_clip = &mut *frame.selected_clip;
+        let out = &mut *frame.out;
+        let editor_focus = &mut *frame.editor_focus;
+        // Small rows put the name and buttons on one line.
+        let compact_rows = lane_height < 50.0;
+        ui.set_width(gutter_width);
+        ui.spacing_mut().item_spacing.y = 0.0;
+
+        let mut rows_origin = ui.cursor().left_top();
+        let mut move_request: Option<(u64, usize)> = None;
+        for idx in 0..project.tracks.len() {
+            if self.track_hidden(project, idx) {
+                continue;
+            }
+            let track_id = project.tracks[idx].id;
+            let track_name = project.tracks[idx].name.clone();
+            let muted = project.tracks[idx].muted;
+            let solo = project.tracks[idx].solo;
+            // Silent because another track is soloed (not muted itself).
+            let solo_silenced = !solo
+                && !muted
+                && !project.tracks[idx].is_return()
+                && project.tracks.iter().any(|t| t.solo && !t.is_return())
+                && !daw_core::Track::solo_audible(&project.tracks[idx], &project.tracks);
+            let armed = project.tracks[idx].armed;
+            let monitor = project.tracks[idx].monitor_input;
+            let accepts_clips = project.tracks[idx].accepts_clips();
+            let is_return = project.tracks[idx].is_return();
+            let accent = crate::track_accent_color(&project.tracks[idx]);
+            let is_selected = *selected_track_id == Some(track_id);
+
+            let (row_rect, row_resp) = ui.allocate_exact_size(
+                egui::vec2(gutter_width, lane_height),
+                egui::Sense::click_and_drag(),
+            );
+            if idx == 0 {
+                rows_origin = row_rect.left_top();
+                #[cfg(test)]
+                {
+                    self.last_track_header_rect = Some(row_rect);
+                }
+            }
+            #[cfg(test)]
+            self.last_track_header_rects.push((track_id, row_rect));
+            if row_resp.drag_started() {
+                self.track_drag = Some(track_id);
+            }
+            row_resp.widget_info(|| {
+                egui::WidgetInfo::selected(egui::Role::Button, true, is_selected, &track_name)
+            });
+            if row_resp.clicked() {
+                *selected_track_id = Some(track_id);
+                let still_valid = match *selected_clip {
+                    Some(SelectedClip::Midi(cid)) => project.clip(track_id, cid).is_some(),
+                    Some(SelectedClip::Audio(cid)) => project.audio_clip(track_id, cid).is_some(),
+                    None => false,
+                };
+                if !still_valid {
+                    *selected_clip = first_clip_on_track(project, track_id);
+                }
+                *editor_focus = EditorFocus::Timeline;
+            }
+            let track_count = project.tracks.len();
+            if row_resp.double_clicked() {
+                self.renaming = Some((track_id, track_name.clone(), false));
+            }
+            row_resp.context_menu(|ui| {
+                if ui
+                    .add(
+                        Id::RenameTrack
+                            .button(ui.ctx())
+                            .shortcut_text(Id::Rename.shortcut(ui.ctx())),
+                    )
+                    .clicked()
+                {
+                    self.renaming = Some((track_id, track_name.clone(), false));
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(
+                        track_count < MAX_TRACKS,
+                        crate::CommandId::DuplicateTrack.button(ui.ctx()),
+                    )
+                    .clicked()
+                {
+                    out.duplicate_track_id = Some(track_id);
+                    ui.close();
+                }
+                if ui
+                    .add(Id::SaveTrackTemplate.button(ui.ctx()))
+                    .on_hover_text(
+                        "Save this track's instrument, effects and mix settings \
+                                                 (no clips or automation) to reuse in any project",
+                    )
+                    .clicked()
+                {
+                    out.save_template_track_id = Some(track_id);
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(idx > 0, Id::MoveTrackUp.button(ui.ctx()))
+                    .clicked()
+                {
+                    move_request = Some((track_id, idx - 1));
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(idx + 1 < track_count, Id::MoveTrackDown.button(ui.ctx()))
+                    .clicked()
+                {
+                    move_request = Some((track_id, idx + 1));
+                    ui.close();
+                }
+                ui.separator();
+                let open: Vec<AutoParam> = self
+                    .automation_lanes
+                    .get(&track_id)
+                    .cloned()
+                    .unwrap_or_default();
+                let track = &project.tracks[idx];
+                let params: Vec<(AutoParam, String)> = AutoParam::all(project, track)
+                    .into_iter()
+                    .filter(|_| !track.is_frozen())
+                    .map(|p| (p, p.title(project, track)))
+                    .collect();
+                for (param, title) in params {
+                    if ui
+                        .add(egui::Button::selectable(
+                            open.contains(&param),
+                            format!("Show {title} Automation"),
+                        ))
+                        .clicked()
+                    {
+                        let lanes = self.automation_lanes.entry(track_id).or_default();
+                        if !lanes.contains(&param) {
+                            lanes.push(param);
+                        }
+                        ui.close();
+                    }
+                }
+                if ui
+                    .add_enabled(!open.is_empty(), Id::HideAutomation.button(ui.ctx()))
+                    .clicked()
+                {
+                    self.automation_lanes.remove(&track_id);
+                    ui.close();
+                }
+                if let Some(action) = crate::track_render::track_render_menu(ui, track, track_count)
+                {
+                    out.track_render_action = Some(action);
+                    ui.close();
+                }
+                ui.separator();
+                ui.label(
+                    egui::RichText::new("Color")
+                        .size(11.0)
+                        .color(theme::palette::TEXT_MUTED),
+                );
+                if let Some(color) = crate::color_swatches(ui, project.tracks[idx].color) {
+                    project.tracks[idx].color = Some(color);
+                    out.discrete_edited = true;
+                    ui.close();
+                }
+                ui.separator();
+                if ui
+                    .add_enabled(
+                        project.can_delete_track(track_id),
+                        Id::DeleteTrack.button(ui.ctx()),
+                    )
+                    .on_disabled_hover_text("A project needs at least one instrument track")
+                    .clicked()
+                {
+                    *editor_focus = EditorFocus::Timeline;
+                    out.deleted_track_id = Some(track_id);
+                    ui.close();
+                }
+            });
+
+            let bg = if is_selected {
+                egui::Color32::from_rgb(40, 48, 62)
+            } else {
+                egui::Color32::from_rgb(28, 33, 42)
+            };
+            ui.painter().rect_filled(row_rect, 2.0, bg);
+            // Members of a group indent 10 px with the group's accent bar.
+            let (bar_left, bar_color) = match project.tracks[idx].output_bus {
+                Some(gid)
+                    if project
+                        .tracks
+                        .iter()
+                        .find(|t| t.id == gid)
+                        .is_some_and(|g| g.is_group()) =>
+                {
+                    let group_accent = project
+                        .tracks
+                        .iter()
+                        .find(|t| t.id == gid)
+                        .map_or(accent, |g| crate::track_accent_color(g));
+                    (row_rect.left() + 10.0, group_accent)
+                }
+                _ => (row_rect.left(), accent),
+            };
+            ui.painter().rect_filled(
+                egui::Rect::from_min_max(
+                    egui::pos2(bar_left, row_rect.top()),
+                    egui::pos2(bar_left + 4.0, row_rect.bottom()),
+                ),
+                1.0,
+                bar_color,
+            );
+            ui.painter().rect_stroke(
+                row_rect,
+                2.0,
+                egui::Stroke::new(
+                    1.0,
+                    if is_selected {
+                        accent
+                    } else {
+                        egui::Color32::from_rgb(44, 50, 62)
+                    },
+                ),
+                egui::StrokeKind::Inside,
+            );
+            let level = self.track_levels.get(&track_id).copied().unwrap_or(0.0);
+            crate::mixer::paint_zoned_level(
+                ui.painter(),
+                egui::Rect::from_min_max(
+                    egui::pos2(row_rect.right() - 8.0, row_rect.top() + 6.0),
+                    egui::pos2(row_rect.right() - 5.0, row_rect.bottom() - 6.0),
+                ),
+                level,
+                true,
+            );
+
+            let inner_rect = egui::Rect::from_min_max(
+                egui::pos2(row_rect.left() + 8.0, row_rect.top() + 4.0),
+                egui::pos2(row_rect.right() - 12.0, row_rect.bottom() - 4.0),
+            );
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner_rect));
+            let header_body = |ui: &mut egui::Ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(3.0, 2.0);
+                ui.horizontal(|ui| {
+                    if compact_rows {
+                        ui.set_max_width((inner_rect.width() - 134.0).max(24.0));
+                    }
+                    let editing = self
+                        .renaming
+                        .as_ref()
+                        .is_some_and(|(id, _, _)| *id == track_id);
+                    if editing && let Some((_, draft, focused)) = self.renaming.as_mut() {
+                        let response = ui.add(
+                            egui::TextEdit::singleline(draft)
+                                .desired_width(ui.available_width() - 4.0)
+                                .hint_text("Track name"),
+                        );
+                        let cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                        if !*focused {
+                            response.request_focus();
+                            *focused = true;
+                        } else if response.lost_focus() || !response.has_focus() || cancel {
+                            let name = draft.trim().to_owned();
+                            if !cancel && !name.is_empty() && name != track_name {
+                                out.status = Some(format!("Renamed “{track_name}” to “{name}”"));
+                                project.tracks[idx].name = name;
+                                out.discrete_edited = true;
+                            }
+                            self.renaming = None;
+                        }
+                        return;
+                    }
+                    if project.tracks[idx].is_group()
+                        && project
+                            .tracks
+                            .iter()
+                            .any(|t| t.output_bus == Some(track_id))
+                    {
+                        let collapsed = self.collapsed_groups.contains(&track_id);
+                        if ui
+                            .add(
+                                Button::new(if collapsed { "▸" } else { "▾" })
+                                    .small()
+                                    .tooltip(if collapsed {
+                                        "Expand group members"
+                                    } else {
+                                        "Collapse group members"
+                                    }),
+                            )
+                            .clicked()
+                        {
+                            if collapsed {
+                                self.collapsed_groups.remove(&track_id);
+                            } else {
+                                self.collapsed_groups.insert(track_id);
+                            }
+                        }
+                    }
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(&track_name).strong().color(
+                            if muted || solo_silenced {
+                                theme::palette::TEXT_FAINT
+                            } else {
+                                egui::Color32::from_rgb(224, 232, 242)
+                            },
+                        ))
+                        .selectable(false)
+                        .truncate(),
+                    )
+                    .on_hover_text(format!(
+                        "{}{} · right-click for track options",
+                        if solo_silenced {
+                            "Silent: another track is soloed\n"
+                        } else {
+                            ""
+                        },
+                        Id::Rename.hint(ui.ctx(), "Double-click to rename")
+                    ));
+                    // No hover-only delete ×: track deletion
+                    // lives in the header context menu, keeping
+                    // headers stable under pointer movement.
+                });
+                ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = if compact_rows { 2.0 } else { 4.0 };
+                                            let toggle = |text: &str, on: bool, color, style, tip: &str| {
+                                                // R / In / A read as icons; M and S stay letters (the DAW convention).
+                                                let btn = match text {
+                                                    "R" => Button::icon(Icon::Record),
+                                                    "In" => Button::icon(Icon::Monitor),
+                                                    "A" => Button::icon(Icon::Automation),
+                                                    _ => Button::new(text),
+                                                }
+                                                    .min_width(if compact_rows { 18.0 } else { 26.0 })
+                                                    .toggled(on, color, style)
+                                                    .accessible_label(tip)
+                                                    .tooltip(tip);
+                                                if compact_rows { btn.small() } else { btn }
+                                            };
+                                            if !accepts_clips {
+                                                let (label, tip, color) = if is_return {
+                                                    (
+                                                        "RETURN",
+                                                        "Return track: fed by other tracks' sends",
+                                                        theme::role::MONITOR,
+                                                    )
+                                                } else if project.tracks[idx].is_group() {
+                                                    (
+                                                        "GROUP",
+                                                        "Group bus: sums its member tracks",
+                                                        theme::role::ACCENT,
+                                                    )
+                                                } else {
+                                                    (
+                                                        "FROZEN",
+                                                        "Frozen track: plays its rendered audio; unfreeze to edit",
+                                                        theme::palette::TEXT_MUTED,
+                                                    )
+                                                };
+                                                ui.label(
+                                                    egui::RichText::new(label)
+                                                        .size(10.0)
+                                                        .color(color),
+                                                )
+                                                .on_hover_text(tip);
+                                            } else {
+                                            if ui
+                                                .add(toggle(
+                                                    "R",
+                                                    armed,
+                                                    role::RECORD,
+                                                    OnStyle::Solid,
+                                                    "Record arm: MIDI recording and live input go to this track",
+                                                ))
+                                                .clicked()
+                                            {
+                                                let alt = ui.input(|i| i.modifiers.alt);
+                                                if alt {
+                                                    crate::recording::set_track_armed_exclusive(
+                                                        project, track_id, !armed,
+                                                    );
+                                                } else {
+                                                    crate::recording::set_track_armed(
+                                                        project, track_id, !armed,
+                                                    );
+                                                }
+                                                out.discrete_edited = true;
+                                            }
+                                            if ui
+                                                .add(toggle(
+                                                    "In",
+                                                    monitor,
+                                                    role::MONITOR,
+                                                    OnStyle::Tint,
+                                                    "Input monitoring: hear live MIDI through this track",
+                                                ))
+                                                .clicked()
+                                            {
+                                                project.tracks[idx].monitor_input = !monitor;
+                                                out.discrete_edited = true;
+                                            }
+                                            }
+                                            ui.add_space(if compact_rows { 2.0 } else { 4.0 });
+                                            if ui
+                                                .add(toggle("M", muted, role::MUTE, OnStyle::Solid, "Mute · Alt-click: unmute all"))
+                                                .clicked()
+                                            {
+                                                let alt = ui.input(|i| i.modifiers.alt);
+                                                out.commands.extend(crate::click_mute(project, track_id, alt));
+                                                out.discrete_edited = true;
+                                            }
+                                            // Returns are not soloable: they follow the tracks feeding them.
+                                            if !is_return && ui
+                                                .add(toggle("S", solo, role::SOLO, OnStyle::Solid, "Solo · Alt-click: solo only this track"))
+                                                .clicked()
+                                            {
+                                                let alt = ui.input(|i| i.modifiers.alt);
+                                                out.commands.extend(crate::click_solo(project, track_id, alt));
+                                                out.discrete_edited = true;
+                                            }
+                                            let shown = self.automation_lanes.contains_key(&track_id);
+                                            let track = &project.tracks[idx];
+                                            let reading = track.volume_automation.is_active()
+                                                || track.pan_automation.is_active()
+                                                || track.param_automation.iter().any(|p| p.lane.is_active());
+                                            let a_tip = if reading {
+                                                "Automation (in use): show or hide the automation lane"
+                                            } else {
+                                                "Automation: draw volume, pan, or plug-in parameter changes over this track's lane"
+                                            };
+                                            if ui
+                                                .add(toggle("A", shown || reading, AutoParam::Volume.color(), if shown { OnStyle::Solid } else { OnStyle::Tint }, a_tip))
+                                                .clicked()
+                                            {
+                                                if shown {
+                                                    self.automation_lanes.remove(&track_id);
+                                                } else {
+                                                    self.automation_lanes
+                                                        .insert(track_id, vec![AutoParam::Volume]);
+                                                }
+                                            }
+                                        });
+            };
+            if compact_rows {
+                child.horizontal(header_body);
+            } else {
+                child.vertical(header_body);
+            }
+            // Automation sub-headers aligned with the sub-lane rows.
+            if !project.tracks[idx].is_frozen() {
+                let lane_params: Vec<AutoParam> = self
+                    .automation_lanes
+                    .get(&track_id)
+                    .cloned()
+                    .unwrap_or_default();
+                for (lane_pos, param) in lane_params.iter().enumerate() {
+                    let param = *param;
+                    let (rect, _) = ui.allocate_exact_size(
+                        egui::vec2(gutter_width, AUTO_LANE_HEIGHT),
+                        egui::Sense::hover(),
+                    );
+                    ui.painter()
+                        .rect_filled(rect, 2.0, egui::Color32::from_rgb(32, 38, 48));
+                    // Render inside the rect allocated above;
+                    // allocating again would consume a second
+                    // AUTO_LANE_HEIGHT and misalign every row.
+                    let mut lane_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(rect)
+                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                    );
+                    lane_ui.horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 3.0;
+                                                    let title = param.title(project, &project.tracks[idx]);
+                                                    let mut chosen: Option<AutoParam> = None;
+                                                    theme::Dropdown::new(
+                                                        format!("auto_lane_{track_id}_{lane_pos}"),
+                                                        title,
+                                                    )
+                                                    .small()
+                                                    .width(74.0)
+                                                    .tooltip("Automation parameter for this lane")
+                                                    .show(ui, |ui| {
+                                                        for option in
+                                                            AutoParam::all(project, &project.tracks[idx])
+                                                        {
+                                                            if option != param
+                                                                && lane_params.contains(&option)
+                                                            {
+                                                                continue;
+                                                            }
+                                                            if ui
+                                                                .selectable_label(
+                                                                    option == param,
+                                                                    option
+                                                                        .title(project, &project.tracks[idx]),
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                chosen = Some(option);
+                                                                ui.close();
+                                                            }
+                                                        }
+                                                    });
+                                                    if let Some(next_param) = chosen
+                                                        && let Some(params) = self
+                                                            .automation_lanes
+                                                            .get_mut(&track_id)
+                                                        && let Some(slot) =
+                                                            params.iter_mut().find(|p| **p == param)
+                                                    {
+                                                        *slot = next_param;
+                                                    }
+                                                    let enabled =
+                                                        param.lane(&project.tracks[idx]).enabled;
+                                                    if ui
+                                                        .add(
+                                                            Button::new(if enabled {
+                                                                "Read"
+                                                            } else {
+                                                                "Off"
+                                                            })
+                                                            .small()
+                                                            .toggled(
+                                                                enabled,
+                                                                role::ACCENT,
+                                                                OnStyle::Tint,
+                                                            )
+                                                            .tooltip(
+                                                                "Read: the lane drives the track · Off: the fader / knob does",
+                                                            ),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        let lane =
+                                                            param.lane_mut(&mut project.tracks[idx]);
+                                                        lane.enabled = !lane.enabled;
+                                                        out.sequence_dirty = true;
+                                                        out.discrete_edited = true;
+                                                    }
+                                                    if ui
+                                                        .add(
+                                                            Button::icon(Icon::Plus)
+                                                                .small()
+                                                                .kind(Kind::Ghost)
+                                                                .tooltip("Add automation lane"),
+                                                        )
+                                                        .clicked()
+                                                        && let Some(next_param) =
+                                                            AutoParam::all(project, &project.tracks[idx])
+                                                                .into_iter()
+                                                                .find(|p| !lane_params.contains(p))
+                                                    {
+                                                        self.automation_lanes
+                                                            .entry(track_id)
+                                                            .or_default()
+                                                            .push(next_param);
+                                                    }
+                                                    if ui
+                                                        .add(
+                                                            Button::icon(Icon::Close)
+                                                                .small()
+                                                                .kind(Kind::Ghost)
+                                                                .tooltip("Close this automation lane"),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        self.close_auto_lane(track_id, param);
+                                                    }
+                                            });
+                }
+            }
+            // Take-lane sub-headers aligned with the take rows.
+            if !project.tracks[idx].is_frozen() && self.expanded_takes.contains(&track_id) {
+                let take_count = project.tracks[idx]
+                    .clips
+                    .iter()
+                    .map(|c| c.takes.len())
+                    .chain(
+                        project.tracks[idx]
+                            .audio_clips
+                            .iter()
+                            .map(|c| c.takes.len()),
+                    )
+                    .max()
+                    .unwrap_or(0);
+                if take_count > 1 {
+                    for take_idx in 0..take_count {
+                        let (rect, _) = ui.allocate_exact_size(
+                            egui::vec2(gutter_width, TAKE_LANE_HEIGHT),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter()
+                            .rect_filled(rect, 2.0, egui::Color32::from_rgb(32, 38, 48));
+                        let mut lane_ui = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(rect)
+                                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                        );
+                        lane_ui.label(
+                            egui::RichText::new(format!("Take {}", take_idx + 1))
+                                .small()
+                                .color(theme::palette::TEXT_MUTED),
+                        );
+                        lane_ui.label(
+                            egui::RichText::new("drag to comp")
+                                .small()
+                                .color(theme::palette::TEXT_FAINT),
+                        );
+                    }
+                }
+            }
+        }
+
+        if let Some(drag_id) = self.track_drag {
+            let from = project.tracks.iter().position(|t| t.id == drag_id);
+            match (from, ui.ctx().pointer_latest_pos()) {
+                (Some(from), Some(pos)) => {
+                    let count = project.tracks.len();
+                    // Cumulative row starts (sub-lanes add height).
+                    let mut starts = Vec::with_capacity(count + 1);
+                    let mut acc = rows_origin.y;
+                    for (t_idx, t) in project.tracks.iter().enumerate() {
+                        starts.push(acc);
+                        if self.track_hidden(project, t_idx) {
+                            continue;
+                        }
+                        let extra = if t.is_frozen() {
+                            0.0
+                        } else {
+                            let takes_extra = if self.expanded_takes.contains(&t.id) {
+                                let take_rows = t
+                                    .clips
+                                    .iter()
+                                    .map(|c| c.takes.len())
+                                    .chain(t.audio_clips.iter().map(|c| c.takes.len()))
+                                    .max()
+                                    .filter(|&n| n > 1)
+                                    .unwrap_or(0);
+                                TAKE_LANE_HEIGHT * take_rows as f32
+                            } else {
+                                0.0
+                            };
+                            AUTO_LANE_HEIGHT
+                                * self.automation_lanes.get(&t.id).map_or(0, Vec::len) as f32
+                                + takes_extra
+                        };
+                        acc += lane_height + extra;
+                    }
+                    starts.push(acc);
+                    let slot = starts
+                        .iter()
+                        .position(|&y| pos.y < y)
+                        .map_or(count, |i| i.saturating_sub(1))
+                        .min(count);
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                    if slot != from && slot != from + 1 {
+                        ui.painter().hline(
+                            rows_origin.x..=rows_origin.x + gutter_width,
+                            starts[slot],
+                            egui::Stroke::new(2.0, role::ACCENT),
+                        );
+                    }
+                    if !ui.input(|i| i.pointer.primary_down()) {
+                        self.track_drag = None;
+                        move_request = Some((drag_id, if slot > from { slot - 1 } else { slot }));
+                    }
+                }
+                _ => self.track_drag = None,
+            }
+        }
+        if let Some((id, to)) = move_request
+            && project.move_track(id, to)
+        {
+            out.discrete_edited = true;
+        }
+
+        if self.show_master_automation {
+            let (header_rect, _) =
+                ui.allocate_exact_size(egui::vec2(gutter_width, lane_height), egui::Sense::hover());
+            ui.painter()
+                .rect_filled(header_rect, 0.0, egui::Color32::from_rgb(30, 35, 44));
+            ui.painter().text(
+                header_rect.left_center() + egui::vec2(8.0, 0.0),
+                egui::Align2::LEFT_CENTER,
+                "MASTER",
+                egui::FontId::proportional(11.0),
+                theme::palette::TEXT,
+            );
+            let master_lanes = self.master_auto_lanes.clone();
+            for (lane_pos, param) in master_lanes.iter().enumerate() {
+                let param = *param;
+                let (rect, _) = ui.allocate_exact_size(
+                    egui::vec2(gutter_width, AUTO_LANE_HEIGHT),
+                    egui::Sense::hover(),
+                );
+                ui.painter()
+                    .rect_filled(rect, 2.0, egui::Color32::from_rgb(28, 38, 46));
+                let mut lane_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(rect)
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                );
+                lane_ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    let title = lane_title(project, LaneTarget::Master, param);
+                    let mut chosen: Option<AutoParam> = None;
+                    theme::Dropdown::new(format!("master_auto_lane_{lane_pos}"), title)
+                        .small()
+                        .width(96.0)
+                        .tooltip("Master automation parameter for this lane")
+                        .show(ui, |ui| {
+                            for option in target_all(project, LaneTarget::Master) {
+                                if option != param && master_lanes.contains(&option) {
+                                    continue;
+                                }
+                                if ui
+                                    .selectable_label(
+                                        option == param,
+                                        lane_title(project, LaneTarget::Master, option),
+                                    )
+                                    .clicked()
+                                {
+                                    chosen = Some(option);
+                                    ui.close();
+                                }
+                            }
+                        });
+                    if let Some(next) = chosen
+                        && let Some(slot) = self.master_auto_lanes.iter_mut().find(|p| **p == param)
+                    {
+                        *slot = next;
+                    }
+                    let enabled = lane_ref(project, LaneTarget::Master, param)
+                        .is_some_and(|lane| lane.enabled);
+                    if ui
+                        .add(
+                            Button::new(if enabled { "Read" } else { "Off" })
+                                .small()
+                                .toggled(enabled, role::ACCENT, OnStyle::Tint)
+                                .tooltip(
+                                    "Read: the lane drives the master · Off: the fader / knob does",
+                                ),
+                        )
+                        .clicked()
+                        && let Some(lane) = lane_mut(project, LaneTarget::Master, param)
+                    {
+                        lane.enabled = !lane.enabled;
+                        out.sequence_dirty = true;
+                        out.discrete_edited = true;
+                    }
+                    if ui
+                        .add(
+                            Button::icon(Icon::Close)
+                                .small()
+                                .kind(Kind::Ghost)
+                                .tooltip("Close this master automation lane"),
+                        )
+                        .clicked()
+                    {
+                        self.close_target_lane(LaneTarget::Master, param);
+                    }
+                });
+            }
+        }
+
+        if project.tracks.len() < MAX_TRACKS {
+            ui.add_space(4.0);
+            let (rect, resp) =
+                ui.allocate_exact_size(egui::vec2(gutter_width, 26.0), egui::Sense::click());
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Add Track"));
+            let resp = resp.on_hover_text(crate::CommandId::AddTrack.hint(ui.ctx(), "Add a track"));
+            let hovered = resp.hovered();
+            let painter = ui.painter();
+            if hovered {
+                painter.rect_filled(rect, 2.0, egui::Color32::from_rgb(28, 33, 42));
+            }
+            painter.rect_stroke(
+                rect,
+                2.0,
+                egui::Stroke::new(
+                    1.0,
+                    if hovered {
+                        role::ACCENT.gamma_multiply(0.7)
+                    } else {
+                        egui::Color32::from_rgb(40, 46, 58)
+                    },
+                ),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "+  Add Track",
+                egui::FontId::proportional(12.0),
+                if hovered {
+                    theme::palette::TEXT
+                } else {
+                    theme::palette::TEXT_MUTED
+                },
+            );
+            if resp.clicked() {
+                add_track(project, out, selected_track_id, selected_clip, editor_focus);
+            }
+        }
+    }
+}

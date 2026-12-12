@@ -415,6 +415,7 @@ mod tests {
             velocity,
             start_secs: start,
             end_secs: end,
+            confidence: None,
             pitch_bend: None,
         }
     }

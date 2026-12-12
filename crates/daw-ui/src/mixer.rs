@@ -441,8 +441,7 @@ impl MixerView {
                                                                 if ui
                                                                     .add_enabled(
                                                                         track_count < MAX_TRACKS,
-                                                                        egui::Button::new("Duplicate Track")
-                                                                            .shortcut_text(crate::duplicate_track_shortcut(ui.ctx())),
+                                                                        crate::CommandId::DuplicateTrack.button(ui.ctx()),
                                                                     )
                                                                     .clicked()
                                                                 {
@@ -1538,10 +1537,7 @@ impl MixerView {
                                     resp.widget_info(|| {
                                         egui::WidgetInfo::labeled(egui::Role::Button, true, "Add")
                                     });
-                                    let resp = resp.on_hover_text(format!(
-                                        "Add a track, reverb return, or delay return ({})",
-                                        crate::clipboard::shortcut_text(ui.ctx(), egui::Key::T)
-                                    ));
+                                    let resp = resp.on_hover_text(crate::CommandId::AddTrack.hint(ui.ctx(),"Add a track, reverb return, or delay return"));
                                     let hovered = resp.hovered();
                                     let painter = ui.painter();
                                     painter.rect_filled(
@@ -1588,10 +1584,7 @@ impl MixerView {
                                                     ),
                                                 ),
                                             )
-                                            .on_hover_text(format!(
-                                                "Add a track ({})",
-                                                crate::clipboard::shortcut_text(ui.ctx(), egui::Key::T)
-                                            ))
+                                            .on_hover_text(crate::CommandId::AddTrack.hint(ui.ctx(),"Add a track"))
                                             .clicked()
                                         {
                                             let (id, cmd) = crate::append_track(project);

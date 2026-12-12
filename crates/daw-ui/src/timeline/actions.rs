@@ -1,0 +1,653 @@
+use super::*;
+
+impl TimelineView {
+    /// Selects `clips` (the first becomes primary), marks them edited, and scrolls to them.
+    fn select_edited(
+        &mut self,
+        ui: &egui::Ui,
+        project: &Project,
+        clips: Vec<ClipRef>,
+        selected_track: &mut Option<u64>,
+        selected_clip: &mut Option<SelectedClip>,
+        out: &mut TimelineOutput,
+    ) {
+        let Some(&(track, clip)) = clips.first() else {
+            return;
+        };
+        mark_group_edit(out, &clips);
+        *selected_track = Some(track);
+        *selected_clip = Some(clip);
+        self.selection = clips;
+        self.reveal_clip(ui, project, track, clip);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn apply_clip_action(
+        &mut self,
+        ui: &egui::Ui,
+        project: &mut Project,
+        action: ClipAction,
+        selected_track: &mut Option<u64>,
+        selected_clip: &mut Option<SelectedClip>,
+        playhead: u64,
+        out: &mut TimelineOutput,
+    ) {
+        let meter = project.signature_map();
+        let group = self.selection.clone();
+        match action {
+            ClipAction::AudioCommand(id, track, clip) => {
+                out.audio_command = Some((id, track, clip));
+            }
+            ClipAction::Edit => out.open_clip_editor = true,
+            ClipAction::Rename => {
+                let target = match self.selection.as_slice() {
+                    [only] => Some(*only),
+                    _ => selected_track.zip(*selected_clip),
+                };
+                if let Some((track, clip)) = target {
+                    self.start_clip_rename(project, track, clip);
+                }
+            }
+            ClipAction::Copy | ClipAction::Cut => {
+                let Some(item) = ClipboardItem::from_clips(project, &group) else {
+                    out.status = Some("Select clips to copy".to_owned());
+                    return;
+                };
+                let label = clipboard::clips_label(project, &group);
+                clipboard::store(ui.ctx(), item);
+                if matches!(action, ClipAction::Cut) {
+                    mark_group_edit(out, &group);
+                    clipboard::delete_clips(project, &group, self.auto_follow);
+                    self.selection.clear();
+                    *selected_clip = None;
+                    out.status = Some(format!("Cut {label}"));
+                } else {
+                    out.status = Some(format!("Copied {label}"));
+                }
+            }
+            ClipAction::Delete => {
+                let label = clipboard::clips_label(project, &group);
+                mark_group_edit(out, &group);
+                clipboard::delete_clips(project, &group, self.auto_follow);
+                self.selection.clear();
+                *selected_clip = None;
+                out.status = Some(format!("Deleted {label}"));
+            }
+            ClipAction::Paste { track, tick, item } => {
+                if project.track(track).is_some_and(daw_core::Track::is_frozen) {
+                    out.status = Some("Unfreeze the track before pasting clips".to_owned());
+                    return;
+                }
+                let ClipboardItem::Clips(clips) = item else {
+                    out.status =
+                        Some("The clipboard holds notes: paste them in the piano roll".to_owned());
+                    return;
+                };
+                let pasted = clipboard::paste_clips(project, track, tick, &clips);
+                out.status = Some(format!(
+                    "Pasted {} at {}",
+                    clipboard::clips_label(project, &pasted),
+                    meter.position(tick)
+                ));
+                self.select_edited(ui, project, pasted, selected_track, selected_clip, out);
+            }
+            ClipAction::LoopSelection => {
+                if let Some((start, end)) = clipboard::group_span(project, &group) {
+                    let region = &mut project.transport.loop_region;
+                    region.start_tick = start;
+                    region.end_tick = end.max(start + 1);
+                    region.enabled = true;
+                    out.loop_changed = true;
+                    out.discrete_edited = true;
+                    out.status = Some(format!(
+                        "Looping {} to {}",
+                        meter.position(start),
+                        meter.position(end)
+                    ));
+                }
+            }
+            ClipAction::Duplicate => {
+                let copies = clipboard::duplicate_clips(project, &group, self.auto_follow);
+                out.status = Some(format!(
+                    "Duplicated {}",
+                    clipboard::clips_label(project, &copies)
+                ));
+                self.select_edited(ui, project, copies, selected_track, selected_clip, out);
+            }
+            ClipAction::Split => {
+                if let (Some(track), Some(clip)) = (*selected_track, *selected_clip)
+                    && let Some(right) = clip.split(project, track, playhead)
+                {
+                    mark_clip_edit(out, clip);
+                    *selected_clip = Some(right);
+                    self.selection = vec![(track, right)];
+                } else {
+                    out.status = Some("Move the playhead inside the clip to split it".to_owned());
+                }
+            }
+            ClipAction::Join => {
+                if let Some((track, ids)) = joinable_midi_clips(&self.selection)
+                    && let Some(joined) = project.join_clips(track, &ids)
+                {
+                    let clip = SelectedClip::Midi(joined);
+                    mark_clip_edit(out, clip);
+                    *selected_track = Some(track);
+                    *selected_clip = Some(clip);
+                    self.selection = vec![(track, clip)];
+                    out.status = Some(format!("Joined {} clips", ids.len()));
+                } else {
+                    out.status = Some(
+                        "Select two or more MIDI clips on the same track to join them".to_owned(),
+                    );
+                }
+            }
+            ClipAction::Locate(path) => out.relink_path = Some(path),
+            ClipAction::FollowTempo(enabled) => {
+                let tempo = project.tempo_map();
+                let targets = audio_targets(&group, *selected_track, *selected_clip);
+                for &(track, id) in &targets {
+                    if let Some(clip) = project.audio_clip_mut(track, id) {
+                        clip.set_follow_tempo(enabled, &tempo);
+                    }
+                }
+                out.audio_clips_dirty = true;
+                out.discrete_edited = true;
+                let noun = clipboard::count_label(targets.len(), "audio clip");
+                out.status = Some(if enabled {
+                    format!("{noun} now follow the project tempo")
+                } else {
+                    format!("{noun} now keep their original speed")
+                });
+            }
+            ClipAction::ToggleMute => {
+                let targets: Vec<ClipRef> = if group.is_empty() {
+                    selected_track
+                        .zip(*selected_clip)
+                        .map(|pair| vec![pair])
+                        .unwrap_or_default()
+                } else {
+                    group.clone()
+                };
+                let mut changed = false;
+                for (track_id, clip_ref) in &targets {
+                    match clip_ref {
+                        SelectedClip::Midi(id) => {
+                            if let Some(clip) = project.clip_mut(*track_id, *id) {
+                                clip.muted = !clip.muted;
+                                changed = true;
+                            }
+                        }
+                        SelectedClip::Audio(id) => {
+                            if let Some(clip) = project.audio_clip_mut(*track_id, *id) {
+                                clip.muted = !clip.muted;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                if changed {
+                    if targets
+                        .iter()
+                        .any(|(_, c)| matches!(c, SelectedClip::Audio(_)))
+                    {
+                        out.audio_clips_dirty = true;
+                    }
+                    if targets
+                        .iter()
+                        .any(|(_, c)| matches!(c, SelectedClip::Midi(_)))
+                    {
+                        out.sequence_dirty = true;
+                    }
+                    out.discrete_edited = true;
+                    out.status = Some("Toggled clip mute (0)".to_owned());
+                }
+            }
+            ClipAction::SetClipColor(color) => {
+                let targets: Vec<ClipRef> = if group.is_empty() {
+                    selected_track
+                        .zip(*selected_clip)
+                        .map(|pair| vec![pair])
+                        .unwrap_or_default()
+                } else {
+                    group.clone()
+                };
+                for (track_id, clip_ref) in &targets {
+                    match clip_ref {
+                        SelectedClip::Midi(id) => {
+                            if let Some(clip) = project.clip_mut(*track_id, *id) {
+                                clip.color = color;
+                            }
+                        }
+                        SelectedClip::Audio(id) => {
+                            if let Some(clip) = project.audio_clip_mut(*track_id, *id) {
+                                clip.color = color;
+                            }
+                        }
+                    }
+                }
+                out.discrete_edited = true;
+            }
+            ClipAction::LoopClip(enabled) => {
+                let changed = match *selected_clip {
+                    Some(SelectedClip::Midi(id)) => (*selected_track)
+                        .is_some_and(|track| project.set_clip_looped(track, id, enabled)),
+                    Some(SelectedClip::Audio(id)) => (*selected_track)
+                        .is_some_and(|track| project.set_audio_clip_looped(track, id, enabled)),
+                    None => false,
+                };
+                if changed && let Some(clip) = *selected_clip {
+                    mark_clip_edit(out, clip);
+                }
+            }
+            ClipAction::ExpandTakes => {
+                let Some(track) = *selected_track else {
+                    return;
+                };
+                match *selected_clip {
+                    Some(SelectedClip::Midi(id)) => {
+                        let Some(source) = project.clip(track, id).cloned() else {
+                            return;
+                        };
+                        for (position, index) in (0..source.takes.len())
+                            .filter(|&i| i != source.active_take)
+                            .enumerate()
+                        {
+                            let mut copy = source.clone();
+                            copy.id = project.allocate_id();
+                            copy.start_tick =
+                                source.start_tick + (position as u64 + 1) * source.length_ticks;
+                            copy.name = format!("{} (Take {})", source.name, index + 1);
+                            copy.reassign_note_ids(|| project.allocate_id());
+                            let new_id = copy.id;
+                            project.track_mut(track).unwrap().clips.push(copy);
+                            project.set_midi_clip_take(track, new_id, index);
+                            // The copy materialises one take; it must not keep
+                            // the source's take lane (stale mirror + dup ids).
+                            if let Some(clip) = project.clip_mut(track, new_id) {
+                                clip.takes.clear();
+                                clip.active_take = 0;
+                            }
+                        }
+                    }
+                    Some(SelectedClip::Audio(id)) => {
+                        let Some(source) = project.audio_clip(track, id).cloned() else {
+                            return;
+                        };
+                        for (position, index) in (0..source.takes.len())
+                            .filter(|&i| i != source.active_take)
+                            .enumerate()
+                        {
+                            let mut copy = source.clone();
+                            copy.id = project.allocate_id();
+                            copy.start_tick =
+                                source.start_tick + (position as u64 + 1) * source.length_ticks;
+                            copy.name = format!("{} (Take {})", source.name, index + 1);
+                            let new_id = copy.id;
+                            project.track_mut(track).unwrap().audio_clips.push(copy);
+                            project.set_audio_clip_take(track, new_id, index);
+                            if let Some(clip) = project.audio_clip_mut(track, new_id) {
+                                clip.takes.clear();
+                                clip.active_take = 0;
+                            }
+                        }
+                    }
+                    None => return,
+                }
+                if let Some(clip) = *selected_clip {
+                    mark_clip_edit(out, clip);
+                }
+                out.status = Some("Expanded takes into clips".to_owned());
+            }
+            ClipAction::FlattenTake => {
+                let Some(track) = *selected_track else {
+                    return;
+                };
+                let changed = match *selected_clip {
+                    Some(SelectedClip::Midi(id)) => {
+                        project.clip_mut(track, id).is_some_and(|clip| {
+                            let changed = !clip.takes.is_empty();
+                            clip.takes.clear();
+                            clip.active_take = 0;
+                            changed
+                        })
+                    }
+                    Some(SelectedClip::Audio(id)) => {
+                        project.audio_clip_mut(track, id).is_some_and(|clip| {
+                            let changed = !clip.takes.is_empty();
+                            clip.takes.clear();
+                            clip.active_take = 0;
+                            changed
+                        })
+                    }
+                    None => false,
+                };
+                if changed && let Some(clip) = *selected_clip {
+                    mark_clip_edit(out, clip);
+                }
+            }
+            ClipAction::InsertSilence | ClipAction::DeleteTime | ClipAction::DuplicateTime => {
+                let region = project.transport.loop_region;
+                if region.enabled && region.is_valid() {
+                    match action {
+                        ClipAction::InsertSilence => {
+                            project.insert_time(region.start_tick, region.length_ticks())
+                        }
+                        ClipAction::DeleteTime => {
+                            project.delete_time(region.start_tick, region.end_tick)
+                        }
+                        _ => project.duplicate_time(region.start_tick, region.end_tick),
+                    }
+                    out.sequence_dirty = true;
+                    out.audio_clips_dirty = true;
+                    out.full_engine_sync = true;
+                    out.discrete_edited = true;
+                    out.status = Some(match action {
+                        ClipAction::InsertSilence => "Inserted loop length of silence".to_owned(),
+                        ClipAction::DeleteTime => "Deleted loop time (ripple)".to_owned(),
+                        _ => "Duplicated loop section".to_owned(),
+                    });
+                }
+            }
+            ClipAction::Process(process) => {
+                out.clip_process = Some((
+                    process,
+                    audio_targets(&group, *selected_track, *selected_clip),
+                ));
+            }
+            ClipAction::NewClip { track, tick } => {
+                let number = project.track(track).map_or(0, |t| t.clips.len()) + 1;
+                if let Some(id) = project.add_clip(
+                    track,
+                    format!("Clip {number}"),
+                    tick,
+                    meter.shift_bars(tick, 2).saturating_sub(tick),
+                ) {
+                    let clip = SelectedClip::Midi(id);
+                    self.select_edited(
+                        ui,
+                        project,
+                        vec![(track, clip)],
+                        selected_track,
+                        selected_clip,
+                        out,
+                    );
+                }
+            }
+            ClipAction::SelectAll => {
+                self.selection = project
+                    .tracks
+                    .iter()
+                    .filter(|track| !track.is_frozen())
+                    .flat_map(|t| {
+                        t.clips
+                            .iter()
+                            .map(move |c| (t.id, SelectedClip::Midi(c.id)))
+                            .chain(
+                                t.audio_clips
+                                    .iter()
+                                    .map(move |c| (t.id, SelectedClip::Audio(c.id))),
+                            )
+                    })
+                    .collect();
+                if let Some(&(track, clip)) = self
+                    .selection
+                    .iter()
+                    .find(|e| Some(e.1) == *selected_clip)
+                    .or(self.selection.first())
+                {
+                    *selected_track = Some(track);
+                    *selected_clip = Some(clip);
+                }
+                out.status = Some(format!(
+                    "Selected {}",
+                    clipboard::count_label(self.selection.len(), "clip")
+                ));
+            }
+        }
+    }
+}
+
+/// An arrangement edit requested from a menu or shortcut, applied to the selection.
+pub(super) enum ClipAction {
+    AudioCommand(Id, u64, u64),
+    Edit,
+    Rename,
+    Copy,
+    Cut,
+    Paste {
+        track: u64,
+        tick: u64,
+        item: ClipboardItem,
+    },
+    Duplicate,
+    LoopSelection,
+    Split,
+    Join,
+    Delete,
+    ToggleMute,
+    SetClipColor(Option<u8>),
+    Locate(std::path::PathBuf),
+    FollowTempo(bool),
+    LoopClip(bool),
+    ExpandTakes,
+    FlattenTake,
+    InsertSilence,
+    DeleteTime,
+    DuplicateTime,
+    Process(crate::clip_process::ClipProcess),
+    NewClip {
+        track: u64,
+        tick: u64,
+    },
+    SelectAll,
+}
+
+/// The audio clips an audio-only action applies to: the selection, else the selected clip.
+pub(super) fn audio_targets(
+    group: &[ClipRef],
+    track: Option<u64>,
+    clip: Option<SelectedClip>,
+) -> Vec<(u64, u64)> {
+    let fallback = track.zip(clip);
+    let refs = if group.is_empty() {
+        fallback.as_slice()
+    } else {
+        group
+    };
+    refs.iter()
+        .filter_map(|&(track, clip)| match clip {
+            SelectedClip::Audio(id) => Some((track, id)),
+            SelectedClip::Midi(_) => None,
+        })
+        .collect()
+}
+
+/// The shared track and clip IDs when `group` is two or more MIDI clips on one track.
+pub(super) fn joinable_midi_clips(group: &[ClipRef]) -> Option<(u64, Vec<u64>)> {
+    let (track, _) = *group.first()?;
+    let ids = group
+        .iter()
+        .map(|&(owner, clip)| match clip {
+            SelectedClip::Midi(id) if owner == track => Some(id),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    (ids.len() >= 2).then_some((track, ids))
+}
+
+pub(super) fn mark_group_edit(out: &mut TimelineOutput, clips: &[ClipRef]) {
+    for &(_, clip) in clips {
+        mark_clip_edit(out, clip);
+    }
+}
+
+pub(super) fn mark_clip_edit(out: &mut TimelineOutput, clip: SelectedClip) {
+    match clip {
+        SelectedClip::Midi(_) => out.sequence_dirty = true,
+        SelectedClip::Audio(_) => out.audio_clips_dirty = true,
+    }
+    out.discrete_edited = true;
+}
+
+impl Id {
+    pub(super) fn process(self) -> Option<crate::clip_process::ClipProcess> {
+        use crate::clip_process::ClipProcess::*;
+        Some(match self {
+            Id::ReverseAudio => Reverse,
+            Id::NormalizeAudio => Normalize,
+            Id::PitchUpOctave => Pitch(12),
+            Id::PitchUp => Pitch(1),
+            Id::PitchDown => Pitch(-1),
+            Id::PitchDownOctave => Pitch(-12),
+            Id::Stretch50 => Stretch(50),
+            Id::Stretch75 => Stretch(75),
+            Id::Stretch150 => Stretch(150),
+            Id::Stretch200 => Stretch(200),
+            _ => return None,
+        })
+    }
+}
+
+impl TimelineView {
+    pub(crate) fn command_enabled(
+        &self,
+        id: Id,
+        ctx: &egui::Context,
+        project: &Project,
+        track: Option<u64>,
+        clip: Option<SelectedClip>,
+        playhead: u64,
+    ) -> bool {
+        let primary = track
+            .zip(clip)
+            .filter(|&(t, c)| c.bounds(project, t).is_some());
+        let group = if primary.is_some_and(|c| self.selection.contains(&c)) {
+            self.selection.as_slice()
+        } else {
+            primary.as_slice()
+        };
+        match id {
+            Id::RenameTrack | Id::SaveTrackTemplate => {
+                track.is_some_and(|t| project.track(t).is_some())
+            }
+            Id::DeleteTrack => track.is_some_and(|t| project.can_delete_track(t)),
+            Id::HideAutomation => track.is_some_and(|t| {
+                self.automation_lanes
+                    .get(&t)
+                    .is_some_and(|lanes| !lanes.is_empty())
+            }),
+            Id::MoveTrackUp | Id::MoveTrackDown => track
+                .and_then(|t| track_destination(project, t, id))
+                .is_some(),
+            Id::SelectAll => project
+                .tracks
+                .iter()
+                .any(|t| !t.clips.is_empty() || !t.audio_clips.is_empty()),
+            Id::Paste => {
+                track
+                    .and_then(|tid| project.track(tid))
+                    .is_some_and(|t| t.accepts_clips() && !t.is_frozen())
+                    && matches!(
+                        clipboard::shared_item(ctx).as_deref(),
+                        Some(ClipboardItem::Clips(_))
+                    )
+            }
+            Id::InsertSilence | Id::DeleteTime | Id::DuplicateTime => {
+                project.transport.loop_region.enabled && project.transport.loop_region.is_valid()
+            }
+            Id::Join => joinable_midi_clips(group).is_some(),
+            Id::Rename => track.is_some(),
+            Id::LoopClip | Id::EditClip => group.len() == 1,
+            Id::Split => {
+                group.len() == 1
+                    && primary.is_some_and(|(t, c)| {
+                        c.bounds(project, t).is_some_and(|(start, len)| {
+                            playhead > start && playhead < start.saturating_add(len)
+                        })
+                    })
+            }
+            Id::ExpandTakes | Id::FlattenTake => {
+                group.len() == 1
+                    && primary.is_some_and(|(t, c)| {
+                        let count = match c {
+                            SelectedClip::Midi(c) => {
+                                project.clip(t, c).map_or(0, |c| c.takes.len())
+                            }
+                            SelectedClip::Audio(c) => {
+                                project.audio_clip(t, c).map_or(0, |c| c.takes.len())
+                            }
+                        };
+                        count > usize::from(id == Id::ExpandTakes)
+                    })
+            }
+            Id::FollowTempo => group
+                .iter()
+                .any(|(_, c)| matches!(c, SelectedClip::Audio(_))),
+            _ if id.process().is_some() => group
+                .iter()
+                .any(|(_, c)| matches!(c, SelectedClip::Audio(_))),
+            _ => !group.is_empty(),
+        }
+    }
+
+    pub(super) fn command_action(
+        &mut self,
+        id: Id,
+        ctx: &egui::Context,
+        project: &Project,
+        track: Option<u64>,
+        clip: Option<SelectedClip>,
+        playhead: u64,
+    ) -> Option<ClipAction> {
+        if !self.command_enabled(id, ctx, project, track, clip, playhead) {
+            return None;
+        }
+        Some(match id {
+            Id::SelectAll => ClipAction::SelectAll,
+            Id::Copy => ClipAction::Copy,
+            Id::Cut => ClipAction::Cut,
+            Id::Duplicate => ClipAction::Duplicate,
+            Id::Delete => ClipAction::Delete,
+            Id::Paste => ClipAction::Paste {
+                track: track?,
+                tick: project.signature_map().floor(playhead, self.snap),
+                item: clipboard::in_app(ctx)?,
+            },
+            Id::EditClip => ClipAction::Edit,
+            Id::Rename if self.selection.len() == 1 => ClipAction::Rename,
+            Id::Rename | Id::RenameTrack => {
+                let track = project.track(track?)?;
+                self.renaming = Some((track.id, track.name.clone(), false));
+                return None;
+            }
+            Id::InsertSilence => ClipAction::InsertSilence,
+            Id::DeleteTime => ClipAction::DeleteTime,
+            Id::DuplicateTime => ClipAction::DuplicateTime,
+            Id::LoopSelection => ClipAction::LoopSelection,
+            Id::Split => ClipAction::Split,
+            Id::Join => ClipAction::Join,
+            Id::MuteClip => ClipAction::ToggleMute,
+            Id::LoopClip => ClipAction::LoopClip(!match clip? {
+                SelectedClip::Midi(c) => project.clip(track?, c)?.looped,
+                SelectedClip::Audio(c) => project.audio_clip(track?, c)?.looped,
+            }),
+            Id::ExpandTakes => ClipAction::ExpandTakes,
+            Id::FlattenTake => ClipAction::FlattenTake,
+            Id::FollowTempo => ClipAction::FollowTempo(
+                !audio_targets(&self.selection, track, clip)
+                    .iter()
+                    .all(|&(t, c)| project.audio_clip(t, c).is_some_and(|a| a.follow_tempo)),
+            ),
+            _ => ClipAction::Process(id.process()?),
+        })
+    }
+}
+
+pub(super) fn track_destination(project: &Project, track: u64, id: Id) -> Option<usize> {
+    let index = project.tracks.iter().position(|t| t.id == track)?;
+    match id {
+        Id::MoveTrackUp => index.checked_sub(1),
+        Id::MoveTrackDown if index + 1 < project.tracks.len() => Some(index + 1),
+        _ => None,
+    }
+}

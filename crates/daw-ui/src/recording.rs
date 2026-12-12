@@ -418,6 +418,8 @@ pub(crate) struct TimingLock {
     pub(crate) loop_region: daw_core::LoopRegion,
     pub(crate) bpm: f64,
     pub(crate) tempo_points: Vec<daw_core::TempoPoint>,
+    signature: daw_core::TimeSignature,
+    signature_points: Vec<daw_core::SignaturePoint>,
 }
 
 impl TimingLock {
@@ -426,6 +428,8 @@ impl TimingLock {
             loop_region: project.transport.loop_region,
             bpm: project.transport.bpm,
             tempo_points: project.tempo_points.clone(),
+            signature: project.transport.time_signature,
+            signature_points: project.signature_points.clone(),
         }
     }
 
@@ -439,6 +443,10 @@ impl TimingLock {
                 end_tick: self.loop_region.end_tick,
             },
             Command::SetBpm(_) => Command::SetBpm(self.bpm),
+            Command::SwapSignatureMap(_) => Command::SwapSignatureMap(daw_core::SignatureMap::new(
+                self.signature,
+                &self.signature_points,
+            )),
             Command::SwapTempoMap(_) => {
                 Command::SwapTempoMap(TempoMap::new(self.bpm, &self.tempo_points))
             }
@@ -666,7 +674,11 @@ impl DawApp {
         let remaining = if engine_left > 0 {
             engine_left
         } else {
-            let beat_secs = self.project.transport.time_signature.ticks_per_beat() as f64
+            let beat_secs = self
+                .project
+                .signature_map()
+                .at(*start_tick)
+                .ticks_per_beat() as f64
                 / f64::from(daw_core::PPQ)
                 * 60.0
                 / self.project.tempo_map().bpm_at_tick(*start_tick);
@@ -690,7 +702,11 @@ impl DawApp {
         else {
             return 0.0;
         };
-        let beat_secs = self.project.transport.time_signature.ticks_per_beat() as f64
+        let beat_secs = self
+            .project
+            .signature_map()
+            .at(*start_tick)
+            .ticks_per_beat() as f64
             / f64::from(daw_core::PPQ)
             * 60.0
             / self.project.tempo_map().bpm_at_tick(*start_tick);
@@ -1051,8 +1067,7 @@ impl DawApp {
             }
         };
 
-        let sig = self.project.transport.time_signature;
-        let ticks_per_bar = sig.ticks_per_bar().max(1);
+        let meter = self.project.signature_map();
         let punch = self.project.transport.punch_region;
         let punch_in_tick = if punch.punch_in {
             punch.start_tick
@@ -1062,11 +1077,16 @@ impl DawApp {
         let punch_out_tick =
             (punch.punch_out && punch.end_tick > punch_in_tick).then_some(punch.end_tick);
         let pre_roll_start =
-            punch_in_tick.saturating_sub(u64::from(self.recording.pre_roll_bars) * ticks_per_bar);
+            meter.shift_bars(punch_in_tick, -i64::from(self.recording.pre_roll_bars));
         let needs_pre_roll = punch.punch_in
             && (pre_roll_start < punch_in_tick || self.transport.playhead_tick < punch_in_tick);
         self.recording.punch_out_tick = punch_out_tick;
         self.recording.pending_punch = Some((punch_in_tick, punch_out_tick));
+        let sig = meter.at(if needs_pre_roll {
+            pre_roll_start
+        } else {
+            self.transport.playhead_tick
+        });
         let total_beats = u32::from(self.recording.count_in_bars) * u32::from(sig.numerator.max(1));
         if total_beats > 0 {
             let cmd_tx = self.channels.as_mut().map(|c| &mut c.cmd_tx);
@@ -1369,9 +1389,8 @@ impl DawApp {
             return true;
         }
 
-        let sig = self.project.transport.time_signature;
-        let bar_ticks = sig.ticks_per_bar().max(1);
-        let clip_start = (start_tick / bar_ticks) * bar_ticks;
+        let meter = self.project.signature_map();
+        let clip_start = meter.floor(start_tick, daw_core::GridDivision::Bar);
         let offset = start_tick - clip_start;
         let mut max_note_end = rel_end.saturating_add(offset);
         for note in &mut notes {
@@ -1382,8 +1401,10 @@ impl DawApp {
             point.tick = point.tick.saturating_add(offset);
             max_note_end = max_note_end.max(point.tick.saturating_add(1));
         }
-        let bars = max_note_end.div_ceil(bar_ticks).max(1);
-        let clip_len = bars * bar_ticks;
+        let last_tick = clip_start.saturating_add(max_note_end.saturating_sub(1));
+        let clip_len = meter
+            .next(last_tick, daw_core::GridDivision::Bar)
+            .saturating_sub(clip_start);
         let note_count = notes.len();
         // Overdub: merge into the existing clip overlapping the take window
         // (committed at take end) instead of creating an overlapping duplicate.
@@ -2467,11 +2488,17 @@ impl DawApp {
         self.project.transport.loop_region = lock.loop_region;
         self.project.transport.bpm = lock.bpm;
         self.project.tempo_points = lock.tempo_points;
+        self.project.transport.time_signature = lock.signature;
+        self.project.signature_points = lock.signature_points;
         // A tempo edit retimed audio clips; undo that against the restored map.
         self.project.retime_audio_for_tempo(&edited_tempo);
         self.sync_project_to_engine(false, Some(ui_time));
         self.update_dirty_state();
-        self.set_status("Loop and tempo are locked while recording", true, ui_time);
+        self.set_status(
+            "Loop, tempo and meter are locked while recording",
+            true,
+            ui_time,
+        );
     }
 
     pub(super) fn poll_recording(&mut self, ctx: &egui::Context, ui_time: f64) {
@@ -2716,8 +2743,8 @@ impl DawApp {
     /// Turns the most recent played-but-not-recorded phrase into a MIDI clip
     /// on the armed (or selected) track.
     pub(crate) fn capture_retrospective_midi(&mut self, ui_time: f64) {
-        let sig = self.project.transport.time_signature;
-        let ticks_per_bar = sig.ticks_per_bar();
+        let meter = self.project.signature_map();
+        let ticks_per_bar = meter.at(self.transport.playhead_tick).ticks_per_bar();
         let phrase = self.retro.phrase(ticks_per_bar);
         if !phrase
             .iter()
@@ -2753,7 +2780,7 @@ impl DawApp {
 
         let tempo = self.project.tempo_map();
         let playhead = self.transport.playhead_tick;
-        let anchor_tick = daw_core::snap_tick_floor(playhead, self.timeline.snap.ticks(sig));
+        let anchor_tick = meter.floor(playhead, self.timeline.snap);
         let first_ns = phrase.first().map_or(0, |e| e.at_ns);
         let tick_of = |event: &RetroEvent| -> u64 {
             if let Some(tick) = event.song_tick {
@@ -4351,7 +4378,8 @@ mod tests {
         // count-in is left alone (the window closes on the same keypress).
         app.recording.session = Some(count_in());
         app.show_shortcuts = true;
-        escape(&mut app, &ctx);
+        escape(&mut app, &egui::Context::default());
+        assert!(!app.show_shortcuts);
         assert!(
             app.recording.session.is_some(),
             "dialog-owned Escape leaves the count-in alone"
@@ -5153,6 +5181,7 @@ mod tests {
                 });
                 assert!(ui.ctx().any_popup_open(), "popup registered open");
                 app.handle_keyboard_input(ui.ctx(), 0.0);
+                app.focus.end_pass(ui.ctx());
             },
         );
         output.textures_delta.clear();
@@ -5163,20 +5192,28 @@ mod tests {
 
         // Previous-frame tracking: the real handler runs before menus draw,
         // so a popup tracked from last frame also owns Escape.
-        app.popup_open_last_frame = true;
         let mut output = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
                     egui::vec2(800.0, 480.0),
                 )),
-                events: vec![egui::Event::Key {
-                    key: egui::Key::Escape,
-                    physical_key: None,
-                    pressed: true,
-                    repeat: false,
-                    modifiers: egui::Modifiers::NONE,
-                }],
+                events: vec![
+                    egui::Event::Key {
+                        key: egui::Key::Escape,
+                        physical_key: None,
+                        pressed: false,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::Key {
+                        key: egui::Key::Escape,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
                 ..Default::default()
             },
             |ui| app.handle_keyboard_input(ui.ctx(), 0.0),
@@ -5379,6 +5416,7 @@ mod tests {
             app.recording.session.is_some(),
             "Escape closes the editor window first; the take survives"
         );
+        assert!(app.clap.editor_slot.is_none());
     }
 
     #[test]

@@ -23,6 +23,16 @@ pub(crate) enum Scenario {
     Tracks,
     /// The demo in the Mixer tab.
     Mixer,
+    /// Command search over the demo.
+    Palette,
+    /// Generated shortcut reference over the demo.
+    Shortcuts,
+    Bindings,
+    Steps,
+    Correction,
+    Reference,
+    Setup,
+    Reliability,
     /// The demo with the keyboard, Export WAV, and Audio & MIDI panels open.
     Panels,
     /// An audio take recording from the default input (needs an input device).
@@ -54,6 +64,14 @@ impl Capture {
             Ok("empty") => Scenario::Empty,
             Ok("tracks") => Scenario::Tracks,
             Ok("mixer") => Scenario::Mixer,
+            Ok("palette") => Scenario::Palette,
+            Ok("reference") => Scenario::Reference,
+            Ok("setup") => Scenario::Setup,
+            Ok("reliability") => Scenario::Reliability,
+            Ok("correction") => Scenario::Correction,
+            Ok("steps") => Scenario::Steps,
+            Ok("bindings") => Scenario::Bindings,
+            Ok("shortcuts") => Scenario::Shortcuts,
             Ok("panels") => Scenario::Panels,
             Ok("recording") => Scenario::Recording,
             Ok("recorded") => Scenario::Recorded,

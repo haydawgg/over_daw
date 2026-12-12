@@ -15,6 +15,23 @@ pub struct ExtractedDrumKit {
     pub plugin_config: ClapPluginConfig,
     pub remapped_notes: Vec<TranscribedNote>,
     pub pad_count: usize,
+    pub(super) pitch_to_pad: HashMap<u8, u8>,
+}
+
+impl ExtractedDrumKit {
+    /// Only pitches with an extracted pad can play on this kit.
+    pub fn update_notes(&mut self, drum_notes: &[TranscribedNote]) {
+        self.remapped_notes = drum_notes
+            .iter()
+            .filter_map(|note| {
+                let key = self.pitch_to_pad.get(&note.pitch).copied()?;
+                Some(TranscribedNote {
+                    pitch: key,
+                    ..*note
+                })
+            })
+            .collect();
+    }
 }
 
 struct PadSpec {
@@ -294,18 +311,7 @@ pub fn extract_song_drum_kit(
         return None;
     }
 
-    let remapped_notes: Vec<TranscribedNote> = drum_notes
-        .iter()
-        .filter_map(|note| {
-            let key = pitch_to_pad.get(&note.pitch).copied()?;
-            Some(TranscribedNote {
-                pitch: key,
-                ..*note
-            })
-        })
-        .collect();
-
-    Some(ExtractedDrumKit {
+    let mut kit = ExtractedDrumKit {
         plugin_config: ClapPluginConfig {
             bundle_path: BUILTIN_BUNDLE_PATH.to_owned(),
             plugin_id: daw_plugins::DRUM_RACK_ID.to_owned(),
@@ -313,9 +319,12 @@ pub fn extract_song_drum_kit(
             state_blob: state_blob.into(),
             ..Default::default()
         },
-        remapped_notes,
+        remapped_notes: vec![],
         pad_count,
-    })
+        pitch_to_pad,
+    };
+    kit.update_notes(drum_notes);
+    Some(kit)
 }
 
 #[cfg(test)]
@@ -332,6 +341,7 @@ mod tests {
             velocity: 100,
             start_secs: 0.2,
             end_secs: 0.4,
+            confidence: None,
             pitch_bend: None,
         }];
         let cancel = std::sync::atomic::AtomicBool::new(true);

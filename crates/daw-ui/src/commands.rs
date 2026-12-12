@@ -1,0 +1,768 @@
+//! Command identity, platform shortcuts and presentation shared by all UI surfaces.
+use super::*;
+use CommandId::*;
+use egui::{Key, KeyboardShortcut as Shortcut, Modifiers, gui_zoom::kb_shortcuts as zoom};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Group {
+    General,
+    Arrangement,
+    Editing,
+    Notes,
+    Computer,
+}
+
+const fn plain(k: Key) -> Shortcut {
+    Shortcut::new(Modifiers::NONE, k)
+}
+const fn cmd(k: Key) -> Shortcut {
+    Shortcut::new(Modifiers::COMMAND, k)
+}
+const fn shifted(k: Key) -> Shortcut {
+    Shortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), k)
+}
+
+pub(crate) struct CommandSpec {
+    pub label: &'static str,
+    pub group: Group,
+    pub keys: &'static [Shortcut],
+}
+
+// Generate both the ordered catalog and an exhaustive lookup from one declaration.
+macro_rules! commands {
+    ($($id:ident, $group:ident, $label:literal $(, $key:expr)*;)+) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub(crate) enum CommandId { $($id,)+ }
+
+        impl CommandId {
+            pub const ALL: &'static [Self] = &[$(Self::$id,)+];
+            pub fn code(self) -> &'static str { match self { $(Self::$id => stringify!($id),)+ } }
+            pub fn spec(self) -> CommandSpec {
+                match self {
+                    $(Self::$id => { const KEYS: &[Shortcut] = &[$($key,)*]; CommandSpec { label: $label, group: Group::$group, keys: KEYS } },)+
+                }
+            }
+        }
+    }
+}
+
+commands! {
+    Play, General, "Play / Pause", plain(Key::Space);
+    Stop, General, "Stop and rewind";
+    Record, General, "Record MIDI";
+    Capture, General, "Capture Recent MIDI";
+    Metronome, General, "Toggle metronome";
+    MasterReverb, General, "Add master reverb";
+    MasterDelay, General, "Add master delay";
+    ReleaseNotes, General, "Release all notes", plain(Key::Escape);
+    AddTrack, Arrangement, "Add track", cmd(Key::T);
+    DuplicateTrack, Arrangement, "Duplicate track", shifted(Key::D);
+    RenameTrack, Arrangement, "Rename Track";
+    Delete, Editing, "Delete selection", plain(Key::Delete), plain(Key::Backspace);
+    DeleteTrack, Arrangement, "Delete Track";
+    SaveTrackTemplate, Arrangement, "Save as Track Template";
+    MoveTrackUp, Arrangement, "Move Track Up";
+    MoveTrackDown, Arrangement, "Move Track Down";
+    HideAutomation, Arrangement, "Hide Track Automation";
+    ReverbReturn, General, "Add reverb return";
+    DelayReturn, General, "Add delay return";
+    GroupBus, General, "Add group bus";
+    NewPattern, General, "New step pattern";
+    ConvertPattern, General, "Convert step pattern to MIDI";
+    CreateClip, General, "Create MIDI clip";
+    AddMarker, Arrangement, "Add marker", plain(Key::M);
+    VolumeAutomation, General, "Toggle volume automation";
+    GhostNotes, General, "Toggle ghost notes";
+    InstrumentParameters, General, "Open instrument parameters";
+    EffectParameters, General, "Open effect parameters";
+    ScanPlugins, General, "Scan CLAP Plug-ins";
+    OpenProject, General, "Open project";
+    Save, General, "Save project", cmd(Key::S);
+    OpenDemo, General, "Open demo";
+    ImportAudio, General, "Import audio";
+    ImportMidi, General, "Import MIDI";
+    ExportAudio, General, "Export Audio";
+    ExportStems, General, "Export stems";
+    ExportMidi, General, "Export MIDI";
+    Undo, General, "Undo", cmd(Key::Z);
+    Redo, General, "Redo", shifted(Key::Z), cmd(Key::Y);
+    Mixer, General, "Show mixer";
+    Arrangement, General, "Show arrangement";
+    ChooseReference, General, "Choose reference audio…";
+    ToggleReference, General, "Switch A/B reference monitoring";
+    ClearReference, General, "Clear reference audio";
+    Reliability, General, "Session reliability";
+    AudioSettings, General, "Audio settings";
+    Shortcuts, General, "Keyboard shortcuts", plain(Key::F1);
+    SampleBrowser, General, "Toggle sample browser";
+    CollectMedia, General, "Collect all media…";
+    AudioToMidi, General, "Import Audio / YouTube to MIDI…";
+    Freeze, General, "Freeze / Unfreeze track";
+    Bounce, General, "Bounce track to audio on new track";
+    BounceInPlace, General, "Bounce track in place";
+    ToggleDevices, General, "Toggle devices / piano roll", Shortcut::new(Modifiers::SHIFT, Key::Tab);
+    Inspector, General, "Toggle track inspector";
+    TempoLane, General, "Toggle tempo lane";
+    Tuner, General, "Toggle chromatic tuner";
+    MidiLearn, General, "Toggle MIDI learn mode", cmd(Key::M);
+    KeyboardPanel, General, "Toggle piano keyboard";
+    SplitIntoStems, General, "Split into Stems";
+    SliceToDrumRack, General, "Slice to Drum Rack";
+    ConsolidateClip, General, "Consolidate";
+    TranscribeClip, General, "Transcribe clip to MIDI";
+    TranscribeDrums, General, "Transcribe clip as drums";
+    SliceSampler, General, "Slice audio clip to sampler";
+    WorkspaceArrange, General, "Workspace: Arrange", plain(Key::F2);
+    WorkspaceEdit, General, "Workspace: Edit", plain(Key::F3);
+    WorkspaceMix, General, "Workspace: Mix", plain(Key::F4);
+    WorkspaceFocus, General, "Workspace: Focus", plain(Key::F5);
+    NewProject, General, "New Project";
+    SaveAs, General, "Save As…";
+    ClearRecent, General, "Clear Recent Projects";
+    MissingMedia, General, "Missing Media…";
+    FindCommand, General, "Find a Command…", cmd(Key::K);
+    ZoomIn, General, "Zoom In", zoom::ZOOM_IN_SECONDARY, zoom::ZOOM_IN;
+    ZoomOut, General, "Zoom Out", zoom::ZOOM_OUT;
+    ActualSize, General, "Actual Size", zoom::ZOOM_RESET;
+    Overview, General, "Song overview";
+    Tips, General, "Tips Strip";
+    Rename, Arrangement, "Rename clip or track", plain(Key::F2);
+    EditClip, Arrangement, "Edit Clip", plain(Key::Enter);
+    LoopSelection, Arrangement, "Loop selection", cmd(Key::L);
+    Split, Arrangement, "Split at playhead", cmd(Key::E);
+    Join, Arrangement, "Join MIDI clips", cmd(Key::J);
+    MuteClip, Arrangement, "Mute / unmute clips", plain(Key::Num0);
+    PreviousMarker, Arrangement, "Previous marker", cmd(Key::ArrowLeft);
+    NextMarker, Arrangement, "Next marker", cmd(Key::ArrowRight);
+    InsertSilence, Arrangement, "Insert Loop Length as Silence";
+    DeleteTime, Arrangement, "Delete Loop Time (Ripple)";
+    DuplicateTime, Arrangement, "Duplicate Loop Section";
+    LoopClip, Arrangement, "Toggle clip looping";
+    ExpandTakes, Arrangement, "Expand Takes";
+    FlattenTake, Arrangement, "Flatten Active Take";
+    FollowTempo, Arrangement, "Toggle Follow Project Tempo";
+    ReverseAudio, Arrangement, "Reverse audio";
+    NormalizeAudio, Arrangement, "Normalize audio";
+    PitchUpOctave, Arrangement, "Pitch Up an Octave";
+    PitchUp, Arrangement, "Pitch Up a Semitone";
+    PitchDown, Arrangement, "Pitch Down a Semitone";
+    PitchDownOctave, Arrangement, "Pitch Down an Octave";
+    Stretch50, Arrangement, "Time-Stretch 50%";
+    Stretch75, Arrangement, "Time-Stretch 75%";
+    Stretch150, Arrangement, "Time-Stretch 150%";
+    Stretch200, Arrangement, "Time-Stretch 200%";
+    SelectAll, Editing, "Select All", cmd(Key::A);
+    Copy, Editing, "Copy", cmd(Key::C);
+    Cut, Editing, "Cut", cmd(Key::X);
+    Paste, Editing, "Paste", cmd(Key::V);
+    Duplicate, Editing, "Duplicate", cmd(Key::D);
+    Quantize, Notes, "Quantize notes", plain(Key::Q);
+    Chop, Notes, "Chop Notes", cmd(Key::U);
+    Legato, Notes, "Legato";
+    Humanize, Notes, "Humanize";
+    StrumDown, Notes, "Strum Down";
+    StrumUp, Notes, "Strum Up";
+    DoubleSpeed, Notes, "Double Speed";
+    HalfSpeed, Notes, "Half Speed";
+    ReverseNotes, Notes, "Reverse Notes";
+    Invert, Notes, "Invert Pitches";
+    TransposeSelectedDown, Notes, "Transpose Selected Down 1 Semitone";
+    TransposeSelectedUp, Notes, "Transpose Selected Up 1 Semitone";
+    TransposeClipDown, Notes, "Transpose Whole Clip Down 1 Semitone";
+    TransposeClipUp, Notes, "Transpose Whole Clip Up 1 Semitone";
+    ClearClip, Notes, "Clear Clip";
+    EditTool, Notes, "Edit tool", plain(Key::Num1);
+    DrawTool, Notes, "Draw tool", plain(Key::Num2);
+    EraseTool, Notes, "Erase tool", plain(Key::Num3);
+    OctaveDown, Computer, "Octave down", plain(Key::Z);
+    OctaveUp, Computer, "Octave up", plain(Key::X);
+}
+
+impl CommandId {
+    pub fn menu_label(self) -> &'static str {
+        match self {
+            OpenProject => "Open Project…",
+            OpenDemo => "Open Demo",
+            Save => "Save",
+            CollectMedia => "Collect All Media & Save…",
+            ImportMidi => "Import MIDI…",
+            ImportAudio => "Import Audio…",
+            ExportMidi => "Export MIDI…",
+            ExportAudio => "Export Audio…",
+            ExportStems => "Export Stems…",
+            ReleaseNotes => "Release All Notes",
+            Inspector => "Track Inspector",
+            KeyboardPanel => "Keyboard Panel",
+            Shortcuts => "Keyboard Shortcuts",
+            TranscribeClip => "Transcribe Melodic to MIDI",
+            TranscribeDrums => "Transcribe Drums to MIDI",
+            ReverseAudio => "Reverse",
+            NormalizeAudio => "Normalize",
+            Delete => "Delete",
+            Rename => "Rename Clip",
+            Split => "Split at Playhead",
+            LoopSelection => "Loop",
+            DuplicateTrack => "Duplicate Track",
+            _ => self.spec().label,
+        }
+    }
+
+    pub fn shortcut(self, ctx: &egui::Context) -> String {
+        crate::shortcuts::Keymap::get(ctx)
+            .keys(self)
+            .first()
+            .map(|k| ctx.format_shortcut(k))
+            .unwrap_or_default()
+    }
+
+    pub fn hint(self, ctx: &egui::Context, label: &str) -> String {
+        let key = self.shortcut(ctx);
+        if key.is_empty() {
+            label.to_owned()
+        } else {
+            format!("{label} ({key})")
+        }
+    }
+
+    pub fn consume(self, ctx: &egui::Context) -> bool {
+        let map = crate::shortcuts::Keymap::get(ctx);
+        ctx.input_mut(|input| map.consume(self, input))
+    }
+
+    pub fn pressed(self, ui: &egui::Ui) -> bool {
+        let map = crate::shortcuts::Keymap::get(ui.ctx());
+        ui.input(|input| {
+            input.events.iter().any(|event| {
+                matches!(event,
+                    egui::Event::Key { key, modifiers, pressed: true, repeat: false, .. }
+                    if map.matches(self,*key, *modifiers)
+                )
+            })
+        })
+    }
+
+    pub fn button(self, ctx: &egui::Context) -> egui::Button<'static> {
+        egui::Button::new(self.menu_label()).shortcut_text(self.shortcut(ctx))
+    }
+}
+
+impl DawApp {
+    pub(crate) fn command_enabled(&self, id: CommandId, ctx: &egui::Context) -> bool {
+        let track = || self.active_track_id().and_then(|id| self.project.track(id));
+        let room = self.project.tracks.len() < daw_core::MAX_TRACKS;
+        match id {
+            ToggleReference | ClearReference => self.reference_ready(),
+            Undo => self.history.can_undo(),
+            Redo => self.history.can_redo(),
+            ClearRecent => !self.recent_projects.is_empty(),
+            ActualSize => (ctx.zoom_factor() - 1.0).abs() > 0.001,
+            ScanPlugins => self.clap.scan_rx.is_none(),
+            AddTrack | GroupBus => room && !self.gesture_in_progress,
+            DuplicateTrack => {
+                room && !self.gesture_in_progress
+                    && track().is_some_and(|t| {
+                        !t.is_return() || self.project.return_count() < daw_core::MAX_RETURNS
+                    })
+            }
+            ReverbReturn | DelayReturn => {
+                room && self.project.return_count() < daw_core::MAX_RETURNS
+            }
+            MasterReverb | MasterDelay => {
+                self.project.master_effects.len() < daw_core::MAX_TRACK_EFFECTS
+            }
+            InstrumentParameters => {
+                track().is_some_and(|t| t.clap_instrument.is_some() && !t.is_frozen())
+            }
+            EffectParameters => {
+                track().is_some_and(|t| !t.clap_effects.is_empty() && !t.is_frozen())
+            }
+            NewPattern => self.can_add_pattern(),
+            ConvertPattern => {
+                self.recording.session.is_none()
+                    && !self.gesture_in_progress
+                    && self.pattern_target().is_some_and(|(tid, _)| {
+                        self.project.track(tid).is_some_and(|t| t.accepts_clips())
+                    })
+            }
+            CreateClip => track().is_some_and(|t| t.accepts_clips() && !t.is_frozen()),
+            VolumeAutomation => track().is_some_and(|t| !t.is_frozen()),
+            DeleteTrack
+                if self
+                    .recording
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| Some(s.track_id) == self.selected_track_id) =>
+            {
+                false
+            }
+            Freeze | Bounce | BounceInPlace => track().is_some_and(|t| {
+                !t.is_group()
+                    && !t.is_return()
+                    && if t.is_frozen() {
+                        id == Freeze
+                    } else {
+                        (id != Bounce || room) && (!t.clips.is_empty() || !t.audio_clips.is_empty())
+                    }
+            }),
+            SplitIntoStems | SliceToDrumRack | ConsolidateClip | TranscribeClip
+            | TranscribeDrums => {
+                !self.audio_to_midi.is_running()
+                    && self.recording.session.is_none()
+                    && !self.gesture_in_progress
+                    && !self.recording.is_finalizing()
+                    && self.clip_process.is_none()
+                    && matches!((self.selected_track_id, self.selected_clip),
+                        (Some(t), Some(SelectedClip::Audio(c))) if self.project.audio_clip(t,c).is_some()
+                        && self.project.track(t).is_some_and(|track| !track.is_frozen()))
+            }
+            SliceSampler => matches!(self.selected_clip, Some(SelectedClip::Audio(_))),
+            OctaveDown => self.base_octave > 1,
+            OctaveUp => self.base_octave < 7,
+            PreviousMarker | NextMarker => {
+                self.recording.session.is_none()
+                    && self
+                        .project
+                        .adjacent_marker(self.transport.playhead_tick, id == NextMarker)
+                        .is_some()
+            }
+            AddMarker => true,
+            _ => match id.spec().group {
+                Group::General | Group::Computer => true,
+                _ if self.bottom_tab != BottomTab::PianoRoll || self.gesture_in_progress => false,
+                Group::Notes | Group::Editing if self.focus.editor == EditorFocus::PianoRoll => {
+                    let (Some(t), Some(SelectedClip::Midi(c))) =
+                        (self.selected_track_id, self.selected_clip)
+                    else {
+                        return false;
+                    };
+                    self.project
+                        .track(t)
+                        .is_some_and(|track| track.accepts_clips())
+                        && self.project.clip(t, c).is_some_and(|clip| {
+                            clip.pattern.is_none()
+                                && self
+                                    .piano_roll
+                                    .command_enabled(id, ctx, !clip.notes.is_empty())
+                        })
+                }
+                Group::Arrangement | Group::Editing
+                    if self.focus.editor == EditorFocus::Timeline =>
+                {
+                    self.timeline.command_enabled(
+                        id,
+                        ctx,
+                        &self.project,
+                        self.selected_track_id,
+                        self.selected_clip,
+                        self.transport.playhead_tick,
+                    )
+                }
+                _ => false,
+            },
+        }
+    }
+
+    pub(crate) fn run_command(&mut self, id: CommandId, ctx: &egui::Context, time: f64) {
+        if !self.command_enabled(id, ctx) {
+            return;
+        }
+        let track = self.active_track_id();
+        match id {
+            FindCommand => self.palette.open(),
+            NewProject => self.request_project_action(ProjectAction::New, time),
+            ClearRecent => self.recent_projects.clear(),
+            SaveAs => {
+                self.files.picker = Some(FilePicker::SaveProject {
+                    before_action: false,
+                })
+            }
+            MissingMedia => self.files.show_missing_media = true,
+            Overview => self.transport.show_overview = !self.transport.show_overview,
+            Tips => {
+                self.tips_dismissed = !self.tips_dismissed;
+                self.save_settings();
+            }
+            ZoomIn => egui::gui_zoom::zoom_in(ctx),
+            ZoomOut => egui::gui_zoom::zoom_out(ctx),
+            ActualSize => ctx.set_zoom_factor(1.0),
+            OctaveUp => self.base_octave += 1,
+            OctaveDown => self.base_octave -= 1,
+            PreviousMarker | NextMarker => {
+                if let Some(tick) = self
+                    .project
+                    .adjacent_marker(self.transport.playhead_tick, id == NextMarker)
+                {
+                    let tx = self.channels.as_mut().map(|ch| &mut ch.cmd_tx);
+                    self.transport
+                        .issue_seek_tick(tick.tick, &mut self.project.transport, tx);
+                }
+            }
+            // These actions run during the owning editor's normal frame transaction.
+            RenameTrack
+            | DeleteTrack
+            | SaveTrackTemplate
+            | MoveTrackUp
+            | MoveTrackDown
+            | HideAutomation
+            | TransposeSelectedDown
+            | TransposeSelectedUp
+            | TransposeClipDown
+            | TransposeClipUp
+            | Rename
+            | EditClip
+            | LoopSelection
+            | Split
+            | Join
+            | MuteClip
+            | InsertSilence
+            | DeleteTime
+            | DuplicateTime
+            | LoopClip
+            | ExpandTakes
+            | FlattenTake
+            | FollowTempo
+            | ReverseAudio
+            | NormalizeAudio
+            | PitchUpOctave
+            | PitchUp
+            | PitchDown
+            | PitchDownOctave
+            | Stretch50
+            | Stretch75
+            | Stretch150
+            | Stretch200
+            | SelectAll
+            | Copy
+            | Cut
+            | Paste
+            | Duplicate
+            | Delete
+            | Quantize
+            | Chop
+            | Legato
+            | Humanize
+            | StrumDown
+            | StrumUp
+            | DoubleSpeed
+            | HalfSpeed
+            | ReverseNotes
+            | Invert
+            | ClearClip
+            | EditTool
+            | DrawTool
+            | EraseTool => self.palette.edit = Some((self.focus.editor, id)),
+            Play => self.toggle_play_or_finish_recording(time),
+            Stop => {
+                self.finish_recording_as_edit(time);
+                self.transport.stop_and_rewind(
+                    &mut self.project.transport,
+                    self.channels.as_mut().map(|ch| &mut ch.cmd_tx),
+                );
+            }
+            Record => {
+                if self.recording.session.is_some() {
+                    self.finish_recording_as_edit(time);
+                } else {
+                    self.start_recording(time);
+                }
+            }
+            Capture => self.capture_retrospective_midi(time),
+            ReleaseNotes => self.panic_all_notes(),
+            ScanPlugins => {
+                if self.clap.scan_rx.is_none() {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    self.clap.scan_rx = Some(rx);
+                    std::thread::spawn(move || {
+                        let _ = tx.send(crate::plugin_worker::scan());
+                    });
+                    self.set_status("Scanning CLAP plug-ins…", false, time);
+                }
+            }
+            Metronome => {
+                self.metronome_enabled = !self.metronome_enabled;
+                self.send_metronome_params();
+            }
+            MasterReverb | MasterDelay => {
+                let reverb = id == MasterReverb;
+                let (plugin_id, name) = if reverb {
+                    (daw_core::BUILTIN_REVERB_ID, "OverDAW Reverb")
+                } else {
+                    (daw_core::BUILTIN_DELAY_ID, "OverDAW Delay")
+                };
+                if self.project.master_effects.len() < daw_core::MAX_TRACK_EFFECTS {
+                    self.edit(crate::edit::Sync::PLUGINS, |app| {
+                        app.project.master_effects.push(daw_core::ClapPluginConfig {
+                            bundle_path: daw_core::BUILTIN_CLAP_BUNDLE.to_owned(),
+                            plugin_id: plugin_id.to_owned(),
+                            plugin_name: name.to_owned(),
+                            ..Default::default()
+                        });
+                    });
+                    self.set_status(format!("Added {name} to the master bus"), false, time);
+                } else {
+                    self.set_status("The master rack is full", true, time);
+                }
+            }
+            ReverbReturn | DelayReturn => {
+                let before = self.project.clone();
+                self.add_return(id == DelayReturn, time);
+                self.commit_edit(&before, crate::edit::Sync::NONE);
+            }
+            AddTrack => self.edit(edit::Sync::NONE, |app| {
+                let (tid, cmd) = append_track(&mut app.project);
+                app.send_command(cmd);
+                app.selected_track_id = Some(tid);
+                app.selected_clip = None;
+            }),
+            DuplicateTrack => {
+                if let Some(tid) = track {
+                    self.edit(edit::Sync::NONE, |app| app.duplicate_track(tid, time));
+                }
+            }
+            AddMarker => self.edit(edit::Sync::NONE, |app| {
+                app.project.add_marker(app.transport.playhead_tick);
+            }),
+            GroupBus => self.edit(edit::Sync::NONE, |app| app.add_group(time)),
+            NewPattern => self.new_pattern(),
+            ConvertPattern => {
+                if let Some((t, c)) = self.pattern_target() {
+                    self.edit(edit::Sync::NONE, |app| {
+                        app.project.clip_mut(t, c).unwrap().pattern = None;
+                        app.bottom_tab = BottomTab::PianoRoll;
+                        app.focus.editor = EditorFocus::PianoRoll;
+                    });
+                }
+            }
+            CreateClip => {
+                if let Some(tid) = track {
+                    self.edit(edit::Sync::SEQUENCE, |app| {
+                        let start = app.transport.playhead_tick;
+                        let length = app
+                            .project
+                            .signature_map()
+                            .shift_bars(start, 1)
+                            .saturating_sub(start);
+                        if let Some(clip) = app.project.add_clip(
+                            tid,
+                            "MIDI clip",
+                            app.transport.playhead_tick,
+                            length,
+                        ) {
+                            app.selected_track_id = Some(tid);
+                            app.selected_clip = Some(SelectedClip::Midi(clip));
+                            app.bottom_tab = BottomTab::PianoRoll;
+                            app.focus.editor = EditorFocus::PianoRoll;
+                        }
+                    });
+                }
+            }
+            VolumeAutomation => self.edit(edit::Sync::TRACKS, |app| {
+                if let Some(track) = app.active_track_mut() {
+                    track.volume_automation.enabled = !track.volume_automation.enabled;
+                    if track.volume_automation.enabled {
+                        let tid = track.id;
+                        let lanes = app.timeline.automation_lanes.entry(tid).or_default();
+                        if !lanes.contains(&timeline::AutoParam::Volume) {
+                            lanes.push(timeline::AutoParam::Volume);
+                        }
+                    }
+                }
+            }),
+            InstrumentParameters | EffectParameters => {
+                if let Some(track_id) = track {
+                    self.clap.editor_slot = Some((
+                        track_id,
+                        if id == InstrumentParameters {
+                            ClapPluginRole::Instrument
+                        } else {
+                            ClapPluginRole::Effect(0)
+                        },
+                    ));
+                }
+            }
+            GhostNotes => self.piano_roll.show_ghosts = !self.piano_roll.show_ghosts,
+            OpenProject => self.files.picker = Some(FilePicker::OpenProject),
+            Save => self.save_project_or_pick(false, time),
+            OpenDemo => self.request_project_action(ProjectAction::Demo, time),
+            ImportAudio => self.files.picker = Some(FilePicker::ImportAudio),
+            ImportMidi => self.files.picker = Some(FilePicker::ImportMidi),
+            ExportMidi => self.files.picker = Some(FilePicker::ExportMidi),
+            ExportAudio | ExportStems => {
+                use crate::project_files::{ExportMode, ExportState};
+                let mode = if id == ExportAudio {
+                    ExportMode::MasterMix
+                } else {
+                    ExportMode::Stems
+                };
+                let export = &mut self.files.export;
+                if !export.is_running() && export.mode != mode {
+                    export.destination = None;
+                    export.state = ExportState::Idle;
+                    export.mode = mode;
+                }
+                export.open = true;
+            }
+            Undo => self.perform_undo(time),
+            Redo => self.perform_redo(time),
+            Mixer => self.bottom_tab = BottomTab::Mixer,
+            Arrangement => self.bottom_tab = BottomTab::PianoRoll,
+            ChooseReference => self.choose_reference(),
+            ToggleReference => self.toggle_reference(),
+            ClearReference => self.clear_reference(),
+            Reliability => self.reliability.open = true,
+            AudioSettings => self.show_audio_settings = true,
+            Shortcuts => self.show_shortcuts = !self.show_shortcuts,
+            SampleBrowser => {
+                let open = !self.samples.open;
+                self.set_sample_browser_open(open);
+            }
+            CollectMedia => self.collect_all_media(time),
+            AudioToMidi => {
+                self.audio_to_midi.open = true;
+            }
+            Freeze | Bounce | BounceInPlace => {
+                use crate::track_render::{TrackRenderAction, TrackRenderMode};
+                if let Some(tid) = track {
+                    if self.project.track(tid).is_some_and(Track::is_frozen) {
+                        self.edit(edit::Sync::NONE, |app| {
+                            app.request_track_render(TrackRenderAction::Unfreeze(tid), time);
+                        });
+                    } else {
+                        let mode = if id == Freeze {
+                            TrackRenderMode::Freeze
+                        } else if id == BounceInPlace {
+                            TrackRenderMode::BounceInPlace
+                        } else {
+                            TrackRenderMode::Bounce
+                        };
+                        self.request_track_render(TrackRenderAction::Render(tid, mode), time);
+                    }
+                }
+            }
+            ToggleDevices => {
+                self.bottom_tab = match self.bottom_tab {
+                    BottomTab::Devices => BottomTab::PianoRoll,
+                    _ => BottomTab::Devices,
+                };
+            }
+            Inspector => {
+                let panel = if modal_focus::compact(ctx) {
+                    &mut self.show_compact_inspector
+                } else {
+                    &mut self.show_synth_panel
+                };
+                *panel = !*panel;
+            }
+            TempoLane => {
+                self.timeline.tempo_lane.visible = !self.timeline.tempo_lane.visible;
+            }
+            Tuner => {
+                self.tuner.enabled = !self.tuner.enabled;
+            }
+            MidiLearn => {
+                self.midi_learn_mode = !self.midi_learn_mode;
+                if !self.midi_learn_mode {
+                    self.midi_learn_target = None;
+                    self.set_status("MIDI Learn off", false, time);
+                } else {
+                    self.set_status("MIDI Learn on — click a highlighted control, then move a knob or key (Esc to exit)", false, time);
+                }
+            }
+            KeyboardPanel => {
+                self.show_keyboard_panel = !self.show_keyboard_panel;
+            }
+            WorkspaceArrange | WorkspaceEdit | WorkspaceMix | WorkspaceFocus => {
+                let preset = match id {
+                    WorkspaceArrange => crate::workspace_layout::WorkspacePreset::Arrange,
+                    WorkspaceEdit => crate::workspace_layout::WorkspacePreset::Edit,
+                    WorkspaceMix => crate::workspace_layout::WorkspacePreset::Mix,
+                    _ => crate::workspace_layout::WorkspacePreset::Focus,
+                };
+                let content_height = ctx.input(|i| i.content_rect().height());
+                self.apply_workspace_preset(preset, content_height, time);
+            }
+            SplitIntoStems | SliceToDrumRack => self.start_clip_tracks(id, time),
+            ConsolidateClip => self.consolidate_clip(time),
+            TranscribeClip | TranscribeDrums => {
+                use daw_engine::audio_to_midi::StemKind;
+                self.transcribe_clip(
+                    if id == TranscribeDrums {
+                        StemKind::Drums
+                    } else {
+                        StemKind::Piano
+                    },
+                    time,
+                );
+            }
+            SliceSampler => {
+                if let (Some(tid), Some(SelectedClip::Audio(ac_id))) =
+                    (self.selected_track_id, self.selected_clip)
+                {
+                    self.slice_clip_to_sampler(tid, ac_id, time);
+                } else {
+                    self.set_status("Select an audio clip first", true, time);
+                }
+            }
+        }
+        if matches!(id, Undo | Redo | NewProject | OpenDemo) {
+            self.rebase_frame_undo();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_has_unique_labels_and_unambiguous_bindings() {
+        let mut labels = std::collections::HashSet::new();
+        let mut bindings = Vec::new();
+        for &id in CommandId::ALL {
+            let spec = id.spec();
+            assert!(labels.insert(spec.label.to_lowercase()), "{id:?}");
+            for key in spec.keys {
+                for &(other, previous) in &bindings {
+                    if key == previous {
+                        // Timeline rename has precedence over the workspace preset.
+                        assert_eq!((other, id), (WorkspaceArrange, Rename));
+                    }
+                }
+                bindings.push((id, key));
+            }
+        }
+        let map = crate::shortcuts::Keymap::default();
+        assert!(map.matches(Redo, Key::Y, Modifiers::COMMAND));
+        assert!(map.matches(Redo, Key::Z, Modifiers::COMMAND | Modifiers::SHIFT));
+        assert!(!map.matches(Undo, Key::Z, Modifiers::COMMAND | Modifiers::SHIFT));
+        assert!(!map.matches(AddMarker, Key::M, Modifiers::COMMAND));
+    }
+
+    #[test]
+    fn export_commands_reset_incompatible_paths_and_preserve_running_jobs() {
+        use crate::project_files::{ExportMode, ExportState};
+        let ctx = egui::Context::default();
+        let mut app = DawApp::new();
+        app.files.export.destination = Some("mix.wav".into());
+        app.run_command(ExportStems, &ctx, 0.);
+        assert!(app.files.export.open);
+        assert_eq!(app.files.export.mode, ExportMode::Stems);
+        assert!(app.files.export.destination.is_none());
+        let (_worker, job) = std::sync::mpsc::channel();
+        app.files.export.destination = Some("stems".into());
+        app.files.export.state = ExportState::Rendering(job);
+        app.run_command(ExportAudio, &ctx, 0.);
+        assert!(app.files.export.is_running());
+        assert_eq!(app.files.export.mode, ExportMode::Stems);
+        assert_eq!(app.files.export.destination, Some("stems".into()));
+    }
+
+    #[test]
+    fn shortcuts_follow_the_platform() {
+        let ctx = egui::Context::default();
+        ctx.set_os(egui::os::OperatingSystem::Windows);
+        assert_eq!(MidiLearn.shortcut(&ctx), "Ctrl+M");
+        ctx.set_os(egui::os::OperatingSystem::Mac);
+        assert_eq!(MidiLearn.shortcut(&ctx), "Cmd+M");
+    }
+}

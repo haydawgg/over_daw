@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 
+use daw_core::model::{CompareAction, DeviceComparison};
 use daw_core::{ClapPluginConfig, Command, MAX_TRACK_EFFECTS};
 use daw_engine::ClapParamInfo;
 use daw_engine::clap_host::{ClapPluginRole, ClapTrackCommand, DrumPadMeta};
@@ -156,6 +157,7 @@ const SYNTH_CARD_PRESETS: [SynthCardPreset; 6] = [
 ];
 
 enum ChainRequest {
+    Compare(ClapPluginRole, CompareAction),
     /// Built-in synth card preset pill (index into `SYNTH_CARD_PRESETS`).
     SynthPreset(usize),
     /// Built-in CLAP preset pill: curated params from
@@ -181,6 +183,86 @@ enum ChainRequest {
 }
 
 impl DawApp {
+    fn compare_device(
+        &mut self,
+        track_id: u64,
+        role: ClapPluginRole,
+        action: CompareAction,
+        ui_time: f64,
+    ) {
+        use crate::clap_ui::project_plugin_slot_mut;
+
+        let Some(cfg) = project_plugin_slot_mut(&mut self.project, track_id, role) else {
+            return;
+        };
+        let key = (track_id, cfg.uid);
+        if cfg.uid == 0 {
+            return;
+        }
+        // Native GUIs may change parameters without signalling dirty. Force
+        // the target's save (including the host's parameter-only fallback)
+        // before touching either slot. Never capture a pending engine swap.
+        if let Some(rec) = self.clap.mounted.get_mut(&(track_id, role)) {
+            if rec.config.uid != cfg.uid
+                || rec.config.plugin_id != cfg.plugin_id
+                || rec.config.bundle_path != cfg.bundle_path
+                || rec.config.state_blob != cfg.state_blob
+            {
+                self.set_status(
+                    "Wait for the plug-in to finish loading before comparing",
+                    true,
+                    ui_time,
+                );
+                return;
+            }
+            let Some(saved) = self
+                .clap
+                .instances
+                .get_mut(&rec.instance_id)
+                .and_then(|instance| instance.save_state_clearing_dirty().ok())
+                .filter(|blob| !blob.is_empty())
+            else {
+                self.set_status(
+                    "Could not capture plug-in state. A/B unchanged.",
+                    true,
+                    ui_time,
+                );
+                return;
+            };
+            let blob = daw_engine::sample_refs::compact_saved_state(
+                &cfg.plugin_id,
+                &saved,
+                &cfg.state_blob,
+            )
+            .unwrap_or(saved);
+            if blob.as_slice() != cfg.state_blob.as_ref() {
+                // Capturing the live sound is part of the before image,
+                // not an additional edit in the frame transaction.
+                if let Some(frame) = self.frame_before.as_mut()
+                    && let Some(old) = project_plugin_slot_mut(frame, track_id, role)
+                    && old == cfg
+                {
+                    old.state_blob = blob.into();
+                    cfg.state_blob = old.state_blob.clone();
+                } else {
+                    cfg.state_blob = blob.into();
+                }
+                rec.config.state_blob = cfg.state_blob.clone();
+            }
+        }
+        let failures = self.snapshot_clap_states_into_project();
+        if self.poll_snapshot_failed(&failures) {
+            return;
+        }
+        let before = self.project.clone();
+        let Some(cfg) = project_plugin_slot_mut(&mut self.project, track_id, role) else {
+            return;
+        };
+        let comparison = DeviceComparison::apply(cfg, before.device_comparisons.get(&key), action);
+        self.project.device_comparisons.insert(key, comparison);
+        self.commit_edit(&before, crate::edit::Sync::CLAP);
+    }
+
     fn chain_params(&mut self, instance_id: u64, ui_time: f64) -> Vec<ClapParamInfo> {
         // Pause refresh mid-drag: a stale engine listing would snap the
         // dragged slider back to its pre-drag value.
@@ -323,7 +405,11 @@ impl DawApp {
             ui.label(theme::heading(format!("Devices — {track_name}")));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
-                    .add(Button::new("Clip Editor").small().tooltip("Shift+Tab"))
+                    .add(
+                        Button::new("Clip Editor")
+                            .small()
+                            .tooltip(crate::CommandId::ToggleDevices.shortcut(ui.ctx())),
+                    )
                     .clicked()
                 {
                     self.bottom_tab = crate::BottomTab::PianoRoll;
@@ -559,7 +645,11 @@ impl DawApp {
             ui.label(theme::heading("Devices — Master"));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
-                    .add(Button::new("Clip Editor").small().tooltip("Shift+Tab"))
+                    .add(
+                        Button::new("Clip Editor")
+                            .small()
+                            .tooltip(crate::CommandId::ToggleDevices.shortcut(ui.ctx())),
+                    )
                     .clicked()
                 {
                     self.bottom_tab = crate::BottomTab::PianoRoll;
@@ -673,6 +763,9 @@ impl DawApp {
     fn apply_master_chain_request(&mut self, request: ChainRequest, ui_time: f64) {
         const MASTER: u64 = daw_core::MASTER_BUS_ID;
         match request {
+            ChainRequest::Compare(role, action) => {
+                self.compare_device(MASTER, role, action, ui_time);
+            }
             ChainRequest::BuiltinPreset { role, params } => {
                 self.snapshot_clap_states_into_project();
                 let before = self.project.clone();
@@ -1571,6 +1664,28 @@ impl DawApp {
                 });
             });
             ui.label(plugin_label(cfg).to_owned());
+            let active_b = self
+                .project
+                .device_comparisons
+                .get(&(track_id, cfg.uid))
+                .is_some_and(|state| state.matches(cfg) && state.active_b);
+            ui.horizontal(|ui| {
+                for (label, selected) in [("A", !active_b), ("B", active_b)] {
+                    let button = Button::new(label)
+                        .small()
+                        .toggled(selected, role::ACCENT, OnStyle::Solid)
+                        .tooltip("Switch sounds and keep edits. Only the active sound is saved with the project.");
+                    if ui.add(button).clicked() && !selected {
+                        *request = Some(ChainRequest::Compare(role_slot, CompareAction::Switch));
+                    }
+                }
+                let copy = Button::new(if active_b { "B → A" } else { "A → B" })
+                    .small()
+                    .tooltip("Copy the current sound over the other slot without switching");
+                if ui.add(copy).clicked() {
+                    *request = Some(ChainRequest::Compare(role_slot, CompareAction::Copy));
+                }
+            });
             ui.horizontal(|ui| {
                 if let Some((index, count)) = slot {
                     if ui
@@ -1663,7 +1778,16 @@ impl DawApp {
                     }
                     None => {
                         let failed = self.clap.failed_mounts.contains_key(&(track_id, role_slot));
-                        if self.clap.mount_backlog && !failed {
+                        if self.requested_output.safe_mode
+                            && !daw_engine::clap_host::is_builtin_bundle(std::path::Path::new(
+                                &cfg.bundle_path,
+                            ))
+                        {
+                            ui.weak("Skipped in audio safe mode");
+                            if ui.button("Audio settings").clicked() {
+                                self.show_audio_settings = true;
+                            }
+                        } else if self.clap.mount_backlog && !failed {
                             ui.horizontal(|ui| {
                                 ui.spinner();
                                 ui.weak("Loading…");
@@ -2710,6 +2834,9 @@ impl DawApp {
 
     fn apply_chain_request(&mut self, track_id: u64, request: ChainRequest, ui_time: f64) {
         match request {
+            ChainRequest::Compare(role, action) => {
+                self.compare_device(track_id, role, action, ui_time);
+            }
             ChainRequest::BuiltinPreset { role, params } => {
                 // Same semantics as the floating editor's preset bar:
                 // blob = defaults + curated overrides, one undo step.
@@ -3001,6 +3128,177 @@ fn decode_sampler_peaks(blob: &[u8], buckets: usize) -> Vec<(f32, f32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn compare_config(uid: u64, value: u8) -> ClapPluginConfig {
+        ClapPluginConfig {
+            uid,
+            plugin_id: daw_plugins::COMPRESSOR_ID.to_owned(),
+            state_blob: vec![value].into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn compare_captures_native_changes_before_switching_in_one_step() {
+        use daw_engine::clap_host::{BUILTIN_BUNDLE_PATH, LoadedClapPlugin};
+        let mut app = DawApp::new();
+        let track = app.project.tracks[0].id;
+        let role = ClapPluginRole::Effect(0);
+        let cfg = ClapPluginConfig {
+            bundle_path: BUILTIN_BUNDLE_PATH.to_owned(),
+            plugin_id: daw_plugins::COMPRESSOR_ID.to_owned(),
+            uid: 80,
+            ..Default::default()
+        };
+        app.project.tracks[0].clap_effects = vec![cfg.clone()];
+        app.project.normalize_derived_state();
+        let (mut loaded, node) = LoadedClapPlugin::load_from_path(
+            std::path::Path::new(BUILTIN_BUNDLE_PATH),
+            &cfg.plugin_id,
+            "Compressor",
+            role,
+            48_000,
+            256,
+            None,
+        )
+        .unwrap();
+        loaded.deactivate_node(node);
+        let preset = daw_plugins::host_api::builtin_presets_for(&cfg.plugin_id);
+        loaded
+            .load_state(&daw_plugins::preset_state(&cfg.plugin_id, preset[0].params).unwrap())
+            .unwrap();
+        let live = loaded.save_state_clearing_dirty().unwrap();
+        let instance_id = loaded.instance_id();
+        app.clap.instances.insert(instance_id, loaded);
+        app.clap.mounted.insert(
+            (track, role),
+            crate::MountedClapRecord {
+                instance_id,
+                config: cfg,
+                initial_state: None,
+            },
+        );
+        app.frame_before = Some(app.project.clone());
+        app.compare_device(track, role, CompareAction::Switch, 0.0);
+        assert_eq!(
+            &*app.project.device_comparisons[&(track, 80)].inactive,
+            live
+        );
+        assert_eq!(app.history.undo_len(), 1);
+        let restored = app.history.undo(&app.project).unwrap();
+        assert_eq!(&*restored.tracks[0].clap_effects[0].state_blob, live);
+        assert!(restored.device_comparisons.is_empty());
+    }
+
+    #[test]
+    fn compare_swaps_live_edits_and_undo_restores_both_sides() {
+        let mut app = DawApp::new();
+        app.project = daw_core::Project::demo_4bar();
+        let track = app.project.tracks[0].id;
+        app.project.tracks[0].clap_instrument = Some(compare_config(80, 1));
+        app.project.normalize_derived_state();
+        let original = app.project.clone();
+        let switch = |app: &mut DawApp| {
+            app.apply_chain_request(
+                track,
+                ChainRequest::Compare(ClapPluginRole::Instrument, CompareAction::Switch),
+                0.0,
+            );
+        };
+        switch(&mut app);
+        assert!(!crate::projects_differ_ignoring_runtime(
+            &original,
+            &app.project
+        ));
+        assert!(app.project.device_comparisons[&(track, 80)].active_b);
+        app.project.tracks[0]
+            .clap_instrument
+            .as_mut()
+            .unwrap()
+            .state_blob = vec![2].into();
+        let edited_b = app.project.clone();
+        switch(&mut app);
+        assert_eq!(app.history.undo_len(), 2);
+        assert_eq!(
+            app.project.tracks[0].clap_instrument,
+            original.tracks[0].clap_instrument
+        );
+        assert_eq!(app.history.undo(&app.project).unwrap(), edited_b);
+        app.project = app.history.redo(&edited_b).unwrap();
+        app.project.tracks[0]
+            .clap_instrument
+            .as_mut()
+            .unwrap()
+            .state_blob = vec![3].into();
+        switch(&mut app);
+        assert_eq!(
+            app.project.tracks[0].clap_instrument,
+            edited_b.tracks[0].clap_instrument
+        );
+        assert_eq!(
+            &*app.project.device_comparisons[&(track, 80)].inactive,
+            &[3]
+        );
+    }
+
+    #[test]
+    fn compare_copy_is_undoable_and_only_active_sound_serializes() {
+        let mut app = DawApp::new();
+        app.project = daw_core::Project::demo_4bar();
+        app.project.master_effects = vec![compare_config(80, 1)];
+        let key = (daw_core::MASTER_BUS_ID, 80);
+        let compare = |app: &mut DawApp, action| {
+            app.apply_master_chain_request(
+                ChainRequest::Compare(ClapPluginRole::Effect(0), action),
+                0.0,
+            );
+        };
+        compare(&mut app, CompareAction::Copy);
+        app.project.master_effects[0].state_blob = vec![2].into();
+        compare(&mut app, CompareAction::Switch);
+        assert_eq!(&*app.project.master_effects[0].state_blob, &[1]);
+        let before_copy = app.project.clone();
+        compare(&mut app, CompareAction::Copy);
+        assert!(app.project.device_comparisons[&key].active_b);
+        assert_eq!(&*app.project.device_comparisons[&key].inactive, &[1]);
+        assert_eq!(app.history.undo(&app.project).unwrap(), before_copy);
+        let loaded: daw_core::Project =
+            serde_json::from_slice(&serde_json::to_vec(&before_copy).unwrap()).unwrap();
+        assert!(loaded.device_comparisons.is_empty());
+        assert_eq!(loaded.master_effects, before_copy.master_effects);
+    }
+
+    #[test]
+    fn compare_follows_uid_through_reorder_and_rejects_stale_mount() {
+        let mut app = DawApp::new();
+        app.project = daw_core::Project::demo_4bar();
+        let track = app.project.tracks[0].id;
+        app.project.tracks[0].clap_effects = vec![compare_config(80, 1), compare_config(81, 2)];
+        app.compare_device(track, ClapPluginRole::Effect(0), CompareAction::Switch, 0.0);
+        app.project.tracks[0].clap_effects.swap(0, 1);
+        app.project.tracks[0].clap_effects[1].state_blob = vec![3].into();
+        app.project.normalize_plugin_refs();
+        app.compare_device(track, ClapPluginRole::Effect(1), CompareAction::Switch, 0.0);
+        assert_eq!(
+            app.project.tracks[0].clap_effects,
+            [compare_config(81, 2), compare_config(80, 1)]
+        );
+        let slot = ClapPluginRole::Effect(1);
+        app.clap.mounted.insert(
+            (track, slot),
+            crate::MountedClapRecord {
+                instance_id: 888,
+                config: compare_config(81, 1),
+                initial_state: None,
+            },
+        );
+        let before = app.project.clone();
+        app.compare_device(track, slot, CompareAction::Copy, 0.0);
+        assert_eq!(app.project, before);
+        app.project.tracks[0].clap_effects[1].plugin_id = "replacement".into();
+        app.project.normalize_plugin_refs();
+        assert!(app.project.device_comparisons.is_empty());
+    }
 
     #[test]
     fn synth_preset_applies_in_exactly_one_undo_step() {

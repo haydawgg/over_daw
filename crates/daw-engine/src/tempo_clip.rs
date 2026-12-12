@@ -26,6 +26,31 @@ pub struct TempoClipRender {
     pub stretch_mode: StretchMode,
 }
 
+/// Direct schedule rate when a cycle needs no offline render.
+pub(crate) fn direct_rate(
+    clip: &AudioClip,
+    tempo: &TempoMap,
+    start_tick: u64,
+    end_tick: u64,
+    cycle: u64,
+) -> f64 {
+    if clip.stretch_mode == daw_core::StretchMode::Repitch {
+        let pitch_ratio = 2.0_f64.powf(f64::from(clip.total_pitch_semitones()) / 12.0);
+        let tempo_ratio = if clip.follow_tempo {
+            let target_secs =
+                (tempo.tick_to_seconds(end_tick) - tempo.tick_to_seconds(start_tick)).max(1e-6);
+            let src_secs = clip.source_duration_secs(tempo)
+                * ((end_tick - start_tick) as f64 / cycle.max(1) as f64);
+            (src_secs / target_secs).clamp(0.25, 4.0)
+        } else {
+            1.0
+        };
+        (pitch_ratio * tempo_ratio).clamp(0.125, 8.0)
+    } else {
+        1.0
+    }
+}
+
 impl TempoClipRender {
     #[allow(dead_code)]
     pub(crate) fn new(

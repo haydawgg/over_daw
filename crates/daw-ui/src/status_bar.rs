@@ -38,6 +38,15 @@ impl StatusBar {
         }
     }
 
+    pub(super) fn reset_overruns(&mut self) {
+        self.overrun_baseline = self.seen_overruns;
+        self.overrun_flash = 0.;
+    }
+
+    pub(super) fn overruns_since_reset(&self) -> u64 {
+        self.seen_overruns.saturating_sub(self.overrun_baseline)
+    }
+
     pub(super) fn reset_engine_load(&mut self) {
         self.dsp_load = 0.0;
         self.seen_overruns = 0;
@@ -285,78 +294,25 @@ impl DawApp {
                         }
                         if self.audio_host.is_some() {
                             ui.add_space(10.0);
-                            let overloads = self
-                                .status_bar
-                                .seen_overruns
-                                .saturating_sub(self.status_bar.overrun_baseline);
+                            let overloads = self.status_bar.overruns_since_reset();
                             let dsp_resp = dsp_meter(
                                 ui,
                                 self.status_bar.dsp_load,
                                 overloads,
                                 self.status_bar.overrun_flash > 0.0,
                             );
-                            // Click-to-open engine diagnostics (Feature 5):
-                            // latency/PDC + cache RAM, replacing the old
-                            // click-to-reset-overruns behavior (now a button
-                            // inside the popover).
-                            egui::Popup::menu(&dsp_resp)
-                                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                                .show(|ui| {
-                                    ui.set_min_width(270.0);
-                                    ui.label(theme::heading("Audio Engine & Latency"));
-                                    ui.add_space(4.0);
-                                    if let Some(host) = &self.audio_host {
-                                        let snap = self.latest_telemetry.as_ref();
-                                        let block = snap.map_or(0, |s| s.block_frames);
-                                        let block_ms = f64::from(block) * 1000.0
-                                            / f64::from(host.sample_rate.max(1));
-                                        let pdc = snap.map_or(0, |s| s.output_latency_frames);
-                                        let pdc_ms = f64::from(pdc) * 1000.0
-                                            / f64::from(host.sample_rate.max(1));
-                                        let capped = snap.is_some_and(|s| s.latency_capped);
-
-                                        ui.monospace(format!(
-                                            "Backend   {}\nRate      {} Hz ({} ch)\nBuffer    {} smp ({:.1} ms)\nPDC       {} smp ({:.1} ms){}\nDSP Peak  {:.0}% ({} overruns)",
-                                            host.host_id.name(),
-                                            host.sample_rate,
-                                            host.channels,
-                                            block,
-                                            block_ms,
-                                            pdc,
-                                            pdc_ms,
-                                            if capped { " [CAPPED]" } else { "" },
-                                            self.status_bar.dsp_load * 100.0,
-                                            overloads,
-                                        ));
-                                    }
-                                    ui.separator();
-                                    let used_mb =
-                                        self.audio_cache.resident_bytes() as f64
-                                            / (1024.0 * 1024.0);
-                                    let max_mb =
-                                        self.audio_cache.max_bytes() as f64 / (1024.0 * 1024.0);
-                                    ui.monospace(format!(
-                                        "Audio Cache  {used_mb:.1} / {max_mb:.0} MiB\nPlug-ins     {} mounted",
-                                        self.clap.mounted.len()
-                                    ));
-                                    ui.add_space(4.0);
-                                    ui.horizontal(|ui| {
-                                        if ui
-                                            .add(theme::Button::new("Reset Overruns").small())
-                                            .clicked()
-                                        {
-                                            self.status_bar.overrun_baseline =
-                                                self.status_bar.seen_overruns;
-                                        }
-                                        if ui
-                                            .add(theme::Button::new("Audio Settings…").small())
-                                            .clicked()
-                                        {
-                                            self.show_audio_settings = true;
-                                            ui.close();
-                                        }
-                                    });
-                                });
+                            if dsp_resp.clicked() {
+                                self.reliability.open = true;
+                            }
+                        } else if ui
+                            .add(
+                                theme::Button::new("Offline")
+                                    .small()
+                                    .tooltip("Open session reliability"),
+                            )
+                            .clicked()
+                        {
+                            self.reliability.open = true;
                         }
                         if self.recording.live_input.is_some() {
                             ui.add_space(10.0);
@@ -377,7 +333,7 @@ impl DawApp {
 
     /// Status-bar summary of what is selected in the focused editor.
     fn selection_summary(&self) -> Option<String> {
-        let notes = match self.editor_focus {
+        let notes = match self.focus.editor {
             EditorFocus::PianoRoll => self.piano_roll.selection_summary(&self.project),
             EditorFocus::Mixer => return None,
             EditorFocus::Timeline => None,
@@ -385,8 +341,8 @@ impl DawApp {
         notes.or_else(|| {
             let selection = &self.timeline.selection;
             let (start, end) = clipboard::group_span(&self.project, selection)?;
-            let bar = self.project.transport.time_signature.ticks_per_bar().max(1) as f64;
-            let bars = (end - start) as f64 / bar;
+            let meter = self.project.signature_map();
+            let bars = meter.bars_at(end) - meter.bars_at(start);
             let count = selection.len();
             let noun = if count == 1 { "clip" } else { "clips" };
             let length = if (bars - bars.round()).abs() < 0.01 {
@@ -437,7 +393,7 @@ fn input_meter(ui: &mut egui::Ui, peak: f32) {
 }
 
 /// Status-bar audio engine load: a small bar with the percentage, plus an overload count.
-/// Clicking clears the count.
+/// Clicking opens the session reliability window.
 fn dsp_meter(ui: &mut egui::Ui, load: f32, overloads: u64, flash: bool) -> egui::Response {
     use theme::{palette, role};
     let width = if overloads > 0 { 116.0 } else { 84.0 };
@@ -506,7 +462,7 @@ fn dsp_meter(ui: &mut egui::Ui, load: f32, overloads: u64, flash: bool) -> egui:
     response.on_hover_text(format!(
         "Audio engine load: {:.0}% of each buffer's time (recent peak).\n\
          Above 100% the buffer is late and you may hear a click or dropout.\n\
-         Overloads since cleared: {overloads}. Click to clear.",
+         Overloads since cleared: {overloads}. Click for session reliability.",
         load * 100.0
     ))
 }

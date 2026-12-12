@@ -477,6 +477,15 @@ impl DawApp {
             order.push((daw_core::MASTER_BUS_ID, ClapPluginRole::Effect(index as u8)));
         }
 
+        // Audio safe mode only changes live mounting. Keep saved configs
+        // and their state intact so the next normal restart can restore them.
+        if self.requested_output.safe_mode {
+            desired.retain(|_, cfg| {
+                daw_engine::clap_host::is_builtin_bundle(Path::new(&cfg.bundle_path))
+            });
+            order.retain(|slot| desired.contains_key(slot));
+        }
+
         // Each desired slot can need a SetNode reload plus a sidechain
         // route; each mounted slot can need a bypass command. Reserve for
         // the worst case. The audio thread only frees slots.
@@ -546,6 +555,8 @@ impl DawApp {
                     }
                 })
             {
+                // Identical plug-ins may have traded slots.
+                rec.config.uid = cfg.uid;
                 rec.config.state_blob = cfg.state_blob.clone();
                 // Keep the mounted record's sidechain routing in sync too —
                 // the send loop below routes from rec.config, so live edits

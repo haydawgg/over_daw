@@ -213,10 +213,10 @@ impl DawApp {
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
-                        egui::RichText::new(
-                            "MIDI Learn Mode (Ctrl+M) — Click any highlighted control, \
-                             then turn a hardware knob or key",
-                        )
+                        egui::RichText::new(format!(
+                            "{} — Click any highlighted control, then turn a hardware knob or key",
+                            crate::CommandId::MidiLearn.hint(ui.ctx(), "MIDI Learn Mode")
+                        ))
                         .color(egui::Color32::WHITE),
                     );
                     if let Some(target) = &self.midi_learn_target {
