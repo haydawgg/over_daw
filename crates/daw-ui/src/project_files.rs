@@ -1108,13 +1108,7 @@ impl DawApp {
         match choice {
             "Save" => {
                 if self.recording.session.is_some() {
-                    let before = self.project.clone();
-                    if self.finish_recording(ui_time, true) {
-                        // The committed take is a project edit like any
-                        // other: one undo step + dirty tracking, so a
-                        // cancelled/failed save cannot lose it silently.
-                        self.commit_edit(&before, crate::edit::Sync::NONE);
-                    }
+                    self.finish_recording_as_edit(ui_time);
                     if self.recording.is_finalizing() {
                         self.recording.save_after_finalization = Some(true);
                         return;

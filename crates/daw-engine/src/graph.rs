@@ -2832,6 +2832,34 @@ impl NoteSink for TrackMixer {
     }
 }
 
+const MIDI_CHANNELS: usize = 16;
+const MIDI_SOURCES: usize = MAX_MIDI_IN_PORTS * MIDI_CHANNELS;
+
+/// Each entry holds the mixer slots reached by one input port/channel.
+/// Live synth and CLAP keys are pitch-based on a track, so overlapping
+/// sources share a voice until the last owner releases it.
+type MidiOwners = [u64; MIDI_SOURCES];
+
+/// Returns the slots to release and trigger for this source. A repeated
+/// press by the sole owner still retriggers the key.
+fn change_midi_owners(owners: &mut MidiOwners, source: usize, targets: u64) -> (u64, u64) {
+    let previous = std::mem::take(&mut owners[source]);
+    let others = owners.iter().fold(0, |all, mask| all | mask);
+    owners[source] = targets;
+    (previous & !targets & !others, targets & !others)
+}
+
+fn midi_slots(mut mask: u64) -> impl Iterator<Item = usize> {
+    std::iter::from_fn(move || {
+        if mask == 0 {
+            return None;
+        }
+        let slot = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        Some(slot)
+    })
+}
+
 /// Real-time audio engine driving the sequencer, multi-track mixer, effects, and lock-free IPC.
 pub struct AudioEngine {
     sequencer: Sequencer,
@@ -2855,13 +2883,11 @@ pub struct AudioEngine {
     midi_in_rxs: [Consumer<TaggedMidiEvent>; MAX_MIDI_IN_PORTS],
     consumed_midi_ccs: [[u64; 2]; 16],
     armed_track_id: Arc<AtomicU64>,
-    /// Per-pitch bitmask of mixer channel slots currently holding a live
-    /// note (bit `slot_idx` = `mixer.channels[slot_idx]`).
-    midi_held_mask: [u64; 128],
-    /// Slots that received a live sustain-pedal down (bit `slot_idx`). A
-    /// hardware All-Notes-Off releases the pedal only where live gear or the
-    /// armed target actually latched it, never on sequenced tracks.
-    live_damper_mask: u64,
+    /// Legacy single-track routing applies until the first per-track command.
+    explicit_midi_arming: bool,
+    /// Indexed by pitch, then input port/channel. Allocated off the audio thread.
+    midi_held: Box<[MidiOwners]>,
+    live_damper: MidiOwners,
     telemetry: Arc<SharedTelemetry>,
     garbage_tx: Producer<Garbage>,
     garbage_overflow: [Option<Garbage>; GARBAGE_OVERFLOW_SLOTS],
@@ -2950,17 +2976,13 @@ impl AudioEngine {
         let initial_armed = project
             .tracks
             .iter()
-            .find(|t| t.armed)
-            .or_else(|| project.tracks.first())
-            .map_or(1, |t| t.id);
+            .find(|t| t.armed && t.monitor_input && t.accepts_clips())
+            .map_or(0, |t| t.id);
         engine
             .armed_track_id
             .store(initial_armed, Ordering::Relaxed);
 
         let _ = engine.sequencer.swap_tempo_map(project.tempo_map());
-        engine
-            .mixer
-            .sync_note_fx_tempo(sample_rate, engine.sequencer.bpm());
         engine.mixer.signature = project.transport.time_signature;
         let mv = sanitize_volume(project.master_volume);
         engine.current_master_gain = mv;
@@ -2997,9 +3019,14 @@ impl AudioEngine {
                 // and armed live track as the live one.
                 slot.midi_in_channel = track.midi_input_channel.map(|c| c.min(15));
                 slot.midi_out_channel = track.midi_output_channel.min(15);
-                slot.midi_armed = track.armed;
+                slot.midi_armed = track.armed && track.monitor_input && track.accepts_clips();
             }
         }
+        // Activation creates fresh note-FX clocks. Tick-zero notes schedule
+        // their first arp step before the first modulation block runs.
+        engine
+            .mixer
+            .sync_note_fx_tempo(sample_rate, engine.sequencer.bpm());
         engine.master_mono = project.master_mono;
         engine.master_mono_current = if project.master_mono { 1.0 } else { 0.0 };
         // Snap utility currents to targets so a fresh project starts exact.
@@ -3087,8 +3114,9 @@ impl AudioEngine {
             midi_in_rxs,
             consumed_midi_ccs: [[0; 2]; 16],
             armed_track_id: Arc::clone(&armed_track_id),
-            midi_held_mask: [0; 128],
-            live_damper_mask: 0,
+            explicit_midi_arming: false,
+            midi_held: vec![[0; MIDI_SOURCES]; 128].into_boxed_slice(),
+            live_damper: [0; MIDI_SOURCES],
             telemetry: Arc::clone(&telemetry),
             garbage_tx,
             garbage_overflow: std::array::from_fn(|_| None),
@@ -3683,247 +3711,130 @@ impl AudioEngine {
         }
     }
 
-    /// Tracks that should receive a live event from `port` on `channel`.
-    fn midi_targets(&self, port: u8, channel: u8, out: &mut [u64; MAX_TRACKS]) -> usize {
-        let bit = 1_u8.checked_shl(u32::from(port)).unwrap_or(0);
-        let mut count = 0_usize;
-        for slot in &self.mixer.channels {
-            if slot.in_use
-                && slot.midi_armed
-                && slot.midi_in_port_mask & bit != 0
-                && slot.midi_in_channel.is_none_or(|filter| filter == channel)
-                && slot.track_id != 0
-                && count < out.len()
-                && !out[..count].contains(&slot.track_id)
-            {
-                out[count] = slot.track_id;
-                count += 1;
+    /// Mixer slots monitoring this hardware input.
+    fn midi_targets(&self, port: u8, channel: u8) -> u64 {
+        let bit = 1_u8 << port;
+        let fallback = self.armed_track_id.load(Ordering::Relaxed);
+        let mut use_fallback = !self.explicit_midi_arming;
+        let mut fallback_mask = 0;
+        let mut targets = 0;
+        for (index, slot) in self.mixer.channels.iter().enumerate() {
+            if !slot.in_use {
+                continue;
             }
-        }
-        // The legacy armed-track fallback only applies when no track is
-        // explicitly MIDI-armed at all; otherwise an explicit port/channel
-        // filter must not fall through to the legacy target.
-        let any_midi_armed = self
-            .mixer
-            .channels
-            .iter()
-            .any(|slot| slot.in_use && slot.midi_armed);
-        if count == 0 && !any_midi_armed {
-            let armed = self.armed_track_id.load(Ordering::Relaxed);
-            if armed != 0 {
-                let allowed = self
-                    .mixer
-                    .channels
-                    .iter()
-                    .find(|slot| slot.in_use && slot.track_id == armed)
-                    .is_none_or(|slot| {
-                        slot.midi_in_port_mask & bit != 0
-                            && slot.midi_in_channel.is_none_or(|filter| filter == channel)
-                    });
-                if allowed && count < out.len() {
-                    out[count] = armed;
-                    count += 1;
+            // An explicit filter miss must not fall through to a legacy track.
+            use_fallback &= !slot.midi_armed;
+            if slot.midi_in_port_mask & bit != 0
+                && slot.midi_in_channel.is_none_or(|filter| filter == channel)
+            {
+                if slot.midi_armed {
+                    targets |= 1_u64 << index;
+                }
+                if slot.track_id == fallback {
+                    fallback_mask = 1_u64 << index;
                 }
             }
         }
-        count
+        if use_fallback { fallback_mask } else { targets }
+    }
+
+    fn update_live_key(&mut self, source: usize, pitch: u8, velocity: u8, targets: u64) {
+        let pitch = pitch.min(127);
+        let (off, on) = change_midi_owners(&mut self.midi_held[pitch as usize], source, targets);
+        for slot in midi_slots(off) {
+            let id = self.mixer.channels[slot].track_id;
+            self.mixer.note_off(id, pitch, NoteSource::Live, None);
+        }
+        for slot in midi_slots(on) {
+            let id = self.mixer.channels[slot].track_id;
+            self.mixer
+                .note_on(id, pitch, velocity, NoteSource::Live, None);
+        }
+    }
+
+    fn update_live_pedal(&mut self, source: usize, value: u8, targets: u64) {
+        let (off, on) = change_midi_owners(&mut self.live_damper, source, targets);
+        for slot in midi_slots(off | on) {
+            let id = self.mixer.channels[slot].track_id;
+            let level = if on & (1_u64 << slot) != 0 { value } else { 0 };
+            self.mixer.control_change(id, 64, level, NoteSource::Live);
+        }
+    }
+
+    /// Retire hardware input before disabling monitoring or reusing this
+    /// slot. Sequencer voices on the same track keep playing.
+    fn release_live_slot(&mut self, slot: usize) {
+        let id = self.mixer.channels[slot].track_id;
+        let bit = 1_u64 << slot;
+        let clear = |owners: &mut MidiOwners| {
+            let mut held = false;
+            for mask in owners {
+                held |= *mask & bit != 0;
+                *mask &= !bit;
+            }
+            held
+        };
+        if clear(&mut self.live_damper) {
+            self.mixer.control_change(id, 64, 0, NoteSource::Live);
+        }
+        for (pitch, owners) in self.midi_held.iter_mut().enumerate() {
+            if clear(owners) {
+                self.mixer.note_off(id, pitch as u8, NoteSource::Live, None);
+            }
+        }
     }
 
     fn handle_live_midi(&mut self, port: u8, channel: u8, event: LiveMidiEvent) {
-        let mut targets = [0_u64; MAX_TRACKS];
-        let count = self.midi_targets(port, channel, &mut targets);
+        if usize::from(port) >= MAX_MIDI_IN_PORTS || usize::from(channel) >= MIDI_CHANNELS {
+            return;
+        }
+        let source = usize::from(port) * MIDI_CHANNELS + usize::from(channel);
+        let targets = self.midi_targets(port, channel);
         match event {
             LiveMidiEvent::NoteOn { pitch, velocity } => {
-                let pitch = pitch.min(127);
-                let index = pitch as usize;
-                // Slots that held this pitch but are no longer targets get
-                // a note-off; the mask then records exactly the new holders.
-                let held_mask = self.midi_held_mask[index];
-                let mut new_mask = 0_u64;
-                let mut stale = [0_u64; MAX_TRACKS];
-                let mut stale_count = 0_usize;
-                for (slot_idx, slot) in self.mixer.channels.iter().enumerate() {
-                    if held_mask >> slot_idx & 1 == 0 {
-                        continue;
-                    }
-                    if targets[..count].contains(&slot.track_id) {
-                        new_mask |= 1_u64 << slot_idx;
-                    } else if slot.track_id != 0 && stale_count < stale.len() {
-                        stale[stale_count] = slot.track_id;
-                        stale_count += 1;
-                    }
-                }
-                for &track_id in &stale[..stale_count] {
-                    self.mixer.note_off(track_id, pitch, NoteSource::Live, None);
-                }
-                for &track_id in &targets[..count] {
-                    if let Some(slot_idx) = self
-                        .mixer
-                        .channels
-                        .iter()
-                        .position(|slot| slot.in_use && slot.track_id == track_id)
-                    {
-                        new_mask |= 1_u64.checked_shl(slot_idx as u32).unwrap_or(0);
-                    }
-                    self.mixer
-                        .note_on(track_id, pitch, velocity, NoteSource::Live, None);
-                }
-                self.midi_held_mask[index] = new_mask;
+                self.update_live_key(source, pitch, velocity, targets);
             }
             LiveMidiEvent::NoteOff { pitch } => {
-                let pitch = pitch.min(127);
-                let index = pitch as usize;
-                let held_mask = std::mem::take(&mut self.midi_held_mask[index]);
-                // Release every slot that held the pitch plus every current
-                // target, so disarming a track mid-note cannot hang it.
-                let mut release_mask = held_mask;
-                for &track_id in &targets[..count] {
-                    if let Some(slot_idx) = self
-                        .mixer
-                        .channels
-                        .iter()
-                        .position(|slot| slot.in_use && slot.track_id == track_id)
-                    {
-                        release_mask |= 1_u64.checked_shl(slot_idx as u32).unwrap_or(0);
-                    }
-                }
-                let mut release_ids = [0_u64; MAX_TRACKS];
-                let mut release_count = 0_usize;
-                for (slot_idx, slot) in self.mixer.channels.iter().enumerate() {
-                    if release_mask >> slot_idx & 1 != 0
-                        && slot.track_id != 0
-                        && release_count < release_ids.len()
-                    {
-                        release_ids[release_count] = slot.track_id;
-                        release_count += 1;
-                    }
-                }
-                for &track_id in &release_ids[..release_count] {
-                    self.mixer.note_off(track_id, pitch, NoteSource::Live, None);
-                }
+                self.update_live_key(source, pitch, 0, 0);
             }
             LiveMidiEvent::ControlChange { cc, value } => {
                 let cc = cc.min(127);
-                let consumed = (self.consumed_midi_ccs[usize::from(channel.min(15))]
-                    [usize::from(cc) / 64]
+                let consumed = (self.consumed_midi_ccs[usize::from(channel)][usize::from(cc) / 64]
                     >> (cc % 64))
                     & 1
                     != 0;
                 if consumed {
                     return;
                 }
-                if cc == 64 && value < 64 {
-                    // Pedal-up reaches every in-use track: a key released
-                    // under sustain is no longer in the held mask, and
-                    // switching armed tracks while holding the pedal must
-                    // not leave the originating track's damper latched.
-                    let mut all_ids = [0_u64; MAX_TRACKS];
-                    let mut all_count = 0_usize;
-                    for slot in &self.mixer.channels {
-                        if slot.in_use && slot.track_id != 0 && all_count < all_ids.len() {
-                            all_ids[all_count] = slot.track_id;
-                            all_count += 1;
-                        }
-                    }
-                    for &track_id in &all_ids[..all_count] {
-                        self.mixer.control_change(track_id, 64, 0, NoteSource::Live);
-                    }
-                    self.live_damper_mask = 0;
-                } else if cc == 64 {
-                    // Pedal-down: current targets plus every track still
-                    // holding a live note.
-                    let mut broadcast = targets;
-                    let mut broadcast_count = count;
-                    let mut push = |track_id: u64| {
-                        if track_id != 0
-                            && broadcast_count < broadcast.len()
-                            && !broadcast[..broadcast_count].contains(&track_id)
-                        {
-                            broadcast[broadcast_count] = track_id;
-                            broadcast_count += 1;
-                        }
+                if cc == 64 {
+                    // Include keys held before a filter change. Remember
+                    // pedal owners even after the physical key is lifted.
+                    let recipients = if value >= 64 {
+                        self.midi_held
+                            .iter()
+                            .fold(targets, |mask, row| mask | row[source])
+                    } else {
+                        0
                     };
-                    for (slot_idx, slot) in self.mixer.channels.iter().enumerate() {
-                        if self
-                            .midi_held_mask
-                            .iter()
-                            .any(|mask| mask >> slot_idx & 1 != 0)
-                        {
-                            push(slot.track_id);
-                        }
-                    }
-                    for &track_id in &broadcast[..broadcast_count] {
-                        self.mixer
-                            .control_change(track_id, cc, value, NoteSource::Live);
-                        if let Some(slot_index) = self
-                            .mixer
-                            .channels
-                            .iter()
-                            .position(|slot| slot.in_use && slot.track_id == track_id)
-                        {
-                            self.live_damper_mask |=
-                                1_u64.checked_shl(slot_index as u32).unwrap_or(0);
-                        }
-                    }
+                    self.update_live_pedal(source, value, recipients);
                 } else {
-                    for &track_id in &targets[..count] {
-                        self.mixer
-                            .control_change(track_id, cc, value, NoteSource::Live);
+                    for slot in midi_slots(targets) {
+                        let id = self.mixer.channels[slot].track_id;
+                        self.mixer.control_change(id, cc, value, NoteSource::Live);
                     }
                 }
             }
             LiveMidiEvent::PitchBend(bend) => {
-                for &track_id in &targets[..count] {
-                    self.mixer.pitch_bend(track_id, bend, NoteSource::Live);
+                for slot in midi_slots(targets) {
+                    let id = self.mixer.channels[slot].track_id;
+                    self.mixer.pitch_bend(id, bend, NoteSource::Live);
                 }
             }
             LiveMidiEvent::AllNotesOff => {
-                // Release the live pedal only on slots that actually latched
-                // it (or are targets of this panic). A sequenced instrument
-                // with its own clip-automated CC 64 must keep sustaining.
-                let mut pedal_mask = self.live_damper_mask;
-                for &track_id in &targets[..count] {
-                    if let Some(slot_index) = self
-                        .mixer
-                        .channels
-                        .iter()
-                        .position(|slot| slot.in_use && slot.track_id == track_id)
-                    {
-                        pedal_mask |= 1_u64.checked_shl(slot_index as u32).unwrap_or(0);
-                    }
-                }
-                let mut pedal_ids = [0_u64; MAX_TRACKS];
-                let mut pedal_count = 0_usize;
-                for (slot_index, slot) in self.mixer.channels.iter().enumerate() {
-                    if pedal_mask >> slot_index & 1 != 0
-                        && slot.in_use
-                        && slot.track_id != 0
-                        && pedal_count < pedal_ids.len()
-                    {
-                        pedal_ids[pedal_count] = slot.track_id;
-                        pedal_count += 1;
-                    }
-                }
-                for &track_id in &pedal_ids[..pedal_count] {
-                    self.mixer.control_change(track_id, 64, 0, NoteSource::Live);
-                }
-                self.live_damper_mask = 0;
-                for (pitch, mask) in self.midi_held_mask.iter_mut().enumerate() {
-                    let held_mask = std::mem::take(mask);
-                    let mut held_ids = [0_u64; MAX_TRACKS];
-                    let mut held_count = 0_usize;
-                    for (slot_idx, slot) in self.mixer.channels.iter().enumerate() {
-                        if held_mask >> slot_idx & 1 != 0
-                            && slot.track_id != 0
-                            && held_count < held_ids.len()
-                        {
-                            held_ids[held_count] = slot.track_id;
-                            held_count += 1;
-                        }
-                    }
-                    for &track_id in &held_ids[..held_count] {
-                        self.mixer
-                            .note_off(track_id, pitch as u8, NoteSource::Live, None);
+                self.update_live_pedal(source, 0, 0);
+                for pitch in 0..self.midi_held.len() {
+                    if self.midi_held[pitch][source] != 0 {
+                        self.update_live_key(source, pitch as u8, 0, 0);
                     }
                 }
             }
@@ -3945,8 +3856,8 @@ impl AudioEngine {
                     self.mixer.note_off(track_id, pitch, NoteSource::Live, None);
                 }
                 Command::AllNotesOff => {
-                    self.midi_held_mask.fill(0);
-                    self.live_damper_mask = 0;
+                    self.midi_held.fill([0; MIDI_SOURCES]);
+                    self.live_damper.fill(0);
                     self.mixer.all_notes_off();
                 }
                 Command::SetPlaying(playing) => {
@@ -4058,11 +3969,8 @@ impl AudioEngine {
                         .channels
                         .iter()
                         .position(|slot| slot.in_use && slot.track_id == track_id)
-                        && let Some(bit) = 1_u64.checked_shl(slot_idx as u32)
                     {
-                        for held in &mut self.midi_held_mask {
-                            *held &= !bit;
-                        }
+                        self.release_live_slot(slot_idx);
                     }
                     self.mixer.remove_track(track_id);
                     let (old_inst, old_fx) = self.mixer.clap_rack.take_track(track_id);
@@ -4116,8 +4024,17 @@ impl AudioEngine {
                         .set_instrument_midi_channel(track_id, channel.min(15));
                 }
                 Command::SetTrackMidiArmed { track_id, armed } => {
-                    if let Some(slot) = self.mixer.find_slot_mut(track_id) {
-                        slot.midi_armed = armed;
+                    self.explicit_midi_arming = true;
+                    if let Some(index) = self
+                        .mixer
+                        .channels
+                        .iter()
+                        .position(|slot| slot.in_use && slot.track_id == track_id)
+                    {
+                        if self.mixer.channels[index].midi_armed && !armed {
+                            self.release_live_slot(index);
+                        }
+                        self.mixer.channels[index].midi_armed = armed;
                     }
                 }
                 Command::SetConsumedMidiCcs { mask_by_channel } => {
@@ -5643,6 +5560,173 @@ mod tests {
         packets
     }
 
+    fn send_hardware_event(
+        engine: &mut AudioEngine,
+        channels: &mut EngineChannels,
+        (port_index, channel): (u8, u8),
+        event: LiveMidiEvent,
+    ) -> Vec<(u8, [u8; 3], u8)> {
+        channels.midi_in_txs[usize::from(port_index)]
+            .push(TaggedMidiEvent {
+                port_index,
+                channel,
+                event,
+            })
+            .unwrap();
+        assert_no_alloc(|| engine.render_interleaved_f32(&mut [0.0; 128], 2));
+        drain_midi_out_packets(channels)
+    }
+
+    #[test]
+    fn equal_live_pitches_keep_their_input_port_and_channel_in_both_release_orders() {
+        let mut project = Project::demo_4bar();
+        let tracks = [project.tracks[0].id, project.add_track("Second").unwrap()];
+        for other in [(1, 0), (0, 1), (1, 1)] {
+            let sources = [(0, 0), other];
+            let (mut engine, mut channels) = AudioEngine::from_project_live(48_000, &project);
+            for (i, &track_id) in tracks.iter().enumerate() {
+                for cmd in [
+                    Command::SetTrackMidiArmed {
+                        track_id,
+                        armed: true,
+                    },
+                    Command::SetTrackMidiInput {
+                        track_id,
+                        port_mask: 1 << sources[i].0,
+                        channel: Some(sources[i].1),
+                    },
+                    Command::SetTrackMidiOutput {
+                        track_id,
+                        port_index: Some(i as u8),
+                        channel: i as u8,
+                    },
+                ] {
+                    channels.cmd_tx.push(cmd).unwrap();
+                }
+            }
+            for release_order in [[0, 1], [1, 0]] {
+                for (i, &source) in sources.iter().enumerate() {
+                    let sent = send_hardware_event(
+                        &mut engine,
+                        &mut channels,
+                        source,
+                        LiveMidiEvent::NoteOn {
+                            pitch: 60,
+                            velocity: 100,
+                        },
+                    );
+                    assert_eq!(sent, [(i as u8, [0x90 | i as u8, 60, 100], 3)]);
+                }
+                for i in release_order {
+                    let sent = send_hardware_event(
+                        &mut engine,
+                        &mut channels,
+                        sources[i],
+                        LiveMidiEvent::NoteOff { pitch: 60 },
+                    );
+                    assert_eq!(sent, [(i as u8, [0x80 | i as u8, 60, 0], 3)]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shared_live_key_and_pedal_survive_another_sources_all_notes_off() {
+        let project = Project::demo_4bar();
+        let (mut engine, mut channels) = AudioEngine::from_project_live(48_000, &project);
+        channels
+            .cmd_tx
+            .push(Command::SetTrackMidiOutput {
+                track_id: project.tracks[0].id,
+                port_index: Some(0),
+                channel: 0,
+            })
+            .unwrap();
+        let mut send = |input, event| send_hardware_event(&mut engine, &mut channels, input, event);
+        let key = LiveMidiEvent::NoteOn {
+            pitch: 60,
+            velocity: 110,
+        };
+        let pedal = LiveMidiEvent::ControlChange { cc: 64, value: 127 };
+        assert_eq!(send((0, 0), key), [(0, [0x90, 60, 110], 3)]);
+        assert_eq!(send((0, 0), pedal), [(0, [0xb0, 64, 127], 3)]);
+        assert!(send((1, 1), key).is_empty());
+        assert!(send((1, 1), pedal).is_empty());
+        assert!(send((0, 0), LiveMidiEvent::AllNotesOff).is_empty());
+        assert_eq!(
+            send((1, 1), LiveMidiEvent::AllNotesOff),
+            [(0, [0xb0, 64, 0], 3), (0, [0x80, 60, 0], 3)]
+        );
+    }
+
+    #[test]
+    fn disabling_midi_monitoring_releases_only_live_keys_and_blocks_fallback() {
+        let mut project = Project::demo_4bar();
+        let track_id = project.tracks[0].id;
+        project.tracks[0].monitor_input = false;
+        project.tracks[0].clips.clear();
+        let clip = project.add_clip(track_id, "Drone", 0, 15_360).unwrap();
+        project
+            .add_note(track_id, clip, 48, 110, 0, 15_360)
+            .unwrap();
+        let (mut engine, mut channels) = AudioEngine::from_project_live(48_000, &project);
+        channels
+            .cmd_tx
+            .push(Command::SetTrackMidiOutput {
+                track_id,
+                port_index: Some(0),
+                channel: 0,
+            })
+            .unwrap();
+        let key = LiveMidiEvent::NoteOn {
+            pitch: 60,
+            velocity: 100,
+        };
+        assert!(send_hardware_event(&mut engine, &mut channels, (0, 0), key).is_empty());
+        assert_eq!(engine.active_voice_count(), 0);
+        channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+        channels
+            .cmd_tx
+            .push(Command::SetTrackMidiArmed {
+                track_id,
+                armed: true,
+            })
+            .unwrap();
+        let sent = send_hardware_event(&mut engine, &mut channels, (0, 0), key);
+        assert!(sent.contains(&(0, [0x90, 60, 100], 3)));
+        assert_eq!(engine.active_voice_count(), 2);
+        channels.armed_track_id.store(track_id, Ordering::Relaxed);
+        channels
+            .cmd_tx
+            .push(Command::SetTrackMidiArmed {
+                track_id,
+                armed: false,
+            })
+            .unwrap();
+        let sent = send_hardware_event(&mut engine, &mut channels, (0, 0), key);
+        assert_eq!(sent, [(0, [0x80, 60, 0], 3)]);
+        let mut out = [0.0; 1024];
+        for _ in 0..96 {
+            engine.render_interleaved_f32(&mut out, 2);
+        }
+        assert_eq!(
+            engine.active_voice_count(),
+            1,
+            "the sequenced drone continues"
+        );
+        channels
+            .cmd_tx
+            .push(Command::SetTrackMidiArmed {
+                track_id,
+                armed: true,
+            })
+            .unwrap();
+        assert_eq!(
+            send_hardware_event(&mut engine, &mut channels, (0, 0), key),
+            [(0, [0x90, 60, 100], 3)]
+        );
+    }
+
     #[test]
     fn sustain_pedal_up_after_switching_armed_track_reaches_old_track() {
         let mut project = Project::demo_4bar();
@@ -6752,6 +6836,66 @@ mod tests {
             slot.mod_runtime[0].env, 0.0,
             "deleted-source follower stays silent despite the track sounding"
         );
+    }
+
+    #[test]
+    fn cold_start_arp_uses_the_project_tempo_for_tick_zero_notes() {
+        let mut project = Project::demo_4bar();
+        let track_id = project.tracks[0].id;
+        let clip = project.tracks[0].clips[0].id;
+        project.tracks[0].clips[0].notes.clear();
+        for pitch in [60, 64] {
+            project
+                .add_note(track_id, clip, pitch, 110, 0, 7_680)
+                .unwrap();
+        }
+        project.tracks[0].note_fx = vec![NoteFxConfig::Arpeggiator {
+            enabled: true,
+            rate: daw_core::GridDivision::Eighth,
+            mode: daw_core::ArpMode::Up,
+            octaves: 1,
+            gate: 0.9,
+        }];
+        for (bpm, step_frames) in [(60.0, 24_000_usize), (120.0, 12_000)] {
+            project.transport.bpm = bpm;
+            let render_steps = |reset_tempo: bool| {
+                let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+                if reset_tempo {
+                    channels.cmd_tx.push(Command::SetBpm(bpm)).unwrap();
+                }
+                channels
+                    .cmd_tx
+                    .push(Command::SetTrackMidiOutput {
+                        track_id,
+                        port_index: Some(0),
+                        channel: 0,
+                    })
+                    .unwrap();
+                channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+                let mut notes = Vec::new();
+                for frame in (0..=step_frames * 2).step_by(CONTROL_BLOCK_FRAMES) {
+                    let mut out = [0.0; CONTROL_BLOCK_FRAMES * 2];
+                    assert_no_alloc(|| engine.render_interleaved_f32(&mut out, 2));
+                    while let Ok(packet) = channels.midi_out_rx.pop() {
+                        if packet.bytes[0] == 0x90 {
+                            notes.push((frame, packet.bytes[1]));
+                        }
+                    }
+                }
+                notes
+            };
+            let cold = render_steps(false);
+            assert_eq!(cold, render_steps(true), "cold start at {bpm} BPM");
+            let block = |sample: usize| (sample - 1) / CONTROL_BLOCK_FRAMES * CONTROL_BLOCK_FRAMES;
+            assert_eq!(
+                cold,
+                [
+                    (0, 60),
+                    (block(step_frames), 64),
+                    (block(2 * step_frames), 60)
+                ]
+            );
+        }
     }
 
     #[test]

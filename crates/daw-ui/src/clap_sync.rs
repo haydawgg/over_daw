@@ -283,23 +283,34 @@ impl DawApp {
     /// (see `LoadedClapPlugin::save_state_if_dirty`) into the project. Cheap
     /// when nothing changed: no `save_state` call, no blob copy.
     pub(crate) fn snapshot_clap_states_into_project(&mut self) -> Vec<ClapStateSaveFailure> {
-        self.snapshot_clap_states(false)
+        self.snapshot_clap_states(false, None)
     }
 
     /// Like [`Self::snapshot_clap_states_into_project`] but saves every
     /// mounted plug-in, for durable writes (save, recovery, export, render)
     /// that must not trust plug-ins to report `mark_dirty`.
     pub(crate) fn snapshot_all_clap_states_into_project(&mut self) -> Vec<ClapStateSaveFailure> {
-        self.snapshot_clap_states(true)
+        self.snapshot_clap_states(true, None)
     }
 
-    fn snapshot_clap_states(&mut self, force: bool) -> Vec<ClapStateSaveFailure> {
+    /// Capture every participating slot, including plug-ins that never signal dirty.
+    /// Track renders and copies bypass the master and unrelated tracks.
+    pub(crate) fn capture_track_states(&mut self, ids: &[u64]) -> bool {
+        let failures = self.snapshot_clap_states(true, Some(ids));
+        !self.poll_snapshot_failed(&failures)
+    }
+
+    fn snapshot_clap_states(
+        &mut self,
+        force: bool,
+        tracks: Option<&[u64]>,
+    ) -> Vec<ClapStateSaveFailure> {
         let mut failures = Vec::new();
         // Read every slot first and write back only the blobs that changed, so tracks
         // still shared with undo snapshots are not copied for nothing.
         let mut changes = Vec::new();
         for (track_index, track) in self.project.tracks.iter().enumerate() {
-            if track.is_frozen() {
+            if track.is_frozen() || tracks.is_some_and(|ids| !ids.contains(&track.id)) {
                 continue;
             }
             let effects = track
@@ -324,6 +335,14 @@ impl DawApp {
                     continue;
                 }
                 let Some(loaded) = self.clap.instances.get_mut(&rec.instance_id) else {
+                    // A mounted instance may be between deactivation and
+                    // restart. Its current sound cannot be captured yet.
+                    if tracks.is_some() {
+                        failures.push(ClapStateSaveFailure {
+                            plugin_id: cfg.plugin_id.clone(),
+                            error: "plug-in unavailable during state capture".to_owned(),
+                        });
+                    }
                     continue;
                 };
                 let result = save_if_needed(loaded, force).map(|r| r.map_err(|e| e.to_string()));
@@ -347,6 +366,9 @@ impl DawApp {
             if let Some(cfg) = cfg {
                 cfg.state_blob = blob;
             }
+        }
+        if tracks.is_some() {
+            return failures;
         }
         // Master-bus inserts snapshot into master_effects the same way.
         let mut master_changes = Vec::new();

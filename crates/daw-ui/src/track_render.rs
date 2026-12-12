@@ -113,7 +113,10 @@ impl DawApp {
         }
 
         self.flush_midi_learn_gesture();
-        self.snapshot_all_clap_states_into_project();
+        let ids = daw_engine::export::audible_dependency_ids(&self.project, &[track_id]);
+        if !self.capture_track_states(&ids) {
+            return false;
+        }
         let project = self.project.clone();
         let source = project.track(track_id).expect("checked track").clone();
         let origin = self.current_project_path.clone();
@@ -122,7 +125,7 @@ impl DawApp {
                 .as_ref()
                 .map_or(48_000, |host| host.sample_rate),
         );
-        let dependencies = render_dependencies(&project, track_id);
+        let dependencies = render_dependencies(&project, &ids);
         let (send, result) = mpsc::channel();
         self.track_render = Some(TrackRenderJob {
             source,
@@ -156,13 +159,17 @@ impl DawApp {
                 return;
             }
         };
-        self.snapshot_clap_states_into_project();
         let track_id = job.source.id;
+        let ids = daw_engine::export::audible_dependency_ids(&self.project, &[track_id]);
+        if !self.capture_track_states(&ids) {
+            return;
+        }
         if self.project.track(track_id) != Some(&job.source)
-            || job
-                .dependencies
-                .iter()
-                .any(|dependency| self.project.track(dependency.id) != Some(dependency))
+            || ids.len() != job.dependencies.len()
+            || job.dependencies.iter().any(|dependency| {
+                !ids.contains(&dependency.id)
+                    || self.project.track(dependency.id) != Some(dependency)
+            })
             || self.project.tempo_map() != job.tempo
             || self.project.transport.time_signature != job.signature
             || self
@@ -326,9 +333,9 @@ impl DawApp {
 /// Snapshots every track in `track_id`'s audible closure (the track plus
 /// its transitive bus/send/sidechain dependencies) so a finished render
 /// can be discarded if any of them changed while it ran.
-fn render_dependencies(project: &Project, track_id: u64) -> Vec<Track> {
-    daw_engine::export::audible_dependency_ids(project, &[track_id])
-        .into_iter()
+fn render_dependencies(project: &Project, ids: &[u64]) -> Vec<Track> {
+    ids.iter()
+        .copied()
         .filter_map(|id| project.track(id).cloned())
         .collect()
 }
@@ -373,6 +380,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unavailable_plugin_blocks_only_renders_that_depend_on_it() {
+        let mut app = DawApp::new();
+        app.project = Project::demo_4bar();
+        let tapped = app.project.tracks[0].id;
+        let key = app.project.add_track("Key").unwrap();
+        let cfg = daw_core::ClapPluginConfig {
+            plugin_id: "test.instrument".into(),
+            ..Default::default()
+        };
+        app.project.track_mut(key).unwrap().clap_instrument = Some(cfg.clone());
+        app.clap.mounted.insert(
+            (key, daw_engine::clap_host::ClapPluginRole::Instrument),
+            crate::MountedClapRecord {
+                instance_id: 700,
+                config: cfg,
+                initial_state: None,
+            },
+        );
+        assert!(app.capture_track_states(&[tapped]));
+        app.project.track_mut(tapped).unwrap().clap_effects = vec![daw_core::ClapPluginConfig {
+            sidechain_track_id: Some(key),
+            ..Default::default()
+        }];
+        for mode in [TrackRenderMode::Freeze, TrackRenderMode::Bounce] {
+            app.request_track_render(TrackRenderAction::Render(tapped, mode), 0.0);
+            assert!(app.track_render.is_none());
+            assert!(
+                app.clap
+                    .error
+                    .as_deref()
+                    .unwrap()
+                    .contains("test.instrument")
+            );
+            assert!(app.is_dirty);
+        }
+    }
+
+    #[test]
     fn freeze_result_is_discarded_when_sidechain_source_changes() {
         // The tapped track's sidechain compressor bakes the source
         // track's signal into the render. Editing only that source track
@@ -398,7 +443,10 @@ mod tests {
             vec![0.0; 16],
             Vec::new(),
         ));
-        let dependencies = render_dependencies(&app.project, tapped_id);
+        let dependencies = render_dependencies(
+            &app.project,
+            &daw_engine::export::audible_dependency_ids(&app.project, &[tapped_id]),
+        );
         assert!(
             dependencies.iter().any(|track| track.id == sidechain_id),
             "sidechain source is part of the tapped render's closure"
@@ -452,7 +500,10 @@ mod tests {
             ];
         }
         let source = daw_core::Track::clone(app.project.track(source_id).unwrap());
-        let dependencies = render_dependencies(&app.project, source_id);
+        let dependencies = render_dependencies(
+            &app.project,
+            &daw_engine::export::audible_dependency_ids(&app.project, &[source_id]),
+        );
         let dir = tempfile::tempdir().unwrap();
         let file = tempfile::NamedTempFile::new_in(dir.path())
             .unwrap()
@@ -578,7 +629,10 @@ mod tests {
             )
             .unwrap();
             let audio = decode_audio_file(&file).unwrap();
-            let dependencies = render_dependencies(&app.project, source.id);
+            let dependencies = render_dependencies(
+                &app.project,
+                &daw_engine::export::audible_dependency_ids(&app.project, &[source.id]),
+            );
             let (sender, result) = mpsc::channel();
             sender.send(Ok(RenderedTrack { file, audio })).ok().unwrap();
             app.track_render = Some(TrackRenderJob {
