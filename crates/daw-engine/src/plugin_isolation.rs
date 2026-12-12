@@ -25,13 +25,22 @@ const DELAY_QUANTA: u64 = 2;
 pub const STALL_AFTER_MISSES: u32 = 3;
 
 /// An event relative to the start of the supplied audio slice.
+///
+/// `a`/`b` are unsigned: pitch/velocity/CC numbers, a pitch bend encoded
+/// as its `i32` bit pattern, or a full `u32` CLAP parameter ID for
+/// `EVENT_PARAM`/`EVENT_PARAM_MOD` (IDs are `u32` in CLAP and must not be
+/// clamped to `i32`). `value` is `f64` for the same reason: parameter
+/// values/automation amounts keep their host-side precision end to end.
+/// `note_id` carries the sequenced note identity for note on/off so the
+/// child allocates and later matches the same voices as the parent.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct IsolationEvent {
     pub sample_offset: u32,
     pub kind: u32,
-    pub a: i32,
-    pub b: i32,
-    pub value: f32,
+    pub a: u32,
+    pub b: u32,
+    pub value: f64,
+    pub note_id: Option<u64>,
 }
 
 pub const EVENT_NOTE_ON: u32 = 1;
@@ -45,6 +54,10 @@ pub const EVENT_RESET: u32 = 6;
 pub const EVENT_CC: u32 = 7;
 /// Non-destructive parameter modulation (`a` = param id, `value` = amount).
 pub const EVENT_PARAM_MOD: u32 = 8;
+/// Lifecycle sync (`a` = bypassed 0/1): the child mirrors the parent's
+/// bypass state so in-flight blocks and the resume after unbypassing
+/// cannot resurrect stale notes/events.
+pub const EVENT_BYPASS: u32 = 9;
 
 pub(crate) struct Events {
     items: [IsolationEvent; MAX_EVENTS],
