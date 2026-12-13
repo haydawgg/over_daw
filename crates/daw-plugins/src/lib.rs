@@ -724,6 +724,31 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn limiter_ceiling_drop_mid_stream_never_overshoots() {
+        let mut params = defaults::<Limiter>();
+        params[1] = 0.0; // 0 dB ceiling initially
+        let mut limiter = Limiter::new(SR, 512);
+
+        // Warm up the delay line and gain ring with a full-scale signal at 0 dB ceiling.
+        let mut pre_l = vec![1.0_f32; 1024];
+        let mut pre_r = vec![-1.0_f32; 1024];
+        assert_no_alloc(|| limiter.render(&params, &mut pre_l, &mut pre_r));
+
+        // Automate Ceiling abruptly down to -6 dB: no sample in the lookahead
+        // transition window may exceed the new ceiling.
+        params[1] = -6.0;
+        let new_ceiling = crate::dsp::db_to_gain(-6.0);
+        let mut post_l = vec![1.0_f32; 1024];
+        let mut post_r = vec![-1.0_f32; 1024];
+        assert_no_alloc(|| limiter.render(&params, &mut post_l, &mut post_r));
+        let peak_out = peak(&post_l).max(peak(&post_r));
+        assert!(
+            peak_out <= new_ceiling + 1e-6,
+            "limiter overshot new ceiling after step-down: {peak_out} > {new_ceiling}"
+        );
+    }
     #[test]
     fn ping_pong_delay_bounces_mono_impulse_between_channels() {
         let mut params = defaults::<Delay>();

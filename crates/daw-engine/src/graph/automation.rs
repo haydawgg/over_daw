@@ -79,6 +79,9 @@ impl TrackMixer {
                     0 => 0,
                     n => {
                         let fx = usize::from(n - 1);
+                        if fx >= daw_core::MAX_TRACK_EFFECTS {
+                            continue;
+                        }
                         // The insert's main audio is also delayed by the
                         // cumulative sidechain main-path delay in effect
                         // before it, so its automation must read the lane
@@ -135,6 +138,9 @@ impl TrackMixer {
                 continue;
             }
             let effect_index = usize::from(param.slot - 1);
+            if effect_index >= daw_core::MAX_TRACK_EFFECTS {
+                continue;
+            }
             let delay = total_latency
                 + self
                     .clap_rack

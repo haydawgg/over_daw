@@ -65,6 +65,14 @@ impl ClapPluginRack {
         })
     }
 
+    /// Whether the node currently mounted at `(track_id, role)` runs out-of-process.
+    pub(crate) fn is_node_isolated(&self, track_id: u64, role: ClapPluginRole) -> bool {
+        self.find_slot(track_id)
+            .and_then(|slot| slot.node(role))
+            .and_then(Option::as_ref)
+            .is_some_and(|node| node.is_isolated())
+    }
+
     /// Failed-start bitmask for `track_id` (see `ClapTrackSlot::failed_mask`).
     pub(crate) fn failed_mask(&self, track_id: u64) -> u32 {
         self.find_slot(track_id)

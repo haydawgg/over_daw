@@ -163,8 +163,8 @@ impl LoadedClapPlugin {
     /// stand in for the child when writing a project or user preset.
     pub fn child_exited(&self) -> bool {
         self.instance.access_shared_handler(|h| {
-            h.child_state
-                .get()
+            h.child_state()
+                .as_ref()
                 .is_some_and(crate::child_host::ChildState::crashed)
         })
     }
@@ -175,7 +175,7 @@ impl LoadedClapPlugin {
     pub fn save_state(&mut self) -> Result<Vec<u8>, ClapHostError> {
         if let Some(child) = self
             .instance
-            .access_shared_handler(|h| h.child_state.get().cloned())
+            .access_shared_handler(OverDawSharedHandler::child_state)
         {
             let state = child.save(std::time::Duration::from_millis(250)).ok_or_else(|| {
                 ClapHostError::State(if child.crashed() {
@@ -214,7 +214,7 @@ impl LoadedClapPlugin {
         // just the shadow would leave the audible child on the old preset.
         if self
             .instance
-            .access_shared_handler(|h| h.child_state.get().is_some())
+            .access_shared_handler(|h| h.child_state().is_some())
         {
             return Err(ClapHostError::State(
                 "reload the isolated instance".to_owned(),
@@ -314,8 +314,7 @@ impl LoadedClapPlugin {
         // A partial quantum is normal during playback. Delay background
         // capture until the child confirms it, but reject forced saves.
         if self.instance.access_shared_handler(|h| {
-            h.child_state
-                .get()
+            h.child_state()
                 .is_some_and(|child| !child.crashed() && child.edit_pending())
         }) {
             return None;
@@ -360,7 +359,7 @@ impl LoadedClapPlugin {
         // The native window would edit only the inactive shadow. Keep
         // isolated edits on the generic controls that reach child audio.
         let gui = self.instance.access_shared_handler(|h| {
-            if h.child_state.get().is_some() {
+            if h.child_state().is_some() {
                 return None;
             }
             h.gui.get().copied().flatten()
@@ -573,6 +572,10 @@ impl LoadedClapPlugin {
 
     /// Safely stops and deactivates a returned [`ClapAudioNode`] associated with this instance.
     pub fn deactivate_node(&mut self, node: Box<ClapAudioNode>) {
+        if node.is_isolated() {
+            self.instance
+                .access_shared_handler(OverDawSharedHandler::clear_child_state);
+        }
         let stopped = node.into_stopped();
         self.instance.deactivate(stopped);
     }

@@ -290,6 +290,12 @@ impl AudioEngine {
         self.mixer.clap_rack.first_failed_plugin()
     }
 
+    /// Whether the CLAP node mounted at `(track_id, role)` runs isolated.
+    #[must_use]
+    pub fn is_clap_node_isolated(&self, track_id: u64, role: ClapPluginRole) -> bool {
+        self.mixer.clap_rack.is_node_isolated(track_id, role)
+    }
+
     /// Total plug-in latency along the longest path, measured with a
     /// zero stale-tap term so it depends only on plug-in latencies (and
     /// partition-independent sidechain main delays), never on render

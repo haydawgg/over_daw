@@ -139,7 +139,12 @@ impl Kernel for Limiter {
     }
 
     fn render(&mut self, params: &[f32], left: &mut [f32], right: &mut [f32]) {
-        let ceiling = db_to_gain(params[CEILING]);
+        let ceiling_db = if params[CEILING].is_finite() {
+            params[CEILING].clamp(-12.0, 0.0)
+        } else {
+            -0.3
+        };
+        let ceiling = db_to_gain(ceiling_db);
         let release_coeff = smoothing_coefficient(params[RELEASE] * 0.001, self.sample_rate);
         let soft = params[SOFT_CLIP] >= 0.5;
         let delay_len = self.delay.len();
@@ -189,8 +194,10 @@ impl Kernel for Limiter {
             let read_pos = (self.write_pos + delay_len - self.lookahead) % delay_len;
             let (delayed_l, delayed_r) = self.delay[read_pos];
             self.write_pos = (self.write_pos + 1) % delay_len;
-            *l = delayed_l * self.gain;
-            *r = delayed_r * self.gain;
+            // Brickwall cap: stepping Ceiling down mid-stream outpaces the
+            // lookahead-averaged gain ring for up to one lookahead window.
+            *l = (delayed_l * self.gain).clamp(-ceiling, ceiling);
+            *r = (delayed_r * self.gain).clamp(-ceiling, ceiling);
         }
     }
 }

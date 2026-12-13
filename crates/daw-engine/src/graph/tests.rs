@@ -5703,6 +5703,40 @@ fn group_insert_automation_reads_at_track_latency() {
 }
 
 #[test]
+fn apply_automation_ignores_out_of_bounds_slot_without_allocating_or_panicking() {
+    use daw_core::{AutomationPoint, ParamAutomation, TrackAutomation};
+
+    let project = Project::demo_4bar();
+    let track_id = project.tracks[0].id;
+    let (mut engine, _ch) = AudioEngine::from_project(48_000, &project);
+    let point = vec![AutomationPoint {
+        tick: 0,
+        value: 0.5,
+        curve: 0.0,
+    }];
+    let bad_param = ParamAutomation {
+        slot: 255,
+        param_id: 1,
+        points: point,
+        ..Default::default()
+    };
+    let lanes = [TrackAutomation {
+        track_id,
+        volume: Vec::new(),
+        pan: Vec::new(),
+        sends: Vec::new(),
+        params: vec![bad_param.clone()],
+    }];
+    let master_params = [bad_param];
+    assert_no_alloc(|| {
+        engine.mixer.apply_automation(&lanes, |delay| delay);
+        engine
+            .mixer
+            .apply_master_automation(&master_params, |delay| delay);
+    });
+}
+
+#[test]
 fn note_fx_clap_instrument_notes_release_on_stop() {
     // Regression test (audit #5 / test #1): arpeggiated notes into a
     // CLAP instrument must receive note-offs on stop (no stuck notes).

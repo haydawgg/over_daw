@@ -1342,6 +1342,7 @@ fn isolated_node_matches_direct_and_survives_child_kill() {
     );
 
     // Kill the actual child without setting the parent's crash flag.
+    assert!(!iso.processing_failed());
     iso.isolated.as_ref().expect("backend").simulate_exit();
     let mut out_l = [0.5_f32; 64];
     let mut out_r = [0.5_f32; 64];
@@ -1354,6 +1355,8 @@ fn isolated_node_matches_direct_and_survives_child_kill() {
         iso.process_block(&[0.25; 64], &[-0.25; 64], &mut out_l, &mut out_r, 64, None);
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
+    // One more block after failure detection exercises the dry-passthrough fallback.
+    iso.process_block(&[0.25; 64], &[-0.25; 64], &mut out_l, &mut out_r, 64, None);
     assert_eq!(out_l, [0.25; 64]);
     assert_eq!(out_r, [-0.25; 64]);
     assert_eq!(iso.latency(), 0);

@@ -10,7 +10,7 @@ pub struct OverDawSharedHandler {
     pub(super) callback_requested: AtomicBool,
     pub(super) flush_requested: AtomicBool,
     pub(super) params_applied: AtomicBool,
-    pub(super) child_state: OnceLock<crate::child_host::ChildState>,
+    pub(super) child_state: std::sync::Mutex<Option<crate::child_host::ChildState>>,
     pub(super) log_warning_or_error_count: AtomicU64,
     pub(super) audio_ports: OnceLock<Option<PluginAudioPorts>>,
     pub(super) note_ports: OnceLock<Option<PluginNotePorts>>,
@@ -27,6 +27,27 @@ pub struct OverDawSharedHandler {
 }
 
 impl OverDawSharedHandler {
+    pub(super) fn child_state(&self) -> Option<crate::child_host::ChildState> {
+        self.child_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(super) fn set_child_state(&self, state: crate::child_host::ChildState) {
+        *self
+            .child_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(state);
+    }
+
+    pub(super) fn clear_child_state(&self) {
+        *self
+            .child_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
     /// Forgets editor show/hide/close requests left over from a previous editor window.
     pub(super) fn clear_gui_requests(&self) {
         self.gui_closed.store(false, Ordering::Release);

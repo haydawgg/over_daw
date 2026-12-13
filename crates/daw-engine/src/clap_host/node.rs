@@ -142,7 +142,13 @@ impl ClapAudioNode {
         if self.bypassed || self.start_failed {
             0
         } else if let Some(backend) = &self.isolated {
-            backend.total_latency() as usize
+            if backend.crashed() {
+                0
+            } else if backend.process_failed() {
+                backend.ring_latency() as usize
+            } else {
+                backend.total_latency() as usize
+            }
         } else {
             self.latency_samples
         }
@@ -179,8 +185,7 @@ impl ClapAudioNode {
         };
         let backend = crate::child_host::spawn_isolated_node(&init, 256)?;
         self.processor
-            .access_shared_handler(|h| h.child_state.set(backend.state.clone()))
-            .map_err(|_| "isolated instance requires a fresh mount".to_owned())?;
+            .access_shared_handler(|h| h.set_child_state(backend.state.clone()));
         self.isolated = Some(backend);
         // The child starts unbypassed; sync an already-bypassed node so
         // its first forwarded block starts from the same state.
@@ -220,12 +225,15 @@ impl ClapAudioNode {
         }
     }
 
-    /// The child exited or the plug-in failed to start or process.
+    /// The child exited, hung, or the plug-in failed to start or process.
     /// The node is passing audio through (effects) or silent
     /// (instruments) instead of processing.
     #[must_use]
-    pub const fn processing_failed(&self) -> bool {
+    pub fn processing_failed(&self) -> bool {
         self.start_failed
+            || self.isolated.as_ref().is_some_and(|backend| {
+                backend.crashed() || backend.process_failed() || backend.stalled()
+            })
     }
 
     /// Room for an ordinary event (note-on, parameter, modulation, CC),
