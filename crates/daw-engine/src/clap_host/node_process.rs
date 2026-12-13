@@ -1,0 +1,359 @@
+//! Processing an audio node: isolated, bypassed, plain and sidechained blocks.
+
+use super::*;
+
+impl ClapAudioNode {
+    /// Isolated processing: forwards this block (already port-fed into
+    /// `in_bufs`) through the child host and writes the result into
+    /// `out_bufs`. Mirrored events ride along; the in-process processor
+    /// never runs. Returns true when a backend exists (the client fills
+    /// silence on a missed quantum, like a dead plug-in).
+    fn process_isolated(&mut self, frames: usize, sidechain_connected: bool) -> bool {
+        let Some(out_main) = self.out_map.main else {
+            self.iso_events.clear();
+            return false;
+        };
+        // No audio input port (instruments): feed silence and still
+        // forward the block — returning `false` here silenced every
+        // isolated instrument. The dedicated silence buffer is never
+        // written, so both channels can borrow it.
+        let in_main = self.in_map.main;
+        let in_right = self.in_map.right;
+        let out_right = self.out_map.right;
+        let sc_port = self.in_map.sidechain;
+        let events = self.iso_events.as_slice();
+        let param_output = {
+            let (in_l, in_r): (&[f32], &[f32]) = match in_main {
+                Some(main) => {
+                    let left = &self.in_bufs[main][0][..frames];
+                    let right = match in_right {
+                        // Stereo split across two mono ports.
+                        Some(port) => &self.in_bufs[port][0][..frames],
+                        // One stereo port: channel 1 is the right side
+                        // (feeding L into both would collapse the image).
+                        // A mono port falls back to channel 0 for both.
+                        None if self.in_bufs[main].len() > 1 => &self.in_bufs[main][1][..frames],
+                        None => left,
+                    };
+                    (left, right)
+                }
+                None => {
+                    let silence = &self.iso_silence[..frames];
+                    (silence, silence)
+                }
+            };
+            let sidechain = if sidechain_connected {
+                sc_port.map(|port| {
+                    let chans = &self.in_bufs[port];
+                    let left: &[f32] = &chans[0][..frames];
+                    let right: &[f32] = if chans.len() > 1 {
+                        &chans[1][..frames]
+                    } else {
+                        left
+                    };
+                    (left, right)
+                })
+            } else {
+                None
+            };
+            let backend = self.isolated.as_mut().expect("isolated backend");
+            if backend.crashed() {
+                // Reuse the normal failure reporting, dry effect fallback,
+                // silent instrument fallback and latency removal.
+                self.start_failed = true;
+                self.iso_events.clear();
+                return false;
+            }
+            backend.process_sc(
+                in_l,
+                in_r,
+                sidechain,
+                &mut self.iso_scratch_l[..frames],
+                &mut self.iso_scratch_r[..frames],
+                events,
+            );
+            let param_output = backend.take_param_output();
+            self.out_bufs[out_main][0][..frames].copy_from_slice(&self.iso_scratch_l[..frames]);
+            match out_right.filter(|&port| port != out_main) {
+                // Stereo split across two mono ports.
+                Some(port) => {
+                    self.out_bufs[port][0][..frames].copy_from_slice(&self.iso_scratch_r[..frames]);
+                }
+                // One stereo port: channel 1 takes the right side. (The
+                // old code wrote it into channel 0, overwriting the left
+                // and leaving the right silent.) A mono port keeps only
+                // the left result; the caller duplicates it to both sides.
+                None => {
+                    if self.out_bufs[out_main].len() > 1 {
+                        self.out_bufs[out_main][1][..frames]
+                            .copy_from_slice(&self.iso_scratch_r[..frames]);
+                    }
+                }
+            }
+            param_output
+        };
+        self.plugin_param_output |= param_output;
+        self.iso_events.clear();
+        true
+    }
+
+    pub(super) fn flush_bypassed(&mut self) {
+        let requested = self
+            .processor
+            .access_shared_handler(OverDawSharedHandler::take_flush_requested);
+        if let Some(params) = self.params
+            && (requested || !self.input_events.is_empty())
+        {
+            let mut detector = ParamOutputDetector::default();
+            params.flush_active(
+                &mut self.processor.plugin_handle(),
+                &self.input_events.as_input(),
+                &mut OutputEvents::from_buffer(&mut detector),
+            );
+            self.plugin_param_output |= detector.changed;
+        }
+        self.acknowledge_params();
+        self.input_events.clear();
+    }
+
+    /// Resets the underlying CLAP audio processor state and clears pending events.
+    pub fn reset(&mut self) {
+        self.input_events.clear();
+        self.held_seq_notes.fill(None);
+        self.processor.reset();
+        // Same lifecycle sync as bypass toggling: pending mirrored events
+        // belong to the pre-reset world, and the child must reset too or
+        // its held notes/stale events survive ours.
+        self.iso_events.clear();
+        self.mirror_isolation_event(crate::plugin_isolation::EVENT_RESET, 0, 0, 0, 0.0, None);
+    }
+
+    /// Processes `frames` stereo samples through the CLAP plugin without allocating.
+    ///
+    /// For instruments, `in_l`/`in_r` may be empty slices. For effects, when bypassed,
+    /// `in_l`/`in_r` are copied cleanly to `out_l`/`out_r`.
+    pub fn process_block(
+        &mut self,
+        in_l: &[f32],
+        in_r: &[f32],
+        out_l: &mut [f32],
+        out_r: &mut [f32],
+        frames: usize,
+        transport: Option<&TransportEvent>,
+    ) {
+        self.process_block_sc(in_l, in_r, None, out_l, out_r, frames, transport);
+    }
+
+    /// Whether the plugin declared a second (sidechain) input port.
+    #[must_use]
+    pub fn has_sidechain(&self) -> bool {
+        self.in_map.sidechain.is_some()
+    }
+
+    /// Like [`Self::process_block`], additionally feeding `sidechain` into
+    /// the plugin's second input port when it has one (silence otherwise).
+    #[allow(clippy::too_many_arguments)]
+    pub fn process_block_sc(
+        &mut self,
+        in_l: &[f32],
+        in_r: &[f32],
+        sidechain: Option<(&[f32], &[f32])>,
+        out_l: &mut [f32],
+        out_r: &mut [f32],
+        frames: usize,
+        transport: Option<&TransportEvent>,
+    ) {
+        let frames = frames
+            .min(out_l.len())
+            .min(out_r.len())
+            .min(self.max_frames);
+        if frames == 0 {
+            self.input_events.clear();
+            return;
+        }
+
+        if self.bypassed {
+            if let Some(backend) = &mut self.isolated {
+                // Forward edits while bypassed, without running the shadow
+                // processor or playing the child's delayed output.
+                let silence = &self.iso_silence[..frames];
+                backend.process_sc(
+                    silence,
+                    silence,
+                    None,
+                    &mut self.iso_scratch_l[..frames],
+                    &mut self.iso_scratch_r[..frames],
+                    self.iso_events.as_slice(),
+                );
+                self.iso_events.clear();
+                self.acknowledge_params();
+                self.input_events.clear();
+            } else {
+                self.flush_bypassed();
+            }
+            if self.role.is_effect() {
+                let copy_n = frames.min(in_l.len()).min(in_r.len());
+                out_l[..copy_n].copy_from_slice(&in_l[..copy_n]);
+                out_r[..copy_n].copy_from_slice(&in_r[..copy_n]);
+                out_l[copy_n..frames].fill(0.0);
+                out_r[copy_n..frames].fill(0.0);
+            } else {
+                out_l[..frames].fill(0.0);
+                out_r[..frames].fill(0.0);
+            }
+            self.steady_time = self.steady_time.saturating_add(frames as u64);
+            return;
+        }
+
+        // Ports outside the map (aux inputs) hear silence, never stale audio.
+        for channel in self.in_bufs.iter_mut().flatten() {
+            channel[..frames].fill(0.0);
+        }
+        let in_map = self.in_map;
+        if let Some(main) = in_map.main {
+            if let Some(right) = in_map.right {
+                // Stereo split across two mono ports.
+                feed_port(&mut self.in_bufs[main], in_l, in_l, frames);
+                feed_port(&mut self.in_bufs[right], in_r, in_r, frames);
+            } else {
+                feed_port(&mut self.in_bufs[main], in_l, in_r, frames);
+            }
+        }
+        if let Some(port) = in_map.sidechain
+            && let Some((sc_l, sc_r)) = sidechain
+        {
+            feed_port(&mut self.in_bufs[port], sc_l, sc_r, frames);
+        }
+        for channel in self.out_bufs.iter_mut().flatten() {
+            channel[..frames].fill(0.0);
+        }
+        self.input_events.sort();
+
+        let mut param_output = ParamOutputDetector::default();
+        let status_ok = if self.isolated.is_some() {
+            self.process_isolated(frames, sidechain.is_some())
+        } else {
+            let input_events = self.input_events.as_input();
+            // Neither instrument nor insert slots route plugin-generated events downstream;
+            // parameter output only marks the plug-in's state dirty for the host.
+            let mut output_events = OutputEvents::from_buffer(&mut param_output);
+
+            // Port 1 (sidechain): mark constant silence when no source is
+            // routed, variable when one is — plug-ins detect connection from
+            // the constant mask, not from signal level.
+            let sidechain_connected = sidechain.is_some();
+            let sidechain_port = in_map.sidechain;
+            let input_audio =
+                self.input_ports
+                    .with_input_buffers(self.in_bufs.iter_mut().enumerate().map(
+                        |(port_index, port)| {
+                            let constant_port =
+                                Some(port_index) == sidechain_port && !sidechain_connected;
+                            AudioPortBuffer {
+                                latency: 0,
+                                channels: AudioPortBufferType::f32_input_only(port.iter_mut().map(
+                                    move |b| {
+                                        if constant_port {
+                                            InputChannel::constant(&mut b[..frames])
+                                        } else {
+                                            InputChannel::variable(&mut b[..frames])
+                                        }
+                                    },
+                                )),
+                            }
+                        },
+                    ));
+            let mut output_audio =
+                self.output_ports
+                    .with_output_buffers(self.out_bufs.iter_mut().map(|port| AudioPortBuffer {
+                        latency: 0,
+                        channels: AudioPortBufferType::f32_output_only(
+                            port.iter_mut().map(|b| &mut b[..frames]),
+                        ),
+                    }));
+            // Latch both failure modes into `start_failed` (reported by
+            // `processing_failed`): a refused `start_processing` *and* a
+            // `process` that returns Err. Without the latter a plug-in
+            // erroring mid-render silently passed audio through (or
+            // silence) and offline export happily wrote the result.
+            let mut started = None;
+            if !self.start_failed {
+                match self.processor.ensure_processing_started() {
+                    Ok(processor) => started = Some(processor),
+                    Err(_) => self.start_failed = true,
+                }
+            }
+            let processed = match started {
+                Some(processor) => Some(processor.process(
+                    &input_audio,
+                    &mut output_audio,
+                    &input_events,
+                    &mut output_events,
+                    Some(self.steady_time),
+                    transport,
+                )),
+                None => None,
+            };
+            match processed {
+                Some(Ok(_)) => true,
+                Some(Err(_)) => {
+                    self.start_failed = true;
+                    false
+                }
+                None => false,
+            }
+        };
+
+        self.plugin_param_output |= param_output.changed;
+        self.acknowledge_params();
+        self.input_events.clear();
+        self.steady_time = self.steady_time.saturating_add(frames as u64);
+
+        if status_ok && let Some(main_port) = self.out_map.main {
+            let main = &self.out_bufs[main_port];
+            if let Some(right_port) = self.out_map.right {
+                let right = &self.out_bufs[right_port];
+                for i in 0..frames {
+                    out_l[i] = sanitize_sample(main[0][i]);
+                    out_r[i] = sanitize_sample(right[0][i]);
+                }
+            } else if main.len() == 1 {
+                for i in 0..frames {
+                    let s = sanitize_sample(main[0][i]);
+                    out_l[i] = s;
+                    out_r[i] = s;
+                }
+            } else {
+                for i in 0..frames {
+                    out_l[i] = sanitize_sample(main[0][i]);
+                    out_r[i] = sanitize_sample(main[1][i]);
+                }
+            }
+        } else if self.role.is_effect() {
+            let copy_n = frames.min(in_l.len()).min(in_r.len());
+            out_l[..copy_n].copy_from_slice(&in_l[..copy_n]);
+            out_r[..copy_n].copy_from_slice(&in_r[..copy_n]);
+            out_l[copy_n..frames].fill(0.0);
+            out_r[copy_n..frames].fill(0.0);
+        } else {
+            out_l[..frames].fill(0.0);
+            out_r[..frames].fill(0.0);
+        }
+    }
+
+    /// Stops audio processing. Call on the audio thread before retiring the node.
+    pub fn stop_processing(&mut self) {
+        let _ = self.processor.stop_processing();
+    }
+
+    /// Converts back to a [`StoppedPluginAudioProcessor`] so the main thread can pass it to
+    /// [`PluginInstance::deactivate`]. The audio thread normally stopped it already; a node
+    /// that never reached it (engine torn down first) is stopped here as a fallback.
+    #[must_use]
+    pub fn into_stopped(self) -> StoppedPluginAudioProcessor<OverDawClapHost> {
+        match self.processor {
+            PluginAudioProcessor::Started(started) => started.stop_processing(),
+            PluginAudioProcessor::Stopped(stopped) => stopped,
+        }
+    }
+}
