@@ -115,6 +115,7 @@ fn render_drums(hits: &[(u8, f64)], seconds: f64) -> AudioBuffer {
 
 #[derive(Debug, Default)]
 struct Score {
+    matches: usize,
     precision: f64,
     recall: f64,
     f1: f64,
@@ -200,6 +201,7 @@ fn score(reference: &[RefNote], estimated: &[TranscribedNote], drums: bool) -> S
         }
     };
     Score {
+        matches: onset_errors.len(),
         precision,
         recall,
         f1,
@@ -857,13 +859,17 @@ fn labelled_recording() {
         );
     }
     if !melodic.is_empty() {
+        let pitched = score(&melodic, &estimated_melodic, false);
         println!("{name}: {} reference notes", melodic.len());
-        report(
-            &format!("{name} notes"),
-            &score(&melodic, &estimated_melodic, false),
-            elapsed,
-            secs,
+        // Keep exact counts so pooled scores don't inherit rounding error
+        // from per-recording precision and recall.
+        println!(
+            "{name}: {} matched, {} false positives, {} missed",
+            pitched.matches,
+            estimated_melodic.len() - pitched.matches,
+            melodic.len() - pitched.matches,
         );
+        report(&format!("{name} notes"), &pitched, elapsed, secs);
     } else if !estimated_melodic.is_empty() {
         println!(
             "{name}: {} pitched notes with no pitched reference",

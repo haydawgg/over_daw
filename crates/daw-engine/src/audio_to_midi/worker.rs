@@ -270,9 +270,7 @@ pub fn run_pipeline(
     }
     let mix = prepare_for_separation_with_cancel(&audio, cancel)?;
     drop(audio);
-    let source_audio = Some(Arc::new(super::review::SourceAudio::from_mix(
-        &mix, cancel,
-    )?));
+    let source_audio = Arc::new(super::review::SourceAudio::from_mix(&mix, cancel)?);
 
     // Batch 3: MuScriptor transcribes the full mix into GM instrument tracks
     // directly (no stem separation). The 6-stem hybrid below is the default.
@@ -319,7 +317,7 @@ pub fn run_pipeline(
             super::extract_tempo_points(&mix, b, beat_phase_secs, 4)
         });
         return Ok(ImportResult {
-            source_audio,
+            source_audio: Some(source_audio),
             title,
             bpm,
             beat_phase_secs,
@@ -596,6 +594,13 @@ pub fn run_pipeline(
                 "Filtered {removed} likely duplicate notes on quieter stems."
             ));
         }
+        let filtered =
+            super::musical::filter_mix_attacks(&mut transcriptions, &source_audio, cancel)?;
+        if filtered > 0 {
+            warnings.push(format!(
+                "Filtered {filtered} likely repeated or leaked accompaniment notes."
+            ));
+        }
     }
     // Batch 3: key detection + bleed cleanup + variable tempo map.
     let detected_key = super::detect_key(&transcriptions);
@@ -630,7 +635,7 @@ pub fn run_pipeline(
     });
 
     Ok(ImportResult {
-        source_audio,
+        source_audio: Some(source_audio),
         title,
         bpm,
         beat_phase_secs,
@@ -755,6 +760,61 @@ mod tests {
             events.push(event);
         }
         events
+    }
+
+    #[test]
+    fn only_separated_imports_check_sustain_fragments_against_the_mix() {
+        use crate::audio_to_midi::TranscribedNote;
+
+        struct Fragmented;
+        impl MelodicTranscriber for Fragmented {
+            fn label(&self) -> &'static str {
+                "fragmented melody"
+            }
+
+            fn transcribe_melodic(
+                &self,
+                _: &AudioBuffer,
+                _: &TranscriptionConfig,
+                _: &AtomicBool,
+                _: &dyn Fn(f32),
+            ) -> Result<Vec<TranscribedNote>> {
+                Ok([(69, 0., 0.12), (69, 0.12, 0.23), (72, 0.45, 0.8)]
+                    .map(|(pitch, start_secs, end_secs)| TranscribedNote {
+                        pitch,
+                        velocity: 90,
+                        start_secs,
+                        end_secs,
+                        confidence: None,
+                        pitch_bend: None,
+                    })
+                    .to_vec())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fragment.wav");
+        write_tone_wav(&path);
+        let mut config = config_for(path);
+        config.enabled_stems = vec![StemKind::Piano];
+        let run = |config: &PipelineConfig| {
+            let result = run_pipeline(
+                config,
+                &PassthroughSeparator,
+                &Fragmented,
+                &AtomicBool::new(false),
+                &channel().0,
+            )
+            .unwrap();
+            result.stems[0]
+                .notes
+                .iter()
+                .map(|n| n.pitch)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(run(&config), [69, 72]);
+        config.mode = TranscriptionMode::SingleInstrument(StemKind::Piano);
+        assert_eq!(run(&config), [69, 69, 72]);
     }
 
     #[test]

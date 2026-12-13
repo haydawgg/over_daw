@@ -1,5 +1,8 @@
+use std::sync::atomic::AtomicBool;
+
 use daw_core::{TempoPoint, clamp_bpm, normalize_tempo_points};
 
+use super::review::SourceAudio;
 use super::{AudioBuffer, StemKind, StemTranscription, TranscribedNote};
 
 const NOTE_NAMES: [&str; 12] = [
@@ -125,6 +128,20 @@ pub fn detect_key(stems: &[StemTranscription]) -> Option<KeyEstimate> {
     })
 }
 
+/// Notes are sorted by onset during per-stem cleanup. Only inspect the
+/// 35 ms neighbourhood, even for long recordings with dense chords.
+fn matching_attacks(
+    notes: &[TranscribedNote],
+    n: TranscribedNote,
+) -> impl Iterator<Item = &TranscribedNote> {
+    const TOLERANCE: f64 = 0.035;
+    let first = notes.partition_point(|m| m.start_secs < n.start_secs - TOLERANCE);
+    notes[first..]
+        .iter()
+        .take_while(move |m| m.start_secs <= n.start_secs + TOLERANCE)
+        .filter(move |m| m.pitch == n.pitch)
+}
+
 /// Remove quiet copies only when pitch, attack and release agree. Similar-level
 /// unisons, independently articulated lines and intentional same-stem layers stay.
 pub(super) fn remove_stem_bleed(stems: &mut [StemTranscription]) -> usize {
@@ -144,35 +161,158 @@ pub(super) fn remove_stem_bleed(stems: &mut [StemTranscription]) -> usize {
                 {
                     return false;
                 }
-                let start = other
-                    .notes
-                    .partition_point(|m| m.start_secs < n.start_secs - 0.035);
-                other.notes[start..]
-                    .iter()
-                    .take_while(|m| m.start_secs <= n.start_secs + 0.035)
-                    .any(|m| {
-                        n.pitch == m.pitch
-                            && (n.end_secs - m.end_secs).abs() <= 0.08
-                            && (other.profile.rms_db >= stem.profile.rms_db + 18.0
-                                || n.velocity <= m.velocity)
-                    })
+                matching_attacks(&other.notes, *n).any(|m| {
+                    (n.end_secs - m.end_secs).abs() <= 0.08
+                        && (other.profile.rms_db >= stem.profile.rms_db + 18.0
+                            || n.velocity <= m.velocity)
+                })
             })
         });
         if count != stem.notes.len() {
-            // Keep reset events at retained note ends, never a removed note's bend.
-            stem.control_events.retain(|&(time, kind, value)| {
-                if kind != daw_core::MidiControlKind::PitchBend {
-                    return true;
-                }
-                let stop = stem.notes.partition_point(|n| n.start_secs <= time);
-                stop > 0
-                    && (time < stem.notes[stop - 1].end_secs
-                        || (value == 0 && time == stem.notes[stop - 1].end_secs))
-            });
+            retain_note_bends(stem);
             removed += count - stem.notes.len();
         }
     }
     removed
+}
+
+fn retain_note_bends(stem: &mut StemTranscription) {
+    // Keep reset events at retained note ends, never a removed note's bend.
+    stem.control_events.retain(|&(time, kind, value)| {
+        if kind != daw_core::MidiControlKind::PitchBend {
+            return true;
+        }
+        let stop = stem.notes.partition_point(|n| n.start_secs <= time);
+        stop > 0
+            && (time < stem.notes[stop - 1].end_secs
+                || (value == 0 && time == stem.notes[stop - 1].end_secs))
+    });
+}
+
+/// A separator can move a ringing note between instruments. Its arrival in
+/// a new stem looks like a fresh onset even though the mix never attacked.
+/// Measure positive spectral change in the original mix, including the first
+/// two overtones so a weak fundamental alone cannot veto a note.
+struct MixAttack<'a> {
+    mix: &'a SourceAudio,
+    window: Vec<f64>,
+}
+
+impl<'a> MixAttack<'a> {
+    fn new(mix: &'a SourceAudio) -> Self {
+        let len = (f64::from(mix.rate) * 0.080).round() as usize;
+        let window = (0..len)
+            .map(|i| 0.5 - 0.5 * (std::f64::consts::TAU * i as f64 / len as f64).cos())
+            .collect();
+        Self { mix, window }
+    }
+
+    fn supports(&self, note: &TranscribedNote) -> bool {
+        let rate = f64::from(self.mix.rate);
+        let start = (note.start_secs * rate).round() as usize;
+        let len = self.window.len();
+        // Don't judge attacks without complete context at the file edges.
+        if len == 0 || start < len || start.saturating_add(len + len / 2) > self.mix.samples.len() {
+            return true;
+        }
+        let samples = &self.mix.samples;
+        let before = &samples[start - len..start];
+        let after = &samples[start..start + len];
+        let later = &samples[start + len / 2..start + len / 2 + len];
+        let energy = |x: &[f32]| x.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>();
+        let mean_square = (energy(after) + energy(later)) / (2 * len) as f64;
+        if mean_square < 1e-12 {
+            return true;
+        }
+        let frequency = 440. * 2.0_f64.powf((f64::from(note.pitch) - 69.) / 12.);
+        let mut prior = 0.;
+        let mut current = 0.;
+        let mut rise = 0.;
+        for harmonic in 1..=3 {
+            let hz = frequency * f64::from(harmonic);
+            if hz >= rate / 2. {
+                break;
+            }
+            // Goertzel at the exact harmonic frequency, Hann amplitude correction.
+            let coeff = 2. * (std::f64::consts::TAU * hz / rate).cos();
+            let amplitude = |x: &[f32]| {
+                let (mut a, mut b) = (0., 0.);
+                for (&sample, &w) in x.iter().zip(&self.window) {
+                    (a, b) = (f64::from(sample) * w + coeff * a - b, a);
+                }
+                (a * a + b * b - coeff * a * b).max(0.).sqrt() * 4. / len as f64
+            };
+            let old = amplitude(before);
+            let new = amplitude(after).max(amplitude(later));
+            prior += old * old;
+            current += new * new;
+            rise += (new - old).max(0.).powi(2);
+        }
+        // A clear rise relative to the local mix (-20 dB), or a 3 dB
+        // increase at the pitch itself for soft parts under louder instruments.
+        rise >= 0.01 * mean_square || current >= 2. * prior
+    }
+}
+
+/// Check the polyphonic accompaniment stems. Bass and sung lines have
+/// separate phrasing rules and can change pitch without a new attack.
+pub(super) fn filter_mix_attacks(
+    stems: &mut [StemTranscription],
+    mix: &SourceAudio,
+    cancel: &AtomicBool,
+) -> super::Result<usize> {
+    let attack = MixAttack::new(mix);
+    let mut removed = 0;
+    let accompaniment = |kind| matches!(kind, StemKind::Guitar | StemKind::Other | StemKind::Piano);
+    // Check the original signal first: a rejected onset must never displace
+    // a supported one on a different stem.
+    for stem in stems.iter_mut().filter(|s| accompaniment(s.kind)) {
+        let mut write = 0;
+        for i in 0..stem.notes.len() {
+            if i % 64 == 0 {
+                super::check_cancelled(cancel)?;
+            }
+            if attack.supports(&stem.notes[i]) {
+                stem.notes[write] = stem.notes[i];
+                write += 1;
+            }
+        }
+        if write < stem.notes.len() {
+            removed += stem.notes.len() - write;
+            stem.notes.truncate(write);
+            retain_note_bends(stem);
+        }
+    }
+    // Velocity is normalized per stem. Weight it by the stem level before
+    // comparing simultaneous attacks, keeping unisons within 3 dB.
+    for i in 0..stems.len() {
+        let (before, rest) = stems.split_at_mut(i);
+        let (stem, after) = rest.split_first_mut().unwrap();
+        if !accompaniment(stem.kind) {
+            continue;
+        }
+        let count = stem.notes.len();
+        let level = |db: f32| 10.0_f32.powf(db / 20.);
+        let gain = level(stem.profile.rms_db + 3.);
+        stem.notes.retain(|n| {
+            !before.iter().chain(after.iter()).any(|other| {
+                if other.kind == stem.kind || other.is_drum {
+                    return false;
+                }
+                matching_attacks(&other.notes, *n).any(|m| {
+                    m.end_secs > n.start_secs
+                        && n.end_secs > m.start_secs
+                        && f32::from(m.velocity) * level(other.profile.rms_db)
+                            > f32::from(n.velocity) * gain
+                })
+            })
+        });
+        if count != stem.notes.len() {
+            removed += count - stem.notes.len();
+            retain_note_bends(stem);
+        }
+    }
+    Ok(removed)
 }
 
 /// Softly prunes isolated, short, low-velocity out-of-key bleed glitches while keeping real
@@ -484,6 +624,85 @@ mod tests {
             audio_stem_path: None,
             extracted_drum_kit: None,
         }
+    }
+
+    fn attack_mix() -> SourceAudio {
+        let rate = 22_050;
+        let samples = (0..rate)
+            .map(|i| {
+                let t = f64::from(i) / f64::from(rate);
+                let tone = |hz: f64| (std::f64::consts::TAU * hz * t).sin();
+                // Loud unrelated backing, then a soft A4 heard only via
+                // its second harmonic. A new attack follows a gap.
+                let a = if (0.2..0.55).contains(&t) || t >= 0.7 {
+                    0.02
+                } else {
+                    0.
+                };
+                (0.6 * tone(330.) + a * tone(880.)) as f32
+            })
+            .collect();
+        SourceAudio {
+            samples,
+            rate,
+            peaks: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn mix_attack_keeps_quiet_reattacks_and_drops_sustain_fragments() {
+        use daw_core::MidiControlKind::PitchBend;
+        let line = vec![
+            note(69, 45, 0.2, 0.4),
+            note(69, 60, 0.4, 0.55),
+            note(69, 45, 0.7, 0.9),
+        ];
+        let mut tracks = vec![
+            stem(StemKind::Other, line.clone()),
+            stem(StemKind::Bass, line.clone()),
+            stem(StemKind::Vocals, line.clone()),
+            stem(StemKind::Drums, line),
+        ];
+        tracks[0].control_events = vec![
+            (0.25, PitchBend, 100),
+            (0.4, PitchBend, 0),
+            (0.45, PitchBend, 120),
+            (0.55, PitchBend, 0),
+        ];
+        let cancel = AtomicBool::new(false);
+        assert_eq!(
+            filter_mix_attacks(&mut tracks, &attack_mix(), &cancel).unwrap(),
+            1
+        );
+        assert_eq!(
+            tracks[0].notes,
+            [note(69, 45, 0.2, 0.4), note(69, 45, 0.7, 0.9)]
+        );
+        assert_eq!(
+            tracks[0].control_events,
+            [(0.25, PitchBend, 100), (0.4, PitchBend, 0)]
+        );
+        assert!(tracks[1..].iter().all(|s| s.notes.len() == 3));
+    }
+
+    #[test]
+    fn mix_filter_keeps_unisons_and_same_instrument_layers() {
+        let mut tracks = vec![
+            stem(StemKind::Other, vec![note(69, 95, 0.2, 0.55)]),
+            stem(StemKind::Other, vec![note(72, 40, 0., 0.1)]),
+            stem(StemKind::Piano, vec![note(69, 90, 0.2, 0.4)]),
+            stem(StemKind::Guitar, vec![note(69, 42, 0.21, 0.5)]),
+        ];
+        tracks[0].notes.insert(0, note(72, 90, 0., 0.12));
+        let cancel = AtomicBool::new(false);
+        assert_eq!(
+            filter_mix_attacks(&mut tracks, &attack_mix(), &cancel).unwrap(),
+            1
+        );
+        assert!(tracks[3].notes.is_empty());
+        assert_eq!(tracks[0].notes.len(), 2);
+        assert_eq!(tracks[1].notes.len(), 1);
+        assert_eq!(tracks[2].notes.len(), 1);
     }
 
     #[test]
