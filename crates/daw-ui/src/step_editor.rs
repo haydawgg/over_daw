@@ -33,7 +33,7 @@ impl DawApp {
     }
 
     pub(super) fn can_add_pattern(&self) -> bool {
-        !self.gesture_in_progress
+        !self.undo.gesture_in_progress
             && self.recording.session.is_none()
             && (self.drum_track().is_some() || self.project.tracks.len() < daw_core::MAX_TRACKS)
     }
@@ -178,7 +178,7 @@ impl DawApp {
         {
             view.verified = self.project.clip(tid, cid).cloned();
             edits.discrete = true;
-            self.queue_sync(edit::Sync::SEQUENCE);
+            self.undo.queue_sync(edit::Sync::SEQUENCE);
         }
         if loop_clicked || follow_length {
             let end_tick =
@@ -628,14 +628,14 @@ mod tests {
                 );
             }
         };
-        let history = app.history.undo_len();
+        let history = app.undo.history.undo_len();
         click(&mut app, pos2(locate("2").x, locate("Kick").y));
         let edited = app.project.clip(track, clip).unwrap().clone();
         assert_eq!(edited.notes.len(), original.notes.len() + 1);
-        assert_eq!(app.history.undo_len(), history + 1);
+        assert_eq!(app.undo.history.undo_len(), history + 1);
         click(&mut app, locate("To MIDI"));
         assert!(app.pattern_target().is_none());
-        assert_eq!(app.history.undo_len(), history + 2);
+        assert_eq!(app.undo.history.undo_len(), history + 2);
         app.perform_undo(0.);
         assert_eq!(app.project.clip(track, clip).unwrap(), &edited);
         app.perform_undo(0.);

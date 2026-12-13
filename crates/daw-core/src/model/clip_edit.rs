@@ -1,0 +1,613 @@
+//! Clip create/move/resize/delete, looping, gain, takes and comping.
+
+use super::*;
+
+impl Project {
+    /// Adds a MIDI clip to `track_id` at `[start_tick, start_tick + length_ticks)` and returns its ID.
+    pub fn add_clip(
+        &mut self,
+        track_id: u64,
+        name: impl Into<String>,
+        start_tick: u64,
+        length_ticks: u64,
+    ) -> Option<u64> {
+        if !self.track(track_id)?.accepts_clips() {
+            return None;
+        }
+        let clip_id = self.allocate_id();
+        let track = self.track_mut(track_id)?;
+        track.clips.push(Clip {
+            pattern: None,
+            trimmed_notes: Vec::new(),
+            offset_ticks: 0,
+            id: clip_id,
+            name: name.into(),
+            start_tick,
+            length_ticks: length_ticks.max(1),
+            notes: Vec::new(),
+            control_events: Vec::new(),
+            looped: false,
+            loop_length_ticks: None,
+            takes: Vec::new(),
+            active_take: 0,
+            muted: false,
+            color: None,
+        });
+        Some(clip_id)
+    }
+
+    /// Moves a clip's timeline start tick. Returns `true` if the value changed.
+    pub fn move_clip(&mut self, track_id: u64, clip_id: u64, start_tick: u64) -> bool {
+        let Some(clip) = self.clip_mut(track_id, clip_id) else {
+            return false;
+        };
+        if clip.start_tick == start_tick {
+            return false;
+        }
+        clip.start_tick = start_tick;
+        true
+    }
+
+    /// Resizes a clip's length in ticks (clamped `>= 1`). Returns `true` if changed.
+    pub fn resize_clip(&mut self, track_id: u64, clip_id: u64, length_ticks: u64) -> bool {
+        if self.track(track_id).is_some_and(|track| track.is_frozen()) {
+            return false;
+        }
+        let Some(clip) = self.clip(track_id, clip_id) else {
+            return false;
+        };
+        let cap = if clip.looped {
+            Some(self.midi_loop_length_cap(track_id, clip))
+        } else {
+            None
+        };
+        let Some(clip) = self.clip_mut(track_id, clip_id) else {
+            return false;
+        };
+        let clamped = match cap {
+            Some(cap) => length_ticks.max(1).min(cap),
+            None => length_ticks.max(1),
+        };
+        if clip.length_ticks == clamped {
+            return false;
+        }
+        clip.length_ticks = clamped;
+        true
+    }
+
+    /// Deletes a clip by ID from `track_id`. Returns `true` if a clip was removed.
+    pub fn delete_clip(&mut self, track_id: u64, clip_id: u64) -> bool {
+        let Some(track) = self.track_mut(track_id).filter(|t| !t.is_frozen()) else {
+            return false;
+        };
+        let before = track.clips.len();
+        track.clips.retain(|c| c.id != clip_id);
+        track.clips.len() != before
+    }
+
+    /// Looks up an audio clip by `(track_id, clip_id)`.
+    #[must_use]
+    pub fn audio_clip(&self, track_id: u64, clip_id: u64) -> Option<&AudioClip> {
+        self.track(track_id)?
+            .audio_clips
+            .iter()
+            .find(|c| c.id == clip_id)
+    }
+
+    /// Looks up a mutable audio clip by `(track_id, clip_id)`.
+    pub fn audio_clip_mut(&mut self, track_id: u64, clip_id: u64) -> Option<&mut AudioClip> {
+        self.track_mut(track_id)
+            .filter(|t| !t.is_frozen())?
+            .audio_clips
+            .iter_mut()
+            .find(|c| c.id == clip_id)
+    }
+
+    /// Appends an audio clip to `track_id` and returns its unique clip ID.
+    pub fn add_audio_clip(
+        &mut self,
+        track_id: u64,
+        name: impl Into<String>,
+        file_path: impl Into<String>,
+        start_tick: u64,
+        length_ticks: u64,
+    ) -> Option<u64> {
+        if !self.track(track_id)?.accepts_clips() {
+            return None;
+        }
+        let clip_id = self.allocate_id();
+        let track = self.track_mut(track_id)?;
+        track.audio_clips.push(AudioClip {
+            id: clip_id,
+            name: name.into(),
+            file_path: file_path.into(),
+            start_tick,
+            length_ticks: length_ticks.max(1),
+            source_window_secs: None,
+            follow_tempo: false,
+            offset_secs: 0.0,
+            gain: default_audio_clip_gain(),
+            fade_in_ticks: 0,
+            fade_out_ticks: 0,
+            fade_in_curve: FadeCurve::EqualPower,
+            fade_out_curve: FadeCurve::EqualPower,
+            looped: false,
+            loop_length_ticks: None,
+            takes: Vec::new(),
+            active_take: 0,
+            muted: false,
+            color: None,
+            warp_markers: Vec::new(),
+            pitch_semitones: 0,
+            detune_cents: 0.0,
+            stretch_mode: StretchMode::Spectral,
+        });
+        Some(clip_id)
+    }
+
+    /// Moves an audio clip to a new start tick position. Returns `true` if changed.
+    pub fn move_audio_clip(&mut self, track_id: u64, clip_id: u64, start_tick: u64) -> bool {
+        let tempo = self.tempo_map();
+        let Some(clip) = self.audio_clip_mut(track_id, clip_id) else {
+            return false;
+        };
+        if clip.start_tick == start_tick {
+            return false;
+        }
+        clip.retime(&tempo, &tempo, start_tick);
+        true
+    }
+
+    /// Resizes an audio clip's timeline duration in ticks (clamped `>= 1`). Returns `true` if changed.
+    pub fn resize_audio_clip(&mut self, track_id: u64, clip_id: u64, length_ticks: u64) -> bool {
+        if self.track(track_id).is_some_and(|track| track.is_frozen()) {
+            return false;
+        }
+        let Some(clip) = self.audio_clip(track_id, clip_id) else {
+            return false;
+        };
+        let cap = if clip.looped {
+            Some(self.audio_loop_length_cap(track_id, clip_id, clip.loop_cycle_ticks()))
+        } else {
+            None
+        };
+        let Some(clip) = self.audio_clip_mut(track_id, clip_id) else {
+            return false;
+        };
+        let clamped = match cap {
+            Some(cap) => length_ticks.max(1).min(cap),
+            None => length_ticks.max(1),
+        };
+        if clip.length_ticks == clamped {
+            return false;
+        }
+        clip.set_length_ticks(clamped);
+        true
+    }
+
+    /// Updates an audio clip's linear gain (`0.0..=2.0`). Returns `true` if changed.
+    pub fn set_audio_clip_gain(&mut self, track_id: u64, clip_id: u64, gain: f32) -> bool {
+        let clamped = sanitize_audio_clip_gain(gain);
+        let Some(clip) = self.audio_clip_mut(track_id, clip_id) else {
+            return false;
+        };
+        if (clip.gain - clamped).abs() <= 1e-6 {
+            return false;
+        }
+        clip.gain = clamped;
+        true
+    }
+
+    /// Toggles pattern looping on a MIDI clip. Enabling for the first time
+    /// captures the current length as the loop cycle. Returns `true` if changed.
+    pub fn set_clip_looped(&mut self, track_id: u64, clip_id: u64, looped: bool) -> bool {
+        if self.track(track_id).is_some_and(|track| track.is_frozen()) {
+            return false;
+        }
+        let Some(clip) = self.clip(track_id, clip_id) else {
+            return false;
+        };
+        if clip.looped == looped {
+            return false;
+        }
+        let cap = if looped {
+            self.midi_loop_length_cap(track_id, clip)
+        } else {
+            0
+        };
+        let Some(clip) = self.clip_mut(track_id, clip_id) else {
+            return false;
+        };
+        if clip.looped == looped {
+            return false;
+        }
+        clip.looped = looped;
+        if looped && clip.loop_length_ticks.is_none() {
+            clip.loop_length_ticks = Some(clip.length_ticks.max(1));
+        }
+        if looped && clip.length_ticks > cap {
+            clip.length_ticks = cap.max(1);
+        }
+        true
+    }
+
+    /// Toggles pattern looping on an audio clip (see [`Self::set_clip_looped`]).
+    pub fn set_audio_clip_looped(&mut self, track_id: u64, clip_id: u64, looped: bool) -> bool {
+        let tempo = self.tempo_map();
+        if self.track(track_id).is_some_and(|track| track.is_frozen()) {
+            return false;
+        }
+        let Some(clip) = self.audio_clip(track_id, clip_id) else {
+            return false;
+        };
+        if clip.looped == looped {
+            return false;
+        }
+        let cap = if looped {
+            self.audio_loop_length_cap(track_id, clip_id, clip.loop_cycle_ticks())
+        } else {
+            0
+        };
+        let Some(clip) = self.audio_clip_mut(track_id, clip_id) else {
+            return false;
+        };
+        if clip.looped == looped {
+            return false;
+        }
+        clip.looped = looped;
+        if looped && clip.loop_length_ticks.is_none() {
+            clip.loop_length_ticks = Some(clip.length_ticks.max(1));
+        }
+        if looped && clip.length_ticks > cap {
+            clip.set_length_ticks(cap.max(1));
+        }
+        if looped && clip.source_window_secs.is_none() {
+            // Canonical invariant: a looped clip's `duration_secs` is the
+            // source window of one cycle (now the full length).
+            clip.source_window_secs = Some(clip.source_duration_secs(&tempo));
+        }
+        true
+    }
+
+    /// Activates MIDI take `index`, mirroring its notes/control events onto
+    /// the clip. Returns `true` if the active take changed.
+    pub fn set_midi_clip_take(&mut self, track_id: u64, clip_id: u64, index: usize) -> bool {
+        let Some(clip) = self.clip_mut(track_id, clip_id) else {
+            return false;
+        };
+        if index >= clip.takes.len() || clip.active_take == index {
+            return false;
+        }
+        // Preserve edits made to the outgoing take before mirroring the new
+        // one onto the clip, or switching away and back would lose them.
+        let outgoing = clip.active_take.min(clip.takes.len() - 1);
+        clip.takes[outgoing].notes = clip.notes.clone();
+        clip.takes[outgoing].control_events = clip.control_events.clone();
+        clip.active_take = index;
+        // The hidden head belongs to the outgoing take's content. Carrying it
+        // across would inject the old take's notes into the new one when the
+        // left edge is extended again. The source offset goes with it: take
+        // notes are clip-local, so a stale offset would slide them earlier.
+        clip.trimmed_notes.clear();
+        clip.offset_ticks = 0;
+        let take = clip.takes[index].clone();
+        clip.notes = take.notes;
+        clip.control_events = take.control_events;
+        true
+    }
+
+    /// Activates audio take `index`, mirroring its file/offset onto the clip.
+    /// Returns `true` if the active take changed.
+    pub fn set_audio_clip_take(&mut self, track_id: u64, clip_id: u64, index: usize) -> bool {
+        let tempo = self.tempo_map();
+        let Some(clip) = self.audio_clip_mut(track_id, clip_id) else {
+            return false;
+        };
+        if index >= clip.takes.len() || clip.active_take == index {
+            return false;
+        }
+        // Preserve edits made to the outgoing take before mirroring the new
+        // one onto the clip.
+        let outgoing = clip.active_take.min(clip.takes.len() - 1);
+        clip.takes[outgoing].file_path = clip.file_path.clone();
+        clip.takes[outgoing].offset_secs = clip.offset_secs;
+        let old_file = clip.takes[outgoing].file_path.clone();
+        let old_offset = clip.takes[outgoing].offset_secs;
+        clip.active_take = index;
+        clip.file_path.clone_from(&clip.takes[index].file_path);
+        clip.offset_secs = clip.takes[index].offset_secs;
+        if clip.file_path != old_file {
+            // Warp pins describe the previous file; never apply them to a
+            // different recording.
+            clip.warp_markers.clear();
+        } else if clip.offset_secs != old_offset {
+            let delta = clip.offset_secs - old_offset;
+            let window_end = if clip.looped {
+                clip.start_tick.saturating_add(clip.loop_cycle_ticks())
+            } else {
+                clip.end_tick()
+            };
+            let window_secs = clip.source_duration_secs(&tempo);
+            for marker in &mut clip.warp_markers {
+                marker.source_secs += delta;
+            }
+            let start = clip.start_tick;
+            clip.warp_markers.retain(|marker| {
+                marker.offset_ticks > 0
+                    && start.saturating_add(marker.offset_ticks) < window_end
+                    && marker.source_secs >= clip.offset_secs
+                    && marker.source_secs < clip.offset_secs + window_secs
+            });
+        }
+        true
+    }
+
+    /// Swipe-comp: within `[start_tick, end_tick)` of MIDI clip `clip_id`,
+    /// activate take `take` (splitting the clip at the range bounds).
+    /// Returns `true` if the clip changed. One undo step at the UI layer.
+    pub fn comp_midi_take_range(
+        &mut self,
+        track_id: u64,
+        clip_id: u64,
+        take: usize,
+        start_tick: u64,
+        end_tick: u64,
+    ) -> bool {
+        let Some(mut original) = self.clip(track_id, clip_id).cloned() else {
+            return false;
+        };
+        if self.track(track_id).is_some_and(|t| t.is_frozen()) {
+            return false;
+        }
+        if take >= original.takes.len() || original.takes.is_empty() {
+            return false;
+        }
+        // Comping the already-active take over a sub-range needs no split.
+        if take == original.active_take {
+            return false;
+        }
+        // The clip's visible notes/controls are authoritative: sync them
+        // into the active take snapshot before slicing, or the comp would
+        // resurrect stale take contents over recent edits.
+        let sync_index = original.active_take.min(original.takes.len() - 1);
+        original.takes[sync_index].notes.clone_from(&original.notes);
+        original.takes[sync_index]
+            .control_events
+            .clone_from(&original.control_events);
+        // Looped patterns must be unrolled before range slicing so later
+        // cycles comp with their repetitions intact.
+        {
+            let mut nid = self.next_id.max(1);
+            original.materialize_loop(&mut || {
+                let id = nid;
+                nid = nid.saturating_add(1);
+                id
+            });
+            self.next_id = nid;
+        }
+        let clip_start = original.start_tick;
+        let clip_end = clip_start.saturating_add(original.length_ticks);
+        let range_start = start_tick.clamp(clip_start, clip_end);
+        let range_end = end_tick.clamp(range_start, clip_end);
+        if range_end <= range_start {
+            return false;
+        }
+        let local_start = range_start - clip_start;
+        let local_end = range_end - clip_start;
+        let sliced_takes = |from: u64, to: u64| -> Vec<MidiTake> {
+            original
+                .takes
+                .iter()
+                .map(|t| MidiTake {
+                    name: t.name.clone(),
+                    notes: Self::notes_in_range(&t.notes, from, to),
+                    control_events: Self::controls_in_range(&t.control_events, from, to),
+                })
+                .collect()
+        };
+        let mut next_id = self.next_id.max(1);
+        let mut allocate = || {
+            let id = next_id;
+            next_id = next_id.saturating_add(1);
+            id
+        };
+        // Split into [before, rest) then [middle, after).
+        let mut pieces: Vec<(Clip, u64, u64)> = Vec::new(); // (clip, local_from, local_to)
+        let (head, tail) = if local_start > 0 {
+            let (l, r) = Self::split_midi_at(&mut allocate, &original, local_start);
+            pieces.push((l, 0, local_start));
+            (r, local_start)
+        } else {
+            (original.clone(), 0)
+        };
+        let middle_id = if local_end < original.length_ticks {
+            let (mid, right) = Self::split_midi_at(&mut allocate, &head, local_end - tail);
+            let mid_id = mid.id;
+            pieces.push((mid, local_start, local_end));
+            pieces.push((right, local_end, original.length_ticks));
+            mid_id
+        } else {
+            let id = head.id;
+            pieces.push((head, local_start, local_end));
+            id
+        };
+        let orig_active = original.active_take;
+        let Some(track) = self.track_mut(track_id) else {
+            return false;
+        };
+        let Some(pos) = track.clips.iter().position(|c| c.id == clip_id) else {
+            return false;
+        };
+        let mut new_pieces: Vec<Clip> = Vec::with_capacity(pieces.len());
+        for (piece_index, (mut clip, from, to)) in pieces.into_iter().enumerate() {
+            clip.takes = sliced_takes(from, to);
+            clip.active_take = orig_active.min(clip.takes.len().saturating_sub(1));
+            // Sibling pieces share the sliced takes' note/control IDs;
+            // freshly spawned pieces get globally unique ones.
+            if piece_index > 0 {
+                clip.reassign_note_ids(&mut allocate);
+            }
+            new_pieces.push(clip);
+        }
+        track.clips.splice(pos..pos + 1, new_pieces.drain(..));
+        self.next_id = next_id;
+        // Activate the comped take on the middle piece (mirrors its notes in).
+        if take != orig_active {
+            self.set_midi_clip_take(track_id, middle_id, take);
+        }
+        true
+    }
+
+    /// Swipe-comp for audio clips: see [`Project::comp_midi_take_range`].
+    pub fn comp_audio_take_range(
+        &mut self,
+        track_id: u64,
+        clip_id: u64,
+        take: usize,
+        start_tick: u64,
+        end_tick: u64,
+    ) -> bool {
+        let Some(mut original) = self.audio_clip(track_id, clip_id).cloned() else {
+            return false;
+        };
+        if self.track(track_id).is_some_and(|t| t.is_frozen()) {
+            return false;
+        }
+        if take >= original.takes.len() || original.takes.is_empty() {
+            return false;
+        }
+        // Comping the already-active take over a sub-range needs no split.
+        if take == original.active_take {
+            return false;
+        }
+        // The clip's visible file/offset are authoritative: sync them into
+        // the active take before slicing, matching the MIDI comp.
+        let sync_index = original.active_take.min(original.takes.len() - 1);
+        original.takes[sync_index]
+            .file_path
+            .clone_from(&original.file_path);
+        original.takes[sync_index].offset_secs = original.offset_secs;
+        let clip_start = original.start_tick;
+        let clip_end = clip_start.saturating_add(original.length_ticks);
+        let range_start = start_tick.clamp(clip_start, clip_end);
+        let range_end = end_tick.clamp(range_start, clip_end);
+        if range_end <= range_start {
+            return false;
+        }
+        let tempo = self.tempo_map();
+        // Take offsets shift by the source distance from the clip start to
+        // the piece start. Use the wrapped position: on a looped clip a
+        // cycle-aligned piece restarts at the window start, so a boundary
+        // there must not shift takes by a whole cycle (unlike
+        // `source_secs_between`, whose interval-end unwraps boundaries).
+        let offset_delta = |abs_from: u64, abs_to: u64| {
+            (original.source_secs_at_tick(abs_to, &tempo)
+                - original.source_secs_at_tick(abs_from, &tempo))
+            .max(0.0)
+        };
+        let sliced_takes = |piece_start: u64| -> Vec<AudioTake> {
+            let delta = offset_delta(clip_start, piece_start);
+            original
+                .takes
+                .iter()
+                .map(|t| AudioTake {
+                    name: t.name.clone(),
+                    file_path: t.file_path.clone(),
+                    offset_secs: (t.offset_secs + delta).max(0.0),
+                })
+                .collect()
+        };
+        let mut next_id = self.next_id.max(1);
+        let mut allocate = || {
+            let id = next_id;
+            next_id = next_id.saturating_add(1);
+            id
+        };
+        let mut pieces: Vec<(AudioClip, u64)> = Vec::new(); // (clip, absolute start)
+        let mut middle_ids: Vec<u64> = Vec::new();
+        if range_start > clip_start {
+            for piece in Self::audio_slice_pieces(
+                &mut allocate,
+                &original,
+                clip_start,
+                range_start,
+                &tempo,
+                original.id,
+            ) {
+                {
+                    let start_tick = piece.start_tick;
+                    pieces.push((piece, start_tick));
+                }
+            }
+        }
+        let middle_first_id = if pieces.is_empty() {
+            original.id
+        } else {
+            allocate()
+        };
+        for piece in Self::audio_slice_pieces(
+            &mut allocate,
+            &original,
+            range_start,
+            range_end,
+            &tempo,
+            middle_first_id,
+        ) {
+            middle_ids.push(piece.id);
+            {
+                let start_tick = piece.start_tick;
+                pieces.push((piece, start_tick));
+            }
+        }
+        if range_end < clip_end {
+            let rest_first_id = allocate();
+            for piece in Self::audio_slice_pieces(
+                &mut allocate,
+                &original,
+                range_end,
+                clip_end,
+                &tempo,
+                rest_first_id,
+            ) {
+                {
+                    let start_tick = piece.start_tick;
+                    pieces.push((piece, start_tick));
+                }
+            }
+        }
+        let piece_count = pieces.len();
+        for (index, (piece, _)) in pieces.iter_mut().enumerate() {
+            if index > 0 {
+                piece.fade_in_ticks = 0;
+            }
+            if index + 1 < piece_count {
+                piece.fade_out_ticks = 0;
+            }
+        }
+        let orig_active = original.active_take;
+        let Some(track) = self.track_mut(track_id) else {
+            return false;
+        };
+        let Some(pos) = track.audio_clips.iter().position(|c| c.id == clip_id) else {
+            return false;
+        };
+        let mut new_pieces: Vec<AudioClip> = pieces
+            .into_iter()
+            .map(|(mut clip, abs_start)| {
+                clip.takes = sliced_takes(abs_start);
+                clip.active_take = orig_active.min(clip.takes.len().saturating_sub(1));
+                clip
+            })
+            .collect();
+        track.audio_clips.splice(pos..pos + 1, new_pieces.drain(..));
+        self.next_id = next_id;
+        // Mirror the comped take onto every piece overlapping the range.
+        // `set_audio_clip_take` shifts warp pins with the chosen take's
+        // offset and prunes pins outside the new window, so loop takes on
+        // the same file keep their warps aligned.
+        for middle_id in middle_ids {
+            self.set_audio_clip_take(track_id, middle_id, take);
+        }
+        true
+    }
+}

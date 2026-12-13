@@ -1,0 +1,1029 @@
+//! MIDI notes, controllers, takes, MIDI and audio clips, fades, stretch modes and warp markers.
+
+use super::*;
+
+/// A single MIDI note event in PPQ tick space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MidiNote {
+    pub id: u64,
+    pub pitch: u8,
+    pub velocity: u8,
+    pub start_tick: u64,
+    pub duration_ticks: u64,
+}
+
+impl MidiNote {
+    /// End tick of the note (`start_tick + duration_ticks`).
+    #[must_use]
+    pub const fn end_tick(self) -> u64 {
+        self.start_tick.saturating_add(self.duration_ticks)
+    }
+}
+
+/// A persisted expressive MIDI controller event inside a [`Clip`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MidiControlKind {
+    /// Standard MIDI CC (e.g., 1 = Mod Wheel, 11 = Expression, 64 = Sustain Pedal).
+    ControlChange(u8),
+    /// 14-bit signed pitch bend (`-8192..=8191`).
+    PitchBend,
+}
+
+impl MidiControlKind {
+    /// Deterministic ordering key: CC numbers ascending, pitch bend last.
+    #[must_use]
+    pub fn order_key(self) -> u16 {
+        match self {
+            Self::ControlChange(cc) => u16::from(cc.min(119)),
+            Self::PitchBend => 120,
+        }
+    }
+
+    /// Clamps `value` into this kind's valid range (CC `0..=127`, bend `-8192..=8191`).
+    #[must_use]
+    pub fn clamp_value(self, value: i16) -> i16 {
+        match self {
+            Self::ControlChange(_) => value.clamp(0, 127),
+            Self::PitchBend => value.clamp(-8192, 8191),
+        }
+    }
+
+    /// Whether this kind survives sanitization (channel-mode CCs `120..=127` do not).
+    #[must_use]
+    pub const fn is_persistable(self) -> bool {
+        match self {
+            Self::ControlChange(cc) => cc <= 119,
+            Self::PitchBend => true,
+        }
+    }
+}
+
+/// One timestamped controller point in a clip, at a clip-local tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MidiControlPoint {
+    pub id: u64,
+    pub tick: u64, // clip-local tick
+    pub kind: MidiControlKind,
+    /// `0..=127` for CC, `-8192..=8191` for PitchBend.
+    pub value: i16,
+}
+
+/// One alternate recorded pass of a MIDI clip (comping lane).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MidiTake {
+    pub name: String,
+    pub notes: Vec<MidiNote>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub control_events: Vec<MidiControlPoint>,
+}
+
+/// One alternate recorded pass of an audio clip: a window into a source file
+/// (loop passes share one continuous WAV with different offsets).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioTake {
+    pub name: String,
+    pub file_path: String,
+    pub offset_secs: f64,
+}
+
+/// A MIDI clip placed on a track timeline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Clip {
+    /// Optional step editor source. Ordinary MIDI notes remain the playback data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pattern: Option<Box<crate::steps::Pattern>>,
+    pub id: u64,
+    pub name: String,
+    pub start_tick: u64,
+    pub length_ticks: u64,
+    pub notes: Vec<MidiNote>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trimmed_notes: Vec<MidiNote>,
+    #[serde(default)]
+    pub offset_ticks: u64,
+    /// Expressive controller events (sustain, mod wheel, pitch bend, …) in clip-local ticks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub control_events: Vec<MidiControlPoint>,
+    /// Repeat the clip's pattern (notes / audio window) across its full length.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub looped: bool,
+    /// Length of one loop cycle in ticks when `looped == true`. `None` uses `length_ticks`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_length_ticks: Option<u64>,
+    /// Alternate loop-recording passes; `clip.notes` mirrors `takes[active_take]`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub takes: Vec<MidiTake>,
+    #[serde(default)]
+    pub active_take: usize,
+    /// Muted clips stay on the timeline but produce no playback.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub muted: bool,
+    /// Per-clip color override (palette slot); `None` inherits the track color.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<u8>,
+}
+
+impl Clip {
+    /// Length of one loop cycle in ticks (`length_ticks` when unset/zero).
+    #[must_use]
+    pub fn loop_cycle_ticks(&self) -> u64 {
+        self.loop_length_ticks
+            .filter(|&cycle| cycle > 0)
+            .unwrap_or(self.length_ticks)
+            .max(1)
+    }
+
+    /// Note starts and persistable control events inside the first `cycle`
+    /// ticks: what one loop repetition contributes to the compiled-event
+    /// budgets (see [`Project::validate_loop_budgets`]).
+    pub(super) fn cycle_event_counts(&self, cycle: u64) -> (u64, u64) {
+        let notes = self
+            .notes
+            .iter()
+            .filter(|note| note.start_tick < cycle)
+            .count() as u64;
+        let controls = self
+            .control_events
+            .iter()
+            .filter(|point| point.tick < cycle && point.kind.is_persistable())
+            .count() as u64;
+        (notes, controls)
+    }
+
+    /// Bounded loop expansion shared by compilation and SMF export:
+    /// `(note, local_start, local_end)` per repetition, each clamped at its
+    /// cycle end and at the clip end (matching playback exactly).
+    pub fn effective_note_occurrences(&self) -> Vec<(&MidiNote, u64, u64)> {
+        let cycle = if self.looped {
+            self.loop_cycle_ticks()
+        } else {
+            self.length_ticks.max(1)
+        };
+        let iterations = if self.looped {
+            self.length_ticks
+                .div_ceil(cycle)
+                .clamp(1, MAX_LOOP_ITERATIONS_PER_CLIP)
+        } else {
+            1
+        };
+        let mut out = Vec::new();
+        for note in &self.notes {
+            if note.start_tick >= cycle {
+                continue;
+            }
+            for iter in 0..iterations {
+                let base = iter.saturating_mul(cycle);
+                let occ_start = base.saturating_add(note.start_tick);
+                if occ_start >= self.length_ticks {
+                    break;
+                }
+                let occ_end = occ_start
+                    .saturating_add(note.duration_ticks.max(1))
+                    .min(base.saturating_add(cycle))
+                    .min(self.length_ticks);
+                if occ_end > occ_start {
+                    out.push((note, occ_start, occ_end));
+                }
+            }
+        }
+        out
+    }
+
+    /// Bounded loop expansion for control points: `(point, local_tick)` per
+    /// repetition inside the clip length.
+    pub fn effective_control_occurrences(&self) -> Vec<(&MidiControlPoint, u64)> {
+        let cycle = if self.looped {
+            self.loop_cycle_ticks()
+        } else {
+            self.length_ticks.max(1)
+        };
+        let iterations = if self.looped {
+            self.length_ticks
+                .div_ceil(cycle)
+                .clamp(1, MAX_LOOP_ITERATIONS_PER_CLIP)
+        } else {
+            1
+        };
+        let mut out = Vec::new();
+        for point in &self.control_events {
+            if point.tick >= cycle {
+                continue;
+            }
+            for iter in 0..iterations {
+                let local = iter.saturating_mul(cycle).saturating_add(point.tick);
+                if local >= self.length_ticks {
+                    break;
+                }
+                out.push((point, local));
+            }
+        }
+        out
+    }
+
+    /// Unrolls a looped clip's pattern (notes, controls and every take)
+    /// across `[0, length_ticks)` and clears looping, so slicing the result
+    /// preserves every repetition. Repeats past the first occurrence get
+    /// fresh IDs from `allocate`; occurrences clamp at their cycle end.
+    pub fn materialize_loop(&mut self, allocate: &mut impl FnMut() -> u64) {
+        if !self.looped {
+            return;
+        }
+        fn unroll_notes(
+            notes: &[MidiNote],
+            cycle: u64,
+            length: u64,
+            allocate: &mut impl FnMut() -> u64,
+        ) -> Vec<MidiNote> {
+            let mut out = Vec::new();
+            for note in notes {
+                if note.start_tick >= cycle {
+                    continue;
+                }
+                let mut base = 0_u64;
+                let mut first = true;
+                while base < length {
+                    let occ_start = base.saturating_add(note.start_tick);
+                    if occ_start >= length {
+                        break;
+                    }
+                    let occ_end = occ_start
+                        .saturating_add(note.duration_ticks.max(1))
+                        .min(base.saturating_add(cycle))
+                        .min(length);
+                    if occ_end > occ_start {
+                        out.push(MidiNote {
+                            id: if first { note.id } else { allocate() },
+                            start_tick: occ_start,
+                            duration_ticks: occ_end - occ_start,
+                            ..*note
+                        });
+                    }
+                    first = false;
+                    base = base.saturating_add(cycle);
+                }
+            }
+            out.sort_by_key(|note| note.start_tick);
+            out
+        }
+        fn unroll_controls(
+            points: &[MidiControlPoint],
+            cycle: u64,
+            length: u64,
+            allocate: &mut impl FnMut() -> u64,
+        ) -> Vec<MidiControlPoint> {
+            let mut out = Vec::new();
+            for point in points {
+                if point.tick >= cycle {
+                    continue;
+                }
+                let mut base = 0_u64;
+                let mut first = true;
+                while base < length {
+                    let tick = base.saturating_add(point.tick);
+                    if tick >= length {
+                        break;
+                    }
+                    out.push(MidiControlPoint {
+                        id: if first { point.id } else { allocate() },
+                        tick,
+                        ..*point
+                    });
+                    first = false;
+                    base = base.saturating_add(cycle);
+                }
+            }
+            out.sort_by_key(|point| point.tick);
+            out
+        }
+        let cycle = self.loop_cycle_ticks();
+        // Bound expansion the same way compilation does; validated projects
+        // never exceed it, and a pathological in-memory clip cannot OOM here.
+        let length = self
+            .length_ticks
+            .min(cycle.saturating_mul(MAX_LOOP_ITERATIONS_PER_CLIP));
+        let notes = std::mem::take(&mut self.notes);
+        self.notes = unroll_notes(&notes, cycle, length, allocate);
+        let controls = std::mem::take(&mut self.control_events);
+        self.control_events = unroll_controls(&controls, cycle, length, allocate);
+        for take in &mut self.takes {
+            let take_notes = std::mem::take(&mut take.notes);
+            take.notes = unroll_notes(&take_notes, cycle, length, allocate);
+            let take_controls = std::mem::take(&mut take.control_events);
+            take.control_events = unroll_controls(&take_controls, cycle, length, allocate);
+        }
+        self.looped = false;
+        self.loop_length_ticks = None;
+    }
+
+    /// Assigns fresh IDs while keeping the two pieces of a note crossing the trim boundary linked.
+    /// Controller points get fresh IDs from the same allocation.
+    pub fn reassign_note_ids(&mut self, mut allocate: impl FnMut() -> u64) {
+        let mut ids = std::collections::HashMap::new();
+        for note in self.notes.iter_mut().chain(&mut self.trimmed_notes) {
+            note.id = *ids.entry(note.id).or_insert_with(&mut allocate);
+        }
+        for point in &mut self.control_events {
+            point.id = *ids.entry(point.id).or_insert_with(&mut allocate);
+        }
+        for take in &mut self.takes {
+            for note in &mut take.notes {
+                note.id = *ids.entry(note.id).or_insert_with(&mut allocate);
+            }
+            for point in &mut take.control_events {
+                point.id = *ids.entry(point.id).or_insert_with(&mut allocate);
+            }
+        }
+    }
+
+    pub fn trim_left(&mut self, next: u64) {
+        if self.looped {
+            // A left trim rotates/materialises the pattern: unroll first so
+            // the content-space trim below sees every repetition. Fresh IDs
+            // start above every ID already in this clip; project callers
+            // should prefer `Project::trim_clip_left` so IDs come from the
+            // global allocator instead.
+            let mut nid = 1_u64;
+            for note in self
+                .notes
+                .iter()
+                .chain(self.trimmed_notes.iter())
+                .chain(self.takes.iter().flat_map(|take| take.notes.iter()))
+            {
+                nid = nid.max(note.id.saturating_add(1));
+            }
+            for point in self.control_events.iter().chain(
+                self.takes
+                    .iter()
+                    .flat_map(|take| take.control_events.iter()),
+            ) {
+                nid = nid.max(point.id.saturating_add(1));
+            }
+            let mut allocate = || {
+                let id = nid;
+                nid = nid.saturating_add(1);
+                id
+            };
+            self.trim_left_with(next, &mut allocate);
+            return;
+        }
+        self.trim_left_with(next, &mut || 1_u64);
+    }
+
+    /// Left-trims the clip, allocating materialised loop repeat IDs from
+    /// `allocate` so they can never collide with IDs elsewhere in a project.
+    pub fn trim_left_with(&mut self, next: u64, allocate: &mut impl FnMut() -> u64) {
+        if self.looped {
+            self.materialize_loop(allocate);
+        }
+        let end = self.start_tick.saturating_add(self.length_ticks);
+        // Signed clip-relative move of the left edge, for the alternate takes.
+        let take_shift = i128::from(next) - i128::from(self.start_tick);
+        let shift = self.start_tick.saturating_sub(next);
+        let leading_silence = shift.saturating_sub(self.offset_ticks);
+        let offset = self
+            .offset_ticks
+            .saturating_add(next.saturating_sub(self.start_tick))
+            .saturating_sub(shift);
+        let old_offset = self.offset_ticks;
+        let mut source = std::mem::take(&mut self.trimmed_notes);
+        for note in &mut source {
+            note.start_tick = note.start_tick.saturating_add(leading_silence);
+        }
+        for mut note in self.notes.drain(..) {
+            note.start_tick = note
+                .start_tick
+                .saturating_add(self.offset_ticks)
+                .saturating_add(leading_silence);
+            if let Some(prefix) = source
+                .iter_mut()
+                .find(|p| p.id == note.id && p.end_tick() == note.start_tick)
+            {
+                prefix.duration_ticks = prefix.duration_ticks.saturating_add(note.duration_ticks);
+                prefix.pitch = note.pitch;
+                prefix.velocity = note.velocity;
+            } else {
+                // The visible part was moved away from its hidden head: the two are no longer
+                // one note, and keeping both would duplicate the ID. The head goes.
+                source.retain(|p| p.id != note.id);
+                source.push(note);
+            }
+        }
+        for note in source {
+            let note_end = note.end_tick();
+            if note.start_tick < offset {
+                self.trimmed_notes.push(MidiNote {
+                    duration_ticks: note_end.min(offset) - note.start_tick,
+                    ..note
+                });
+            }
+            if note_end > offset {
+                self.notes.push(MidiNote {
+                    start_tick: note.start_tick.saturating_sub(offset),
+                    duration_ticks: note_end - note.start_tick.max(offset),
+                    ..note
+                });
+            }
+        }
+        // Controller points ride the same content-space shift as visible notes:
+        // points falling into the newly hidden region are dropped.
+        let mut kept_controls = Vec::new();
+        for mut point in std::mem::take(&mut self.control_events) {
+            let content_tick = point
+                .tick
+                .saturating_add(old_offset)
+                .saturating_add(leading_silence);
+            if content_tick >= offset {
+                point.tick = content_tick - offset;
+                kept_controls.push(point);
+            }
+        }
+        kept_controls.sort_by_key(|p| (p.tick, p.kind.order_key()));
+        self.control_events = kept_controls;
+        // Alternate takes ride the same edge move (destructively: they keep
+        // no hidden head), so comping still works after a left trim instead
+        // of every take being discarded. The active take mirrors the clip.
+        let new_length = end.saturating_sub(next).max(1);
+        for take in &mut self.takes {
+            take.notes = shift_take_notes(&take.notes, take_shift, new_length);
+            take.control_events = shift_take_controls(&take.control_events, take_shift, new_length);
+        }
+        if let Some(active) = self.takes.get_mut(self.active_take) {
+            active.notes = self.notes.clone();
+            active.control_events = self.control_events.clone();
+        }
+        self.offset_ticks = offset;
+        self.start_tick = next;
+        self.length_ticks = end.saturating_sub(next).max(1);
+    }
+}
+
+/// Shape of an audio clip's fade-in / fade-out curve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum FadeCurve {
+    /// Equal-power (`sin`) crossfade curve.
+    #[default]
+    EqualPower,
+    Linear,
+    /// Smoothstep S-curve (`x²(3−2x)`).
+    SmoothS,
+}
+
+impl FadeCurve {
+    pub const ALL: [Self; 3] = [Self::EqualPower, Self::Linear, Self::SmoothS];
+
+    /// Fade-in gain at normalized position `x` (`0` = silent, `1` = full),
+    /// clamped to `0..=1`. Fade-outs evaluate `1 - x`. The engine renders
+    /// with this and every editor draws with it, so what is seen is heard.
+    #[must_use]
+    pub fn eval(self, x: f32) -> f32 {
+        let x = x.clamp(0.0, 1.0);
+        match self {
+            Self::EqualPower => (x * std::f32::consts::FRAC_PI_2).sin(),
+            Self::Linear => x,
+            Self::SmoothS => x * x * (3.0 - 2.0 * x),
+        }
+    }
+
+    /// Dropdown label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::EqualPower => "Equal Power",
+            Self::Linear => "Linear",
+            Self::SmoothS => "S-Curve",
+        }
+    }
+}
+
+pub(super) const fn default_audio_clip_gain() -> f32 {
+    1.0
+}
+
+pub(super) fn sanitize_audio_clip_gain(gain: f32) -> f32 {
+    if gain.is_finite() {
+        gain.clamp(0.0, 2.0)
+    } else {
+        default_audio_clip_gain()
+    }
+}
+
+pub(super) fn sanitize_offset_secs(offset_secs: f64) -> f64 {
+    if offset_secs.is_finite() && offset_secs >= 0.0 {
+        offset_secs
+    } else {
+        0.0
+    }
+}
+
+/// How a non-destructive pitch shift is rendered when the clip is stretched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum StretchMode {
+    /// Phase-vocoder spectral stretch: keeps duration and shifts pitch independently.
+    #[default]
+    Spectral,
+    /// Resampling: pitch and speed move together (turntable-style).
+    Repitch,
+    /// Transient-sliced stretch: preserves sharp drum attacks.
+    Beats,
+}
+
+impl StretchMode {
+    pub const ALL: [Self; 3] = [Self::Spectral, Self::Repitch, Self::Beats];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Spectral => "Spectral",
+            Self::Repitch => "Repitch",
+            Self::Beats => "Beats",
+        }
+    }
+}
+
+fn is_zero_i8(value: &i8) -> bool {
+    *value == 0
+}
+
+fn is_zero_f32(value: &f32) -> bool {
+    *value == 0.0
+}
+
+/// An audio sample clip placed on a track timeline, referencing an audio file on disk.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioClip {
+    pub id: u64,
+    pub name: String,
+    pub file_path: String,
+    pub start_tick: u64,
+    pub length_ticks: u64,
+    /// Source seconds covered by one window of the clip: the whole clip
+    /// when unlooped, ONE loop cycle when looped (never the arranged span
+    /// of a looped clip). `None` = derive from the tick span at the
+    /// current tempo. Serialized as `duration_secs` for compatibility.
+    #[serde(
+        rename = "duration_secs",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub source_window_secs: Option<f64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub follow_tempo: bool,
+    #[serde(default)]
+    pub offset_secs: f64,
+    #[serde(default = "default_audio_clip_gain")]
+    pub gain: f32,
+    /// Fade-in length from the clip start, in ticks.
+    #[serde(default)]
+    pub fade_in_ticks: u64,
+    /// Fade-out length before the clip end, in ticks.
+    #[serde(default)]
+    pub fade_out_ticks: u64,
+    /// Fade-in curve shape.
+    #[serde(default)]
+    pub fade_in_curve: FadeCurve,
+    /// Fade-out curve shape.
+    #[serde(default)]
+    pub fade_out_curve: FadeCurve,
+    /// Repeat the clip's audio window across its full length.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub looped: bool,
+    /// Length of one loop cycle in ticks when `looped == true`. `None` uses `length_ticks`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_length_ticks: Option<u64>,
+    /// Alternate loop-recording passes; `file_path`/`offset_secs` mirror `takes[active_take]`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub takes: Vec<AudioTake>,
+    #[serde(default)]
+    pub active_take: usize,
+    /// Muted clips stay on the timeline but produce no playback.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub muted: bool,
+    /// Per-clip color override (palette slot); `None` inherits the track color.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<u8>,
+    /// Warp markers pinning source positions to clip ticks, strictly increasing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warp_markers: Vec<WarpMarker>,
+    /// Non-destructive transpose in semitones (`-24..=24`).
+    #[serde(default, skip_serializing_if = "is_zero_i8")]
+    pub pitch_semitones: i8,
+    /// Fine tuning in cents (`-100.0..=100.0`).
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub detune_cents: f32,
+    /// How stretching and pitch shifting are rendered.
+    #[serde(default)]
+    pub stretch_mode: StretchMode,
+}
+
+impl AudioClip {
+    /// Total non-destructive transpose in semitones (coarse + fine).
+    #[must_use]
+    pub fn total_pitch_semitones(&self) -> f32 {
+        f32::from(self.pitch_semitones) + self.detune_cents * 0.01
+    }
+
+    /// Whether the clip needs a pitch-shifting render.
+    #[must_use]
+    pub fn has_pitch_shift(&self) -> bool {
+        self.pitch_semitones != 0 || self.detune_cents.abs() > 1e-4
+    }
+
+    /// Length of one loop cycle in ticks (`length_ticks` when unset/zero).
+    #[must_use]
+    pub fn loop_cycle_ticks(&self) -> u64 {
+        self.loop_length_ticks
+            .filter(|&cycle| cycle > 0)
+            .unwrap_or(self.length_ticks)
+            .max(1)
+    }
+
+    pub fn end_tick(&self) -> u64 {
+        self.start_tick.saturating_add(self.length_ticks)
+    }
+
+    pub fn source_duration_secs(&self, tempo: &TempoMap) -> f64 {
+        // `duration_secs` is canonical: for a looped clip it is the source
+        // window of ONE loop cycle; otherwise the arranged source window.
+        // The fallback therefore spans one cycle when looped.
+        self.source_window_secs.unwrap_or_else(|| {
+            let end = if self.looped {
+                self.start_tick.saturating_add(self.loop_cycle_ticks())
+            } else {
+                self.end_tick()
+            };
+            tempo.tick_to_seconds(end) - tempo.tick_to_seconds(self.start_tick)
+        })
+    }
+
+    /// Source-audio position (seconds, absolute in the file) heard at song
+    /// tick `tick`, following warp markers piecewise-linearly. Looped clips
+    /// map modulo the loop cycle into the first cycle. Outside the window
+    /// the nearest edge segment is extrapolated (non-looped only).
+    pub fn source_secs_at_tick(&self, tick: u64, tempo: &TempoMap) -> f64 {
+        let window_end = if self.looped {
+            self.start_tick.saturating_add(self.loop_cycle_ticks())
+        } else {
+            self.end_tick()
+        };
+        let t = if self.looped {
+            let cycle = self.loop_cycle_ticks().max(1);
+            let rel = i128::from(tick) - i128::from(self.start_tick);
+            self.start_tick
+                .saturating_add(rel.rem_euclid(i128::from(cycle)) as u64)
+        } else {
+            tick
+        };
+        self.source_secs_at_mapped_tick(t, window_end, tempo)
+    }
+
+    /// Source position at `offset_in_cycle` ticks into the (first) loop
+    /// cycle. Unlike [`Self::source_secs_at_tick`], an offset exactly equal
+    /// to the cycle length evaluates at the window end
+    /// (`offset_secs + source_duration_secs`) instead of wrapping to the
+    /// cycle start — needed for intervals that end on a cycle boundary.
+    pub fn source_secs_at_cycle_offset(&self, offset_in_cycle: u64, tempo: &TempoMap) -> f64 {
+        let cycle = self.loop_cycle_ticks();
+        if offset_in_cycle >= cycle {
+            let window_end = self.start_tick.saturating_add(cycle);
+            return self.source_secs_at_mapped_tick(window_end, window_end, tempo);
+        }
+        let tick = self.start_tick.saturating_add(offset_in_cycle);
+        let window_end = if self.looped {
+            self.start_tick.saturating_add(cycle)
+        } else {
+            self.end_tick()
+        };
+        self.source_secs_at_mapped_tick(tick, window_end, tempo)
+    }
+
+    fn source_secs_at_mapped_tick(&self, t: u64, window_end: u64, tempo: &TempoMap) -> f64 {
+        if self.warp_markers.is_empty() {
+            if self.follow_tempo {
+                let span = window_end.saturating_sub(self.start_tick).max(1) as f64;
+                let delta = i128::from(t) - i128::from(self.start_tick);
+                return self.offset_secs + self.source_duration_secs(tempo) * delta as f64 / span;
+            }
+            return self.offset_secs
+                + (tempo.tick_to_seconds(t) - tempo.tick_to_seconds(self.start_tick));
+        }
+        let mut points: Vec<(u64, f64)> = Vec::with_capacity(self.warp_markers.len() + 2);
+        points.push((self.start_tick, self.offset_secs));
+        for marker in &self.warp_markers {
+            let tick = self.start_tick.saturating_add(marker.offset_ticks);
+            if marker.offset_ticks > 0 && tick < window_end {
+                points.push((tick, marker.source_secs));
+            }
+        }
+        points.push((
+            window_end,
+            self.offset_secs + self.source_duration_secs(tempo),
+        ));
+        points.sort_by_key(|&(tick, _)| tick);
+        let segment = |a: (u64, f64), b: (u64, f64), tick: u64| -> f64 {
+            if b.0 <= a.0 {
+                return b.1;
+            }
+            a.1 + (b.1 - a.1) * (tick as f64 - a.0 as f64) / (b.0 - a.0) as f64
+        };
+        if t <= self.start_tick {
+            return segment(points[0], points[1], t);
+        }
+        for pair in points.windows(2) {
+            if t <= pair[1].0 {
+                return segment(pair[0], pair[1], t);
+            }
+        }
+        let last = points[points.len() - 2];
+        let end = points[points.len() - 1];
+        segment(last, end, t)
+    }
+
+    pub fn set_follow_tempo(&mut self, enabled: bool, tempo: &TempoMap) {
+        if enabled == self.follow_tempo {
+            return;
+        }
+        self.source_window_secs = Some(self.source_duration_secs(tempo));
+        self.follow_tempo = enabled;
+        if !enabled {
+            // Force the tick length back to the source window even though the
+            // tempo maps are identical: leaving follow mode must end the
+            // stretch immediately.
+            self.retime_inner(tempo, tempo, self.start_tick, true);
+        }
+    }
+
+    /// Updates the clip region after a trim or resize.
+    pub fn set_length_ticks(&mut self, length: u64) {
+        // A looped clip keeps its source window: extending it adds loop
+        // repetitions rather than stretching the source, so `duration_secs`
+        // is unchanged. (Callers that materialize a looped clip into an
+        // unlooped slice clear `looped` first, so their duration still
+        // scales to the sliced window.)
+        let length = if self.looped {
+            length.max(1).min(loop_max_length(self.loop_cycle_ticks()))
+        } else {
+            length.max(1)
+        };
+        self.source_window_secs = if self.looped {
+            self.source_window_secs
+        } else if self.follow_tempo {
+            self.source_window_secs
+                .map(|secs| secs * length.max(1) as f64 / self.length_ticks.max(1) as f64)
+        } else {
+            None
+        };
+        self.length_ticks = length;
+        self.clamp_fades();
+    }
+
+    /// Keeps warp markers strictly increasing in both axes after a rescale
+    /// that may have compressed two markers onto the same tick.
+    fn dedup_warp_markers(&mut self) {
+        let mut last: Option<WarpMarker> = None;
+        self.warp_markers.retain(|m| {
+            let keep = last.is_none_or(|prev| {
+                m.offset_ticks > prev.offset_ticks && m.source_secs > prev.source_secs
+            });
+            if keep {
+                last = Some(*m);
+            }
+            keep
+        });
+    }
+
+    /// Keeps the audio and fade times when its position or the song tempo changes.
+    pub fn retime(&mut self, before: &TempoMap, after: &TempoMap, start_tick: u64) {
+        self.retime_inner(before, after, start_tick, false);
+    }
+
+    /// [`Self::retime`] with an explicit recompute override. Disabling
+    /// follow-tempo passes `force_recompute = true` even when the tempo map
+    /// did not change, because the clip must snap back from its stretched
+    /// tick length to the source window's natural length.
+    fn retime_inner(
+        &mut self,
+        before: &TempoMap,
+        after: &TempoMap,
+        start_tick: u64,
+        force_recompute: bool,
+    ) {
+        // Pure moves never recompute length: follow-tempo clips keep their
+        // tick length at any tempo, and an unchanged constant tempo can
+        // only shift the clip (clip-relative warp markers move with it).
+        if !force_recompute && (self.follow_tempo || (before == after && before.is_constant())) {
+            self.start_tick = start_tick;
+            return;
+        }
+        if self.looped {
+            // `duration_secs` is the source window of one cycle. A tempo
+            // change rescales the cycle (and therefore the total length at
+            // the same repetition count); the window seconds stay fixed.
+            let old_length = self.length_ticks.max(1);
+            let old_cycle = self.loop_cycle_ticks();
+            let cycle_secs = self.source_duration_secs(before);
+            let new_start_secs = after.tick_to_seconds(start_tick);
+            let new_cycle = after
+                .seconds_to_tick(new_start_secs + cycle_secs)
+                .saturating_sub(start_tick)
+                .max(1);
+            let scaled = (u128::from(old_length) * u128::from(new_cycle)
+                + u128::from(old_cycle) / 2)
+                / u128::from(old_cycle);
+            let new_length = u64::try_from(scaled)
+                .unwrap_or(u64::MAX)
+                .max(1)
+                .min(loop_max_length(new_cycle));
+            if !self.warp_markers.is_empty() {
+                let old_cycle128 = u128::from(old_cycle.max(1));
+                let new_cycle128 = u128::from(new_cycle);
+                for marker in &mut self.warp_markers {
+                    let offset = u128::from(marker.offset_ticks);
+                    let cycle_index = offset / old_cycle128;
+                    let within = offset % old_cycle128;
+                    let scaled_within = within * new_cycle128 / old_cycle128;
+                    let new_offset = cycle_index * new_cycle128 + scaled_within;
+                    marker.offset_ticks = u64::try_from(new_offset).unwrap_or(u64::MAX);
+                }
+                self.dedup_warp_markers();
+            }
+            let fade_in = (u128::from(self.fade_in_ticks) * u128::from(new_length)
+                + u128::from(old_length) / 2)
+                / u128::from(old_length);
+            let fade_out = (u128::from(self.fade_out_ticks) * u128::from(new_length)
+                + u128::from(old_length) / 2)
+                / u128::from(old_length);
+            self.start_tick = start_tick;
+            self.loop_length_ticks = Some(new_cycle);
+            self.length_ticks = new_length;
+            self.source_window_secs = Some(cycle_secs);
+            self.fade_in_ticks = u64::try_from(fade_in).unwrap_or(u64::MAX);
+            self.fade_out_ticks = u64::try_from(fade_out).unwrap_or(u64::MAX);
+            self.clamp_fades();
+            return;
+        }
+        let old_length = self.length_ticks.max(1);
+        let start = before.tick_to_seconds(self.start_tick);
+        let end = before.tick_to_seconds(self.end_tick());
+        let fade_in =
+            before.tick_to_seconds(self.start_tick.saturating_add(self.fade_in_ticks)) - start;
+        let fade_out =
+            end - before.tick_to_seconds(self.end_tick().saturating_sub(self.fade_out_ticks));
+        let duration = self.source_window_secs.unwrap_or(end - start);
+        let new_start = after.tick_to_seconds(start_tick);
+        let new_end = after.seconds_to_tick(new_start + duration);
+        self.start_tick = start_tick;
+        self.length_ticks = new_end.saturating_sub(start_tick).max(1);
+        // Scale the loop cycle with the clip so a tempo change preserves the
+        // loop count, and rebase warp markers proportionally inside the new
+        // bounds (they pin source positions, which stay put).
+        if let Some(cycle) = self.loop_length_ticks {
+            self.loop_length_ticks = Some(
+                ((cycle as f64 * self.length_ticks as f64 / old_length as f64).round() as u64)
+                    .max(1),
+            );
+        }
+        if !self.warp_markers.is_empty() {
+            for marker in &mut self.warp_markers {
+                let offset = u128::from(marker.offset_ticks);
+                let scaled = offset * u128::from(self.length_ticks) / u128::from(old_length);
+                marker.offset_ticks = u64::try_from(scaled).unwrap_or(u64::MAX);
+            }
+            self.dedup_warp_markers();
+        }
+        self.source_window_secs = Some(duration);
+        self.fade_in_ticks = after
+            .seconds_to_tick(new_start + fade_in)
+            .saturating_sub(start_tick);
+        self.fade_out_ticks =
+            new_end.saturating_sub(after.seconds_to_tick(new_start + duration - fade_out));
+        self.clamp_fades();
+    }
+
+    /// Keeps both fades inside the clip without overlapping.
+    pub fn clamp_fades(&mut self) {
+        self.fade_in_ticks = self.fade_in_ticks.min(self.length_ticks);
+        self.fade_out_ticks = self
+            .fade_out_ticks
+            .min(self.length_ticks.saturating_sub(self.fade_in_ticks));
+    }
+}
+
+/// A warp marker: source-audio position pinned to a tick inside the clip.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct WarpMarker {
+    pub source_secs: f64,
+    /// Ticks from the clip's `start_tick` (clip-relative, like note
+    /// starts), so moving a clip never touches its markers. Files before
+    /// format version 2 stored song-absolute `clip_tick`; they are
+    /// converted on load.
+    #[serde(alias = "clip_tick")]
+    pub offset_ticks: u64,
+}
+
+/// Take notes after the clip's left edge moved by `shift` ticks (positive =
+/// trimmed inward), clipped to `[0, length)` of the new clip.
+fn shift_take_notes(notes: &[MidiNote], shift: i128, length: u64) -> Vec<MidiNote> {
+    notes
+        .iter()
+        .filter_map(|note| {
+            let start = i128::from(note.start_tick) - shift;
+            let end = start + i128::from(note.duration_ticks);
+            let from = start.max(0);
+            let to = end.min(i128::from(length));
+            (from < to).then(|| MidiNote {
+                start_tick: u64::try_from(from).unwrap_or(0),
+                duration_ticks: u64::try_from(to - from).unwrap_or(0),
+                ..*note
+            })
+        })
+        .collect()
+}
+
+/// Take controller points after the clip's left edge moved by `shift`.
+fn shift_take_controls(
+    points: &[MidiControlPoint],
+    shift: i128,
+    length: u64,
+) -> Vec<MidiControlPoint> {
+    points
+        .iter()
+        .filter_map(|point| {
+            let tick = i128::from(point.tick) - shift;
+            (tick >= 0 && tick < i128::from(length)).then(|| MidiControlPoint {
+                tick: u64::try_from(tick).unwrap_or(0),
+                ..*point
+            })
+        })
+        .collect()
+}
+
+/// `clip`'s warp markers whose song tick lies strictly inside `(from, to)`,
+/// re-expressed relative to a piece starting at `from`.
+///
+/// A looped clip stores its markers once, relative to the first cycle, and
+/// every repetition replays them (each cycle restarts the same source
+/// window, so `source_secs` is identical per cycle). The occurrences in
+/// every cycle that intersects `(from, to)` are therefore projected, not
+/// only cycle zero's — otherwise slicing, splitting, trimming or comping
+/// inside a later repetition silently drops its warp. A range crossing a
+/// cycle boundary would replay the source backwards, which one unlooped
+/// piece cannot express; the result keeps markers strictly increasing in
+/// both axes (the first occurrence wins).
+pub(super) fn rebase_warp_markers(clip: &AudioClip, from: u64, to: u64) -> Vec<WarpMarker> {
+    let project = |tick: u64, marker: &WarpMarker| {
+        (tick > from && tick < to).then(|| WarpMarker {
+            offset_ticks: tick - from,
+            ..*marker
+        })
+    };
+    if !clip.looped {
+        return clip
+            .warp_markers
+            .iter()
+            .filter_map(|marker| {
+                project(clip.start_tick.saturating_add(marker.offset_ticks), marker)
+            })
+            .collect();
+    }
+    let cycle = clip.loop_cycle_ticks().max(1);
+    let first_cycle = from.saturating_sub(clip.start_tick) / cycle;
+    let last_cycle = to
+        .saturating_sub(clip.start_tick)
+        .div_ceil(cycle)
+        .min(clip.length_ticks.div_ceil(cycle));
+    let mut out: Vec<WarpMarker> = Vec::new();
+    for k in first_cycle..last_cycle.max(first_cycle) {
+        let cycle_start = clip.start_tick.saturating_add(k.saturating_mul(cycle));
+        for marker in clip.warp_markers.iter().filter(|m| m.offset_ticks < cycle) {
+            let tick = cycle_start.saturating_add(marker.offset_ticks);
+            if tick >= clip.end_tick() {
+                continue;
+            }
+            if let Some(projected) = project(tick, marker)
+                && out.last().is_none_or(|prev| {
+                    projected.offset_ticks > prev.offset_ticks
+                        && projected.source_secs > prev.source_secs
+                })
+            {
+                out.push(projected);
+            }
+        }
+    }
+    out
+}
+
+/// Warp markers for a clip slipped by `delta_secs` of source, computed from
+/// a drag-start snapshot (never by shifting the live markers in place), so
+/// dragging right and back left is lossless: shifting a snapshot by `+d`
+/// and then by `-d` reproduces it exactly. Marker `source_secs` are
+/// absolute in the source file, so a slip moves them by the same delta as
+/// the clip offset, preserving every segment's source span.
+pub fn shifted_warp_markers(snapshot: &[WarpMarker], delta_secs: f64) -> Vec<WarpMarker> {
+    snapshot
+        .iter()
+        .map(|marker| WarpMarker {
+            source_secs: marker.source_secs + delta_secs,
+            ..*marker
+        })
+        .collect()
+}

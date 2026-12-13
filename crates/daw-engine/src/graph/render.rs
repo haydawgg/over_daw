@@ -1,0 +1,266 @@
+//! The mixer's sequencer sink: note and controller dispatch and per-chunk rendering.
+
+use super::chunk::ChunkContext;
+use super::*;
+
+impl NoteSink for TrackMixer {
+    fn note_on(
+        &mut self,
+        track_id: u64,
+        pitch: u8,
+        velocity: u8,
+        source: NoteSource,
+        note_id: Option<u64>,
+    ) {
+        let Some(slot) = self
+            .channels
+            .iter_mut()
+            .find(|slot| slot.in_use && slot.track_id == track_id && !slot.frozen)
+        else {
+            return;
+        };
+        if slot.note_fx.has_enabled() {
+            let mut out = FxOut::new();
+            let tick = slot.note_fx.last_tick();
+            slot.note_fx
+                .note_on(pitch, velocity, tick, source, note_id, &mut out);
+            let has_inst = self.clap_rack.has_active_instrument(track_id);
+            for note in out.iter() {
+                if note.on {
+                    // Record the *transformed* pitch actually dispatched
+                    // (raw pitch is replaced, not double-recorded; Chance-
+                    // dropped notes emit no `on` and never flash). Inline
+                    // field access: `slot` holds the channel borrow.
+                    if track_id != 0 && track_id == self.telemetry.get_selected_track_id() {
+                        self.telemetry.record_triggered_pitch(note.pitch);
+                    }
+                    if has_inst {
+                        self.clap_rack.queue_note_on(
+                            track_id,
+                            0,
+                            note.pitch,
+                            note.velocity,
+                            note.note_id,
+                        );
+                    } else {
+                        slot.synth
+                            .note_on(note.pitch, note.velocity, note.source, note.note_id);
+                    }
+                } else if !has_inst {
+                    slot.synth.note_off(note.pitch, note.source, note.note_id);
+                }
+            }
+            if has_inst {
+                for note in out.iter().filter(|n| !n.on) {
+                    self.clap_rack
+                        .queue_note_off(track_id, 0, note.pitch, note.note_id);
+                }
+            }
+            // Hardware hears the transformed notes, not the raw input.
+            for note in out.iter() {
+                self.queue_fx_note_midi_out(track_id, &note);
+            }
+            return;
+        }
+        // No Note FX: the raw pitch is the sounded pitch.
+        if track_id != 0 && track_id == self.telemetry.get_selected_track_id() {
+            self.telemetry.record_triggered_pitch(pitch);
+        }
+        if self.clap_rack.has_active_instrument(track_id) {
+            self.clap_rack
+                .queue_note_on(track_id, 0, pitch, velocity, note_id);
+        } else {
+            slot.synth.note_on(pitch, velocity, source, note_id);
+        }
+        self.queue_midi_out(track_id, 0x90, pitch, velocity.max(1));
+    }
+
+    fn note_off(&mut self, track_id: u64, pitch: u8, source: NoteSource, note_id: Option<u64>) {
+        let fx_active = self
+            .find_slot_mut(track_id)
+            .is_some_and(|slot| slot.note_fx.has_enabled());
+        if fx_active {
+            let has_inst = self.clap_rack.has_active_instrument(track_id);
+            let Some(slot) = self.find_slot_mut(track_id) else {
+                return;
+            };
+            let mut out = FxOut::new();
+            slot.note_fx.note_off(pitch, source, note_id, &mut out);
+            for note in out.iter() {
+                if !has_inst {
+                    slot.synth.note_off(note.pitch, note.source, note.note_id);
+                }
+            }
+            if has_inst {
+                for note in out.iter() {
+                    self.clap_rack
+                        .queue_note_off(track_id, 0, note.pitch, note.note_id);
+                }
+            }
+            for note in out.iter() {
+                self.queue_fx_note_midi_out(track_id, &note);
+            }
+            return;
+        }
+        self.queue_midi_out(track_id, 0x80, pitch, 0);
+        if let Some(slot) = self.find_slot_mut(track_id) {
+            slot.synth.note_off(pitch, source, note_id);
+        }
+        self.clap_rack.queue_note_off(track_id, 0, pitch, note_id);
+    }
+
+    fn control_change(&mut self, track_id: u64, cc: u8, value: u8, source: NoteSource) {
+        self.queue_midi_out(track_id, 0xB0, cc, value);
+        if let Some(slot) = self.find_slot_mut(track_id) {
+            slot.synth.control_change(cc, value, source);
+        }
+        self.clap_rack.queue_control_change(track_id, cc, value);
+    }
+
+    fn pitch_bend(&mut self, track_id: u64, bend: i16, source: NoteSource) {
+        let value = u16::try_from(i32::from(bend.clamp(-8192, 8191)) + 8192).unwrap_or(8192);
+        self.queue_midi_out(
+            track_id,
+            0xE0,
+            (value & 0x7F) as u8,
+            ((value >> 7) & 0x7F) as u8,
+        );
+        if let Some(slot) = self.find_slot_mut(track_id) {
+            slot.synth.pitch_bend(bend, source);
+        }
+        self.clap_rack.queue_pitch_bend(track_id, bend);
+    }
+
+    fn release_source(&mut self, source: NoteSource) {
+        for index in 0..self.channels.len() {
+            if !self.channels[index].in_use {
+                continue;
+            }
+            let track_id = self.channels[index].track_id;
+            self.channels[index].synth.release_source(source);
+            if self.channels[index].note_fx.has_enabled() {
+                let mut out = FxOut::new();
+                self.channels[index]
+                    .note_fx
+                    .release_source(source, &mut out);
+                for note in out.iter() {
+                    self.channels[index]
+                        .synth
+                        .note_off(note.pitch, note.source, note.note_id);
+                }
+                // Notes the chain generated may live on a CLAP
+                // instrument, which the synth release above cannot
+                // reach: send its note-offs too or they stick.
+                if self.clap_rack.has_active_instrument(track_id) {
+                    for note in out.iter() {
+                        if !note.on {
+                            self.clap_rack
+                                .queue_note_off(track_id, 0, note.pitch, note.note_id);
+                        }
+                    }
+                }
+                for note in out.iter() {
+                    self.queue_fx_note_midi_out(track_id, &note);
+                }
+            }
+        }
+        if source == NoteSource::Sequencer {
+            self.clap_rack.release_sequencer_notes();
+            // Stop/seek/loop-wrap funnel here: release the damper and hang
+            // no notes on external hardware synths either.
+            for index in 0..self.channels.len() {
+                if self.channels[index].in_use && self.channels[index].midi_out_port.is_some() {
+                    let track_id = self.channels[index].track_id;
+                    self.queue_midi_out(track_id, 0xB0, 64, 0);
+                    self.queue_midi_out(track_id, 0xB0, 123, 0);
+                    // Center pitch bend too: a bend latched on hardware
+                    // at release would leave every later note detuned.
+                    self.queue_midi_out(track_id, 0xE0, 0x00, 0x40);
+                }
+            }
+        }
+    }
+
+    fn release_sequencer_voices_except(&mut self, mut keep: impl FnMut(u64, u64, u8) -> bool) {
+        for index in 0..self.channels.len() {
+            if !self.channels[index].in_use {
+                continue;
+            }
+            let tid = self.channels[index].track_id;
+            self.channels[index]
+                .synth
+                .release_sequencer_voices_except(|nid, pitch| keep(tid, nid, pitch));
+            if self.channels[index].note_fx.has_enabled() {
+                let mut out = FxOut::new();
+                self.channels[index]
+                    .note_fx
+                    .release_sequencer_except(tid, &mut keep, &mut out);
+                for note in out.iter() {
+                    self.channels[index]
+                        .synth
+                        .note_off(note.pitch, note.source, note.note_id);
+                }
+                if self.clap_rack.has_active_instrument(tid) {
+                    for note in out.iter().filter(|note| !note.on) {
+                        self.clap_rack
+                            .queue_note_off(tid, 0, note.pitch, note.note_id);
+                    }
+                }
+                for note in out.iter() {
+                    self.queue_fx_note_midi_out(tid, &note);
+                }
+            }
+        }
+        self.clap_rack.release_sequencer_notes_except(&mut keep);
+    }
+
+    fn render_chunk(
+        &mut self,
+        left: &mut [f32],
+        right: &mut [f32],
+        frames: usize,
+        audio_ctx: Option<AudioRenderContext<'_>>,
+    ) {
+        let frames = frames
+            .min(left.len())
+            .min(right.len())
+            .min(MAX_BLOCK_FRAMES);
+        if frames == 0 {
+            return;
+        }
+        self.begin_chunk(frames, audio_ctx);
+
+        let solo_mask = self.solo_mask();
+        let paths = self.path_latencies();
+        let chunk = ChunkContext {
+            frames,
+            audio_ctx,
+            transport: audio_ctx.map(|ctx| transport_event(ctx, &self.signature)),
+            solo_mask,
+            any_solo: solo_mask != 0,
+            coeff: self.gain_smooth_coeff,
+            max_latency: paths.master as usize,
+            paths,
+        };
+        self.bind_bus_inputs(frames);
+
+        let mut monitored = false;
+        // Pass 0: instruments (feed groups, returns, master). Pass 1: groups
+        // and returns in routing order (feed their target bus or master).
+        for pass in 0..2_u8 {
+            self.clear_pass_outputs(pass, frames);
+            let (order, order_len) = self.pass_render_order(pass);
+            for &slot_index in &order[..order_len] {
+                monitored |= self.render_slot(slot_index, pass, &chunk, left, right);
+            }
+        }
+        // Stem renders never include the master bus: their output is the
+        // selected nodes' sum.
+        if self.stem_taps_active() {
+            self.write_stem_taps(left, right, frames);
+        }
+        self.append_master_sidechain_taps(frames);
+        self.append_scope(frames);
+        self.finish_chunk(frames, monitored);
+    }
+}

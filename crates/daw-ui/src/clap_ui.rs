@@ -805,7 +805,9 @@ impl DawApp {
                 // Mid-drag, a fresh read could return the value before the audio thread
                 // applied the edit and make the slider jump back.
                 *id != instance_id
-                    || (!self.param_gesture_active(crate::edit::ParamGestureKey::ClapWindow)
+                    || (!self
+                        .undo
+                        .param_gesture_active(crate::edit::ParamGestureKey::ClapWindow)
                         && ui_time - fetched >= PARAM_REFRESH_SECS)
             });
         if stale {
@@ -869,7 +871,7 @@ impl DawApp {
                     ui.colored_label(theme::role::DANGER,
                         "The isolated plug-in exited or stopped responding. Reloading discards edits made since the last successful snapshot.");
                     if ui.button("Reload last captured state").clicked()
-                        && let Some(ch) = &mut self.channels
+                        && let Some(ch) = &mut self.audio.engine
                     {
                         ch.clap_cmd_tx.send(daw_engine::clap_host::ClapTrackCommand::SetNode {
                             track_id, role, node: None,
@@ -1108,7 +1110,7 @@ impl DawApp {
                                             !p.is_readonly,
                                             egui::Checkbox::without_text(&mut on),
                                         );
-                                        if self.midi_learn_mode {
+                                        if self.midi_learn.mode {
                                             let target = daw_core::MidiLearnTarget::ClapParam {
                                                 track_id,
                                                 slot: automation_slot,
@@ -1118,7 +1120,7 @@ impl DawApp {
                                             crate::midi_learn::paint_learn_overlay(
                                                 ui,
                                                 resp.rect,
-                                                self.midi_learn_target.as_ref() == Some(&target),
+                                                self.midi_learn.target.as_ref() == Some(&target),
                                                 crate::midi_learn::mapping_badge_for(
                                                     &self.project,
                                                     &target,
@@ -1174,7 +1176,7 @@ impl DawApp {
                                                 }
                                             });
                                         }
-                                        if self.midi_learn_mode {
+                                        if self.midi_learn.mode {
                                             let target = daw_core::MidiLearnTarget::ClapParam {
                                                 track_id,
                                                 slot: automation_slot,
@@ -1184,7 +1186,7 @@ impl DawApp {
                                             crate::midi_learn::paint_learn_overlay(
                                                 ui,
                                                 resp.rect,
-                                                self.midi_learn_target.as_ref() == Some(&target),
+                                                self.midi_learn.target.as_ref() == Some(&target),
                                                 crate::midi_learn::mapping_badge_for(
                                                     &self.project,
                                                     &target,
@@ -1222,12 +1224,12 @@ impl DawApp {
                                             };
                                             // `p.value` is still the pre-edit
                                             // value: Touch's return target.
-                                            self.pending_auto_origin = Some((
+                                            self.auto_write.pending_origin = Some((
                                                 track_id,
                                                 kind.clone(),
                                                 normalize(p.value),
                                             ));
-                                            self.auto_write_request =
+                                            self.auto_write.request =
                                                 Some((track_id, kind, normalize(val)));
                                         }
                                         resp.changed()
@@ -1252,7 +1254,7 @@ impl DawApp {
         // The reset rides the normal edited-params path below (gesture
         // snapshot, lane switch-off, SetParam) like a slider edit.
         if let Some(pid) = midi_learn_param {
-            self.midi_learn_mode = true;
+            self.midi_learn.mode = true;
             self.arm_midi_learn(
                 daw_core::MidiLearnTarget::ClapParam {
                     track_id,
@@ -1422,7 +1424,7 @@ impl DawApp {
                 // snapshot and after `begin_param_gesture` rebased the frame
                 // transaction; re-anchor it so the frame end does not record
                 // this as a second undo step.
-                self.rebase_frame_undo();
+                self.undo.rebase_frame(&self.project);
                 // The engine still compiles the lane as Read until the next
                 // sequence sync, and would override this hand edit within a
                 // chunk. Push the recompiled sequence now (the SetParam
@@ -1439,7 +1441,7 @@ impl DawApp {
             }
         }
         if !edited_params.is_empty() {
-            if let Some(ch) = &mut self.channels {
+            if let Some(ch) = &mut self.audio.engine {
                 for (param_id, value) in edited_params {
                     ch.clap_cmd_tx.send(ClapTrackCommand::SetParam {
                         track_id,
@@ -1449,7 +1451,7 @@ impl DawApp {
                     });
                 }
             }
-            self.is_dirty = true;
+            self.doc.dirty = true;
         }
         // Gesture finished: snapshot final plug-in state into the project
         // without recording another undo step (P1-9).
@@ -1843,7 +1845,7 @@ mod tests {
             });
 
         let before = app.project.clone();
-        app.history.record_snapshot(&before);
+        app.undo.history.record_snapshot(&before);
         assert!(switch_param_lane_off(
             &mut app.project,
             daw_core::MASTER_BUS_ID,
@@ -1852,7 +1854,7 @@ mod tests {
         ));
         assert!(!app.project.master_param_automation[0].lane.enabled);
 
-        let restored = app.history.undo(&app.project).unwrap();
+        let restored = app.undo.history.undo(&app.project).unwrap();
         assert!(
             restored.master_param_automation[0].lane.enabled,
             "one Undo restores the master lane to Read"
@@ -1865,23 +1867,23 @@ mod tests {
         // state, lane still Read), then switches the lane Off.
         let (mut app, track_id) = app_with_read_lane();
         let before = app.project.clone();
-        app.history.record_snapshot(&before);
+        app.undo.history.record_snapshot(&before);
         assert!(switch_param_lane_off(&mut app.project, track_id, 1, 5));
         assert!(
             !app.project.track(track_id).unwrap().param_automation[0]
                 .lane
                 .enabled
         );
-        assert_eq!(app.history.undo_len(), 1);
+        assert_eq!(app.undo.history.undo_len(), 1);
 
-        let restored = app.history.undo(&app.project).unwrap();
+        let restored = app.undo.history.undo(&app.project).unwrap();
         assert!(
             restored.track(track_id).unwrap().param_automation[0]
                 .lane
                 .enabled,
             "one Undo restores the lane to Read"
         );
-        assert_eq!(app.history.undo_len(), 0);
+        assert_eq!(app.undo.history.undo_len(), 0);
     }
 
     #[test]
@@ -1893,15 +1895,15 @@ mod tests {
         assert!(switch_param_lane_off(&mut app.project, track_id, 1, 5));
         let mut gesture = false;
         crate::commit_frame_undo(
-            &mut app.history,
+            &mut app.undo.history,
             &mut gesture,
             &app.project,
             Some(&frame_before),
             false,
             true,
         );
-        assert_eq!(app.history.undo_len(), 1);
-        let restored = app.history.undo(&app.project).unwrap();
+        assert_eq!(app.undo.history.undo_len(), 1);
+        let restored = app.undo.history.undo(&app.project).unwrap();
         assert!(
             restored.track(track_id).unwrap().param_automation[0]
                 .lane

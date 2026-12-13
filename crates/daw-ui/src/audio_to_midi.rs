@@ -397,8 +397,8 @@ fn retire_job(job: AudioToMidiJob) {
 }
 
 fn is_unmodified_starter_project(app: &DawApp) -> bool {
-    app.current_project_path.is_none()
-        && !app.is_dirty
+    app.doc.path.is_none()
+        && !app.doc.dirty
         && app.project.tracks.len() == 1
         && app.project.tracks[0].name == "Lead Synth"
 }
@@ -534,7 +534,7 @@ impl DawApp {
             progress: rx,
             cancel,
             cancel_requested: false,
-            project_generation: self.project_generation,
+            project_generation: self.doc.generation,
             staging,
         });
         self.audio_to_midi.error = None;
@@ -608,8 +608,8 @@ impl DawApp {
         // into project-owned storage (beside the project once saved;
         // "Collect media" moves it into Media/ like recordings).
         // Nothing is created on disk for a MIDI/GM-only import.
-        let media_dir = crate::recording::recordings_dir(self.current_project_path.as_deref())
-            .join("Audio to MIDI");
+        let media_dir =
+            crate::recording::recordings_dir(self.doc.path.as_deref()).join("Audio to MIDI");
         let result = match daw_engine::adopt_import_media(
             &review.result,
             &options.track_choices,
@@ -732,7 +732,7 @@ impl DawApp {
                 }
             }
         }
-        if self.audio_to_midi.job.is_none() || self.gesture_in_progress {
+        if self.audio_to_midi.job.is_none() || self.undo.gesture_in_progress {
             return;
         }
         let (generation, cancel_requested) = {
@@ -845,7 +845,7 @@ impl DawApp {
             self.set_status(message, true, ui_time);
             return;
         };
-        if generation != self.project_generation {
+        if generation != self.doc.generation {
             self.audio_to_midi.error = Some(
                 "The project changed while analyzing; the result was discarded. Run again."
                     .to_owned(),
@@ -1619,7 +1619,7 @@ mod tests {
         let mut app = DawApp::new();
         // Imported media lands beside the (saved) project, not in the
         // user's data folder.
-        app.current_project_path = Some(dir.path().join("Song.overdaw"));
+        app.doc.path = Some(dir.path().join("Song.overdaw"));
         let track_count_before = app.project.tracks.len();
         start_panel_import(&mut app, path);
         let staging = app
@@ -1682,7 +1682,7 @@ mod tests {
             }
         }
         assert!(!staging.exists(), "scratch stems deleted after the import");
-        assert!(app.history.can_undo(), "import is one undo step");
+        assert!(app.undo.history.can_undo(), "import is one undo step");
 
         // Undo removes the imported tracks again; redo restores them.
         app.perform_undo(0.2);
@@ -1791,7 +1791,7 @@ mod tests {
             progress: rx,
             cancel: Arc::new(AtomicBool::new(false)),
             cancel_requested,
-            project_generation: app.project_generation.wrapping_add(generation_offset),
+            project_generation: app.doc.generation.wrapping_add(generation_offset),
             staging: None,
         });
     }
@@ -1990,14 +1990,14 @@ mod tests {
             _staging: None,
         });
         app.commit_reviewed_import(0.0);
-        assert!(app.last_edit_rejected);
+        assert!(app.undo.last_edit_rejected);
         assert!(!crate::projects_differ_ignoring_runtime(
             &before,
             &app.project
         ));
         assert_eq!(engine_ids(&mut engine), project_ids(&app));
         assert!(app.audio_to_midi.review.is_some(), "review kept to adjust");
-        assert_eq!(app.history.undo_len(), 0);
+        assert_eq!(app.undo.history.undo_len(), 0);
     }
 
     #[test]
@@ -2011,7 +2011,7 @@ mod tests {
             progress: rx,
             cancel: Arc::clone(&cancel),
             cancel_requested: false,
-            project_generation: app.project_generation,
+            project_generation: app.doc.generation,
             staging: Some(staging),
         });
         // A "worker" still writing stems when the panel is abandoned.

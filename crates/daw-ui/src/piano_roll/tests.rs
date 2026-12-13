@@ -1202,8 +1202,8 @@ fn drum_frame(
     );
     frame.textures_delta.clear();
     crate::commit_frame_undo(
-        &mut app.history,
-        &mut app.gesture_in_progress,
+        &mut app.undo.history,
+        &mut app.undo.gesture_in_progress,
         &app.project,
         Some(&frame_before),
         out.gesture_active,
@@ -1270,7 +1270,7 @@ fn drum_paint_drag_is_one_undo_step_restoring_first_cell() {
     drum_frame(&mut app, &ctx, track, clip, vec![]);
     drum_frame(&mut app, &ctx, track, clip, vec![]);
     let original = clip_notes(&app, track, clip);
-    assert_eq!(app.history.undo_len(), 0);
+    assert_eq!(app.undo.history.undo_len(), 0);
 
     paint_drag(&mut app, &ctx, track, clip, 480.0, 1_440.0);
     let painted: Vec<(u64, u8)> = clip_notes(&app, track, clip)
@@ -1283,7 +1283,7 @@ fn drum_paint_drag_is_one_undo_step_restoring_first_cell() {
         "painted cells along the kick row"
     );
     assert_eq!(
-        app.history.undo_len(),
+        app.undo.history.undo_len(),
         1,
         "the whole paint drag is one undo step"
     );
@@ -1298,7 +1298,11 @@ fn drum_paint_drag_is_one_undo_step_restoring_first_cell() {
     // starts) is likewise one step.
     paint_drag(&mut app, &ctx, track, clip, 480.0, 481.0);
     assert_eq!(clip_notes(&app, track, clip).len(), 1);
-    assert_eq!(app.history.undo_len(), 1, "single-cell paint: one step");
+    assert_eq!(
+        app.undo.history.undo_len(),
+        1,
+        "single-cell paint: one step"
+    );
     app.perform_undo(1.0);
     assert_eq!(
         clip_notes(&app, track, clip),
@@ -1315,14 +1319,18 @@ fn drum_paint_erase_drag_is_one_undo_step_restoring_first_erased_note() {
     drum_frame(&mut app, &ctx, track, clip, vec![]);
     drum_frame(&mut app, &ctx, track, clip, vec![]);
     let original = clip_notes(&app, track, clip);
-    assert_eq!(app.history.undo_len(), 0);
+    assert_eq!(app.undo.history.undo_len(), 0);
 
     paint_drag(&mut app, &ctx, track, clip, 480.0, 960.0);
     assert!(
         clip_notes(&app, track, clip).is_empty(),
         "erase drag removes the seeded hit"
     );
-    assert_eq!(app.history.undo_len(), 1, "erase drag is one undo step");
+    assert_eq!(
+        app.undo.history.undo_len(),
+        1,
+        "erase drag is one undo step"
+    );
     app.perform_undo(0.0);
     let restored = clip_notes(&app, track, clip);
     assert_eq!(restored, original, "Undo restores the erased hit exactly");
@@ -1457,7 +1465,7 @@ fn move_across_meter_and_resize_from_inside_handle_at_two_zooms() {
                     errors.push((tracks, zoom, snap, resized[0].duration_ticks));
                 }
                 assert_eq!(app.piano_roll.selected_notes, vec![id]);
-                assert_eq!(app.history.undo_len(), 2);
+                assert_eq!(app.undo.history.undo_len(), 2);
                 app.perform_undo(0.0);
                 assert_eq!(clip_notes(&app, track, clip), moved);
                 app.perform_undo(0.0);
@@ -1505,7 +1513,7 @@ fn editing_during_playback() {
     app.send_command(daw_core::Command::SetPlaying(true));
     let mut buffer = [0.0; 256];
     engine.render_interleaved_f32(&mut buffer, 2);
-    let telemetry = app.channels.as_ref().unwrap().telemetry.clone();
+    let telemetry = app.audio.engine.as_ref().unwrap().telemetry.clone();
     let before = telemetry.read_and_reset_peaks();
     assert!(before.playing);
     let mut timings = Vec::new();
@@ -1527,7 +1535,7 @@ fn editing_during_playback() {
             assert_eq!(clip_notes(&app, track, clip)[0].start_tick, 960);
             app.perform_undo(0.2);
             assert_eq!(clip_notes(&app, track, clip), original);
-            let ch = app.channels.as_mut().unwrap();
+            let ch = app.audio.engine.as_mut().unwrap();
             ch.cmd_tx.flush();
             while ch.garbage_rx.pop().is_ok() {}
         }
@@ -1535,7 +1543,7 @@ fn editing_during_playback() {
     });
     timings.sort_unstable();
     let after = telemetry.read_and_reset_peaks();
-    let (_, dropped) = app.channels.as_ref().unwrap().cmd_tx.queue_stats();
+    let (_, dropped) = app.audio.engine.as_ref().unwrap().cmd_tx.queue_stats();
     assert_eq!(dropped, 0);
     assert!(after.sample_position > before.sample_position && after.peak_left > 0.0);
     eprintln!(

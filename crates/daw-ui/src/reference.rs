@@ -226,7 +226,7 @@ mod tests {
         app.sync_reference();
         assert_eq!(before, app.project);
         let old = app.reference.generation;
-        app.is_dirty = false;
+        app.doc.dirty = false;
         app.request_project_action(crate::project_files::ProjectAction::New, 0.0);
         app.load_reference(path.clone(), old, 0.0);
         app.finish_reference(path, old, Ok(audio), 0.0);

@@ -125,7 +125,7 @@ impl DawApp {
         }
         self.audio_cache.retain_project_media_in(
             &self.project,
-            self.current_project_path.as_deref().and_then(Path::parent),
+            self.doc.path.as_deref().and_then(Path::parent),
         );
         for clip in self.project.tracks.iter().flat_map(|t| t.media_clips()) {
             let path = Path::new(&clip.file_path);
@@ -288,9 +288,9 @@ impl DawApp {
                     if self.project.tracks.len() >= daw_core::MAX_TRACKS {
                         continue;
                     }
-                    if self.gesture_in_progress {
-                        self.history.end_gesture(&self.project);
-                        self.gesture_in_progress = false;
+                    if self.undo.gesture_in_progress {
+                        self.undo.history.end_gesture(&self.project);
+                        self.undo.gesture_in_progress = false;
                     }
                     let before = self.project.clone();
                     let tempo = self.project.tempo_map();
@@ -334,9 +334,9 @@ impl DawApp {
                     {
                         continue;
                     }
-                    if self.gesture_in_progress {
-                        self.history.end_gesture(&self.project);
-                        self.gesture_in_progress = false;
+                    if self.undo.gesture_in_progress {
+                        self.undo.history.end_gesture(&self.project);
+                        self.undo.gesture_in_progress = false;
                     }
                     let before = self.project.clone();
                     let tempo = self.project.tempo_map();
@@ -372,9 +372,9 @@ impl DawApp {
                         continue;
                     }
                     if path != previous {
-                        if self.gesture_in_progress {
-                            self.history.end_gesture(&self.project);
-                            self.gesture_in_progress = false;
+                        if self.undo.gesture_in_progress {
+                            self.undo.history.end_gesture(&self.project);
+                            self.undo.gesture_in_progress = false;
                         }
                         let before = self.project.clone();
                         let new_path = path.to_string_lossy().into_owned();

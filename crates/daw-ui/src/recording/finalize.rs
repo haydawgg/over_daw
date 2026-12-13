@@ -1,0 +1,311 @@
+//! Background take finalization: draining, parking and landing finished takes.
+
+use super::*;
+
+impl DawApp {
+    /// Drains the residual input ring buffer (frames arrived since the
+    /// last capture poll) exactly once, demuxing it into the primary take
+    /// and every extra take by their own channel maps. Runs before any
+    /// take is finished, and returns the input's dropped/error counters
+    /// at drain time. The finalization worker must not drain the live ring
+    /// again, because the still-running stream keeps capturing post-stop
+    /// audio while earlier takes are written, and a second drain would
+    /// demux that tail through the single live channel map (the
+    /// primary's) instead of each take's own.
+    pub(super) fn drain_finish_residual(
+        &mut self,
+        primary: &mut AudioTake,
+        extras: &mut [(u64, AudioTake)],
+        primary_track_id: u64,
+        start_tick: u64,
+    ) -> Option<(u64, u64)> {
+        let primary_map = self.input_map_for_track(primary_track_id);
+        let extra_maps: Vec<(usize, daw_engine::InputChannelMap)> = extras
+            .iter()
+            .enumerate()
+            .map(|(index, (track_id, _))| (index, self.input_map_for_track(*track_id)))
+            .collect();
+        // Stop can precede the first UI drain. Use the same sample clock
+        // as normal capture, even for a take shorter than a screen refresh.
+        let now_ns = monotonic_ns();
+        let tempo = self.project.tempo_map();
+        let elapsed_frames = |sample_rate: u32| {
+            if let Some(clock) = self.latest_telemetry.as_ref().filter(|t| t.playing) {
+                capture_elapsed_frames(clock, now_ns, &tempo, start_tick, sample_rate)
+            } else {
+                tempo
+                    .tick_to_sample(self.transport.playhead_tick, sample_rate)
+                    .saturating_sub(tempo.tick_to_sample(start_tick, sample_rate))
+            }
+        };
+        let Some(input) = &mut self.recording.live_input else {
+            return None;
+        };
+        let dropped = input.dropped_frames();
+        let errors = input.error_count();
+        let mut raw = Vec::new();
+        let raw_channels = input.drain_raw_into(&mut raw);
+        let primary_elapsed = elapsed_frames(primary.sample_rate);
+        apply_drained_raw(
+            primary,
+            &raw,
+            raw_channels,
+            primary_map,
+            dropped,
+            primary_elapsed,
+        );
+        for (index, map) in extra_maps {
+            let extra = &mut extras[index].1;
+            let elapsed = elapsed_frames(extra.sample_rate);
+            apply_drained_raw(extra, &raw, raw_channels, map, dropped, elapsed);
+        }
+        Some((dropped, errors))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn start_recording_finalization(
+        &mut self,
+        stopped: Vec<StoppedTake>,
+        settings: FinalizeSettings,
+        ui_time: f64,
+    ) {
+        let (start, batches) = mpsc::sync_channel::<Vec<StoppedTake>>(1);
+        let (complete, finished) = mpsc::channel();
+        let worker_settings = settings.clone();
+        let worker = std::thread::Builder::new()
+            .name("recording-finalization".to_owned())
+            .spawn(move || {
+                if let Ok(stopped) = batches.recv() {
+                    let results = stopped
+                        .into_iter()
+                        .filter_map(|take| finalize_take(take, &worker_settings, true))
+                        .collect();
+                    let _ = complete.send(results);
+                }
+            });
+        if let Err(err) = worker {
+            // Leave the in-memory take and its queued recovery audio intact.
+            for take in stopped {
+                if let Some(result) = finalize_take(take, &settings, false) {
+                    self.recording.unsaved_takes.push(result.take);
+                }
+            }
+            self.set_status(
+                format!("Could not start recording finalization: {err}"),
+                true,
+                ui_time,
+            );
+            return;
+        }
+        // The worker's first action is to receive this batch. Capacity one
+        // lets the UI hand it off whether the worker has been scheduled or not.
+        if let Err(err) = start.try_send(stopped) {
+            // A worker that exited before receiving (or an impossible full
+            // queue) must not turn into a panic on the UI thread. Keep the
+            // take sources intact and let the user retry from the banner.
+            let stopped = match err {
+                mpsc::TrySendError::Full(stopped) | mpsc::TrySendError::Disconnected(stopped) => {
+                    stopped
+                }
+            };
+            for take in stopped {
+                if let Some(result) = finalize_take(take, &settings, false) {
+                    self.recording.unsaved_takes.push(result.take);
+                }
+            }
+            self.set_status(
+                "Recording finalization stopped unexpectedly; the take was parked",
+                true,
+                ui_time,
+            );
+            return;
+        }
+        self.recording.finalization = Some(RecordingFinalization {
+            generation: self.doc.generation,
+            finished,
+        });
+        self.set_status("Finalizing recording...", false, ui_time);
+    }
+
+    pub(crate) fn poll_recording_finalization(&mut self, ui_time: f64) {
+        let Some(job) = &self.recording.finalization else {
+            return;
+        };
+        let result = match job.finished.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => return,
+            result => result,
+        };
+        let generation = job.generation;
+        self.complete_recording_finalization(generation, result.ok(), ui_time);
+    }
+
+    pub(super) fn complete_recording_finalization(
+        &mut self,
+        generation: u64,
+        result: Option<Vec<FinalizedTake>>,
+        ui_time: f64,
+    ) {
+        self.recording.finalization = None;
+        let save = self.recording.save_after_finalization.take();
+        match result {
+            Some(results) if generation == self.doc.generation => {
+                self.land_finalized_recordings(results, ui_time);
+                if let Some(before_action) = save {
+                    if self.recording.unsaved_takes.is_empty() {
+                        self.finish_auto_write(ui_time);
+                        self.save_project_or_pick(before_action, ui_time);
+                    } else {
+                        self.files.pending_action = None;
+                    }
+                }
+            }
+            Some(results) => {
+                // The project was replaced while the worker was publishing.
+                // The clips belong to the old project, but the audio is still
+                // the only copy of the performance: park every take in the
+                // banner instead of dropping the in-memory buffer or leaving
+                // an unreferenced file behind.
+                self.park_finalized_recordings(results, ui_time);
+            }
+            None => {
+                self.files.pending_action = None;
+                self.set_status("Recording finalization exited unexpectedly; check Recovered Takes after restarting", true, ui_time);
+            }
+        }
+        // The take's start tick and loop span were measured against the
+        // record-start tempo/loop; only now may editors move them again.
+        self.recording.timing_lock = None;
+    }
+
+    /// Keeps every finished take recoverable when the project it was recorded
+    /// into is no longer current. Published media becomes a parked file; a
+    /// take that only exists in the journal or in memory keeps that source.
+    fn park_finalized_recordings(&mut self, results: Vec<FinalizedTake>, ui_time: f64) {
+        let count = results.len();
+        for FinalizedTake {
+            mut take,
+            media,
+            warning: _,
+        } in results
+        {
+            if let Some(PublishedTake { path, .. }) = media {
+                take.remove_recovery();
+                take.source = ParkedSamples::File {
+                    path,
+                    offset_ms: 0.0,
+                };
+            }
+            self.recording.unsaved_takes.push(take);
+        }
+        if count > 0 {
+            self.set_status(
+                "The project changed while finalizing; recorded audio is parked in the banner above",
+                true,
+                ui_time,
+            );
+        }
+    }
+
+    fn land_finalized_recordings(&mut self, results: Vec<FinalizedTake>, ui_time: f64) {
+        if results.is_empty() {
+            self.set_status("Recording stopped (no audio captured)", false, ui_time);
+            return;
+        }
+        let before = self.project.clone();
+        let mut warning = None;
+        let mut landed = false;
+        // Landed takes keep their journal + manifest until the project
+        // edit is persisted in a recovery snapshot (see below).
+        let mut landed_takes: Vec<UnsavedTake> = Vec::new();
+        for FinalizedTake {
+            mut take,
+            media,
+            warning: take_warning,
+        } in results
+        {
+            if let Some(message) = take_warning {
+                warning = Some(message);
+            }
+            if let Some(media) = media {
+                match self.place_audio_take(
+                    take.track_id,
+                    take.start_tick,
+                    take.sample_rate,
+                    take.dropped,
+                    &take.take_offsets,
+                    take.loop_span,
+                    media,
+                    ui_time,
+                ) {
+                    Ok(()) => {
+                        landed = true;
+                        landed_takes.push(take);
+                        continue;
+                    }
+                    Err(TakeCommitError::Orphan(path)) => {
+                        take.remove_recovery();
+                        take.source = ParkedSamples::File {
+                            path,
+                            offset_ms: 0.0,
+                        };
+                    }
+                    Err(TakeCommitError::Nothing) => unreachable!("placement has published media"),
+                }
+            }
+            self.recording.unsaved_takes.push(take);
+        }
+        if landed {
+            self.sync_audio_clips_to_engine();
+            self.commit_recorded_edit(&before, crate::edit::Sync::NONE);
+            // Persist before releasing the journal/manifests: a crash from
+            // here on recovers placement from the snapshot instead of
+            // stranding the published WAV. If the snapshot could not be
+            // written, dropping the takes without discarding leaves both
+            // journal and manifest for startup reconciliation.
+            // Only the synchronous write's own confirmation counts: a
+            // snapshot file left by an older state must not release these
+            // manifests before the landed placement is durable.
+            let persisted = self.write_recovery_now(ui_time);
+            for take in landed_takes {
+                if persisted {
+                    take.discard();
+                }
+            }
+        }
+        if !self.recording.unsaved_takes.is_empty() {
+            warning.get_or_insert_with(|| {
+                "Recording could not be placed or saved. Use Retry, Save Take As, or Discard."
+                    .to_owned()
+            });
+        }
+        if let Some(message) = warning {
+            self.set_status(message, true, ui_time);
+        }
+    }
+
+    pub(super) fn recording_destination(&self, track_id: u64) -> Option<RecordingDestination> {
+        let track = self
+            .project
+            .track(track_id)
+            .filter(|track| track.accepts_clips())?;
+        let name: String = track
+            .name
+            .chars()
+            .take(80)
+            .map(|c| {
+                if c.is_alphanumeric() || c == ' ' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_secs());
+        Some(RecordingDestination {
+            dir: recordings_dir(self.doc.path.as_deref()),
+            name: format!("{} {stamp}.wav", name.trim()),
+        })
+    }
+}

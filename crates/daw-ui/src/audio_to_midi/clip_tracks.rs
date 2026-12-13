@@ -253,8 +253,8 @@ impl DawApp {
             track,
             clip,
             tempo: self.project.tempo_map(),
-            generation: self.project_generation,
-            origin: self.current_project_path.clone(),
+            generation: self.doc.generation,
+            origin: self.doc.path.clone(),
         });
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, result) = mpsc::channel();
@@ -291,7 +291,7 @@ impl DawApp {
         let Some(job) = self.audio_to_midi.clip_tracks.as_ref() else {
             return;
         };
-        if self.gesture_in_progress {
+        if self.undo.gesture_in_progress {
             return;
         }
         let result = match job.result.try_recv() {
@@ -302,7 +302,7 @@ impl DawApp {
         let job = self.audio_to_midi.clip_tracks.take().unwrap();
         self.audio_to_midi.open = false;
         self.audio_to_midi.stage.clear();
-        if job.cancel.load(Ordering::Relaxed) || job.target.generation != self.project_generation {
+        if job.cancel.load(Ordering::Relaxed) || job.target.generation != self.doc.generation {
             self.set_status("Audio processing cancelled", false, now);
             return;
         }
@@ -320,7 +320,7 @@ impl DawApp {
                 .track(target.track)
                 .is_none_or(|t| t.is_frozen())
             || self.project.tempo_map() != target.tempo
-            || self.current_project_path != target.origin
+            || self.doc.path != target.origin
         {
             return Err("The source clip, tempo or project changed. Run the action again.".into());
         }
@@ -416,7 +416,7 @@ mod tests {
     fn fixture() -> (DawApp, tempfile::TempDir, u64, u64) {
         let mut app = DawApp::new();
         let dir = tempfile::tempdir().unwrap();
-        app.current_project_path = Some(dir.path().join("song.overdaw"));
+        app.doc.path = Some(dir.path().join("song.overdaw"));
         let tid = app.project.tracks[0].id;
         let cid = app
             .project
@@ -455,10 +455,10 @@ mod tests {
     fn rack_references_rendered_windows_and_undo_restores_original() {
         let (mut app, _dir, tid, cid) = fixture();
         let count = app.project.tracks.len();
-        let before = app.history.undo_len();
+        let before = app.undo.history.undo_len();
         app.run_command(CommandId::SliceToDrumRack, &egui::Context::default(), 0.);
         finish(&mut app);
-        assert_eq!(app.history.undo_len(), before + 1);
+        assert_eq!(app.undo.history.undo_len(), before + 1);
         assert!(app.project.audio_clip(tid, cid).unwrap().muted);
         let rack = app.project.tracks.last().unwrap();
         let cfg = rack.clap_instrument.as_ref().unwrap();
@@ -478,7 +478,7 @@ mod tests {
     fn cancelled_or_stale_rack_removes_staged_media() {
         for cancel in [true, false] {
             let (mut app, _dir, tid, cid) = fixture();
-            let before = app.history.undo_len();
+            let before = app.undo.history.undo_len();
             app.run_command(CommandId::SliceToDrumRack, &egui::Context::default(), 0.);
             if cancel {
                 app.audio_to_midi.cancel();
@@ -486,8 +486,8 @@ mod tests {
                 app.project.audio_clip_mut(tid, cid).unwrap().gain = 0.25;
             }
             finish(&mut app);
-            assert_eq!(app.history.undo_len(), before);
-            let dir = crate::recording::recordings_dir(app.current_project_path.as_deref());
+            assert_eq!(app.undo.history.undo_len(), before);
+            let dir = crate::recording::recordings_dir(app.doc.path.as_deref());
             assert!(!dir.exists() || dir.read_dir().unwrap().next().is_none());
         }
     }
@@ -495,12 +495,12 @@ mod tests {
     #[test]
     fn staging_failure_preserves_source_and_history() {
         let (mut app, _dir, tid, cid) = fixture();
-        let dir = crate::recording::recordings_dir(app.current_project_path.as_deref());
+        let dir = crate::recording::recordings_dir(app.doc.path.as_deref());
         std::fs::write(&dir, b"existing file").unwrap();
-        let before = app.history.undo_len();
+        let before = app.undo.history.undo_len();
         app.run_command(CommandId::SliceToDrumRack, &egui::Context::default(), 0.);
         finish(&mut app);
-        assert_eq!(app.history.undo_len(), before);
+        assert_eq!(app.undo.history.undo_len(), before);
         assert!(!app.project.audio_clip(tid, cid).unwrap().muted);
         assert_eq!(std::fs::read(&dir).unwrap(), b"existing file");
         assert!(
@@ -538,10 +538,10 @@ mod tests {
     fn split_adds_aligned_stems_as_one_edit() {
         let (mut app, _dir, tid, cid) = fixture();
         let count = app.project.tracks.len();
-        let before = app.history.undo_len();
+        let before = app.undo.history.undo_len();
         app.run_command(CommandId::SplitIntoStems, &egui::Context::default(), 0.);
         finish(&mut app);
-        assert_eq!(app.history.undo_len(), before + 1);
+        assert_eq!(app.undo.history.undo_len(), before + 1);
         assert_eq!(app.project.tracks.len(), count + 6);
         assert!(app.project.audio_clip(tid, cid).unwrap().muted);
         for track in app.project.tracks.iter().skip(count) {

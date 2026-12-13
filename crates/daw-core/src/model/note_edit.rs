@@ -1,0 +1,709 @@
+//! Note and controller edits inside MIDI clips.
+
+use super::*;
+
+impl Project {
+    /// Indices of notes targeted by a transform (`note_ids` empty = all).
+    fn targeted_indices(clip: &Clip, note_ids: &[u64]) -> Vec<usize> {
+        if note_ids.is_empty() {
+            (0..clip.notes.len()).collect()
+        } else {
+            let wanted: HashSet<u64> = note_ids.iter().copied().collect();
+            clip.notes
+                .iter()
+                .enumerate()
+                .filter(|(_, note)| wanted.contains(&note.id))
+                .map(|(idx, _)| idx)
+                .collect()
+        }
+    }
+
+    /// Chop: split targeted notes longer than `step_ticks` into sequential
+    /// step-sized slices. Returns the number of notes chopped.
+    pub fn chop_notes(
+        &mut self,
+        track_id: u64,
+        clip_id: u64,
+        note_ids: &[u64],
+        step_ticks: u64,
+    ) -> usize {
+        let step = step_ticks.max(1);
+        // Pre-count (overflow-safe) before allocating any id or note: a
+        // long note chopped at a tiny step can ask for billions of slices.
+        let (fresh_needed, multiplier) = {
+            let Some(clip) = self.clip(track_id, clip_id) else {
+                return 0;
+            };
+            if self.track(track_id).is_some_and(Track::is_frozen) {
+                return 0;
+            }
+            let targeted: HashSet<usize> =
+                Self::targeted_indices(clip, note_ids).into_iter().collect();
+            let needed: u128 = clip
+                .notes
+                .iter()
+                .enumerate()
+                .filter(|(idx, note)| targeted.contains(idx) && note.duration_ticks > step)
+                .map(|(_, note)| u128::from(note.duration_ticks.div_ceil(step)) - 1)
+                .fold(0, u128::saturating_add);
+            (needed, Self::note_event_multiplier(clip))
+        };
+        // Refuse (project unchanged) when the slices could never be saved,
+        // even in a muted clip that does not count toward playback today.
+        if fresh_needed > MAX_COMPILED_NOTE_EVENTS as u128
+            || !self.note_events_fit(fresh_needed.saturating_mul(multiplier))
+        {
+            return 0;
+        }
+        let fresh_needed = fresh_needed as usize;
+        let mut fresh: Vec<u64> = (0..fresh_needed).map(|_| self.allocate_id()).collect();
+        let Some(clip) = self.clip_mut(track_id, clip_id) else {
+            return 0;
+        };
+        let targeted: HashSet<usize> = Self::targeted_indices(clip, note_ids).into_iter().collect();
+        let mut chopped = 0_usize;
+        let mut out: Vec<MidiNote> = Vec::with_capacity(clip.notes.len() + fresh_needed);
+        for (idx, note) in std::mem::take(&mut clip.notes).into_iter().enumerate() {
+            if targeted.contains(&idx) && note.duration_ticks > step {
+                chopped += 1;
+                let mut remaining = note.duration_ticks;
+                let mut start = note.start_tick;
+                let mut first = true;
+                while remaining > 0 {
+                    let dur = remaining.min(step);
+                    out.push(MidiNote {
+                        id: if first {
+                            note.id
+                        } else {
+                            fresh.pop().unwrap_or(0)
+                        },
+                        start_tick: start,
+                        duration_ticks: dur,
+                        ..note
+                    });
+                    first = false;
+                    start = start.saturating_add(dur);
+                    remaining -= dur;
+                }
+            } else {
+                out.push(note);
+            }
+        }
+        clip.notes = out;
+        chopped
+    }
+
+    /// Strum: offset chord voices (same start) by `idx * |spread_ticks|`
+    /// (pitch-ascending for positive spread, descending for negative),
+    /// keeping end ticks aligned. Returns notes moved.
+    pub fn strum_notes(
+        &mut self,
+        track_id: u64,
+        clip_id: u64,
+        note_ids: &[u64],
+        spread_ticks: i64,
+    ) -> usize {
+        if spread_ticks == 0 {
+            return 0;
+        }
+        let Some(clip) = self.clip_mut(track_id, clip_id) else {
+            return 0;
+        };
+        let targeted: HashSet<usize> = Self::targeted_indices(clip, note_ids).into_iter().collect();
+        // Group targeted indices by start tick.
+        let mut groups: Vec<(u64, Vec<usize>)> = Vec::new();
+        for &idx in &targeted {
+            let start = clip.notes[idx].start_tick;
+            match groups.iter_mut().find(|(s, _)| *s == start) {
+                Some((_, members)) => members.push(idx),
+                None => groups.push((start, vec![idx])),
+            }
+        }
+        let mut moved = 0_usize;
+        for (_, mut members) in groups {
+            if members.len() < 2 {
+                continue;
+            }
+            members.sort_by_key(|&idx| clip.notes[idx].pitch);
+            if spread_ticks < 0 {
+                members.reverse();
+            }
+            let spread = spread_ticks.unsigned_abs();
+            for (voice, &idx) in members.iter().enumerate() {
+                if voice == 0 {
+                    continue;
+                }
+                let note = &mut clip.notes[idx];
+                let end = note.end_tick();
+                let shifted = note.start_tick.saturating_add((voice as u64) * spread);
+                if shifted < end {
+                    note.start_tick = shifted;
+                    note.duration_ticks = end - shifted;
+                    moved += 1;
+                }
+            }
+        }
+        moved
+    }
+
+    /// Time-scale targeted notes by `num/den` about the earliest targeted
+    /// start (Double-speed = 1/2 duration, Half-speed = 2/1). Returns notes scaled.
+    pub fn scale_notes_time(
+        &mut self,
+        track_id: u64,
+        clip_id: u64,
+        note_ids: &[u64],
+        num: u64,
+        den: u64,
+    ) -> usize {
+        if den == 0 || num == 0 {
+            return 0;
+        }
+        let meter = self.signature_map();
+        let Some(clip) = self.clip_mut(track_id, clip_id) else {
+            return 0;
+        };
+        let targeted = Self::targeted_indices(clip, note_ids);
+        let Some(anchor) = targeted.iter().map(|&idx| clip.notes[idx].start_tick).min() else {
+            return 0;
+        };
+        let full_selection = note_ids.is_empty() || targeted.len() == clip.notes.len();
+        let scale = |value: u64| -> u64 {
+            ((u128::from(value) * u128::from(num)) / u128::from(den)) as u64
+        };
+        for &idx in &targeted {
+            let note = &mut clip.notes[idx];
+            note.start_tick = anchor.saturating_add(scale(note.start_tick - anchor));
+            note.duration_ticks = scale(note.duration_ticks).max(1);
+        }
+        if clip.looped && full_selection {
+            // Scale the pattern cycle with the notes and keep the same
+            // repetition count, so compiled repetitions match editor lengths.
+            // A partial selection must not resize the clip's loop: the
+            // untargeted notes still define the cycle.
+            let old_cycle = clip.loop_cycle_ticks();
+            let new_cycle = scale(old_cycle).max(1);
+            let old_length = clip.length_ticks.max(1);
+            let scaled_len = (u128::from(old_length) * u128::from(new_cycle)
+                + u128::from(old_cycle) / 2)
+                / u128::from(old_cycle);
+            clip.loop_length_ticks = Some(new_cycle);
+            clip.length_ticks = u64::try_from(scaled_len)
+                .unwrap_or(u64::MAX)
+                .max(1)
+                .min(loop_max_length(new_cycle));
+        }
+        // Lengthen the clip to the next bar line when scaling pushed a note
+        // past its end, so the scaled notes stay inside/playable. Looped
+        // clips extend to a whole number of (scaled) cycles instead — but
+        // only when the whole pattern was scaled.
+        if let Some(max_end) = targeted.iter().map(|&idx| clip.notes[idx].end_tick()).max()
+            && max_end > clip.length_ticks
+            && (!clip.looped || full_selection)
+        {
+            clip.length_ticks = if clip.looped {
+                let cycle = clip.loop_cycle_ticks();
+                max_end
+                    .div_ceil(cycle)
+                    .saturating_mul(cycle)
+                    .min(loop_max_length(cycle))
+            } else {
+                meter
+                    .next(
+                        clip.start_tick.saturating_add(max_end.saturating_sub(1)),
+                        GridDivision::Bar,
+                    )
+                    .saturating_sub(clip.start_tick)
+            };
+        }
+        targeted.len()
+    }
+
+    /// Mirror targeted notes' positions within their span. Returns notes moved.
+    pub fn reverse_notes(&mut self, track_id: u64, clip_id: u64, note_ids: &[u64]) -> usize {
+        let Some(clip) = self.clip_mut(track_id, clip_id) else {
+            return 0;
+        };
+        let targeted = Self::targeted_indices(clip, note_ids);
+        let (Some(span_start), Some(span_end)) = (
+            targeted.iter().map(|&i| clip.notes[i].start_tick).min(),
+            targeted.iter().map(|&i| clip.notes[i].end_tick()).max(),
+        ) else {
+            return 0;
+        };
+        for &idx in &targeted {
+            let note = &mut clip.notes[idx];
+            note.start_tick = span_start + (span_end - note.end_tick());
+        }
+        targeted.len()
+    }
+
+    /// Mirror targeted pitches about the selection's midpoint pitch.
+    /// Returns notes inverted.
+    pub fn invert_notes(&mut self, track_id: u64, clip_id: u64, note_ids: &[u64]) -> usize {
+        let Some(clip) = self.clip_mut(track_id, clip_id) else {
+            return 0;
+        };
+        let targeted = Self::targeted_indices(clip, note_ids);
+        let (Some(lo), Some(hi)) = (
+            targeted.iter().map(|&i| clip.notes[i].pitch).min(),
+            targeted.iter().map(|&i| clip.notes[i].pitch).max(),
+        ) else {
+            return 0;
+        };
+        for &idx in &targeted {
+            let note = &mut clip.notes[idx];
+            note.pitch =
+                (i16::from(lo) + i16::from(hi) - i16::from(note.pitch)).clamp(0, 127) as u8;
+        }
+        targeted.len()
+    }
+
+    /// Deletes an audio clip by ID from `track_id`. Returns `true` if removed.
+    pub fn delete_audio_clip(&mut self, track_id: u64, clip_id: u64) -> bool {
+        let Some(track) = self.track_mut(track_id).filter(|t| !t.is_frozen()) else {
+            return false;
+        };
+        let before = track.audio_clips.len();
+        track.audio_clips.retain(|c| c.id != clip_id);
+        track.audio_clips.len() != before
+    }
+
+    /// Adds a sanitized MIDI note into `(track_id, clip_id)` and returns its unique note ID.
+    pub fn add_note(
+        &mut self,
+        track_id: u64,
+        clip_id: u64,
+        pitch: u8,
+        velocity: u8,
+        start_tick: u64,
+        duration_ticks: u64,
+    ) -> Option<u64> {
+        let note_id = self.allocate_id();
+        let clip = self.clip_mut(track_id, clip_id)?;
+        clip.notes.push(MidiNote {
+            id: note_id,
+            pitch: pitch.min(127),
+            velocity: velocity.clamp(1, 127),
+            start_tick,
+            duration_ticks: duration_ticks.max(1),
+        });
+        Some(note_id)
+    }
+
+    /// Moves a note to `(start_tick, pitch)` (`pitch` clamped to `0..=127`). Returns `true` if changed.
+    pub fn move_note(
+        &mut self,
+        track_id: u64,
+        clip_id: u64,
+        note_id: u64,
+        start_tick: u64,
+        pitch: u8,
+    ) -> bool {
+        let pitch = pitch.min(127);
+        let Some(clip) = self.clip_mut(track_id, clip_id) else {
+            return false;
+        };
+        let Some(note) = clip.notes.iter_mut().find(|n| n.id == note_id) else {
+            return false;
+        };
+        if note.start_tick == start_tick && note.pitch == pitch {
+            return false;
+        }
+        note.start_tick = start_tick;
+        note.pitch = pitch;
+        true
+    }
+
+    /// Resizes a note's `duration_ticks` (clamped `>= 1`). Returns `true` if changed.
+    pub fn resize_note(
+        &mut self,
+        track_id: u64,
+        clip_id: u64,
+        note_id: u64,
+        duration_ticks: u64,
+    ) -> bool {
+        let duration_ticks = duration_ticks.max(1);
+        let Some(clip) = self.clip_mut(track_id, clip_id) else {
+            return false;
+        };
+        let Some(note) = clip.notes.iter_mut().find(|n| n.id == note_id) else {
+            return false;
+        };
+        if note.duration_ticks == duration_ticks {
+            return false;
+        }
+        note.duration_ticks = duration_ticks;
+        true
+    }
+
+    /// Sets a note's velocity (`1..=127`). Returns `true` if changed.
+    pub fn set_note_velocity(
+        &mut self,
+        track_id: u64,
+        clip_id: u64,
+        note_id: u64,
+        velocity: u8,
+    ) -> bool {
+        let velocity = velocity.clamp(1, 127);
+        let Some(clip) = self.clip_mut(track_id, clip_id) else {
+            return false;
+        };
+        let Some(note) = clip.notes.iter_mut().find(|n| n.id == note_id) else {
+            return false;
+        };
+        if note.velocity == velocity {
+            return false;
+        }
+        note.velocity = velocity;
+        true
+    }
+
+    /// Deletes all notes in `note_ids` from `(track_id, clip_id)`. Returns count removed.
+    pub fn delete_notes(&mut self, track_id: u64, clip_id: u64, note_ids: &[u64]) -> usize {
+        if note_ids.is_empty() {
+            return 0;
+        }
+        let Some(clip) = self.clip_mut(track_id, clip_id) else {
+            return 0;
+        };
+        let before = clip.notes.len();
+        clip.notes.retain(|n| !note_ids.contains(&n.id));
+        let removed = before - clip.notes.len();
+        if removed > 0 {
+            // Also drop the hidden heads of deleted notes, or untrimming would bring them back.
+            clip.trimmed_notes.retain(|n| !note_ids.contains(&n.id));
+        }
+        removed
+    }
+
+    /// Adds (or updates, when a point of the same `kind` already sits at `tick`) a
+    /// controller point in `(track_id, clip_id)` and returns its ID.
+    pub fn add_control_point(
+        &mut self,
+        track_id: u64,
+        clip_id: u64,
+        kind: MidiControlKind,
+        tick: u64,
+        value: i16,
+    ) -> Option<u64> {
+        if !kind.is_persistable() {
+            return None;
+        }
+        let value = kind.clamp_value(value);
+        {
+            let clip = self.clip_mut(track_id, clip_id)?;
+            if let Some(point) = clip
+                .control_events
+                .iter_mut()
+                .find(|p| p.kind == kind && p.tick == tick)
+            {
+                point.value = value;
+                return Some(point.id);
+            }
+        }
+        let id = self.allocate_id();
+        let clip = self.clip_mut(track_id, clip_id)?;
+        clip.control_events.push(MidiControlPoint {
+            id,
+            tick,
+            kind,
+            value,
+        });
+        clip.control_events
+            .sort_by_key(|p| (p.tick, p.kind.order_key()));
+        Some(id)
+    }
+
+    /// Moves a controller point to `(tick, value)`. If another point of the same
+    /// kind already occupies `tick`, that point is replaced (the moved point keeps
+    /// its ID). Returns `true` if changed.
+    pub fn move_control_point(
+        &mut self,
+        track_id: u64,
+        clip_id: u64,
+        point_id: u64,
+        tick: u64,
+        value: i16,
+    ) -> bool {
+        let Some(clip) = self.clip_mut(track_id, clip_id) else {
+            return false;
+        };
+        let Some(index) = clip.control_events.iter().position(|p| p.id == point_id) else {
+            return false;
+        };
+        let kind = clip.control_events[index].kind;
+        let value = kind.clamp_value(value);
+        if clip.control_events[index].tick == tick && clip.control_events[index].value == value {
+            return false;
+        }
+        if let Some(other) = clip
+            .control_events
+            .iter()
+            .position(|p| p.id != point_id && p.kind == kind && p.tick == tick)
+        {
+            clip.control_events.remove(other);
+        }
+        let index = clip
+            .control_events
+            .iter()
+            .position(|p| p.id == point_id)
+            .unwrap_or(0);
+        clip.control_events[index].tick = tick;
+        clip.control_events[index].value = value;
+        clip.control_events
+            .sort_by_key(|p| (p.tick, p.kind.order_key()));
+        true
+    }
+
+    /// Deletes controller points in `point_ids` from `(track_id, clip_id)`. Returns count removed.
+    pub fn delete_control_points(
+        &mut self,
+        track_id: u64,
+        clip_id: u64,
+        point_ids: &[u64],
+    ) -> usize {
+        if point_ids.is_empty() {
+            return 0;
+        }
+        let Some(clip) = self.clip_mut(track_id, clip_id) else {
+            return 0;
+        };
+        let before = clip.control_events.len();
+        clip.control_events.retain(|p| !point_ids.contains(&p.id));
+        before - clip.control_events.len()
+    }
+
+    /// Transposes every note in `(track_id, clip_id)` by `semitones` (clamped to `0..=127`).
+    pub fn transpose_clip(&mut self, track_id: u64, clip_id: u64, semitones: i8) -> bool {
+        if semitones == 0 {
+            return false;
+        }
+        let Some(clip) = self.clip_mut(track_id, clip_id) else {
+            return false;
+        };
+        let shift = i16::from(semitones);
+        let mut changed = false;
+        for note in &mut clip.notes {
+            let next_pitch = (i16::from(note.pitch) + shift).clamp(0, 127) as u8;
+            if next_pitch != note.pitch {
+                note.pitch = next_pitch;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Transposes only the notes whose IDs appear in `note_ids` by `semitones` (clamped to `0..=127`).
+    pub fn transpose_notes(
+        &mut self,
+        track_id: u64,
+        clip_id: u64,
+        note_ids: &[u64],
+        semitones: i8,
+    ) -> bool {
+        if semitones == 0 || note_ids.is_empty() {
+            return false;
+        }
+        let Some(clip) = self.clip_mut(track_id, clip_id) else {
+            return false;
+        };
+        let shift = i16::from(semitones);
+        let mut changed = false;
+        for note in &mut clip.notes {
+            if !note_ids.contains(&note.id) {
+                continue;
+            }
+            let next_pitch = (i16::from(note.pitch) + shift).clamp(0, 127) as u8;
+            if next_pitch != note.pitch {
+                note.pitch = next_pitch;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Merges two or more MIDI clips on one track into a single clip spanning all of them,
+    /// keeping exactly what was audible: notes past a clip's end are dropped and notes
+    /// that overrun it are shortened. The earliest clip keeps its ID and name.
+    /// Returns the joined clip's ID, or `None` if fewer than two of `clip_ids` are found.
+    pub fn join_clips(&mut self, track_id: u64, clip_ids: &[u64]) -> Option<u64> {
+        // A frozen track plays its render; editing the hidden source clips
+        // would silently desync it (same guard as every other clip edit).
+        if self.track(track_id).is_some_and(|t| t.is_frozen()) {
+            return None;
+        }
+        let mut nid = self.next_id.max(1);
+        let track = self.track_mut(track_id)?;
+        let mut picked: Vec<Clip> = track
+            .clips
+            .iter()
+            .filter(|clip| clip_ids.contains(&clip.id))
+            .cloned()
+            .collect();
+        if picked.len() < 2 {
+            return None;
+        }
+        picked.sort_by_key(|clip| (clip.start_tick, clip.id));
+        // Looped clips contribute every repetition, not just the pattern.
+        for clip in &mut picked {
+            clip.materialize_loop(&mut || {
+                let id = nid;
+                nid = nid.saturating_add(1);
+                id
+            });
+        }
+        let start = picked[0].start_tick;
+        let end = picked
+            .iter()
+            .map(|clip| clip.start_tick.saturating_add(clip.length_ticks))
+            .max()
+            .unwrap_or(start);
+        let mut notes = Vec::new();
+        let mut control_events = Vec::new();
+        for clip in &picked {
+            let shift = clip.start_tick - start;
+            for point in clip
+                .control_events
+                .iter()
+                .filter(|p| p.tick < clip.length_ticks)
+            {
+                control_events.push(MidiControlPoint {
+                    tick: point.tick.saturating_add(shift),
+                    ..*point
+                });
+            }
+            for note in clip
+                .notes
+                .iter()
+                .filter(|n| n.start_tick < clip.length_ticks)
+            {
+                notes.push(MidiNote {
+                    start_tick: note.start_tick.saturating_add(shift),
+                    duration_ticks: note
+                        .duration_ticks
+                        .min(clip.length_ticks - note.start_tick)
+                        .max(1),
+                    ..*note
+                });
+            }
+        }
+        notes.sort_by_key(|note| (note.start_tick, note.pitch));
+        control_events.sort_by_key(|p| (p.tick, p.kind.order_key()));
+        let keep = picked[0].id;
+        track
+            .clips
+            .retain(|clip| clip.id == keep || !clip_ids.contains(&clip.id));
+        let joined = track.clips.iter_mut().find(|clip| clip.id == keep)?;
+        joined.length_ticks = (end - start).max(1);
+        joined.notes = notes;
+        joined.control_events = control_events;
+        joined.takes.clear();
+        joined.active_take = 0;
+        joined.trimmed_notes.clear();
+        joined.offset_ticks = 0;
+        // A joined clip is no longer the earliest clip's loop: keeping its
+        // cycle would silently drop every note past the old cycle length.
+        joined.looped = false;
+        joined.loop_length_ticks = None;
+        self.next_id = self.next_id.max(nid);
+        Some(keep)
+    }
+
+    /// Makes notes play back-to-back: each targeted note ends where the next targeted note
+    /// (of any pitch) begins. Chord notes share an end. The last notes keep their length.
+    /// Targets `note_ids`, or every note in the clip when it is empty.
+    /// Returns how many notes changed.
+    pub fn legato_notes(&mut self, track_id: u64, clip_id: u64, note_ids: &[u64]) -> usize {
+        let Some(clip) = self.clip_mut(track_id, clip_id) else {
+            return 0;
+        };
+        let targeted = |note: &MidiNote| note_ids.is_empty() || note_ids.contains(&note.id);
+        let mut starts: Vec<u64> = clip
+            .notes
+            .iter()
+            .filter(|n| targeted(n))
+            .map(|n| n.start_tick)
+            .collect();
+        starts.sort_unstable();
+        starts.dedup();
+        let mut changed = 0;
+        for note in clip.notes.iter_mut().filter(|n| targeted(n)) {
+            let next = starts.partition_point(|&start| start <= note.start_tick);
+            let Some(&next_start) = starts.get(next) else {
+                continue;
+            };
+            let duration = next_start - note.start_tick;
+            if note.duration_ticks != duration {
+                note.duration_ticks = duration;
+                changed += 1;
+            }
+        }
+        changed
+    }
+
+    /// Adds small, repeatable variation so programmed parts sound less mechanical: starts move
+    /// by up to `±timing_ticks` (kept inside the clip) and velocities by up to `±velocity`.
+    /// `seed` picks the variation, so the same seed gives the same result.
+    /// Targets `note_ids`, or every note in the clip when it is empty.
+    /// Returns how many notes changed.
+    pub fn humanize_notes(
+        &mut self,
+        track_id: u64,
+        clip_id: u64,
+        note_ids: &[u64],
+        timing_ticks: u64,
+        velocity: u8,
+        seed: u64,
+    ) -> usize {
+        let Some(clip) = self.clip_mut(track_id, clip_id) else {
+            return 0;
+        };
+        let last_start = clip.length_ticks.saturating_sub(1);
+        let mut changed = 0;
+        for note in &mut clip.notes {
+            if !note_ids.is_empty() && !note_ids.contains(&note.id) {
+                continue;
+            }
+            let mut rng = splitmix64(seed ^ note.id.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let mut offset = |range: u64| -> i64 {
+                rng = splitmix64(rng);
+                let span = range.saturating_mul(2).saturating_add(1);
+                (rng % span) as i64 - range as i64
+            };
+            let start = note
+                .start_tick
+                .saturating_add_signed(offset(timing_ticks))
+                .min(last_start);
+            let vel = (i64::from(note.velocity) + offset(u64::from(velocity))).clamp(1, 127) as u8;
+            if (start, vel) != (note.start_tick, note.velocity) {
+                note.start_tick = start;
+                note.velocity = vel;
+                changed += 1;
+            }
+        }
+        changed
+    }
+
+    /// Removes all notes inside `(track_id, clip_id)`. Returns `true` if the clip was non-empty.
+    pub fn clear_clip(&mut self, track_id: u64, clip_id: u64) -> bool {
+        let Some(clip) = self.clip_mut(track_id, clip_id) else {
+            return false;
+        };
+        if clip.notes.is_empty()
+            && clip.trimmed_notes.is_empty()
+            && clip.control_events.is_empty()
+            && clip.takes.is_empty()
+        {
+            return false;
+        }
+        clip.notes.clear();
+        clip.trimmed_notes.clear();
+        clip.control_events.clear();
+        // Takes hold full-pattern snapshots; leaving them would resurrect
+        // every note on the next sanitize/take switch.
+        clip.takes.clear();
+        clip.active_take = 0;
+        true
+    }
+}

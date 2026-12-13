@@ -293,7 +293,7 @@ mod tests {
                 bpm: 90.,
             },
         });
-        app.midi_learn_mode = true;
+        app.midi_learn.mode = true;
         for key in [egui::Key::Space, egui::Key::Escape] {
             let raw = egui::RawInput {
                 events: vec![egui::Event::Key {
@@ -312,7 +312,7 @@ mod tests {
             .textures_delta
             .clear();
             assert!(!app.project.transport.playing);
-            assert!(app.midi_learn_mode);
+            assert!(app.midi_learn.mode);
         }
         assert!(!app.timeline.tempo_lane.editing());
         assert!(app.project.tempo_points.is_empty());

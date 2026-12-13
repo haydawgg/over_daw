@@ -203,7 +203,7 @@ impl DawApp {
     /// Slim purple banner shown while MIDI Learn mode is on (Feature 4),
     /// drawn at the top of the central panel next to the take banner.
     pub(crate) fn draw_midi_learn_banner(&mut self, ui: &mut egui::Ui, ui_time: f64) {
-        if !self.midi_learn_mode {
+        if !self.midi_learn.mode {
             return;
         }
         egui::Frame::new()
@@ -219,7 +219,7 @@ impl DawApp {
                         ))
                         .color(egui::Color32::WHITE),
                     );
-                    if let Some(target) = &self.midi_learn_target {
+                    if let Some(target) = &self.midi_learn.target {
                         ui.label(
                             egui::RichText::new(format!(
                                 "Waiting for hardware input → {}",
@@ -236,8 +236,8 @@ impl DawApp {
                         .add(crate::theme::Button::primary("Done").small())
                         .clicked()
                     {
-                        self.midi_learn_mode = false;
-                        self.midi_learn_target = None;
+                        self.midi_learn.mode = false;
+                        self.midi_learn.target = None;
                         self.set_status("MIDI Learn off", false, ui_time);
                     }
                 });
@@ -262,7 +262,7 @@ impl DawApp {
 
     /// Arms `target`; the next incoming CC or note creates a mapping.
     pub(crate) fn arm_midi_learn(&mut self, target: MidiLearnTarget, ui_time: f64) {
-        self.midi_learn_target = Some(target);
+        self.midi_learn.target = Some(target);
         self.set_status(
             "MIDI Learn: move a hardware knob or play a note",
             false,
@@ -273,10 +273,10 @@ impl DawApp {
     /// Handles one incoming event while learning. Returns true when the
     /// event created a mapping (and should not also drive a mapping).
     pub(crate) fn handle_midi_learn(&mut self, event: &TaggedMidiEvent, ui_time: f64) -> bool {
-        if !self.midi_learn_mode {
+        if !self.midi_learn.mode {
             return false;
         }
-        let Some(target) = self.midi_learn_target.clone() else {
+        let Some(target) = self.midi_learn.target.clone() else {
             return false;
         };
         let kind = match event.event {
@@ -304,7 +304,7 @@ impl DawApp {
         self.project.midi_mappings.truncate(MAX_MIDI_MAPPINGS);
         self.commit_edit(&before, crate::edit::Sync::NONE);
         self.sync_consumed_midi_ccs();
-        self.midi_learn_target = None;
+        self.midi_learn.target = None;
         self.set_status("MIDI mapping learned", false, ui_time);
         true
     }
@@ -360,7 +360,11 @@ impl DawApp {
                     | MidiLearnTarget::TransportRecord
             )
         });
-        if mutates_project && !self.param_gesture_active(crate::edit::ParamGestureKey::MidiLearn) {
+        if mutates_project
+            && !self
+                .undo
+                .param_gesture_active(crate::edit::ParamGestureKey::MidiLearn)
+        {
             self.begin_param_gesture(crate::edit::ParamGestureKey::MidiLearn);
         }
         let mut changed = false;
@@ -372,7 +376,7 @@ impl DawApp {
             changed |= self.apply_midi_target(&mapping.target, norm, rising, ui_time);
         }
         if changed && mutates_project {
-            self.midi_learn_gesture_last = Some(ui_time);
+            self.midi_learn.gesture_last = Some(ui_time);
         }
     }
 
@@ -380,15 +384,18 @@ impl DawApp {
     /// Called before Undo/Redo, Save, Export, and project replacement so a
     /// sweep in flight can never be recorded against the wrong project.
     pub(crate) fn flush_midi_learn_gesture(&mut self) {
-        if self.param_gesture_active(crate::edit::ParamGestureKey::MidiLearn) {
+        if self
+            .undo
+            .param_gesture_active(crate::edit::ParamGestureKey::MidiLearn)
+        {
             self.end_param_gesture(crate::edit::ParamGestureKey::MidiLearn);
         }
-        self.midi_learn_gesture_last = None;
+        self.midi_learn.gesture_last = None;
     }
 
     /// Closes the MIDI Learn gesture after about 300 ms without a CC.
     pub(crate) fn poll_midi_learn_gesture(&mut self, ui_time: f64) {
-        if let Some(last) = self.midi_learn_gesture_last
+        if let Some(last) = self.midi_learn.gesture_last
             && ui_time - last > 0.3
         {
             self.flush_midi_learn_gesture();
@@ -412,7 +419,7 @@ impl DawApp {
                     if self.recording.session.is_some() {
                         self.finish_recording_as_edit(ui_time);
                     } else {
-                        let cmd_tx = self.channels.as_mut().map(|c| &mut c.cmd_tx);
+                        let cmd_tx = self.audio.engine.as_mut().map(|c| &mut c.cmd_tx);
                         self.transport
                             .set_playing(&mut self.project.transport, true, cmd_tx);
                     }
@@ -427,7 +434,7 @@ impl DawApp {
                     if self.recording.session.is_some() {
                         self.finish_recording_as_edit(ui_time);
                     }
-                    let cmd_tx = self.channels.as_mut().map(|c| &mut c.cmd_tx);
+                    let cmd_tx = self.audio.engine.as_mut().map(|c| &mut c.cmd_tx);
                     self.transport
                         .stop_and_rewind(&mut self.project.transport, cmd_tx);
                 }
@@ -634,7 +641,7 @@ impl DawApp {
                 let starting = self.timeline.auto_write_mode
                     == crate::timeline::AutoWriteMode::Touch
                     && self.project.transport.playing
-                    && !self.auto_session.as_ref().is_some_and(|session| {
+                    && !self.auto_write.session.as_ref().is_some_and(|session| {
                         session.track_id == *track_id && session.kind == kind
                     });
                 if starting {
@@ -653,10 +660,10 @@ impl DawApp {
                         } else {
                             0.0
                         };
-                        self.pending_auto_origin = Some((*track_id, kind.clone(), norm));
+                        self.auto_write.pending_origin = Some((*track_id, kind.clone(), norm));
                     }
                 }
-                if let Some(channels) = &mut self.channels {
+                if let Some(channels) = &mut self.audio.engine {
                     channels.clap_cmd_tx.send(ClapTrackCommand::SetParam {
                         track_id: *track_id,
                         role,
@@ -678,7 +685,7 @@ mod tests {
     #[test]
     fn learned_cc_drives_track_volume_and_undo_removes_the_mapping() {
         let mut app = DawApp::new();
-        app.midi_learn_mode = true;
+        app.midi_learn.mode = true;
         let track = app.project.tracks[0].id;
         app.arm_midi_learn(MidiLearnTarget::TrackVolume { track_id: track }, 0.0);
         let event = TaggedMidiEvent {
@@ -691,17 +698,17 @@ mod tests {
         app.apply_midi_mappings(&event, 0.1);
         assert!((app.project.track(track).unwrap().volume - 1.5).abs() < 1e-4);
 
-        let undone = app.history.undo(&app.project).unwrap();
+        let undone = app.undo.history.undo(&app.project).unwrap();
         assert_eq!(undone.midi_mappings.len(), 1, "volume edit undone first");
         assert!((undone.track(track).unwrap().volume - 0.8).abs() < 1e-4);
-        let undone = app.history.undo(&undone).unwrap();
+        let undone = app.undo.history.undo(&undone).unwrap();
         assert!(undone.midi_mappings.is_empty(), "mapping removed too");
     }
 
     #[test]
     fn cc_sweep_is_one_undo_step() {
         let mut app = DawApp::new();
-        app.midi_learn_mode = true;
+        app.midi_learn.mode = true;
         let track = app.project.tracks[0].id;
         let original = app.project.track(track).unwrap().volume;
         app.arm_midi_learn(MidiLearnTarget::TrackVolume { track_id: track }, 0.0);
@@ -711,7 +718,7 @@ mod tests {
             event: daw_core::LiveMidiEvent::ControlChange { cc: 7, value: 0 },
         };
         assert!(app.handle_midi_learn(&learn, 0.0));
-        let steps_after_learn = app.history.undo_len();
+        let steps_after_learn = app.undo.history.undo_len();
         for (index, value) in [0_u8, 32, 64, 96, 127].into_iter().enumerate() {
             app.apply_midi_mappings(
                 &TaggedMidiEvent {
@@ -724,11 +731,11 @@ mod tests {
         }
         app.flush_midi_learn_gesture();
         assert_eq!(
-            app.history.undo_len(),
+            app.undo.history.undo_len(),
             steps_after_learn + 1,
             "one sweep, one undo step"
         );
-        let undone = app.history.undo(&app.project).unwrap();
+        let undone = app.undo.history.undo(&app.project).unwrap();
         assert!(
             (undone.track(track).unwrap().volume - original).abs() < 1e-4,
             "undo returns to the pre-sweep volume"
@@ -824,7 +831,7 @@ mod tests {
                 0.1 + step as f64 * 0.05,
             );
             assert!(
-                app.auto_session.is_some(),
+                app.auto_write.session.is_some(),
                 "one session for the whole sweep"
             );
         }
@@ -832,7 +839,7 @@ mod tests {
         app.poll_midi_learn_gesture(1.0);
         let held = app.auto_write_control_held(false);
         app.poll_auto_write(1.0, held);
-        assert!(app.auto_session.is_none());
+        assert!(app.auto_write.session.is_none());
         let lane = &app.project.track(track).unwrap().param_automation[0].lane;
         let before = daw_core::automation_value(&lane.points, 0).unwrap();
         let during = daw_core::automation_value(&lane.points, 960 + 3 * 240).unwrap();
@@ -856,7 +863,7 @@ mod tests {
         cc(&mut app, 32, 0, 0.0);
         app.poll_midi_learn_gesture(1.0);
         app.poll_auto_write(1.0, false);
-        let steps = app.history.undo_len();
+        let steps = app.undo.history.undo_len();
         {
             let lane = &mut app.project.track_mut(track).unwrap().param_automation[0].lane;
             lane.points.clear();
@@ -874,6 +881,6 @@ mod tests {
         app.poll_auto_write(3.0, app.auto_write_control_held(false));
         let lane = &app.project.track(track).unwrap().param_automation[0].lane;
         assert_eq!(daw_core::automation_value(&lane.points, 30_000), Some(0.25));
-        assert!(app.history.undo_len() > steps);
+        assert!(app.undo.history.undo_len() > steps);
     }
 }

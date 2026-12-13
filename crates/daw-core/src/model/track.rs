@@ -1,0 +1,719 @@
+//! Tracks and what hangs off them: plug-in configs, kinds, sends, MIDI Learn, modulators and Note FX.
+
+use super::*;
+
+/// Serializable reference and saved binary state for a CLAP plugin mounted on a track.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ClapPluginConfig {
+    /// Path to the `.clap` dynamic library / bundle.
+    pub bundle_path: String,
+    /// Unique CLAP plugin identifier (e.g. `"com.u-he.diva"`).
+    pub plugin_id: String,
+    /// Display name cached for UI when offline or before rescanning.
+    #[serde(default)]
+    pub plugin_name: String,
+    /// Bypass flag for this mounted plugin.
+    #[serde(default)]
+    pub bypassed: bool,
+    /// Run this plug-in's audio in a separate host process (crash/hang
+    /// isolation). Experimental; defaults off (in-process).
+    #[serde(default)]
+    pub isolated: bool,
+    /// Opaque CLAP `state` extension binary preset blob. Serializes as a
+    /// base64 string; legacy integer-array JSON still deserializes.
+    #[serde(default, with = "state_blob_serde")]
+    pub state_blob: std::sync::Arc<[u8]>,
+    /// Track whose post-fader output duck-drives this effect's sidechain
+    /// detector (overrides the effect's own input when set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidechain_track_id: Option<u64>,
+    /// Stable identity of this mounted instance within its chain. Automation
+    /// lanes, modulator targets and MIDI mappings reference plug-ins by this
+    /// ID, so inserting, removing or reordering a chain cannot re-point
+    /// them; positional `slot` fields are derived from it
+    /// ([`Project::normalize_plugin_refs`]). `0` = not yet assigned.
+    #[serde(default)]
+    pub uid: u64,
+}
+
+/// Serde shim for `state_blob`: base64 string on write; base64 string,
+/// legacy `u8` array, or null/unit on read (all existing saves load).
+mod state_blob_serde {
+    use serde::de::{self, SeqAccess, Visitor};
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        blob: &std::sync::Arc<[u8]>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&crate::base64::encode(blob))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<std::sync::Arc<[u8]>, D::Error> {
+        struct BlobVisitor;
+
+        impl<'de> Visitor<'de> for BlobVisitor {
+            type Value = std::sync::Arc<[u8]>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a base64 string or array of bytes")
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                crate::base64::decode(value)
+                    .map(|bytes| std::sync::Arc::from(bytes.into_boxed_slice()))
+                    .map_err(|()| de::Error::custom("invalid base64 in state_blob"))
+            }
+
+            fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
+                self.visit_str(&value)
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut bytes = Vec::new();
+                while let Some(byte) = seq.next_element::<u8>()? {
+                    bytes.push(byte);
+                }
+                Ok(bytes.into())
+            }
+
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(std::sync::Arc::default())
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(std::sync::Arc::default())
+            }
+        }
+
+        deserializer.deserialize_any(BlobVisitor)
+    }
+}
+
+impl ClapPluginConfig {
+    /// Returns `true` when both the bundle path and plugin ID are non-empty.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        !self.bundle_path.trim().is_empty() && !self.plugin_id.trim().is_empty()
+    }
+}
+
+/// Which live input feeds an armed track while recording.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum TrackInputSource {
+    #[default]
+    Midi,
+    /// Stereo pair starting at the given 0-based hardware channel.
+    AudioStereo(u16),
+    /// One 0-based hardware channel, recorded to both sides.
+    AudioMono(u16),
+}
+
+/// What a track carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum TrackKind {
+    /// MIDI and audio clips played through the built-in synth or a CLAP instrument.
+    #[default]
+    Instrument,
+    /// Submix bus: no clips; sums every track whose `output_bus` points here.
+    Group,
+    /// No clips: its input is the sum of other tracks' sends (reverb / delay buses).
+    Return,
+}
+
+impl TrackKind {
+    /// Dropdown label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Instrument => "Instrument",
+            Self::Group => "Group",
+            Self::Return => "Return",
+        }
+    }
+}
+
+/// Maximum number of group (submix) buses.
+pub const MAX_GROUPS: usize = 8;
+
+/// A send from one track to a return track.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TrackSend {
+    pub return_id: u64,
+    /// Linear gain, `0.0..=1.0`.
+    pub level: f32,
+    /// Tap before the track fader (true) or after it (false, default).
+    #[serde(default)]
+    pub pre_fader: bool,
+}
+
+/// Breakpoint automation for one send level.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SendLane {
+    pub return_id: u64,
+    pub lane: AutomationLane,
+}
+
+/// Hardware gesture that can drive a MIDI Learn mapping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MidiLearnSourceKind {
+    Cc(u8),
+    Note(u8),
+}
+
+/// Source of one MIDI Learn mapping, including its channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct MidiControlSource {
+    /// `0..=15`.
+    pub channel: u8,
+    pub kind: MidiLearnSourceKind,
+}
+
+/// Destination a learned CC/note drives.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MidiLearnTarget {
+    TransportPlay,
+    TransportStop,
+    TransportRecord,
+    MasterVolume,
+    TrackVolume {
+        track_id: u64,
+    },
+    TrackPan {
+        track_id: u64,
+    },
+    TrackMute {
+        track_id: u64,
+    },
+    TrackSolo {
+        track_id: u64,
+    },
+    TrackSend {
+        track_id: u64,
+        return_id: u64,
+    },
+    TrackMacro {
+        track_id: u64,
+        mod_index: u8,
+    },
+    ClapParam {
+        track_id: u64,
+        /// Derived from `plugin_uid` (see [`Project::normalize_plugin_refs`]).
+        slot: u8,
+        param_id: u32,
+        /// Stable [`ClapPluginConfig::uid`] of the plug-in (`0` = unbound).
+        #[serde(default)]
+        plugin_uid: u64,
+    },
+}
+
+const fn default_one() -> f32 {
+    1.0
+}
+
+/// One MIDI Learn mapping.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MidiMapping {
+    pub source: MidiControlSource,
+    pub target: MidiLearnTarget,
+    #[serde(default)]
+    pub min: f32,
+    #[serde(default = "default_one")]
+    pub max: f32,
+    #[serde(default)]
+    pub invert: bool,
+}
+
+/// LFO waveform shapes for host modulators.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum LfoShape {
+    #[default]
+    Sine,
+    Triangle,
+    Square,
+    Saw,
+}
+
+/// A modulation source evaluated on the audio thread (normalized `-1..=1`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum ModSource {
+    Lfo {
+        shape: LfoShape,
+        rate_hz: f32,
+        /// Tempo-synced rate in beats, overriding `rate_hz` when set.
+        sync_beats: Option<f32>,
+        phase: f32,
+    },
+    EnvFollower {
+        source_track_id: Option<u64>,
+        attack_ms: f32,
+        release_ms: f32,
+    },
+    Macro {
+        value: f32,
+    },
+}
+
+/// One modulation destination: plug-in `slot` (0 = instrument, n+1 = effect n),
+/// parameter id, and bipolar depth (`-1..=1` of the parameter range).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ModTarget {
+    /// Derived from `plugin_uid` (see [`Project::normalize_plugin_refs`]).
+    pub slot: u8,
+    pub param_id: u32,
+    pub depth: f32,
+    /// Stable [`ClapPluginConfig::uid`] of the target plug-in (`0` = unbound).
+    #[serde(default)]
+    pub plugin_uid: u64,
+}
+
+/// A host modulator and its targets.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrackModulator {
+    pub source: ModSource,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<ModTarget>,
+}
+
+impl TrackModulator {
+    /// Compiles to the fixed-size RT representation carried by
+    /// `Command::SetTrackModulators` (dropping a `Vec` payload on the
+    /// audio thread would deallocate there).
+    #[must_use]
+    pub fn to_fixed(&self) -> FixedTrackModulator {
+        let mut targets = [ModTarget {
+            slot: 0,
+            param_id: 0,
+            depth: 0.0,
+            plugin_uid: 0,
+        }; MAX_MOD_TARGETS];
+        let count = self.targets.len().min(MAX_MOD_TARGETS);
+        targets[..count].copy_from_slice(&self.targets[..count]);
+        FixedTrackModulator {
+            source: self.source,
+            targets,
+            target_count: count as u8,
+        }
+    }
+}
+
+/// Fixed-size `Copy` form of [`TrackModulator`] for RT-safe commands:
+/// at most [`MAX_MOD_TARGETS`] targets, `target_count` of them valid.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FixedTrackModulator {
+    pub source: ModSource,
+    pub targets: [ModTarget; MAX_MOD_TARGETS],
+    pub target_count: u8,
+}
+
+/// Arpeggiator direction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ArpMode {
+    #[default]
+    Up,
+    Down,
+    UpDown,
+    Random,
+}
+
+/// A pre-instrument note effect (runs before synth / CLAP instrument dispatch).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum NoteFxConfig {
+    Arpeggiator {
+        enabled: bool,
+        rate: GridDivision,
+        mode: ArpMode,
+        octaves: u8,
+        gate: f32,
+    },
+    Chord {
+        enabled: bool,
+        intervals: [i8; 4],
+    },
+    ScaleEnforcer {
+        enabled: bool,
+        root: u8,
+        kind: u8,
+    },
+    NoteChance {
+        enabled: bool,
+        probability: f32,
+    },
+}
+
+impl NoteFxConfig {
+    #[must_use]
+    pub const fn is_enabled(&self) -> bool {
+        match self {
+            Self::Arpeggiator { enabled, .. }
+            | Self::Chord { enabled, .. }
+            | Self::ScaleEnforcer { enabled, .. }
+            | Self::NoteChance { enabled, .. } => *enabled,
+        }
+    }
+}
+
+/// A single instrument/MIDI + audio clip track in a project.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Track {
+    pub id: u64,
+    pub name: String,
+    pub volume: f32,
+    pub pan: f32,
+    pub muted: bool,
+    pub solo: bool,
+    #[serde(default)]
+    pub armed: bool,
+    #[serde(default = "default_true")]
+    pub monitor_input: bool,
+    pub patch: SynthPatch,
+    #[serde(default)]
+    pub filter: FilterParams,
+    pub clips: Vec<Clip>,
+    #[serde(default)]
+    pub audio_clips: Vec<AudioClip>,
+    /// Post-fader render used while the original clips and plug-ins are frozen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frozen: Option<AudioClip>,
+    #[serde(default)]
+    pub clap_instrument: Option<ClapPluginConfig>,
+    /// Insert effects, processed in order (at most [`MAX_TRACK_EFFECTS`]).
+    #[serde(default)]
+    pub clap_effects: Vec<ClapPluginConfig>,
+    /// Single insert effect written by older versions; moved into `clap_effects` on load.
+    #[serde(default, rename = "clap_effect", skip_serializing)]
+    pub legacy_clap_effect: Option<ClapPluginConfig>,
+    /// Instrument track, or a return track fed by other tracks' sends.
+    #[serde(default)]
+    pub kind: TrackKind,
+    /// Group bus this track sums into (`None` = Master).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_bus: Option<u64>,
+    /// Post-fader sends to return tracks.
+    #[serde(default)]
+    pub sends: Vec<TrackSend>,
+    /// Send-level automation lanes (at most [`MAX_RETURNS`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub send_automation: Vec<SendLane>,
+    /// Slot in the UI's track color palette (`0..TRACK_COLOR_COUNT`). Stored so a track
+    /// keeps its color when others are added, removed, or reordered.
+    #[serde(default)]
+    pub color: Option<u8>,
+    /// Fader automation (linear gain, `0.0..=1.5`).
+    #[serde(default)]
+    pub volume_automation: AutomationLane,
+    /// Pan automation (`-1.0..=1.0`).
+    #[serde(default)]
+    pub pan_automation: AutomationLane,
+    /// Plug-in parameter automation lanes (at most [`MAX_PARAM_LANES`]).
+    #[serde(default)]
+    pub param_automation: Vec<ParamLane>,
+    /// Pre-fader input trim in dB (`-24.0..=24.0`, default unity).
+    #[serde(default)]
+    pub input_trim_db: f32,
+    /// Invert polarity (multiply both channels by -1), pre-fader.
+    #[serde(default)]
+    pub phase_invert: bool,
+    /// Stereo width via M/S scaling (`0.0` = mono, `1.0` = natural, `2.0` = wide).
+    #[serde(default = "default_stereo_width")]
+    pub stereo_width: f32,
+    /// Host modulators driving CLAP PARAM_MOD targets (at most [`MAX_MODULATORS`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modulators: Vec<TrackModulator>,
+    /// Pre-instrument note effects (arp/chord/scale/chance), at most [`MAX_NOTE_FX`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub note_fx: Vec<NoteFxConfig>,
+    /// MIDI input port name filter (`None` = every enabled port).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub midi_input_port: Option<String>,
+    /// MIDI input channel filter (`None` = omni).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub midi_input_channel: Option<u8>,
+    /// MIDI output port name (`None` = no hardware output).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub midi_output_port: Option<String>,
+    /// MIDI output channel (`0..=15`).
+    #[serde(default)]
+    pub midi_output_channel: u8,
+    /// Live recording input source.
+    #[serde(default)]
+    pub input_source: TrackInputSource,
+}
+
+const fn default_stereo_width() -> f32 {
+    1.0
+}
+
+impl Track {
+    /// A fresh instrument track with default settings.
+    #[must_use]
+    pub fn new(id: u64, name: impl Into<String>, color: u8) -> Self {
+        Self {
+            id,
+            name: name.into(),
+            volume: 0.8,
+            pan: 0.0,
+            muted: false,
+            solo: false,
+            armed: false,
+            monitor_input: true,
+            patch: SynthPatch::default(),
+            filter: FilterParams::default(),
+            clips: Vec::new(),
+            audio_clips: Vec::new(),
+            frozen: None,
+            clap_instrument: None,
+            clap_effects: Vec::new(),
+            legacy_clap_effect: None,
+            kind: TrackKind::Instrument,
+            output_bus: None,
+            sends: Vec::new(),
+            send_automation: Vec::new(),
+            color: Some(color),
+            volume_automation: AutomationLane::default(),
+            pan_automation: AutomationLane::default(),
+            param_automation: Vec::new(),
+            input_trim_db: 0.0,
+            phase_invert: false,
+            stereo_width: 1.0,
+            modulators: Vec::new(),
+            note_fx: Vec::new(),
+            midi_input_port: None,
+            midi_input_channel: None,
+            midi_output_port: None,
+            midi_output_channel: 0,
+            input_source: TrackInputSource::Midi,
+        }
+    }
+
+    #[must_use]
+    pub fn is_return(&self) -> bool {
+        self.kind == TrackKind::Return
+    }
+
+    #[must_use]
+    pub fn is_group(&self) -> bool {
+        self.kind == TrackKind::Group
+    }
+
+    #[must_use]
+    pub fn is_frozen(&self) -> bool {
+        self.frozen.is_some()
+    }
+
+    #[must_use]
+    pub fn accepts_clips(&self) -> bool {
+        !self.is_return() && !self.is_group() && !self.is_frozen()
+    }
+
+    /// Whether this track stays audible under solo (pure model twin of the
+    /// engine's `TrackMixer::solo_audible`). Two passes so soloing one member
+    /// of a group never un-mutes its siblings: first propagate downward from
+    /// explicitly soloed buses to their descendants, then upward from that set
+    /// through `output_bus` and active sends to the ancestor buses/returns
+    /// that must render it.
+    #[must_use]
+    pub fn solo_audible(self_track: &Track, tracks: &[Shared<Track>]) -> bool {
+        if self_track.solo {
+            return true;
+        }
+        let mut audible = vec![false; tracks.len()];
+        for (index, track) in tracks.iter().enumerate() {
+            audible[index] = track.solo && !track.is_return();
+        }
+        if !audible.iter().any(|&a| a) {
+            return false;
+        }
+        // Pass 1: a soloed bus brings all of its descendants with it.
+        loop {
+            let mut grew = false;
+            for (index, track) in tracks.iter().enumerate() {
+                if audible[index] {
+                    continue;
+                }
+                let parent_audible = track.output_bus.is_some_and(|bus| {
+                    tracks
+                        .iter()
+                        .zip(&audible)
+                        .any(|(parent, &a)| a && parent.id == bus)
+                });
+                if parent_audible {
+                    audible[index] = true;
+                    grew = true;
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+        // Pass 2: open the buses/returns carrying an audible signal, without
+        // pulling in their other children (pass 1 already finished).
+        loop {
+            let mut grew = false;
+            for (index, track) in tracks.iter().enumerate() {
+                if audible[index] {
+                    continue;
+                }
+                let ancestor_of_audible = tracks
+                    .iter()
+                    .zip(&audible)
+                    .any(|(child, &a)| a && child.output_bus == Some(track.id));
+                let fed_by_audible = tracks.iter().zip(&audible).any(|(source, &a)| {
+                    if !a {
+                        return false;
+                    }
+                    source
+                        .sends
+                        .iter()
+                        .any(|send| send.return_id == track.id && send.level > 0.0)
+                        || source
+                            .send_automation
+                            .iter()
+                            .any(|lane| lane.return_id == track.id && !lane.lane.points.is_empty())
+                });
+                if ancestor_of_audible || fed_by_audible {
+                    audible[index] = true;
+                    grew = true;
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+        tracks
+            .iter()
+            .zip(&audible)
+            .any(|(t, &a)| a && t.id == self_track.id)
+    }
+
+    /// Audio referenced by the project, including the frozen render and its source clips.
+    pub fn media_clips(&self) -> impl Iterator<Item = &AudioClip> {
+        self.audio_clips.iter().chain(&self.frozen)
+    }
+
+    /// Every referenced media path: each clip's active file plus every
+    /// alternate take's file (frozen render included). Use this — not just
+    /// `media_clips()` — wherever a path must be protected from overwrite,
+    /// retained in cache, or checked for references, so inactive takes can
+    /// never be mistaken for free space.
+    pub fn all_media_paths(&self) -> impl Iterator<Item = &str> {
+        self.media_clips().flat_map(|clip| {
+            std::iter::once(clip.file_path.as_str())
+                .chain(clip.takes.iter().map(|take| take.file_path.as_str()))
+        })
+    }
+
+    /// Fixed-size modulator list for RT-safe engine commands.
+    #[must_use]
+    pub fn fixed_modulators(&self) -> [Option<FixedTrackModulator>; MAX_MODULATORS] {
+        let mut out = [None; MAX_MODULATORS];
+        for (index, modulator) in self.modulators.iter().take(MAX_MODULATORS).enumerate() {
+            out[index] = Some(modulator.to_fixed());
+        }
+        out
+    }
+
+    /// Fixed-size note-FX list for RT-safe engine commands.
+    #[must_use]
+    pub fn fixed_note_fx(&self) -> [Option<NoteFxConfig>; MAX_NOTE_FX] {
+        let mut out = [None; MAX_NOTE_FX];
+        for (index, config) in self.note_fx.iter().take(MAX_NOTE_FX).enumerate() {
+            out[index] = Some(*config);
+        }
+        out
+    }
+
+    /// Audio the engine plays in the current state.
+    pub fn playback_audio_clips(&self) -> &[AudioClip] {
+        self.frozen
+            .as_ref()
+            .map_or(self.audio_clips.as_slice(), std::slice::from_ref)
+    }
+
+    /// Engine routing: kind, output bus, and sends `(return_id, level, pre_fader)`
+    /// padded with zero slots.
+    #[must_use]
+    pub fn routing(&self) -> (TrackKind, Option<u64>, [(u64, f32, bool); MAX_RETURNS]) {
+        let mut sends = [(0, 0.0, false); MAX_RETURNS];
+        let mut count = 0;
+        for send in &self.sends {
+            if count >= MAX_RETURNS {
+                break;
+            }
+            sends[count] = (send.return_id, send.level, send.pre_fader);
+            count += 1;
+        }
+        // An automated send may have no static entry (its fader sits at
+        // zero, which removes `TrackSend`): route it at level 0 so the
+        // engine can still evaluate its lane.
+        for lane in &self.send_automation {
+            if count >= MAX_RETURNS || self.sends.iter().any(|s| s.return_id == lane.return_id) {
+                continue;
+            }
+            sends[count] = (lane.return_id, 0.0, false);
+            count += 1;
+        }
+        (self.kind, self.output_bus, sends)
+    }
+
+    /// Sets this track's send to `return_id` (removing it at 0) without checking that the
+    /// target is a return; [`Project::set_send_level`] validates, and `sanitize` prunes.
+    pub fn set_send(&mut self, return_id: u64, level: f32) {
+        let level = if level.is_finite() {
+            level.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let full = self.sends.len() >= MAX_RETURNS;
+        match self
+            .sends
+            .iter_mut()
+            .find(|send| send.return_id == return_id)
+        {
+            Some(send) if level > 0.0 => send.level = level,
+            Some(_) => self.sends.retain(|send| send.return_id != return_id),
+            None if level > 0.0 && !full => {
+                self.sends.push(TrackSend {
+                    return_id,
+                    level,
+                    pre_fader: false,
+                });
+            }
+            None => {}
+        }
+    }
+
+    /// Index of the automation lane for `param_id` on plug-in `slot`, if there is one.
+    #[must_use]
+    pub fn param_lane_index(&self, slot: u8, param_id: u32) -> Option<usize> {
+        self.param_automation
+            .iter()
+            .position(|p| p.slot == slot && p.param_id == param_id)
+    }
+
+    /// Plug-in id hosted at `slot` (0 = instrument, n+1 = effect n), if any.
+    #[must_use]
+    pub fn plugin_id_at_slot(&self, slot: u8) -> Option<&str> {
+        match slot {
+            0 => self
+                .clap_instrument
+                .as_ref()
+                .map(|cfg| cfg.plugin_id.as_str()),
+            n => self
+                .clap_effects
+                .get(usize::from(n - 1))
+                .map(|cfg| cfg.plugin_id.as_str()),
+        }
+    }
+
+    /// Send level to `return_id` (0 when there is no send).
+    #[must_use]
+    pub fn send_level(&self, return_id: u64) -> f32 {
+        self.sends
+            .iter()
+            .find(|send| send.return_id == return_id)
+            .map_or(0.0, |send| send.level)
+    }
+}

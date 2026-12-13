@@ -253,14 +253,14 @@ impl DawApp {
         let room = self.project.tracks.len() < daw_core::MAX_TRACKS;
         match id {
             ToggleReference | ClearReference => self.reference_ready(),
-            Undo => self.history.can_undo(),
-            Redo => self.history.can_redo(),
-            ClearRecent => !self.recent_projects.is_empty(),
+            Undo => self.undo.history.can_undo(),
+            Redo => self.undo.history.can_redo(),
+            ClearRecent => !self.doc.recent.is_empty(),
             ActualSize => (ctx.zoom_factor() - 1.0).abs() > 0.001,
             ScanPlugins => self.clap.scan_rx.is_none(),
-            AddTrack | GroupBus => room && !self.gesture_in_progress,
+            AddTrack | GroupBus => room && !self.undo.gesture_in_progress,
             DuplicateTrack => {
-                room && !self.gesture_in_progress
+                room && !self.undo.gesture_in_progress
                     && track().is_some_and(|t| {
                         !t.is_return() || self.project.return_count() < daw_core::MAX_RETURNS
                     })
@@ -280,7 +280,7 @@ impl DawApp {
             NewPattern => self.can_add_pattern(),
             ConvertPattern => {
                 self.recording.session.is_none()
-                    && !self.gesture_in_progress
+                    && !self.undo.gesture_in_progress
                     && self.pattern_target().is_some_and(|(tid, _)| {
                         self.project.track(tid).is_some_and(|t| t.accepts_clips())
                     })
@@ -310,7 +310,7 @@ impl DawApp {
                 (id != ExtractGuitar || cfg!(feature = "onnx"))
                     && !self.audio_to_midi.is_running()
                     && self.recording.session.is_none()
-                    && !self.gesture_in_progress
+                    && !self.undo.gesture_in_progress
                     && !self.recording.is_finalizing()
                     && self.clip_process.is_none()
                     && matches!((self.selected_track_id, self.selected_clip),
@@ -318,8 +318,8 @@ impl DawApp {
                         && self.project.track(t).is_some_and(|track| !track.is_frozen()))
             }
             SliceSampler => matches!(self.selected_clip, Some(SelectedClip::Audio(_))),
-            OctaveDown => self.base_octave > 1,
-            OctaveUp => self.base_octave < 7,
+            OctaveDown => self.keys.base_octave > 1,
+            OctaveUp => self.keys.base_octave < 7,
             PreviousMarker | NextMarker => {
                 self.recording.session.is_none()
                     && self
@@ -330,7 +330,9 @@ impl DawApp {
             AddMarker => true,
             _ => match id.spec().group {
                 Group::General | Group::Computer => true,
-                _ if self.bottom_tab != BottomTab::PianoRoll || self.gesture_in_progress => false,
+                _ if self.bottom_tab != BottomTab::PianoRoll || self.undo.gesture_in_progress => {
+                    false
+                }
                 Group::Notes | Group::Editing if self.focus.editor == EditorFocus::PianoRoll => {
                     let (Some(t), Some(SelectedClip::Midi(c))) =
                         (self.selected_track_id, self.selected_clip)
@@ -373,7 +375,7 @@ impl DawApp {
         match id {
             FindCommand => self.palette.open(),
             NewProject => self.request_project_action(ProjectAction::New, time),
-            ClearRecent => self.recent_projects.clear(),
+            ClearRecent => self.doc.recent.clear(),
             SaveAs => {
                 self.files.picker = Some(FilePicker::SaveProject {
                     before_action: false,
@@ -382,20 +384,20 @@ impl DawApp {
             MissingMedia => self.files.show_missing_media = true,
             Overview => self.transport.show_overview = !self.transport.show_overview,
             Tips => {
-                self.tips_dismissed = !self.tips_dismissed;
+                self.layout.tips_dismissed = !self.layout.tips_dismissed;
                 self.save_settings();
             }
             ZoomIn => egui::gui_zoom::zoom_in(ctx),
             ZoomOut => egui::gui_zoom::zoom_out(ctx),
             ActualSize => ctx.set_zoom_factor(1.0),
-            OctaveUp => self.base_octave += 1,
-            OctaveDown => self.base_octave -= 1,
+            OctaveUp => self.keys.base_octave += 1,
+            OctaveDown => self.keys.base_octave -= 1,
             PreviousMarker | NextMarker => {
                 if let Some(tick) = self
                     .project
                     .adjacent_marker(self.transport.playhead_tick, id == NextMarker)
                 {
-                    let tx = self.channels.as_mut().map(|ch| &mut ch.cmd_tx);
+                    let tx = self.audio.engine.as_mut().map(|ch| &mut ch.cmd_tx);
                     self.transport
                         .issue_seek_tick(tick.tick, &mut self.project.transport, tx);
                 }
@@ -459,7 +461,7 @@ impl DawApp {
                 self.finish_recording_as_edit(time);
                 self.transport.stop_and_rewind(
                     &mut self.project.transport,
-                    self.channels.as_mut().map(|ch| &mut ch.cmd_tx),
+                    self.audio.engine.as_mut().map(|ch| &mut ch.cmd_tx),
                 );
             }
             Record => {
@@ -482,7 +484,7 @@ impl DawApp {
                 }
             }
             Metronome => {
-                self.metronome_enabled = !self.metronome_enabled;
+                self.metronome.enabled = !self.metronome.enabled;
                 self.send_metronome_params();
             }
             MasterReverb | MasterDelay => {
@@ -613,8 +615,8 @@ impl DawApp {
             ToggleReference => self.toggle_reference(),
             ClearReference => self.clear_reference(),
             Reliability => self.reliability.open = true,
-            AudioSettings => self.show_audio_settings = true,
-            Shortcuts => self.show_shortcuts = !self.show_shortcuts,
+            AudioSettings => self.layout.show_audio_settings = true,
+            Shortcuts => self.layout.show_shortcuts = !self.layout.show_shortcuts,
             SampleBrowser => {
                 let open = !self.samples.open;
                 self.set_sample_browser_open(open);
@@ -650,9 +652,9 @@ impl DawApp {
             }
             Inspector => {
                 let panel = if modal_focus::compact(ctx) {
-                    &mut self.show_compact_inspector
+                    &mut self.layout.show_compact_inspector
                 } else {
-                    &mut self.show_synth_panel
+                    &mut self.layout.show_synth_panel
                 };
                 *panel = !*panel;
             }
@@ -663,16 +665,16 @@ impl DawApp {
                 self.tuner.enabled = !self.tuner.enabled;
             }
             MidiLearn => {
-                self.midi_learn_mode = !self.midi_learn_mode;
-                if !self.midi_learn_mode {
-                    self.midi_learn_target = None;
+                self.midi_learn.mode = !self.midi_learn.mode;
+                if !self.midi_learn.mode {
+                    self.midi_learn.target = None;
                     self.set_status("MIDI Learn off", false, time);
                 } else {
                     self.set_status("MIDI Learn on — click a highlighted control, then move a knob or key (Esc to exit)", false, time);
                 }
             }
             KeyboardPanel => {
-                self.show_keyboard_panel = !self.show_keyboard_panel;
+                self.layout.show_keyboard_panel = !self.layout.show_keyboard_panel;
             }
             WorkspaceArrange | WorkspaceEdit | WorkspaceMix | WorkspaceFocus => {
                 let preset = match id {
@@ -708,7 +710,7 @@ impl DawApp {
             }
         }
         if matches!(id, Undo | Redo | NewProject | OpenDemo) {
-            self.rebase_frame_undo();
+            self.undo.rebase_frame(&self.project);
         }
     }
 }

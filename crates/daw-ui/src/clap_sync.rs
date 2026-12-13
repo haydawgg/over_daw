@@ -15,7 +15,7 @@ use crate::{ClapSlot, DawApp, MountedClapRecord};
 impl DawApp {
     pub(crate) fn drain_clap_garbage(&mut self) {
         let mut retired = Vec::new();
-        if let Some(ch) = &mut self.channels {
+        if let Some(ch) = &mut self.audio.engine {
             while ch.monitor_garbage_rx.pop().is_ok() {}
             while let Ok(ClapPluginGarbage::Node(node)) = ch.clap_garbage_rx.pop() {
                 retired.push(node);
@@ -48,10 +48,10 @@ impl DawApp {
     /// when the audio host drops. Plug-ins that do not come back in time (a stalled
     /// device) fall back to the old drop path.
     pub(crate) fn retire_all_clap_nodes(&mut self, timeout: std::time::Duration) {
-        if self.audio_host.is_none() {
+        if self.audio.host.is_none() {
             return;
         }
-        let Some(ch) = &mut self.channels else {
+        let Some(ch) = &mut self.audio.engine else {
             return;
         };
         // Returned nodes should retire, not wait in `inactive` for a restart.
@@ -66,7 +66,7 @@ impl DawApp {
         }
         let deadline = std::time::Instant::now() + timeout;
         loop {
-            if let Some(ch) = &mut self.channels {
+            if let Some(ch) = &mut self.audio.engine {
                 ch.clap_cmd_tx.flush();
             }
             self.drain_clap_garbage();
@@ -78,7 +78,7 @@ impl DawApp {
     }
 
     pub(crate) fn service_clap_instances(&mut self) {
-        let Some(sample_rate) = self.audio_host.as_ref().map(|host| host.sample_rate) else {
+        let Some(sample_rate) = self.audio.host.as_ref().map(|host| host.sample_rate) else {
             return;
         };
         self.service_clap_instances_at_rate_with(
@@ -97,7 +97,7 @@ impl DawApp {
             Option<Vec<u8>>,
         ) -> Result<(), String>,
     ) {
-        let Some(ch) = &mut self.channels else {
+        let Some(ch) = &mut self.audio.engine else {
             return;
         };
         let mut state_dirty = false;
@@ -243,7 +243,7 @@ impl DawApp {
             self.clap.error = Some(message.clone());
             self.set_status(message, true, self.last_ui_time);
         }
-        self.is_dirty = true;
+        self.doc.dirty = true;
         true
     }
 
@@ -500,7 +500,7 @@ impl DawApp {
     }
 
     fn sync_clap_plugins(&mut self, ui_time: Option<f64>, continuation: bool) {
-        let Some(sample_rate) = self.audio_host.as_ref().map(|host| host.sample_rate) else {
+        let Some(sample_rate) = self.audio.host.as_ref().map(|host| host.sample_rate) else {
             return;
         };
         self.sync_clap_plugins_at_rate(sample_rate, ui_time, continuation);
@@ -516,7 +516,7 @@ impl DawApp {
         self.drain_clap_garbage();
         self.clap.sync_pending = false;
         self.clap.mount_backlog = false;
-        let Some(ch) = &mut self.channels else {
+        let Some(ch) = &mut self.audio.engine else {
             return;
         };
 
@@ -560,7 +560,7 @@ impl DawApp {
 
         // Audio safe mode only changes live mounting. Keep saved configs
         // and their state intact so the next normal restart can restore them.
-        if self.requested_output.safe_mode {
+        if self.audio.requested_output.safe_mode {
             desired.retain(|_, cfg| {
                 daw_engine::clap_host::is_builtin_bundle(Path::new(&cfg.bundle_path))
             });
@@ -1066,7 +1066,7 @@ mod tests {
             app.poll_snapshot_failed(&failures),
             "a failed poll snapshot must abort the dirty recompute"
         );
-        assert!(app.is_dirty, "project stays dirty while a snapshot fails");
+        assert!(app.doc.dirty, "project stays dirty while a snapshot fails");
         assert!(
             app.clap
                 .error
@@ -1078,7 +1078,7 @@ mod tests {
         // A clean snapshot pass does not abort and does not force dirty.
         let mut clean = DawApp::new();
         assert!(!clean.poll_snapshot_failed(&[]));
-        assert!(!clean.is_dirty);
+        assert!(!clean.doc.dirty);
     }
 
     #[test]
@@ -1127,7 +1127,8 @@ mod tests {
 
         // Simulate the plug-in requesting a live restart (e.g. latency/ports change).
         let id = app.clap.mounted[&slot].instance_id;
-        app.channels
+        app.audio
+            .engine
             .as_mut()
             .unwrap()
             .clap_cmd_tx

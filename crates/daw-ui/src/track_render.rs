@@ -127,16 +127,17 @@ impl DawApp {
         }
         let project = self.project.clone();
         let source = project.track(track_id).expect("checked track").clone();
-        let origin = self.current_project_path.clone();
+        let origin = self.doc.path.clone();
         let config = track_render_config(
-            self.audio_host
+            self.audio
+                .host
                 .as_ref()
                 .map_or(48_000, |host| host.sample_rate),
         );
         let dependencies = render_dependencies(&project, &ids);
         let (send, result) = mpsc::channel();
         self.track_render = Some(TrackRenderJob {
-            project_generation: self.project_generation,
+            project_generation: self.doc.generation,
             source,
             dependencies,
             tempo: project.tempo_map(),
@@ -168,7 +169,7 @@ impl DawApp {
                 return;
             }
         };
-        if job.project_generation != self.project_generation {
+        if job.project_generation != self.doc.generation {
             return;
         }
         let track_id = job.source.id;
@@ -212,9 +213,9 @@ impl DawApp {
                 return;
             }
         };
-        if self.gesture_in_progress {
-            self.history.end_gesture(&self.project);
-            self.gesture_in_progress = false;
+        if self.undo.gesture_in_progress {
+            self.undo.history.end_gesture(&self.project);
+            self.undo.gesture_in_progress = false;
         }
         let before = self.project.clone();
         let duration = render.audio.duration_secs();
@@ -368,7 +369,7 @@ impl DawApp {
             }
         }
         self.audio_cache.insert(path.clone(), render.audio);
-        if !self.commit_edit(&before, crate::edit::Sync::TRACKS) && self.last_edit_rejected {
+        if !self.commit_edit(&before, crate::edit::Sync::TRACKS) && self.undo.last_edit_rejected {
             // Rejected: nothing references the render; do not leave it behind.
             let _ = std::fs::remove_file(&path);
         }
@@ -479,7 +480,7 @@ mod tests {
                     .unwrap()
                     .contains("test.instrument")
             );
-            assert!(app.is_dirty);
+            assert!(app.doc.dirty);
         }
     }
 
@@ -520,7 +521,7 @@ mod tests {
         let (sender, result) = mpsc::channel();
         sender.send(Ok(RenderedTrack { file, audio })).ok().unwrap();
         app.track_render = Some(TrackRenderJob {
-            project_generation: app.project_generation,
+            project_generation: app.doc.generation,
             source,
             dependencies,
             tempo: app.project.tempo_map(),
@@ -584,7 +585,7 @@ mod tests {
         let (sender, result) = mpsc::channel();
         sender.send(Ok(RenderedTrack { file, audio })).ok().unwrap();
         app.track_render = Some(TrackRenderJob {
-            project_generation: app.project_generation,
+            project_generation: app.doc.generation,
             source,
             dependencies,
             tempo: app.project.tempo_map(),
@@ -732,7 +733,7 @@ mod tests {
             let (sender, result) = mpsc::channel();
             sender.send(Ok(RenderedTrack { file, audio })).ok().unwrap();
             app.track_render = Some(TrackRenderJob {
-                project_generation: app.project_generation,
+                project_generation: app.doc.generation,
                 source: source.clone(),
                 dependencies,
                 tempo: app.project.tempo_map(),

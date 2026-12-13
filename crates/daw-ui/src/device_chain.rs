@@ -240,7 +240,7 @@ impl DawApp {
             if blob.as_slice() != cfg.state_blob.as_ref() {
                 // Capturing the live sound is part of the before image,
                 // not an additional edit in the frame transaction.
-                if let Some(frame) = self.frame_before.as_mut()
+                if let Some(frame) = self.undo.frame_before.as_mut()
                     && let Some(old) = project_plugin_slot_mut(frame, track_id, role)
                     && old == cfg
                 {
@@ -268,7 +268,9 @@ impl DawApp {
     fn chain_params(&mut self, instance_id: u64, ui_time: f64) -> Vec<ClapParamInfo> {
         // Pause refresh mid-drag: a stale engine listing would snap the
         // dragged slider back to its pre-drag value.
-        let stale = !self.param_gesture_active(crate::edit::ParamGestureKey::DeviceChain)
+        let stale = !self
+            .undo
+            .param_gesture_active(crate::edit::ParamGestureKey::DeviceChain)
             && self
                 .device_chain
                 .param_cache
@@ -303,42 +305,6 @@ impl DawApp {
             .get(&instance_id)
             .copied()
             .unwrap_or(0.0)
-    }
-
-    /// Queues a Touch/Latch live-write for a plug-in parameter drag, mirroring
-    /// the floating editor window (`clap_ui.rs`). `note_auto_write` ignores
-    /// the request unless a write mode is active and the transport plays.
-    fn queue_param_auto_write(
-        &mut self,
-        track_id: u64,
-        role_slot: ClapPluginRole,
-        info: &ClapParamInfo,
-        value: f64,
-    ) {
-        let slot = match role_slot {
-            ClapPluginRole::Instrument => 0,
-            ClapPluginRole::Effect(i) => i + 1,
-        };
-        let normalize = |value: f64| {
-            if info.max_value > info.min_value {
-                ((value - info.min_value) / (info.max_value - info.min_value)).clamp(0.0, 1.0)
-                    as f32
-            } else {
-                0.0
-            }
-        };
-        let kind = crate::auto_write::AutoLaneKind::Param {
-            slot,
-            param_id: info.id,
-            min: info.min_value,
-            max: info.max_value,
-            stepped: info.is_stepped,
-            name: info.name.clone(),
-        };
-        // `info` is this frame's pre-edit snapshot: the value Touch
-        // returns to when the parameter had no automation.
-        self.pending_auto_origin = Some((track_id, kind.clone(), normalize(info.value)));
-        self.auto_write_request = Some((track_id, kind, normalize(value)));
     }
 
     /// Undo bookkeeping for device-chain parameter edits, mirroring the
@@ -378,7 +344,7 @@ impl DawApp {
                 // The lane switch mutated the project after the gesture's
                 // snapshot and rebased frame transaction; re-anchor it so
                 // frame end does not record a second undo step.
-                self.rebase_frame_undo();
+                self.undo.rebase_frame(&self.project);
                 self.sync_sequence_to_engine();
             }
         }
@@ -611,7 +577,7 @@ impl DawApp {
             }
         }
         if !edited_params.is_empty() {
-            if let Some(ch) = &mut self.channels {
+            if let Some(ch) = &mut self.audio.engine {
                 for (role_slot, param_id, value) in edited_params {
                     ch.clap_cmd_tx.send(ClapTrackCommand::SetParam {
                         track_id,
@@ -621,7 +587,7 @@ impl DawApp {
                     });
                 }
             }
-            self.is_dirty = true;
+            self.doc.dirty = true;
         }
         // Gesture finished: fold the final plug-in state into the project
         // WITHOUT a second undo step, so a later unrelated Undo cannot
@@ -736,7 +702,7 @@ impl DawApp {
             }
         }
         if !edited_params.is_empty() {
-            if let Some(ch) = &mut self.channels {
+            if let Some(ch) = &mut self.audio.engine {
                 for (role_slot, param_id, value) in edited_params {
                     ch.clap_cmd_tx.send(ClapTrackCommand::SetParam {
                         track_id,
@@ -746,7 +712,7 @@ impl DawApp {
                     });
                 }
             }
-            self.is_dirty = true;
+            self.doc.dirty = true;
         }
         // After the SetParam sends, matching the track chain and the
         // floating editor window (see `draw_device_chain`).
@@ -1411,7 +1377,8 @@ impl DawApp {
         );
         let mut samples = [0.0_f32; daw_core::SCOPE_SAMPLES];
         let read = self
-            .channels
+            .audio
+            .engine
             .as_ref()
             .is_some_and(|ch| ch.telemetry.read_scope(&mut samples));
         if !read {
@@ -1754,7 +1721,8 @@ impl DawApp {
             };
             if instance_id.is_some()
                 && self
-                    .channels
+                    .audio
+                    .engine
                     .as_ref()
                     .is_some_and(|ch| ch.telemetry.plugin_failed(track_id, role_bit))
             {
@@ -1797,14 +1765,14 @@ impl DawApp {
                     }
                     None => {
                         let failed = self.clap.failed_mounts.contains_key(&(track_id, role_slot));
-                        if self.requested_output.safe_mode
+                        if self.audio.requested_output.safe_mode
                             && !daw_engine::clap_host::is_builtin_bundle(std::path::Path::new(
                                 &cfg.bundle_path,
                             ))
                         {
                             ui.weak("Skipped in audio safe mode");
                             if ui.button("Audio settings").clicked() {
-                                self.show_audio_settings = true;
+                                self.layout.show_audio_settings = true;
                             }
                         } else if self.clap.mount_backlog && !failed {
                             ui.horizontal(|ui| {
@@ -1921,7 +1889,7 @@ impl DawApp {
                     .live_value(Some(live));
             }
             let resp = ui.add(slider);
-            if self.midi_learn_mode {
+            if self.midi_learn.mode {
                 let target = daw_core::MidiLearnTarget::ClapParam {
                     track_id,
                     slot,
@@ -1931,7 +1899,7 @@ impl DawApp {
                 crate::midi_learn::paint_learn_overlay(
                     ui,
                     resp.rect,
-                    self.midi_learn_target.as_ref() == Some(&target),
+                    self.midi_learn.target.as_ref() == Some(&target),
                     crate::midi_learn::mapping_badge_for(&self.project, &target).as_deref(),
                 );
                 if resp.clicked() {
@@ -1943,7 +1911,8 @@ impl DawApp {
                 resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down());
             *param_held |= resp.dragged() || primary_held;
             if resp.dragged() || primary_held {
-                self.queue_param_auto_write(track_id, role_slot, param, f64::from(value));
+                self.auto_write
+                    .queue_param(track_id, role_slot, param, f64::from(value));
             }
             if resp.changed() {
                 edited.push((role_slot, param.id, f64::from(value)));
@@ -1967,7 +1936,8 @@ impl DawApp {
                 .map_or(fallback, |p| p.value)
         };
         let sr = self
-            .audio_host
+            .audio
+            .host
             .as_ref()
             .map_or(48_000., |host| host.sample_rate as f32);
         let expanded = ui.available_width() >= 350.;
@@ -1984,9 +1954,10 @@ impl DawApp {
         painter.rect_filled(rect, 3.0, egui::Color32::from_rgb(18, 22, 28));
         // Live spectrum of this track (the engine analyzes the selected
         // track; the inspector shows the selected track's chain).
-        if let Some(channels) = &self.channels {
+        if let Some(channels) = &self.audio.engine {
             let sample_rate = self
-                .audio_host
+                .audio
+                .host
                 .as_ref()
                 .map_or(48_000, |host| host.sample_rate);
             let now = ui.input(|i| i.time);
@@ -2076,7 +2047,8 @@ impl DawApp {
                     let new_q = (q * (1.0 + f64::from(scroll) * 0.02)).clamp(0.3, 8.0);
                     edited.push((role_slot, q_id, new_q));
                     if let Some(info) = params.iter().find(|p| p.id == q_id) {
-                        self.queue_param_auto_write(track_id, role_slot, info, new_q);
+                        self.auto_write
+                            .queue_param(track_id, role_slot, info, new_q);
                     }
                     *held = true;
                 }
@@ -2128,7 +2100,8 @@ impl DawApp {
                 // lane; the freq edit still lands via SetParam and its lane
                 // switch-off is handled with the other edited params.
                 if let Some(info) = params.iter().find(|p| p.id == gain_id) {
-                    self.queue_param_auto_write(track_id, role_slot, info, f64::from(gain));
+                    self.auto_write
+                        .queue_param(track_id, role_slot, info, f64::from(gain));
                 }
             }
         }
@@ -2499,6 +2472,7 @@ impl DawApp {
                                 .allocate_exact_size(egui::vec2(58.0, 44.0), egui::Sense::click());
                             let active = mask & (1 << pad) != 0;
                             let pad_flash = self
+                                .meters
                                 .pitch_flash
                                 .get(usize::from(daw_plugins::RACK_BASE_KEY) + pad)
                                 .copied()
@@ -2731,7 +2705,8 @@ impl DawApp {
                     resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down());
                 *param_held |= resp.dragged() || primary_held;
                 if resp.dragged() || primary_held {
-                    self.queue_param_auto_write(track_id, role_slot, param, value);
+                    self.auto_write
+                        .queue_param(track_id, role_slot, param, value);
                 }
                 if resp.changed() {
                     edited.push((role_slot, id, value));
@@ -3258,14 +3233,14 @@ mod tests {
                 initial_state: None,
             },
         );
-        app.frame_before = Some(app.project.clone());
+        app.undo.frame_before = Some(app.project.clone());
         app.compare_device(track, role, CompareAction::Switch, 0.0);
         assert_eq!(
             &*app.project.device_comparisons[&(track, 80)].inactive,
             live
         );
-        assert_eq!(app.history.undo_len(), 1);
-        let restored = app.history.undo(&app.project).unwrap();
+        assert_eq!(app.undo.history.undo_len(), 1);
+        let restored = app.undo.history.undo(&app.project).unwrap();
         assert_eq!(&*restored.tracks[0].clap_effects[0].state_blob, live);
         assert!(restored.device_comparisons.is_empty());
     }
@@ -3298,13 +3273,13 @@ mod tests {
             .state_blob = vec![2].into();
         let edited_b = app.project.clone();
         switch(&mut app);
-        assert_eq!(app.history.undo_len(), 2);
+        assert_eq!(app.undo.history.undo_len(), 2);
         assert_eq!(
             app.project.tracks[0].clap_instrument,
             original.tracks[0].clap_instrument
         );
-        assert_eq!(app.history.undo(&app.project).unwrap(), edited_b);
-        app.project = app.history.redo(&edited_b).unwrap();
+        assert_eq!(app.undo.history.undo(&app.project).unwrap(), edited_b);
+        app.project = app.undo.history.redo(&edited_b).unwrap();
         app.project.tracks[0]
             .clap_instrument
             .as_mut()
@@ -3341,7 +3316,7 @@ mod tests {
         compare(&mut app, CompareAction::Copy);
         assert!(app.project.device_comparisons[&key].active_b);
         assert_eq!(&*app.project.device_comparisons[&key].inactive, &[1]);
-        assert_eq!(app.history.undo(&app.project).unwrap(), before_copy);
+        assert_eq!(app.undo.history.undo(&app.project).unwrap(), before_copy);
         let loaded: daw_core::Project =
             serde_json::from_slice(&serde_json::to_vec(&before_copy).unwrap()).unwrap();
         assert!(loaded.device_comparisons.is_empty());
@@ -3386,12 +3361,12 @@ mod tests {
         app.project = daw_core::Project::demo_4bar();
         let track_id = app.project.tracks[0].id;
         let before_wave = app.project.track(track_id).unwrap().patch.waveform;
-        let before_len = app.history.undo_len();
+        let before_len = app.undo.history.undo_len();
 
         app.apply_chain_request(track_id, ChainRequest::SynthPreset(1), 0.0);
 
         assert_eq!(
-            app.history.undo_len(),
+            app.undo.history.undo_len(),
             before_len + 1,
             "one preset pill is exactly one undo step"
         );
@@ -3400,7 +3375,7 @@ mod tests {
         assert_eq!(track.patch.adsr.sustain_level, 0.35);
         assert!(track.filter.enabled);
         assert_eq!(track.filter.cutoff_hz, 900.0);
-        let restored = app.history.undo(&app.project).unwrap();
+        let restored = app.undo.history.undo(&app.project).unwrap();
         assert_eq!(
             restored.track(track_id).unwrap().patch.waveform,
             before_wave,
@@ -3425,7 +3400,7 @@ mod tests {
         let presets = daw_plugins::host_api::builtin_presets_for(plugin_id);
         let preset = &presets[0];
         let expected_blob = daw_plugins::preset_state(plugin_id, preset.params).unwrap();
-        let before_len = app.history.undo_len();
+        let before_len = app.undo.history.undo_len();
 
         app.apply_chain_request(
             track_id,
@@ -3436,10 +3411,10 @@ mod tests {
             0.0,
         );
 
-        assert_eq!(app.history.undo_len(), before_len + 1);
+        assert_eq!(app.undo.history.undo_len(), before_len + 1);
         let cfg = &app.project.track(track_id).unwrap().clap_effects[0];
         assert_eq!(&cfg.state_blob[..], &expected_blob[..]);
-        let restored = app.history.undo(&app.project).unwrap();
+        let restored = app.undo.history.undo(&app.project).unwrap();
         assert!(
             restored.track(track_id).unwrap().clap_effects[0]
                 .state_blob
@@ -3529,8 +3504,8 @@ mod tests {
             !track.param_automation[0].lane.enabled,
             "hand edit switches the lane Off"
         );
-        assert_eq!(app.history.undo_len(), 1, "keyboard edit is undoable");
-        let restored = app.history.undo(&app.project).unwrap();
+        assert_eq!(app.undo.history.undo_len(), 1, "keyboard edit is undoable");
+        let restored = app.undo.history.undo(&app.project).unwrap();
         assert!(
             restored.track(track_id).unwrap().param_automation[0]
                 .lane
@@ -3544,7 +3519,7 @@ mod tests {
         let (mut app, track_id) = app_with_read_param_lane();
         app.project.transport.playing = true;
         app.timeline.auto_write_mode = crate::timeline::AutoWriteMode::Touch;
-        app.auto_session = Some(crate::auto_write::AutoWriteSession {
+        app.auto_write.session = Some(crate::auto_write::AutoWriteSession {
             track_id,
             kind: crate::auto_write::AutoLaneKind::Param {
                 slot: 1,
@@ -3574,7 +3549,7 @@ mod tests {
         // Frame-1 Touch: no session exists yet, but mode + playing must
         // still count as writing (the lane must not switch Off under the
         // first drag).
-        app.auto_session = None;
+        app.auto_write.session = None;
         app.apply_device_param_edits(track_id, &[(ClapPluginRole::Effect(0), 5, 12.0)], true);
         assert!(
             app.project.track(track_id).unwrap().param_automation[0]

@@ -137,7 +137,7 @@ impl ModalStack {
             windows: [
                 (
                     Window::Inspector,
-                    app.show_compact_inspector && compact(ctx),
+                    app.layout.show_compact_inspector && compact(ctx),
                 ),
                 (
                     Window::Tempo,
@@ -145,9 +145,9 @@ impl ModalStack {
                         && app.timeline.tempo_lane.editing(),
                 ),
                 (Window::Reliability, app.reliability.open),
-                (Window::Settings, app.show_audio_settings),
+                (Window::Settings, app.layout.show_audio_settings),
                 (Window::Plugin, app.clap.editor_slot.is_some()),
-                (Window::Shortcuts, app.show_shortcuts),
+                (Window::Shortcuts, app.layout.show_shortcuts),
                 (Window::Export, app.files.export.open),
                 (Window::MissingMedia, app.files.show_missing_media),
             ],
@@ -280,7 +280,7 @@ impl DawApp {
             || !escape
             || pass.modal.is_some()
             || (pass.blocked && pass.window.is_none())
-            || self.project_title_draft.is_some()
+            || self.doc.title_draft.is_some()
             || self.timeline.is_renaming()
             || self.mixer.is_renaming()
         {
@@ -288,13 +288,13 @@ impl DawApp {
         }
         match pass.window {
             Some(Window::Reliability) => self.reliability.open = false,
-            Some(Window::Settings) => self.show_audio_settings = false,
-            Some(Window::Shortcuts) => self.show_shortcuts = false,
+            Some(Window::Settings) => self.layout.show_audio_settings = false,
+            Some(Window::Shortcuts) => self.layout.show_shortcuts = false,
             Some(Window::Tempo) => self.timeline.tempo_lane.cancel_editor(),
             Some(Window::Plugin) => self.clap.editor_slot = None,
             // These windows have explicit close controls only.
             Some(Window::Export | Window::MissingMedia | Window::Inspector) => return None,
-            None if self.midi_learn_mode => return Some(Escape::ExitLearn),
+            None if self.midi_learn.mode => return Some(Escape::ExitLearn),
             None if self.recording.session.is_some() => return Some(Escape::CancelRecording),
             None => return Some(Escape::ReleaseNotes),
         }
@@ -417,11 +417,11 @@ mod tests {
     fn modal_shortcut_matrix_blocks_both_editors_transport_and_workspace() {
         let mut app = DawApp::new();
         let ctx = context();
-        app.computer_keyboard_enabled = true;
+        app.keys.computer_keyboard_enabled = true;
         app.focus.editor = EditorFocus::PianoRoll;
         app.project.transport.playing = true;
         let project = app.project.clone();
-        let octave = app.base_octave;
+        let octave = app.keys.base_octave;
         let mut events = vec![
             egui::Event::Copy,
             egui::Event::Cut,
@@ -490,14 +490,14 @@ mod tests {
             "picker",
             "inspector",
         ] {
-            app.show_audio_settings = surface == "settings";
+            app.layout.show_audio_settings = surface == "settings";
             app.reliability.open = surface == "reliability";
             app.audio_to_midi.open = surface == "import";
             app.files.export.open = surface == "export";
             app.files.show_missing_media = surface == "missing";
             app.files.pending_action = (surface == "guard").then_some(ProjectAction::New);
             app.files.picker = (surface == "picker").then_some(FilePicker::OpenProject);
-            app.show_compact_inspector = surface == "inspector";
+            app.layout.show_compact_inspector = surface == "inspector";
             let mut raw = input(events.clone());
             raw.screen_rect = Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -510,12 +510,15 @@ mod tests {
                     assert!(!editor.owns_shortcuts(editor, ui.ctx(), true), "{surface}");
                 }
             });
-            assert!(!app.show_shortcuts && !app.palette.is_open(), "{surface}");
             assert!(
-                !app.midi_learn_mode && app.qwerty_held.is_empty(),
+                !app.layout.show_shortcuts && !app.palette.is_open(),
                 "{surface}"
             );
-            assert_eq!(app.base_octave, octave);
+            assert!(
+                !app.midi_learn.mode && app.keys.qwerty_held.is_empty(),
+                "{surface}"
+            );
+            assert_eq!(app.keys.base_octave, octave);
             assert_eq!(app.bottom_tab, BottomTab::PianoRoll);
             assert_eq!(app.project, project, "{surface}");
         }
@@ -561,9 +564,9 @@ mod tests {
     fn front_window_owns_escape_even_when_it_was_drawn_first() {
         let mut app = DawApp::new();
         let ctx = context();
-        app.show_audio_settings = true;
-        app.show_shortcuts = true;
-        app.midi_learn_mode = true;
+        app.layout.show_audio_settings = true;
+        app.layout.show_shortcuts = true;
+        app.midi_learn.mode = true;
         pass(&ctx, input(vec![]), |ui| {
             for window in [Window::Settings, Window::Shortcuts] {
                 egui::Window::new("test")
@@ -581,10 +584,10 @@ mod tests {
             ));
         });
         run(&mut app, &ctx, vec![key(Key::Escape, Modifiers::NONE)]);
-        assert!(!app.show_audio_settings && app.show_shortcuts);
+        assert!(!app.layout.show_audio_settings && app.layout.show_shortcuts);
         run(&mut app, &ctx, vec![key(Key::Escape, Modifiers::NONE)]);
         assert!(
-            app.show_shortcuts,
+            app.layout.show_shortcuts,
             "holding Escape must not walk down the stack"
         );
         let mut release = key(Key::Escape, Modifiers::NONE);
@@ -596,34 +599,34 @@ mod tests {
             &ctx,
             vec![release.clone(), key(Key::Escape, Modifiers::NONE)],
         );
-        assert!(!app.show_shortcuts && app.midi_learn_mode);
+        assert!(!app.layout.show_shortcuts && app.midi_learn.mode);
         run(
             &mut app,
             &ctx,
             vec![release, key(Key::Escape, Modifiers::NONE)],
         );
-        assert!(!app.midi_learn_mode);
+        assert!(!app.midi_learn.mode);
     }
 
     #[test]
     fn text_focus_and_focus_loss_suppress_shortcuts_and_release_held_notes() {
         let mut app = DawApp::new();
         let ctx = context();
-        app.computer_keyboard_enabled = true;
+        app.keys.computer_keyboard_enabled = true;
         run(&mut app, &ctx, vec![key(Key::A, Modifiers::NONE)]);
-        assert!(app.qwerty_held.contains_key(&Key::A));
+        assert!(app.keys.qwerty_held.contains_key(&Key::A));
         let mut raw = input(vec![key(Key::K, Modifiers::COMMAND)]);
         raw.focused = false;
         pass(&ctx, raw, |ui| app.handle_keyboard_input(ui.ctx(), 0.));
-        assert!(app.qwerty_held.is_empty() && !app.palette.is_open());
+        assert!(app.keys.qwerty_held.is_empty() && !app.palette.is_open());
         pass(&ctx, input(vec![]), |ui| {
             ui.text_edit_singleline(&mut String::new()).request_focus();
             app.focus.end_pass(ui.ctx());
             assert!(app.focus.text_last_pass);
         });
-        app.show_audio_settings = true;
+        app.layout.show_audio_settings = true;
         run(&mut app, &ctx, vec![key(Key::Escape, Modifiers::NONE)]);
-        assert!(app.show_audio_settings);
+        assert!(app.layout.show_audio_settings);
     }
 
     #[test]
@@ -632,7 +635,7 @@ mod tests {
         for (k, mods) in [(Key::K, Modifiers::COMMAND), (Key::F1, Modifiers::NONE)] {
             let ctx = context();
             run(&mut app, &ctx, vec![key(k, mods)]);
-            assert!(app.palette.is_open() || app.show_shortcuts);
+            assert!(app.palette.is_open() || app.layout.show_shortcuts);
             run(&mut app, &ctx, vec![]);
             run(
                 &mut app,
@@ -642,8 +645,8 @@ mod tests {
                     key(Key::M, Modifiers::COMMAND),
                 ],
             );
-            assert!(!app.palette.is_open() && !app.show_shortcuts);
-            assert!(!app.midi_learn_mode);
+            assert!(!app.palette.is_open() && !app.layout.show_shortcuts);
+            assert!(!app.midi_learn.mode);
             assert!(!editors_enabled(&ctx));
             run(&mut app, &ctx, vec![]);
             assert!(editors_enabled(&ctx));
@@ -718,14 +721,14 @@ mod tests {
         let before = app.project.tracks[0].clips[0].notes.len();
         assert!(before > 0);
         press(&mut app, Key::F1, Modifiers::NONE);
-        assert!(app.show_shortcuts);
+        assert!(app.layout.show_shortcuts);
         for editor in [EditorFocus::Timeline, EditorFocus::PianoRoll] {
             app.focus.editor = editor;
             press(&mut app, Key::Delete, Modifiers::NONE);
             assert_eq!(app.project.tracks[0].clips[0].notes.len(), before);
         }
         press(&mut app, Key::Escape, Modifiers::NONE);
-        assert!(!app.show_shortcuts);
+        assert!(!app.layout.show_shortcuts);
         press(&mut app, Key::Delete, Modifiers::NONE);
         assert!(app.project.tracks[0].clips[0].notes.is_empty());
         press(&mut app, Key::Z, Modifiers::COMMAND);
@@ -743,11 +746,11 @@ mod tests {
     fn mixer_and_global_shortcuts_work_without_triggering_piano_keys() {
         let ctx = context();
         let mut app = DawApp::new();
-        app.computer_keyboard_enabled = true;
+        app.keys.computer_keyboard_enabled = true;
         app.bottom_tab = BottomTab::Mixer;
         app.focus.editor = EditorFocus::Mixer;
         let before = app.project.tracks.len();
-        let octave = app.base_octave;
+        let octave = app.keys.base_octave;
         run(&mut app, &ctx, stroke(Key::T, Modifiers::COMMAND));
         assert_eq!(app.project.tracks.len(), before + 1);
         run(
@@ -760,12 +763,12 @@ mod tests {
         assert_eq!(app.project.tracks.len(), before + 1);
         run(&mut app, &ctx, stroke(Key::Y, Modifiers::COMMAND));
         assert_eq!(app.project.tracks.len(), before + 2);
-        assert_eq!(app.base_octave, octave);
-        assert!(app.qwerty_held.is_empty());
+        assert_eq!(app.keys.base_octave, octave);
+        assert!(app.keys.qwerty_held.is_empty());
         run(&mut app, &ctx, stroke(Key::M, Modifiers::COMMAND));
-        assert!(app.midi_learn_mode);
+        assert!(app.midi_learn.mode);
         run(&mut app, &ctx, stroke(Key::Escape, Modifiers::NONE));
-        assert!(!app.midi_learn_mode);
+        assert!(!app.midi_learn.mode);
         app.bottom_tab = BottomTab::PianoRoll;
         run(&mut app, &ctx, stroke(Key::Tab, Modifiers::SHIFT));
         assert_eq!(app.bottom_tab, BottomTab::Devices);
@@ -784,7 +787,7 @@ mod tests {
     fn project_guard_closes_before_underlying_settings() {
         let ctx = context();
         let mut app = DawApp::new();
-        app.show_audio_settings = true;
+        app.layout.show_audio_settings = true;
         app.files.pending_action = Some(ProjectAction::New);
         let mut frame = eframe::Frame::_new_kittest();
         for events in [vec![], stroke(Key::Escape, Modifiers::NONE)] {
@@ -793,10 +796,10 @@ mod tests {
             });
         }
         assert!(app.files.pending_action.is_none());
-        assert!(app.show_audio_settings);
+        assert!(app.layout.show_audio_settings);
         pass(&ctx, input(stroke(Key::Escape, Modifiers::NONE)), |ui| {
             eframe::App::ui(&mut app, ui, &mut frame)
         });
-        assert!(!app.show_audio_settings);
+        assert!(!app.layout.show_audio_settings);
     }
 }

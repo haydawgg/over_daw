@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 
 use daw_core::TrackTemplate;
 
+use crate::DawApp;
+
 /// File-name suffix of a saved track template.
 pub(crate) const TEMPLATE_SUFFIX: &str = ".overdaw-track.json";
 
@@ -109,6 +111,84 @@ pub(crate) fn load_template(path: &Path) -> Result<TrackTemplate, String> {
     }
     let json = std::fs::read_to_string(path).map_err(|err| err.to_string())?;
     TrackTemplate::from_json(&json)
+}
+
+impl DawApp {
+    /// Re-reads the track-templates folder into the timeline's menu.
+    pub(crate) fn refresh_track_templates(&mut self) {
+        self.timeline.track_templates = templates_dir()
+            .map(|dir| list_templates(&dir))
+            .unwrap_or_default();
+    }
+
+    /// Saves `id`'s sound (instrument, effects with current plug-in state,
+    /// mix settings) as a track template file.
+    pub(crate) fn save_track_template(&mut self, id: u64, ui_time: f64) {
+        if !self.capture_track_states(&[id]) {
+            return;
+        }
+        let Some(template) = self.project.track_template(id) else {
+            return;
+        };
+        let result = templates_dir()
+            .ok_or_else(|| "no user data folder is available".to_owned())
+            .and_then(|dir| save_template(&dir, &template).map_err(|err| err.to_string()));
+        match result {
+            Ok(path) => {
+                self.refresh_track_templates();
+                let name = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .and_then(|name| name.strip_suffix(TEMPLATE_SUFFIX))
+                    .unwrap_or(&template.track.name)
+                    .to_owned();
+                self.set_status(
+                    format!("Saved track template “{name}” (Arrangement › From Template)"),
+                    false,
+                    ui_time,
+                );
+            }
+            Err(err) => {
+                self.set_status(
+                    format!("Couldn't save the track template: {err}"),
+                    true,
+                    ui_time,
+                );
+            }
+        }
+    }
+
+    /// Adds the template at `path` as a new track below the selected one.
+    /// Returns whether the project changed.
+    pub(crate) fn add_track_from_template(&mut self, path: &std::path::Path, ui_time: f64) -> bool {
+        let added = load_template(path).and_then(|template| {
+            self.project
+                .add_track_from_template(&template, self.selected_track_id)
+                .map_err(|err| err.to_string())
+        });
+        match added {
+            Ok(id) => {
+                self.sync_project_to_engine(false, Some(ui_time));
+                self.selected_track_id = Some(id);
+                self.selected_clip = None;
+                let name = self
+                    .project
+                    .track(id)
+                    .map(|track| track.name.clone())
+                    .unwrap_or_default();
+                self.set_status(format!("Added “{name}” from a template"), false, ui_time);
+                true
+            }
+            Err(err) => {
+                self.set_status(
+                    format!("Couldn't add the track template: {err}"),
+                    true,
+                    ui_time,
+                );
+                false
+            }
+        }
+    }
 }
 
 #[cfg(test)]

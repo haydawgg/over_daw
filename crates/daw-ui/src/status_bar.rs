@@ -184,7 +184,7 @@ impl DawApp {
                                 }
                                 if !is_error
                                     && self.status_bar.info_undoable
-                                    && self.history.can_undo()
+                                    && self.undo.history.can_undo()
                                     && ui.add(theme::Button::new("Undo").small()).clicked()
                                 {
                                     self.clear_toast();
@@ -205,11 +205,11 @@ impl DawApp {
                                 // Route to Audio & MIDI Settings when there is
                                 // no output, or when the input failed to open
                                 // (the error text alone is a dead end).
-                                if (self.audio_host.is_none()
+                                if (self.audio.host.is_none()
                                     || message.starts_with("Can't open the audio input"))
                                     && ui.add(theme::Button::new("Set Up Audio").small()).clicked()
                                 {
-                                    self.show_audio_settings = true;
+                                    self.layout.show_audio_settings = true;
                                 }
                                 if ui
                                     .add(
@@ -233,7 +233,7 @@ impl DawApp {
                         );
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let detail = self.audio_host.as_ref().map_or_else(
+                        let detail = self.audio.host.as_ref().map_or_else(
                             || "No audio output".to_owned(),
                             |host| {
                                 format!(
@@ -259,7 +259,7 @@ impl DawApp {
                         .on_hover_text(detail);
                         theme::status_dot(
                             ui,
-                            if self.audio_host.is_some() {
+                            if self.audio.host.is_some() {
                                 role::ONLINE
                             } else {
                                 role::DANGER
@@ -292,7 +292,7 @@ impl DawApp {
                                 .on_hover_text("Export in progress");
                             }
                         }
-                        if self.audio_host.is_some() {
+                        if self.audio.host.is_some() {
                             ui.add_space(10.0);
                             let overloads = self.status_bar.overruns_since_reset();
                             let dsp_resp = dsp_meter(
@@ -533,7 +533,7 @@ mod tests {
         let (message, allow_undo) = app.toast_state();
         assert_eq!(message.as_deref(), Some("Deleted clip"));
         assert!(allow_undo, "toast must allow Undo for an undoable edit");
-        assert!(app.history.can_undo());
+        assert!(app.undo.history.can_undo());
 
         // The transport pill's click path: clear_toast + perform_undo.
         app.clear_toast();

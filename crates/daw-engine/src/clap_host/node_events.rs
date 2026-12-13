@@ -1,0 +1,282 @@
+//! Note, controller and pitch-bend events queued for an audio node.
+
+use super::*;
+
+impl ClapAudioNode {
+    /// Queues a real-time allocation-free note-on event for the next `process_block` call.
+    pub fn queue_note_on(
+        &mut self,
+        sample_offset: u32,
+        pitch: u8,
+        velocity: u8,
+        note_id: Option<u64>,
+    ) {
+        if !self.has_room() {
+            return;
+        }
+        if note_id.is_some() && self.held_seq_notes.iter().all(Option::is_some) {
+            return;
+        }
+        if self.bypassed {
+            return;
+        }
+        let pitch = pitch.min(127);
+        let vel_byte = velocity.min(127);
+        let clap_id = match note_id {
+            Some(nid) => {
+                let clap_id = self.next_clap_note_id;
+                self.next_clap_note_id = (clap_id + 1) & CLAP_NOTE_ID_MASK;
+                let channel = self.midi_channel;
+                if let Some(slot) = self.held_seq_notes.iter_mut().find(|s| s.is_none()) {
+                    *slot = Some(HeldNote {
+                        note_id: nid,
+                        pitch,
+                        clap_id,
+                        channel,
+                    });
+                }
+                clap_id
+            }
+            None => 0x4000_0000 + u32::from(pitch),
+        };
+        if self.supports_clap_notes {
+            let ev = NoteOnEvent::new(
+                sample_offset,
+                Pckn::new(
+                    0_u16,
+                    u16::from(self.midi_channel),
+                    u16::from(pitch),
+                    Match::Specific(clap_id),
+                ),
+                f64::from(vel_byte) / 127.0,
+            );
+            self.input_events.push(&ev);
+        } else if self.supports_midi_notes {
+            let ev = MidiEvent::new(
+                sample_offset,
+                0,
+                [0x90 | self.midi_channel, pitch, vel_byte],
+            );
+            self.input_events.push(&ev);
+        }
+        self.mirror_isolation_event(
+            crate::plugin_isolation::EVENT_NOTE_ON,
+            sample_offset,
+            u32::from(pitch),
+            u32::from(vel_byte),
+            0.0,
+            note_id,
+        );
+    }
+
+    /// Queues a real-time allocation-free note-off event for the next `process_block` call.
+    pub fn queue_note_off(&mut self, sample_offset: u32, pitch: u8, note_id: Option<u64>) {
+        if self.bypassed {
+            return;
+        }
+        if !self.has_release_room() {
+            // Even the release reserve is exhausted: a choke is the only
+            // way left to guarantee nothing sticks.
+            self.queue_all_notes_off();
+            return;
+        }
+        let pitch = pitch.min(127);
+        let (clap_match, channel) = match note_id {
+            Some(nid) => {
+                let held = self
+                    .held_seq_notes
+                    .iter_mut()
+                    .find(|slot| slot.is_some_and(|h| h.note_id == nid && h.pitch == pitch));
+                match held.and_then(Option::take) {
+                    Some(held) => (Some(held.clap_id), held.channel),
+                    // A note that never started (dropped at note-on) yields
+                    // `None`: nothing to stop on a CLAP-dialect plug-in, and
+                    // stopping the whole key would cut other same-pitch voices.
+                    None => (None, self.midi_channel),
+                }
+            }
+            None => (Some(0x4000_0000 + u32::from(pitch)), self.midi_channel),
+        };
+        self.push_note_off(sample_offset, pitch, clap_match, channel, note_id);
+    }
+
+    /// Pushes a note-off in the plug-in's dialect. `clap_id` is the CLAP
+    /// note ID to stop; `None` means the sequenced note-on was refused
+    /// (held-note table full) and never started, so nothing is pushed in
+    /// either dialect — a MIDI note-off would cut an earlier held voice on
+    /// the same pitch. `channel` is the channel the matching note-on used.
+    fn push_note_off(
+        &mut self,
+        sample_offset: u32,
+        pitch: u8,
+        clap_id: Option<u32>,
+        channel: u8,
+        note_id: Option<u64>,
+    ) {
+        if !self.has_release_room() {
+            self.queue_all_notes_off();
+            return;
+        }
+        let mut pushed = false;
+        if self.supports_clap_notes {
+            if let Some(id) = clap_id {
+                let ev = NoteOffEvent::new(
+                    sample_offset,
+                    Pckn::new(
+                        0_u16,
+                        u16::from(channel),
+                        u16::from(pitch),
+                        Match::Specific(id),
+                    ),
+                    0.0,
+                );
+                self.input_events.push(&ev);
+                pushed = true;
+            }
+        } else if self.supports_midi_notes && clap_id.is_some() {
+            let ev = MidiEvent::new(sample_offset, 0, [0x80 | channel, pitch, 0]);
+            self.input_events.push(&ev);
+            pushed = true;
+        }
+        if pushed {
+            self.mirror_isolation_event(
+                crate::plugin_isolation::EVENT_NOTE_OFF,
+                sample_offset,
+                u32::from(pitch),
+                0,
+                0.0,
+                note_id,
+            );
+        }
+    }
+
+    /// Queues a sequenced/live CC event (allocation-free). No-op without MIDI support.
+    pub fn queue_control_change(&mut self, sample_offset: u32, cc: u8, value: u8) {
+        if self.bypassed || !self.supports_midi_notes {
+            return;
+        }
+        // Pedal-up / all-notes-off are releases and may use the reserve.
+        let release = value == 0 && matches!(cc, 64 | 123);
+        if !(self.has_room() || release && self.has_release_room()) {
+            return;
+        }
+        let ev = MidiEvent::new(
+            sample_offset,
+            0,
+            [0xB0 | self.midi_channel, cc.min(127), value.min(127)],
+        );
+        self.input_events.push(&ev);
+        self.mirror_isolation_event(
+            crate::plugin_isolation::EVENT_CC,
+            sample_offset,
+            u32::from(cc.min(127)),
+            u32::from(value.min(127)),
+            0.0,
+            None,
+        );
+    }
+
+    /// Queues a sequenced/live pitch-bend event (allocation-free, `-8192..=8191`).
+    pub fn queue_pitch_bend(&mut self, sample_offset: u32, bend: i16) {
+        if self.bypassed || !self.supports_midi_notes {
+            return;
+        }
+        if !self.has_room() {
+            return;
+        }
+        let raw = (i32::from(bend.clamp(-8192, 8191)) + 8192) as u16;
+        let ev = MidiEvent::new(
+            sample_offset,
+            0,
+            [
+                0xE0 | self.midi_channel,
+                (raw & 127) as u8,
+                ((raw >> 7) & 127) as u8,
+            ],
+        );
+        self.input_events.push(&ev);
+        self.mirror_isolation_event(
+            crate::plugin_isolation::EVENT_PITCH_BEND,
+            sample_offset,
+            bend.clamp(-8192, 8191) as u32,
+            0,
+            0.0,
+            None,
+        );
+    }
+
+    /// Releases all currently held sequencer notes without disturbing live keyboard notes.
+    pub fn release_sequencer_notes(&mut self) {
+        for i in 0..self.held_seq_notes.len() {
+            if let Some(held) = self.held_seq_notes[i].take() {
+                self.push_note_off(
+                    0,
+                    held.pitch,
+                    Some(held.clap_id),
+                    held.channel,
+                    Some(held.note_id),
+                );
+            }
+        }
+        // Never leave a sequencer pedal or bend latched across a stop/wrap.
+        self.queue_control_change(0, 64, 0);
+        self.queue_pitch_bend(0, 0);
+    }
+
+    /// Releases held sequencer notes that fail `keep(track_id, note_id, pitch)`.
+    pub fn release_sequencer_notes_except(
+        &mut self,
+        track_id: u64,
+        keep: &mut impl FnMut(u64, u64, u8) -> bool,
+    ) {
+        for i in 0..self.held_seq_notes.len() {
+            if let Some(held) = self.held_seq_notes[i]
+                && !keep(track_id, held.note_id, held.pitch)
+            {
+                self.held_seq_notes[i] = None;
+                self.push_note_off(
+                    0,
+                    held.pitch,
+                    Some(held.clap_id),
+                    held.channel,
+                    Some(held.note_id),
+                );
+            }
+        }
+    }
+
+    /// Queues an all-notes choke / MIDI all-notes-off event (allocation-free).
+    pub fn queue_all_notes_off(&mut self) {
+        if self.supports_clap_notes || self.supports_midi_notes {
+            self.mirror_isolation_event(crate::plugin_isolation::EVENT_CHOKE, 0, 0, 0, 0.0, None);
+        }
+        self.held_seq_notes.fill(None);
+        // Keep queued parameter changes; only make room when the buffer is saturated, since a
+        // choke must always get through to avoid stuck notes.
+        // Room for the choke plus a sustain-pedal release.
+        if (self.input_events.len() as usize) + 2 > CLAP_EVENT_CAPACITY {
+            self.input_events.clear();
+        }
+        if self.supports_clap_notes {
+            let choke = NoteChokeEvent::new(0, Pckn::match_all());
+            self.input_events.push(&choke);
+        } else if self.supports_midi_notes {
+            let cc = MidiEvent::new(0, 0, [0xB0 | self.midi_channel, 123, 0]);
+            self.input_events.push(&cc);
+        }
+        if self.supports_midi_notes {
+            // A held sustain pedal would keep the released notes ringing.
+            let damper_up = MidiEvent::new(0, 0, [0xB0 | self.midi_channel, 64, 0]);
+            self.input_events.push(&damper_up);
+        }
+    }
+
+    pub(super) fn acknowledge_params(&mut self) {
+        let host_sent = std::mem::take(&mut self.param_pending);
+        let plugin_sent = std::mem::take(&mut self.plugin_param_output);
+        if host_sent || plugin_sent {
+            self.processor
+                .access_shared_handler(|h| h.params_applied.store(true, Ordering::Release));
+        }
+    }
+}
