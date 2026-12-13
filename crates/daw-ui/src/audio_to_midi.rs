@@ -8,13 +8,14 @@ use daw_engine::audio_to_midi::StemKind as MidiStemKind;
 use daw_engine::{
     AudioSource, ImportOptions, ImportResult, InstrumentChoice, InstrumentRole, PipelineConfig,
     PipelineProgress, SeparatorBackend, TranscriptionConfig, TranscriptionMode,
-    apply_import_result_with_options, spawn_pipeline,
+    apply_import_result_with_options,
 };
 use eframe::egui;
 
 use crate::project_files::FilePicker;
 use crate::{DawApp, first_selected_clip};
 
+use daw_engine::audio_to_midi::worker::{Quality, spawn_pipeline_with_quality};
 mod clip_tracks;
 mod correction;
 
@@ -50,6 +51,7 @@ pub(crate) struct AudioToMidiPanel {
     stem_piano: bool,
     stem_other: bool,
     stem_vocals: bool,
+    quality: Quality,
     onset_threshold: f32,
     frame_threshold: f32,
     min_note_secs: f32,
@@ -97,6 +99,7 @@ impl Default for AudioToMidiPanel {
             stem_piano: true,
             stem_other: true,
             stem_vocals: true,
+            quality: Quality::Standard,
             onset_threshold: TranscriptionConfig::import_defaults(MidiStemKind::Other)
                 .onset_threshold,
             frame_threshold: TranscriptionConfig::import_defaults(MidiStemKind::Other)
@@ -225,7 +228,25 @@ impl AudioToMidiPanel {
             return;
         }
         ui.add_space(4.0);
-        ui.label(egui::RichText::new("Transcription").strong());
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Quality");
+            if cfg!(feature = "onnx") {
+                ui.selectable_value(&mut self.quality, Quality::Fast, "Fast DSP");
+            }
+            ui.selectable_value(
+                &mut self.quality,
+                Quality::Standard,
+                if cfg!(feature = "onnx") {
+                    "Neural"
+                } else {
+                    "Standard"
+                },
+            );
+            ui.selectable_value(&mut self.quality, Quality::CrossCheck, "Cross-check")
+                .on_hover_text(
+                    "Check attacks, expression and piano sustain. ONNX builds download CREPE Tiny for voice, guitar and bass on first use.",
+                );
+        });
 
         ui.add(egui::Slider::new(&mut self.onset_threshold, 0.05..=0.95).text("Onset threshold"));
         if mode != TranscriptionMode::Drums {
@@ -519,7 +540,7 @@ impl DawApp {
             mode: panel.mode,
             prune_out_of_key_bleed: panel.prune_out_of_key_bleed,
         };
-        let (rx, cancel) = match spawn_pipeline(config) {
+        let (rx, cancel) = match spawn_pipeline_with_quality(config, panel.quality) {
             Ok(handles) => handles,
             Err(err) => {
                 let message = err.to_string();
@@ -1282,6 +1303,16 @@ impl DawApp {
                         );
                     }
                 });
+                if self.audio_to_midi.align_to_beat {
+                    let phase=review.result.beat_phase_secs;
+                    let count=review.result.stems.iter().zip(&review.enabled).filter(|(_,on)|**on).flat_map(|(s,_)|&s.notes).filter(|n|n.start_secs<phase).count();
+                    if count>0 {
+                        ui.horizontal_wrapped(|ui|{
+                            ui.weak(format!("Beat alignment trims or drops {count} pickup notes."));
+                            if ui.button("Keep pickups").clicked(){ self.audio_to_midi.align_to_beat=false; }
+                        });
+                    }
+                }
                 ui.horizontal(|ui| {
                     ui.label("Quantize");
                     let current = (

@@ -258,6 +258,17 @@ impl PianoRollView {
             });
         ui.set_min_width(240.0);
         let has_selection = !self.selected_notes.is_empty();
+        ui.horizontal(|ui|{
+            if ui.add_enabled(has_notes,egui::Button::new("Capture groove")).on_hover_text("Use the selection or clip as a 1/16 timing template across tracks. Quantize with Q on the 1/16 grid.").clicked(){
+                self.capture_groove(project,track_id,clip_id);
+                out.status=Some("Groove captured. Quantize any clip on a 1/16 grid.".into());
+            }
+            if !self.groove.is_empty() && ui.button("Clear groove").clicked(){self.groove.clear();}
+        });
+        if !self.groove.is_empty() {
+            ui.add(egui::Slider::new(&mut self.groove_strength, 0.0..=1.0).text("Groove"))
+                .on_hover_text("Overrides swing for 1/16 quantization when above zero");
+        }
         // Swing amount for Quantize on straight 1/8 and 1/16 grids.
         if !self.swing.is_finite() {
             self.swing = 0.0;

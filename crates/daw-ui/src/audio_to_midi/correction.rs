@@ -7,10 +7,12 @@ use egui::{Color32, Rect, Sense, pos2, vec2};
 
 type Span = (f64, f64);
 type Notes = Vec<Note>;
+type Controls = Vec<(f64, daw_core::MidiControlKind, i16)>;
+type Snapshot = (Notes, Notes, Controls);
 
 struct Detection {
     cancel: Arc<AtomicBool>,
-    rx: Receiver<Result<Notes, String>>,
+    rx: Receiver<Result<daw_engine::audio_to_midi::MelodicOutput, String>>,
 }
 impl Drop for Detection {
     fn drop(&mut self) {
@@ -21,11 +23,18 @@ impl Drop for Detection {
 pub(super) struct Editor {
     index: usize,
     source: Arc<SourceAudio>,
+    mix: Arc<SourceAudio>,
+    locks: Notes,
+    looping: bool,
+    playing_notes: bool,
+    spectrum: bool,
+    heat: Option<(Span, Vec<Vec<f32>>)>,
     kind: MidiStemKind,
     notes: Notes,
     selected: Option<usize>,
-    past: Vec<Notes>,
-    future: Vec<Notes>,
+    controls: Controls,
+    past: Vec<Snapshot>,
+    future: Vec<Snapshot>,
     view: Span,
     region: Span,
     anchor: Option<f64>,
@@ -37,6 +46,8 @@ pub(super) struct Editor {
     threshold: f32,
     job: Option<Detection>,
     candidate: Option<Notes>,
+    candidate_controls: Controls,
+    additions: bool,
     message: Option<String>,
     preview: Option<(f64, Span)>,
 }
@@ -54,7 +65,12 @@ enum Action {
 impl Editor {
     pub(super) fn new(result: &ImportResult, index: usize) -> Option<Self> {
         let stem = result.stems.get(index)?;
-        let source = result.source_audio.clone()?;
+        let mix = result.source_audio.clone()?;
+        let source = mix
+            .stems
+            .get(&stem.kind)
+            .cloned()
+            .unwrap_or_else(|| mix.clone());
         if source.samples.is_empty() || source.rate == 0 {
             return None;
         }
@@ -76,12 +92,22 @@ impl Editor {
             .or_else(|| (!notes.is_empty()).then_some(0));
         let start =
             (selected.map_or(0., |i| notes[i].start_secs) - 2.).clamp(0., (end - 10.).max(0.));
+        let initial_threshold = source
+            .settings
+            .map_or(0.38, |(_, cfg, _)| cfg.onset_threshold);
         let mut editor = Self {
             index,
             source,
+            mix,
+            locks: vec![],
+            looping: false,
+            playing_notes: false,
+            spectrum: false,
+            heat: None,
             kind: stem.kind,
             notes,
             selected,
+            controls: stem.control_events.clone(),
             past: vec![],
             future: vec![],
             view: (start, (start + 10.).min(end)),
@@ -92,9 +118,11 @@ impl Editor {
             drag: None,
             low: 36,
             high: 72,
-            threshold: 0.38,
+            threshold: initial_threshold,
             job: None,
             candidate: None,
+            candidate_controls: vec![],
+            additions: false,
             message: None,
             preview: None,
         };
@@ -121,12 +149,17 @@ impl Editor {
         self.high = max.saturating_add(3).max(self.low + 16).min(127);
     }
     fn checkpoint(&mut self) {
-        let limit = (250_000 / self.notes.len().max(1)).clamp(1, 32);
+        let limit = (250_000 / (self.controls.len() + self.notes.len() + self.locks.len()).max(1))
+            .clamp(1, 32);
         while self.past.len() >= limit {
             self.history_trimmed = true;
             self.past.remove(0);
         }
-        self.past.push(self.notes.clone());
+        self.past.push((
+            self.notes.clone(),
+            self.locks.clone(),
+            self.controls.clone(),
+        ));
         self.future.clear();
     }
     fn history(&mut self, redo: bool) {
@@ -135,20 +168,83 @@ impl Editor {
         } else {
             (&mut self.past, &mut self.future)
         };
-        if let Some(notes) = src.pop() {
-            dst.push(std::mem::replace(&mut self.notes, notes));
+        if let Some((notes, locks, controls)) = src.pop() {
+            dst.push((
+                std::mem::replace(&mut self.notes, notes),
+                std::mem::replace(&mut self.locks, locks),
+                std::mem::replace(&mut self.controls, controls),
+            ));
             self.selected = None;
             self.fit_pitch();
         }
     }
-    fn regenerate(&mut self) {
+    fn clean_region(&mut self) {
+        let mut ordered = self.notes.clone();
+        ordered.sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
+        let mut keep = Vec::<Note>::new();
+        let mut last = [None::<usize>; 128];
+        for n in ordered {
+            let slot = n.pitch.min(127) as usize;
+            if n.start_secs < self.region.0
+                || n.start_secs >= self.region.1
+                || self.locks.contains(&n)
+            {
+                last[slot] = None;
+                keep.push(n);
+                continue;
+            }
+            if self.protected(&n) && n.confidence.is_some_and(|s| s < 0.5) {
+                continue;
+            }
+            if let Some(i) = last[slot] {
+                let prev = &mut keep[i];
+                let duplicate =
+                    n.start_secs - prev.start_secs < 0.028 && n.start_secs < prev.end_secs;
+                let fragment = self.kind != MidiStemKind::Drums
+                    && n.start_secs - prev.end_secs < 0.025
+                    && n.duration_secs() < 0.09
+                    && n.confidence.is_some_and(|s| s < 0.4)
+                    && n.velocity < prev.velocity;
+                if duplicate || fragment {
+                    prev.end_secs = prev.end_secs.max(n.end_secs);
+                    prev.velocity = prev.velocity.max(n.velocity);
+                    prev.confidence = if prev.confidence > n.confidence {
+                        prev.confidence
+                    } else {
+                        n.confidence
+                    };
+                    continue;
+                }
+            }
+            last[slot] = Some(keep.len());
+            keep.push(n);
+        }
+        let removed = self.notes.len() - keep.len();
+        if removed > 0 {
+            self.checkpoint();
+            self.notes = keep;
+            self.selected = None;
+            self.prune_curves();
+        }
+        self.message = Some(format!("Cleaned {removed} duplicate or fragmented notes."));
+    }
+    fn regenerate(&mut self, additions: bool) {
+        self.additions = additions;
         let source = self.source.clone();
         let span = self.region;
         let kind = self.kind;
+        let original = source.settings.map(|(_, cfg, _)| cfg).unwrap_or_default();
+        let threshold = if additions {
+            self.threshold * 0.72
+        } else {
+            self.threshold
+        };
         let cfg = TranscriptionConfig {
-            onset_threshold: self.threshold,
-            frame_threshold: self.threshold * 0.65,
-            ..Default::default()
+            onset_threshold: threshold,
+            frame_threshold: (original.frame_threshold * threshold
+                / original.onset_threshold.max(0.01))
+            .min(1.),
+            ..original
         };
         let flag = Arc::new(AtomicBool::new(false));
         let cancel = flag.clone();
@@ -159,7 +255,16 @@ impl Editor {
             .spawn(move || {
                 let _ = tx.send(
                     source
-                        .analyze(kind, span, &cfg, &flag)
+                        .analyze_detailed(
+                            kind,
+                            if additions {
+                                (span.0 - 0.4, span.1 + 0.4)
+                            } else {
+                                span
+                            },
+                            &cfg,
+                            &flag,
+                        )
                         .map_err(|e| e.to_string()),
                 );
             }) {
@@ -179,7 +284,34 @@ impl Editor {
         };
         self.job = None;
         match result {
-            Ok(notes) => {
+            Ok(output) => {
+                self.message = output.warning;
+                self.candidate_controls = output.control_events;
+                let mut notes = output.notes;
+                notes.retain(|n| !self.protected(n));
+                if self.additions {
+                    notes.retain_mut(|n| {
+                        n.end_secs = n.end_secs.min(self.region.1);
+                        n.start_secs >= self.region.0
+                            && n.start_secs < self.region.1
+                            && n.end_secs > n.start_secs
+                            && !self.notes.iter().any(|m| {
+                                let overlaps =
+                                    m.start_secs < n.end_secs && n.start_secs < m.end_secs;
+                                let simultaneous = (m.start_secs - n.start_secs).abs() < 0.045;
+                                (m.pitch == n.pitch && (simultaneous || overlaps))
+                                    || (self.source.settings.is_some_and(|(_, _, solo)| solo)
+                                        && overlaps)
+                                    || (self.kind != MidiStemKind::Drums
+                                        && simultaneous
+                                        && matches!(
+                                            n.pitch.checked_sub(m.pitch),
+                                            Some(12 | 19 | 24)
+                                        )
+                                        && n.velocity < m.velocity / 2)
+                            })
+                    });
+                }
                 for n in &notes {
                     self.low = self.low.min(n.pitch);
                     self.high = self.high.max(n.pitch);
@@ -189,14 +321,132 @@ impl Editor {
             Err(err) => self.message = Some(err),
         }
     }
+    // Only isolated notes own a channel pitch curve. A reset at an
+    // abutting boundary belongs to the preceding note.
+    fn move_curve(&mut self, old: Note, new: Option<Note>) {
+        if self.controls.is_empty()
+            || self
+                .notes
+                .iter()
+                .any(|n| *n != old && n.start_secs < old.end_secs && n.end_secs > old.start_secs)
+        {
+            return;
+        }
+        self.controls.retain_mut(|(at, kind, value)| {
+            if *kind != daw_core::MidiControlKind::PitchBend
+                || *at < old.start_secs
+                || *at > old.end_secs
+                || (*at == old.start_secs && *value == 0)
+                || (*at == old.end_secs && *value != 0)
+            {
+                return true;
+            }
+            let Some(n) = new else { return false };
+            let fraction = (*at - old.start_secs) / old.duration_secs().max(1e-9);
+            *at = n.start_secs + n.duration_secs() * fraction;
+            true
+        });
+        self.controls.sort_by(|a, b| a.0.total_cmp(&b.0));
+    }
+    fn prune_curves(&mut self) {
+        if self.controls.is_empty() {
+            return;
+        }
+        let mut spans: Vec<_> = self
+            .notes
+            .iter()
+            .map(|n| (n.start_secs, n.end_secs))
+            .collect();
+        spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut end = 0f64;
+        for span in &mut spans {
+            end = end.max(span.1);
+            span.1 = end;
+        }
+        self.controls.retain(|&(time, kind, value)| {
+            if kind != daw_core::MidiControlKind::PitchBend {
+                return true;
+            }
+            let stop = spans.partition_point(|&(start, _)| start <= time);
+            stop > 0 && (time < spans[stop - 1].1 || value == 0 && time == spans[stop - 1].1)
+        });
+    }
+
+    fn protected(&self, n: &Note) -> bool {
+        self.locks
+            .iter()
+            .any(|l| l.pitch == n.pitch && l.start_secs < n.end_secs && n.start_secs < l.end_secs)
+    }
+
+    fn accept_bends(&mut self, n: Note) {
+        use daw_core::MidiControlKind::PitchBend;
+        if self
+            .notes
+            .iter()
+            .any(|m| *m != n && m.start_secs < n.end_secs && m.end_secs > n.start_secs)
+        {
+            return;
+        }
+        let mut last = 0;
+        for &(at, kind, value) in &self.candidate_controls {
+            if kind == PitchBend
+                && at >= n.start_secs
+                && at < n.end_secs
+                && (at != n.start_secs || value != 0)
+            {
+                self.controls.push((at, kind, value));
+                last = value;
+            }
+        }
+        if last != 0 {
+            self.controls.push((n.end_secs, PitchBend, 0));
+        }
+    }
+    fn accept_one(&mut self, i: usize) {
+        let Some(candidate) = self.candidate.as_mut() else {
+            return;
+        };
+        let n = candidate.remove(i);
+        self.checkpoint();
+        self.notes.retain(|m| {
+            m.start_secs < self.region.0
+                || m.start_secs >= self.region.1
+                || m.pitch != n.pitch
+                || m.end_secs <= n.start_secs
+                || m.start_secs >= n.end_secs
+        });
+        self.prune_curves();
+        self.notes.push(n);
+        self.accept_bends(n);
+        self.controls.sort_by(|a, b| a.0.total_cmp(&b.0));
+        self.locks.push(n);
+        if let Some(rest) = &mut self.candidate {
+            rest.retain(|m| {
+                m.pitch != n.pitch || m.end_secs <= n.start_secs || m.start_secs >= n.end_secs
+            });
+        }
+        self.selected = Some(self.notes.len() - 1);
+    }
+
     fn replace(&mut self) {
         let Some(new) = self.candidate.take() else {
             return;
         };
         self.checkpoint();
-        self.notes
-            .retain(|n| n.start_secs < self.region.0 || n.start_secs >= self.region.1);
-        self.notes.extend(new);
+        self.notes.retain(|n| {
+            self.additions
+                || self.locks.contains(n)
+                || n.start_secs < self.region.0
+                || n.start_secs >= self.region.1
+        });
+        self.prune_curves();
+        self.notes.extend_from_slice(&new);
+        if !self.candidate_controls.is_empty() {
+            for n in new {
+                self.accept_bends(n);
+            }
+            self.controls.sort_by(|a, b| a.0.total_cmp(&b.0));
+        }
         self.notes
             .sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
         self.selected = None;
@@ -215,10 +465,15 @@ impl Editor {
         if tones {
             let mut budget = rate as usize * 120;
             for n in self
-                .candidate
-                .as_deref()
-                .unwrap_or(&self.notes)
+                .notes
                 .iter()
+                .filter(|n| {
+                    self.additions
+                        || self.candidate.is_none()
+                        || self.locks.contains(n)
+                        || n.start_secs < start
+                })
+                .chain(self.candidate.iter().flatten())
                 .filter(|n| n.start_secs < end && n.end_secs > start)
             {
                 let offset = ((n.start_secs - start).max(0.) * rate as f64) as usize;
@@ -293,7 +548,15 @@ impl Editor {
             }
         });
         ui.horizontal_wrapped(|ui| {
-            ui.weak(if clip { "Clip audio" } else { "Full mix" });
+            ui.weak(if clip {
+                "Clip audio"
+            } else if Arc::ptr_eq(&self.source, &self.mix) {
+                "Source mix"
+            } else {
+                "Isolated stem"
+            });
+            ui.checkbox(&mut self.looping, "Loop");
+            ui.checkbox(&mut self.spectrum, "Spectrum");
             ui.monospace(format!("{:.2} – {:.2} s", self.region.0, self.region.1));
             if ui.button("Play source").clicked() {
                 action = Action::Play(false);
@@ -317,10 +580,18 @@ impl Editor {
                 self.fit_pitch();
             }
         });
+        if self.looping
+            && matches!(action, Action::None)
+            && self
+                .preview
+                .is_some_and(|(time, (a, b))| now - time >= (b - a).max(0.1))
+        {
+            action = Action::Play(self.playing_notes);
+        }
         let cursor = self
             .preview
             .and_then(|(time, (a, b))| (a + now - time < b).then_some(a + now - time));
-        if cursor.is_some() {
+        if cursor.is_some() || self.looping && self.preview.is_some() {
             ui.ctx().request_repaint();
         }
         self.waveform(ui, locked, cursor);
@@ -336,10 +607,11 @@ impl Editor {
                 }
             } else if let Some(new) = &self.candidate {
                 let count = self.notes.iter()
-                    .filter(|n| n.start_secs >= self.region.0 && n.start_secs < self.region.1)
+                    .filter(|n| n.start_secs >= self.region.0 && n.start_secs < self.region.1 && !self.locks.contains(n))
                     .count();
-                ui.label(format!("Replace {count} onsets with {} detected notes?", new.len()));
-                if ui.button("Use detected").clicked() {
+                ui.weak("Click a green note to accept and lock it.");
+                if self.additions{ui.label(format!("{} possible missing notes",new.len()));}else{ui.label(format!("Replace {count} onsets with {} detected notes?", new.len()));}
+                if ui.button(if self.additions{"Add detected"}else{"Use detected"}).clicked() {
                     self.replace();
                 }
                 if ui.button("Keep original").clicked() {
@@ -349,9 +621,15 @@ impl Editor {
             } else {
                 ui.weak("Onset");
                 ui.add(egui::Slider::new(&mut self.threshold, 0.05..=0.95).fixed_decimals(2));
-                let hint = "Local DSP on the displayed audio. Only notes starting inside the region change.";
+                let hint = "Reanalyze the displayed audio. Locked notes and notes starting outside the region stay unchanged.";
                 if ui.button("Regenerate region").on_hover_text(hint).clicked() {
-                    self.regenerate();
+                    self.regenerate(false);
+                }
+                if ui.button("Find missing").on_hover_text("Check a wider window at lower onset threshold. Preview additions without replacing existing notes.").clicked(){
+                    self.regenerate(true);
+                }
+                if ui.button("Clean region").on_hover_text("Merge duplicate onsets and weak short fragments. Locks are protected. Undo to restore.").clicked(){
+                    self.clean_region();
                 }
                 ui.weak("Drag waveform to select up to 30 s");
             }
@@ -494,6 +772,9 @@ impl Editor {
             }
         }
         let painter = ui.painter_at(rect);
+        if self.spectrum {
+            self.paint_spectrum(&painter, rect, row);
+        }
         painter.rect_filled(
             Rect::from_x_y_ranges(x(self.region.0)..=x(self.region.1), rect.y_range()),
             0.,
@@ -529,12 +810,17 @@ impl Editor {
                 None => role::AUTO_PARAM,
             };
             if self.candidate.is_some()
+                && !self.additions
+                && !self.locks.contains(n)
                 && n.start_secs >= self.region.0
                 && n.start_secs < self.region.1
             {
                 color = color.gamma_multiply(0.25);
             }
             painter.rect_filled(pad, 2., color);
+            if self.locks.contains(n) {
+                painter.hline(pad.x_range(), pad.top(), (2., role::SOLO));
+            }
             if Some(i) == self.selected {
                 painter.rect_stroke(pad, 2., (2., Color32::WHITE), egui::StrokeKind::Outside);
             }
@@ -544,9 +830,20 @@ impl Editor {
                 target = Some((i, pad.right() - pos.x < 5. && pad.width() > 9.));
             }
         }
+        let mut accept = None;
         if let Some(notes) = &self.candidate {
-            for n in notes {
+            for (idx, n) in notes.iter().enumerate() {
                 let y = rect.top() + (high as f32 - n.pitch as f32) * row;
+                if r.clicked()
+                    && pointer.is_some_and(|p| {
+                        p.x >= x(n.start_secs)
+                            && p.x <= x(n.end_secs).max(x(n.start_secs) + 3.)
+                            && p.y >= y
+                            && p.y < y + row
+                    })
+                {
+                    accept = Some(idx);
+                }
                 painter.rect_filled(
                     Rect::from_min_size(
                         pos2(x(n.start_secs), y),
@@ -559,6 +856,9 @@ impl Editor {
         }
         if let Some(t) = cursor {
             painter.vline(x(t), rect.y_range(), (2., role::PLAYHEAD));
+        }
+        if let Some(i) = accept {
+            self.accept_one(i);
         }
         if locked {
             return;
@@ -584,7 +884,9 @@ impl Editor {
             self.selected = target.map(|t| t.0);
         }
         if r.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed()) {
-            self.drag = target.map(|(idx, resize)| (idx, self.notes[idx], resize));
+            self.drag = target
+                .filter(|(i, _)| !self.locks.contains(&self.notes[*i]))
+                .map(|(idx, resize)| (idx, self.notes[idx], resize));
         }
         if r.drag_started()
             && let Some((i, _, _)) = self.drag
@@ -608,10 +910,73 @@ impl Editor {
                     .clamp(self.low as f32, high as f32) as u8;
             }
             n.confidence = None;
+            self.move_curve(self.notes[idx], Some(n));
             self.notes[idx] = n;
         }
         if !ui.input(|i| i.pointer.primary_down()) {
             self.drag = None;
+        }
+    }
+
+    fn paint_spectrum(&mut self, painter: &egui::Painter, rect: Rect, row: f32) {
+        const COLS: usize = 144;
+        const SIZE: usize = 4096;
+        if self
+            .heat
+            .as_ref()
+            .is_none_or(|(span, _)| *span != self.view)
+        {
+            self.heat = Some((self.view, Vec::with_capacity(COLS)));
+        }
+        let (view, columns) = self.heat.as_mut().unwrap();
+        let rate = self.source.rate as f64;
+        // Bound the work per repaint and cache the visible window only.
+        for col in columns.len()..(columns.len() + 4).min(COLS) {
+            let time = view.0 + (view.1 - view.0) * (col as f64 + 0.5) / COLS as f64;
+            let center = (time * rate) as usize;
+            let mut window = [0f32; SIZE];
+            for (i, v) in window.iter_mut().enumerate() {
+                if let Some(s) = (center + i)
+                    .checked_sub(SIZE / 2)
+                    .and_then(|j| self.source.samples.get(j))
+                {
+                    *v = *s * (0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / SIZE as f32).cos());
+                }
+            }
+            let mut bins = [0f32; SIZE / 2];
+            daw_engine::fft::fft_magnitudes(&window, &mut bins);
+            let peak = bins.iter().copied().fold(0.001, f32::max);
+            columns.push(
+                (0..128)
+                    .map(|p| {
+                        let bin = (440. * 2f64.powf((p as f64 - 69.) / 12.) * SIZE as f64 / rate)
+                            .round() as usize;
+                        bins.get(bin).copied().unwrap_or_default() / peak
+                    })
+                    .collect(),
+            );
+        }
+        if columns.len() < COLS {
+            painter.ctx().request_repaint();
+        }
+        let width = rect.width() / COLS as f32;
+        for (i, column) in columns.iter().enumerate() {
+            for p in self.low..=self.high {
+                let level = column[p as usize];
+                if level > 0.04 {
+                    painter.rect_filled(
+                        Rect::from_min_size(
+                            pos2(
+                                rect.left() + i as f32 * width,
+                                rect.top() + f32::from(self.high - p) * row,
+                            ),
+                            vec2(width, row),
+                        ),
+                        0.,
+                        role::ACCENT.gamma_multiply(0.46 * level.sqrt()),
+                    );
+                }
+            }
         }
     }
 
@@ -627,6 +992,18 @@ impl Editor {
                 return;
             };
             let mut n = self.notes[i];
+            let mut protect = self.locks.contains(&n);
+            if ui.checkbox(&mut protect, "Lock").changed() {
+                self.checkpoint();
+                if protect {
+                    self.locks.push(n);
+                } else {
+                    self.locks.retain(|l| *l != n);
+                }
+            }
+            if protect {
+                return;
+            }
             let confidence = n.confidence.map_or_else(
                 || "Unscored".into(),
                 |s| format!("Confidence {:.0}%", s * 100.),
@@ -660,6 +1037,7 @@ impl Editor {
             );
             if ui.button("Delete").clicked() {
                 self.checkpoint();
+                self.move_curve(n, None);
                 self.notes.remove(i);
                 self.selected = None;
             } else if n != self.notes[i] {
@@ -670,6 +1048,7 @@ impl Editor {
                 n.confidence = None;
                 self.low = self.low.min(n.pitch);
                 self.high = self.high.max(n.pitch);
+                self.move_curve(self.notes[i], Some(n));
                 self.notes[i] = n;
             }
         });
@@ -835,6 +1214,7 @@ impl DawApp {
                 self.send_command(daw_core::Command::PreviewAudio(Some(Arc::new(
                     editor.audition(tones),
                 ))));
+                editor.playing_notes = tones;
                 editor.preview = Some((now, editor.region));
             }
             Action::Accept => {
@@ -855,7 +1235,8 @@ impl DawApp {
                 } else {
                     let review = self.audio_to_midi.review.as_mut().unwrap();
                     let stem = &mut review.result.stems[editor.index];
-                    if stem.notes != editor.notes {
+                    if stem.notes != editor.notes || stem.control_events != editor.controls {
+                        stem.control_events = editor.controls;
                         stem.notes = editor.notes;
                         if let Some(kit) = &mut stem.extracted_drum_kit {
                             kit.update_notes(&stem.notes);
@@ -953,6 +1334,125 @@ impl DawApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn correction_prefers_isolated_audio_over_the_mix() {
+        let mut app = DawApp::new();
+        app.capture_correction();
+        let mut result = app.audio_to_midi.review.as_ref().unwrap().result.clone();
+        let kind = result.stems[0].kind;
+        let cancel = AtomicBool::new(false);
+        let mut mix = SourceAudio::from_mix(
+            &daw_engine::audio_to_midi::AudioBuffer::new(22050, vec![vec![0.; 22050]]),
+            &cancel,
+        )
+        .unwrap();
+        let original = result.source_audio.take().unwrap();
+        mix.stems.insert(kind, original.clone());
+        result.source_audio = Some(Arc::new(mix));
+        let editor = Editor::new(&result, 0).unwrap();
+        assert!(Arc::ptr_eq(&original, &editor.source));
+    }
+
+    #[test]
+    fn bend_curve_follows_edit_and_undo() {
+        let mut app = DawApp::new();
+        app.capture_correction();
+        let e = app.audio_to_midi.correction.as_mut().unwrap();
+        let n = e.notes[0];
+        let bend = daw_core::MidiControlKind::PitchBend;
+        e.controls = vec![(n.start_secs, bend, 500), (n.end_secs, bend, 0)];
+        e.checkpoint();
+        e.move_curve(
+            n,
+            Some(Note {
+                start_secs: 5.,
+                end_secs: 6.,
+                ..n
+            }),
+        );
+        assert_eq!(e.controls, vec![(5., bend, 500), (6., bend, 0)]);
+        e.history(false);
+        assert_eq!(e.controls[1].0, n.end_secs);
+    }
+
+    #[test]
+    fn missing_review_rejects_duplicates_and_restores_bends_on_redo() {
+        let mut app = DawApp::new();
+        app.capture_correction();
+        let e = app.audio_to_midi.correction.as_mut().unwrap();
+        let missing = e.notes.remove(1);
+        e.region = (0., 1.);
+        e.locks.push(e.notes[0]);
+        e.additions = true;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let bend = daw_core::MidiControlKind::PitchBend;
+        let curve = vec![
+            (missing.start_secs + 0.1, bend, 512),
+            (missing.end_secs, bend, 0),
+        ];
+        tx.send(Ok(daw_engine::audio_to_midi::MelodicOutput {
+            notes: vec![e.notes[0], missing, e.notes[1]],
+            control_events: curve.clone(),
+            warning: None,
+        }))
+        .unwrap();
+        e.job = Some(Detection {
+            rx,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        e.poll(&egui::Context::default());
+        assert_eq!(e.candidate.as_deref(), Some([missing].as_slice()));
+        e.replace();
+        assert!(e.notes.contains(&missing));
+        assert!(e.notes.contains(&e.locks[0]));
+        assert_eq!(e.controls, curve);
+        e.history(false);
+        assert!(e.controls.is_empty());
+        e.history(true);
+        assert_eq!(e.controls, curve);
+    }
+    #[test]
+    fn additions_and_cleanup_are_reversible() {
+        let mut app = DawApp::new();
+        app.capture_correction();
+        let e = app.audio_to_midi.correction.as_mut().unwrap();
+        let original = e.notes.clone();
+        e.region = (0., e.duration());
+        let mut extra = original[0];
+        extra.pitch = 100;
+        e.additions = true;
+        e.candidate = Some(vec![extra]);
+        e.replace();
+        assert_eq!(e.notes.len(), original.len() + 1);
+        e.history(false);
+        assert_eq!(e.notes, original);
+        e.locks.push(original[0]);
+        e.notes.extend([extra, extra]);
+        e.clean_region();
+        assert_eq!(e.notes.len(), original.len() + 1);
+        assert!(e.notes.contains(&original[0]));
+        e.history(false);
+        assert_eq!(e.notes.len(), original.len() + 2);
+    }
+    #[test]
+    fn accepted_suggestion_survives_bulk_replace_and_undo() {
+        let mut app = DawApp::new();
+        app.capture_correction();
+        let editor = app.audio_to_midi.correction.as_mut().unwrap();
+        let before = editor.notes.clone();
+        let mut suggestion = before[0];
+        suggestion.velocity = 17;
+        editor.region = (0., editor.duration());
+        editor.candidate = Some(vec![suggestion]);
+        editor.accept_one(0);
+        editor.replace();
+        assert_eq!(editor.notes, vec![suggestion]);
+        editor.history(false);
+        editor.history(false);
+        assert_eq!(editor.notes, before);
+        assert!(editor.locks.is_empty());
+    }
 
     #[test]
     fn candidate_preview_and_replacement_use_half_open_onsets() {

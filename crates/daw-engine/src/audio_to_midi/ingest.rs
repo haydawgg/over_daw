@@ -628,15 +628,24 @@ pub fn resample_with_cancel(
     if buffer.frames() > MAX_FRAMES {
         return Err(msg("audio exceeds the 512 MiB pipeline limit"));
     }
-    let remixed = remix_channels(&buffer.channels, target_channels);
     if buffer.sample_rate == target_rate {
-        return Ok(AudioBuffer::new(target_rate, remixed));
+        return Ok(AudioBuffer::new(
+            target_rate,
+            remix_channels(&buffer.channels, target_channels),
+        ));
     }
+    let owned;
+    let remixed = if buffer.channels.len() == target_channels {
+        &buffer.channels
+    } else {
+        owned = remix_channels(&buffer.channels, target_channels);
+        &owned
+    };
     let out_frames = ((buffer.frames() as f64) * f64::from(target_rate)
         / f64::from(buffer.sample_rate))
     .round() as usize;
     let mut out = Vec::with_capacity(remixed.len());
-    for channel in &remixed {
+    for channel in remixed {
         out.push(resample_channel(
             channel,
             buffer.sample_rate,
@@ -744,7 +753,7 @@ fn resample_channel(
 /// regardless of the uploader's mastering (quiet acoustic upload vs
 /// brickwall pop). Silence passes through untouched.
 fn gain_stage(
-    buffer: &AudioBuffer,
+    mut buffer: AudioBuffer,
     target_lufs: Option<f32>,
     max_boost_db: f32,
     ceiling: f32,
@@ -755,7 +764,7 @@ fn gain_stage(
         .flat_map(|ch| ch.iter())
         .fold(0.0_f32, |acc, &s| acc.max(s.abs()));
     if !peak.is_finite() || peak < 1e-4 {
-        return AudioBuffer::new(buffer.sample_rate, buffer.channels.clone());
+        return buffer;
     }
     let ceiling_gain_db = (ceiling / peak).log10() * 20.0;
     // Without a loudness target this stage is ceiling-only: never boost.
@@ -778,16 +787,12 @@ fn gain_stage(
     }
     let gain = 10.0_f32.powf(gain_db / 20.0);
     if (gain - 1.0).abs() < 1e-6 {
-        return AudioBuffer::new(buffer.sample_rate, buffer.channels.clone());
+        return buffer;
     }
-    AudioBuffer::new(
-        buffer.sample_rate,
-        buffer
-            .channels
-            .iter()
-            .map(|ch| ch.iter().map(|&s| s * gain).collect())
-            .collect(),
-    )
+    for sample in buffer.channels.iter_mut().flatten() {
+        *sample *= gain;
+    }
+    buffer
 }
 
 /// Prepares audio for stem separation: 44.1 kHz stereo, loudness-staged to
@@ -795,7 +800,7 @@ fn gain_stage(
 /// sees mastered-mix levels even from quiet uploads.
 pub fn prepare_for_separation(buffer: &AudioBuffer) -> Result<AudioBuffer> {
     let resampled = resample(buffer, SEPARATION_SAMPLE_RATE, 2)?;
-    Ok(gain_stage(&resampled, Some(-14.0), 18.0, 0.89))
+    Ok(gain_stage(resampled, Some(-14.0), 18.0, 0.89))
 }
 
 /// [`prepare_for_separation`] with cooperative cancellation.
@@ -804,7 +809,7 @@ pub fn prepare_for_separation_with_cancel(
     cancel: &AtomicBool,
 ) -> Result<AudioBuffer> {
     let resampled = resample_with_cancel(buffer, SEPARATION_SAMPLE_RATE, 2, Some(cancel))?;
-    Ok(gain_stage(&resampled, Some(-14.0), 18.0, 0.89))
+    Ok(gain_stage(resampled, Some(-14.0), 18.0, 0.89))
 }
 
 /// [`prepare_for_transcription`] with cooperative cancellation. The
@@ -816,13 +821,13 @@ pub fn prepare_for_transcription_with_cancel(
     cancel: &AtomicBool,
 ) -> Result<AudioBuffer> {
     let resampled = resample_with_cancel(buffer, TRANSCRIPTION_SAMPLE_RATE, 1, Some(cancel))?;
-    Ok(gain_stage(&resampled, None, 0.0, 0.89))
+    Ok(gain_stage(resampled, None, 0.0, 0.89))
 }
 
 /// Prepares a stem for Basic Pitch / spectral transcription: 22.05 kHz mono.
 pub fn prepare_for_transcription(buffer: &AudioBuffer) -> Result<AudioBuffer> {
     let resampled = resample(buffer, TRANSCRIPTION_SAMPLE_RATE, 1)?;
-    Ok(gain_stage(&resampled, None, 0.0, 0.89))
+    Ok(gain_stage(resampled, None, 0.0, 0.89))
 }
 
 #[cfg(test)]

@@ -299,6 +299,57 @@ pub(super) fn remove_stem_bleed(stems: &mut [StemTranscription]) -> usize {
     removed
 }
 
+/// The fallback separator uses overlapping filters. Collapse only near-identical
+/// attacks repeated across three or more different bands. Two-way unisons,
+/// different releases and same-instrument layers are independent evidence.
+pub(super) fn collapse_band_copies(stems: &mut [StemTranscription]) -> usize {
+    let mut discard = vec![Vec::new(); stems.len()];
+    for (i, stem) in stems.iter().enumerate() {
+        if stem.is_drum {
+            continue;
+        }
+        for (index, &n) in stem.notes.iter().enumerate() {
+            let mut kinds = 1u32 << stem.kind as u32;
+            let mut stronger = false;
+            for (j, other) in stems.iter().enumerate() {
+                if other.is_drum || kinds & (1 << other.kind as u32) != 0 {
+                    continue;
+                }
+                if let Some(m) = matching_attacks(&other.notes, n).find(|m| {
+                    (m.end_secs - n.end_secs).abs() < 0.12
+                        && m.end_secs > n.start_secs
+                        && n.end_secs > m.start_secs
+                }) {
+                    kinds |= 1 << other.kind as u32;
+                    let rank = |note: &TranscribedNote, s: &StemTranscription| {
+                        s.profile.rms_db + 12. * note.confidence.unwrap_or(0.5)
+                    };
+                    let diff = rank(m, other) - rank(&n, stem);
+                    stronger |= diff > 0. || (diff == 0. && j < i);
+                }
+            }
+            if stronger && kinds.count_ones() >= 3 {
+                discard[i].push(index);
+            }
+        }
+    }
+    let mut count = 0;
+    for (stem, indices) in stems.iter_mut().zip(discard) {
+        if indices.is_empty() {
+            continue;
+        }
+        count += indices.len();
+        let mut index = 0;
+        stem.notes.retain(|_| {
+            let keep = indices.binary_search(&index).is_err();
+            index += 1;
+            keep
+        });
+        retain_note_bends(stem);
+    }
+    count
+}
+
 fn retain_note_bends(stem: &mut StemTranscription) {
     // Keep reset events at retained note ends, never a removed note's bend.
     stem.control_events.retain(|&(time, kind, value)| {
@@ -842,7 +893,9 @@ mod tests {
             })
             .collect();
         SourceAudio {
-            samples,
+            settings: None,
+            stems: Default::default(),
+            samples: super::super::review::Samples::Memory(samples),
             rate,
             peaks: Vec::new(),
         }

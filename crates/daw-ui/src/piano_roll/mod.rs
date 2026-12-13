@@ -216,6 +216,9 @@ pub struct PianoRollView {
     pub snap: GridDivision,
     /// Quantize swing (`0.0` straight .. `1.0` triplet 2:1) for 1/8 and 1/16 grids.
     pub swing: f32,
+    /// Signed sixteenth offsets, repeated each bar across clips.
+    groove: Vec<i64>,
+    groove_strength: f32,
     pub pixels_per_beat: f32,
     pub row_height: f32,
     last_duration_ticks: u64,
@@ -269,6 +272,8 @@ impl Default for PianoRollView {
         Self {
             snap: GridDivision::Sixteenth,
             swing: 0.0,
+            groove: vec![],
+            groove_strength: 0.,
             pixels_per_beat: 88.0,
             row_height: 15.0,
             last_duration_ticks: 240,

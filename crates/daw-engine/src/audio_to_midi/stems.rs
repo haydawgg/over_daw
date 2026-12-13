@@ -210,6 +210,11 @@ pub trait StemSeparator: Send + Sync {
         self.label().to_owned()
     }
 
+    /// Frequency bands overlap, so a single voice can appear on many tracks.
+    fn uses_overlapping_bands(&self) -> bool {
+        false
+    }
+
     /// Apply playback-only processing after pitch detection. The softer
     /// guitar mask improves waveform fidelity but adds spurious MIDI attacks.
     fn prepare_playback(
@@ -250,6 +255,12 @@ impl LocalOnnxSeparator {
 }
 
 impl StemSeparator for LocalOnnxSeparator {
+    fn uses_overlapping_bands(&self) -> bool {
+        self.last_note
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
     fn label(&self) -> &'static str {
         #[cfg(feature = "onnx")]
         {
@@ -415,6 +426,9 @@ fn lowpass(samples: &[f32], sample_rate: u32, cutoff_hz: f32) -> Vec<f32> {
 pub struct HeuristicSeparator;
 
 impl StemSeparator for HeuristicSeparator {
+    fn uses_overlapping_bands(&self) -> bool {
+        true
+    }
     fn label(&self) -> &'static str {
         "Built-in DSP stem separation"
     }
@@ -480,38 +494,37 @@ fn heuristic_channel(
     sample_rate: u32,
     cancel: &AtomicBool,
 ) -> Result<Vec<f32>> {
-    let lp150 = lowpass(channel, sample_rate, 150.0);
-    check_cancelled(cancel)?;
-    let lp150_twice = lowpass(&lp150, sample_rate, 150.0);
-    check_cancelled(cancel)?;
-    let lp300 = lowpass(channel, sample_rate, 300.0);
-    check_cancelled(cancel)?;
-    let lp700 = lowpass(channel, sample_rate, 700.0);
-    check_cancelled(cancel)?;
-    let lp3400 = lowpass(channel, sample_rate, 3_400.0);
-    check_cancelled(cancel)?;
-    let lp5500 = lowpass(channel, sample_rate, 5_500.0);
-    check_cancelled(cancel)?;
-
+    // Do not allocate unused full-length filter buffers for each stem.
+    let filter = |cutoff| {
+        check_cancelled(cancel)?;
+        Ok::<_, super::AudioToMidiError>(lowpass(channel, sample_rate, cutoff))
+    };
+    let lp150_twice = if kind != StemKind::Vocals {
+        lowpass(&filter(150.)?, sample_rate, 150.)
+    } else {
+        Vec::new()
+    };
+    let lp300 = || filter(300.);
+    let lp3400 = || filter(3400.);
     let output: Vec<f32> = match kind {
         StemKind::Bass => lp150_twice,
         StemKind::Drums => {
             let gate = transient_gate(&lp150_twice, sample_rate);
             channel
                 .iter()
-                .zip(&lp700)
+                .zip(filter(700.)?)
                 .zip(&lp150_twice)
                 .zip(&gate)
                 .map(|(((sample, lp700), low), gate)| (sample - lp700) * 0.9 + low * gate * 1.5)
                 .collect()
         }
-        StemKind::Vocals => lp3400
+        StemKind::Vocals => lp3400()?
             .iter()
-            .zip(&lp300)
+            .zip(lp300()?)
             .map(|(high, low)| high - low)
             .collect(),
         StemKind::Guitar => {
-            let band: Vec<f32> = lp3400
+            let band: Vec<f32> = lp3400()?
                 .iter()
                 .zip(&lp150_twice)
                 .map(|(hi, lo)| hi - lo)
@@ -522,7 +535,7 @@ fn heuristic_channel(
                 .map(|(s, g)| s * (0.45 + 0.55 * g))
                 .collect()
         }
-        StemKind::Piano => lp5500
+        StemKind::Piano => filter(5500.)?
             .iter()
             .zip(&lp150_twice)
             .map(|(hi, lo)| (hi - lo) * 0.85)
@@ -530,8 +543,8 @@ fn heuristic_channel(
         StemKind::Other => channel
             .iter()
             .zip(&lp150_twice)
-            .zip(&lp3400)
-            .zip(&lp300)
+            .zip(lp3400()?)
+            .zip(lp300()?)
             .map(|(((sample, bass), mid_high), mid_low)| sample - bass - (mid_high - mid_low))
             .collect(),
     };

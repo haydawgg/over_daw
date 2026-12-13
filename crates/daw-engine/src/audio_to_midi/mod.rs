@@ -1,4 +1,5 @@
 pub mod drum_kit;
+mod expression;
 pub mod ingest;
 pub mod multi_instrument;
 pub mod musical;
@@ -616,14 +617,28 @@ pub fn apply_import_result_with_options(
         } else {
             options.quantize_strength
         };
-        let midi_notes =
-            notes_to_midi_notes_aligned(chosen_notes, &tempo, phase_shift, eff_quantize);
-        let last_bend_tick = stem
+        let mut controls: Vec<_> = stem
             .control_events
             .iter()
-            .map(|&(secs, _, _)| tempo.seconds_to_tick((secs - phase_shift).max(0.0)))
-            .max()
-            .map_or(0, |t| t + 1);
+            .map(|&(secs, kind, value)| {
+                (
+                    secs,
+                    kind,
+                    value,
+                    tempo.seconds_to_tick((secs - phase_shift).max(0.)),
+                )
+            })
+            .collect();
+        controls.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let midi_notes = transcribe::align_with_curves(
+            chosen_notes,
+            &tempo,
+            phase_shift,
+            eff_quantize,
+            options.quantize_per_instrument && stem.kind == StemKind::Guitar,
+            &mut controls,
+        );
+        let last_bend_tick = controls.iter().map(|c| c.3).max().map_or(0, |t| t + 1);
         let last_tick = midi_notes
             .iter()
             .map(|&(_, _, start, dur)| start.saturating_add(dur))
@@ -649,8 +664,7 @@ pub fn apply_import_result_with_options(
                     duration_ticks,
                 );
             }
-            for &(secs, kind, value) in &stem.control_events {
-                let tick = tempo.seconds_to_tick((secs - phase_shift).max(0.0));
+            for (_, kind, value, tick) in controls {
                 if tick < clip_len {
                     let _ = project.add_control_point(track_id, clip_id, kind, tick, value);
                 }
@@ -1304,6 +1318,55 @@ mod tests {
             .map(|dir| dir.count())
             .unwrap_or(0);
         assert_eq!(leftovers, 0);
+    }
+
+    #[test]
+    fn overlapping_bands_preserve_duets_and_distinct_releases() {
+        let mut result = result_with_all_stems(None);
+        let stems = &mut result.stems[1..4];
+        for stem in stems.iter_mut() {
+            stem.notes = vec![note(60, 0., 0.45)];
+        }
+        assert_eq!(musical::collapse_band_copies(&mut stems[..2]), 0);
+        stems[2].notes[0].end_secs = 0.85;
+        assert_eq!(musical::collapse_band_copies(stems), 0);
+        stems[2].notes[0].end_secs = 0.45;
+        assert_eq!(musical::collapse_band_copies(stems), 2);
+        assert_eq!(stems.iter().map(|s| s.notes.len()).sum::<usize>(), 1);
+    }
+
+    #[test]
+    fn ringing_piano_stops_at_restrike_and_ignores_silence() {
+        let mut notes = [note(69, 0., 0.1), note(69, 0.5, 0.65)];
+        let audio: Vec<_> = (0..22050)
+            .map(|i| {
+                if i < 11025 {
+                    (i as f32 * std::f32::consts::TAU * 440. / 22050.).sin()
+                } else {
+                    0.
+                }
+            })
+            .collect();
+        transcribe::follow_piano_releases(&mut notes, &audio, &AtomicBool::new(false)).unwrap();
+        assert!((0.4..=0.5).contains(&notes[0].end_secs));
+        assert_eq!(notes[1].end_secs, 0.65);
+    }
+
+    #[test]
+    fn guitar_quantize_preserves_strum_spacing_and_releases() {
+        let tempo = daw_core::TempoMap::constant(120.);
+        let notes = [
+            note(40, 0.055, 0.555),
+            note(47, 0.075, 0.575),
+            note(52, 0.095, 0.595),
+        ];
+        let raw = transcribe::aligned_performance(&notes, &tempo, 0., 0., true);
+        let snapped = transcribe::aligned_performance(&notes, &tempo, 0., 0.5, true);
+        assert_ne!(raw[0].2, snapped[0].2);
+        for (a, b) in raw.iter().zip(&snapped) {
+            assert_eq!(a.2 - raw[0].2, b.2 - snapped[0].2);
+            assert_eq!(a.3, b.3);
+        }
     }
 
     #[test]

@@ -285,6 +285,34 @@ pub fn notes_to_midi_notes_aligned(
     beat_phase_secs: f64,
     quantize_strength: f32,
 ) -> Vec<(u8, u8, u64, u64)> {
+    aligned_performance(notes, tempo, beat_phase_secs, quantize_strength, false)
+}
+
+pub(super) fn aligned_performance(
+    notes: &[TranscribedNote],
+    tempo: &daw_core::TempoMap,
+    beat_phase_secs: f64,
+    quantize_strength: f32,
+    preserve_strum: bool,
+) -> Vec<(u8, u8, u64, u64)> {
+    align_with_curves(
+        notes,
+        tempo,
+        beat_phase_secs,
+        quantize_strength,
+        preserve_strum,
+        &mut [],
+    )
+}
+
+pub(super) fn align_with_curves(
+    notes: &[TranscribedNote],
+    tempo: &daw_core::TempoMap,
+    beat_phase_secs: f64,
+    quantize_strength: f32,
+    preserve_strum: bool,
+    controls: &mut [(f64, MidiControlKind, i16, u64)],
+) -> Vec<(u8, u8, u64, u64)> {
     let shift = if beat_phase_secs.is_finite() && beat_phase_secs > 0.0 {
         beat_phase_secs
     } else {
@@ -312,6 +340,10 @@ pub fn notes_to_midi_notes_aligned(
     // shifted end is at/past tick 0); partially pre-beat notes are
     // clamped to start at tick 0.
     let mut out: Vec<(u8, u8, u64, u64)> = Vec::with_capacity(valid.len());
+    // Apply one timing correction to all strings in a strum. Do not
+    // collapse the individual attacks or quantize their releases.
+    let mut anchor = None::<(f64, i64)>;
+    let mut pitches = 0u128;
     for note in valid {
         if note.end_secs - shift <= 0.0 {
             continue;
@@ -340,9 +372,46 @@ pub fn notes_to_midi_notes_aligned(
         } else {
             orig_end
         };
+        let (start, end_blended) = if preserve_strum && strength > 0. {
+            let key = 1u128 << note.pitch.min(127);
+            let delta = if let Some((at, delta)) = anchor
+                && (0.0..=0.085).contains(&(raw_start - at))
+                && pitches & key == 0
+            {
+                delta
+            } else {
+                let delta = start as i64 - orig_start as i64;
+                anchor = Some((raw_start, delta));
+                pitches = 0;
+                delta
+            };
+            pitches |= key;
+            (
+                orig_start.saturating_add_signed(delta),
+                orig_end.saturating_add_signed(delta),
+            )
+        } else {
+            (start, end_blended)
+        };
         let mut dur = end_blended.saturating_sub(start).max(1);
         if orig_dur >= 60 {
             dur = dur.max(60);
+        }
+        if strength > 0. && !controls.is_empty() {
+            let first = controls.partition_point(|c| c.0 < note.start_secs.max(shift));
+            for (at, kind, value, tick) in controls[first..]
+                .iter_mut()
+                .take_while(|c| c.0 <= note.end_secs)
+            {
+                if *kind != MidiControlKind::PitchBend
+                    || (*at == note.start_secs && *value == 0)
+                    || (*at == note.end_secs && *value != 0)
+                {
+                    continue;
+                }
+                let ratio = (*at - shift - raw_start) / (raw_end - raw_start).max(1e-9);
+                *tick = start.saturating_add((ratio * dur as f64).round() as u64);
+            }
         }
         out.push((note.pitch.min(127), note.velocity.clamp(1, 127), start, dur));
     }
@@ -1123,10 +1192,53 @@ fn pitch_for(midi_offset: u8, pitch_index: usize) -> u8 {
     pitch.min(127) as u8
 }
 
+/// Compare a piano fundamental with both neighbouring semitones over
+/// overlapping windows. Follow a ringing string until it fades, another
+/// key dominates, or the same key is struck again.
+pub(super) fn follow_piano_releases(
+    notes: &mut [TranscribedNote],
+    samples: &[f32],
+    cancel: &AtomicBool,
+) -> super::Result<()> {
+    let mut next = [samples.len(); 128];
+    for note in notes.iter_mut().rev() {
+        check_cancelled(cancel)?;
+        let pitch = note.pitch.min(127) as usize;
+        let start = ((note.start_secs * 22050.) as usize).min(samples.len());
+        let end = ((note.end_secs * 22050.) as usize).min(samples.len());
+        let limit = next[pitch].min(end + 33075);
+        next[pitch] = start;
+        let freq = 440. * 2f64.powf((pitch as f64 - 69.) / 12.);
+        let width = ((22050. * 22. / freq) as usize).clamp(1024, 4096);
+        if start + width > limit || end + 441 >= limit {
+            continue;
+        }
+        let level = |pos: usize, offset: f64| {
+            let coeff =
+                2. * (std::f64::consts::TAU * freq * 2f64.powf(offset / 12.) / 22050.).cos();
+            let (mut a, mut b) = (0., 0.);
+            for &x in &samples[pos..pos + width] {
+                (a, b) = (f64::from(x) + coeff * a - b, a);
+            }
+            (a * a + b * b - coeff * a * b).max(0.)
+        };
+        let floor = (level(start, 0.) * 0.015).max(1e-6);
+        let mut pos = end.saturating_sub(width / 2).max(start);
+        while pos + width <= limit {
+            let power = level(pos, 0.);
+            if power < floor || power < 2. * level(pos, -1.).max(level(pos, 1.)) {
+                break;
+            }
+            note.end_secs = note.end_secs.max((pos + width / 2) as f64 / 22050.);
+            pos += 441;
+        }
+    }
+    Ok(())
+}
+
 /// Blend attack energy at the detected fundamental with model strength.
 /// A pitch-selective measurement prevents a simultaneous loud chord from
 /// assigning the same velocity to every voice. Normalize within this stem.
-#[cfg(feature = "onnx")]
 fn refine_dynamics(notes: &mut [TranscribedNote], samples: &[f32]) {
     let mut levels = Vec::with_capacity(notes.len());
     let mut peak = 0.0_f32;
@@ -1375,13 +1487,20 @@ const LOW_HIGH_SPLIT_MIDI: u8 = 57;
 
 impl SpectralMelodicTranscriber {
     fn run_with_options(
+        guitar: bool,
         audio: &AudioBuffer,
         config: &TranscriptionConfig,
         opts: &DecodeOptions,
         cancel: &AtomicBool,
         progress: &dyn Fn(f32),
     ) -> Result<MelodicOutput> {
-        let mono = audio.mono();
+        let downmix;
+        let mono = if let [single] = audio.channels.as_slice() {
+            single.as_slice()
+        } else {
+            downmix = audio.mono();
+            &downmix
+        };
         if audio.sample_rate == 0 || mono.is_empty() {
             return Err(msg("cannot transcribe empty audio"));
         }
@@ -1405,7 +1524,6 @@ impl SpectralMelodicTranscriber {
         let mut spec_low = vec![0.0_f32; FFT_SIZE_LOW / 2];
         let mut spec_high = vec![0.0_f32; FFT_SIZE_HIGH / 2];
 
-        let mut raw: Vec<Vec<f32>> = Vec::with_capacity(n_frames);
         let mut frame_peaks: Vec<f32> = Vec::with_capacity(n_frames);
         let mut last_progress = -1.0_f32;
 
@@ -1435,7 +1553,7 @@ impl SpectralMelodicTranscriber {
             rms = (rms / FFT_SIZE_HIGH as f32).sqrt();
             fft_magnitudes(&buf_high, &mut spec_high);
 
-            let mut activation = vec![0.0_f32; PITCH_COUNT];
+            let activation = &mut note_frames[frame * PITCH_COUNT..(frame + 1) * PITCH_COUNT];
             let mut local_peak = 0.0_f32;
             if rms > 1e-5 {
                 let sr = audio.sample_rate as f32;
@@ -1453,13 +1571,20 @@ impl SpectralMelodicTranscriber {
                     let bin = freq * fft_size as f32 / sr;
                     let hi = ((bin * 1.015).ceil() as usize).min(fft_size / 2 - 1);
                     let lo = ((bin * 0.985).floor() as usize).min(hi);
-                    let magnitude = (lo..=hi).fold(0.0_f32, |acc, b| acc.max(spec[b])) * scale_norm;
+                    // A neighbouring pitch can share the skirt of a strong peak.
+                    // Demand a distinct maximum inside the pitch band.
+                    let magnitude = (lo.max(1)..=hi.min(spec.len() - 2))
+                        .filter(|&b| {
+                            pitch <= LOW_HIGH_SPLIT_MIDI
+                                || spec[b] >= spec[b - 1] && spec[b] > spec[b + 1]
+                        })
+                        .fold(0.0_f32, |acc, b| acc.max(spec[b]))
+                        * scale_norm;
                     *slot = magnitude;
                     local_peak = local_peak.max(magnitude);
                 }
             }
             frame_peaks.push(local_peak);
-            raw.push(activation);
 
             let value = frame as f32 / n_frames.max(1) as f32 * 0.75;
             if last_progress < 0.0 || value - last_progress >= 0.01 {
@@ -1479,7 +1604,13 @@ impl SpectralMelodicTranscriber {
         let floor_peak = global_peak * 0.14;
         let mut prev_activation = vec![0.0_f32; PITCH_COUNT];
 
-        for (frame, activation) in raw.iter_mut().enumerate() {
+        for (frame, activation) in note_frames
+            .as_chunks_mut::<PITCH_COUNT>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            check_cancelled(cancel)?;
             let lo = frame.saturating_sub(norm_radius);
             let hi = (frame + norm_radius + 1).min(n_frames);
             let local_max = frame_peaks[lo..hi]
@@ -1495,7 +1626,7 @@ impl SpectralMelodicTranscriber {
             // leaks into both neighbours. Keep a low pitch only where it is
             // a spectral peak among its neighbours; attenuate the shoulders.
             {
-                let snapshot = activation.clone();
+                let snapshot = *activation;
                 let low_count = usize::from(LOW_HIGH_SPLIT_MIDI - LOWEST_PITCH) + 1;
                 for index in 0..low_count.min(PITCH_COUNT) {
                     let below = index.checked_sub(1).map_or(0.0, |i| snapshot[i]);
@@ -1508,7 +1639,7 @@ impl SpectralMelodicTranscriber {
             // Cancel harmonic overtones from a snapshot (single application,
             // total subtraction capped per bin), gated on the stem options.
             if opts.suppress_harmonics {
-                let snapshot = activation.clone();
+                let snapshot = *activation;
                 for base in 0..PITCH_COUNT {
                     let fund = snapshot[base];
                     if fund < 0.18 {
@@ -1518,14 +1649,19 @@ impl SpectralMelodicTranscriber {
                         &[(12_usize, 0.55_f32), (19, 0.35), (24, 0.30), (28, 0.22)]
                     {
                         if let Some(harm) = activation.get_mut(base + interval) {
+                            // A plucked octave often has its own attack. Avoid cancelling
+                            // the same upper string against several lower strings.
                             let sub = (fund * atten).min(snapshot[base + interval] * 0.9);
+                            if guitar && snapshot[base + interval] > fund * 0.8 {
+                                *harm = harm.min(snapshot[base + interval] - sub * 0.45);
+                                continue;
+                            }
                             *harm = (*harm - sub).max(0.0);
                         }
                     }
                 }
             }
             for (pitch_index, &value) in activation.iter().enumerate() {
-                note_frames[frame * PITCH_COUNT + pitch_index] = value;
                 let rise = (value - prev_activation[pitch_index]).max(0.0);
                 // Low-band spectra refresh every 2nd hop, so per-frame rises
                 // are half-rate: scale them up to the high band's cadence.
@@ -1555,7 +1691,10 @@ impl SpectralMelodicTranscriber {
             config,
             &opts,
         );
-        refine_low_onsets(&mut notes, &mono, audio.sample_rate);
+        refine_low_onsets(&mut notes, mono, audio.sample_rate);
+        if audio.sample_rate == 22050 && !opts.monophonic {
+            refine_dynamics(&mut notes, mono);
+        }
         let minimum = config.sanitized().min_note_secs;
         notes.retain(|n| n.duration_secs() >= minimum);
         Ok(MelodicOutput {
@@ -1623,10 +1762,15 @@ impl MelodicTranscriber for SpectralMelodicTranscriber {
         cancel: &AtomicBool,
         progress: &dyn Fn(f32),
     ) -> Result<Vec<TranscribedNote>> {
-        Ok(
-            Self::run_with_options(audio, config, &DecodeOptions::default(), cancel, progress)?
-                .notes,
-        )
+        Ok(Self::run_with_options(
+            false,
+            audio,
+            config,
+            &DecodeOptions::default(),
+            cancel,
+            progress,
+        )?
+        .notes)
     }
 
     fn transcribe_stem_melodic(
@@ -1638,6 +1782,7 @@ impl MelodicTranscriber for SpectralMelodicTranscriber {
         progress: &dyn Fn(f32),
     ) -> Result<MelodicOutput> {
         Self::run_with_options(
+            kind == StemKind::Guitar,
             audio,
             config,
             &DecodeOptions::for_stem(kind),
@@ -1664,10 +1809,11 @@ pub fn transcribe_drums(
         return Ok(Vec::new());
     }
 
-    const HOP: usize = 256;
+    let hop = (sample_rate as usize * 256 / 22050).max(1);
     const BANDS: usize = 5;
-    let n_blocks = mono.len().div_ceil(HOP);
+    let n_blocks = mono.len().div_ceil(hop);
 
+    let mut dc = OnePoleState::new(sample_rate, 30.);
     let mut lp120 = OnePoleState::new(sample_rate, 120.0);
     let mut lp320 = OnePoleState::new(sample_rate, 320.0);
     let mut lp600 = OnePoleState::new(sample_rate, 600.0);
@@ -1684,6 +1830,7 @@ pub fn transcribe_drums(
         if index.is_multiple_of(8_192) {
             check_cancelled(cancel)?;
         }
+        let sample = sample - dc.step(sample);
         let f120 = lp120.step(sample);
         let f320 = lp320.step(sample);
         let f600 = lp600.step(sample);
@@ -1698,7 +1845,7 @@ pub fn transcribe_drums(
         let crash = f9000 - f1800;
         let hat = sample - f5500;
 
-        let b = index / HOP;
+        let b = index / hop;
         energies[b][0] += kick * kick;
         energies[b][1] += tom * tom;
         energies[b][2] += s_body * s_body * 0.4 + s_snap * s_snap;
@@ -1737,7 +1884,7 @@ pub fn transcribe_drums(
     }
     // Per-band LOCAL peaks (+/-4 s sliding max): a whole-track global peak
     // (one loud crash) must not silence quiet verses in that band.
-    let win_blocks = ((4.0 * sample_rate as f64) / HOP as f64).round() as usize;
+    let win_blocks = ((4.0 * sample_rate as f64) / hop as f64).round() as usize;
     let mut local_peaks = vec![[0.0_f32; BANDS]; n_blocks];
     for band in 0..BANDS {
         let col: Vec<f32> = flux.iter().map(|e| e[band]).collect();
@@ -1750,7 +1897,7 @@ pub fn transcribe_drums(
     let thresh = 0.14 + 0.34 * config.onset_threshold;
     // Fixed ~45 ms refractory, independent of the melodic min-note setting
     // (which otherwise silently destroys hats/16ths at high slider values).
-    let base_refract = (((0.045 * f64::from(sample_rate)) as usize) / HOP).max(1);
+    let base_refract = (((0.045 * f64::from(sample_rate)) as usize) / hop).max(1);
     let refract = [
         base_refract,
         base_refract.max(4),
@@ -1758,8 +1905,8 @@ pub fn transcribe_drums(
         (base_refract * 3).max(12),
         (base_refract * 3 / 4).max(1),
     ];
-    let open_hat_window = ((0.14 * f64::from(sample_rate)) as usize / HOP).max(4);
-    let crash_window = ((0.24 * f64::from(sample_rate)) as usize / HOP).max(8);
+    let open_hat_window = ((0.14 * f64::from(sample_rate)) as usize / hop).max(4);
+    let crash_window = ((0.24 * f64::from(sample_rate)) as usize / hop).max(8);
 
     let mut last_hit: [Option<usize>; BANDS] = [None; BANDS];
     let mut notes = Vec::new();
@@ -1768,7 +1915,33 @@ pub fn transcribe_drums(
         if block.is_multiple_of(32) {
             progress(block as f32 / n_blocks.max(1) as f32);
         }
-        let start_secs = block as f64 * HOP as f64 / f64::from(sample_rate);
+        let start_secs = block as f64 * hop as f64 / f64::from(sample_rate);
+        // Relative band peaks alone promote tiny leakage to a full hit on
+        // isolated tracks. Compare the first two blocks of each attack.
+        let next = (block + 1).min(n_blocks - 1);
+        let sub = energies[block][0] + energies[next][0];
+        let snap = snare_snap[block] + snare_snap[next];
+        let body = snare_body[block] + snare_body[next];
+        let bright = energies[block][4] + energies[next][4];
+        // A resonant snare can leak strongly into the sub band.
+        // Count cycles after the transient to distinguish its higher body.
+        let kick_body = || {
+            let start = ((block + 1) * hop).min(mono.len());
+            let end = ((block + 4) * hop).min(mono.len());
+            let mut low = OnePoleState::new(sample_rate, 120.);
+            let mut low2 = OnePoleState::new(sample_rate, 100.);
+            let mut dc = OnePoleState::new(sample_rate, 40.);
+            let mut sign = 0.;
+            let mut crossings = 0;
+            for &x in &mono[start..end] {
+                let y = low2.step(low.step(x - dc.step(x)));
+                if y * sign < 0. {
+                    crossings += 1;
+                }
+                sign = y;
+            }
+            crossings <= 9
+        };
         // 1. Kick (36)
         if is_band_peak(
             &flux,
@@ -1779,7 +1952,10 @@ pub fn transcribe_drums(
             thresh,
             last_hit[0],
             refract[0],
-        ) {
+        ) && sub > snap * 3.0
+            && sub > body * 0.35
+            && kick_body()
+        {
             last_hit[0] = Some(block);
             let ratio = (flux[block][0] / local_peaks[block][0]).sqrt();
             notes.push(drum_hit(36, ratio, start_secs, 0.14));
@@ -1792,11 +1968,14 @@ pub fn transcribe_drums(
             2,
             local_peaks[block][2],
             means[2],
-            thresh * 1.05,
+            // The body/snap test below rejects cross-band leakage, so
+            // allow softer snare transients under a loud backbeat.
+            thresh * 0.85,
             last_hit[2],
             refract[2],
         ) && snare_snap[block] > 1e-7
-            && snare_body[block] > snare_snap[block] * 0.08
+            && body > snap * 0.18
+            && snap > sub * 0.015
         {
             last_hit[2] = Some(block);
             let ratio = (flux[block][2] / local_peaks[block][2]).sqrt();
@@ -1817,6 +1996,7 @@ pub fn transcribe_drums(
             refract[1],
         ) && snare_snap[block] < energies[block][1] * 0.5
             && flux[block][1] > flux[block][0] * 0.5
+            && energies[block][1] > energies[block][0] * 0.35
         {
             last_hit[1] = Some(block);
             let ratio = (flux[block][1] / local_peaks[block][1]).sqrt();
@@ -1858,14 +2038,25 @@ pub fn transcribe_drums(
             thresh * 0.95,
             last_hit[4],
             refract[4],
-        ) {
+        ) && bright > sub * 0.00055
+            && (sub > 10. * snap || bright > snap * 0.23)
+        {
+            // A snare produces broad-band noise. Require the bright
+            // transient to decay faster than its body, or dominate it.
+            let tail = (block + 3).min(n_blocks - 1);
+            if body > snap * 0.5
+                && sub < 10. * snap
+                && energies[tail][4] * body > 1.1 * bright * snare_body[tail]
+            {
+                continue;
+            }
             last_hit[4] = Some(block);
             let ratio = (flux[block][4] / local_peaks[block][4]).sqrt();
             // Open vs closed from the MEDIAN hat-band energy over
             // +60..140 ms (a single tail block is noise-dominated and
             // lands on the next 16th hat in dense patterns).
             let open_start =
-                block + ((0.06 * f64::from(sample_rate)) / HOP as f64).round() as usize;
+                block + ((0.06 * f64::from(sample_rate)) / hop as f64).round() as usize;
             let open_end = (block + open_hat_window).min(n_blocks - 1);
             let open = if open_start < open_end {
                 let mut tail: Vec<f32> = energies[open_start..=open_end]
@@ -2165,6 +2356,7 @@ mod basic_pitch_impl {
             let mut onset_all: Vec<f32> = Vec::new();
             let mut contour_all: Vec<f32> = Vec::new();
             let mut frame_times: Vec<f64> = Vec::new();
+            let needs_contour = DecodeOptions::for_stem(kind).extract_pitch_bend;
             let mut has_contour = false;
             let mut total_frames = 0_usize;
             let mut window_start = 0_usize;
@@ -2204,11 +2396,13 @@ mod basic_pitch_impl {
                     // Zero-fill invalid/missing contour windows so frame
                     // alignment is preserved (one bad window must not kill
                     // bends for the whole song).
-                    match valid_contour {
-                        Some(c) => {
-                            contour_all.extend_from_slice(&c[frame * 264..(frame + 1) * 264]);
+                    if needs_contour {
+                        match valid_contour {
+                            Some(c) => {
+                                contour_all.extend_from_slice(&c[frame * 264..(frame + 1) * 264]);
+                            }
+                            None => contour_all.extend(std::iter::repeat_n(0.0_f32, 264)),
                         }
-                        None => contour_all.extend(std::iter::repeat_n(0.0_f32, 264)),
                     }
                     // Sample-accurate time: window start + frame offset,
                     // minus the 3840-sample left pad. Without this, stitching

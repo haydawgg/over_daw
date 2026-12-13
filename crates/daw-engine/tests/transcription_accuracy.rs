@@ -66,13 +66,16 @@ fn render_tonal(notes: &[RefNote], seconds: f64, harmonics: usize) -> AudioBuffe
 }
 
 /// Deterministic white noise (LCG).
-fn noise(seed: &mut u64) -> f64 {
+fn noise(seed: &mut u64, centered: bool) -> f64 {
     *seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-    ((*seed >> 33) as f64 / f64::from(u32::MAX >> 1)) - 1.0
+    ((*seed >> 33) as f64 * if centered { 2.0 } else { 1.0 } / f64::from(u32::MAX >> 1)) - 1.0
 }
 
 /// Kick (36), snare (38), closed hat (42) at the given times.
 fn render_drums(hits: &[(u8, f64)], seconds: f64) -> AudioBuffer {
+    drum_audio(hits, seconds, true)
+}
+fn drum_audio(hits: &[(u8, f64)], seconds: f64, centered: bool) -> AudioBuffer {
     let len = (seconds * f64::from(SR)) as usize;
     let mut out = vec![0.0_f32; len];
     let mut seed = 7_u64;
@@ -95,13 +98,14 @@ fn render_drums(hits: &[(u8, f64)], seconds: f64) -> AudioBuffer {
                     phase.sin() * (-t * 12.0).exp() * 0.9
                 }
                 38 => {
-                    (noise(&mut seed) * 0.6 + (2.0 * std::f64::consts::PI * 190.0 * t).sin() * 0.4)
+                    (noise(&mut seed, centered) * 0.6
+                        + (2.0 * std::f64::consts::PI * 190.0 * t).sin() * 0.4)
                         * (-t * 25.0).exp()
                         * 0.6
                 }
                 _ => {
                     // First-difference high-pass of noise: bright, short.
-                    let x = noise(&mut seed);
+                    let x = noise(&mut seed, centered);
                     let y = x - hp_prev.0 + 0.5 * hp_prev.1;
                     hp_prev = (x, y);
                     y * (-t * 80.0).exp() * 0.25
@@ -265,7 +269,7 @@ fn melody(base: u8, count: usize) -> Vec<RefNote> {
             pitch: base + steps[i % steps.len()],
             start: 0.25 + i as f64 * 0.5,
             end: 0.25 + i as f64 * 0.5 + 0.4,
-            velocity: 60 + (i as u8 * 9) % 60,
+            velocity: 60 + ((i % 60) * 9 % 60) as u8,
         })
         .collect()
 }
@@ -284,6 +288,132 @@ fn monophonic_lead_line() {
     let (s, secs) = melodic(StemKind::Other, &notes, 7.5, 4);
     report("lead (synthetic)", &s, secs, 7.5);
     assert!(s.f1 >= 0.9 && s.onset_err_ms < 20.0, "{s:?}");
+}
+
+#[test]
+fn register_strum_and_close_intervals() {
+    for shift in [-12i16, 0, 12] {
+        let mut notes = piano_chords();
+        for note in &mut notes {
+            note.pitch = (note.pitch as i16 + shift) as u8;
+        }
+        let (s, t) = melodic(StemKind::Piano, &notes, 6.5, 5);
+        report(&format!("triads {shift}"), &s, t, 6.5);
+        assert_eq!(s.matches, 18);
+        assert!(s.precision >= 0.8);
+    }
+    for (name, kind, chords, delay) in [
+        (
+            "strum",
+            StemKind::Guitar,
+            vec![
+                vec![40, 47, 52, 56, 59, 64],
+                vec![45, 52, 57, 61, 64],
+                vec![50, 57, 62, 66],
+                vec![43, 47, 50, 55, 59, 67],
+            ],
+            0.015,
+        ),
+        (
+            "seconds",
+            StemKind::Piano,
+            vec![vec![60, 61], vec![63, 64], vec![66, 67]],
+            0.0,
+        ),
+        (
+            "vocal repeats",
+            StemKind::Vocals,
+            vec![vec![60], vec![60], vec![62], vec![64]],
+            0.0,
+        ),
+    ] {
+        let mut notes = vec![];
+        for (i, chord) in chords.iter().enumerate() {
+            for (j, &pitch) in chord.iter().enumerate() {
+                let start = 0.25 + i as f64 + j as f64 * delay;
+                notes.push(RefNote {
+                    pitch,
+                    start,
+                    end: start + 0.8,
+                    velocity: 90,
+                });
+            }
+        }
+        let (s, t) = melodic(kind, &notes, 4.5, 5);
+        report(name, &s, t, 4.5);
+        assert!(s.recall >= 0.9 && s.precision >= 0.8, "{name} {s:?}");
+    }
+}
+
+#[test]
+#[cfg(not(feature = "onnx"))]
+fn mixed_song_import_preserves_isolated_review_sources() {
+    use daw_engine::{AudioSource, TranscriptionMode};
+    let dir = tempfile::tempdir().unwrap();
+    let notes = melody(64, 8);
+    let mut song = render_tonal(&notes, 4.5, 4);
+    let hits: Vec<_> = (0..8)
+        .map(|i| (if i % 2 == 0 { 36 } else { 38 }, 0.25 + i as f64 * 0.5))
+        .collect();
+    let drums = render_drums(&hits, 4.5);
+    for (s, d) in song.channels[0].iter_mut().zip(&drums.channels[0]) {
+        *s += 0.5 * d;
+    }
+    let path = dir.path().join("mix.wav");
+    write_wav(&path, &song);
+    let result = import_file(AudioSource::File(path), TranscriptionMode::SixStemHybrid);
+    let mix = result.source_audio.unwrap();
+    let drum_source = &mix.stems[&StemKind::Drums];
+    assert_eq!(mix.samples.len(), drum_source.samples.len());
+    assert_ne!(&mix.samples[..], &drum_source.samples[..]);
+    let pitched: Vec<_> = result
+        .stems
+        .iter()
+        .filter(|s| !s.is_drum)
+        .flat_map(|s| s.notes.iter().copied())
+        .collect();
+    let scored = score(&notes, &pitched, false);
+    println!(
+        "mixed lead {} matched, {} extras",
+        scored.matches,
+        pitched.len() - scored.matches
+    );
+    assert_eq!(scored.matches, notes.len());
+    assert!(pitched.len() - scored.matches <= 12);
+}
+
+#[test]
+fn drum_isolation_and_simultaneous_hits() {
+    for pitches in [&[36u8][..], &[38], &[42], &[36, 42], &[38, 42]] {
+        let hits: Vec<_> = (0..8)
+            .flat_map(|i| pitches.iter().map(move |&p| (p, 0.25 + i as f64 * 0.5)))
+            .collect();
+        let refs: Vec<_> = hits
+            .iter()
+            .map(|&(pitch, start)| RefNote {
+                pitch,
+                start,
+                end: start + 0.1,
+                velocity: 90,
+            })
+            .collect();
+        let input = render_drums(&hits, 4.5);
+        let mix = daw_engine::audio_to_midi::ingest::prepare_for_separation(&input).unwrap();
+        for audio in [&input, &mix] {
+            let notes =
+                transcribe_drums(audio, &Default::default(), &AtomicBool::new(false), &|_| {})
+                    .unwrap();
+            let s = score(&refs, &notes, true);
+            println!(
+                "{pitches:?} {} Hz {} hits, {} matched, {} extra",
+                audio.sample_rate,
+                hits.len(),
+                s.matches,
+                notes.len() - s.matches
+            );
+            assert!(s.recall >= 0.93 && s.precision >= if pitches == [38] { 0.66 } else { 0.875 });
+        }
+    }
 }
 
 fn piano_chords() -> Vec<RefNote> {
@@ -326,7 +456,7 @@ fn drum_pattern_and_tempo() {
             hits.push((38, t0 + beat));
         }
     }
-    let audio = render_drums(&hits, 9.0);
+    let audio = drum_audio(&hits, 9.0, false);
     let reference: Vec<RefNote> = hits
         .iter()
         .map(|&(pitch, at)| RefNote {
@@ -363,7 +493,7 @@ fn drum_pattern_and_tempo() {
     );
     let tempo = estimate_tempo_and_phase(&audio);
     println!("  tempo estimate: {tempo:?} (truth 120 BPM, phase 0.5 s)");
-    assert!(s.recall >= 0.9 && s.f1 >= 0.75, "{s:?}");
+    assert!(s.recall >= 0.98 && s.f1 >= 0.97, "{s:?}");
     if let Some((bpm, _)) = tempo {
         let err = (bpm - 120.0)
             .abs()
@@ -429,6 +559,52 @@ fn paired_recording() {
         &score(&refs, &result.stems[0].notes, false),
         started.elapsed().as_secs_f64(),
         audio.duration_secs(),
+    );
+    use daw_engine::audio_to_midi::{
+        PipelineConfig, SeparatorBackend,
+        worker::{PipelineProgress, Quality, spawn_pipeline_with_quality},
+    };
+    let started = Instant::now();
+    let (rx, _cancel) = spawn_pipeline_with_quality(
+        PipelineConfig {
+            source: source.clone(),
+            mode: TranscriptionMode::SingleInstrument(StemKind::Piano),
+            enabled_stems: vec![StemKind::Piano],
+            backend: SeparatorBackend::LocalOnnx,
+            transcription: TranscriptionConfig::import_defaults(StemKind::Piano),
+            audio_staging_dir: None,
+            prune_out_of_key_bleed: false,
+        },
+        Quality::CrossCheck,
+    )
+    .unwrap();
+    let verified = loop {
+        match rx.recv().unwrap() {
+            PipelineProgress::Ready(result) => break result,
+            PipelineProgress::Error(error) => panic!("{error}"),
+            PipelineProgress::Cancelled => panic!("unexpected cancellation"),
+            _ => {}
+        }
+    };
+    let notes = &verified.stems[0].notes;
+    assert_eq!(notes.len(), result.stems[0].notes.len());
+    report(
+        "cross-check result",
+        &score(&refs, notes, false),
+        started.elapsed().as_secs_f64(),
+        audio.duration_secs(),
+    );
+    let (confirmed, flagged): (Vec<_>, Vec<_>) = notes
+        .iter()
+        .copied()
+        .partition(|n| n.confidence.unwrap_or(0.) >= 0.5);
+    println!(
+        "Cross-check {} supported (precision {:.2}), {} flagged (precision {:.2}), velocity r {:.2}",
+        confirmed.len(),
+        score(&refs, &confirmed, false).precision,
+        flagged.len(),
+        score(&refs, &flagged, false).precision,
+        score(&refs, notes, false).velocity_corr
     );
     let model = local_melodic_transcriber_box();
     for (onset_threshold, frame_threshold) in [(0.38, 0.25), (0.6, 0.25), (0.6, 0.5)] {
@@ -819,7 +995,73 @@ fn labelled_recording() {
         other => panic!("unknown OVERDAW_MODE {other}"),
     };
     let started = Instant::now();
-    let result = import_file(source, mode);
+    let result = import_file(source.clone(), mode);
+    if std::env::var_os("OVERDAW_COMPARE").is_some() {
+        use daw_engine::audio_to_midi::{
+            PipelineConfig, SeparatorBackend,
+            worker::{PipelineProgress, Quality, spawn_pipeline_with_quality},
+        };
+        let base: Vec<_> = result
+            .stems
+            .iter()
+            .filter(|s| !s.is_drum)
+            .flat_map(|s| s.notes.iter().copied())
+            .collect();
+        report(
+            "standard",
+            &score(&melodic, &base, false),
+            started.elapsed().as_secs_f64(),
+            secs,
+        );
+        let now = Instant::now();
+        let (rx, _cancel) = spawn_pipeline_with_quality(
+            PipelineConfig {
+                source,
+                mode,
+                enabled_stems: StemKind::ALL.to_vec(),
+                backend: SeparatorBackend::LocalOnnx,
+                transcription: TranscriptionConfig::import_defaults(
+                    mode.direct_kind().unwrap_or(StemKind::Other),
+                ),
+                audio_staging_dir: None,
+                prune_out_of_key_bleed: false,
+            },
+            Quality::CrossCheck,
+        )
+        .unwrap();
+        loop {
+            match rx.recv().unwrap() {
+                PipelineProgress::Ready(v) => {
+                    let notes: Vec<_> = v
+                        .stems
+                        .iter()
+                        .filter(|s| !s.is_drum)
+                        .flat_map(|s| s.notes.iter().copied())
+                        .collect();
+                    println!(
+                        "{} controls {} {:?}",
+                        audio_path.display(),
+                        v.stems
+                            .iter()
+                            .map(|s| s.control_events.len())
+                            .sum::<usize>(),
+                        v.warnings
+                    );
+                    report(
+                        "cross-check",
+                        &score(&melodic, &notes, false),
+                        now.elapsed().as_secs_f64(),
+                        secs,
+                    );
+                    assert!(!v.warnings.iter().any(|s| s.contains("CREPE unavailable")));
+                    return;
+                }
+                PipelineProgress::Error(e) => panic!("{e}"),
+                PipelineProgress::Cancelled => panic!("cancelled"),
+                _ => {}
+            }
+        }
+    }
     let elapsed = started.elapsed().as_secs_f64();
     let name = audio_path
         .file_stem()
@@ -962,5 +1204,72 @@ fn labelled_recording() {
             "{name}: {} drum hits with no drum reference",
             estimated_drums.len()
         );
+    }
+}
+
+#[test]
+#[ignore = "Long-running file pipeline stress test"]
+fn long_performance() {
+    use daw_engine::{
+        AudioSource, TranscriptionMode,
+        audio_to_midi::{
+            PipelineConfig, SeparatorBackend,
+            review::Samples,
+            worker::{PipelineProgress, Quality, spawn_pipeline_with_quality},
+        },
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("long.wav");
+    let mut notes = melody(60, 600);
+    for n in &mut notes {
+        n.start -= 0.25;
+        n.end -= 0.25;
+    }
+    write_wav(&path, &render_tonal(&notes, 300., 4));
+    let start = Instant::now();
+    let (rx, _cancel) = spawn_pipeline_with_quality(
+        PipelineConfig {
+            source: AudioSource::File(path),
+            mode: TranscriptionMode::SingleInstrument(StemKind::Other),
+            enabled_stems: vec![StemKind::Other],
+            backend: SeparatorBackend::LocalOnnx,
+            transcription: TranscriptionConfig::import_defaults(StemKind::Other),
+            audio_staging_dir: None,
+            prune_out_of_key_bleed: false,
+        },
+        Quality::CrossCheck,
+    )
+    .unwrap();
+    loop {
+        match rx.recv().unwrap() {
+            PipelineProgress::Ready(result) => {
+                assert!(matches!(
+                    result.source_audio.as_ref().unwrap().samples,
+                    Samples::File(_)
+                ));
+                let estimated = &result.stems[0].notes;
+                let metrics = score(&notes, estimated, false);
+                report(
+                    "five minutes",
+                    &metrics,
+                    start.elapsed().as_secs_f64(),
+                    300.,
+                );
+                assert!(metrics.f1 > 0.95);
+                for boundary in (30..300).step_by(30) {
+                    let hits: Vec<_> = estimated
+                        .iter()
+                        .filter(|n| (n.start_secs - boundary as f64).abs() <= ONSET_TOL)
+                        .collect();
+                    assert_eq!(hits.len(), 1, "at {boundary}");
+                    assert_eq!(hits[0].pitch, notes[boundary * 2].pitch);
+                    assert!(hits[0].confidence.unwrap() >= 0.5);
+                }
+                break;
+            }
+            PipelineProgress::Error(e) => panic!("{e}"),
+            PipelineProgress::Cancelled => panic!("cancelled"),
+            _ => {}
+        }
     }
 }

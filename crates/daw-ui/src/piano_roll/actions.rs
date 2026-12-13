@@ -1,6 +1,41 @@
 use super::*;
 
 impl PianoRollView {
+    pub(super) fn capture_groove(&mut self, project: &Project, track: u64, id: u64) {
+        let Some(clip) = project.clip(track, id) else {
+            return;
+        };
+        let meter = project.signature_map();
+        let step = u64::from(daw_core::PPQ) / 4;
+        let mut bins = Vec::<Vec<i64>>::new();
+        for note in &clip.notes {
+            if !self.selected_notes.is_empty() && !self.selected_notes.contains(&note.id) {
+                continue;
+            }
+            let t = clip.start_tick.saturating_add(note.start_tick);
+            let nearest = meter.snap(t, GridDivision::Sixteenth);
+            let slot = ((nearest - meter.bar_tick(meter.bar_index(nearest))) / step) as usize;
+            if slot >= 256 {
+                continue;
+            }
+            if bins.len() <= slot {
+                bins.resize_with(slot + 1, Vec::new);
+            }
+            bins[slot].push(
+                (t as i128 - nearest as i128).clamp(-i128::from(step / 2), i128::from(step / 2))
+                    as i64,
+            );
+        }
+        self.groove = bins
+            .into_iter()
+            .map(|mut v| {
+                v.sort_unstable();
+                v.get(v.len() / 2).copied().unwrap_or(0)
+            })
+            .collect();
+        self.groove_strength = 1.;
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn apply_note_action(
         &mut self,
@@ -67,7 +102,18 @@ impl PianoRollView {
                 let mut moved = 0;
                 for (id, start, pitch) in &targets {
                     let tick = origin.saturating_add(*start);
-                    let raw_snapped = if use_swing {
+                    let raw_snapped = if self.groove_strength > 0.
+                        && !self.groove.is_empty()
+                        && (self.snap == GridDivision::Sixteenth || snap_step <= 1)
+                    {
+                        let grid = meter.snap(tick, GridDivision::Sixteenth);
+                        let slot = (grid - meter.bar_tick(meter.bar_index(grid)))
+                            / (u64::from(daw_core::PPQ) / 4);
+                        let offset = self.groove.get(slot as usize).copied().unwrap_or(0);
+                        grid.saturating_add_signed(
+                            (offset as f32 * self.groove_strength).round() as i64
+                        )
+                    } else if use_swing {
                         let bar = meter.bar_index(tick);
                         let base = meter.bar_tick(bar);
                         base.saturating_add(snap_tick_with_swing(tick - base, step, self.swing))

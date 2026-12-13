@@ -958,6 +958,39 @@ fn quantize_snaps_selected_note_starts_and_resize_moves_all_selected() {
 }
 
 #[test]
+fn captured_groove_applies_the_recorded_offset() {
+    let mut editor = Editor::new();
+    let (track, clip) = (editor.track, editor.clip);
+    editor
+        .project
+        .add_note(track, clip, 60, 100, 268, 120)
+        .unwrap();
+    editor.view.capture_groove(&editor.project, track, clip);
+    assert_eq!(editor.view.groove, vec![0, 28]);
+    editor
+        .project
+        .add_note(track, clip, 64, 100, 240, 120)
+        .unwrap();
+    editor.frame(vec![]);
+    editor.frame(vec![egui::Event::Key {
+        key: egui::Key::Q,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    }]);
+    assert!(
+        editor
+            .project
+            .clip(track, clip)
+            .unwrap()
+            .notes
+            .iter()
+            .all(|n| n.start_tick == 268)
+    );
+}
+
+#[test]
 fn quantize_applies_swing_on_sixteenth_grids_only() {
     let mut editor = Editor::new();
     let (track, clip) = (editor.track, editor.clip);

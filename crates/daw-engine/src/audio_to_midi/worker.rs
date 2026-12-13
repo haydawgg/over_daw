@@ -87,8 +87,23 @@ pub enum PipelineProgress {
     Error(String),
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Quality {
+    Fast,
+    #[default]
+    Standard,
+    CrossCheck,
+}
+
 pub fn spawn_pipeline(
     config: PipelineConfig,
+) -> Result<(Receiver<PipelineProgress>, Arc<AtomicBool>)> {
+    spawn_pipeline_with_quality(config, Quality::Standard)
+}
+
+pub fn spawn_pipeline_with_quality(
+    config: PipelineConfig,
+    quality: Quality,
 ) -> Result<(Receiver<PipelineProgress>, Arc<AtomicBool>)> {
     let (sender, receiver) = channel::<PipelineProgress>();
     let cancel = Arc::new(AtomicBool::new(false));
@@ -96,7 +111,7 @@ pub fn spawn_pipeline(
     std::thread::Builder::new()
         .name("overdaw-audio-to-midi".to_owned())
         .spawn(move || {
-            let result = run_pipeline_default(&config, &worker_cancel, &sender);
+            let result = run_pipeline_default(&config, &worker_cancel, &sender, quality);
             let _ = sender.send(match result {
                 Ok(import) => PipelineProgress::Ready(Box::new(import)),
                 Err(AudioToMidiError::Cancelled) => PipelineProgress::Cancelled,
@@ -111,13 +126,17 @@ fn run_pipeline_default(
     config: &PipelineConfig,
     cancel: &AtomicBool,
     progress: &Sender<PipelineProgress>,
+    quality: Quality,
 ) -> Result<ImportResult> {
     let separator: Box<dyn super::StemSeparator> = match &config.backend {
         SeparatorBackend::Api { endpoint } => Box::new(RemoteApiSeparator::new(endpoint.clone())),
+        SeparatorBackend::LocalOnnx if quality == Quality::Fast => {
+            Box::new(super::stems::HeuristicSeparator)
+        }
         SeparatorBackend::LocalOnnx => Box::new(LocalOnnxSeparator::new()),
     };
     let melodic = local_melodic_transcriber_box();
-    run_pipeline(config, &*separator, &*melodic, cancel, progress)
+    run_pipeline_quality(config, &*separator, &*melodic, cancel, progress, quality)
 }
 
 /// A separated stem this far below the loudest one is treated as empty.
@@ -238,6 +257,24 @@ pub fn run_pipeline(
     cancel: &AtomicBool,
     progress: &Sender<PipelineProgress>,
 ) -> Result<ImportResult> {
+    run_pipeline_quality(
+        config,
+        separator,
+        melodic,
+        cancel,
+        progress,
+        Quality::Standard,
+    )
+}
+
+fn run_pipeline_quality(
+    config: &PipelineConfig,
+    separator: &dyn super::StemSeparator,
+    melodic: &dyn MelodicTranscriber,
+    cancel: &AtomicBool,
+    progress: &Sender<PipelineProgress>,
+    quality: Quality,
+) -> Result<ImportResult> {
     let send = |event: PipelineProgress| {
         let _ = progress.send(event);
     };
@@ -270,7 +307,7 @@ pub fn run_pipeline(
     }
     let mix = prepare_for_separation_with_cancel(&audio, cancel)?;
     drop(audio);
-    let source_audio = Arc::new(super::review::SourceAudio::from_mix(&mix, cancel)?);
+    let mut source_audio = super::review::SourceAudio::from_mix(&mix, cancel)?;
 
     // Batch 3: MuScriptor transcribes the full mix into GM instrument tracks
     // directly (no stem separation). The 6-stem hybrid below is the default.
@@ -317,7 +354,7 @@ pub fn run_pipeline(
             super::extract_tempo_points(&mix, b, beat_phase_secs, 4)
         });
         return Ok(ImportResult {
-            source_audio: Some(source_audio),
+            source_audio: Some(Arc::new(source_audio)),
             title,
             bpm,
             beat_phase_secs,
@@ -414,13 +451,16 @@ pub fn run_pipeline(
                 TranscriptionConfig::import_defaults(kind),
             )
         };
-        let prepared_owned;
-        let prepared: &AudioBuffer = if kind == StemKind::Drums {
-            audio
+        let prepared_owned = if kind == StemKind::Drums || silent {
+            None
         } else {
-            prepared_owned = prepare_for_transcription_with_cancel(audio, cancel)?;
-            &prepared_owned
+            Some(prepare_for_transcription_with_cancel(audio, cancel)?)
         };
+        let prepared = prepared_owned.as_ref().unwrap_or(audio);
+        if direct.is_some() {
+            source_audio.settings =
+                Some((quality, settings, config.mode == TranscriptionMode::Melody));
+        }
         let mut output = if silent {
             super::transcribe::MelodicOutput {
                 notes: Vec::new(),
@@ -428,12 +468,20 @@ pub fn run_pipeline(
                 warning: None,
             }
         } else {
-            transcribe_stem_detailed(kind, prepared, melodic, &settings, cancel, &|frac| {
-                send(PipelineProgress::TranscribingStem(kind, frac));
-            })?
+            detect(
+                quality,
+                kind,
+                prepared,
+                melodic,
+                &settings,
+                cancel,
+                &|frac| {
+                    send(PipelineProgress::TranscribingStem(kind, frac));
+                },
+            )?
         };
         if kind == StemKind::Drums {
-            drum_label = Some(if output.warning.is_some() {
+            drum_label = Some(if quality == Quality::Fast || output.warning.is_some() {
                 "DSP drums"
             } else {
                 "OaF drums (ONNX)"
@@ -461,9 +509,24 @@ pub fn run_pipeline(
         if kind == StemKind::Vocals {
             output.notes = super::transcribe::consolidate_sung_notes(
                 std::mem::take(&mut output.notes),
-                &prepared.mono(),
+                &prepared.channels[0],
                 prepared.sample_rate,
             );
+        }
+        if quality == Quality::CrossCheck
+            && let Some(warning) = super::expression::refine(kind, prepared, &mut output, cancel)?
+        {
+            send(PipelineProgress::Warning(warning.clone()));
+            warnings.push(warning);
+        }
+        if direct.is_none() && !silent {
+            // Save the detector input while it is available, even for MIDI-only imports.
+            let mut isolated = match prepared_owned {
+                Some(mono) => super::review::SourceAudio::from_mono(mono, cancel)?,
+                None => super::review::SourceAudio::from_mix(audio, cancel)?,
+            };
+            isolated.settings = Some((quality, settings, false));
+            source_audio.stems.insert(kind, Arc::new(isolated));
         }
         let profile = StemProfile::analyze(audio, &output.notes);
         let role = InstrumentRole::classify(kind, &profile);
@@ -603,6 +666,14 @@ pub fn run_pipeline(
 
     check_cancelled(cancel)?;
     if direct.is_none() {
+        if quality == Quality::CrossCheck || separator.uses_overlapping_bands() {
+            let copies = super::musical::collapse_band_copies(&mut transcriptions);
+            if copies > 0 {
+                warnings.push(format!(
+                    "Filtered {copies} notes repeated across three or more stems."
+                ));
+            }
+        }
         let removed = super::musical::remove_stem_bleed(&mut transcriptions);
         if removed > 0 {
             warnings.push(format!(
@@ -661,22 +732,158 @@ pub fn run_pipeline(
     });
 
     Ok(ImportResult {
-        source_audio: Some(source_audio),
+        source_audio: Some(Arc::new(source_audio)),
         title,
         bpm,
         beat_phase_secs,
         duration_secs,
         stems: transcriptions,
         separator_label,
-        transcriber_label: match drum_label {
-            Some(label) if enabled.len() == 1 => label.to_owned(),
-            Some(label) => format!("{} + {label}", melodic.effective_label()),
-            None => melodic.effective_label(),
+        transcriber_label: match quality {
+            Quality::Fast => "Fast local DSP".to_owned(),
+            Quality::CrossCheck => format!(
+                "{} + DSP cross-check",
+                if enabled.len() == 1 && drum_label.is_some() {
+                    drum_label.unwrap_or_default().to_owned()
+                } else {
+                    melodic.effective_label()
+                }
+            ),
+            Quality::Standard => match drum_label {
+                Some(label) if enabled.len() == 1 => label.to_owned(),
+                Some(label) => format!("{} + {label}", melodic.effective_label()),
+                None => melodic.effective_label(),
+            },
         },
         detected_key,
         tempo_points,
         warnings,
     })
+}
+
+/// Compare a second, half-hop-shifted spectral pass with the primary
+/// detector. Disagreement flags a note for review instead of deleting it.
+pub(super) fn detect(
+    quality: Quality,
+    kind: StemKind,
+    audio: &AudioBuffer,
+    model: &dyn MelodicTranscriber,
+    settings: &TranscriptionConfig,
+    cancel: &AtomicBool,
+    progress: &dyn Fn(f32),
+) -> Result<super::MelodicOutput> {
+    use super::transcribe::{MelodicOutput, SpectralMelodicTranscriber, transcribe_drums};
+    let dsp = settings.relative_to(
+        TranscriptionConfig::import_defaults(kind),
+        TranscriptionConfig::default(),
+    );
+    let local = |input: &AudioBuffer, cb: &dyn Fn(f32)| {
+        if kind == StemKind::Drums {
+            Ok(MelodicOutput {
+                notes: transcribe_drums(input, &dsp, cancel, cb)?,
+                ..Default::default()
+            })
+        } else {
+            transcribe_stem_detailed(kind, input, &SpectralMelodicTranscriber, &dsp, cancel, cb)
+        }
+    };
+    if quality == Quality::Fast {
+        return local(audio, progress);
+    }
+    let scale = if quality == Quality::CrossCheck {
+        0.65
+    } else {
+        1.
+    };
+    let mut out = transcribe_stem_detailed(kind, audio, model, settings, cancel, &|f| {
+        progress(scale * f)
+    })?;
+    if quality == Quality::CrossCheck && !out.notes.is_empty() {
+        check_cancelled(cancel)?;
+        let pad = if kind == StemKind::Drums {
+            audio.sample_rate as usize * 128 / 22050
+        } else {
+            256
+        };
+        let rate = audio.sample_rate.max(1) as usize;
+        let offset = pad as f64 / rate as f64;
+        let mut check = MelodicOutput::default();
+        // Only the secondary pass is chunked. Keep one second of context
+        // on each side and assign each attack to exactly one core window.
+        let size = 30 * rate;
+        for core in (0..audio.frames()).step_by(size) {
+            check_cancelled(cancel)?;
+            let from = core.saturating_sub(rate);
+            let stop = (core + size).min(audio.frames());
+            let to = (stop + rate).min(audio.frames());
+            let mut samples = vec![0.; pad + to - from];
+            for channel in &audio.channels {
+                for (dst, src) in samples[pad..].iter_mut().zip(&channel[from..to]) {
+                    *dst += src / audio.channels.len() as f32;
+                }
+            }
+            let shifted = AudioBuffer::new(audio.sample_rate, vec![samples]);
+            let part = local(&shifted, &|f| {
+                progress(
+                    scale
+                        + (1. - scale) * (core as f32 + f * (stop - core) as f32)
+                            / audio.frames() as f32,
+                )
+            })?;
+            for mut n in part.notes {
+                n.start_secs += from as f64 / rate as f64;
+                n.end_secs += from as f64 / rate as f64;
+                let at = (n.start_secs - offset) * rate as f64;
+                if (core == 0 || at >= core as f64) && at < stop as f64 {
+                    check.notes.push(n);
+                }
+            }
+        }
+        check
+            .notes
+            .sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
+        let mut used = vec![false; check.notes.len()];
+        for n in &mut out.notes {
+            let at = n.start_secs + offset;
+            let first = check.notes.partition_point(|m| m.start_secs < at - 0.05);
+            let support = check.notes[first..]
+                .iter()
+                .enumerate()
+                .take_while(|(_, m)| m.start_secs <= at + 0.05)
+                .filter(|(i, m)| !used[first + i] && m.pitch == n.pitch)
+                .min_by(|(_, a), (_, b)| {
+                    (a.start_secs - at)
+                        .abs()
+                        .total_cmp(&(b.start_secs - at).abs())
+                });
+            let strength = n.confidence.unwrap_or(0.5);
+            if let Some((i, m)) = support {
+                used[first + i] = true;
+                let attack = (1. - (m.start_secs - at).abs() / 0.05) as f32;
+                let duration = (m.duration_secs().min(n.duration_secs())
+                    / m.duration_secs().max(n.duration_secs()).max(0.001))
+                    as f32;
+                n.confidence = Some(0.5 + 0.5 * strength * (0.6 + 0.2 * attack + 0.2 * duration));
+                n.velocity = ((3 * u16::from(n.velocity) + u16::from(m.velocity) + 2) / 4) as u8;
+            } else {
+                // Strong original evidence can stand alone, especially
+                // when dense chords mask quiet strings in the DSP pass.
+                n.confidence = Some(strength * 0.85);
+            }
+        }
+        if kind == StemKind::Piano
+            && audio.sample_rate == 22050
+            && let [mono] = audio.channels.as_slice()
+        {
+            out.notes
+                .sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
+            let ends: Vec<_> = out.notes.iter().map(|n| n.end_secs).collect();
+            super::transcribe::follow_piano_releases(&mut out.notes, mono, cancel)?;
+            super::expression::pedal(&mut out, &ends);
+        }
+    }
+    progress(1.);
+    Ok(out)
 }
 
 pub fn apply_result(
@@ -898,6 +1105,45 @@ mod tests {
     }
 
     #[test]
+    fn cross_check_keeps_primary_timings_and_scores_support() {
+        let cancel = AtomicBool::new(false);
+        let model = SpectralMelodicTranscriber;
+        let audio = AudioBuffer::new(
+            22050,
+            vec![
+                (0..22050)
+                    .map(|i| (i as f32 * 440. * std::f32::consts::TAU / 22050.).sin() * 0.6)
+                    .collect(),
+            ],
+        );
+        let run = |quality| {
+            detect(
+                quality,
+                StemKind::Piano,
+                &audio,
+                &model,
+                &TranscriptionConfig::import_defaults(StemKind::Piano),
+                &cancel,
+                &|_| {},
+            )
+            .unwrap()
+            .notes
+        };
+        let base = run(Quality::Standard);
+        let verified = run(Quality::CrossCheck);
+        assert_eq!(base.len(), verified.len());
+        assert!(
+            verified
+                .iter()
+                .any(|n| n.pitch == 69 && n.confidence.unwrap() >= 0.5)
+        );
+        for (a, b) in base.iter().zip(verified) {
+            assert_eq!((a.pitch, a.start_secs), (b.pitch, b.start_secs));
+            assert!(b.end_secs >= a.end_secs);
+        }
+    }
+
+    #[test]
     fn pipeline_runs_end_to_end_and_reports_ready() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("beat.wav");
@@ -913,6 +1159,9 @@ mod tests {
             &tx,
         )
         .unwrap();
+        let source = result.source_audio.as_ref().unwrap();
+        assert!(source.stems.contains_key(&StemKind::Other));
+        assert!(source.stems.contains_key(&StemKind::Drums));
         // Batch 1 may also split "Other" into pad + lead layers.
         assert!(
             result.stems.len() == 2 || result.stems.len() == 3,

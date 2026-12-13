@@ -1,4 +1,4 @@
-//! In-memory review source and clip-local analysis. No source file or project
+//! Review source and clip-local analysis. No source file or project
 //! media is written. The review owns this snapshot until commit or discard.
 use super::{
     AudioBuffer, ImportResult, InstrumentRole, Result, StemKind, StemProfile, StemTranscription,
@@ -7,9 +7,58 @@ use super::{
 use daw_core::{AudioClip, DecodedAudio, TempoMap};
 use std::sync::{Arc, atomic::AtomicBool};
 
+/// Long review tracks live in private temporary files so inactive stems
+/// can be paged out independently. No project media is created.
+#[derive(Debug)]
+pub enum Samples {
+    Memory(Vec<f32>),
+    File(memmap2::Mmap),
+}
+
+impl Samples {
+    fn store(samples: Vec<f32>, cancel: &AtomicBool) -> Result<Self> {
+        use std::io::Write;
+        if samples.len() <= 2_000_000 {
+            return Ok(Self::Memory(samples));
+        }
+        let mut file = tempfile::tempfile()?;
+        let mut bytes = Vec::with_capacity(65536);
+        for block in samples.chunks(16384) {
+            check_cancelled(cancel)?;
+            bytes.clear();
+            for sample in block {
+                bytes.extend_from_slice(&sample.to_ne_bytes());
+            }
+            file.write_all(&bytes)?;
+        }
+        // SAFETY: the private temporary file is fully written. Its only
+        // handle is dropped here and no writer can subsequently resize it.
+        let map = unsafe { memmap2::Mmap::map(&file)? };
+        Ok(Self::File(map))
+    }
+}
+impl std::ops::Deref for Samples {
+    type Target = [f32];
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Memory(v) => v,
+            Self::File(map) => {
+                // SAFETY: all bit patterns are valid f32 values. align_to
+                // supplies a correctly aligned slice bounded by the mapping.
+                let (prefix, data, suffix) = unsafe { map.align_to::<f32>() };
+                debug_assert!(prefix.is_empty() && suffix.is_empty());
+                data
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct SourceAudio {
-    pub samples: Vec<f32>,
+    pub settings: Option<(worker::Quality, TranscriptionConfig, bool)>,
+    pub samples: Samples,
+    /// Analysis signals before playback-only refinement. Only present on the mix.
+    pub stems: std::collections::HashMap<StemKind, Arc<SourceAudio>>,
     pub rate: u32,
     /// Absolute mono peaks, one per 128 samples.
     pub peaks: Vec<f32>,
@@ -17,8 +66,12 @@ pub struct SourceAudio {
 
 impl SourceAudio {
     pub fn from_mix(mix: &AudioBuffer, cancel: &AtomicBool) -> Result<Self> {
-        let mut audio =
+        let audio =
             ingest::resample_with_cancel(mix, ingest::TRANSCRIPTION_SAMPLE_RATE, 1, Some(cancel))?;
+        Self::from_mono(audio, cancel)
+    }
+
+    pub(super) fn from_mono(mut audio: AudioBuffer, cancel: &AtomicBool) -> Result<Self> {
         let samples = audio
             .channels
             .pop()
@@ -28,7 +81,9 @@ impl SourceAudio {
             .map(|c| c.iter().fold(0f32, |peak, x| peak.max(x.abs())))
             .collect();
         Ok(Self {
-            samples,
+            settings: None,
+            stems: Default::default(),
+            samples: Samples::store(samples, cancel)?,
             rate: audio.sample_rate,
             peaks,
         })
@@ -41,7 +96,7 @@ impl SourceAudio {
             .unwrap_or_default()
     }
 
-    /// Fast, local re-analysis without a model download or a second separation.
+    /// Reuse import settings when available. Clip-only analysis stays local.
     pub fn analyze(
         &self,
         kind: StemKind,
@@ -49,6 +104,16 @@ impl SourceAudio {
         config: &TranscriptionConfig,
         cancel: &AtomicBool,
     ) -> Result<Vec<super::TranscribedNote>> {
+        Ok(self.analyze_detailed(kind, span, config, cancel)?.notes)
+    }
+
+    pub fn analyze_detailed(
+        &self,
+        kind: StemKind,
+        span: (f64, f64),
+        config: &TranscriptionConfig,
+        cancel: &AtomicBool,
+    ) -> Result<super::MelodicOutput> {
         check_cancelled(cancel)?;
         if self.rate == 0 || !span.0.is_finite() || !span.1.is_finite() {
             return Err(msg("Invalid audio selection"));
@@ -62,10 +127,42 @@ impl SourceAudio {
             return Err(msg("Empty audio selection"));
         }
         let audio = AudioBuffer::new(self.rate, vec![samples.to_vec()]);
-        let mut notes = if kind == StemKind::Drums {
-            transcribe::transcribe_drums(&audio, config, cancel, &|_| {})?
+        let mut result = if let Some((quality, _, solo)) = self.settings {
+            let model = transcribe::local_melodic_transcriber_box();
+            let mut out = worker::detect(
+                quality,
+                kind,
+                &audio,
+                model.as_ref(),
+                config,
+                cancel,
+                &|_| {},
+            )?;
+            if solo {
+                out.notes =
+                    transcribe::enforce_monophonic(out.notes, config.sanitized().min_note_secs);
+            }
+            if kind.is_melodic() {
+                super::cleanup_melodic_notes(kind, &mut out.notes, None, false);
+                out.notes
+                    .retain(|n| n.duration_secs() >= config.sanitized().min_note_secs);
+            }
+            if kind == StemKind::Vocals {
+                out.notes = transcribe::consolidate_sung_notes(out.notes, samples, self.rate);
+            }
+            if quality == worker::Quality::CrossCheck
+                && let Some(warning) = super::expression::refine(kind, &audio, &mut out, cancel)?
+            {
+                out.warning = Some(warning);
+            }
+            out
+        } else if kind == StemKind::Drums {
+            super::MelodicOutput {
+                notes: transcribe::transcribe_drums(&audio, config, cancel, &|_| {})?,
+                ..Default::default()
+            }
         } else {
-            transcribe::transcribe_stem(
+            transcribe::transcribe_stem_detailed(
                 kind,
                 &audio,
                 &transcribe::SpectralMelodicTranscriber,
@@ -74,12 +171,15 @@ impl SourceAudio {
                 &|_| {},
             )?
         };
-        for n in &mut notes {
+        for n in &mut result.notes {
             n.start_secs += span.0;
             n.end_secs = (n.end_secs + span.0).min(span.1);
         }
-        notes.retain(|n| n.end_secs > n.start_secs);
-        Ok(notes)
+        result.notes.retain(|n| n.end_secs > n.start_secs);
+        for event in &mut result.control_events {
+            event.0 = (event.0 + span.0).min(span.1);
+        }
+        Ok(result)
     }
 }
 
@@ -281,6 +381,18 @@ mod tests {
         clip.length_ticks = 5000;
         clip.loop_length_ticks = Some(1);
         assert!(clip_audio(clip, &tempo, &source, &AtomicBool::new(false)).is_err());
+    }
+
+    #[test]
+    fn large_review_samples_are_file_backed_and_cancellable() {
+        let flag = AtomicBool::new(false);
+        let mut samples = vec![0.; 2_000_001];
+        samples[2_000_000] = -0.75;
+        let mapped = Samples::store(samples, &flag).unwrap();
+        assert!(matches!(mapped, Samples::File(_)));
+        assert_eq!(mapped[2_000_000], -0.75);
+        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(Samples::store(vec![0.; 2_000_001], &flag).is_err());
     }
 
     #[test]
