@@ -360,16 +360,23 @@ impl DawApp {
                     } else if self.selected_clip.is_none() {
                         ui.vertical_centered(|ui| {
                             ui.add_space(12.0);
-                            ui.label(theme::heading("Start arranging").size(20.0));
+                            let populated = self.project.tracks.iter().any(|track| {
+                                !track.clips.is_empty() || !track.audio_clips.is_empty()
+                            });
+                            let (heading, hint) = if populated {
+                                ("Select a clip", "Pick a clip above to edit it, or add one to the selected track.")
+                            } else {
+                                ("Start arranging", "Create a clip, import audio or MIDI, or open the starter demo.")
+                            };
+                            ui.label(theme::heading(heading).size(20.0));
                             ui.add_space(2.0);
                             ui.label(
-                                egui::RichText::new("Pick a clip above, create one on the selected track, or open the starter demo.")
+                                egui::RichText::new(hint)
                                     .color(theme::palette::TEXT_MUTED),
                             );
                             ui.add_space(12.0);
                             ui.horizontal(|ui| {
-                                // Center the three buttons as a group.
-                                let width = 400.0;
+                                let width = if populated { 300.0 } else { 440.0 };
                                 ui.add_space(((ui.available_width() - width) / 2.0).max(0.0));
                                 if ui
                                     .add(theme::Button::primary("Create MIDI Clip").with_icon(theme::Icon::Plus).large())
@@ -394,7 +401,7 @@ impl DawApp {
                                 if ui.add(theme::Button::new("Import Audio or MIDI").large()).clicked() {
                                     self.files.picker = Some(FilePicker::ImportMedia);
                                 }
-                                if ui.add(theme::Button::new("Open 4-Bar Demo").large()).clicked() {
+                                if !populated && ui.add(theme::Button::new("Open 4-Bar Demo").large()).clicked() {
                                     self.request_project_action(ProjectAction::Demo, ui_time);
                                     self.rebase_frame_undo();
                                 }

@@ -1667,53 +1667,62 @@ impl DawApp {
             .open(&mut open)
             .collapsible(false)
             .default_width(410.0)
+            .default_height(610.0)
+            .min_height(340.0)
             .max_height((ctx.content_rect().height() - 80.0).max(320.0))
             .show(ctx, |ui| {
-                egui::ScrollArea::vertical()
-                    .max_height((ui.ctx().content_rect().height() - 170.0).max(180.0))
-                    .show(ui, |ui| {
-                        let mut settings_changed = false;
-                        ui.add_enabled_ui(!running, |ui| {
-                            ui.horizontal(|ui| {
-                                let stems_mode = export.mode == ExportMode::Stems;
-                                let choose = if stems_mode {
-                                    if export.destination.is_some() {
-                                        crate::theme::Button::new("Change folder…")
-                                    } else {
-                                        crate::theme::Button::primary("Choose folder…")
-                                    }
-                                } else if export.destination.is_some() {
-                                    crate::theme::Button::new("Change destination…")
-                                } else {
-                                    crate::theme::Button::primary("Choose destination…")
-                                };
-                                if ui.add(choose).clicked() {
-                                    self.files.picker = Some(if stems_mode {
-                                        FilePicker::ExportStemsFolder
-                                    } else {
-                                        FilePicker::ExportWav(export.config.effective_format())
-                                    });
-                                }
-                            });
-                            if let Some(path) = &export.destination {
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(path.display().to_string()).size(12.0),
-                                    )
-                                    .wrap(),
-                                );
+                let mut settings_changed = false;
+                ui.add_enabled_ui(!running, |ui| {
+                    ui.horizontal(|ui| {
+                        let stems_mode = export.mode == ExportMode::Stems;
+                        let choose = if stems_mode {
+                            if export.destination.is_some() {
+                                crate::theme::Button::new("Change folder…")
+                            } else {
+                                crate::theme::Button::primary("Choose folder…")
                             }
+                        } else if export.destination.is_some() {
+                            crate::theme::Button::new("Change destination…")
+                        } else {
+                            crate::theme::Button::primary("Choose destination…")
+                        };
+                        if ui.add(choose).clicked() {
+                            self.files.picker = Some(if stems_mode {
+                                FilePicker::ExportStemsFolder
+                            } else {
+                                FilePicker::ExportWav(export.config.effective_format())
+                            });
+                        }
+                    });
+                    if let Some(path) = &export.destination {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(path.display().to_string()).size(12.0),
+                            )
+                            .truncate(),
+                        ).on_hover_text(path.display().to_string());
+                    }
 
+                    // Keep the destination, duration and action visible as settings grow.
+                    let reserve = match &export.state {
+                        ExportState::Idle => 80.0,
+                        ExportState::Finished(Err(_)) => 200.0,
+                        _ => 144.0,
+                    };
+                    egui::ScrollArea::vertical()
+                        .id_salt("export_settings")
+                        .max_height((ui.available_height() - reserve).max(100.0))
+                        .show(ui, |ui| {
                             let mut stems_changed = false;
                             let mut row =
-                        |ui: &mut egui::Ui,
-                         label: &str,
-                         add: &mut dyn FnMut(&mut egui::Ui) -> bool| {
-                            ui.horizontal(|ui| {
-                                crate::theme::caption_fixed(ui, label);
-                                settings_changed |= add(ui);
-                            });
-                        };
+                                |ui: &mut egui::Ui,
+                                 label: &str,
+                                 add: &mut dyn FnMut(&mut egui::Ui) -> bool| {
+                                    ui.horizontal(|ui| {
+                                        crate::theme::caption_fixed(ui, label);
+                                        settings_changed |= add(ui);
+                                    });
+                                };
                             row(ui, "Target", &mut |ui| {
                                 let changed = crate::theme::segmented(
                                     ui,
@@ -2106,128 +2115,129 @@ impl DawApp {
                                     )
                                     .changed();
                             });
-                            let (start_tick, end_tick) = export.config.range.bounds(&self.project);
-                            let meter = self.project.signature_map();
-                            let rate = export.config.sample_rate;
-                            let tempo = self.project.tempo_map();
-                            let frames = tempo
-                                .tick_to_sample(end_tick, rate)
-                                .saturating_sub(tempo.tick_to_sample(start_tick, rate));
-                            ui.label(format!(
-                                "{} to {} · {:.2} s including tail",
-                                meter.position(start_tick),
-                                meter.position(end_tick),
-                                frames as f64 / f64::from(rate)
-                                    + f64::from(export.config.tail_secs)
-                            ));
-                            ui.add_space(8.0);
-                            crate::theme::footer(ui, |ui| {
-                                let can_export = export.destination.is_some()
-                                    && (export.mode == ExportMode::MasterMix
-                                        || !export.stem_selection.is_empty());
-                                if ui
-                                    .add_enabled(
-                                        can_export,
-                                        crate::theme::Button::primary("Export")
-                                            .large()
-                                            .min_width(110.0),
-                                    )
-                                    .on_disabled_hover_text(if export.mode == ExportMode::Stems {
-                                        "Choose a folder and at least one track first"
-                                    } else {
-                                        "Choose a destination file first"
-                                    })
-                                    .clicked()
-                                {
-                                    start = Some(false);
-                                }
-                            });
                         });
-                        if settings_changed {
-                            export.state = ExportState::Idle;
-                        }
-                        match &export.state {
-                            ExportState::Idle => {}
-                            ExportState::Rendering(_) => {
-                                ui.horizontal(|ui| {
-                                    ui.spinner();
-                                    ui.label("Rendering audio…");
-                                    if ui
-                                        .add(
-                                            crate::theme::Button::new("Cancel")
-                                                .small()
-                                                .tooltip("Stop the export; nothing is written"),
-                                        )
-                                        .clicked()
-                                    {
-                                        export
-                                            .cancel
-                                            .store(true, std::sync::atomic::Ordering::Relaxed);
-                                    }
-                                });
-                                let total = export
-                                    .progress_total
-                                    .load(std::sync::atomic::Ordering::Relaxed);
-                                if total > 0 {
-                                    let done = export
-                                        .progress_done
-                                        .load(std::sync::atomic::Ordering::Relaxed);
-                                    crate::theme::linear_progress(ui, done as f32 / total as f32);
-                                }
-                            }
-                            ExportState::Finished(Ok(summary)) => {
-                                ui.label(format!("Exported {:.2} s", summary.duration_secs));
-                                if let Some(path) = &export.destination {
-                                    ui.label(path.display().to_string());
-                                    show_folder = ui
-                                        .add(crate::theme::Button::new("Show in Folder").small())
-                                        .clicked();
-                                }
-                            }
-                            ExportState::Finished(Err(ExportError::MissingMedia(missing))) => {
-                                ui.colored_label(
-                                    ui.visuals().error_fg_color,
-                                    "Some source audio is missing",
-                                );
-                                egui::ScrollArea::vertical()
-                                    .max_height(160.0)
-                                    .show(ui, |ui| {
-                                        for item in missing {
-                                            ui.horizontal_wrapped(|ui| {
-                                                if ui
-                                                    .add(
-                                                        crate::theme::Button::new("Locate File…")
-                                                            .small(),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    self.files.picker =
-                                                        Some(FilePicker::RelinkAudio(
-                                                            PathBuf::from(&item.path),
-                                                        ));
-                                                }
-                                                ui.label(media_name(Path::new(&item.path)))
-                                                    .on_hover_text(item.to_string());
-                                            });
-                                        }
-                                    });
-                                if ui
-                                    .add(
-                                        crate::theme::Button::new(
-                                            "Export Anyway (Missing Audio Silent)",
-                                        )
-                                        .small(),
-                                    )
-                                    .clicked()
-                                {
-                                    start = Some(true);
-                                }
-                            }
-                            ExportState::Finished(Err(err)) => {
-                                ui.colored_label(ui.visuals().error_fg_color, err.to_string());
-                            }
+                    let (start_tick, end_tick) = export.config.range.bounds(&self.project);
+                    let meter = self.project.signature_map();
+                    let rate = export.config.sample_rate;
+                    let tempo = self.project.tempo_map();
+                    let frames = tempo
+                        .tick_to_sample(end_tick, rate)
+                        .saturating_sub(tempo.tick_to_sample(start_tick, rate));
+                    let minimum = if export.config.auto_plugin_tail { "at least " } else { "" };
+                    ui.label(format!(
+                        "{} to {} · {minimum}{:.2} s including tail",
+                        meter.position(start_tick),
+                        meter.position(end_tick),
+                        frames as f64 / f64::from(rate)
+                            + f64::from(export.config.tail_secs)
+                    ));
+                    ui.add_space(8.0);
+                    crate::theme::footer(ui, |ui| {
+                        let can_export = export.destination.is_some()
+                            && (export.mode == ExportMode::MasterMix
+                                || !export.stem_selection.is_empty());
+                        if ui
+                            .add_enabled(
+                                can_export,
+                                crate::theme::Button::primary("Export")
+                                    .large()
+                                    .min_width(110.0),
+                            )
+                            .on_disabled_hover_text(if export.mode == ExportMode::Stems {
+                                "Choose a folder and at least one track first"
+                            } else {
+                                "Choose a destination file first"
+                            })
+                            .clicked()
+                        {
+                            start = Some(false);
                         }
                     });
+                });
+                if settings_changed {
+                    export.state = ExportState::Idle;
+                }
+                match &export.state {
+                    ExportState::Idle => {}
+                    ExportState::Rendering(_) => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Rendering audio…");
+                            if ui
+                                .add(
+                                    crate::theme::Button::new("Cancel")
+                                        .small()
+                                        .tooltip("Stop the export; nothing is written"),
+                                )
+                                .clicked()
+                            {
+                                export
+                                    .cancel
+                                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        });
+                        let total = export
+                            .progress_total
+                            .load(std::sync::atomic::Ordering::Relaxed);
+                        if total > 0 {
+                            let done = export
+                                .progress_done
+                                .load(std::sync::atomic::Ordering::Relaxed);
+                            crate::theme::linear_progress(ui, done as f32 / total as f32);
+                        }
+                    }
+                    ExportState::Finished(Ok(summary)) => {
+                        let suffix = if export.mode == ExportMode::Stems { " total across stems" } else { "" };
+                        ui.label(format!("Exported {:.2} s{suffix}", summary.duration_secs));
+                        if export.destination.is_some() {
+                            show_folder = ui
+                                .add(crate::theme::Button::new("Show in Folder").small())
+                                .clicked();
+                        }
+                    }
+                    ExportState::Finished(Err(ExportError::MissingMedia(missing))) => {
+                        ui.colored_label(
+                            ui.visuals().error_fg_color,
+                            "Some source audio is missing",
+                        );
+                        egui::ScrollArea::vertical()
+                            .max_height((ui.available_height() - 50.0).clamp(48.0, 160.0))
+                            .show(ui, |ui| {
+                                for item in missing {
+                                    ui.horizontal_wrapped(|ui| {
+                                        if ui
+                                            .add(
+                                                crate::theme::Button::new("Locate File…")
+                                                    .small(),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.files.picker =
+                                                Some(FilePicker::RelinkAudio(
+                                                    PathBuf::from(&item.path),
+                                                ));
+                                        }
+                                        ui.label(media_name(Path::new(&item.path)))
+                                            .on_hover_text(item.to_string());
+                                    });
+                                }
+                            });
+                        if ui
+                            .add(
+                                crate::theme::Button::new(
+                                    "Export Anyway (Missing Audio Silent)",
+                                )
+                                .small(),
+                            )
+                            .clicked()
+                        {
+                            start = Some(true);
+                        }
+                    }
+                    ExportState::Finished(Err(err)) => {
+                        ui.colored_label(ui.visuals().error_fg_color, err.to_string());
+                    }
+                }
             });
         export.open = open;
         if !open {
@@ -2984,6 +2994,56 @@ mod tests {
         assert_eq!(items[1].1, PathBuf::from("/tmp/stems/02 - Track 1.wav"));
         assert_eq!(items[0].0, first);
         assert_eq!(items[1].0, second);
+    }
+
+    #[test]
+    fn export_controls_and_tail_estimate_stay_visible_with_many_stems() {
+        let mut app = DawApp::new();
+        for _ in 0..24 {
+            app.project.add_track("Stem").unwrap();
+        }
+        app.files.export.mode = ExportMode::Stems;
+        app.files.export.open = true;
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        for size in [egui::vec2(1340., 880.), egui::vec2(1280., 720.)] {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+            let draw = |app: &mut DawApp| {
+                let mut frame = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |_| app.draw_export_dialog(&ctx),
+                );
+                frame.textures_delta.clear();
+                frame.shapes
+            };
+            for auto in [false, true] {
+                app.files.export.config.auto_plugin_tail = auto;
+                draw(&mut app);
+                let shapes = draw(&mut app);
+                let visible: Vec<_> = shapes
+                    .iter()
+                    .filter_map(|shape| {
+                        let egui::Shape::Text(t) = &shape.shape else {
+                            return None;
+                        };
+                        screen
+                            .intersect(shape.clip_rect)
+                            .contains_rect(t.visual_bounding_rect())
+                            .then(|| t.galley.text())
+                    })
+                    .collect();
+                assert!(visible.contains(&"Choose folder…"), "{visible:?}");
+                assert!(visible.contains(&"Export"), "{visible:?}");
+                let estimate = visible
+                    .iter()
+                    .find(|s| s.contains("including tail"))
+                    .unwrap();
+                assert_eq!(estimate.contains("at least "), auto);
+            }
+        }
     }
 
     #[test]

@@ -76,7 +76,7 @@ commands! {
     InstrumentParameters, General, "Open instrument parameters";
     EffectParameters, General, "Open effect parameters";
     ScanPlugins, General, "Scan CLAP Plug-ins";
-    OpenProject, General, "Open project";
+    OpenProject, General, "Open project", cmd(Key::O);
     Save, General, "Save project", cmd(Key::S);
     OpenDemo, General, "Open demo";
     ImportAudio, General, "Import audio";
@@ -116,7 +116,7 @@ commands! {
     WorkspaceEdit, General, "Workspace: Edit", plain(Key::F3);
     WorkspaceMix, General, "Workspace: Mix", plain(Key::F4);
     WorkspaceFocus, General, "Workspace: Focus", plain(Key::F5);
-    NewProject, General, "New Project";
+    NewProject, General, "New Project", cmd(Key::N);
     SaveAs, General, "Save As…";
     ClearRecent, General, "Clear Recent Projects";
     MissingMedia, General, "Missing Media…";

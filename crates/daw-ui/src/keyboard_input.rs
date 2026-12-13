@@ -45,9 +45,16 @@ impl DawApp {
 
         ctx.input_mut(|input| {
             // More specific chords must be consumed before their unshifted variants.
-            command = [Id::Redo, Id::Undo, Id::Save, Id::MidiLearn]
-                .into_iter()
-                .find(|id| map.consume(*id, input));
+            command = [
+                Id::Redo,
+                Id::Undo,
+                Id::NewProject,
+                Id::OpenProject,
+                Id::Save,
+                Id::MidiLearn,
+            ]
+            .into_iter()
+            .find(|id| map.consume(*id, input));
 
             let no_cmd_mod = !input.modifiers.command
                 && !input.modifiers.ctrl

@@ -855,6 +855,28 @@ mod tests {
     }
 
     #[test]
+    fn project_shortcuts_use_the_picker_and_unsaved_changes_guard() {
+        use crate::project_files::{FilePicker, ProjectAction};
+        for key in [Key::N, Key::O] {
+            let mut app = DawApp::new();
+            app.project.name = "Unsaved song".into();
+            app.update_dirty_state();
+            let ctx = Context::default();
+            ctx.run_ui(input(key, Modifiers::COMMAND), |_| {
+                app.handle_keyboard_input(&ctx, 0.0);
+            })
+            .textures_delta
+            .clear();
+            assert_eq!(app.project.name, "Unsaved song");
+            if key == Key::N {
+                assert!(matches!(app.files.pending_action, Some(ProjectAction::New)));
+            } else {
+                assert!(matches!(app.files.picker, Some(FilePicker::OpenProject)));
+            }
+        }
+    }
+
+    #[test]
     fn custom_shortcuts_follow_editor_focus_dialogs_and_undo() {
         let mut app = DawApp::new();
         app.apply_capture_scenario(crate::capture::Scenario::Demo);
